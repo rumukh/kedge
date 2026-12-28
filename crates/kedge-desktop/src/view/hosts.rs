@@ -2,6 +2,7 @@
 
 use std::{
     path::PathBuf,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
@@ -25,6 +26,7 @@ use crate::{
     link::{Connector, Link, Update},
     memory::Notebook,
     sessions::Entry,
+    store::Store,
 };
 
 /// The window waits no longer than this for updates, however many there are.
@@ -39,6 +41,8 @@ pub struct Hosts {
     /// For whoever asks for a host that isn't here. Nothing gets anywhere from it.
     nobody: Host,
     reach: Option<Reach>,
+    /// Is there as long as this computer and another device get to know each other.
+    pairing: Weak<()>,
 }
 
 /// How to get to other devices.
@@ -48,6 +52,8 @@ pub struct Reach {
     pub folder: PathBuf,
     /// Where the app remembers which sessions they have.
     pub memories: PathBuf,
+    /// Knows whether the app may write there.
+    pub store: Store,
 }
 
 /// Something is different in a host.
@@ -65,6 +71,7 @@ impl Hosts {
             all: vec![here],
             nobody,
             reach: None,
+            pairing: Weak::new(),
         }
     }
 
@@ -229,9 +236,13 @@ impl Hosts {
         })
     }
 
+    pub fn is_pairing(&self) -> bool {
+        self.pairing.strong_count() > 0
+    }
+
     /// Pairs this computer with the device that shows this code. The error is for the user.
     pub fn pair(
-        &self,
+        &mut self,
         addresses: Vec<Address>,
         code: Code,
         cx: &mut Context<Self>,
@@ -248,7 +259,10 @@ impl Hosts {
             Ok::<_, String>((device, Known::new(&folder).list().ok()))
         };
         let work = cx.background_spawn(work);
+        let is_pairing = Rc::new(());
+        self.pairing = Rc::downgrade(&is_pairing);
         cx.spawn(async move |this, cx| {
+            let _is_pairing = is_pairing;
             let (device, list) = work.await?;
             if let Some(list) = list {
                 let _ = this.update(cx, |this, cx| this.set_devices(&list, cx));
@@ -280,9 +294,8 @@ impl Hosts {
             patience: Patience::THERE,
         };
         let memory = reach.memories.join(format!("{}.json", id.file_name()));
-        let (link, updates) = reach
-            .connector
-            .connect(options, Some(Notebook::new(memory)));
+        let notebook = Notebook::new(memory, reach.store.clone());
+        let (link, updates) = reach.connector.connect(options, Some(notebook));
         self.all.push(Host::there(id.clone(), link, device));
         self.follow(id, updates, cx);
     }

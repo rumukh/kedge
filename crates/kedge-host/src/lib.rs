@@ -11,6 +11,7 @@
 //! - [`shared`]: the channels that belong to no session.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
 //! - [`devices`]: the other devices that may connect, and [`network`]: how they get in.
+//! - [`handover`]: how it goes on in another version of Kedge.
 //!
 //! [`show`] and [`prompts`] translate between Kedge's agent and AHP.
 //!
@@ -26,6 +27,7 @@ mod devices;
 mod extensions;
 mod files;
 mod finder;
+mod handover;
 mod history;
 mod host;
 mod hub;
@@ -38,8 +40,6 @@ mod once;
 mod program;
 mod prompts;
 mod rpc;
-#[cfg(unix)]
-mod service;
 mod session;
 mod sessions;
 mod settings;
@@ -60,7 +60,7 @@ use kedge_tools::Access;
 pub use self::{
     program::main,
     sign_in::{Account, SignedIn, User},
-    start::main_with,
+    start::{main_with, main_with_check},
 };
 
 /// What a host works with. Tests use others.
@@ -89,10 +89,14 @@ pub struct Parts {
     pub warm_up: WarmUp,
     /// A session that nobody watches is closed after this long without work.
     pub linger: Duration,
+    /// Before Kedge changes to another version, commands that are running get this long. After
+    /// that, the user is asked about them.
+    pub patience: Duration,
 }
 
 /// What users get.
 pub const LINGER: Duration = Duration::from_secs(60);
+pub const PATIENCE: Duration = Duration::from_secs(60);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
 pub type WarmUp = Box<dyn Fn() + Send + Sync>;

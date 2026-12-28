@@ -5,6 +5,7 @@
 
 use std::{
     collections::BTreeMap,
+    env,
     fmt::Write,
     io,
     panic::{self, AssertUnwindSafe},
@@ -16,6 +17,7 @@ use std::{
 
 use async_trait::async_trait;
 use kedge_core::{
+    id::SessionId,
     message::Part,
     tool::{CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
 };
@@ -24,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    arguments, call_check, failure,
+    SESSION_MARK, arguments, call_check, failure,
     irreversible::{Found, Situation, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
@@ -47,6 +49,9 @@ mod tests;
 /// Long enough for 99% of the commands that a developer's agent has run. A command that hangs is
 /// rare, and one that's stopped just before it's done has wasted all its time.
 const DEFAULT_LIMIT: Duration = Duration::from_secs(600);
+
+/// How long the smallest command may take, on a computer that's busy with something else.
+const LONGEST_TRY: Duration = Duration::from_secs(60);
 
 /// How long to wait for a command that was told to stop. Usually it takes a few milliseconds, and
 /// processes that can't be stopped are given up much earlier.
@@ -195,6 +200,29 @@ impl Shell {
     pub fn warm_up(&self) {
         self.interpreter.warm_up();
     }
+
+    /// See [`crate::Tools::try_out`].
+    pub fn try_out(&self) -> Result<(), String> {
+        let problem = |problem: String| format!("Commands don't work: {problem}");
+        let stop = Stop::new().map_err(|error| problem(error.to_string()))?;
+        // Only one word. PowerShell would write each one on a line of its own.
+        let command = Command {
+            text: "echo works",
+            folder: &env::temp_dir(),
+            variables: &BTreeMap::new(),
+        };
+        let mut output = Vec::new();
+        let ran = self.interpreter.run(&command, LONGEST_TRY, &stop, |bytes| {
+            output.extend_from_slice(bytes.unwrap_or_default());
+        });
+        let output = String::from_utf8_lossy(&output);
+        match ran {
+            Ok(ran) if ran.end == End::Exited(0) && output.trim() == "works" => Ok(()),
+            Ok(ran) => Err(problem(format!("{:?}. {}", ran.end, output.trim()))),
+            Err(Trouble::Folder) => Err(problem("there's no folder for them.".into())),
+            Err(Trouble::Shell(error)) => Err(problem(format!("{error}."))),
+        }
+    }
 }
 
 /// Those that commands start with.
@@ -285,6 +313,7 @@ impl Drop for FireOnDrop {
 struct Call {
     command: String,
     limit: Duration,
+    session: SessionId,
     session_folder: PathBuf,
     state: State,
 }
@@ -308,6 +337,7 @@ impl Call {
             command,
             // A day, so that nothing overflows.
             limit: limit.min(Duration::from_secs(24 * 60 * 60)),
+            session: place.session,
             session_folder: place.folder.clone(),
             state: state.and_then(Result::ok).unwrap_or_default(),
         })
@@ -329,6 +359,7 @@ impl Call {
         let folder = self.folder();
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
+        variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
         let begun = Instant::now();
         let ran = interpreter.run(
             &Command {

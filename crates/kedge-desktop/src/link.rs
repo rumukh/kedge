@@ -120,8 +120,9 @@ impl Engine {
         Ok(Self { runtime })
     }
 
-    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
-        self.runtime.spawn(work);
+    /// For other work that has to wait for something.
+    pub fn handle(&self) -> Handle {
+        self.runtime.handle().clone()
     }
 
     pub fn connector(&self) -> Connector {

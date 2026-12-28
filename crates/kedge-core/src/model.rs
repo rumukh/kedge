@@ -143,6 +143,9 @@ pub enum ModelErrorKind {
     InputTooLong,
     /// The server rejected the request, and sending it again won't help.
     Rejected,
+    /// The same, but nothing is wrong with the request. The user has used up their allowance, or
+    /// somebody doesn't allow it.
+    NotAllowed,
     /// The server sent something we don't understand.
     Protocol,
 }

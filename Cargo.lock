@@ -4162,12 +4162,18 @@ dependencies = [
  "ahp-types",
  "anstream",
  "clap",
+ "flate2",
  "jiff 0.2.46",
  "kedge-link",
+ "kedge-supervisor",
+ "reqwest",
  "rustyline",
+ "semver",
  "serde",
  "serde_json",
  "similar 3.3.0",
+ "tar",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -4212,6 +4218,7 @@ dependencies = [
  "kedge-core",
  "kedge-editor",
  "kedge-link",
+ "kedge-supervisor",
  "kedge-transcript",
  "raw-window-handle",
  "serde",
@@ -4323,6 +4330,7 @@ dependencies = [
  "kedge-link",
  "kedge-models",
  "kedge-store",
+ "kedge-supervisor",
  "kedge-tools",
  "rustix",
  "same-file",
@@ -4364,6 +4372,16 @@ name = "kedge-instructions"
 version = "0.0.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "kedge-launcher"
+version = "0.0.0"
+dependencies = [
+ "embed-resource",
+ "kedge-link",
+ "kedge-supervisor",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4443,12 +4461,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-supervisor"
+version = "0.0.0"
+dependencies = [
+ "jiff 0.2.46",
+ "kedge-link",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "kedge-tests"
 version = "0.0.0"
 dependencies = [
  "ahp-types",
  "async-trait",
  "base64",
+ "flate2",
  "futures-util",
  "gpui-kit",
  "kedge-cli",
@@ -4460,6 +4498,7 @@ dependencies = [
  "kedge-instructions",
  "kedge-link",
  "kedge-package",
+ "kedge-supervisor",
  "kedge-tools",
  "portable-pty",
  "raw-window-handle",
@@ -4475,6 +4514,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vt100",
+ "windows 0.62.2",
  "windows-sys 0.101.0",
 ]
 

@@ -2,10 +2,8 @@
 
 use std::{
     collections::VecDeque,
-    env,
     future::pending,
     mem,
-    path::PathBuf,
     pin::pin,
     sync::OnceLock,
     time::{Duration, Instant},
@@ -31,6 +29,7 @@ use kedge_link::{
         reach::Way,
     },
 };
+use kedge_supervisor::{run::own_folder, start::host_program};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
@@ -169,10 +168,8 @@ impl Link {
             };
             return Self::connect_to(Target::There(way), Some(device)).await;
         }
-        let host = HostProgram {
-            path: host_program()?,
-            arguments: Vec::new(),
-        };
+        let own = own_folder().map_err(|error| error.to_string())?;
+        let host = host_program(&place, &own);
         Self::connect_here(place, Some(host)).await
     }
 
@@ -785,15 +782,6 @@ async fn give_up(end: Option<(Instant, String)>) -> String {
         }
         None => pending().await,
     }
-}
-
-/// The host is installed next to this program.
-pub fn host_program() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("KEDGE_HOST").filter(|path| !path.is_empty()) {
-        return Ok(path.into());
-    }
-    let program = env::current_exe().map_err(|error| error.to_string())?;
-    Ok(program.with_file_name(format!("kedge-host{}", env::consts::EXE_SUFFIX)))
 }
 
 #[cfg(test)]

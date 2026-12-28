@@ -29,7 +29,11 @@ use kedge_link::{
     extension::{self, CallEnding, CallExtra},
     remote::reach::Way,
 };
-use kedge_tests::script::{Failure, Step, calls, prompt};
+use kedge_supervisor::{start::host_program, state::Version};
+use kedge_tests::{
+    Flavour,
+    script::{Failure, Step, calls, prompt},
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -134,6 +138,8 @@ struct World {
     /// Another device, and the network between the two.
     laptop: Rig,
     line: Line,
+    /// If Kedge changes to other versions in between.
+    changes: Option<Changes>,
     seed: u64,
     is_over: AtomicBool,
     next: AtomicU64,
@@ -300,14 +306,35 @@ impl World {
                 Some(6) => &["queue", session, "start", &task.prompt],
                 Some(1) if is_remote && is_unreachable(&outcome.text) => continue,
                 code => panic!(
-                    "{arguments:?} ended with {code:?}: {}\nIts log:\n{}",
+                    "{arguments:?} ended with {code:?} (remote: {is_remote}): {}\n{}\nIts log:\n{}",
                     outcome.text,
+                    self.whereabouts(task),
                     self.device(is_remote).log_of(outcome.process)
                 ),
             };
             // Somebody else may be faster, so it doesn't matter whether this works.
             self.kedge(dice, is_remote, then);
         }
+    }
+
+    /// Where the prompt of a task is, for whoever wonders why a client doesn't find it.
+    fn whereabouts(&self, task: &Task) -> String {
+        let look = async {
+            let mut client = self.rig.client().await;
+            let talk = Talk::named(&task.session);
+            client.open(&talk, Some(100_000)).await;
+            let chat = client.chat(&talk);
+            let turn = chat.turns.iter().find(|turn| turn.id == task.prompt);
+            let waiting = chat.queued_messages.iter().flatten();
+            format!(
+                "The host says about {}: {:?}, active: {:?}, waiting: {:?}",
+                task.prompt,
+                turn.map(|turn| (&turn.state, &turn.started_at, turn.duration)),
+                chat.active_turn.as_ref().map(|turn| &turn.id),
+                waiting.map(|waiting| &waiting.id).collect::<Vec<_>>()
+            )
+        };
+        tokio::runtime::Handle::current().block_on(look)
     }
 
     /// Waits for a moment that's worth a kill.
@@ -483,6 +510,57 @@ fn claims(call: &ToolCallState) -> (String, [(u32, u32); 3]) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_lost_and_nothing_runs_twice() {
+    let (rig, line) = pair::server().await;
+    play(rig, line, None).await;
+}
+
+/// The same while Kedge changes to one version after the other. Some of them have a flaw, and
+/// supervisors die, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_lost_while_kedge_changes_all_the_time() {
+    let (rig, line) = pair::supervised_server().await;
+    play(rig, line, Some(Changes::default())).await;
+}
+
+/// How often Kedge has changed.
+#[derive(Default)]
+struct Changes {
+    wanted: AtomicU64,
+    done: AtomicU64,
+    killed_supervisors: AtomicU64,
+}
+
+impl Changes {
+    /// Brings in one version after the other, until the end.
+    async fn make(&self, world: &World) {
+        let mut dice = world.dice(2);
+        let mut client = world.rig.client().await;
+        client.until("the host", |it| it.mirror.host.clone()).await;
+        while !world.is_over.load(Ordering::Relaxed) {
+            let number = self.wanted.fetch_add(1, Ordering::Relaxed);
+            let flavour = match dice.below(8) {
+                0 => Flavour::FailsItsCheck,
+                1 => Flavour::CrashesAtTheStart,
+                2 => Flavour::CrashesLater,
+                _ => Flavour::Good,
+            };
+            let name = format!("v{number}");
+            world.rig.add_version(&name, flavour);
+            let talk = dice.percent(50).then(|| {
+                let number = dice.below(SESSIONS as u64);
+                Talk::named(&format!("kills-{number}"))
+            });
+            let id = client.want(&name, talk.as_ref()).await;
+            let end = client.end_or(id, || world.is_over.load(Ordering::Relaxed));
+            if end.await.is_some_and(|end| end.problem.is_none()) {
+                self.done.fetch_add(1, Ordering::Relaxed);
+            }
+            tokio::time::sleep(Duration::from_millis(dice.below(1_500))).await;
+        }
+    }
+}
+
+async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
     let kills = env::var("KEDGE_KILLS").map_or(20, |kills| kills.parse().unwrap());
     let seed = env::var("KEDGE_SEED").map_or_else(
         |_| {
@@ -494,11 +572,11 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         |seed| seed.parse().unwrap(),
     );
     println!("KEDGE_SEED={seed}");
-    let (rig, line) = pair::server().await;
     let world = Arc::new(World {
         rig,
         laptop: Rig::new(),
         line,
+        changes,
         seed,
         is_over: AtomicBool::new(false),
         next: AtomicU64::new(0),
@@ -524,12 +602,16 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
 
     // One client starts hosts like all others. Another one is behind a bad connection, and the last
     // one is on the other device.
+    let host = match world.changes {
+        Some(_) => {
+            let first = world.rig.versions().folder(&Version::named("first"));
+            host_program(&world.rig.place, &first)
+        }
+        None => HostProgram::Host(HOST.into()),
+    };
     let direct = options(Target::Here {
         place: world.rig.place.clone(),
-        host: Some(HostProgram {
-            path: HOST.into(),
-            arguments: Vec::new(),
-        }),
+        host: Some(host),
     });
     let proxy = Arc::new(Proxy::new(&world.rig).await);
     let witnesses_are_done = Arc::new(AtomicBool::new(false));
@@ -549,6 +631,16 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         let mut killed = 0;
         while killed < kills && !world.is_over.load(Ordering::Relaxed) {
             world.wait_for_a_moment(&mut dice);
+            if let Some(changes) = &world.changes {
+                // Changes need some time to get on.
+                thread::sleep(Duration::from_millis(dice.below(2_000)));
+                if dice.percent(40) && world.rig.kill_supervisor() {
+                    changes.killed_supervisors.fetch_add(1, Ordering::Relaxed);
+                }
+                if dice.percent(40) {
+                    continue;
+                }
+            }
             killed += world.rig.kill_started_hosts();
             if dice.percent(50) {
                 connection.cut();
@@ -573,6 +665,12 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         // Everybody has to come to an end.
         world.line.set(Weather::Fine);
     }));
+    if world.changes.is_some() {
+        let end = End(world.clone());
+        work.push(tokio::spawn(async move {
+            end.0.changes.as_ref().unwrap().make(&end.0).await;
+        }));
+    }
     let mut failed = Vec::new();
     for work in work {
         failed.extend(work.await.err());
@@ -671,7 +769,20 @@ fn check(world: World, seen: &[Witness]) {
         .lines()
         .filter(|line| line.contains(" ERROR "))
         .collect();
-    assert!(crashes.is_empty(), "{}", crashes.join("\n"));
+    match &world.changes {
+        // Some versions have a flaw.
+        Some(changes) => {
+            let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
+            let done = count(&changes.done);
+            println!(
+                "{done} of {} versions counted in the end, and {} supervisors were killed",
+                count(&changes.wanted),
+                count(&changes.killed_supervisors)
+            );
+            assert!(done > 0, "Kedge has never changed");
+        }
+        None => assert!(crashes.is_empty(), "{}", crashes.join("\n")),
+    }
     let from_afar = world.from_afar.into_inner();
     assert!(from_afar > 0, "the other device hasn't done anything");
     let laptop = "a device has connected";

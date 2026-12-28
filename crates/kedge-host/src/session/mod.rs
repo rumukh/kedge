@@ -48,6 +48,7 @@ use self::{
     summary::Marks,
 };
 use crate::{
+    handover::Business,
     history::{self, Limit},
     host::Host,
     hub::{ConnectionId, Hub, Place, Reply},
@@ -128,6 +129,11 @@ pub enum Job {
     TrustChanged,
     /// There are other models now.
     ModelsChanged,
+    /// The agent may have to wait for another version of Kedge, or not any more. And it may have
+    /// to know something about that.
+    LookAtChange,
+    /// Nobody can wait any longer for the answer of the model. The next host asks again.
+    StopAsking,
     /// The program that has recorded this session has more of it now.
     Outdated,
     /// This session was imported in the background.
@@ -307,6 +313,11 @@ impl Actor {
                 open.answer_late_ones();
             }
             self.go_on_ending();
+            if let Some(round) = self.host.handover.round() {
+                let business = self.open.as_ref().map(Open::business);
+                let business = business.unwrap_or_default();
+                sessions.note(self.id, Business { round, ..business });
+            }
             pulse.end();
             if self.may_leave() {
                 if self.open.take().is_some() {
@@ -525,6 +536,12 @@ impl Actor {
             Job::Arrived(Arrival::Done(imported)) => self.has_arrived(imported),
             // It's only for what follows after every job.
             Job::ModelsChanged => {}
+            Job::LookAtChange => self.look_at_change(),
+            Job::StopAsking => {
+                if let Some(open) = &mut self.open {
+                    open.stop_asking();
+                }
+            }
             Job::Left { client, connection } => {
                 if let Some(open) = &mut self.open {
                     open.client_left(&client, connection);
@@ -576,6 +593,24 @@ impl Actor {
         }
     }
 
+    fn look_at_change(&mut self) {
+        if self.ending.is_some() || self.coming.is_some() {
+            return;
+        }
+        let has_news = {
+            let memory = self.host.remembered.get();
+            !self.host.handover.notes(&memory, self.id).is_empty()
+        };
+        // A session that's closed looks at it when it's opened. But the news shouldn't get lost.
+        if self.open.is_none() && has_news {
+            if let Err(error) = self.open_it() {
+                tracing::warn!(session = %self.id, %error, "couldn't tell an agent how a change went");
+            }
+        } else if let Some(open) = &mut self.open {
+            open.look_at_change();
+        }
+    }
+
     /// Nobody would notice that an agent has stopped in the middle of its work.
     fn go_on_later(&self, failures: u32) {
         let (host, id) = (self.host.clone(), self.id);
@@ -613,7 +648,7 @@ impl Actor {
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
         // What clients see comes from the disk, so it already has the events.
         open.act(output.actions);
-        open.report(Input::Release);
+        open.look_at_change();
         self.host.sessions.remember(self.id, open.summary.clone());
         self.open = Some(open);
         Ok(())
@@ -656,7 +691,7 @@ impl Actor {
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
-        open.report(Input::Release);
+        open.look_at_change();
         if let Some((client, connection)) = client {
             open.client_joined(&client, connection);
         }

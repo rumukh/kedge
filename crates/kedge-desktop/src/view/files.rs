@@ -1,11 +1,13 @@
 //! Files, folders and pages in other programs. In [tests](IsTest), nothing in here does anything.
 
 use std::{
+    cell::Cell,
     net::IpAddr,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
-use gpui_kit::{App, AppContext as _, PathPromptOptions, Task};
+use gpui_kit::{App, AppContext as _, Global, PathPromptOptions, Task};
 use kedge_transcript::link::Target;
 
 use super::IsTest;
@@ -24,14 +26,38 @@ pub fn show_in_folder(path: &Path, cx: &App) {
     }
 }
 
+/// How many dialogs of the system are open. They'd be gone with the window of the app.
+#[derive(Default)]
+struct Choosing(Rc<Cell<usize>>);
+
+impl Global for Choosing {}
+
+/// One of them.
+struct Choice(Rc<Cell<usize>>);
+
+impl Drop for Choice {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+pub fn is_choosing(cx: &App) -> bool {
+    let choosing = cx.try_global::<Choosing>();
+    choosing.is_some_and(|choosing| choosing.0.get() > 0)
+}
+
 /// Asks with the dialog of the system. Without an answer, it's none.
 pub fn choose(options: PathPromptOptions, cx: &mut App) -> Task<Vec<PathBuf>> {
     if cx.global::<IsTest>().0 {
         return Task::ready(Vec::new());
     }
+    let count = cx.default_global::<Choosing>().0.clone();
+    count.set(count.get() + 1);
+    let choice = Choice(count);
     let paths = cx.prompt_for_paths(options);
     cx.spawn(async move |_| {
         let paths = paths.await.ok().and_then(Result::ok);
+        drop(choice);
         paths.flatten().unwrap_or_default()
     })
 }

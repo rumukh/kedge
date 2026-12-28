@@ -4,7 +4,7 @@ use std::{
     fs, io,
     path::Path,
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -16,19 +16,25 @@ use kedge_link::{
     place::Place,
 };
 use kedge_store::{Store, StoreError};
+use kedge_supervisor::{
+    link::{self, Link},
+    message::{self, CANT_RUN_HERE, INSTANCE, NEW, Order, Phase, ToHost},
+    run::own_folder,
+};
 use tokio::{
-    runtime::{Builder, Runtime},
+    runtime::{Builder, Handle, Runtime},
+    sync::mpsc::{UnboundedReceiver, unbounded_channel},
     time::{interval, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
-#[cfg(unix)]
-use crate::service;
 use crate::{
     Parts,
     connection::{self, Who},
     devices::Devices,
-    host::Host,
+    handover::{self, Handover},
+    host::{Found, Host},
     log::Log,
     network,
     session::Job,
@@ -42,11 +48,21 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// How long everything that runs may take to stop. Sessions give up a little earlier.
 const LONGEST_END: Duration = Duration::from_secs(28);
 
+/// How long the supervisor may take to hear why this host has ended.
+const LONGEST_NEWS: Duration = Duration::from_secs(1);
+
+/// If this can't be written, the disk is full or nobody may write there, and no host would work. In
+/// bytes.
+const LEAST_ROOM: usize = 1024 * 1024;
+
 /// Why a host doesn't run.
 #[derive(Debug, thiserror::Error)]
 enum Problem {
     #[error("Another Kedge host is already using this folder.")]
     InUse,
+    /// Any other version would have the same.
+    #[error("{0}")]
+    Here(String),
     #[error("{0}")]
     Other(String),
 }
@@ -61,12 +77,9 @@ impl From<StoreError> for Problem {
 }
 
 const HELP: &str = "\
-The background part of Kedge. Clients such as `kedge` start it when they need it.
+The background part of Kedge. `kedge-supervisor` starts it when somebody needs it.
 
-Usage: kedge-host [--service]
-
-  --service     for systems that start it with the computer, see `kedge service`: it gets the
-                environment of the user's shell, and starts again when it ends
+Usage: kedge-host
 
 Environment:
   KEDGE_FOLDER  where everything is kept, instead of the usual folder
@@ -77,8 +90,19 @@ Environment:
 
 /// The whole program with these parts.
 pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) -> ExitCode {
+    main_with_check(|_| Ok(()), parts)
+}
+
+/// `check` finds out whether a new version works here, before anything depends on it. It mustn't
+/// touch what the last host still uses. The error is for the user.
+pub fn main_with_check(
+    check: impl FnOnce(&Place) -> Result<(), String>,
+    parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>,
+) -> ExitCode {
+    let mut is_new = false;
     match std::env::args().nth(1).as_deref() {
         None => {}
+        Some(NEW) => is_new = true,
         Some("--version" | "-V") => {
             println!("kedge-host {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -87,19 +111,13 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        #[cfg(unix)]
-        Some("--service") => return service::run(),
-        #[cfg(unix)]
-        Some(service::PRINT_ENVIRONMENT) => {
-            let mark = std::env::args().nth(2).unwrap_or_default();
-            let printed = service::print_environment(&mark);
-            return printed.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
-        }
+
         Some(other) => {
             eprintln!("kedge-host doesn't know \"{other}\".\n\n{HELP}");
             return ExitCode::from(2);
         }
     }
+    let instance = link::instance();
     mark_children();
     // So that the host stays when the terminal of whoever has started it goes. It fails if that
     // has already happened.
@@ -127,17 +145,35 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
     if let Err(error) = &log {
         eprintln!("Can't write a log: {error}");
     }
-    let code = match run(&place, parts) {
+    let ran = || {
+        let supervised = instance.map(|instance| Supervised::start(&place, instance));
+        let supervised = supervised
+            .transpose()
+            .map_err(|error| Problem::Other(format!("Can't talk to the supervisor: {error}.")))?;
+        if is_new {
+            check(&place).map_err(Problem::Other)?;
+        }
+        run(&place, parts, supervised)
+    };
+    let code = |code: i32| u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from);
+    let code = match ran() {
         Ok(()) => ExitCode::SUCCESS,
         Err(Problem::InUse) => {
             tracing::info!("another host is already there");
-            u8::try_from(IN_USE).map_or(ExitCode::FAILURE, ExitCode::from)
+            code(IN_USE)
         }
-        Err(Problem::Other(problem)) => {
+        Err(problem) => {
             tracing::error!("the host can't start: {problem}");
             eprintln!("{problem}");
-            let _ = fs::write(place.logs().join(START_PROBLEM), problem);
-            ExitCode::FAILURE
+            let path = match instance {
+                Some(instance) => message::start_problem(&place.logs(), instance),
+                None => place.logs().join(START_PROBLEM),
+            };
+            let _ = fs::write(path, problem.to_string());
+            match problem {
+                Problem::Here(_) => code(CANT_RUN_HERE),
+                _ => ExitCode::FAILURE,
+            }
         }
     };
     if let Ok(log) = log {
@@ -146,10 +182,79 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
     code
 }
 
-/// Runs a host until a client or the system wants it to end.
+/// The connection to the supervisor.
+struct Supervised {
+    link: Link,
+    messages: UnboundedReceiver<ToHost>,
+    /// The threads that serve clients, once there are any.
+    front: Arc<OnceLock<Handle>>,
+}
+
+impl Supervised {
+    fn start(place: &Place, instance: Uuid) -> io::Result<Self> {
+        let (to, messages) = unbounded_channel();
+        let front = Arc::new(OnceLock::<Handle>::new());
+        let own_link = Arc::new(OnceLock::<Link>::new());
+        let listener = {
+            let (front, link) = (front.clone(), own_link.clone());
+            move |message| match message {
+                // The supervisor wants to know whether clients get answers, so it's up to those
+                // threads to show it.
+                ToHost::Ping { .. } => {
+                    if let (Some(front), Some(link)) = (front.get(), link.get()) {
+                        let link = link.clone();
+                        front.spawn(async move { link.beat() });
+                    }
+                }
+                message => drop(to.send(message)),
+            }
+        };
+        let link = Link::start(place, instance, listener)?;
+        let _ = own_link.set(link.clone());
+        Ok(Self {
+            link,
+            messages,
+            front,
+        })
+    }
+
+    /// Blocks until the supervisor wants this host to work. `None` if it should end instead.
+    /// Otherwise, what it has said besides.
+    fn wait_for_turn(&mut self) -> Option<Vec<ToHost>> {
+        self.link.set_phase(Phase::Ready);
+        let mut others = Vec::new();
+        loop {
+            match self.messages.blocking_recv()? {
+                ToHost::Do {
+                    order: Order::TakeOver,
+                } => break,
+                ToHost::Do { order: Order::End } => return None,
+                other => others.push(other),
+            }
+        }
+        self.link.set_phase(Phase::TakingOver);
+        Some(others)
+    }
+}
+
+/// Listens to the supervisor until it wants this host to end.
+async fn follow(host: Arc<Host>, before: Vec<ToHost>, mut messages: UnboundedReceiver<ToHost>) {
+    for message in before {
+        handover::hear(&host, message).await;
+    }
+    while let Some(message) = messages.recv().await {
+        if let ToHost::Do { order: Order::End } = message {
+            return;
+        }
+        handover::hear(&host, message).await;
+    }
+}
+
+/// Runs a host until somebody wants it to end.
 fn run(
     place: &Place,
     parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>,
+    mut supervised: Option<Supervised>,
 ) -> Result<(), Problem> {
     let start = Instant::now();
     let settings = Settings::read(&place.folder).unwrap_or_else(|problem| {
@@ -170,18 +275,49 @@ fn run(
     let front = runtime("front", Some(2)).map_err(no_threads)?;
     let work = runtime("work", None).map_err(no_threads)?;
 
-    let store = open_store(place, &front)?;
+    let mut said = Vec::new();
+    if let Some(supervised) = &mut supervised {
+        let _ = supervised.front.set(front.handle().clone());
+        let Some(before) = supervised.wait_for_turn() else {
+            tracing::info!("nobody needs this host");
+            return Ok(());
+        };
+        said = before;
+    }
+    let link = supervised
+        .as_ref()
+        .map(|supervised| supervised.link.clone());
+    // If it gets stuck, the user hears where.
+    let begin = |what: &str| {
+        if let Some(link) = &link {
+            link.begin(what);
+        }
+    };
+    begin("opening the sessions");
+    let store = open_store(place, &front).map_err(|problem| match problem {
+        Problem::Other(problem) if !has_room(place) => Problem::Here(problem),
+        problem => problem,
+    })?;
+    begin("getting ready");
     let parts = parts(place, &store).map_err(Problem::Other)?;
     let remembered = Remembered::open(&place.folder).map_err(Problem::Other)?;
+    let own = own_folder().map_err(|error| Problem::Other(error.to_string()))?;
+    let handover = Handover::new(&place.folder, &own, link.clone(), parts.patience);
     let stop = CancellationToken::new();
     let devices = Devices::open(&place.folder, work.handle().clone(), stop.clone());
     let devices = devices.map_err(Problem::Other)?;
     let websocket_port = settings.websocket_port;
     let ends = (work.handle().clone(), stop.clone());
-    let folder = &place.folder;
-    let host = Host::new(folder, settings, store, remembered, devices, parts, ends)?;
-    let host = Arc::new(host);
+    let found = Found {
+        settings,
+        store,
+        remembered,
+        devices,
+        handover,
+    };
+    let host = Arc::new(Host::new(&place.folder, found, parts, ends)?);
     host.extensions.connect(&host);
+    begin("opening the pipe for clients");
     let listener = front.block_on(Listener::bind(&place.pipe));
     let listener = listener.map_err(|error| {
         let pipe = place.pipe.display();
@@ -189,8 +325,13 @@ fn run(
     })?;
     // Before any client can ask for something that's in there.
     host.imports.start(&host);
+    handover::go_on(&host);
     front.block_on(async {
         tokio::spawn(listen(host.clone(), listener));
+        if let Some(link) = &link {
+            link.finish();
+            link.set_phase(Phase::Serving);
+        }
         tracing::info!(
             version = host.identity.version,
             process = host.identity.process,
@@ -212,10 +353,20 @@ fn run(
             async move { extensions.check_again().await }
         });
         let watch = tokio::spawn(watch(host.clone()));
+        let wanted_by_supervisor = async {
+            match supervised {
+                Some(supervised) => follow(host.clone(), said, supervised.messages).await,
+                None => std::future::pending().await,
+            }
+        };
 
         tokio::select! {
             () = stop.cancelled() => {}
-            () = wanted_by_system() => tracing::info!("the system wants the host to end"),
+            () = wanted_by_system() => {
+                tracing::info!("the system wants the host to end");
+                host.handover.leave();
+            }
+            () = wanted_by_supervisor => tracing::info!("the supervisor wants the host to end"),
         }
         stop.cancel();
         host.sessions.tell_all(|| Job::Stop);
@@ -237,8 +388,20 @@ fn run(
     // What's left are tools that nobody waits for.
     front.shutdown_timeout(Duration::from_secs(1));
     work.shutdown_timeout(Duration::from_secs(1));
+    if let Some(link) = link {
+        // If the user wants this host to end, no other one should start.
+        link.flush(LONGEST_NEWS);
+    }
     tracing::info!("the host has ended");
     Ok(())
+}
+
+/// Whether anything can be written at all.
+fn has_room(place: &Place) -> bool {
+    let path = place.folder.join("room");
+    let written = fs::write(&path, vec![0; LEAST_ROOM]);
+    let _ = fs::remove_file(&path);
+    written.is_ok()
 }
 
 fn open_store(place: &Place, front: &Runtime) -> Result<Store, Problem> {
@@ -313,6 +476,7 @@ fn go_on(host: &Arc<Host>) {
         }
     };
     tracing::info!(count = sessions.len(), "going on with unfinished sessions");
+    host.handover.sessions_go_on(host, &sessions);
     for session in sessions {
         host.sessions.send(host, session, Job::GoOn { failures: 0 });
     }
@@ -346,11 +510,15 @@ async fn wanted_by_system() {
     }
 }
 
-/// Everything that the host starts gets this from it, and so do the commands of agents.
+/// Everything that the host starts gets the mark from it, and so do the commands of agents. If one of
+/// them starts another host, for example for a test, our supervisor has nothing to do with that one.
 #[allow(unsafe_code)]
 fn mark_children() {
     // SAFETY: Nobody reads the environment at the same time, because there's no other thread yet.
-    unsafe { std::env::set_var(AGENT_MARK, "1") };
+    unsafe {
+        std::env::set_var(AGENT_MARK, "1");
+        std::env::remove_var(INSTANCE);
+    }
 }
 
 /// Agents run builds that keep the whole computer busy. People still want an answer at once. The

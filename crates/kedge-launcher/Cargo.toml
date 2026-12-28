@@ -1,0 +1,36 @@
+[package]
+name = "kedge-launcher"
+description = "The programs in Kedge's folder that start the version that counts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# For terminals and services.
+[[bin]]
+name = "kedge-launcher"
+path = "src/main.rs"
+test = false
+
+# For the desktop app on Windows, where a program for terminals would open one.
+[[bin]]
+name = "kedge-launcher-window"
+path = "src/window.rs"
+
+[dependencies]
+kedge-link.workspace = true
+kedge-supervisor.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"
+
+[lints]
+workspace = true

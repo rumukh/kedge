@@ -114,6 +114,8 @@ pub struct ScriptedModel {
     /// Every request leaves a line here.
     log: PathBuf,
     count: Mutex<u64>,
+    /// The host has made a mistake in how it talks to models.
+    pub is_misunderstood: bool,
 }
 
 /// A line in the log of requests.
@@ -140,6 +142,7 @@ impl ScriptedModel {
         Self {
             log,
             count: Mutex::default(),
+            is_misunderstood: false,
         }
     }
 
@@ -221,6 +224,10 @@ impl ModelProvider for ScriptedModel {
         let log = OpenOptions::new().create(true).append(true).open(&self.log);
         let written = log.and_then(|mut log| log.write_all(format!("{line}\n").as_bytes()));
         written.expect("the log of requests can be written");
+        if self.is_misunderstood {
+            let problem = "Nobody understands this request.";
+            return Err(error(ModelErrorKind::Rejected, problem));
+        }
 
         let steps = script.map_err(|problem| error(ModelErrorKind::Rejected, problem))?;
         let mut current = steps.get(step).cloned().unwrap_or_else(|| say("Done."));

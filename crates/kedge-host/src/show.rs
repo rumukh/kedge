@@ -277,6 +277,7 @@ fn error(failure: &Failure) -> ErrorResponsePart {
         FailureKind::Connection => "connection",
         FailureKind::InputTooLong => "inputTooLong",
         FailureKind::Rejected => "rejected",
+        FailureKind::NotAllowed => "notAllowed",
         FailureKind::Protocol => "protocol",
         FailureKind::OutputLimit => "outputLimit",
         FailureKind::Repeating => "repeating",

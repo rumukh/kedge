@@ -57,7 +57,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub use self::here::HostProgram;
+pub use self::here::{HostProgram, start_host};
 use self::rescue::Rescue;
 use crate::{
     devices::{CHANGE_DEVICE, Rights},
@@ -1106,17 +1106,23 @@ impl Driver {
     }
 
     async fn try_connect_here(&mut self) -> Result<Connection, Problem> {
-        let Target::Here { place, host } = &self.options.to else {
+        let Target::Here {
+            place,
+            host: program,
+        } = self.options.to.clone()
+        else {
             return Err(Problem::clear("The host isn't on this computer."));
         };
         tracing::debug!("connecting");
-        let (stream, started) = here::reach(place, host.as_ref()).await?;
+        let (stream, started) = here::reach(&place, program.as_ref()).await?;
         tracing::debug!("waiting for the first word of the host");
         let found = greet(stream, self.greeting(), LONGEST_HELLO, true).await?;
         let connection = self.go_on_with(found);
         let host = self.host.as_ref().map(|host| host.identity.process);
+        let is_looked_after = program.is_some_and(|program| program.is_supervisor());
         if let Some(mut started) = started
             && started.id() != host
+            && !is_looked_after
         {
             // Another client was faster, so nobody needs this one. It would only wait for its
             // chance.

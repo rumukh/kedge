@@ -36,6 +36,12 @@ pub fn connected() -> Update {
 }
 
 pub fn about(sign_in: Value) -> Update {
+    about_with(sign_in, json!(null))
+}
+
+/// `change` is a change to another version that's on its way.
+pub fn about_with(sign_in: Value, change: Value) -> Update {
+    let since = Timestamp::now() - Duration::from_secs(40 * 60);
     Update::About(from(json!({
         "instance": "018f0000-0000-7000-8000-000000000000",
         "version": "0.1.0",
@@ -43,7 +49,31 @@ pub fn about(sign_in: Value) -> Update {
         "signIn": sign_in,
         "trustedFolders": [r"C:\work\kedge", r"C:\work\recipes"],
         "model": { "id": "claude-opus-5.6", "config": { "thinkingLevel": "high" } },
+        "running": {
+            "name": VERSION,
+            "about": NEWS,
+            "since": since.as_millisecond(),
+        },
+        "change": change,
     })))
+}
+
+pub const VERSION: &str = "20261228-0412-3f0c2b7";
+pub const NEWS: &str = "The list of sessions shows how long each agent has been working.";
+
+/// Another version is ready, but some commands are still running.
+pub fn waiting() -> Value {
+    json!({
+        "id": "018f0000-0000-7000-8000-000000000001",
+        "to": "20261228-0655-9d1e4a0",
+        "waiting": {
+            "commands": [
+                { "session": "ahp-session:/2", "title": "Run all tests five times" },
+                { "session": "ahp-session:/3", "title": "Build the site" },
+            ],
+            "asks": true,
+        },
+    })
 }
 
 pub fn signed_in() -> Value {

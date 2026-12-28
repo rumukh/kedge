@@ -3,3 +3,6 @@ target/
 .env
 .env.*
 node_modules/
+
+# Logs say much about the computer that they come from.
+*.log

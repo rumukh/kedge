@@ -2,15 +2,17 @@
 //! the folders that the user trusts, and the account.
 
 use gpui_kit::{
-    Action as _, App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement,
+    Action as _, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::{
-        ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonGroup, ButtonVariants as _},
+        notification::Notification,
     },
     div,
 };
 use kedge_link::{client::Failure, extension::SignIn};
+use kedge_supervisor::by_hand::{self, Listed};
 
 use super::{
     change_settings,
@@ -18,39 +20,82 @@ use super::{
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
+    next::Here,
 };
 use crate::{
     folder::Folder,
     host::{Host, News},
     key::HostId,
     settings::{Appearance, Settings, TextSize},
+    update::{Latest, Updater},
+    words,
 };
 
 pub struct Preferences {
     hosts: Entity<Hosts>,
+    /// The versions on this computer: the one that counts, and the ones before it.
+    versions: Vec<Listed>,
+    update: Update,
     /// Something that the user wanted here didn't work.
     problem: Option<SharedString>,
     _subscriptions: [Subscription; 2],
 }
 
+/// What this page knows about the latest release. It only looks if the user wants that, because
+/// it's on the internet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Update {
+    Unknown,
+    Looking,
+    Known(Latest),
+    /// It's being downloaded.
+    Getting(Latest),
+    /// It takes over as soon as the agents have come to rest.
+    Coming(Latest),
+}
+
 impl Preferences {
     pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
-        let page = cx.new(|cx| Self {
-            hosts: hosts.clone(),
-            problem: None,
-            _subscriptions: [
-                cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
-                    if matches!(changed.news, News::About | News::Connection) {
-                        cx.notify();
-                    }
-                }),
-                cx.observe_global::<Settings>(|_, cx| cx.notify()),
-            ],
+        let page = cx.new(|cx| {
+            Self::list_versions(cx);
+            Self {
+                hosts: hosts.clone(),
+                versions: Vec::new(),
+                update: Update::Unknown,
+                problem: None,
+                _subscriptions: [
+                    cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
+                        if matches!(changed.news, News::About | News::Connection) {
+                            Self::list_versions(cx);
+                            cx.notify();
+                        }
+                    }),
+                    cx.observe_global::<Settings>(|_, cx| cx.notify()),
+                ],
+            }
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let width = cx.space(44.0);
             dialog.title("Settings").width(width).child(page.clone())
         });
+    }
+
+    fn list_versions(cx: &mut Context<Self>) {
+        let Some(here) = cx.try_global::<Here>() else {
+            return;
+        };
+        let place = here.versioned.place.clone();
+        let list = cx.background_spawn(async move { by_hand::list(&place) });
+        cx.spawn(async move |this, cx| match list.await {
+            Ok((_, versions)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.versions = versions;
+                    cx.notify();
+                });
+            }
+            Err(error) => tracing::warn!("can't list the versions: {error}"),
+        })
+        .detach();
     }
 
     fn try_to<F>(&mut self, work: F, cx: &mut Context<Self>)
@@ -121,6 +166,160 @@ fn row(
 }
 
 impl Preferences {
+    /// What Kedge is at the moment, in words.
+    fn about_version(&self, cx: &App) -> String {
+        let about = self.hosts.read(cx).here().about.as_ref();
+        let Some(running) = about.and_then(|about| about.running.as_ref()) else {
+            return format!("Version {}.", env!("CARGO_PKG_VERSION"));
+        };
+        let mut words = vec![format!("Version {}.", running.name)];
+        words.extend(running.about.as_deref().map(words::sentence));
+        let mut known = self.versions.iter();
+        let current = known.find(|it| it.version.name == running.name);
+        let current = current.map(|current| &current.about);
+        words.extend(current.and_then(|about| {
+            let origin = by_hand::origin(about)?;
+            Some(match about.is_release {
+                true => format!("It's {origin}."),
+                false => format!("It was built {origin}."),
+            })
+        }));
+        let since = by_hand::time(running.since);
+        words.push(format!("Kedge is this version since {since}."));
+        if running.is_on_probation {
+            let probation =
+                "It hasn't proven itself yet. If it fails now, the last one comes back.";
+            words.push(probation.into());
+        }
+        words.join(" ")
+    }
+
+    /// Does something with `kedge update`, and shows what comes of it.
+    fn update<T, F>(
+        &mut self,
+        work: impl FnOnce(Updater) -> F,
+        meanwhile: Update,
+        done: impl FnOnce(T) -> Update + 'static,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        F: Future<Output = Result<T, String>> + Send + 'static,
+    {
+        let Some(here) = cx.try_global::<Here>() else {
+            return;
+        };
+        let work = here.runtime.spawn(work(here.versioned.updater()));
+        let before = std::mem::replace(&mut self.update, meanwhile);
+        self.problem = None;
+        cx.spawn(async move |this, cx| {
+            let result = work.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(result) => done(result),
+                    Err(problem) => {
+                        this.problem = Some(problem.into());
+                        before
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The way to the latest release, in words and as a button.
+    fn latest(&self, cx: &mut Context<Self>) -> (Option<String>, Option<Button>) {
+        // For other systems, releases don't have the app.
+        if cx.try_global::<Here>().is_none() || !cfg!(windows) {
+            return (None, None);
+        }
+        let button = |label: String| Button::new("update").label(label).outline().small();
+        let look = |label: &str| {
+            button(label.to_owned()).on_click(cx.listener(|this, _, _, cx| {
+                let look = async |it: Updater| it.look().await;
+                this.update(look, Update::Looking, Update::Known, cx);
+            }))
+        };
+        match &self.update {
+            Update::Unknown => (None, Some(look("Look for a new one"))),
+            Update::Looking => (None, Some(look("Looking...").disabled(true))),
+            Update::Known(latest) if !latest.is_new => {
+                let text = format!("Version {} is the latest one.", latest.number);
+                (Some(text), Some(look("Look again")))
+            }
+            Update::Known(latest) => {
+                let about = latest.about.as_deref().map(words::sentence);
+                let text = format!(
+                    "Version {} is there. {}",
+                    latest.number,
+                    about.unwrap_or_default()
+                );
+                let latest = latest.clone();
+                let change = button(format!("Change to {}", latest.number)).primary();
+                let change = change.on_click(cx.listener(move |this, _, _, cx| {
+                    let change = async |it: Updater| it.change().await;
+                    let (meanwhile, coming) = (latest.clone(), latest.clone());
+                    let coming = move |()| Update::Coming(coming);
+                    this.update(change, Update::Getting(meanwhile), coming, cx);
+                }));
+                (Some(text.trim_end().to_owned()), Some(change))
+            }
+            Update::Getting(latest) => {
+                let text = format!("Getting version {}.", latest.number);
+                (Some(text), Some(look("One moment...").disabled(true)))
+            }
+            Update::Coming(latest) => {
+                let text = format!(
+                    "Version {} comes as soon as your agents have finished what they're doing.",
+                    latest.number
+                );
+                (Some(text), None)
+            }
+        }
+    }
+
+    /// With the way back to the last version, if there's one, and to the latest one.
+    fn version(&self, cx: &mut Context<Self>) -> Div {
+        let here = cx.try_global::<Here>();
+        let place = here.map(|here| (here.versioned.place.clone(), here.runtime.clone()));
+        let before = self.versions.iter().find(|it| it.is_before);
+        let back = before.zip(place).map(|(before, (place, runtime))| {
+            let name = before.version.name.clone();
+            let about = before.about.about.as_ref();
+            let tip = match about {
+                Some(about) => format!("To {name}: {about}"),
+                None => format!("To {name}"),
+            };
+            let back = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let (place, name) = (place.clone(), name.clone());
+                let back = async move { by_hand::go_back(&place, Some(&name), false).await };
+                let back = runtime.spawn(back);
+                // The window changes as soon as nobody uses it any more.
+                window.close_dialog(cx);
+                let failed = window.spawn(cx, async move |cx| {
+                    let back = back.await.unwrap_or_else(|error| Err(error.to_string()));
+                    let Err(problem) = back else { return };
+                    let _ = cx.update(|window, cx| {
+                        window.push_notification(Notification::error(problem), cx);
+                    });
+                });
+                failed.detach();
+            };
+            let button = Button::new("go-back").label("Go back").outline().small();
+            button.tooltip(tip).on_click(back)
+        });
+        let (latest, update) = self.latest(cx);
+        let text = [Some(self.about_version(cx)), latest];
+        let text = text.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let buttons = div()
+            .flex()
+            .gap(cx.space(0.5))
+            .children(back)
+            .children(update);
+        row("Kedge", Some(text.into()), buttons, cx)
+    }
+
     fn trusted_folder(
         &self,
         index: usize,
@@ -273,12 +472,9 @@ impl Preferences {
 
     fn host(&self, cx: &mut Context<Self>) -> Div {
         let link = self.hosts.read(cx).here().link.clone();
-        let text = format!(
-            "Version {}. Agents work in a program of its own, so they go on without this window. If \
-             something is wrong with it, start it again: commands that are running are stopped, and \
-             the agents go on.",
-            env!("CARGO_PKG_VERSION")
-        );
+        let text = "Agents work in a program of its own, so they go on without this window. If \
+                    something is wrong with it, start it again: commands that are running are \
+                    stopped, and the agents go on.";
         let restart = Button::new("restart")
             .label("Restart the host")
             .outline()
@@ -287,7 +483,7 @@ impl Preferences {
                 let link = link.clone();
                 this.try_to(async move { link.stop_host().await }, cx);
             }));
-        row("Kedge", Some(text.into()), restart, cx)
+        row("The host", Some(text.into()), restart, cx)
     }
 }
 
@@ -342,6 +538,7 @@ impl Render for Preferences {
             .child(line())
             .child(self.devices(cx))
             .child(line())
+            .child(self.version(cx))
             .child(self.host(cx))
             .children(problem)
     }

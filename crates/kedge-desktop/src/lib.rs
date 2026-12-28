@@ -7,6 +7,7 @@
 //! Everything that decides something is plain Rust that needs no window. The window itself is in
 //! [`view`]. It's made for Windows, and only a preview on Linux and macOS.
 
+pub mod change;
 pub mod devices;
 pub mod finder;
 pub mod folder;
@@ -21,6 +22,7 @@ pub mod sessions;
 pub mod settings;
 pub mod single;
 pub mod store;
+pub mod update;
 pub mod view;
 pub mod words;
 pub mod work;

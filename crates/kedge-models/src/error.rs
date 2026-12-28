@@ -143,9 +143,10 @@ impl Complaint {
             "api_error",
             "internal_error",
         ];
-        const REFUSED: [&str; 4] = ["invalid", "policy", "not_found", "permission"];
-        if self.is_about_quota() {
-            ModelErrorKind::Rejected
+        const NOT_ALLOWED: [&str; 2] = ["policy", "permission"];
+        const REFUSED: [&str; 2] = ["invalid", "not_found"];
+        if self.is_about_quota() || self.is_named(&NOT_ALLOWED) {
+            ModelErrorKind::NotAllowed
         } else if self.is_about_length() {
             ModelErrorKind::InputTooLong
         } else if self.is_named(&TOO_FAST) {
@@ -249,15 +250,17 @@ mod tests {
             (400, claude("invalid_request_error", "messages: text content blocks must be non-empty"), Rejected),
             (413, String::new(), InputTooLong),
             (413, claude("request_too_large", "Request exceeds the maximum size"), InputTooLong),
-            (402, "no money".into(), Rejected),
-            (403, github("cyber_policy", "Not allowed."), Rejected),
+            (402, "no money".into(), NotAllowed),
+            (403, github("cyber_policy", "Not allowed."), NotAllowed),
+            (403, claude("permission_error", "Not for you."), NotAllowed),
+            (403, "forbidden\n".into(), Rejected),
             (404, claude("not_found_error", "model: x"), Rejected),
             (408, String::new(), Unavailable),
             (429, String::new(), RateLimited),
             (429, github("user_weekly_rate_limited", "x"), RateLimited),
-            (429, github("quota_exceeded", "x"), Rejected),
-            (429, r#"{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}"#.into(), Rejected),
-            (429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"","details":{"error_code":"enforced_spend_limit_reached"}}}"#.into(), Rejected),
+            (429, github("quota_exceeded", "x"), NotAllowed),
+            (429, r#"{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}"#.into(), NotAllowed),
+            (429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"","details":{"error_code":"enforced_spend_limit_reached"}}}"#.into(), NotAllowed),
             (500, claude("api_error", "Internal server error"), Unavailable),
             (502, "<html>Bad gateway</html>".into(), Unavailable),
             (529, claude("overloaded_error", "Overloaded"), Unavailable),

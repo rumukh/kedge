@@ -19,6 +19,9 @@ use kedge_core::{
 use kedge_link::files::real_path;
 use kedge_link::{place::SETTINGS, remote::address::Address};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+
+use crate::handover::Wish;
 
 /// A virus scanner or a backup may keep a file busy for a moment.
 const LONGEST_BUSY: Duration = Duration::from_secs(5);
@@ -94,6 +97,11 @@ pub struct Memory {
     /// Whether everything that other programs had was imported once. Since then, hardly anything is
     /// missing in the store.
     pub has_imported: bool,
+    /// The other versions of Kedge that somebody wants, or wanted not long ago.
+    pub wishes: Vec<Wish>,
+    /// What only a newer version knows.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
 }
 
 pub struct Remembered {
@@ -426,6 +434,18 @@ mod tests {
         memory.long_context = Some(true);
         let next = memory.next_model().unwrap();
         assert_eq!((next.model.as_str(), next.long_context), ("claude", None));
+    }
+
+    #[test]
+    fn an_older_version_keeps_what_a_newer_one_has_written() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("host.json");
+        fs::write(&path, r#"{ "has_imported": true, "dreams": [1, 2] }"#).unwrap();
+        let remembered = Remembered::open(folder.path()).unwrap();
+        let changed = remembered.change(|memory| memory.has_imported = false);
+        changed.unwrap();
+        let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["dreams"], serde_json::json!([1, 2]));
     }
 
     #[test]

@@ -321,12 +321,12 @@ pub fn licences_of_ripgrep() -> Result<String, String> {
     let folder = tempfile::tempdir().map_err(|problem| problem.to_string())?;
     unpack_all(&sources, folder.path()).map_err(|problem| format!("{url}: {problem}"))?;
     let targets = ARCHIVES.map(|archive| *archive.targets.last().unwrap_or(&""));
-    let licences = licences(&Source {
+    let licences = licences(&[Source {
         manifest: &folder.path().join(format!("ripgrep-{VERSION}/Cargo.toml")),
         programs: &["ripgrep"],
         features: &["pcre2"],
         targets: &targets,
-    })?;
+    }])?;
     Ok(format!(
         "`rg` is ripgrep {VERSION}, as it was published on https://github.com/BurntSushi/ripgrep. Kedge \
          brings it\nalong, so that agents find it on every computer. This is what it's made of. Some \

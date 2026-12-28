@@ -42,6 +42,7 @@ use kedge_link::{
     files::STYLE,
     pipe::{self, LONGEST_REQUEST, Lines, Moment, Stream, Traffic},
     remote::key::DeviceId,
+    versions::{self, ChangeVersion, DecideChange, WindowWorks},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -524,6 +525,7 @@ impl Client {
 
     fn leave(&mut self) {
         self.host.hub.disconnect(self.id);
+        self.host.handover.left(self.id);
         // Only now, so that nobody shows it a panel after this.
         self.host.extensions.all.hide_all(self.id);
         for session in std::mem::take(&mut self.active_in) {
@@ -790,8 +792,27 @@ impl Client {
                 done(reply);
                 if !params.instance.is_some_and(is_other) {
                     tracing::info!("a client wants the host to end");
+                    host.handover.leave();
                     host.stop.cancel();
                 }
+            }
+            versions::CHANGE_VERSION => {
+                let params: ChangeVersion = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    host.handover.want(&host, &params)
+                });
+            }
+            versions::DECIDE_CHANGE => {
+                let params: DecideChange = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    host.handover.decide(&host, params.id, params.decision)
+                });
+            }
+            versions::WINDOW_WORKS => {
+                let params: WindowWorks = rpc::params(params)?;
+                let handover = &host.handover;
+                handover.window_works(&host, connection, &params.version);
+                done(reply);
             }
             _ => {
                 if !extensions::pass_on(&host, connection, method, params, reply)? {

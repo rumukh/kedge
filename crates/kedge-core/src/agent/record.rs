@@ -280,6 +280,7 @@ pub enum FailureKind {
     Connection,
     InputTooLong,
     Rejected,
+    NotAllowed,
     Protocol,
     /// The replies kept ending too early, mostly because of the output limit.
     OutputLimit,
@@ -299,6 +300,7 @@ impl From<ModelErrorKind> for FailureKind {
             ModelErrorKind::Connection => Self::Connection,
             ModelErrorKind::InputTooLong => Self::InputTooLong,
             ModelErrorKind::Rejected => Self::Rejected,
+            ModelErrorKind::NotAllowed => Self::NotAllowed,
             ModelErrorKind::Protocol => Self::Protocol,
         }
     }

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::task::spawn_blocking;
 
-use crate::{folder::Paths, link::Update};
+use crate::{folder::Paths, link::Update, store::Store};
 
 /// Everything that comes in this time is saved together.
 const SAVE_AFTER: Duration = Duration::from_secs(2);
@@ -112,15 +112,18 @@ fn is_archived(session: &Map<String, Value>) -> bool {
 /// Keeps a [`Memory`] in a file.
 pub struct Notebook {
     path: PathBuf,
+    /// Knows whether the folder belongs to another app at the moment.
+    store: Store,
     memory: Memory,
     due: Option<Instant>,
     saved: Option<Instant>,
 }
 
 impl Notebook {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, store: Store) -> Self {
         Self {
             path,
+            store,
             memory: Memory::default(),
             due: None,
             saved: None,
@@ -154,6 +157,10 @@ impl Notebook {
 
     /// If that doesn't work, only the memory is older.
     pub async fn save(&mut self) {
+        if self.store.is_held() {
+            self.due = Some(Instant::now() + SAVE_AFTER);
+            return;
+        }
         self.due = None;
         self.saved = Some(Instant::now());
         let (path, memory) = (self.path.clone(), self.memory.clone());
@@ -195,7 +202,8 @@ mod tests {
     async fn the_sessions_are_there_the_next_time() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("devices/ab.json");
-        let mut notebook = Notebook::new(path.clone());
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let mut notebook = Notebook::new(path.clone(), store.clone());
         assert_eq!(notebook.open().await, None);
         assert_eq!(notebook.due(), None);
         let about = json!({
@@ -215,20 +223,32 @@ mod tests {
         notebook.save().await;
         assert_eq!(notebook.due(), None);
 
-        let memory = Notebook::new(path.clone()).open().await.unwrap();
+        let memory = Notebook::new(path.clone(), store.clone());
+        let memory = { memory }.open().await.unwrap();
         assert_eq!(memory.trusted, ["/srv/site"]);
         let sessions = memory.sessions();
         let titles: Vec<_> = sessions.iter().map(|it| (&*it.title, it.status)).collect();
         assert_eq!(titles, [("New", 8), ("c", 1)]);
 
+        // Another app has the folder now, and both would write the same file at the same time.
+        store.hold(true);
         fs::write(&path, "{").unwrap();
-        assert_eq!(Notebook::new(path).open().await, None);
+        notebook.save().await;
+        assert_eq!(
+            Notebook::new(path.clone(), store.clone()).open().await,
+            None
+        );
+        assert!(notebook.due().is_some());
+        store.hold(false);
+        notebook.save().await;
+        assert!(Notebook::new(path, store).open().await.is_some());
     }
 
     #[tokio::test]
     async fn only_what_changes_all_the_time_can_wait() {
         let folder = tempfile::tempdir().unwrap();
-        let mut notebook = Notebook::new(folder.path().join("ab.json"));
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let mut notebook = Notebook::new(folder.path().join("ab.json"), store);
         let change = |changes: Value| Update::SessionChanged {
             session: "ahp-session:/a".into(),
             changes: Box::new(serde_json::from_value(changes).unwrap()),

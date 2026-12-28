@@ -98,6 +98,8 @@ pub struct Pane {
     when: Option<When>,
     /// Prompts that the host doesn't have yet.
     outbox: outbox::Outbox,
+    /// See [`Self::set_leaving`].
+    is_leaving: bool,
     waiting: waiting::Waiting,
     models: models::Models,
     /// The model that the user has chosen for a session that doesn't exist yet.
@@ -244,6 +246,7 @@ impl Pane {
             editor,
             when: None,
             outbox: outbox::Outbox::default(),
+            is_leaving: false,
             waiting: waiting::Waiting::new(cx),
             models: models::Models::default(),
             model: None,
@@ -288,9 +291,16 @@ impl Pane {
         self.host(cx).chat(&self.chat)
     }
 
-    /// Where the user was, before the chat is there.
-    pub fn go_to(&mut self, place: Option<Position>) {
-        self.place = place;
+    /// Where the user was. Without a place, it's the end.
+    pub fn go_to(&mut self, place: Option<Position>, cx: &mut Context<Self>) {
+        let Some(transcript) = &self.transcript else {
+            self.place = place;
+            return;
+        };
+        transcript.update(cx, |transcript, cx| match place {
+            Some(place) => transcript.go_to(place, cx),
+            None => transcript.go_to_end(cx),
+        });
     }
 
     /// Where the user is in the chat, or that it's the end. `None` if there's no chat yet.
@@ -578,6 +588,20 @@ impl Pane {
         }
         self.look_for_obstacles(cx);
         cx.notify();
+    }
+
+    /// Whether everything is here, or nothing more is going to come for now.
+    pub fn is_settled(&self, cx: &App) -> bool {
+        let is_away = || !self.host(cx).is_there(Instant::now());
+        let is_here = self.start.is_some() || self.transcript.is_some();
+        is_here || self.trouble.is_some() || is_away()
+    }
+
+    /// Another window is about to show this session, and has everything that's in here. From then
+    /// on, this one doesn't send anything, or the agent could get it twice.
+    pub fn set_leaving(&mut self, is_leaving: bool, cx: &mut Context<Self>) {
+        self.is_leaving = is_leaving;
+        self.outbox_changed(cx);
     }
 
     /// Shows the chat if the host has sent it.
@@ -958,16 +982,20 @@ impl Pane {
     /// Doesn't wait for the disk.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         self.saving = None;
-        if self.is_restoring {
-            return;
-        }
-        let draft = self.editor.read(cx).draft();
-        let line = message::line(draft.prompt());
+        let Some(saved) = self.saved(cx) else { return };
+        let line = message::line(saved.draft.prompt());
         if *self.line != *line {
             self.line = line.into();
             cx.emit(Event::Changed);
             cx.notify();
         }
+        if let Some(store) = cx.try_global::<Store>() {
+            store.save_draft(saved);
+        }
+    }
+
+    /// What the user is writing. `None` while the last draft is still being read.
+    pub fn saved(&self, cx: &App) -> Option<Saved> {
         let start = self.start.as_ref().map(|start| {
             let start = start.read(cx);
             store::Start {
@@ -977,16 +1005,14 @@ impl Pane {
                 model: self.model.clone(),
             }
         });
-        if let Some(store) = cx.try_global::<Store>() {
-            store.save_draft(Saved {
-                session: self.key.clone(),
-                chat: self.chat.clone(),
-                draft,
-                later: self.outbox.later(),
-                outbox: self.outbox.saved(),
-                start,
-            });
-        }
+        (!self.is_restoring).then(|| Saved {
+            session: self.key.clone(),
+            chat: self.chat.clone(),
+            draft: self.editor.read(cx).draft(),
+            later: self.outbox.later(),
+            outbox: self.outbox.saved(),
+            start,
+        })
     }
 
     /// Brings back what the user was writing. Prompts that were on their way are sent again.

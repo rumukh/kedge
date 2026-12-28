@@ -48,7 +48,7 @@ fn results(turn: &Turn) -> Vec<String> {
 }
 
 /// What Kedge or an extension has told the agent in this turn.
-fn notes(turn: &Turn, kind: &NoteExtra) -> Vec<String> {
+pub fn notes(turn: &Turn, kind: &NoteExtra) -> Vec<String> {
     let notes = turn.response_parts.iter().filter_map(|part| match part {
         ResponsePart::SystemNotification(note) => {
             let extra: NoteExtra = extension::from_meta(note.meta.as_ref())?;

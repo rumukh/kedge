@@ -13,22 +13,25 @@ use kedge_link::client::Failure;
 use super::{
     commands,
     devices::DevicesPage,
-    files::show_in_folder,
+    files::{is_choosing, show_in_folder},
     hosts::{Changed, Hosts},
+    icon::Icon,
     list::{List, Unsent, Wanted},
     look::apply,
+    next::Here,
     pane::{self, Pane},
     preferences::Preferences,
     rest,
     system::Painter,
 };
 use crate::{
+    change::{self, Notable},
     folder::Folder,
     host::{self, News},
     key::{HostId, SessionKey},
     link::Link,
     settings::Settings,
-    store::{self, Loaded, Saved, State, Store},
+    store::{self, Late, Loaded, Saved, State, Store},
     work::When,
 };
 
@@ -82,6 +85,10 @@ pub struct Frame {
     renaming: Option<session::Renaming>,
     /// Why nothing gets to the disk.
     not_saved: Option<String>,
+    /// It's taking the place of another window, and nobody sees it yet.
+    is_coming: bool,
+    /// The window of the next version is just taking the place of this one.
+    is_leaving: bool,
     /// What Windows calls this window.
     title: SharedString,
     /// Something above everything else, for measurements.
@@ -152,6 +159,8 @@ impl Frame {
             picker: None,
             renaming: None,
             not_saved: None,
+            is_coming: false,
+            is_leaving: false,
             title: "Kedge".into(),
             overlay: None,
             focus,
@@ -188,6 +197,7 @@ impl Frame {
     }
 
     fn watch_the_disk(cx: &mut Context<Self>) {
+        // Pictures have none.
         let Some(store) = cx.try_global::<Store>() else {
             return;
         };
@@ -220,7 +230,7 @@ impl Frame {
         }
     }
 
-    fn paint_soon(&self) {
+    pub fn paint_soon(&self) {
         rest::wake();
         if let Some(painter) = &self.painter {
             painter.paint_soon();
@@ -243,7 +253,17 @@ impl Frame {
                 self.look_again_later(cx);
                 cx.notify();
             }
-            News::About | News::Device => cx.notify(),
+            News::About => {
+                self.tell_versions(window, cx);
+                let mut hosts = self.hosts.read(cx).iter();
+                let is_waiting = hosts.any(|host| host.waiting.is_some());
+                drop(hosts);
+                if is_waiting {
+                    self.look_again_later(cx);
+                }
+                cx.notify();
+            }
+            News::Device => cx.notify(),
             News::List => {
                 self.mark_seen(window, cx);
                 self.start_first(window, cx);
@@ -514,7 +534,7 @@ impl Frame {
                 Some(start) => Pane::start(hosts, key, start.folder, window, cx),
                 None => Pane::open(hosts, key, chat, window, cx),
             };
-            pane.go_to(place);
+            pane.go_to(place, cx);
             pane
         });
         self.follow(&pane, window, cx);
@@ -527,8 +547,15 @@ impl Frame {
 
     fn take_draft(&mut self, key: &SessionKey, chat: &Uri) -> Option<Saved> {
         let mut drafts = self.drafts.iter();
-        let found = drafts.position(|saved| saved.session == *key && saved.chat == *chat)?;
+        let found = drafts.position(|saved| saved.belongs_to(key, chat))?;
         Some(self.drafts.swap_remove(found))
+    }
+
+    fn known_pane(&self, key: &SessionKey, chat: &str, cx: &App) -> Option<&Entity<Pane>> {
+        self.panes.iter().find(|pane| {
+            let pane = pane.read(cx);
+            pane.key == *key && pane.chat == chat
+        })
     }
 
     /// Both end with the pane.
@@ -640,15 +667,37 @@ impl Frame {
 
 /// What survives the end of the app.
 impl Frame {
-    /// Shows everything as it was before.
-    pub fn restore(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        self.state = loaded.state;
-        let list = self.state.list.clone();
+    /// Shows everything as it was before, but not yet what the user was writing. This can happen
+    /// again when there's something newer.
+    pub fn prepare(&mut self, loaded: &Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_coming = true;
+        self.take_state(loaded.state.clone(), cx);
+        if let Some((key, chat)) = loaded.shown() {
+            let place = self.state.place_in(&key, &chat);
+            if let Some(pane) = self.known_pane(&key, &chat, cx).cloned() {
+                pane.update(cx, |pane, cx| pane.go_to(place, cx));
+            }
+            self.open_chat(key, chat, window, cx);
+        }
+    }
+
+    fn take_state(&mut self, state: State, cx: &mut Context<Self>) {
+        let list = state.list.clone();
+        self.state = state;
         self.list.update(cx, |it, _| {
             it.wish.by = list.by;
             it.wish.closed = list.closed.into_iter().collect();
         });
+    }
+
+    /// Shows everything as it was before.
+    pub fn restore(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_state(loaded.state, cx);
         for saved in loaded.drafts {
+            if let Some(pane) = self.known_pane(&saved.session, &saved.chat, cx).cloned() {
+                pane.update(cx, |pane, cx| pane.restore(saved, cx));
+                continue;
+            }
             // A session that doesn't exist yet is only here, and prompts have to go out.
             let has_prompts = !saved.draft.sent().is_empty() || !saved.outbox.is_empty();
             let is_urgent = saved.start.is_some() || has_prompts;
@@ -683,6 +732,9 @@ impl Frame {
             }
         }
         self.tell_unsent(cx);
+        self.is_coming = false;
+        // The window may just be opening, and can't show anything above the rest yet.
+        cx.defer_in(window, |this, window, cx| this.tell_versions(window, cx));
     }
 
     fn save_soon(&mut self, cx: &mut Context<Self>) {
@@ -722,6 +774,10 @@ impl Frame {
     /// Saves everything, and says whether the window can go. If nothing gets to the disk, that's
     /// for the user to decide.
     pub fn is_ready_to_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // It only takes a moment, and nothing could be saved in it.
+        if self.is_leaving {
+            return false;
+        }
         self.save_all(cx);
         let Some(problem) = self.not_saved.clone() else {
             return true;
@@ -744,6 +800,91 @@ impl Frame {
                 })
         });
         false
+    }
+}
+
+/// The change to the window of another version, see [`next`](super::next).
+impl Frame {
+    /// Whether the session on the screen is there, or nothing more is going to come.
+    pub fn is_settled(&self, cx: &App) -> bool {
+        match self.pane() {
+            Some(pane) => pane.read(cx).is_settled(cx),
+            None => self.hosts.read(cx).here().sessions.is_complete,
+        }
+    }
+
+    /// Whether something would be lost if the window changed now: an image that's still loading, what
+    /// the user is just choosing, or how it goes with another device that has just got the code.
+    pub fn is_busy(&self, cx: &App) -> bool {
+        let mut panes = self.panes.iter();
+        is_choosing(cx)
+            || self.hosts.read(cx).is_pairing()
+            || panes.any(|pane| pane.read(cx).editor.read(cx).is_busy())
+    }
+
+    /// Whether the user is in the middle of something that the next window wouldn't know about.
+    pub fn is_in_use(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.is_dragging
+            || self.picker.is_some()
+            || self.renaming.is_some()
+            || window.has_active_dialog(cx)
+    }
+
+    /// What the user is doing right now. From here on, the next window goes on with it, and this one
+    /// sends nothing more. [`Self::set_leaving`] takes that back.
+    pub fn hand_over(&mut self, cx: &mut Context<Self>) -> Late {
+        for pane in &self.panes {
+            pane.update(cx, |pane, cx| pane.set_leaving(true, cx));
+        }
+        let panes = self.panes.iter();
+        let shown = self.pane().map(|pane| pane.read(cx));
+        Late {
+            drafts: panes.filter_map(|pane| pane.read(cx).saved(cx)).collect(),
+            shown: shown.map(|pane| (pane.key.clone(), pane.chat.clone())),
+        }
+    }
+
+    /// A new version is there, or it hasn't worked.
+    fn tell_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_coming || self.is_leaving {
+            return;
+        }
+        let hosts = self.hosts.clone();
+        let Some(about) = &hosts.read(cx).here().about else {
+            return;
+        };
+        // Elsewhere, no other window comes and says it.
+        let own = cx.try_global::<Here>().filter(|_| cfg!(windows));
+        let own = own.map(|here| here.versioned.own.name.clone());
+        let before = self.state.heard.clone();
+        let news = change::news(about, own.as_deref(), &mut self.state.heard);
+        if self.state.heard != before {
+            self.save_soon(cx);
+        }
+        for notable in news {
+            let notification = match notable {
+                Notable::New(about) => Notification::new()
+                    .icon(Icon::Anchor.in_button())
+                    .title("Kedge has changed")
+                    .message(about),
+                Notable::Failed(problem) => Notification::error(problem)
+                    .title("The other version doesn't work")
+                    .autohide(false),
+            };
+            window.push_notification(notification, cx);
+        }
+    }
+
+    /// Until this is over, the window doesn't close.
+    pub fn set_leaving(&mut self, is_leaving: bool, cx: &mut Context<Self>) {
+        self.is_leaving = is_leaving;
+        // Whoever doesn't want the title gives it up with Escape.
+        self.end_renaming(true, cx);
+        if !is_leaving {
+            for pane in &self.panes {
+                pane.update(cx, |pane, cx| pane.set_leaving(false, cx));
+            }
+        }
     }
 }
 

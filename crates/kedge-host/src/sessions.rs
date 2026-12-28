@@ -18,6 +18,7 @@ use kedge_core::id::{PromptId, SessionId};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    handover::Business,
     host::Host,
     names::{self, Channel},
     session::{Actor, Job},
@@ -149,6 +150,8 @@ struct Thread {
     pulse: Arc<Pulse>,
     /// More current than what's in the store's list.
     summary: Option<SessionSummary>,
+    /// Only current while somebody waits for all sessions to come to rest.
+    business: Business,
 }
 
 impl Sessions {
@@ -207,6 +210,29 @@ impl Sessions {
             self.left.notify_all();
         }
         has_all
+    }
+
+    /// What this session is doing, see [`Handover::round`](crate::handover::Handover::round).
+    pub fn note(&self, id: SessionId, business: Business) {
+        if let Some(thread) = self.lock().threads.get_mut(&id) {
+            thread.business = business;
+        }
+    }
+
+    pub fn business(&self) -> Vec<Business> {
+        let inner = self.lock();
+        let threads = inner.threads.values().map(|thread| {
+            let sent = thread.inbox.sent.load(Ordering::SeqCst);
+            let has_all = sent == thread.pulse.received.load(Ordering::SeqCst);
+            // It could start something with the next job, for example a call that was just approved.
+            let is_busy = !has_all || thread.pulse.busy_for().is_some();
+            let business = thread.business.clone();
+            Business {
+                is_waiting: business.is_waiting || is_busy,
+                ..business
+            }
+        });
+        threads.collect()
     }
 
     /// Waits until all threads have left. Returns false if it took too long.
@@ -309,6 +335,7 @@ fn start(host: &Arc<Host>, id: SessionId) -> Thread {
         inbox: inbox.clone(),
         pulse: pulse.clone(),
         summary: None,
+        business: Business::default(),
     };
     let host = host.clone();
     let run = move || {

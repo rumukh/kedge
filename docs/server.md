@@ -6,23 +6,34 @@ Do all of this as the user whose projects the agents should work on, not as root
 
 ## Install it
 
-There are no packages yet, so the server builds Kedge itself. That needs about 5 GB of disk space and 3 GB of memory, and takes a quarter of an hour with four cores. On Debian and Ubuntu:
+```sh
+curl -fsSLO https://github.com/rumukh/kedge/releases/latest/download/kedge-linux-x86_64.tar.gz
+tar -xzf kedge-linux-x86_64.tar.gz
+./kedge-linux-x86_64/kedge install
+rm -r kedge-linux-x86_64 kedge-linux-x86_64.tar.gz
+```
+
+Kedge is now in `~/.local/share/kedge`, and `kedge` in `~/.local/bin`. Log in again if `kedge --version` isn't found: many systems only look into that folder if it exists at the login.
+
+This works on x86-64 with glibc 2.28 or later. Debian 10, Ubuntu 20.04 and Red Hat Enterprise Linux 8 have that, and everything after them. For other systems, build it:
+
+### From the code
+
+This needs about 5 GB of disk space and 3 GB of memory, and takes a quarter of an hour with four cores. On Debian and Ubuntu:
 
 ```sh
-sudo apt update && sudo apt install -y build-essential curl git ripgrep
+sudo apt update && sudo apt install -y build-essential curl git
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . ~/.cargo/env
 
 git clone https://github.com/rumukh/kedge ~/kedge
 cd ~/kedge
-cargo build --release --locked -p kedge-cli -p kedge-host -p kedge-engine
-(cd crates/kedge-builder && cargo build --release --locked)
+cargo run --profile handover --locked -p kedge-cli -- handover
 mkdir -p ~/.local/bin
-install target/release/kedge target/release/kedge-host target/release/kedge-engine \
-  crates/kedge-builder/target/release/kedge-builder ~/.local/bin/
+ln -sf ~/.local/share/kedge/bin/kedge ~/.local/bin/kedge
 ```
 
-Log in again if `kedge --version` isn't found: many systems only look into `~/.local/bin` if it exists at the login. Building doesn't need `ripgrep`, but agents like to search with it.
+This builds everything and makes the first version of Kedge from it, in the same places as above.
 
 ## Set it up
 
@@ -90,39 +101,29 @@ That's all if the device could only watch, or if nobody else can have used it, f
 | | |
 |---|---|
 | `kedge service` | Whether the service runs, and whether it starts with the computer |
+| `kedge versions` | Which version of Kedge runs, and which others there are |
+| `kedge versions back` | Goes back to the last version, even if the new one doesn't start |
 | `journalctl --user -u kedge-host.service` | What systemd says about it |
 | `~/.local/share/kedge/logs/host.log` | What the host does |
+| `~/.local/share/kedge/logs/supervisor.log` | How Kedge changes to other versions, and why it goes back |
 | `kedge devices` on the PC | Why a device can't be reached |
 | `kedge stop-host` on the server | Starts the host again, for example after you've changed `.profile` or `settings.json` |
 
 ## Update it
 
 ```sh
-cd ~/kedge && git pull
-cargo build --release --locked -p kedge-cli -p kedge-host -p kedge-engine
-(cd crates/kedge-builder && cargo build --release --locked)
-install target/release/kedge target/release/kedge-host target/release/kedge-engine \
-  crates/kedge-builder/target/release/kedge-builder ~/.local/bin/
-kedge stop-host
+kedge update                                   # to the latest release
+cd ~/kedge && git pull && kedge handover       # or from the code
 ```
 
-The service starts the new version at once. Running commands of agents are stopped before that, and the agents go on.
+Kedge tries the new version, and then changes to it. Commands of agents have a minute to come to their end before that. If they need longer, Kedge asks you about them. The agents go on in the new version. If something is wrong with it, the last one comes back by itself.
 
 ## Remove it
 
 1. On the PC: `kedge devices forget server`.
-2. On the server:
-
-   ```sh
-   kedge sign-out
-   kedge service remove
-   kedge stop-host
-   rm ~/.local/bin/kedge ~/.local/bin/kedge-host ~/.local/bin/kedge-engine ~/.local/bin/kedge-builder
-   rm -r ~/.local/share/kedge      # all sessions, keys and settings
-   rm -r ~/kedge
-   ```
+2. On the server: `kedge uninstall --with-data`. This ends all agents and deletes everything: all versions, sessions, keys and settings, the service and Kedge's own sign-in. Without `--with-data`, everything stays that you'd miss if you installed Kedge again. If you've built it yourself, delete `~/kedge`, too.
 
 3. If nothing else of your user should run while you aren't logged in: `sudo loginctl disable-linger $USER`.
 4. If you've let it through the firewall: `sudo ufw delete allow from 192.168.0.0/16 to any port 7373 proto tcp`.
 5. If you've signed in with `kedge sign-in`: GitHub accepts the token until you revoke it in [your settings](https://github.com/settings/applications), under "GitHub Copilot CLI".
-6. If you only needed Rust and ripgrep for this: `rustup self uninstall` and `sudo apt remove ripgrep`.
+6. If you only needed Rust for this: `rustup self uninstall`.

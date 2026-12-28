@@ -9,7 +9,8 @@ pub mod script;
 pub mod tools;
 
 use std::{
-    env,
+    env, fs, io,
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -28,6 +29,76 @@ pub const COPILOT: &str = "KEDGE_TEST_COPILOT";
 
 /// After how many milliseconds the host closes a session that nobody needs.
 pub const LINGER: &str = "KEDGE_TEST_LINGER";
+
+/// How many milliseconds commands get before Kedge changes to another version.
+pub const PATIENCE: &str = "KEDGE_TEST_PATIENCE";
+
+/// A file next to a host that says what's wrong with its version, see [`Flavour`].
+pub const FLAVOUR: &str = "flavour.txt";
+
+/// What a version of Kedge is like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavour {
+    Good,
+    /// It finds out by itself that it doesn't work.
+    FailsItsCheck,
+    /// It opens the sessions and crashes.
+    CrashesAtTheStart,
+    /// It never gets that far.
+    HangsAtTheStart,
+    /// It works for a moment, and then it crashes again and again.
+    CrashesLater,
+    /// No model understands it.
+    CantTalkToModels,
+    /// Its host is fine, but its window finds out by itself that it isn't.
+    WindowFailsItsCheck,
+    /// Its window never comes.
+    WindowCrashesAtTheStart,
+    /// The same, and it thinks that all is well.
+    WindowNeverComes,
+    /// Its window comes and is gone after a moment.
+    WindowCrashesLater,
+    /// Its window comes and does nothing after a moment.
+    WindowHangs,
+}
+
+const FLAVOURS: [(Flavour, &str); 11] = [
+    (Flavour::Good, "good"),
+    (Flavour::FailsItsCheck, "fails its check"),
+    (Flavour::CrashesAtTheStart, "crashes at the start"),
+    (Flavour::HangsAtTheStart, "hangs at the start"),
+    (Flavour::CrashesLater, "crashes later"),
+    (Flavour::CantTalkToModels, "can't talk to models"),
+    (Flavour::WindowFailsItsCheck, "window fails its check"),
+    (
+        Flavour::WindowCrashesAtTheStart,
+        "window crashes at the start",
+    ),
+    (Flavour::WindowNeverComes, "window never comes"),
+    (Flavour::WindowCrashesLater, "window crashes later"),
+    (Flavour::WindowHangs, "window hangs"),
+];
+
+impl Flavour {
+    pub fn write(self, folder: &Path) -> io::Result<()> {
+        let mut all = FLAVOURS.iter();
+        let (_, words) = all.find(|(flavour, _)| *flavour == self).unwrap();
+        fs::write(folder.join(FLAVOUR), words)
+    }
+
+    /// The one of this program.
+    pub fn own() -> Self {
+        let own = env::current_exe().map(|own| own.with_file_name(FLAVOUR));
+        let words = own.and_then(fs::read_to_string).unwrap_or_default();
+        let mut all = FLAVOURS.iter();
+        let own = all.find(|(_, it)| *it == words);
+        own.map_or(Self::Good, |(flavour, _)| *flavour)
+    }
+}
+
+/// How long a new version of the test supervisor has to prove itself, in milliseconds. Without it,
+/// that isn't long, because some tests have nothing that could prove it.
+pub const PROOF: &str = "KEDGE_TEST_PROOF";
 
 /// A folder in which every client writes down what it does, for tests that wait for it in vain.
 pub const CLIENT_LOGS: &str = "KEDGE_TEST_CLIENT_LOGS";

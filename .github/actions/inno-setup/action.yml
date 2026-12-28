@@ -1,0 +1,24 @@
+name: Inno Setup
+description: Gets the program that makes the installer for Windows. Always the same one, whatever the machine has.
+outputs:
+  program:
+    description: Where its compiler is.
+    value: ${{ steps.get.outputs.program }}
+runs:
+  using: composite
+  steps:
+    - id: get
+      shell: pwsh
+      env:
+        VERSION: 6.7.4
+        SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $tag = 'is-' + $env:VERSION.Replace('.', '_')
+        $setup = "$env:RUNNER_TEMP\innosetup.exe"
+        Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$env:VERSION.exe" -OutFile $setup
+        if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:SHA256) { throw 'It isn''t the right file.' }
+        $folder = "$env:RUNNER_TEMP\inno-setup"
+        Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/PORTABLE=1', '/CURRENTUSER', "/DIR=$folder" -Wait
+        "program=$folder\ISCC.exe" >> $env:GITHUB_OUTPUT
+        & "$folder\ISCC.exe" /? | Select-Object -First 1

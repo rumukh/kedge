@@ -14,6 +14,10 @@
 //! says that nobody minds, such as in CI.
 
 #[allow(dead_code)]
+#[path = "all/changes.rs"]
+mod changes;
+#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../../kedge-import/tests/import/copilot.rs"]
 mod copilot;
 #[cfg(windows)]
@@ -46,6 +50,9 @@ mod screen;
 mod speed;
 #[path = "desktop/tests.rs"]
 mod tests;
+#[cfg(windows)]
+#[path = "desktop/versions.rs"]
+mod versions;
 #[cfg(not(target_os = "macos"))]
 #[path = "desktop/wander.rs"]
 mod wander;

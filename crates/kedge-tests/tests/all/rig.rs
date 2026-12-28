@@ -30,15 +30,20 @@ use ahp_types::{
 };
 use kedge_host::Programs;
 use kedge_link::{
-    AGENT_MARK,
+    AGENT_MARK, SESSION_MARK,
     client::{Client, Event, Failure, Options, Patience, Target},
     extension::{self, Dispatched, SessionExtra},
     mirror::Mirror,
     pipe,
     place::Place,
 };
+use kedge_supervisor::{
+    platform,
+    state::{State, Version},
+    version::{Manifest, Versions, program},
+};
 use kedge_tests::{
-    CLIENT_LOGS, COPILOT,
+    CLIENT_LOGS, COPILOT, Flavour, PROOF,
     hosts::{self, Hosts},
     ledger,
     script::Request,
@@ -56,13 +61,21 @@ use crate::programs;
 
 pub const CLI: &str = env!("CARGO_BIN_EXE_kedge-test-cli");
 pub const HOST: &str = env!("CARGO_BIN_EXE_kedge-test-host");
+pub const LAUNCHER: &str = env!("CARGO_BIN_EXE_kedge-test-launcher");
 pub const PROBE: &str = env!("CARGO_BIN_EXE_kedge-test-probe");
+pub const SUPERVISOR: &str = env!("CARGO_BIN_EXE_kedge-test-supervisor");
 
 /// Nothing in these tests takes this long, unless something is broken or the computer is busy.
 pub const PATIENCE: Duration = Duration::from_secs(180);
 
 pub struct Rig {
     pub place: Place,
+    /// Hosts have a supervisor, and there are several versions of everything.
+    is_supervised: bool,
+    /// The host of versions.
+    pub host_program: &'static str,
+    /// The desktop app for versions, if they have one.
+    pub desktop: Option<&'static str>,
     /// The folder of GitHub Copilot's own programs, if there are any.
     copilot: Option<PathBuf>,
     /// For hosts that can build and run extensions.
@@ -88,6 +101,9 @@ impl Rig {
         fs::create_dir(&client_logs).unwrap();
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),
+            is_supervised: false,
+            host_program: HOST,
+            desktop: None,
             copilot: None,
             programs: None,
             host: Mutex::new(None),
@@ -95,6 +111,73 @@ impl Rig {
             client_logs,
             folder,
         }
+    }
+
+    /// With a supervisor for hosts, and a version called "first". `kedge` starts both when it needs
+    /// them.
+    pub fn supervised() -> Self {
+        Self::supervised_with(None)
+    }
+
+    pub fn supervised_with(desktop: Option<&'static str>) -> Self {
+        let mut rig = Self::without_versions();
+        rig.desktop = desktop;
+        rig.add_version("first", Flavour::Good);
+        rig
+    }
+
+    /// With a supervisor, but without any version yet.
+    pub fn without_versions() -> Self {
+        let mut rig = Self::new();
+        rig.is_supervised = true;
+        rig
+    }
+
+    pub fn versions(&self) -> Versions {
+        Versions::of(&self.place.folder)
+    }
+
+    /// Adds another version of the same programs.
+    pub fn add_version(&self, name: &str, flavour: Flavour) -> Version {
+        let version = Version::named(name);
+        let folder = self.versions().folder(&version);
+        fs::create_dir_all(&folder).unwrap();
+        let mut manifest = Manifest {
+            name: name.into(),
+            about: Some(format!("What's new in {name}")),
+            ..Manifest::default()
+        };
+        let desktop = self.desktop.map(|desktop| (program::DESKTOP, desktop));
+        let programs = [
+            (program::CLI, CLI),
+            (program::HOST, self.host_program),
+            (program::SUPERVISOR, SUPERVISOR),
+        ];
+        for (program, from) in programs.into_iter().chain(desktop) {
+            let to = program::path(&folder, program);
+            // They're large, and usually on the same disk.
+            fs::hard_link(from, &to)
+                .or_else(|_| fs::copy(from, &to).map(drop))
+                .unwrap();
+            manifest
+                .files
+                .insert(program::file_name(program), hash_of(from));
+        }
+        // For hosts that don't get the variables of this test, such as in a service.
+        let probe = program::path(&folder, "kedge-test-probe");
+        fs::hard_link(PROBE, &probe)
+            .or_else(|_| fs::copy(PROBE, &probe).map(drop))
+            .unwrap();
+        flavour.write(&folder).unwrap();
+        let text = serde_json::to_vec(&manifest).unwrap();
+        fs::write(folder.join("version.json"), text).unwrap();
+        version
+    }
+
+    /// What the supervisor has written down.
+    pub fn state(&self) -> State {
+        let state = kedge_supervisor::state::read(&self.versions().state()).unwrap();
+        state.unwrap_or_default()
     }
 
     /// On a computer with GitHub Copilot, which has its folder here. Without a host yet.
@@ -140,11 +223,17 @@ impl Rig {
         let mut variables = vec![
             ("KEDGE_FOLDER", self.place.folder.as_os_str()),
             ("KEDGE_PIPE", self.place.pipe.as_os_str()),
-            ("KEDGE_HOST", HOST.as_ref()),
             ("KEDGE_TEST_PROBE", PROBE.as_ref()),
             ("KEDGE_LOG", "debug".as_ref()),
             (CLIENT_LOGS, self.client_logs.as_os_str()),
         ];
+        if !self.is_supervised {
+            variables.push(("KEDGE_HOST", HOST.as_ref()));
+        }
+        if self.desktop.is_some() {
+            // On a busy computer, a window can take this long to say whether it works.
+            variables.push((PROOF, "300000".as_ref()));
+        }
         let copilot = self.copilot.iter();
         variables.extend(copilot.map(|home| (COPILOT, home.as_os_str())));
         if let Some(Programs { engine, builder }) = &self.programs {
@@ -154,11 +243,13 @@ impl Rig {
         variables
     }
 
-    fn command_for(&self, program: &str) -> Command {
+    pub fn command_for(&self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         command.envs(self.environment()).stdin(Stdio::null());
         // An agent of Kedge may run these tests.
-        command.env_remove(AGENT_MARK);
+        command.env_remove(AGENT_MARK).env_remove(SESSION_MARK);
+        // These programs belong to the test, and Cargo doesn't start them.
+        command.env_remove("CARGO_MANIFEST_DIR");
         hide_window(&mut command);
         command
     }
@@ -166,15 +257,25 @@ impl Rig {
     /// `kedge` with these arguments, in the folder of the project. If it needs a host, it starts
     /// one by itself.
     pub fn kedge(&self, arguments: &[&str]) -> Command {
-        let mut command = self.command_for(CLI);
+        let mut command = match self.is_supervised {
+            true => {
+                let version = self.state().current;
+                let version = version.unwrap_or_else(|| Version::named("first"));
+                self.command_for(self.versions().program(&version, program::CLI))
+            }
+            false => self.command_for(CLI),
+        };
         command.args(arguments).current_dir(self.project());
         command
     }
 
-    /// The program that starts hosts for as long as it runs.
+    /// The program that systemd starts.
     #[cfg(unix)]
     pub fn service(&self) -> Command {
-        let mut command = self.command_for(HOST);
+        let version = self.state().current;
+        let version = version.unwrap_or_else(|| Version::named("first"));
+        let program = self.versions().program(&version, program::SUPERVISOR);
+        let mut command = self.command_for(program);
         command.arg("--service");
         command
     }
@@ -182,7 +283,62 @@ impl Rig {
     /// Kills all hosts that clients have started. Returns how many there were.
     pub fn kill_started_hosts(&self) -> usize {
         let mut hosts = self.started.lock().unwrap_or_else(PoisonError::into_inner);
-        hosts.kill_all(&self.place.folder, Path::new(HOST))
+        let program = match self.is_supervised {
+            true => program::file_name(program::HOST).into(),
+            false => PathBuf::from(HOST),
+        };
+        hosts.kill_all(&self.place.folder, &program)
+    }
+
+    /// Kills the supervisor. Returns whether there was one.
+    pub fn kill_supervisor(&self) -> bool {
+        let process = self.state().process;
+        let process = process.filter(platform::lives);
+        process.iter().for_each(platform::kill);
+        process.is_some()
+    }
+
+    /// Whether a host or a supervisor is there.
+    pub fn is_running(&self) -> bool {
+        self.place.has_service() || !self.place.wait_until_unused(Duration::ZERO).unwrap()
+    }
+
+    /// Ends the supervisor and its hosts. If something is wrong, whoever is still there starts what's
+    /// missing, so all of it has to go at the same time.
+    fn end_supervised(&self) {
+        let place = self.place.clone();
+        // Tests have a runtime of their own, and nobody may wait in there.
+        let ask = thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let stop = kedge_supervisor::message::ToSupervisor::Stop;
+            let patience = Duration::from_secs(5);
+            runtime.block_on(kedge_supervisor::client::ask(&place.pipe, &stop, patience))
+        });
+        let start = Instant::now();
+        if ask.join().unwrap().is_ok() {
+            while self.is_running() && start.elapsed() < Duration::from_secs(20) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let mut last = Instant::now();
+        while self.is_running() || last.elapsed() < Duration::from_millis(500) {
+            if self.is_running() {
+                last = Instant::now();
+            }
+            let state = self.state();
+            let hosts = state.active.iter().chain(&state.candidate);
+            let processes = hosts.filter_map(|host| host.process).chain(state.process);
+            processes.for_each(|process| platform::kill(&process));
+            self.kill_started_hosts();
+            if start.elapsed() > Duration::from_secs(40) {
+                println!(
+                    "something is still running in {}",
+                    self.place.folder.display()
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn start_host(&self) {
@@ -322,6 +478,9 @@ impl Drop for Rig {
             let _ = host.kill();
             let _ = host.wait();
         }
+        if self.is_supervised {
+            self.end_supervised();
+        }
         self.kill_started_hosts();
         // For whoever wants to know what a test has done.
         if let Some(folder) = env::var_os("KEDGE_KEEP_LOGS") {
@@ -341,8 +500,20 @@ impl Drop for Rig {
             let lines: Vec<&str> = log.lines().collect();
             let last = &lines[lines.len().saturating_sub(40)..];
             println!("----- the end of the host's log -----\n{}", last.join("\n"));
+            let log = self.place.logs().join("supervisor.log");
+            if let Ok(log) = fs::read_to_string(log) {
+                println!("----- the supervisor's log -----\n{log}");
+            }
         }
     }
+}
+
+/// It takes a moment for large programs, and they're always the same.
+fn hash_of(program: &'static str) -> String {
+    static KNOWN: Mutex<BTreeMap<&str, String>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let hash = || kedge_supervisor::version::hash(Path::new(program)).unwrap();
+    known.entry(program).or_insert_with(hash).clone()
 }
 
 pub fn options(to: Target) -> Options {

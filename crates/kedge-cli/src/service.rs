@@ -3,6 +3,8 @@
 //! It's a service of the user, not of the system: it has the same rights as the user's shell, and
 //! nobody needs to be root for it. systemd only keeps the services of users who aren't logged in if
 //! they're allowed to linger.
+//!
+//! What the service does is in `kedge_supervisor::run::service`.
 
 use std::{
     env, fs,
@@ -12,12 +14,13 @@ use std::{
 };
 
 use kedge_link::place::Place;
+use kedge_supervisor::{run::own_folder, start::lasting, version::program};
 use serde_json::json;
 use tokio::{process::Command, time::sleep};
 
 use crate::{
     args::ServiceChange,
-    link::{Link, Result, host_program},
+    link::{Link, Result},
     once::{line, print_json},
     screen::note,
     work::only_for_users,
@@ -41,8 +44,9 @@ pub async fn run(change: Option<ServiceChange>, json: bool) -> Result<()> {
 
 async fn install(json: bool) -> Result<()> {
     only_for_users()?;
-    let program = host_program()?;
-    if !program.is_absolute() || !program.is_file() {
+    let own = own_folder().map_err(|error| error.to_string())?;
+    let program = lasting(&place()?, &own, program::SUPERVISOR);
+    if !program.is_file() {
         return Err(format!("There's no {}.", program.display()));
     }
     // With another folder, the service needs to know it. The usual one can move with the user.
@@ -91,8 +95,8 @@ async fn install(json: bool) -> Result<()> {
     }
     if was_running {
         note(
-            "A host was running already. The service takes over when that one ends, and \
-             `kedge stop-host` ends it.",
+            "A host was running already, and it goes on. `kedge stop-host` starts a new one, which \
+             then knows what your shell knows.",
         );
     }
     note("`kedge pair` lets another device work with the sessions here.");
@@ -105,9 +109,7 @@ async fn remove(json: bool) -> Result<()> {
     if !file.exists() {
         return Err("The host isn't a service.".into());
     }
-    systemctl(&["disable", "--now", UNIT]).await?;
-    fs::remove_file(&file).map_err(|error| format!("Can't delete {}: {error}.", file.display()))?;
-    systemctl(&["daemon-reload"]).await?;
+    remove_unit(&file).await?;
     match json {
         true => print_json(&json!({ "removed": file })),
         false => {
@@ -116,6 +118,33 @@ async fn remove(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// If there's a service for this folder, it goes. That's a part of removing everything.
+pub async fn remove_from(place: &Place) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let file = unit_file()?;
+    let unit = fs::read_to_string(&file).unwrap_or_default();
+    match starts_from(&unit, &place.folder) {
+        true => remove_unit(&file).await,
+        false => Ok(()),
+    }
+}
+
+/// Whether the program of this service is in the folder.
+fn starts_from(unit: &str, folder: &Path) -> bool {
+    // Up to the last slash.
+    let start = start_line(&folder.join(""));
+    let start = start.trim_end_matches('"');
+    unit.lines().any(|line| line.starts_with(start))
+}
+
+async fn remove_unit(file: &Path) -> Result<()> {
+    systemctl(&["disable", "--now", UNIT]).await?;
+    fs::remove_file(file).map_err(|error| format!("Can't delete {}: {error}.", file.display()))?;
+    systemctl(&["daemon-reload"]).await.map(drop)
 }
 
 async fn status(json: bool) -> Result<()> {
@@ -168,21 +197,18 @@ fn unit_file() -> Result<PathBuf> {
 
 /// The description of the service for systemd.
 ///
-/// - It starts again whatever happens, and as often as necessary. The host has its own way to wait
-///   longer if it always crashes.
-/// - `mixed` asks only the host to end. It stops the commands of its agents by itself.
-/// - If the computer runs out of memory because of a command, that one has to go and not the host.
+/// - It starts again whatever happens, and as often as necessary. The supervisor has its own way to
+///   wait longer if a host always crashes.
+/// - Only the supervisor is in the service. It makes a scope for each host. So if the supervisor
+///   crashes, the host and the commands of its agents go on, and the next one finds them.
+/// - `mixed` asks only the supervisor to end, which then ends all others by itself.
 fn unit(program: &Path, variables: &[(&str, String)]) -> String {
-    let quoted = |text: &str| {
-        let text = text.replace('\\', r"\\").replace('"', "\\\"");
-        format!("\"{}\"", text.replace('%', "%%"))
-    };
     let variables = variables.iter();
     let variables = variables.map(|(name, value)| {
         let setting = quoted(&format!("{name}={value}"));
         format!("Environment={setting}\n")
     });
-    let program = quoted(&program.to_string_lossy()).replace('$', "$$");
+    let start = start_line(program);
     format!(
         "# `kedge service install` has made this, and `kedge service remove` deletes it.\n\
          [Unit]\n\
@@ -190,18 +216,30 @@ fn unit(program: &Path, variables: &[(&str, String)]) -> String {
          StartLimitIntervalSec=0\n\
          \n\
          [Service]\n\
-         ExecStart={program} --service\n\
+         Type=notify\n\
+         {start} --service\n\
          {}\
          Restart=always\n\
          RestartSec=1\n\
          KillMode=mixed\n\
          TimeoutStopSec=60\n\
-         OOMPolicy=continue\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
         variables.collect::<String>()
     )
+}
+
+/// How a unit says which program to start.
+fn start_line(program: &Path) -> String {
+    let program = quoted(&program.to_string_lossy()).replace('$', "$$");
+    format!("ExecStart={program}")
+}
+
+/// The way in which systemd reads any text as it is.
+fn quoted(text: &str) -> String {
+    let text = text.replace('\\', r"\\").replace('"', "\\\"");
+    format!("\"{}\"", text.replace('%', "%%"))
 }
 
 /// Runs a program of systemd as the user would.
@@ -270,10 +308,23 @@ mod tests {
     #[test]
     fn systemd_reads_every_path_as_it_is() {
         let folder = ("KEDGE_FOLDER", "/data/50% \"x\"".to_owned());
-        let unit = unit(Path::new("/home/a b/$x/kedge-host"), &[folder]);
+        let unit = unit(Path::new("/home/a b/$x/kedge-supervisor"), &[folder]);
         let has = |line: &str| assert!(unit.lines().any(|it| it == line), "{line} in {unit}");
-        has(r#"ExecStart="/home/a b/$$x/kedge-host" --service"#);
+        has(r#"ExecStart="/home/a b/$$x/kedge-supervisor" --service"#);
         has(r#"Environment="KEDGE_FOLDER=/data/50%% \"x\"""#);
         has("Restart=always");
+    }
+
+    /// There can be several Kedges, but only one service. It stays if another one goes.
+    #[test]
+    fn a_service_belongs_to_one_folder() {
+        for folder in ["/home/me/.local/share/kedge", "/data/50% \"$x\""] {
+            let folder = Path::new(folder);
+            let of = |folder: &Path| unit(&folder.join("bin/kedge-supervisor"), &[]);
+            assert!(starts_from(&of(folder), folder), "{}", of(folder));
+            let other = PathBuf::from(format!("{}-work", folder.display()));
+            assert!(!starts_from(&of(folder), &other));
+            assert!(!starts_from(&of(&other), folder), "{}", of(&other));
+        }
     }
 }

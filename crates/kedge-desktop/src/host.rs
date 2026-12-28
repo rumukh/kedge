@@ -95,6 +95,8 @@ pub struct Host {
     pub about: Option<HostState>,
     /// The folders that the user trusted there the last time, as long as nothing newer is known.
     trusted: Vec<String>,
+    /// Since when it has been waiting for its agents, to change to another version of Kedge.
+    pub waiting: Option<Instant>,
     pub models: Vec<SessionModelInfo>,
     /// The devices that get in there, as long as somebody wants to know that.
     pub guests: Option<DevicesState>,
@@ -145,6 +147,7 @@ impl Host {
             since: Instant::now(),
             about: None,
             trusted: Vec::new(),
+            waiting: None,
             models: Vec::new(),
             guests: None,
             open: HashMap::new(),
@@ -289,6 +292,12 @@ impl Host {
                 vec![News::Models]
             }
             Update::About(about) => {
+                let change = about.change.as_ref();
+                let is_waiting = change.is_some_and(|change| change.waiting.is_some());
+                self.waiting = match self.waiting {
+                    None => is_waiting.then(Instant::now),
+                    since => since.filter(|_| is_waiting),
+                };
                 self.about = Some(*about);
                 vec![News::About]
             }

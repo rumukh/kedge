@@ -369,7 +369,7 @@ impl Pane {
 
     /// Takes the first prompt to the host, unless there's one on its way already.
     fn deliver(&mut self, cx: &mut Context<Self>) {
-        if self.outbox.delivery.is_some() {
+        if self.is_leaving || self.outbox.delivery.is_some() {
             return;
         }
         let changing = self.editor.read(cx).changing().map(str::to_owned);

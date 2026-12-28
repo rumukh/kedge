@@ -1,6 +1,7 @@
 //! Tests of the whole of Kedge. Every test starts a real host, see `rig`.
 
 mod beyond;
+mod changes;
 mod cli;
 mod connections;
 #[allow(dead_code)]
@@ -18,6 +19,7 @@ mod pair;
 mod programs;
 mod raw;
 mod real;
+mod releases;
 mod remote;
 mod rig;
 #[cfg(unix)]
@@ -25,3 +27,4 @@ mod service;
 mod sessions;
 mod speed;
 mod terminal;
+mod versions;

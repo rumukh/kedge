@@ -15,13 +15,14 @@ use std::{
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
 use gpui_kit::{App, Pixels, Point, Window, point, px, size, test::TestWindowExt as _};
 use kedge_desktop::{
+    change::Versioned,
     folder::Folder,
     sessions::State,
     settings::{Appearance, Settings, TextSize},
-    view::{frame::Frame, pane::Pane},
+    view::{frame::Frame, next::Here, pane::Pane},
 };
 use kedge_editor::Part;
-use kedge_link::extension;
+use kedge_link::{extension, place::Place};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
@@ -33,7 +34,7 @@ use crate::{
     rig::{Rig, calls},
 };
 #[cfg(windows)]
-use crate::{desktop, screen, speed, windows};
+use crate::{desktop, screen, speed, versions, windows};
 
 pub const ALL: &[Test] = &[
     #[cfg(windows)]
@@ -43,6 +44,7 @@ pub const ALL: &[Test] = &[
     ("waiting_prompts_can_be_changed", || one_part("waiting")),
     ("the_user_allows_and_denies", || one_part("questions")),
     ("the_user_stops_the_agent", || one_part("stop")),
+    ("a_window_that_leaves_sends_nothing", || one_part("leaving")),
     ("a_session_gets_another_model", || one_part("models")),
     ("files_are_dropped", || one_part("drops")),
     ("trust_can_be_taken_back", || one_part("trust")),
@@ -142,6 +144,36 @@ pub const ALL: &[Test] = &[
         std::fs::remove_dir_all(rig.place.folder.join("desktop/drafts")).unwrap();
         Process::start(&rig, "gone/after").finish();
     }),
+    #[cfg(windows)]
+    (
+        "a_window_changes_with_the_host",
+        versions::a_window_changes_with_the_host,
+    ),
+    #[cfg(windows)]
+    (
+        "nothing_that_the_user_writes_gets_lost",
+        versions::nothing_that_the_user_writes_gets_lost,
+    ),
+    #[cfg(windows)]
+    (
+        "a_session_on_another_device_comes_along",
+        versions::a_session_on_another_device_comes_along,
+    ),
+    #[cfg(windows)]
+    (
+        "a_window_in_use_can_stay_after_all",
+        versions::a_window_in_use_can_stay_after_all,
+    ),
+    #[cfg(windows)]
+    (
+        "windows_can_die_at_any_moment_of_a_change",
+        versions::windows_can_die_at_any_moment_of_a_change,
+    ),
+    #[cfg(windows)]
+    (
+        "a_window_that_doesnt_work_leads_back",
+        versions::a_window_that_doesnt_work_leads_back,
+    ),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");
@@ -192,6 +224,10 @@ pub const ON_REQUEST: &[Test] = &[
         let end = rig.kedge(&["stop-host"]).status().unwrap();
         assert!(end.success());
     }),
+    (
+        "live_change",
+        versions::a_real_agent_changes_kedge_and_goes_on,
+    ),
 ];
 
 fn one_part(name: &str) {
@@ -217,6 +253,7 @@ pub fn play(part: &str) {
         "waiting" => play_with(waiting),
         "questions" => play_with(questions),
         "stop" => play_with(stop),
+        "leaving" => play_with(leaving),
         "models" => play_with(models),
         "drops" => play_with(drops),
         "trust" => play_with(trust),
@@ -368,6 +405,12 @@ fn program() {
         });
         window.unwrap()
     };
+    // Whoever only asks this doesn't get a window.
+    let mut question = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"));
+    let answer = question.arg("--version").output().unwrap();
+    let words = String::from_utf8_lossy(&answer.stdout);
+    assert!(answer.status.success() && words.starts_with("kedge-desktop "));
+
     let mut app = start();
     let mut window = window_of(&mut app);
     // A second one only shows the window of the first.
@@ -659,6 +702,26 @@ async fn stop(app: &mut Driver) {
     app.until_chat("the end of the turn", is_stopped).await;
 }
 
+/// The window of the next version has everything that's in this one. If both sent it, the agent
+/// would get it twice. If the next one fails, this one goes on.
+async fn leaving(app: &mut Driver) {
+    start(app).await;
+    send(app, "First", &[say("Yes")]).await;
+    app.until_turns(1).await;
+
+    app.write(&prompt("Second", &[say("Yes")]));
+    let written = app.look(draft);
+    let frame = app.frame.clone();
+    let late = app.window(|_, cx| frame.update(cx, |frame, cx| frame.hand_over(cx)));
+    assert_eq!(late.drafts[0].draft.prompt().plain_text(), written);
+    app.press("enter");
+    app.wait(Duration::from_secs(1)).await;
+    assert_eq!(app.look(asked), ["First"]);
+    app.window(|_, cx| frame.update(cx, |frame, cx| frame.set_leaving(false, cx)));
+    app.until_turns(2).await;
+    assert_eq!(app.look(asked), ["First", "Second"]);
+}
+
 async fn models(app: &mut Driver) {
     start(app).await;
     let name = |pane: &Pane, cx: &App| pane.model(cx).map(|model| model.id);
@@ -929,7 +992,11 @@ async fn drops(app: &mut Driver) {
     // The prompt waits until an image is read. It isn't lost if the user goes on somewhere else.
     let picture = project.join("picture.bmp");
     std::fs::write(&picture, bitmap(1_280, 860)).unwrap();
+    let is_busy = |app: &Driver| app.frame_now(|frame, cx| frame.is_busy(cx));
+    assert!(!is_busy(app));
     app.drop_files(&[picture], beside_the_text);
+    // The window of another version wouldn't have it.
+    assert!(is_busy(app));
     app.press("enter");
     app.press("ctrl-n");
     app.press("ctrl-tab");
@@ -939,6 +1006,7 @@ async fn drops(app: &mut Driver) {
         attached.is_some_and(|attached| attached.len() == 1)
     })
     .await;
+    assert!(!is_busy(app));
 }
 
 async fn trust(app: &mut Driver) {
@@ -1243,8 +1311,24 @@ async fn alerts(app: &mut Driver) {
 async fn change_settings(app: &mut Driver) {
     start(app).await;
     app.write("A prompt that says how large everything is.");
+    // As if this app was installed, so that the page has everything.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let place = Place::from_env().unwrap();
+    let versioned = Versioned::new(place.clone(), &place.folder.join("versions/0.1.0"));
+    let runtime_of_app = runtime.handle().clone();
+    app.window(|_, cx| {
+        cx.set_global(Here {
+            versioned,
+            runtime: runtime_of_app,
+        });
+    });
     app.press("ctrl-,");
     app.wait(Duration::from_millis(500)).await;
+    // It says why that doesn't work, and nothing else happens.
+    app.click("update");
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("no-update");
+    app.click("update");
     app.click(("appearance", 2_usize));
     app.click(("text", 3_usize));
     app.click(("enter", 1_usize));

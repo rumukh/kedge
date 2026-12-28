@@ -25,7 +25,7 @@ Without the last one, it insists on its own sign-in to GitHub. That was tried wi
 
 The key stays the same until you delete its file. On a computer that several people use, keep the WebSocket off: while your host isn't running, someone else could listen on its port, and a client that connects then would tell them the key.
 
-Kedge's folder is `%LOCALAPPDATA%\Kedge` on Windows, `~/.local/share/kedge` on Linux and `~/Library/Application Support/Kedge` on macOS. `KEDGE_FOLDER` and `KEDGE_PIPE` move it, for example for tests. Kedge creates its folder so that only you can open it. If you choose one that exists already, make sure that this is true for it, too. On Linux and macOS, the host doesn't start otherwise.
+Kedge's folder is `%LOCALAPPDATA%\Kedge` on Windows, `~/.local/share/kedge` on Linux and `~/Library/Application Support/Kedge` on macOS. `KEDGE_FOLDER` and `KEDGE_PIPE` move it, for example for tests. A Kedge that's installed somewhere else finds its folder by itself. Kedge creates its folder so that only you can open it. If you choose one that exists already, make sure that this is true for it, too. On Linux and macOS, the host doesn't start otherwise.
 
 ## What Kedge adds
 
@@ -43,13 +43,15 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 | `x-kedge/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
 | The channel `x-kedge-extensions://`, and one for each open panel that starts with `x-kedge-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
-| The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, and restarting the host |
+| The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, which version of Kedge runs, and restarting the host |
+| `x-kedge/changeVersion` and `x-kedge/decideChange` | [Changing Kedge to another version](design.md#handover-to-a-new-version), and what to do about commands that are still running. If another version has come in since the client looked, nothing happens, and the answer says which one. How it goes on is in the state of the host, and clients connect again to the next one |
+| `x-kedge/windowWorks` | That the desktop app shows a chat. A new version has to prove that if there was a window before |
 | The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do |
 | `x-kedge/addressesChanged`, for other devices | Where the host can be reached from now on |
 | `x-kedge/listening`, from both sides between two devices | That a long message is still arriving, and so the other side hasn't gone |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, what a notification is about, and what a turn costs |
 
-`crates/kedge-link/src/extension.rs`, `extensions.rs` and `devices.rs` have the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
+`crates/kedge-link/src/extension.rs`, `extensions.rs`, `devices.rs` and `versions.rs` have the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
 
 ### Extensions
 

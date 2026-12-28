@@ -21,6 +21,7 @@ pub mod hosts;
 pub mod icon;
 pub mod list;
 pub mod look;
+pub mod next;
 pub mod notice;
 pub mod pane;
 pub mod preferences;
@@ -46,27 +47,47 @@ pub struct IsTest(pub bool);
 
 impl gpui_kit::Global for IsTest {}
 
-/// Takes the user to the window. On macOS, that needs the whole app to come to the front.
-pub fn come_to_front(window: &Window, cx: &App) {
-    if cfg!(target_os = "macos") {
-        cx.activate(true);
+/// Takes the user to the window.
+pub fn come_to_front(window: &Window, cx: &mut App) {
+    #[cfg(windows)]
+    if let Some(number) = system::number(window) {
+        // Windows calls the window back at once.
+        cx.spawn(async move |_| system::activate(number)).detach();
     }
-    window.activate_window();
+    #[cfg(not(windows))]
+    {
+        // On macOS, that needs the whole app to come to the front.
+        if cfg!(target_os = "macos") {
+            cx.activate(true);
+        }
+        window.activate_window();
+    }
 }
 
 /// Changes a setting, shows it at once, and saves it.
 pub fn change_settings(cx: &mut App, change: impl FnOnce(&mut Settings)) {
     let mut settings = cx.global::<Settings>().clone();
     change(&mut settings);
+    if use_settings(settings, cx) {
+        save_settings(cx);
+    }
+}
+
+/// Returns whether they're different from those until now.
+fn use_settings(settings: Settings, cx: &mut App) -> bool {
     if settings == *cx.global::<Settings>() {
-        return;
+        return false;
     }
     look::apply(&settings, cx.window_appearance(), cx);
-    if let Some(store) = cx.try_global::<Store>() {
-        store.save_settings(&settings);
-    }
     cx.set_global(settings);
     cx.refresh_windows();
+    true
+}
+
+fn save_settings(cx: &App) {
+    if let Some(store) = cx.try_global::<Store>() {
+        store.save_settings(cx.global::<Settings>());
+    }
 }
 
 /// The settings are in a dialog, and right there, users try these keys.

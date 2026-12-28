@@ -9,9 +9,8 @@ use std::{
 
 use async_trait::async_trait;
 use kedge_core::model::ModelErrorKind;
-use kedge_extensions::SECRET_FILES;
 use kedge_instructions::UserFolders;
-use kedge_link::place::Place;
+use kedge_link::place::{DATA, Own, PROGRAMS, Place};
 use kedge_models::{
     Provider,
     copilot::{self, Copilot, DeviceCode, Options, SignInSource},
@@ -19,10 +18,15 @@ use kedge_models::{
 use kedge_store::Store;
 use kedge_tools::Tools;
 
-use crate::{Account, LINGER, Parts, Programs, SignedIn, User, start};
+use crate::{Account, LINGER, PATIENCE, Parts, Programs, SignedIn, User, start};
 
 pub fn main() -> ExitCode {
-    start::main_with(parts)
+    start::main_with_check(check, parts)
+}
+
+/// Whatever else is broken, an agent can repair it if it can run commands and change files.
+fn check(_: &Place) -> Result<(), String> {
+    Tools::with_programs(Vec::new(), &own_programs())?.try_out()
 }
 
 fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
@@ -34,12 +38,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let own = own_files(&place.folder);
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
-    // Next to this program, like those for extensions.
-    let own_programs = env::current_exe().map(|here| here.with_file_name("tools"));
-    let tools = Tools::with_programs(
-        protected(user_folders.files()),
-        own_programs.ok().as_deref(),
-    )?;
+    let tools = Tools::with_programs(protected(user_folders.files()), &own_programs())?;
     let tools = Arc::new(tools);
     Ok(Parts {
         programs: programs(),
@@ -57,39 +56,24 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         }),
         warm_up: Box::new(move || tools.warm_up()),
         linger: LINGER,
+        patience: PATIENCE,
     })
 }
 
-/// Everything in the folder with something in it, except the logs and `scratch`, where agents may
-/// write.
+/// Everything in the folder, except the logs and `scratch`, where agents may write.
 fn own_files(folder: &Path) -> Vec<PathBuf> {
-    // A database keeps what's new in files next to it, and others are written to a new file first.
-    let names = [
-        "blobs",
-        "branches",
-        "copilot",
-        "device-key",
-        "devices.json",
-        "devices.new",
-        "extension-states",
-        "extensions.db",
-        "extensions.db-shm",
-        "extensions.db-wal",
-        "host.json",
-        "host.new",
-        "import",
-        "index.db",
-        "index.db-shm",
-        "index.db-wal",
-        "remote-hosts.json",
-        "remote-hosts.new",
-        "service.lock",
-        "sessions",
-        "settings.json",
-        "websocket-key",
-    ];
-    let names = names.into_iter().chain(SECRET_FILES);
-    names.map(|name| folder.join(name)).collect()
+    let all = PROGRAMS.iter().chain(&DATA);
+    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch")));
+    all.flat_map(Own::names)
+        .map(|name| folder.join(name))
+        .collect()
+}
+
+/// The folders of programs for agents: `rg`, and `kedge` in the same version as this host.
+fn own_programs() -> Vec<PathBuf> {
+    let own = env::current_exe().ok();
+    let own = own.as_deref().and_then(Path::parent);
+    own.map_or_else(Vec::new, |own| vec![own.join("tools"), own.to_owned()])
 }
 
 /// The two programs for extensions are next to this one.
@@ -169,6 +153,8 @@ impl copilot::SignIn for Person<'_> {
 mod tests {
     use std::{fs, time::Duration};
 
+    use kedge_extensions::SECRET_FILES;
+
     use super::*;
 
     /// Otherwise an extension that may read the home folder could read what's new in a database.
@@ -180,14 +166,14 @@ mod tests {
         let own = own_files(folder.path());
         let files = fs::read_dir(folder.path()).unwrap();
         let files: Vec<_> = files.map(|entry| entry.unwrap().path()).collect();
-        // There's nothing in `lock`.
-        let is_open = |path: &PathBuf| {
-            !own.contains(path) && !["lock", "scratch"].iter().any(|name| path.ends_with(name))
-        };
+        let is_open = |path: &PathBuf| !own.contains(path) && !path.ends_with("scratch");
         let open: Vec<_> = files.iter().filter(|path| is_open(path)).collect();
         assert!(open.is_empty(), "{open:?}");
         for database in ["extensions.db-wal", "index.db-wal"] {
             assert!(files.contains(&folder.path().join(database)), "{database}");
+        }
+        for name in SECRET_FILES {
+            assert!(own.contains(&folder.path().join(name)), "{name}");
         }
     }
 }

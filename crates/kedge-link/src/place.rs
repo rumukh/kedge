@@ -18,6 +18,103 @@ pub const SETTINGS: &str = "settings.json";
 /// Locked by whoever starts the hosts here.
 const SERVICE: &str = "service.lock";
 
+/// Locked by a host for as long as it lives.
+const HOST: &str = "lock";
+
+/// Has a folder for each version of Kedge.
+pub const VERSIONS: &str = "versions";
+
+/// What's known about a version, in its folder.
+pub const ABOUT_VERSION: &str = "version.json";
+
+/// Something of Kedge in its folder. Whatever is written there has to be in one of the two lists
+/// below. Agents can't change it without a question, and it's gone when Kedge is removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// Nothing but a file with this name, such as a lock.
+    File(&'static str),
+    /// Also stands for what's written next to it, see [`Own::names`].
+    Content(&'static str),
+    /// With everything in it.
+    Folder(&'static str),
+}
+
+/// What the programs need. If all of it is gone, the next installation brings it back.
+pub const PROGRAMS: [Own; 9] = [
+    Own::Folder("bin"),
+    Own::Folder("copilot/runtime"),
+    Own::File("host.sock"),
+    Own::File("host.sock-supervisor"),
+    Own::File(HOST),
+    Own::Folder("logs"),
+    Own::File("room"),
+    Own::File(SERVICE),
+    Own::Folder(VERSIONS),
+];
+
+/// What belongs to the user: everything they've done, wanted and allowed.
+pub const DATA: [Own; 19] = [
+    Own::Folder("blobs"),
+    Own::Folder("branches"),
+    Own::Content("cli-history.txt"),
+    Own::Folder("copilot"),
+    Own::Folder("desktop"),
+    Own::Content("device-key"),
+    Own::Content("devices.json"),
+    Own::Content("extension-secrets.json"),
+    Own::Folder("extension-states"),
+    Own::Content("extensions.db"),
+    Own::Content("host.json"),
+    Own::Folder("import"),
+    Own::Content("index.db"),
+    Own::Content("remote-hosts.json"),
+    Own::Folder("scratch"),
+    Own::Folder("sessions"),
+    Own::Content(SETTINGS),
+    Own::Folder("unfinished"),
+    Own::Content("websocket-key"),
+];
+
+impl Own {
+    /// Its name, and those of what's written next to it: the log of a database, a new content that
+    /// isn't in its place yet, or an old one that nobody could read.
+    pub fn names(&self) -> Vec<String> {
+        let name = match self {
+            Self::Content(name) => *name,
+            Self::File(name) | Self::Folder(name) => return vec![(*name).to_owned()],
+        };
+        let stem = name.split('.').next().unwrap_or(name);
+        let logs = ["", "-wal", "-shm", "-journal"];
+        let behind = ["", ".damaged"].iter();
+        let behind = behind.flat_map(|end| logs.map(|log| format!("{name}{end}{log}")));
+        let instead = ["new", "lock", "damaged", "damaged.json"];
+        behind
+            .chain(instead.map(|end| format!("{stem}.{end}")))
+            .collect()
+    }
+
+    /// Whether something with this name belongs to it.
+    pub fn is(&self, name: &str) -> bool {
+        self.names().iter().any(|own| own == name) || self.is_unfinished(name)
+    }
+
+    /// Before a file gets its name for the first time, it has another one, see
+    /// [`create`](crate::save::create). That stays if the program is killed in this moment.
+    fn is_unfinished(&self, name: &str) -> bool {
+        let Self::Content(own) = self else {
+            return false;
+        };
+        let mut parts = name.split('.');
+        let (stem, mark, end) = (parts.next(), parts.next(), parts.next());
+        let is_mark =
+            |mark: &str| mark.len() == 32 && mark.bytes().all(|it| it.is_ascii_hexdigit());
+        stem == own.split('.').next()
+            && mark.is_some_and(is_mark)
+            && end == Some("new")
+            && parts.next().is_none()
+    }
+}
+
 /// The folder decides the name of the pipe. So hosts with different folders, such as the ones that
 /// tests start, never meet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,22 +125,22 @@ pub struct Place {
 }
 
 impl Place {
-    /// The usual folder of the current user, unless `KEDGE_FOLDER` or `KEDGE_PIPE` say otherwise.
+    /// The folder that this program is installed in, or the usual one of the current user.
+    /// `KEDGE_FOLDER` and `KEDGE_PIPE` count more than both.
     pub fn from_env() -> io::Result<Place> {
         Self::from_variables(|name| env::var_os(name))
     }
 
-    /// Where a program looks that gets these variables.
+    /// The same if the environment was this one.
     pub fn from_variables(get: impl Fn(&str) -> Option<OsString>) -> io::Result<Place> {
         let set = |name: &str| get(name).filter(|value| !value.is_empty());
-        let folder = match set("KEDGE_FOLDER") {
-            Some(folder) => folder.into(),
-            None => usual_folder(set).ok_or_else(|| {
-                io::Error::other(
-                    "There's no home folder for Kedge's data. Set KEDGE_FOLDER to a folder.",
-                )
-            })?,
-        };
+        let folder: Option<PathBuf> = set("KEDGE_FOLDER").map(Into::into);
+        let folder = folder.or_else(own_folder).or_else(|| usual_folder(set));
+        let folder = folder.ok_or_else(|| {
+            io::Error::other(
+                "There's no home folder for Kedge's data. Set KEDGE_FOLDER to a folder.",
+            )
+        })?;
         let mut place = Place::new(&folder)?;
         if let Some(pipe) = set("KEDGE_PIPE") {
             place.pipe = pipe.into();
@@ -62,6 +159,27 @@ impl Place {
 
     pub fn logs(&self) -> PathBuf {
         self.folder.join("logs")
+    }
+
+    /// Whether it's the folder that Kedge has if nobody wants another one, such as a test.
+    pub fn is_usual(&self) -> bool {
+        usual_folder(variable).is_some_and(|usual| self.is_at(&usual))
+    }
+
+    fn is_at(&self, path: &Path) -> bool {
+        fs::canonicalize(path).is_ok_and(|path| without_prefix(path) == self.folder)
+    }
+
+    /// Where people look for the folder if there's only a link to it, because it's on another disk,
+    /// for example.
+    pub fn links(&self) -> Vec<PathBuf> {
+        let names = variable("KEDGE_FOLDER").map(PathBuf::from);
+        let names = names.into_iter().chain(usual_folder(variable));
+        // The same goes for the junctions of Windows.
+        let is_link = |path: &PathBuf| fs::symlink_metadata(path).is_ok_and(|it| it.is_symlink());
+        names
+            .filter(|path| is_link(path) && self.is_at(path))
+            .collect()
     }
 
     /// Whether a host may run here. Ask this before anything is written into the folder. The error
@@ -123,6 +241,19 @@ impl Place {
         }
     }
 
+    /// Keeps all supervisors and hosts away for as long as the result lives. `None` if there's one.
+    pub fn occupy(&self) -> io::Result<Option<[fs::File; 2]>> {
+        let Some(service) = self.become_service()? else {
+            return Ok(None);
+        };
+        let host = fs::File::create(self.folder.join(HOST))?;
+        match host.try_lock() {
+            Ok(()) => Ok(Some([service, host])),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
     /// Whether somebody starts hosts whenever there's none.
     pub fn has_service(&self) -> bool {
         let file = fs::File::open(self.folder.join(SERVICE));
@@ -131,8 +262,7 @@ impl Place {
 
     /// Waits until no host uses the folder. Returns false if that takes too long. Blocks.
     pub fn wait_until_unused(&self, patience: Duration) -> io::Result<bool> {
-        // A host keeps this file locked for as long as it lives.
-        let lock = match fs::File::open(self.folder.join("lock")) {
+        let lock = match fs::File::open(self.folder.join(HOST)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             lock => lock?,
         };
@@ -155,6 +285,25 @@ fn is_administrator() -> bool {
     return crate::windows::is_administrator().unwrap_or(false);
     #[cfg(not(windows))]
     false
+}
+
+/// The folder of the Kedge that this program is a part of. `None` if it isn't installed.
+pub fn own_folder() -> Option<PathBuf> {
+    let program = env::current_exe().and_then(fs::canonicalize).ok()?;
+    let folder = installed_in(&program)?;
+    Some(without_prefix(folder.to_owned()))
+}
+
+/// The same for any program.
+fn installed_in(program: &Path) -> Option<&Path> {
+    let version = program.parent()?;
+    let versions = version.parent()?;
+    let is_version = versions.ends_with(VERSIONS) && version.join(ABOUT_VERSION).is_file();
+    versions.parent().filter(|_| is_version)
+}
+
+fn variable(name: &str) -> Option<OsString> {
+    env::var_os(name).filter(|value| !value.is_empty())
 }
 
 fn usual_folder(set: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -249,6 +398,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_installed_program_knows_its_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let version = base.path().join("versions/0.1.0");
+        fs::create_dir_all(&version).unwrap();
+        let program = version.join("kedge");
+        // Somebody has only called their folder like that.
+        assert_eq!(installed_in(&program), None);
+        fs::write(version.join(ABOUT_VERSION), "{}").unwrap();
+        assert_eq!(installed_in(&program), Some(base.path()));
+        // The folder of a release that somebody has unpacked.
+        let unpacked = base.path().join("kedge-linux-x86_64");
+        fs::create_dir(&unpacked).unwrap();
+        fs::write(unpacked.join(ABOUT_VERSION), "{}").unwrap();
+        assert_eq!(installed_in(&unpacked.join("kedge")), None);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_new_folder_only_belongs_to_its_user() {
@@ -291,6 +457,58 @@ mod tests {
             fs::set_permissions(&place.folder, fs::Permissions::from_mode(mode)).unwrap();
             assert!(place.check().is_err());
         }
+    }
+
+    /// A folder can have something in it that only sounds like Kedge.
+    #[test]
+    fn only_what_kedge_writes_is_its_own() {
+        let is_own = |name: &str| PROGRAMS.iter().chain(&DATA).any(|own| own.is(name));
+        for name in [
+            "bin",
+            "devices.damaged.json",
+            "device-key",
+            "device-key.0123456789abcdef0123456789abcdef.new",
+            "host.json",
+            "host.new",
+            "index.db",
+            "index.db-wal",
+            "index.db.damaged-shm",
+            "remote-hosts.lock",
+            "sessions",
+        ] {
+            assert!(is_own(name), "{name}");
+        }
+        for name in [
+            "desktop.ini",
+            "device-key.pub",
+            "import.csv",
+            "index.html",
+            "room.json",
+            "sessions.zip",
+            "settings.xml",
+            "versions.txt",
+        ] {
+            assert!(!is_own(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn whoever_occupies_the_folder_keeps_the_others_away() {
+        let base = tempfile::tempdir().unwrap();
+        let place = Place::new(base.path()).unwrap();
+        let locks = place.occupy().unwrap();
+        assert!(locks.is_some() && place.has_service());
+        assert!(place.become_service().unwrap().is_none());
+        assert!(!place.wait_until_unused(Duration::ZERO).unwrap());
+        drop(locks);
+        // One of the two is enough to know that somebody is there.
+        let service = place.become_service().unwrap();
+        assert!(place.occupy().unwrap().is_none());
+        drop(service);
+        let host = fs::File::create(base.path().join(HOST)).unwrap();
+        host.lock().unwrap();
+        assert!(place.occupy().unwrap().is_none());
+        assert!(!place.has_service(), "it lets go again");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
-> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. There is no installer yet.
+> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. The first release isn't out yet, so for now, you have to [build Kedge](#from-the-code) yourself.
 
 A kedge is a small anchor a boat uses to pull itself forward.
 
@@ -20,27 +20,40 @@ The full design is in [docs/design.md](docs/design.md).
 
 Kedge is an independent project. It isn't affiliated with or endorsed by GitHub or Microsoft.
 
-## Building
+## Getting it
+
+**Windows 10 and 11:** run [the installer](https://github.com/rumukh/kedge/releases/latest/download/kedge-windows-x86_64-setup.exe). It needs no administrator, and adds Kedge to the Start menu and `kedge` to your terminals. It isn't signed yet, so Windows asks whether you want to run it: *More info*, then *Run anyway*.
+
+**Linux,** for agents on a computer without a screen. [docs/server.md](docs/server.md) says how it goes on.
+
+```sh
+curl -fsSLO https://github.com/rumukh/kedge/releases/latest/download/kedge-linux-x86_64.tar.gz
+tar -xzf kedge-linux-x86_64.tar.gz
+./kedge-linux-x86_64/kedge install
+```
+
+- **A later release** comes with `kedge update`, or with a button in the settings of the window. Your agents go on in it. Kedge only looks for one when you ask it to.
+- **Back** to the last version, it's `kedge versions back` in any terminal, even if the window doesn't open any more.
+- **To remove Kedge,** use the list of apps in the settings of Windows, or `kedge uninstall`. Your sessions and settings stay, unless you want them to go.
+- **To see that a file really comes from here,** run `gh attestation verify FILE --repo rumukh/kedge`. Each release also has the SHA-256 of all its files.
+
+### From the code
 
 You need [rustup](https://rustup.rs), which installs the right Rust version by itself. On Windows you also need the Visual Studio C++ build tools with a Windows SDK. On Debian and Ubuntu, the desktop app needs `libfontconfig-dev` and `libxkbcommon-x11-dev`, and a driver for Vulkan to run.
 
 ```sh
-cargo build
-cargo test
+git clone https://github.com/rumukh/kedge
+cd kedge
+cargo run --profile handover --locked -p kedge-cli -- handover
 ```
 
-The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`. The tests also download [ripgrep](https://github.com/BurntSushi/ripgrep) once, which Kedge ships.
+This builds everything and installs it for you alone, in `%LOCALAPPDATA%\Kedge` or `~/.local/share/kedge`. The programs in the folder `bin` there always start the version that counts, such as `kedge-desktop.exe`. After a change to the code, `kedge handover` changes the running Kedge to it, and agents can do that themselves.
+
+The tests are `cargo test`. They also build what extensions need, and download [ripgrep](https://github.com/BurntSushi/ripgrep) once, which Kedge ships. [AGENTS.md](AGENTS.md) has everything else for whoever works on Kedge.
 
 ## The desktop app
 
-It's made for Windows. On Linux and macOS, it's a preview that nobody has worked with yet.
-
-```sh
-cargo build --release
-target\release\kedge-desktop
-```
-
-Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and put `kedge-builder` from `crates/kedge-builder/target/release` there, too. `cargo run --release -p kedge-package -- tools` adds ripgrep, because agents like to search with it. The app starts the host by itself, and the host goes on when you close the window, so your agents do, too.
+It's made for Windows. On Linux and macOS, it's a preview that nobody has worked with yet, and you only get it [from the code](#from-the-code), with `handover --desktop`. Your agents work in a program of their own, so they go on when you close the window.
 
 - **Your Copilot sessions are already in the list,** and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files.
 - **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
@@ -51,7 +64,7 @@ Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and pu
 
 ## The command line
 
-`kedge` can do everything with sessions that the app can. Put it into the same folder as the others.
+`kedge` can do everything with sessions that the app can.
 
 ```sh
 kedge                          # talk to an agent in this folder

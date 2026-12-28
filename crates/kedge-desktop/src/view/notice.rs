@@ -1,5 +1,5 @@
 //! What the user has to know about a host, and what to do about it: there's no connection, nobody
-//! is signed in, or it isn't ready yet.
+//! is signed in, it isn't ready yet, or it's about to change to another version of Kedge.
 
 use std::time::Instant;
 
@@ -12,7 +12,12 @@ use gpui_kit::{
     },
     div,
 };
-use kedge_link::{client::NOT_WELCOME, extension::SignIn};
+use kedge_link::{
+    client::NOT_WELCOME,
+    extension::SignIn,
+    versions::{Decision, VersionChange},
+};
+use uuid::Uuid;
 
 use super::{commands, files::open_address, icon::Icon, look::Look as _};
 use crate::{
@@ -39,6 +44,13 @@ pub enum Notice {
     /// Whether the sign-in may be saved as plain text.
     NoKeyring,
     Preparing(String),
+    /// Another version of Kedge is ready, but these commands are still running.
+    Changing {
+        id: Uuid,
+        commands: Vec<String>,
+        /// It takes long, so the user should decide.
+        asks: bool,
+    },
     /// It's about this computer and not about a host. What the user writes could get lost.
     NotSaved(String),
 }
@@ -59,6 +71,15 @@ impl Notice {
             Connection::Connected { .. } => {}
         }
         let about = host.about.as_ref()?;
+        let waits = host
+            .waiting
+            .map(|since| now.saturating_duration_since(since));
+        let change = about.change.as_ref().and_then(Self::of_change);
+        if let Some(change) = change
+            && (matches!(change, Self::Changing { asks: true, .. }) || waits >= Some(PATIENCE))
+        {
+            return Some(change);
+        }
         if let Some(preparing) = &about.preparing {
             return Some(Self::Preparing(preparing.clone()));
         }
@@ -71,6 +92,16 @@ impl Notice {
             }),
             SignIn::NoKeyring => Some(Self::NoKeyring),
         }
+    }
+
+    fn of_change(change: &VersionChange) -> Option<Self> {
+        let waiting = change.waiting.as_ref()?;
+        let commands = waiting.commands.iter();
+        Some(Self::Changing {
+            id: change.id,
+            commands: commands.map(|command| command.title.clone()).collect(),
+            asks: waiting.asks,
+        })
     }
 
     /// A title, and what else there's to say. If it's about another device, it says which one.
@@ -105,6 +136,19 @@ impl Notice {
                 format!("{place} isn't there"),
                 format!("{problem} Kedge goes on trying.{and_safe}"),
             ),
+            (Self::Changing { commands, .. }, _) => {
+                let running = match &commands[..] {
+                    [] => "The agents finish what they're doing.".to_owned(),
+                    [only] => format!("Still running: {only}."),
+                    [first, others @ ..] => {
+                        format!("Still running: {first}, and {} more.", others.len())
+                    }
+                };
+                (
+                    format!("Kedge{on} wants to change to another version of itself"),
+                    format!("{running} Agents start nothing new before that, and go on after it."),
+                )
+            }
             (Self::NotPaired, _) => (
                 "This session is on another device".into(),
                 "It isn't paired with this one any more. What you've written here is still there."
@@ -147,10 +191,14 @@ impl Notice {
             // That's nothing unusual for another device.
             Self::NoHost(_) if host.device.is_some() => cx.theme().warning,
             Self::NoHost(_) | Self::NotSaved(_) => cx.theme().danger,
-            Self::SignedOut(_) | Self::EnterCode { .. } | Self::NoKeyring | Self::NotPaired => {
-                cx.theme().warning
+            Self::SignedOut(_)
+            | Self::EnterCode { .. }
+            | Self::NoKeyring
+            | Self::NotPaired
+            | Self::Changing { asks: true, .. } => cx.theme().warning,
+            Self::Connecting { .. } | Self::Preparing(_) | Self::Changing { .. } => {
+                cx.theme().muted_foreground
             }
-            Self::Connecting { .. } | Self::Preparing(_) => cx.theme().muted_foreground,
         }
     }
 
@@ -159,7 +207,7 @@ impl Notice {
         let (title, text) = self.text(host);
         let theme = cx.theme();
         let icon = match self {
-            Self::Connecting { .. } | Self::Preparing(_) => Icon::Clock,
+            Self::Connecting { .. } | Self::Preparing(_) | Self::Changing { .. } => Icon::Clock,
             Self::NoHost(_) if host.device.is_some() => Icon::Device,
             Self::NotPaired => Icon::Device,
             Self::NoHost(_) | Self::NotSaved(_) => Icon::Warning,
@@ -278,6 +326,30 @@ impl Notice {
                     .outline()
                     .on_click(sign_in(Some(true))),
             ],
+            Self::Changing { id, commands, asks } => {
+                let decide = |decision: Decision| {
+                    let (link, id) = (link.clone(), *id);
+                    move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                        let link = link.clone();
+                        let decide = async move {
+                            // It may just have gone on by itself.
+                            if let Err(problem) = link.decide_change(id, decision).await {
+                                tracing::warn!("can't decide about the version: {problem}");
+                            }
+                        };
+                        cx.background_spawn(decide).detach();
+                    }
+                };
+                let not_now = button("not-now", "Not now").ghost();
+                let stop = button("stop", "Stop them and change").outline();
+                let wait = button("wait", "Keep waiting").primary();
+                let not_now = not_now.on_click(decide(Decision::CallOff));
+                let stop = stop.on_click(decide(Decision::Interrupt));
+                let wait = wait.on_click(decide(Decision::Wait));
+                let stop = (!commands.is_empty()).then_some(stop);
+                let wait = asks.then_some(wait);
+                [not_now].into_iter().chain(stop).chain(wait).collect()
+            }
             // Everything else gets better by itself.
             Self::Connecting { .. }
             | Self::NoHost(_)
@@ -367,12 +439,55 @@ mod tests {
         );
         assert_eq!(title(&host).unwrap(), "You aren't signed in on server");
         assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 1);
+        host.take(changing(json!({ "commands": [], "asks": true })));
+        let expected = "Kedge on server wants to change to another version of itself";
+        assert_eq!(title(&host).unwrap(), expected);
+        assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 2);
+        host.device.as_mut().unwrap().rights = Rights::ViewOnly;
+        assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 0);
         host.set_device(Device {
             is_paired: false,
             ..device
         });
         assert_eq!(after(&host, 0), Some(Notice::NotPaired));
         assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 1);
+    }
+
+    /// Another version is there, or it's still being checked.
+    fn changing(waiting: serde_json::Value) -> Update {
+        let about = json!({
+            "instance": Uuid::nil(), "version": "1", "process": 1, "trustedFolders": [],
+            "signIn": { "state": "signedIn", "account": "me", "through": null },
+            "change": { "id": Uuid::nil(), "to": "next", "waiting": waiting },
+        });
+        Update::About(serde_json::from_value(about).unwrap())
+    }
+
+    #[test]
+    fn another_version_only_disturbs_if_it_takes_long() {
+        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        host.take(Update::Connection(Connection::Connected {
+            restarted: false,
+        }));
+        let mut tell = |waiting: serde_json::Value| {
+            host.take(changing(waiting));
+            [0, 3].map(|seconds| after(&host, seconds))
+        };
+        // It's still being checked.
+        assert_eq!(tell(json!(null)), [None, None]);
+        let commands = json!([{ "session": "ahp-session:/a", "title": "Build" }]);
+        let changing = |asks| {
+            Some(Notice::Changing {
+                id: Uuid::nil(),
+                commands: vec!["Build".into()],
+                asks,
+            })
+        };
+        let quiet = json!({ "commands": commands });
+        assert_eq!(tell(quiet), [None, changing(false)]);
+        let loud = json!({ "commands": commands, "asks": true });
+        assert_eq!(tell(loud), [changing(true), changing(true)]);
+        assert_eq!(tell(json!(null)), [None, None]);
     }
 
     #[test]
