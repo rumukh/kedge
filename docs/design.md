@@ -292,7 +292,6 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 **States.** An extension has one state for each session, one for each project and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
 
 - **What belongs to a project stays with it.** All sessions in the same Git repository or folder share that state, also later ones. In the first version, real models kept todos in the state of the session, and in the next session they were gone.
-
 - **A new version keeps them.** New fields start with their first value, and fields that it doesn't know stay. If the shape changes, the extension brings a function that makes the old one fit, and that's tried out before it goes live.
 - **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field. What the new one has changed in the meantime always stays. If both have changed the same field, the work of the old one ends with an error, so nobody believes that it was saved.
 - **A new version first learns which panels are open.** A click can reach it before it has drawn anything, and it has to count. A click on a panel that isn't open is an error, never a success without an effect.
