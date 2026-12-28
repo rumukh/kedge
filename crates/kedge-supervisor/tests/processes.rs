@@ -275,11 +275,14 @@ impl Drop for Rig {
             let state = state::read(&self.versions.state()).ok().flatten();
             let state = state.unwrap_or_default();
             let hosts = state.active.iter().chain(&state.candidate);
-            let processes = hosts.filter_map(|host| host.process).chain(state.process);
-            processes.for_each(|process| platform::kill(&process));
-            let hosts = self.events().into_iter().filter(|it| it.words == "works");
-            let mut hosts = hosts.filter_map(|host| platform::identify(host.process).ok());
-            hosts.next_back().iter().for_each(platform::kill);
+            let known = hosts.filter_map(|host| host.process).chain(state.process);
+            // The state may not have all of them. Their numbers are in the events, but Windows soon
+            // gives those to other programs, also to ones that have nothing to do with this.
+            let programs = platform::programs_in(&self.place.folder).unwrap_or_default();
+            let programs = programs.into_iter().map(|program| program.process);
+            known
+                .chain(programs)
+                .for_each(|process| platform::kill(&process));
             sleep(Duration::from_millis(50));
         }
     }
