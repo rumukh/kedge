@@ -240,7 +240,7 @@ Extension hooks can add to a request but never rewrite what was already sent.
 - **The format only grows.** An older version skips what it doesn't know. A new kind of record must therefore never change what the model gets, what's waiting or what's running.
 - **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
 - **A session can have branches.** Each is a conversation of its own, in a file of the same kind, and can only be read. So far, only [imported sessions](#importing-copilot-sessions) have them.
-- **Images of deleted sessions stay** for now. Each session lists the ones it needs, so a clean-up can be added later.
+- **Images go a day after the last session that had them.** Sessions share them, so the host asks every session which ones it has. If one of them can't be read, all images stay.
 
 ## Host
 
@@ -327,14 +327,15 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 ### In the window
 
-`kedge-panels` connects the desktop app with the extensions of its host. `kedge-transcript` draws what they describe, in panels as well as in the conversation.
+`kedge-panels` connects the desktop app with the extensions of its hosts. `kedge-transcript` draws what they describe, in panels as well as in the conversation.
 
 - **Panels** are next to the conversation. The same ones stay open for all sessions, and each session has its own content in them. If an agent makes one that somebody has asked for, it opens. Only the visible one is kept up to date.
+- **Each device has its own extensions.** The panels, commands and keys of a session come from the device that it's on, and the page with all extensions shows that one, too. Only themes count for the whole window, whichever device they come from. While the other device is away, a panel stays as it was, and what the user does in it waits. Somebody who may only watch there has no panels, because the code of an extension would have to run for them.
 - **What the user does in a panel** arrives in this order, also if the host restarts in between or the user looks at something else by then. A text that an extension refuses stays in its field. What came after it doesn't happen, and the panel says so.
 - **What a tool has for the user** is below its call, for example a chart. An agent can call the same tool a hundred times in a turn, so only the newest one is open without a click.
 - **Blocks of code** that an extension can draw stay code until they're complete and the drawing is there. The code is one click away, and copying gives what the model has written.
 - **Commands** run from the prompt as `/todo.add Buy milk`, with a key, or from the list of all commands. A panel can have a key, too, which shows and hides it. Kedge's own keys and those that type a character can't be taken. An author who wants one of them hears that at once, or the agent would tell the user about a key that does something else.
-- **Themes** only change colours. What's missing comes from Kedge's own theme. An agent can switch to one, and the user takes that back with one click.
+- **Themes** only change colours. What's missing comes from Kedge's own theme. The window saves the colours, so it has them before any host is there. An agent can switch to one, and the user takes that back with one click.
 - **One page has all extensions,** with their versions and what each of them has changed. There the user goes back, switches one off, enters a secret or removes one. If Kedge has gone back by itself, a note says so and why.
 - **Nobody takes a drawing for something else.** Whatever an extension draws is in a frame that names it, and that the extension can't change. Questions, trust and everything else that decides something can't be replaced, and never look like what's in such a frame. Links show where they really lead.
 - **Nothing is made on the UI thread.** What arrives becomes rows on another one, where code gets its colours and pictures are decoded. Rows that haven't changed stay as they are. Something that nobody sees isn't asked for, and the oldest drawings of a long chat go when they need too much memory.
@@ -463,7 +464,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 
 **What the user sees:**
 
-- **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread. Until everything was imported once, the first list waits up to 3 seconds for a look at Copilot's folder. After that, it doesn't have to, and what's new arrives a moment later.
+- **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread. Until everything was imported once, the first list waits up to 3 seconds for a look at Copilot's folder. After that, it only waits for a moment. What's found later arrives by itself, and until then, the list says that some may be missing. `kedge list` shows that. With `--json`, it waits for up to 30 seconds, and fails if some may still be missing.
 - **They're converted in the background,** the newest first. Kedge starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
 - **One that isn't converted yet** shows its most recent part in less than a second. Kedge reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
 - **The user can go on with every session.** Often its model or its folder is gone. Kedge says so, and the user chooses another one.

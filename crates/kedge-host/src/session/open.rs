@@ -1226,8 +1226,11 @@ impl Open {
         {
             Ok(spent) => {
                 self.gauges.cost = spent.map(|spent| show::cost(spent.all));
-                let kept = spent.and_then(|spent| spent.kept);
-                self.gauges.cost_of_keeping = kept.map(show::cost);
+                let kept = spent.and_then(|spent| spent.kept).map(show::cost);
+                if self.gauges.cost_of_keeping != kept {
+                    self.host.extensions.costs_grow(self.id);
+                }
+                self.gauges.cost_of_keeping = kept;
             }
             Err(error) => {
                 tracing::warn!(session = %self.id, %error, "couldn't find out what a session costs");

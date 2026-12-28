@@ -3,8 +3,11 @@
 use ahp_types::{
     actions::{ChatTurnsLoadedAction, StateAction},
     commands::{FetchTurnsParams, FetchTurnsResult, ListSessionsParams, ListSessionsResult},
+    common::JsonObject,
     state::SessionSummary,
 };
+use kedge_link::extension::{self, ListExtra};
+use serde::Serialize;
 
 use crate::{
     history::{self, Limit},
@@ -19,14 +22,14 @@ use crate::{
 ///
 /// Most clients want to hear about everything that changes after the list. So they have to keep a
 /// place for the answer before they call this.
-pub fn list(host: &Host, params: &ListSessionsParams) -> Result<ListSessionsResult, Fault> {
+pub fn list(host: &Host, params: &ListSessionsParams) -> Result<Answer, Fault> {
     let after = params.cursor.as_deref().map(|cursor| {
         let place = cursor.split_once(' ');
         place.ok_or_else(|| Fault::invalid("This cursor isn't from here."))
     });
     let after = after.transpose()?;
     // In this order. A session that's imported or closed in between is in the store's list then.
-    let mut found = host.imports.summaries();
+    let (mut found, is_looking) = host.imports.summaries();
     let open = host.sessions.summaries();
     let listed = host.store.list()?;
     let items = listed.iter().map(|listed| {
@@ -46,13 +49,25 @@ pub fn list(host: &Host, params: &ListSessionsParams) -> Result<ListSessionsResu
     let is_cut = limit.is_some_and(|limit| items.len() > limit);
     items.truncate(limit.unwrap_or(usize::MAX));
     let last = items.last().filter(|_| is_cut);
-    Ok(ListSessionsResult {
+    let list = ListSessionsResult {
         next_cursor: last.map(|last| {
             let (time, uri) = place(last);
             format!("{time} {uri}")
         }),
         items,
-    })
+    };
+    let extra = is_looking.then_some(ListExtra { is_looking });
+    let meta = extra.as_ref().and_then(extension::to_meta);
+    Ok(Answer { list, meta })
+}
+
+/// AHP's own, and what Kedge has to say about it.
+#[derive(Serialize)]
+pub struct Answer {
+    #[serde(flatten)]
+    list: ListSessionsResult,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    meta: Option<JsonObject>,
 }
 
 /// Where a session is in the list, which starts with the latest.

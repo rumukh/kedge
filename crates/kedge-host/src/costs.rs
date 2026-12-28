@@ -3,10 +3,16 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
-    sync::{Mutex, PoisonError},
+    mem::take,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use kedge_core::{agent::TurnHead, id::SessionId, message::CostUnit, time::Timestamp};
+use kedge_core::{
+    agent::TurnHead,
+    id::SessionId,
+    message::{Cost as Price, CostUnit},
+    time::Timestamp,
+};
 use kedge_extensions::Cost;
 use kedge_link::files;
 use kedge_store::{Listed, Store, StoreError};
@@ -22,7 +28,11 @@ const PAGE: usize = 100;
 /// Remembers what it has read about each session until something changes there, because a panel may
 /// want to know it every two seconds.
 #[derive(Default)]
-pub struct Costs(Mutex<HashMap<SessionId, Known>>);
+pub struct Costs {
+    known: Mutex<HashMap<SessionId, Known>>,
+    /// These have become more expensive, although nobody has done anything in there.
+    more: Mutex<HashSet<SessionId>>,
+}
 
 struct Known {
     changed: Timestamp,
@@ -41,9 +51,21 @@ impl Known {
 }
 
 impl Costs {
+    /// Keeping this conversation in the model's cache has cost something.
+    pub fn grow(&self, session: SessionId) {
+        self.more().insert(session);
+    }
+
+    fn more(&self) -> MutexGuard<'_, HashSet<SessionId>> {
+        self.more.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The newest first. Turns that are still running are missing. Waits for the disk.
     pub fn since(&self, store: &Store, since: Timestamp) -> Result<Vec<Cost>, StoreError> {
-        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        for session in take(&mut *self.more()) {
+            known.remove(&session);
+        }
         let mut sessions = store.list()?;
         // One panel may ask for a day and another one for a month, so whatever still exists stays.
         let exist: HashSet<SessionId> = sessions.iter().map(|it| it.info.id).collect();
@@ -79,6 +101,7 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
     let project = project.and_then(|project| files::path(&project.uri));
     let project = project.unwrap_or_default().to_string_lossy().into_owned();
     let id = session.info.id.to_string();
+    let kept = reader.costs_of_keeping()?;
     let mut costs = Vec::new();
     let mut before = None;
     let mut is_running = false;
@@ -89,12 +112,13 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
             is_running = heads.last().is_some_and(|newest| newest.ended.is_none());
         }
         before = Some(oldest.id);
-        costs.extend(heads.iter().filter_map(|head| {
-            let credits = credits(head).filter(|_| head.started >= since)?;
+        let is_wanted = |head: &&TurnHead| head.ended.is_some() && head.started >= since;
+        costs.extend(heads.iter().filter(is_wanted).filter_map(|head| {
             Some(Cost {
                 time: head.started.0,
                 model: head.model.clone(),
-                credits,
+                credits: credits(head.usage.cost?),
+                cache_credits: kept.get(&head.id).copied().map_or(0.0, credits),
                 project: project.clone(),
                 session: id.clone(),
             })
@@ -111,10 +135,8 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
     })
 }
 
-fn credits(head: &TurnHead) -> Option<f64> {
-    head.ended.as_ref()?;
-    let cost = head.usage.cost?;
-    match cost.unit {
-        CostUnit::CopilotAiCredit => Some(cost.nanos as f64 / 1e9),
+fn credits(price: Price) -> f64 {
+    match price.unit {
+        CostUnit::CopilotAiCredit => price.nanos as f64 / 1e9,
     }
 }

@@ -140,12 +140,15 @@ pub trait Host: Send + Sync {
 
 /// What a prompt has cost, as extensions get it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Cost {
     /// When the agent began, in milliseconds since 1970.
     pub time: u64,
     pub model: String,
     /// In AI credits.
     pub credits: f64,
+    /// What it has cost after that to keep the conversation in the model's cache.
+    pub cache_credits: f64,
     /// Its folder.
     pub project: String,
     pub session: String,

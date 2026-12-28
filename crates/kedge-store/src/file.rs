@@ -6,7 +6,12 @@
 //! change what's there. A file from a newer version is opened like any other, so there's no check
 //! for one.
 
-use std::{collections::BTreeMap, ops::ControlFlow, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::ControlFlow,
+    path::Path,
+    time::Duration,
+};
 
 use kedge_core::{
     agent::{
@@ -14,7 +19,7 @@ use kedge_core::{
         TurnHead,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
-    message::{Part, Usage},
+    message::{Cost, Part, Usage},
     time::Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
@@ -79,6 +84,9 @@ const BRANCHES: &str = "
 
 /// Prefix of the [host's own values](SessionInfo::extra) in `info`.
 const EXTRA: &str = "extra:";
+
+/// How a [`Part::Image`] looks in JSON, up to its hash.
+const BLOB: &str = "\"blob\":\"";
 
 /// What an import has left in `info` for the next one.
 const IMPORT: &str = "import";
@@ -383,6 +391,33 @@ impl SessionFile {
         set_info(&self.db, info, false)
     }
 
+    /// Adds the hashes of all content that this session has.
+    pub fn add_blobs(&self, all: &mut HashSet<String>) -> Result<(), StoreError> {
+        let mut query = self.db.prepare("SELECT id FROM blobs")?;
+        for id in query.query_map([], |row| row.get(0))? {
+            all.insert(id?);
+        }
+        // The prompts of imported sessions aren't in that table. What a stretch has comes from
+        // records that are, but it's better to look once too often. Reading the JSON would take much
+        // longer than this.
+        let mut query = self.db.prepare(
+            "SELECT body, bulk FROM log WHERE seq IN (SELECT first FROM turns)
+             UNION ALL SELECT body, bulk FROM log WHERE kind = 'stretch_started'",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..2 {
+                let text: Option<String> = row.get(column)?;
+                let text = text.unwrap_or_default();
+                for (at, name) in text.match_indices(BLOB) {
+                    let id = text[at + name.len()..].split('"').next();
+                    all.extend(id.map(str::to_owned));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn remove_branch(&self, id: SessionId) -> Result<(), StoreError> {
         let sql = "DELETE FROM branches WHERE id = ?1";
         self.db.execute(sql, [id.to_string()])?;
@@ -663,6 +698,23 @@ pub(crate) fn read_cost(db: &Connection) -> Result<Option<Spent>, StoreError> {
             kept: cost(kept).filter(|_| kept > 0),
         })
     }))
+}
+
+/// What came after turns only to keep the conversation in the server's cache.
+pub(crate) fn read_kept(db: &Connection) -> Result<HashMap<PromptId, Cost>, StoreError> {
+    let mut statement = db.prepare_cached(
+        "SELECT id, usage -> '$.kept.cost' FROM turns
+         WHERE usage ->> '$.kept.cost.unit' IS NOT NULL",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut kept = HashMap::new();
+    while let Some(row) = rows.next()? {
+        // Only a newer version knows other units.
+        if let Ok(cost) = serde_json::from_str(text(row, 1)?) {
+            kept.insert(PromptId(id(row, 0)?), cost);
+        }
+    }
+    Ok(kept)
 }
 
 pub(crate) fn read_heads(

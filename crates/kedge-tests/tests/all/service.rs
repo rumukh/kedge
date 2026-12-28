@@ -17,7 +17,10 @@ use kedge_link::{
 };
 use rustix::process::{Pid, Signal, kill_process};
 
-use crate::rig::{Follower, Rig, eventually, is_complete};
+use crate::{
+    cli,
+    rig::{Follower, Rig, end_of, eventually, is_complete},
+};
 
 /// Goes first, or it would start another host.
 struct Service(Child);
@@ -89,8 +92,7 @@ async fn a_service_knows_what_the_users_shell_knows() {
 
     // Somebody has changed their settings, and wants a new host for them.
     write_shell(&rig, "export NEW=1");
-    let stopped = rig.kedge(&["stop-host"]).output().unwrap();
-    assert!(stopped.status.success());
+    cli::fine(&rig, &["stop-host"]);
     let second = next_host(&mut client, first).await;
     if cfg!(target_os = "linux") {
         assert!(variables_of(second).contains(&"NEW=1".to_owned()));
@@ -98,7 +100,7 @@ async fn a_service_knows_what_the_users_shell_knows() {
 
     // Without an answer of the shell, it still works.
     write_shell(&rig, "exit 1");
-    assert!(rig.kedge(&["stop-host"]).output().unwrap().status.success());
+    cli::fine(&rig, &["stop-host"]);
     let third = next_host(&mut client, second).await;
     if cfg!(target_os = "linux") {
         assert!(variables_of(third).contains(&"FROM_SYSTEM=1".to_owned()));
@@ -149,7 +151,7 @@ async fn a_service_is_where_the_shell_says() {
         assert_eq!(usual.has_service(), usual.folder == place.folder);
         // So that its host ends, too.
         kill_process(service.pid(), Signal::TERM).unwrap();
-        assert!(service.0.wait().unwrap().success());
+        assert!(end_of(&mut service.0).success());
     }
 }
 
@@ -182,10 +184,8 @@ async fn a_service_survives_crashes_and_ends_when_it_should() {
     assert_eq!(client.events.iter().filter(is_new).count(), 3);
     // A client that could start one itself leaves it to the service.
     rig.kill_started_hosts();
-    let listed = rig.kedge(&["list"]).output().unwrap();
-    assert!(listed.status.success(), "{listed:?}");
-    let status = rig.kedge(&["status", "--json"]).output().unwrap();
-    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    cli::fine(&rig, &["list"]);
+    let status = cli::json(&rig, &["status"]);
     let parent = std::process::Command::new("ps")
         .args(["-o", "ppid=", "-p", &status["host"]["process"].to_string()])
         .output();
@@ -194,7 +194,7 @@ async fn a_service_survives_crashes_and_ends_when_it_should() {
 
     // The computer shuts down.
     kill_process(service.pid(), Signal::TERM).unwrap();
-    assert!(service.0.wait().unwrap().success());
+    assert!(end_of(&mut service.0).success());
     assert_eq!(rig.kill_started_hosts(), 0, "the host has ended, too");
 }
 

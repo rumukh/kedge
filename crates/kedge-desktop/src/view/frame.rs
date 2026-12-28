@@ -42,6 +42,7 @@ mod session;
 mod themes;
 
 pub use extensions::be_careful;
+pub use themes::offered;
 
 const NARROWEST_LIST: f32 = 200.0;
 const WIDEST_LIST: f32 = 520.0;
@@ -260,7 +261,11 @@ impl Frame {
                 self.look_again_later(cx);
                 cx.notify();
             }
-            News::About | News::Device => cx.notify(),
+            News::Device => {
+                self.tell_session(window, cx);
+                cx.notify();
+            }
+            News::About => cx.notify(),
             News::List => {
                 self.mark_seen(window, cx);
                 self.start_first(window, cx);
@@ -536,7 +541,7 @@ impl Frame {
 
     /// Both end with the pane.
     fn follow(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
-        self.extend(pane, cx);
+        self.extend(pane, window, cx);
         cx.subscribe_in(pane, window, |this, pane, event, window, cx| {
             match event {
                 pane::Event::Scrolled => this.remember_place(pane, cx),
@@ -547,7 +552,8 @@ impl Frame {
                     this.tell_current(cx);
                     this.tell_unsent(cx);
                     this.tell_known_skills(pane, cx);
-                    this.tell_session(cx);
+                    this.extend(pane, window, cx);
+                    this.tell_session(window, cx);
                 }
                 pane::Event::NeverThere => pane.update(cx, |pane, cx| pane.start_over(window, cx)),
             }
@@ -590,7 +596,7 @@ impl Frame {
         self.tell_current(cx);
         self.with_pane(cx, Pane::try_again);
         self.tell_unsent(cx);
-        self.tell_session(cx);
+        self.tell_session(window, cx);
         self.focus_pane(window, cx);
         self.close_old(cx);
         self.mark_seen(window, cx);
@@ -873,8 +879,7 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::CopyId, _, cx| this.copy_id(cx)))
             .on_action(cx.listener(|this, _: &commands::OpenSettings, window, cx| {
                 if !window.has_active_dialog(cx) {
-                    let extensions = this.known_extensions().clone();
-                    Preferences::open(&this.hosts, &extensions, window, cx);
+                    Preferences::open(&this.hosts, this.known_extensions(), window, cx);
                 }
             }))
             .on_action(

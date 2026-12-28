@@ -58,13 +58,22 @@ pub enum Event {
     About(Option<String>),
 }
 
-pub struct Area {
-    extensions: Entity<Extensions>,
+/// What the panels are about.
+pub struct Place<'a> {
     /// The name of the session on the screen: what comes after `ahp-session:/`. A new one has none
     /// yet.
+    pub session: Option<&'a str>,
+    /// Those of its host.
+    pub extensions: &'a Entity<Extensions>,
+    /// Why the user can't have panels there.
+    pub obstacle: Option<String>,
+}
+
+pub struct Area {
+    extensions: Entity<Extensions>,
+    /// See [`Place`].
     session: Option<String>,
-    /// It's on another device, where other extensions are.
-    is_elsewhere: bool,
+    obstacle: Option<SharedString>,
     is_visible: bool,
     tabs: Tabs,
     /// The one that the user has looked at last comes first.
@@ -81,19 +90,27 @@ impl Area {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let heard = cx.subscribe_in(&extensions, window, |this, _, news, window, cx| {
-            this.extensions_changed(news, window, cx);
-        });
+        let heard = Self::listen(&extensions, window, cx);
         Self {
             extensions,
             session: None,
-            is_elsewhere: false,
+            obstacle: None,
             is_visible: false,
             tabs: Tabs::default(),
             kept: Vec::new(),
             focus: cx.focus_handle(),
             _heard: heard,
         }
+    }
+
+    fn listen(
+        extensions: &Entity<Extensions>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(extensions, window, |this, _, news, _, cx| {
+            this.extensions_changed(news, cx);
+        })
     }
 
     pub fn tabs(&self) -> &Tabs {
@@ -130,7 +147,7 @@ impl Area {
         panel.cloned()
     }
 
-    fn extensions_changed(&mut self, news: &News, _: &mut Window, cx: &mut Context<Self>) {
+    fn extensions_changed(&mut self, news: &News, cx: &mut Context<Self>) {
         match news {
             News::Changed => {
                 self.follow_current(cx);
@@ -170,19 +187,24 @@ impl Area {
 
     // --- What's visible
 
-    /// Another session is on the screen now.
-    pub fn set_session(
-        &mut self,
-        session: Option<&str>,
-        is_elsewhere: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if (self.session.as_deref(), self.is_elsewhere) != (session, is_elsewhere) {
-            self.session = session.map(str::to_owned);
-            self.is_elsewhere = is_elsewhere;
-            self.follow_current(cx);
-            cx.notify();
+    /// Maybe another session is on the screen now, or the user may do something else with it.
+    pub fn set_place(&mut self, place: Place<'_>, window: &mut Window, cx: &mut Context<Self>) {
+        let session = place.session.filter(|_| place.obstacle.is_none());
+        let obstacle = place.obstacle.map(SharedString::from);
+        let is_same = self.extensions == *place.extensions
+            && self.session.as_deref() == session
+            && self.obstacle == obstacle;
+        if is_same {
+            return;
         }
+        if self.extensions != *place.extensions {
+            self.extensions = place.extensions.clone();
+            self._heard = Self::listen(&self.extensions, window, cx);
+        }
+        self.session = session.map(str::to_owned);
+        self.obstacle = obstacle;
+        self.follow_current(cx);
+        cx.notify();
     }
 
     /// Whether there's a place for it. If not, no extension has to draw anything.
@@ -196,6 +218,9 @@ impl Area {
 
     /// The open panels that exist. One that comes back later is where it was.
     fn open_panels(&self, cx: &App) -> Vec<(PanelName, SharedString)> {
+        if self.obstacle.is_some() {
+            return Vec::new();
+        }
         let extensions = self.extensions.read(cx);
         let open = self.tabs.open.iter();
         let open = open.filter_map(|name| Some((name.clone(), extensions.title(name)?)));
@@ -361,7 +386,7 @@ impl Area {
                     .overflow_x_scroll()
                     .children(tabs),
             )
-            .child(self.add_button(cx))
+            .children(self.obstacle.is_none().then(|| self.add_button(cx)))
             .child(div().flex_1())
             .children(current.and_then(|name| self.refresh_button(name, cx)))
             .children(current.map(|name| Self::menu_button(name.clone(), cx)))
@@ -544,20 +569,21 @@ impl Area {
 
     /// What's there without a panel.
     fn nothing(&self, current: Option<&PanelName>, cx: &mut Context<Self>) -> Div {
-        let mut others = self.others(cx);
-        let text = match (current, others.is_empty()) {
-            _ if self.is_elsewhere => {
-                others.clear();
-                "So far, panels only work in sessions on this computer."
-            }
-            (Some(_), _) => "This shows something once the session has started.",
-            (None, false) => "Panels that you can open here:",
+        let others = self.others(cx);
+        let text: SharedString = match (current, others.is_empty()) {
+            _ if self.obstacle.is_some() => self.obstacle.clone().unwrap_or_default(),
+            // Another device may be away. The window says that already.
+            _ if !self.extensions.read(cx).has_arrived() => SharedString::default(),
+            (Some(_), _) => "This shows something once the session has started.".into(),
+            (None, false) => "Panels that you can open here:".into(),
             (None, true) => {
                 "Extensions can show something here, such as a todo list or what your agents have \
                  cost. Ask an agent to make one."
+                    .into()
             }
         };
-        let others = others.into_iter().filter(|_| current.is_none());
+        let is_choice = current.is_none() && self.obstacle.is_none();
+        let others = others.into_iter().filter(|_| is_choice);
         let others = others.enumerate().map(|(index, (name, title))| {
             let label = format!("{title}  ({})", name.extension);
             Button::new(("open-panel", index))

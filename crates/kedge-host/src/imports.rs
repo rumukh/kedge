@@ -187,13 +187,14 @@ impl Imports {
         );
     }
 
-    /// Everything that other programs have. Some of it may be in the store as well.
-    pub fn summaries(&self) -> HashMap<SessionId, SessionSummary> {
+    /// Everything that other programs have. Some of it may be in the store as well. Also says
+    /// whether the first look goes on, so that there may be more.
+    pub fn summaries(&self) -> (HashMap<SessionId, SessionSummary>, bool) {
         let state = self.lock();
         let known = state.known.iter();
-        known
-            .map(|(id, known)| (*id, known.summary.clone()))
-            .collect()
+        let summaries = known.map(|(id, known)| (*id, known.summary.clone()));
+        let is_looking = self.importer.is_some() && !state.has_looked;
+        (summaries.collect(), is_looking)
     }
 
     fn hear(&self, host: &Host, news: News) {

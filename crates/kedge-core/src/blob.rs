@@ -16,9 +16,15 @@ impl fmt::Display for BlobId {
     }
 }
 
-/// Where such content is kept. Both calls block, so don't make them on an async thread.
+/// Where such content is kept. All calls block, so don't make them on an async thread.
 pub trait Blobs: Send + Sync {
     fn read(&self, id: &BlobId) -> io::Result<Bytes>;
+
+    /// Whether it's there. If so, it stays for long enough to save it in a session. Call this before
+    /// something refers to content that it hasn't written itself.
+    fn keep(&self, id: &BlobId) -> bool {
+        self.read(id).is_ok()
+    }
 
     /// Returns once the content is safely on disk. Writing the same content again is cheap.
     fn write(&self, content: &[u8]) -> io::Result<BlobId>;

@@ -375,7 +375,7 @@ impl View {
                     chat_read: true,
                     ..Marks::default()
                 };
-                (host.imports.summaries().remove(&id)?, marks)
+                (host.imports.summaries().0.remove(&id)?, marks)
             }
         };
         let last = &recent.turns.last()?.head;

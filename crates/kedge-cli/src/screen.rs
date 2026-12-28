@@ -248,7 +248,7 @@ impl Above {
     fn print(&self, text: &str) {
         let mut waiting = self.lock();
         if !waiting.is_writing {
-            return write_out(text);
+            return write_lines(text);
         }
         if waiting.text.is_empty() {
             let _ = self.calls.send(());
@@ -260,7 +260,16 @@ impl Above {
     pub fn end_line(&self) {
         let mut waiting = self.lock();
         waiting.is_writing = false;
-        write_out(&mem::take(&mut waiting.text));
+        write_lines(&mem::take(&mut waiting.text));
+    }
+}
+
+/// When the user presses Ctrl+C, a terminal on Unix also forgets what it hasn't shown yet. That can
+/// be the end of the user's line, and nothing else should be in the same one.
+fn write_lines(text: &str) {
+    const EMPTY_LINE: &str = "\r\x1b[K";
+    if !text.is_empty() {
+        write_out(&format!("{EMPTY_LINE}{text}"));
     }
 }
 

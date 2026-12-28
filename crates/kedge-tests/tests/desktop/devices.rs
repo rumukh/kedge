@@ -281,13 +281,17 @@ fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
 
 /// In their home folder on the server, people see `infra`, `notes` and `work/website`.
 pub async fn pair_with_home() -> Pair {
-    let (server, line) = pair::server().await;
+    pair_of(Rig::new(), Rig::new()).await
+}
+
+pub async fn pair_of(server: Rig, laptop: Rig) -> Pair {
+    let line = pair::only_way_to(&server, json!({})).await;
     let home = server.project().with_file_name("home");
     for folder in [".config", "infra", "notes", "work/website"] {
         fs::create_dir_all(home.join(folder)).unwrap();
     }
     start_server(&server);
-    let pair = Pair::between(server, line, Rights::Full).await;
+    let pair = Pair::with_laptop(laptop, server, line, Rights::Full).await;
     // If the user lets somebody in here, too, that's still only for this computer. Otherwise, Windows
     // would ask whoever works here about the network.
     pair::only_way_to(&pair.laptop, json!({})).await;
@@ -336,7 +340,7 @@ fn place(pane: &Pane, cx: &App) -> Option<String> {
 }
 
 /// Opens the first session that fits to this.
-async fn find(app: &mut Driver, words: &str, title: &str) {
+pub async fn find(app: &mut Driver, words: &str, title: &str) {
     app.press("ctrl-k");
     app.write(words);
     app.press("enter");
@@ -750,6 +754,11 @@ async fn only_watch(app: &mut Driver) {
     .await;
     assert!(app.look(|pane, cx| !pane.can_write(cx)));
     assert!(!app.is_there("send"));
+    // The code of an extension would have to run for a panel.
+    app.press("f9");
+    app.wait(Duration::from_millis(100)).await;
+    app.picture("no-panels");
+    app.press("f9");
     app.write("Nobody gets this");
     app.press("enter");
     for keys in ["ctrl-shift-a", "ctrl-shift-u", "f2"] {
