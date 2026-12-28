@@ -50,7 +50,7 @@ A native agent harness that can extend itself while it runs, including its own U
 - **The UI is only a client.** It uses the same protocol for this machine and for others. Closing or crashing it never stops an agent.
 - **The host owns** sessions, the agent loop, tools and storage. There is one host per user per machine.
 - **Extension code runs only in its own process,** one per extension. The host can kill and restart it without losing a session.
-- **A small supervisor** starts the host and swaps versions. It runs outside the host and outside any shell command, so an agent can update the app it's running in.
+- **A small supervisor** starts the host and swaps versions. It runs outside the host and outside any shell command, so an agent can update the app it's running in. See [Handover](#handover-to-a-new-version).
 - **The loop is a pure state machine:** events in, actions out. Tests replay it with a fake model, a fake clock and injected failures.
 
 ## Crates
@@ -70,15 +70,15 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-extension-messages` | What these programs, the host and clients tell each other about extensions |
 | `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
+| `kedge-supervisor` | Starts the host, and changes it to other versions |
+| `kedge-launcher` | The programs with a path that never changes. They start the version that counts |
 | `kedge-cli` | `kedge`, a small command-line client |
 | `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt. Its view only exists on Windows so far |
 | `kedge-editor` | The prompt editor of the desktop app |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
-| `kedge-package` | Puts together what Kedge ships, such as ripgrep and the licences of everything in it. It isn't shipped itself |
-
-The supervisor gets a crate of its own later.
+| `kedge-package` | Puts together what Kedge ships: a version with all its programs, ripgrep, and the licences of everything in it. It isn't shipped itself |
 
 ## Rules the code must keep
 
@@ -214,8 +214,8 @@ Extension hooks can add to a request but never rewrite what was already sent.
 
 ## Host
 
-- **Clients start it** when there's none, and it outlives them. A folder can have only one host. When several start at once, one wins and the others end.
-- **On a Linux server, it can be a service** (`kedge service install`), so that it starts with the computer and nobody has to log in. systemd starts a small parent. That one asks the user's shell for its environment, because otherwise agents wouldn't find what `.profile` and `.bashrc` set, and starts the host with it. If the host dies, the next one is there after a moment. Clients leave it to the service then to start hosts.
+- **Clients start it** when there's none, and it outlives them. To be exact, they start a supervisor, and that one starts the host. A folder can have only one of each. When several start at once, one wins and the others end.
+- **On a Linux server, it can be a service** (`kedge service install`), so that it starts with the computer and nobody has to log in. The service is the supervisor. It asks the user's shell for its environment, because otherwise agents wouldn't find what `.profile` and `.bashrc` set, and starts the host with it. If the host dies, the next one is there after a moment. Clients leave it to the service then to start hosts.
 - **Each open session has a thread of its own** with its agent. A slow disk holds up only that session, and so does a crash: the session is opened again from the disk. After a minute without work and without anyone watching, it's closed.
 - **Clients never wait for work.** Threads that do nothing else serve them. Models, tools and files use others.
 - **Each step has the same order:** save, start what follows, tell all clients, answer the one that asked. So a client that has an answer has already seen everything that led to it.
@@ -296,17 +296,54 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 ## Handover to a new version
 
-1. The agent builds and tests a new version in its own folder, then runs `kedge handover`. The command only records the request and returns.
-2. The supervisor starts the new version on standby while the old one keeps working. A version that can't start is dropped here.
-3. When the step ends, the host starts nothing new and gives running commands up to 60 seconds. After that the user chooses to wait or interrupt. If nobody answers, the other sessions carry on, and Kedge tries again when the command has ended.
-4. The new host opens the sessions with unfinished work and passes a health check. The UI restarts itself with the same window, drafts and scroll position.
-5. If the new version fails, the old one comes back. That also happens later, if it fails three times within ten minutes.
+**What happens:**
 
-- **Storage changes only ever add,** so the old version can still read everything. New storage features stay unused until the new version has proven itself.
-- **Slow isn't stuck.** The host answers the supervisor from a thread of its own and says what its main loop is doing. Simple pings killed healthy hosts on a busy machine.
+1. **An agent builds and tests** a new version in a folder of its own, then runs `kedge handover`. That builds all programs, puts them into Kedge's folder as a new version, tells the host, and returns. A user can do the same in a terminal.
+2. **The supervisor tries it.** Every file has to be complete, and every program has to start. Then the new host starts on standby, while the old one works on. A version that can't start is dropped here, and nobody notices anything.
+3. **Everything comes to rest.** When the agent's step has ended, the host starts nothing new and gives running commands up to 60 seconds. After that the user chooses to wait, to stop them, or to call it off. If nobody answers for another minute, the other sessions carry on, and Kedge tries again when the commands have ended.
+4. **The new host takes over.** It opens the sessions with unfinished work, and their agents go on. The one that wanted this version hears that it's there. The window changes as well, see below.
+5. **It proves itself.** The agent that wanted it gets an answer from the model. If there was a window, the new one shows a chat. Until then, and for ten seconds at least, the version is on probation, and the last one still counts.
+6. **If it fails, the last version comes back,** and the agent hears why. That also happens later, if the host fails three times within ten minutes, or if the window doesn't work.
+
+**Where versions are.** Windows can't replace a program that's running, so they're side by side in Kedge's folder:
+
+```text
+bin/                              programs that start the version that counts
+versions/
+  state                           which one that is, and how the changes before have ended
+  0.1.0/                          a release
+  20261227-201500-ab12cd3/        a build from this computer
+    version.json                  where it comes from, what's new, and the hash of each file
+    kedge, kedge-host, …
+```
+
+- **A version never changes.** It only gets its name when all of it is on the disk. The last two that counted stay, and so does the last release. All others are deleted when nobody uses them any more.
+- **`bin` is for everything that remembers a path for years:** start menus, pinned windows, services and shells. A new version brings its own launchers, but they only get there when it has proven itself.
+
+**What keeps Kedge alive:**
+
+- **The decision is a pure state machine,** like the agent loop. A simulation plays it with bad versions, hosts and supervisors that are killed at any moment, a disk that's full and a clock that jumps. After each of them, Kedge has to end up with a version that works. Tests with real programs do the same.
+- **The state changes in one step.** There are always two copies of it, and the newest one that's whole counts. If both are lost, the version that's running counts.
+- **Whoever is left starts the others.** The supervisor starts the host, the host starts a supervisor, and clients start both. If the supervisor dies, the host and its commands go on, and the next supervisor finds them.
+- **The supervisor changes, too.** Once a version counts, its own supervisor takes over. If that one doesn't work, the old one stays.
+- **Slow isn't stuck.** The host answers the supervisor from a thread of its own and says what its main loop is doing. Simple pings killed healthy hosts on a busy machine. Time in which the supervisor couldn't run itself doesn't count.
+- **Some failures say nothing about the version:** no network, an expired sign-in, a rate limit, a window that nobody had open, or a computer without a screen. Then the probation goes on, and after ten minutes the version counts.
 - **One damaged session file isn't a broken version.** It's set aside, and everything else opens.
-- **The supervisor needs someone to start it.** That's the client on a desktop, and a system service on a headless machine.
+- **Storage changes only ever add,** so the old version can still read everything. New storage features stay unused until the new version has proven itself.
 
+**The way back by hand** is `kedge versions back`, or a button in the settings of the window. It works without a window, without a host and without a supervisor, and even if no program of the version starts, because the launcher in `bin` can do it alone. If the window doesn't come after a start, the launcher also offers it.
+
+**What agents may do.** `kedge handover` doesn't ask, because it can be undone, and Kedge undoes it by itself. It refuses code that doesn't have the commit of the version that runs, because the user would lose what's in there. What can't be undone is stopping the commands of others. So only the user can do that (`--now`), or decide about a version that waits. A command that changes something in `versions` or `bin` leads to a question. Agents find all of this in the skill `change-kedge`, and only when they need it.
+
+**The window** is a program of the version, too. When the host has changed, the app starts the one of the new version, and both work together for a moment:
+
+1. The new app gets ready without showing anything. It already has the session that's on the screen.
+2. As soon as the user isn't typing, the old one saves everything and lets go of its folder. Until the last step, it still takes everything that the user does.
+3. The new one paints its window right behind the old one, in the same place, also if that's maximized, minimized or in full screen.
+4. It gets what the user has done in the meantime, and comes to the front if the old one was there. From the saving to here, it takes about a tenth of a second.
+5. The old one goes on for a minute without a window. If the new one crashes, hangs or doesn't show anything, it tells the supervisor, and starts itself again.
+
+**On Linux with systemd,** the supervisor and each host have a control group of their own. So the limits for extensions work, and systemd can start the supervisor again without touching the host. Only somebody who stops the service stops both.
 ## Desktop app
 
 `kedge-desktop` is the window in which the user works all day: the list of sessions, the conversation and the prompt. It's a client like `kedge`. What it shows comes from a host. It only keeps what the window looked like, the settings and the drafts.
@@ -320,7 +357,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 - **One list has all commands and their keys.** Everything works without a mouse. A key that stops or allows something can't do it by accident: Escape has to come twice, and a question only takes an answer once the user has seen all of it.
 - **A problem is a sentence and says what to do,** mostly with a button for it: no connection, a host that doesn't start, nobody signed in, the download before the first use, a model or a folder that's gone, a full disk.
 - **Notifications** come a second after an agent is done, has failed or asks for something, and only if the window isn't active. They lead to the session and go away when the user comes back.
-- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts.
+- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts. The same goes for a [change to another version](#handover-to-a-new-version). Then the window says what's new, or why the last version is back. The settings say which version it is, where it comes from and since when it counts.
 
 **How it works:**
 
