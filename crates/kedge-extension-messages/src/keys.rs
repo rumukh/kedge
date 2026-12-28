@@ -18,18 +18,19 @@ const NAMED: [&str; 14] = [
     "pagedown",
 ];
 
-/// The window needs these itself, or Windows does. A test of `kedge-desktop` finds out if this isn't
-/// right any more.
+/// The window needs these itself, or the system does. It's one list for Windows and Linux, because the
+/// same extension can be used on both. A test of `kedge-desktop` finds out if this isn't right any
+/// more.
 const TAKEN: &str = "\
     ctrl-a ctrl-shift-a ctrl-b ctrl-c alt-c ctrl-shift-d ctrl-e ctrl-shift-e ctrl-f ctrl-h ctrl-i \
     ctrl-shift-i ctrl-k ctrl-shift-l ctrl-m ctrl-n ctrl-shift-n alt-n ctrl-o ctrl-shift-p ctrl-q \
     ctrl-shift-u ctrl-v ctrl-shift-v ctrl-x ctrl-shift-x ctrl-y alt-y ctrl-z ctrl-shift-z \
     ctrl-0 ctrl-= ctrl-[ ctrl-] ctrl-, ctrl-. ctrl-enter alt-enter alt-escape \
     alt-shift-escape alt-space alt-shift-space ctrl-tab alt-tab alt-shift-tab ctrl-backspace \
-    ctrl-shift-backspace ctrl-delete ctrl-up ctrl-shift-up alt-up ctrl-down ctrl-shift-down \
-    alt-down ctrl-left ctrl-shift-left alt-shift-left ctrl-right ctrl-shift-right \
-    alt-shift-right ctrl-home ctrl-shift-home ctrl-end ctrl-shift-end ctrl-pageup \
-    ctrl-pagedown f1 f2 alt-f4 alt-shift-f4 f6 f7 f8 f9 shift-f10 f11";
+    ctrl-shift-backspace ctrl-delete ctrl-up ctrl-shift-up alt-up alt-shift-up ctrl-down \
+    ctrl-shift-down alt-down alt-shift-down ctrl-left ctrl-shift-left alt-shift-left ctrl-right \
+    ctrl-shift-right alt-shift-right ctrl-home ctrl-shift-home ctrl-end ctrl-shift-end \
+    ctrl-pageup ctrl-pagedown f1 f2 alt-f4 alt-shift-f4 f6 f7 f8 f9 shift-f10 f11";
 
 /// With neither `ctrl` nor `alt`, it would be in the way when somebody types. With both, too: on
 /// many keyboards, that's the key for further characters.
