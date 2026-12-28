@@ -148,7 +148,7 @@ impl Task {
         let request = ModelRequest {
             model: choice.model.clone(),
             effort: choice.effort.clone(),
-            effort_changes: Vec::new(),
+            asked: Vec::new(),
             system: self.system.clone(),
             tools: tools(),
             history: serde_json::from_str(&saved).unwrap(),
