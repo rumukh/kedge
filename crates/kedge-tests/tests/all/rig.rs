@@ -189,9 +189,12 @@ impl Rig {
 
     /// With everything that extensions need. Without a host yet.
     pub fn with_extensions() -> Self {
-        let mut rig = Self::new();
-        rig.programs = Some(programs::programs());
-        rig
+        Self::new().and_extensions()
+    }
+
+    pub fn and_extensions(mut self) -> Self {
+        self.programs = Some(programs::programs());
+        self
     }
 
     /// Writes a file into the folder of the project.

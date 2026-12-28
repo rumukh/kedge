@@ -20,21 +20,22 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, Zoned};
 use kedge_link::{
-    devices::{DEVICES, PairedDevice, PairingCode, Rights},
+    client::Failure,
+    devices::{DEVICES, PairedDevice, PairingCode, Rights, TakenBack},
     remote::key::DeviceId,
 };
 
 use super::{
     commands,
     files::open_address,
-    hosts::{Changed, Hosts},
+    hosts::{Changed, Hosts, Show},
     icon::Icon,
     look::Look as _,
 };
 use crate::{
-    devices::{addresses, plain},
+    devices::{Ended, EndedIn, addresses, plain},
     host::{Host, News},
-    key::HostId,
+    key::{HostId, SessionKey},
     link::Connection,
     words,
 };
@@ -45,6 +46,10 @@ const ASKS: Option<&str> = match (cfg!(windows), cfg!(target_os = "macos")) {
     (_, true) => Some("macOS"),
     _ => None,
 };
+
+/// What the user has to know before a device may do less.
+const ENDS: &str = "What it has started ends as well: its waiting prompts, the agents that are \
+                    working on one of its prompts, and commands that it has approved.";
 
 /// What to do about a device that somebody else has had.
 const LOST_DEVICE: &str = "https://github.com/rumukh/kedge/blob/main/docs/server.md#a-lost-device";
@@ -60,8 +65,7 @@ pub struct DevicesPage {
     paired: Option<Result<SharedString, SharedString>>,
     /// The code with which another device gets in here.
     shown: Option<Shown>,
-    /// How the last change of who gets in has ended.
-    changed: Option<Result<SharedString, SharedString>>,
+    changed: Option<Change>,
     renaming: Option<Renaming>,
     /// The hosts that tell who gets in there. Those that aren't there do it later.
     followed: HashMap<HostId, Task<()>>,
@@ -77,6 +81,25 @@ enum Shown {
         _task: Task<()>,
     },
     Code(PairingCode),
+}
+
+/// How the last change of who gets in has ended.
+struct Change {
+    /// Where that was.
+    host: HostId,
+    result: Result<SharedString, SharedString>,
+    /// What had to end because of it, if the host says so.
+    ended: Option<Ended>,
+}
+
+impl Change {
+    fn here(result: Result<SharedString, SharedString>) -> Self {
+        Self {
+            host: HostId::here(),
+            result,
+            ended: None,
+        }
+    }
 }
 
 /// Which device gets another name.
@@ -327,7 +350,8 @@ impl DevicesPage {
                     Ok(code) => this.shown = Some(Shown::Code(code)),
                     Err(problem) => {
                         this.shown = None;
-                        this.changed = Some(Err(plain(&problem.to_string()).into()));
+                        let problem = plain(&problem.to_string());
+                        this.changed = Some(Change::here(Err(problem.into())));
                     }
                 }
                 cx.notify();
@@ -356,7 +380,7 @@ impl DevicesPage {
             None => Err("The code isn't good any more. Make another one.".into()),
         };
         self.shown = None;
-        self.changed = Some(result);
+        self.changed = Some(Change::here(result));
     }
 
     fn take_code_back(&mut self, cx: &mut App) {
@@ -372,19 +396,23 @@ impl DevicesPage {
         .detach();
     }
 
-    /// Changes something about who gets in on one of the hosts.
-    fn change_guests<F>(&mut self, work: F, done: String, cx: &mut Context<Self>)
+    /// Changes something about who gets in on this host.
+    fn change_guests<F>(&mut self, host: HostId, work: F, done: String, cx: &mut Context<Self>)
     where
-        F: Future<Output = Result<(), kedge_link::client::Failure>> + Send + 'static,
+        F: Future<Output = Result<Option<TakenBack>, Failure>> + Send + 'static,
     {
         self.changed = None;
         let work = cx.background_spawn(work);
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (result, ended) = match work.await {
+                Ok(taken) => (Ok(done.into()), taken.as_ref().map(Ended::from)),
+                Err(problem) => (Err(plain(&problem.to_string()).into()), None),
+            };
             let _ = this.update(cx, |this, cx| {
-                this.changed = Some(match result {
-                    Ok(()) => Ok(done.into()),
-                    Err(problem) => Err(plain(&problem.to_string()).into()),
+                this.changed = Some(Change {
+                    host,
+                    result,
+                    ended,
                 });
                 cx.notify();
             });
@@ -403,7 +431,33 @@ impl DevicesPage {
         let link = self.hosts.read(cx).get(id).link.clone();
         let device = device.id.clone();
         let change = async move { link.change_guest(device, None, Some(rights)).await };
-        self.change_guests(change, done, cx);
+        self.change_guests(id.clone(), change, done, cx);
+    }
+
+    fn ask_to_let_watch(
+        &self,
+        id: &HostId,
+        device: &PairedDevice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on = self.hosts.read(cx).get(id).on();
+        let (this, id, device) = (cx.weak_entity(), id.clone(), device.clone());
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (this, id, device) = (this.clone(), id.clone(), device.clone());
+            dialog
+                .title(format!("Only let {} watch{on}?", device.name))
+                .description(format!(
+                    "It still sees everything, but it can't change anything any more. {ENDS}"
+                ))
+                .show_cancel(true)
+                .ok_text("Only let it watch")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_rights(&id, &device, cx));
+                    true
+                })
+        });
     }
 
     fn ask_to_lock_out(
@@ -419,10 +473,10 @@ impl DevicesPage {
             let (this, id, device) = (this.clone(), id.clone(), device.clone());
             dialog
                 .title(format!("Lock out {}{on}?", device.name))
-                .description(
-                    "From this moment on, it doesn't get in any more. If somebody else has used it, \
-                     there's more to do. The end of this page leads to what that is.",
-                )
+                .description(format!(
+                    "From this moment on, it doesn't get in any more. {ENDS} If somebody else has \
+                     used it, there's more to do. The end of this page leads to what that is."
+                ))
                 .show_cancel(true)
                 .ok_text("Lock it out")
                 .ok_variant(ButtonVariant::Danger)
@@ -442,7 +496,8 @@ impl DevicesPage {
         };
         let done = format!("{} is locked out{}.{others}", device.name, host.on());
         let (link, device) = (host.link.clone(), device.id.clone());
-        self.change_guests(async move { link.lock_out(device).await }, done, cx);
+        let lock_out = async move { link.lock_out(device).await };
+        self.change_guests(id.clone(), lock_out, done, cx);
     }
 }
 
@@ -485,7 +540,7 @@ impl DevicesPage {
                 let link = self.hosts.read(cx).get(&id).link.clone();
                 let done = format!("Its name is {name} now.");
                 let change = async move { link.change_guest(device, Some(name), None).await };
-                self.change_guests(change, done, cx);
+                self.change_guests(id, change, done, cx);
             }
         }
     }
@@ -511,6 +566,60 @@ impl DevicesPage {
         };
         let line = div().text_size(cx.small()).text_color(color);
         Some(line.child(text.clone()))
+    }
+
+    /// How the last change on this host has ended, and what has ended with it.
+    fn outcome(&self, id: &HostId, cx: &mut Context<Self>) -> Option<Div> {
+        let change = self.changed.as_ref().filter(|change| change.host == *id)?;
+        let result = Self::result(Some(&change.result), cx);
+        let Some(ended) = &change.ended else {
+            return result;
+        };
+        let intro =
+            (!ended.sessions.is_empty()).then(|| Self::about("What it had started has ended:", cx));
+        let sessions = ended.sessions.iter().enumerate();
+        let sessions = sessions.map(|(index, it)| {
+            let EndedIn {
+                session,
+                title,
+                what,
+            } = it;
+            let key = SessionKey::new(id, session);
+            let show = Button::new(("ended", index))
+                .ghost()
+                .xsmall()
+                .label("Show")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let wanted = Show(key.clone());
+                    this.hosts.update(cx, |_, cx| cx.emit(wanted));
+                }));
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(cx.space(0.6))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(cx.space(14.0))
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title.clone()),
+                )
+                .child(Self::about(what.clone(), cx).flex_1().min_w_0())
+                .child(show)
+        });
+        let sessions: Vec<Div> = sessions.collect();
+        let others = ended.others.iter().cloned();
+        let others: Vec<Div> = others.map(|text| Self::about(text, cx)).collect();
+        let lines = div().w_full().flex().flex_col().gap(cx.space(0.4));
+        Some(
+            lines
+                .children(result)
+                .children(intro)
+                .children(sessions)
+                .children(others),
+        )
     }
 
     /// A device, what's to say about it, and what the user can do.
@@ -630,15 +739,16 @@ impl DevicesPage {
             let rights = {
                 let (id, device) = (id.clone(), device.clone());
                 let label = match device.rights {
-                    Rights::Full => "Only let it watch",
+                    Rights::Full => "Only let it watch…",
                     Rights::ViewOnly => "Give it full control",
                 };
                 Button::new(("rights", index))
                     .ghost()
                     .xsmall()
                     .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_rights(&id, &device, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| match device.rights {
+                        Rights::Full => this.ask_to_let_watch(&id, &device, window, cx),
+                        Rights::ViewOnly => this.set_rights(&id, &device, cx),
                     }))
             };
             let lock_out = {
@@ -748,7 +858,7 @@ impl DevicesPage {
                 let line = div().text_size(cx.small()).text_color(cx.theme().danger);
                 line.child(plain(&problem))
             }))
-            .children(Self::result(self.changed.as_ref(), cx))
+            .children(self.outcome(&here, cx))
     }
 
     /// What the user has to enter on the other device.
@@ -825,9 +935,11 @@ impl DevicesPage {
             .collect();
         let sections = hosts.into_iter().map(|(id, name)| {
             let guests = self.guests(&id, cx);
+            let outcome = self.outcome(&id, cx);
             section(cx)
                 .child(Self::title(format!("Who gets in on {name}")))
                 .children(guests)
+                .children(outcome)
         });
         sections.collect()
     }

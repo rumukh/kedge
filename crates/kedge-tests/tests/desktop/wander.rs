@@ -832,11 +832,13 @@ pub async fn walk(app: &mut Driver) {
     app.picture("after");
     app.agree().await;
     app.until_it("answer to everything in the panel", |frame, cx| {
-        let panel = frame.area().read(cx).panel(cx);
-        panel.is_none_or(|panel| {
+        let area = frame.area().read(cx);
+        area.panel(cx).is_none_or(|panel| {
             let panel = panel.read(cx);
             let shown = panel.shown();
-            !panel.is_waiting() && (shown.sheet.is_some() || shown.problem.is_some())
+            // One that nobody sees gets nothing new.
+            let is_complete = shown.sheet.is_some() || shown.problem.is_some();
+            !panel.is_waiting() && (is_complete || !area.is_visible())
         })
     })
     .await;

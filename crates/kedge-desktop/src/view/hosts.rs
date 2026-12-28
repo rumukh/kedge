@@ -72,6 +72,11 @@ pub struct Extended {
 
 impl EventEmitter<Extended> for Hosts {}
 
+/// The user wants to see this session, also from a page that doesn't know the window.
+pub struct Show(pub SessionKey);
+
+impl EventEmitter<Show> for Hosts {}
+
 impl Hosts {
     pub fn new(here: Host) -> Self {
         let nobody = Host::there(HostId::nobody(), Link::to_nowhere(), Device::unknown());

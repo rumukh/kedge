@@ -23,7 +23,7 @@ use ahp_types::{
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
-use kedge_panels::area::Tabs;
+use kedge_panels::area::{Tabs, Written};
 use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
@@ -141,6 +141,9 @@ pub struct Panels {
     pub is_open: bool,
     pub width: f32,
     pub tabs: Tabs,
+    /// What the user has written into them, and that's nowhere else.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<Written>,
 }
 
 impl Default for Panels {
@@ -149,6 +152,7 @@ impl Default for Panels {
             is_open: false,
             width: 380.0,
             tabs: Tabs::default(),
+            texts: Vec::new(),
         }
     }
 }
@@ -338,7 +342,12 @@ impl Loaded {
 
     /// What has changed since all of this was saved.
     pub fn take(&mut self, late: Late) {
-        let Late { drafts, shown } = late;
+        let Late {
+            drafts,
+            shown,
+            texts,
+        } = late;
+        self.state.panels.texts = texts;
         for draft in drafts {
             self.drafts
                 .retain(|old| !old.belongs_to(&draft.session, &draft.chat));
@@ -364,6 +373,8 @@ pub struct Late {
     pub drafts: Vec<Saved>,
     /// The session on the screen and its chat.
     pub shown: Option<(SessionKey, Uri)>,
+    /// What's only in the panels.
+    pub texts: Vec<Written>,
 }
 
 /// Reads everything. Blocks.
@@ -944,11 +955,18 @@ mod tests {
         };
         let shown = Some((page.session.clone(), page.chat.clone()));
         let nothing = saved("a", Prompt::default());
+        let text = Written {
+            channel: "x-kedge-panel:/todo/main/a".into(),
+            field: "new".into(),
+            text: "Late".into(),
+        };
         loaded.take(Late {
             drafts: vec![nothing, saved("b", "Late"), page.clone(), other],
             shown: shown.clone(),
+            texts: vec![text.clone()],
         });
         assert_eq!(loaded.drafts, [new, saved("b", "Late"), page]);
+        assert_eq!(loaded.state.panels.texts, [text]);
         assert_eq!((loaded.shown(), &loaded.state.shown), (None, &shown));
 
         store.hold(false);
