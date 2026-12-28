@@ -24,6 +24,9 @@ const HOST: &str = "lock";
 /// Has a folder for each version of Kedge.
 pub const VERSIONS: &str = "versions";
 
+/// On Windows, the host of the version that runs has a second name in there.
+pub const HOST_FOLDER: &str = "host";
+
 /// What's known about a version, in its folder.
 pub const ABOUT_VERSION: &str = "version.json";
 
@@ -40,9 +43,10 @@ pub enum Own {
 }
 
 /// What the programs need. If all of it is gone, the next installation brings it back.
-pub const PROGRAMS: [Own; 9] = [
+pub const PROGRAMS: [Own; 10] = [
     Own::Folder("bin"),
     Own::Folder("copilot/runtime"),
+    Own::Folder(HOST_FOLDER),
     Own::File("host.sock"),
     Own::File("host.sock-supervisor"),
     Own::File(HOST),

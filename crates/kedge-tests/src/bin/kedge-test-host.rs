@@ -11,6 +11,7 @@ use std::{
 use kedge_host::{Parts, Programs};
 use kedge_instructions::UserFolders;
 use kedge_link::place::Place;
+use kedge_supervisor::run::own_folder;
 use kedge_tests::{
     COPILOT, FakeAccount, Flavour, LINGER, PATIENCE, hosts, script::ScriptedModel, tools,
 };
@@ -51,16 +52,14 @@ fn main() -> ExitCode {
         misbehave(flavour);
         let mut models = ScriptedModel::new(place.folder.join("requests.jsonl"));
         models.is_misunderstood = flavour == Flavour::CantTalkToModels;
-        let program = std::env::current_exe().map_err(|error| error.to_string())?;
-        let probe =
-            program.with_file_name(format!("kedge-test-probe{}", std::env::consts::EXE_SUFFIX));
+        let own = own_folder().map_err(|error| error.to_string())?;
+        let probe = own.join(format!("kedge-test-probe{}", std::env::consts::EXE_SUFFIX));
         // Cargo doesn't always put all programs into the same folder.
         let probe = std::env::var_os("KEDGE_TEST_PROBE").map_or(probe, Into::into);
         let crash = place.folder.join("crash");
         // Tests that need them say where they are.
-        let find = |variable, name: &str| {
-            std::env::var_os(variable).map_or(program.with_file_name(name), Into::into)
-        };
+        let find =
+            |variable, name: &str| std::env::var_os(variable).map_or(own.join(name), Into::into);
         Ok(Parts {
             programs: Programs {
                 engine: find("KEDGE_ENGINE", "kedge-engine"),

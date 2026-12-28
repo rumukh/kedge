@@ -16,6 +16,7 @@ use kedge_models::{
     copilot::{self, Copilot, DeviceCode, Options, SignInSource},
 };
 use kedge_store::Store;
+use kedge_supervisor::run::own_folder;
 use kedge_tools::Tools;
 
 use crate::{Account, LINGER, PATIENCE, Parts, Programs, SignedIn, User, start};
@@ -71,16 +72,15 @@ fn own_files(folder: &Path) -> Vec<PathBuf> {
 
 /// The folders of programs for agents: `rg`, and `kedge` in the same version as this host.
 fn own_programs() -> Vec<PathBuf> {
-    let own = env::current_exe().ok();
-    let own = own.as_deref().and_then(Path::parent);
-    own.map_or_else(Vec::new, |own| vec![own.join("tools"), own.to_owned()])
+    let own = own_folder();
+    own.map_or_else(|_| Vec::new(), |own| vec![own.join("tools"), own])
 }
 
-/// The two programs for extensions are next to this one.
+/// The two programs for extensions are in the folder of this version, too.
 fn programs() -> Programs {
-    let here = env::current_exe().unwrap_or_default();
+    let here = own_folder().unwrap_or_default();
     let find = |variable: &str, name: &str| {
-        let program = here.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX));
+        let program = here.join(format!("{name}{}", env::consts::EXE_SUFFIX));
         env::var_os(variable).map_or(program, PathBuf::from)
     };
     let engine = find("KEDGE_ENGINE", "kedge-engine");
@@ -88,8 +88,8 @@ fn programs() -> Programs {
     // While somebody works on Kedge, it's in the folder of its own workspace.
     if cfg!(debug_assertions)
         && !builder.exists()
-        && let (Some(name), Some(target)) = (builder.file_name(), here.parent())
-        && let Some(root) = target.ancestors().nth(2)
+        && let Some(name) = builder.file_name()
+        && let Some(root) = here.ancestors().nth(2)
     {
         let own = root.join("crates/kedge-builder/target/debug").join(name);
         if own.exists() {

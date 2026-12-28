@@ -17,6 +17,7 @@ use std::{
 
 use async_trait::async_trait;
 use kedge_host::{Account, SignedIn, User};
+use kedge_supervisor::run::own_folder;
 
 /// With this variable, the fake account behaves like on a computer without a keyring.
 pub const NO_KEYRING: &str = "KEDGE_TEST_NO_KEYRING";
@@ -88,7 +89,7 @@ impl Flavour {
 
     /// The one of this program.
     pub fn own() -> Self {
-        let own = env::current_exe().map(|own| own.with_file_name(FLAVOUR));
+        let own = own_folder().map(|own| own.join(FLAVOUR));
         let words = own.and_then(fs::read_to_string).unwrap_or_default();
         let mut all = FLAVOURS.iter();
         let own = all.find(|(_, it)| *it == words);

@@ -119,6 +119,12 @@ function Wait-Settled([string] $version) {
     } 180
 }
 
+# Windows' firewall knows the host by its path. With another one, no other device could reach it.
+function Assert-Path {
+    $paths = @(Get-Programs | Where-Object Name -EQ 'kedge-host' | ForEach-Object Path)
+    Assert ("$paths" -eq "$kedgeFolder\host\kedge-host.exe") 'the host has the path that all versions have'
+}
+
 function Assert-Listed([string] $version) {
     $entry = Get-ItemProperty $listed
     Assert ($entry.DisplayName -eq 'Kedge' -and $entry.DisplayVersion -eq $version) "the list of apps has $version"
@@ -267,6 +273,7 @@ try {
     Wait-Window $First
     Wait-Settled $First
     Assert-Listed $First
+    Assert-Path
     $link = (New-Object -ComObject Shell.Application).NameSpace((Split-Path $shortcut)).ParseName((Split-Path $shortcut -Leaf))
     Assert ($link.ExtendedProperty('System.AppUserModel.ID') -eq 'Kedge.Desktop') "it's in the Start menu, and Windows knows which window belongs to it"
     foreach ($program in Get-Programs) {
@@ -298,6 +305,7 @@ try {
     Wait-Settled $Next
     Save-Picture 'the next window'
     Assert-Listed $Next
+    Assert-Path
     Assert ((Invoke-Setup (Setup 'first')) -ne 0) "the installer of $First doesn't take it away again"
     Assert ((Get-Current) -eq $Next) "it's still $Next"
 

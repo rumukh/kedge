@@ -170,17 +170,22 @@ async fn a_release_is_installed_from_its_folder() {
     works(&install(&rig, &last, &["--anyway"]));
     client.settles("0.11.0").await;
     assert!(rig.state().before.contains(&Version::named("own")));
+}
 
-    // None of them starts any more. But the last one is still what the user wants to have.
-    drop(client);
+/// It's still what the user wants to have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_can_take_the_place_of_one_that_doesnt_start_any_more() {
+    let rig = Rig::without_versions();
+    works(&install(&rig, &unpacked(&rig, "0.2.0"), &[]));
     works(&kedge(&rig, &["stop-host"]));
-    for version in rig.versions().all() {
-        let version = Version::named(version.name);
-        fs::remove_file(rig.versions().program(&version, program::HOST)).unwrap();
-    }
+    let host = rig
+        .versions()
+        .program(&Version::named("0.2.0"), program::HOST);
+    fs::remove_file(host).unwrap();
+    let earlier = unpacked(&rig, "0.1.0");
     assert!(fails(&install(&rig, &earlier, &[])).contains("later than 0.1.0"));
-    assert_eq!(counts(&rig), "0.11.0");
-    works(&install(&rig, &earlier, &["--anyway"]));
+    assert_eq!(counts(&rig), "0.2.0");
+    assert!(works(&install(&rig, &earlier, &["--anyway"])).contains("Kedge runs now"));
     assert_eq!(counts(&rig), "0.1.0");
 }
 

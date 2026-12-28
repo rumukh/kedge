@@ -18,6 +18,9 @@ use crate::state::{Outcome, Process, Request, State, Version, or_default};
 /// A host without this was started by somebody else, and works without a supervisor.
 pub const INSTANCE: &str = "KEDGE_INSTANCE";
 
+/// In the environment of a host that doesn't start from the folder of its version: that folder.
+pub const VERSION_FOLDER: &str = "KEDGE_VERSION_FOLDER";
+
 /// Tells a host that its version is new here. So it finds out whether everything works before it
 /// says that it's ready.
 pub const NEW: &str = "--new";

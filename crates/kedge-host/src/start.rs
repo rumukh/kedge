@@ -18,7 +18,7 @@ use kedge_link::{
 use kedge_store::{Store, StoreError};
 use kedge_supervisor::{
     link::{self, Link},
-    message::{self, CANT_RUN_HERE, INSTANCE, NEW, Order, Phase, ToHost},
+    message::{self, CANT_RUN_HERE, INSTANCE, NEW, Order, Phase, ToHost, VERSION_FOLDER},
     run::own_folder,
 };
 use tokio::{
@@ -115,6 +115,8 @@ pub fn main_with_check(
         }
     }
     let instance = link::instance();
+    // This remembers it before it's gone from the environment.
+    let _ = own_folder();
     mark_children();
     // So that the host stays when the terminal of whoever has started it goes. It fails if that
     // has already happened.
@@ -515,6 +517,7 @@ fn mark_children() {
     unsafe {
         std::env::set_var(AGENT_MARK, "1");
         std::env::remove_var(INSTANCE);
+        std::env::remove_var(VERSION_FOLDER);
     }
 }
 

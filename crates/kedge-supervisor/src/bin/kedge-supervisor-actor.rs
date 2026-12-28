@@ -27,7 +27,7 @@ use kedge_supervisor::{
 fn main() -> ExitCode {
     let program = env::current_exe().expect("a program has a path");
     let name = program.file_stem().unwrap_or_default().to_string_lossy();
-    let own = program.parent().expect("it's in a folder");
+    let own = &run::own_folder().expect("it's in a folder");
     let flavour = fs::read_to_string(own.join("flavour")).unwrap_or_default();
     let flavour = flavour.trim();
     match &*name {

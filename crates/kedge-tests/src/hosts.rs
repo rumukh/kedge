@@ -112,7 +112,9 @@ pub fn kill(process: u32, program: &Path) -> bool {
     };
     let name = String::from_utf16_lossy(&name[..length as usize]);
     let is_it = Path::new(&name).file_name() == program.file_name();
-    if named == 0 || !is_it {
+    // The host of the next version has taken its path. Windows puts the deleted name there.
+    let has_made_room = name.ends_with(".old") || name.contains(r"\$Extend\$Deleted\");
+    if named == 0 || !(is_it || has_made_room) {
         return false;
     }
     // SAFETY: The handle is open and has these rights.

@@ -4486,6 +4486,7 @@ dependencies = [
  "jiff 0.2.46",
  "kedge-link",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

@@ -129,6 +129,16 @@ impl Rig {
         }
     }
 
+    /// While one supervisor hands over to the next, nobody answers for a moment.
+    fn state(&self) -> State {
+        let mut found = None;
+        until("a supervisor answers", || {
+            found = self.status().map(|(state, _, _)| state);
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
     /// An agent in the host wants this.
     fn want(&self, to: &Version) -> Uuid {
         self.want_with(to, false)
@@ -312,7 +322,7 @@ fn a_new_version_takes_over_with_its_supervisor() {
 
     let new = rig.settle(&second);
     assert_ne!(old, new);
-    let state = rig.status().unwrap().0;
+    let state = rig.state();
     assert_eq!(state.before, std::slice::from_ref(&rig.first));
     // The old host has paused before it had to end.
     let old_events = rig.events().into_iter();
@@ -330,6 +340,43 @@ fn a_new_version_takes_over_with_its_supervisor() {
     assert!(rig.ended(supervisor).success());
     assert_eq!(rig.settle(&second), new, "the host doesn't notice that");
     rig.stop();
+}
+
+/// Windows' firewall only lets others connect to a program that it knows by its path.
+#[cfg(windows)]
+#[test]
+fn every_host_starts_from_the_same_path() {
+    let rig = Rig::new();
+    let _supervisor = rig.start();
+    let path = |host: Process| {
+        let programs = platform::programs_in(&rig.place.folder).unwrap();
+        let mut programs = programs.into_iter();
+        programs.find(|it| it.process == host).unwrap().path
+    };
+    let common = rig.place.folder.join("host/kedge-host.exe");
+    assert_eq!(path(rig.settle(&rig.first)), common);
+
+    // All versions here have the same programs, except for this one.
+    let second = rig.version("second", "good");
+    let folder = rig.versions.folder(&second);
+    let host = program::path(&folder, program::HOST);
+    let mut other = fs::read(&host).unwrap();
+    other.extend(b"another one");
+    fs::remove_file(&host).unwrap();
+    fs::write(&host, other).unwrap();
+    let text = fs::read(folder.join("version.json")).unwrap();
+    let mut manifest: Manifest = serde_json::from_slice(&text).unwrap();
+    manifest.files.remove(&program::file_name(program::HOST));
+    fs::write(
+        folder.join("version.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(rig.outcome(rig.want(&second)).problem, None);
+    assert_eq!(path(rig.settle(&second)), common);
+    let size = |path: &Path| fs::metadata(path).unwrap().len();
+    assert_eq!(size(&common), size(&host));
 }
 
 #[test]
@@ -367,7 +414,7 @@ fn a_bad_version_never_gets_far() {
         let is_early = matches!(flavour, "bad cli" | "no window" | "dies at once");
         assert_eq!(is_same, is_early, "{flavour}");
     }
-    assert_eq!(rig.status().unwrap().0.before, []);
+    assert_eq!(rig.state().before, []);
 }
 
 /// A server has no screen, for example. Then no version can show a window.
@@ -714,7 +761,7 @@ fn a_build_that_runs_where_it_was_built_can_be_kept() {
     let second = rig.version("second", "good");
     assert_eq!(rig.outcome(rig.want(&second)).problem, None);
     rig.settle(&second);
-    assert_eq!(rig.status().unwrap().0.before, [copy]);
+    assert_eq!(rig.state().before, [copy]);
 }
 
 #[test]

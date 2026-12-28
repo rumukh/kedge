@@ -41,6 +41,8 @@ use crate::{
 };
 
 mod check;
+#[cfg(windows)]
+mod doorway;
 mod hosts;
 mod log;
 mod server;
@@ -343,9 +345,14 @@ async fn must_go_on(place: &Place) -> bool {
     succession::last_process(place).await.is_some()
 }
 
-/// Where this program is.
+/// The folder with this program and the others of its version.
 pub fn own_folder() -> io::Result<PathBuf> {
-    let program = fs::canonicalize(env::current_exe()?)?;
+    let program = env::current_exe()?;
+    #[cfg(windows)]
+    if let Some(folder) = program.parent().and_then(doorway::version_folder) {
+        return Ok(folder);
+    }
+    let program = fs::canonicalize(program)?;
     let folder = program.parent().unwrap_or(&program).to_owned();
     Ok(kedge_link::place::without_prefix(folder))
 }

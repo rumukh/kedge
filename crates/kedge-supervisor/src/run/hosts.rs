@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::Event;
 use crate::{
     machine::{End, Input},
-    message::{CANT_RUN_HERE, INSTANCE, NEW, start_problem},
+    message::{CANT_RUN_HERE, INSTANCE, NEW, VERSION_FOLDER, start_problem},
     platform::{self, Groups},
     state::{Process, Version},
     version::{Versions, program},
@@ -189,6 +189,15 @@ impl Start {
             let problem = format!("there's no {}", self.program.display());
             return Err(io::Error::new(io::ErrorKind::NotFound, problem));
         }
+        #[cfg(windows)]
+        return super::doorway::start_from(&self.place.folder, &self.program, |program| {
+            self.run_from(program)
+        });
+        #[cfg(unix)]
+        self.run_from(&self.program)
+    }
+
+    fn run_from(&self, program: &Path) -> io::Result<(Child, Process)> {
         let prepare = |command: &mut process::Command| {
             command
                 .env_clear()
@@ -201,11 +210,11 @@ impl Start {
                 .stdin(Stdio::null());
         };
         let mut command = match self.groups.try_out(prepare) {
-            Ok(()) => self.groups.command(&self.program, self.instance),
+            Ok(()) => self.groups.command(program, self.instance),
             Err(problem) => {
                 // It works all the same.
                 tracing::warn!("this host gets no group of its own. {problem}");
-                process::Command::new(&self.program)
+                process::Command::new(program)
             }
         };
         prepare(&mut command);
@@ -216,6 +225,7 @@ impl Start {
             .env("KEDGE_FOLDER", &self.place.folder)
             .env("KEDGE_PIPE", &self.place.pipe)
             .env(INSTANCE, self.instance.to_string())
+            .envs(self.program.parent().map(|own| (VERSION_FOLDER, own)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]

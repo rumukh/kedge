@@ -364,6 +364,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 ```text
 bin/                              programs that start the version that counts
+host/                             a second name for the host that runs, only on Windows
 versions/
   state                           which one that is, and how the changes before have ended
   0.1.0/                          a release
@@ -375,6 +376,7 @@ versions/
 - **A version never changes.** It only gets its name when all of it is on the disk. The last two that counted stay, and so does the last release. All others are deleted when nobody uses them any more.
 - **A program of a version knows its folder** from where it is, unless `KEDGE_FOLDER` says something else. If the host that answers belongs to another folder, `kedge handover` stops, because the new version would end up where nobody looks for it.
 - **`bin` is for everything that remembers a path for years:** start menus, pinned windows, services and shells. A new version brings its own launchers. They only get there when it has proven itself, and each of them has to start it once before that.
+- **On Windows, all hosts start from `host`.** The firewall knows a program by its path, and an administrator has to agree before others can connect to it. If each version had a path of its own, Windows would ask again after each change, and until somebody answers, no other device could reach this computer. In `host`, there's only a second name for the file of the version. If that can't be made, the host starts from the folder of its version.
 - **The first version comes the same way.** If nothing runs, `kedge handover` puts the new version in its place and starts it. So the command that installs Kedge from its code also repairs it.
 
 **What keeps Kedge alive:**
