@@ -6,6 +6,7 @@ use jiff::Timestamp;
 
 use crate::{
     call::{Detail, Known, Section, Status, Tool},
+    drawings::Subject,
     markdown::Block,
     parts::View,
     rich::Rich,
@@ -29,8 +30,9 @@ pub(super) enum Place {
     Block(u32),
     Line,
     Detail(Section, u32),
-    /// Something that an extension has drawn, see `parts`.
-    Part(u64),
+    /// Something that an extension has drawn, see `parts`. If that's a block of code in a text, this
+    /// has its number.
+    Drawn(u32, u64),
     Question,
     Choice,
     Group,
@@ -39,14 +41,35 @@ pub(super) enum Place {
 }
 
 impl Key {
-    /// For something that an extension has drawn. `place` tells it apart from the rest of that.
-    pub(crate) fn of_part(turn: u32, part: u32, place: u64) -> Self {
+    /// For something that an extension has drawn outside of a chat. `place` tells it apart from the
+    /// rest of that.
+    pub(crate) fn of_part(place: u64) -> Self {
         Self {
-            turn,
-            part,
-            place: Place::Part(place),
+            turn: 0,
+            part: 0,
+            place: Place::Drawn(0, place),
         }
     }
+
+    /// The number of the block in its text.
+    pub(super) fn block(&self) -> Option<u32> {
+        match self.place {
+            Place::Block(block) | Place::Drawn(block, _) => Some(block),
+            _ => None,
+        }
+    }
+}
+
+/// What a row is in, together with rows above and below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Frame {
+    #[default]
+    None,
+    /// It's a part of what the user is asked.
+    Question,
+    /// An extension has drawn it. The first row says which one, and nothing in there can look as if
+    /// it came from somebody else.
+    Extension { is_last: bool },
 }
 
 /// One row of the list. It's cheap to copy.
@@ -57,8 +80,9 @@ pub struct Row {
     pub gap: Gap,
     /// How far it's indented, because it belongs to something above it.
     pub level: u8,
-    /// It's a part of what the user is asked, so it's inside the frame around that.
-    pub is_asked: bool,
+    pub frame: Frame,
+    /// What has to be drawn as soon as somebody sees this row.
+    pub wants: Option<Arc<Subject>>,
     pub content: Arc<Content>,
 }
 
@@ -69,7 +93,8 @@ impl Row {
         self.key == other.key
             && self.gap == other.gap
             && self.level == other.level
-            && self.is_asked == other.is_asked
+            && self.frame == other.frame
+            && self.wants == other.wants
             && Arc::ptr_eq(&self.content, &other.content)
     }
 }
@@ -103,7 +128,9 @@ pub enum Content {
     Line(Line),
     /// A part of an open call, or of what the user is asked about.
     Detail(Detail),
-    /// Something that an extension has drawn. It can have several texts.
+    /// The start of something that an extension has drawn.
+    Drawn(Drawn),
+    /// Something in there. It can have several texts.
     View(View),
     Question(Question),
     Choice(Choice),
@@ -173,6 +200,14 @@ pub enum Time {
     /// In milliseconds.
     Took(i64),
     Since(Timestamp),
+}
+
+/// Whose drawing this is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawn {
+    pub extension: String,
+    /// If it's a block of code: whether the user sees the code instead.
+    pub shows_code: Option<bool>,
 }
 
 /// The start of what the user is asked. The next rows say what exactly it's about, and
@@ -312,6 +347,7 @@ impl Content {
             Self::Note(note) => Some(&note.text),
             Self::Failure(failure) => Some(&failure.text),
             Self::View(_)
+            | Self::Drawn(_)
             | Self::Older(_)
             | Self::Choice(_)
             | Self::Footer(_)

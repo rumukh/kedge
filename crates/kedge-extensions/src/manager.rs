@@ -575,7 +575,8 @@ impl Extensions {
     /// Draws a code block, if an extension can draw this language. The result is a
     /// [`Part`](kedge_extension_messages::parts::Part).
     pub async fn render(&self, language: &str, code: &str, place: &Place) -> Option<Box<RawValue>> {
-        let has_it = |manifest: &Manifest| manifest.renderers.iter().any(|it| it == language);
+        let language = &language.to_lowercase();
+        let has_it = |manifest: &Manifest| manifest.renderers.contains(language);
         let name = {
             let state = self.0.state();
             let mut entries = state.entries.iter();

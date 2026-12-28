@@ -6,11 +6,14 @@ use serde_json::json;
 use super::*;
 use crate::{
     call::{Detail, Known},
+    drawings::{Painter, Painters},
     markdown::Kind,
     random::{Random, Talk},
     sample::{Chat, question},
     spot::{Spot, spots},
 };
+
+mod drawings;
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
 fn show(document: &Document) -> Vec<String> {
@@ -35,6 +38,13 @@ fn show_content(content: &Content) -> String {
     match content {
         Content::Older(older) => format!("older {older:?}"),
         Content::View(view) => format!("view {}", view.copy(&(0..view.length()))),
+        Content::Drawn(drawn) => {
+            let code = match drawn.shows_code {
+                Some(true) => " (as code)",
+                Some(false) | None => "",
+            };
+            format!("from {}{code}", drawn.extension)
+        }
         Content::Prompt(prompt) => {
             let mut shown = format!("> {text}");
             for more in prompt
@@ -141,14 +151,29 @@ fn show_content(content: &Content) -> String {
 /// Follows a chat, and checks after each step that everything is right.
 struct Follower {
     document: Document,
+    painters: Option<Painters>,
     /// What somebody has who only applies the changes.
     copy: Vec<Row>,
 }
 
+/// Somebody draws code in `csv`.
+fn painters(version: u32) -> Option<Painters> {
+    let extension = "charts".to_owned();
+    let painter = Painter { extension, version };
+    Some(Painters::from([("csv".to_owned(), painter)]))
+}
+
 impl Follower {
+    fn set_painters(&mut self, painters: Option<Painters>) {
+        self.painters.clone_from(&painters);
+        let changes = self.document.set_painters(painters);
+        self.apply(changes);
+    }
+
     fn new() -> Self {
         Self {
             document: Document::default(),
+            painters: Some(Painters::new()),
             copy: Vec::new(),
         }
     }
@@ -184,10 +209,12 @@ impl Follower {
     /// The same, if the user hasn't opened anything.
     fn check(&mut self, chat: &Chat) {
         self.update(chat);
-        let new = Document::new(&chat.state);
+        let mut new = Document::new(&chat.state);
+        new.set_painters(self.painters.clone());
         assert_eq!(show(&self.document), show(&new));
         for (row, new) in self.document.rows().iter().zip(new.rows()) {
             assert_eq!(row.content, new.content);
+            assert_eq!(row.wants, new.wants);
         }
     }
 }
@@ -672,7 +699,7 @@ fn an_extension_says_what_it_wants() {
     assert!(
         follower.document.rows()[1..14]
             .iter()
-            .all(|row| row.is_asked)
+            .all(|row| row.frame == Frame::Question)
     );
 
     // Everybody can still see later what was decided.
@@ -1018,6 +1045,7 @@ fn following_a_chat_is_the_same_as_reading_it() {
     for _ in 0..60 {
         let mut chat = Chat::default();
         let mut follower = Follower::new();
+        follower.set_painters([Some(Painters::new()), painters(1), None][random.below(3)].clone());
         let mut talk = Talk::default();
         for _ in 0..80 {
             for _ in 0..1 + random.below(4) {

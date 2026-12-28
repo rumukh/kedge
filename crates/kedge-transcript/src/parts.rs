@@ -21,7 +21,7 @@ pub use kedge_link::extensions::parts::{Align, Part, Style, Tone};
 use crate::{
     call::{Detail, Role, open_file},
     code, diff,
-    document::{Content, Gap, Key, Row, block_gap},
+    document::{Content, Frame, Gap, Key, Row, block_gap},
     link::{self, Link, Target},
     markdown::{self, Alignment, Block, Column, Markdown},
     rich::{Rich, Writer},
@@ -181,19 +181,34 @@ impl Sheet {
 
     /// For a [`Document`](crate::document::Document) that has nothing else.
     pub fn rows(&self) -> Vec<Row> {
-        self.rows_in(0, 0)
-    }
-
-    /// The rows for a part of a turn, by its numbers in keys.
-    pub(crate) fn rows_in(&self, turn: u32, part: u32) -> Vec<Row> {
-        let rows = self.rows.iter().map(|piece| Row {
-            key: Key::of_part(turn, part, piece.place),
-            gap: piece.gap,
+        let rows = self.pieces().map(|(place, gap, content)| Row {
+            key: Key::of_part(place),
+            gap,
             level: 0,
-            is_asked: false,
-            content: piece.content.clone(),
+            frame: Frame::None,
+            wants: None,
+            content,
         });
         rows.collect()
+    }
+
+    /// Where each row is, the space above it, and what's in it.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = (u64, Gap, Arc<Content>)> {
+        let rows = self.rows.iter();
+        rows.map(|piece| (piece.place, piece.gap, piece.content.clone()))
+    }
+
+    /// About how much memory it needs.
+    pub(crate) fn memory(&self) -> usize {
+        let rows = self.rows.iter().map(|piece| {
+            let text = match &*piece.content {
+                Content::View(view) => view.length(),
+                content => content.text().map_or(0, |text| text.text().len()),
+            };
+            // Text comes with its styles, and with what was written instead of it.
+            1_000 + 3 * text
+        });
+        rows.sum::<usize>() + self.pictures.memory()
     }
 
     /// A button, a checkbox, a choice or a field, and the row that it's in.
@@ -203,7 +218,7 @@ impl Sheet {
         let Content::View(view) = &*piece.content else {
             return None;
         };
-        let key = Key::of_part(0, 0, piece.place);
+        let key = Key::of_part(piece.place);
         Some((key, view.controls.get(*number)?))
     }
 
@@ -240,7 +255,7 @@ impl Sheet {
 }
 
 /// All rows that are missing are this one.
-static MISSING: LazyLock<Arc<Content>> = LazyLock::new(|| {
+pub(crate) static MISSING: LazyLock<Arc<Content>> = LazyLock::new(|| {
     let view = View {
         root: Node::Missing,
         texts: Vec::new(),

@@ -1389,7 +1389,7 @@ export default extension({
     session.sees("more.main", "0 items").await;
 
     let place = &session.place;
-    let drawn = extensions.render("csv", "a,b\nc,d", place).await.unwrap();
+    let drawn = extensions.render("CSV", "a,b\nc,d", place).await.unwrap();
     assert!(drawn.get().contains("\"total\":2"), "{drawn}");
     assert!(extensions.render("csv", "", place).await.is_none());
     assert!(extensions.render("rust", "fn", place).await.is_none());
@@ -1407,6 +1407,57 @@ export default extension({
         problem.contains("Its panels: main. Its themes: night."),
         "{problem}"
     );
+}
+
+/// The agent can repair that. But the tool has done its work, so the call hasn't failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_hears_if_the_user_cant_see_a_result() {
+    let world = World::new();
+    let session = world.session();
+    let source = r#"
+import { column, extension, image, text } from "kedge";
+export default extension({
+  name: "charts",
+  description: "Shows what things have cost.",
+  tools: {
+    show: {
+      description: "Shows some lines and a picture.",
+      parameters: { lines: { type: "integer" }, bytes: { type: "integer" } },
+      run({ lines, bytes }) {
+        const all = Array.from({ length: lines }, (_, line) => text(`Line ${line}`));
+        const picture = { data: "A".repeat(bytes), type: "image/png", label: "A" } as const;
+        return { text: "Here it is.", view: column([...all, image(picture)]) };
+      },
+    },
+  },
+});
+"#;
+    world.publish(source).await;
+    let show = async |lines: usize, bytes: usize| {
+        let arguments = json!({ "lines": lines, "bytes": bytes });
+        let outcome = session.outcome("charts.show", arguments).await.unwrap();
+        assert!(!outcome.is_error);
+        (text(&outcome), outcome.details)
+    };
+    let (text_, details) = show(3, 100_000).await;
+    assert_eq!(text_, "Here it is.");
+    assert_eq!(
+        (&details["extension"], &details["tool"]),
+        (&json!("charts"), &json!("show"))
+    );
+    assert_eq!(details["view"]["children"].as_array().unwrap().len(), 4);
+    for (lines, bytes, expected) in [
+        (2_000, 4, "This is too much to draw. Use `list` or `table`"),
+        (3, 5_100_000, "It has 5.1 MB, and 5 MB are the most."),
+    ] {
+        let (text_, details) = show(lines, bytes).await;
+        let start = "Here it is.\n\nThe user can't see the `view` of this. ";
+        let problem = text_
+            .strip_prefix(start)
+            .unwrap_or_else(|| panic!("{text_}"));
+        assert!(problem.starts_with(expected), "{problem}");
+        assert!(details["view"].is_null());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

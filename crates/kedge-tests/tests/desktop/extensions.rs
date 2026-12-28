@@ -11,7 +11,7 @@ use gpui_kit::{
     component::{ActiveTheme as _, WindowExt as _},
     test::TestWindowExt as _,
 };
-use kedge_desktop::view::frame::Frame;
+use kedge_desktop::view::{frame::Frame, pane::Pane};
 use kedge_panels::PanelName;
 use kedge_tests::script::{Step, call, prompt, say};
 use kedge_transcript::document::Content;
@@ -28,6 +28,7 @@ const GALLERY: &str = include_str!("gallery.ts");
 const KITCHEN: &str = include_str!("kitchen.ts");
 const COLOURS: &str = include_str!("colours.ts");
 const COUNTER: &str = include_str!("counter.ts");
+const CHARTS: &str = include_str!("charts.ts");
 const VAULT: &str = r#"
 import { extension, secret } from "kedge";
 
@@ -60,6 +61,15 @@ pub fn a_panel_can_have_all_kinds_of_parts() {
     rig.file("gallery.ts", GALLERY);
     rig.start_host();
     Process::start(&rig, "extensions/gallery").finish();
+}
+
+/// What tools have for the user, and blocks of code in a reply.
+pub fn results_and_code_are_drawn() {
+    let rig = Rig::with_extensions();
+    rig.file("charts.ts", CHARTS);
+    rig.start_host();
+    Process::start(&rig, "extensions/drawn").finish();
+    Process::start(&rig, "extensions/drawn after a restart").finish();
 }
 
 /// By prompt, by key and from the list of all commands.
@@ -119,6 +129,8 @@ pub fn play(part: &str) {
         "extensions/themes" => play_with(themes),
         "extensions/themes after a restart" => play_with(themes_again),
         "extensions/commands" => play_with(commands),
+        "extensions/drawn" => play_with(drawn),
+        "extensions/drawn after a restart" => play_with(drawn_again),
         "extensions/panel" => play_with(panel),
         "extensions/gallery" => play_with(gallery),
         _ => panic!("nobody knows the part {part}"),
@@ -134,7 +146,7 @@ fn publish(file: &str) -> Step {
 }
 
 /// What the user can read in the panel, row by row.
-fn rows(frame: &Frame, cx: &App) -> Vec<String> {
+pub fn rows(frame: &Frame, cx: &App) -> Vec<String> {
     let Some(panel) = frame.area().read(cx).panel(cx) else {
         return Vec::new();
     };
@@ -144,6 +156,100 @@ fn rows(frame: &Frame, cx: &App) -> Vec<String> {
         content => content.text().map_or("", |text| text.text()).to_owned(),
     });
     rows.collect()
+}
+
+/// The same in the transcript, without prompts, because those have the script of the model. What an
+/// extension has drawn starts with its name.
+fn transcript(pane: &Pane, cx: &App) -> Vec<String> {
+    let Some(transcript) = pane.transcript() else {
+        return Vec::new();
+    };
+    let rows = transcript.read(cx).document().rows().iter();
+    let rows = rows.map(|row| match &*row.content {
+        Content::Prompt(_) => String::new(),
+        Content::Drawn(drawn) => format!("<{}>", drawn.extension),
+        Content::View(view) => view.copy(&(0..view.length())),
+        content => content.text().map_or("", |text| text.text()).to_owned(),
+    });
+    rows.collect()
+}
+
+/// Waits until all of this is in the transcript, and nothing of the rest.
+async fn until_shown(app: &mut Driver, all: &[&str], none: &[&str]) {
+    let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+    app.until_pane(&format!("{all:?} without {none:?}"), |pane, cx| {
+        let rows = transcript(pane, cx);
+        all.iter().all(|text| has(&rows, text)) && !none.iter().any(|text| has(&rows, text))
+    })
+    .await;
+    // The window shows it with the next picture.
+    app.wait(Duration::from_millis(100)).await;
+}
+
+async fn drawn(app: &mut Driver) {
+    start(app).await;
+    let costs = |days: usize| {
+        let arguments = json!({ "days": days }).to_string();
+        call(
+            "ext",
+            json!({ "tool": "charts.costs", "arguments": arguments }),
+        )
+    };
+    let reply = "Most of it was on Thursday. The days before look different:\n\n```csv\nday,credits\
+                 \nFri,4\nSat,18\nSun,9\n```\n\nShall I look for the reason?";
+    let script = [publish("charts.ts"), costs(2), costs(7), say(reply)];
+    app.write(&prompt("What has my week cost?", &script));
+    app.press("enter");
+    app.until_turns(1).await;
+    // Only the newest of the two results is open.
+    until_shown(app, &["<charts>", "Mon\t12", "day,credits"], &["Fri,4"]).await;
+    let count = app.look(|pane, cx| {
+        let rows = transcript(pane, cx);
+        rows.iter().filter(|row| *row == "<charts>").count()
+    });
+    assert_eq!(count, 2);
+    app.picture("1-drawn");
+    app.click_label("Show the code");
+    until_shown(app, &["Fri,4"], &[]).await;
+    app.picture("2-code");
+    app.click_label("Show what the extension makes of this");
+    until_shown(app, &["Mon\t12"], &["Fri,4"]).await;
+
+    // The next version draws what's on the screen again. What a tool had for the user stays.
+    let new = CHARTS.replace(
+        "return column([text(`${head}`, { tone: \"muted\" }), bars(costs)]);",
+        "return text(`${costs.length} days`);",
+    );
+    assert_ne!(new, CHARTS);
+    std::fs::write(Path::new(&project()).join("charts.ts"), new).unwrap();
+    app.until_editor().await;
+    app.write(&prompt(
+        "Only the number",
+        &[publish("charts.ts"), say("Done.")],
+    ));
+    app.press("enter");
+    until_shown(app, &["3 days", "Mon\t12"], &["Fri,4", "day,credits"]).await;
+    app.until_turns(2).await;
+
+    app.press("ctrl-shift-e");
+    app.until_dialog(true).await;
+    app.click_label("Switch charts on or off");
+    until_shown(app, &["Fri,4", "Mon\t12"], &["3 days"]).await;
+    app.wait(Duration::from_millis(300)).await;
+    app.click_label("Switch charts on or off");
+    until_shown(app, &["3 days", "Mon\t12"], &["Fri,4"]).await;
+    app.wait(Duration::from_millis(300)).await;
+    app.click_label("Safe mode");
+    until_shown(app, &["Fri,4"], &["<charts>", "Mon\t12"]).await;
+    app.click_label("Safe mode");
+    until_shown(app, &["3 days", "Mon\t12"], &["Fri,4"]).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+}
+
+async fn drawn_again(app: &mut Driver) {
+    app.until_turns(2).await;
+    until_shown(app, &["3 days", "Mon\t12"], &["Fri,4"]).await;
 }
 
 async fn panel(app: &mut Driver) {
@@ -276,7 +382,7 @@ async fn commands(app: &mut Driver) {
 }
 
 /// Waits until the panel is there with this text, or until there's none.
-async fn until_panel(app: &mut Driver, text: Option<&str>) {
+pub async fn until_panel(app: &mut Driver, text: Option<&str>) {
     app.until_it("panel", |frame, cx| match text {
         Some(text) => says(frame, cx, text),
         None => frame.area().read(cx).panel(cx).is_none(),

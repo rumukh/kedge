@@ -21,7 +21,7 @@ use kedge_core::{
 };
 use kedge_extension_messages::{
     Author, HookName, Manifest, Outcome, Parameter, Question, ToolSpec as ExtensionTool,
-    in_one_line, quoted,
+    in_one_line, parts, quoted,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -43,6 +43,9 @@ const OWN: &str = "kedge";
 const LONGEST_OUTPUT: usize = 30_000;
 const LONGEST_DIFF: usize = 12_000;
 const LONGEST_TITLE: usize = 120;
+
+/// What the user sees of a call is saved with the session. A picture needs the most space.
+const LARGEST_VIEW: usize = 5_000_000;
 
 pub struct Ext {
     spec: ToolSpec,
@@ -504,6 +507,19 @@ fn asked_by(version: &Version, question: &str) -> String {
     )
 }
 
+/// Reads what a tool has for the user. The error is for the author.
+fn read_view(json: &str) -> Result<Value, String> {
+    if json.len() > LARGEST_VIEW {
+        return Err(format!(
+            "It has {:.1} MB, and {} MB are the most. Show a smaller picture, or a part of the data.",
+            json.len() as f64 / 1e6,
+            LARGEST_VIEW / 1_000_000
+        ));
+    }
+    parts::Part::read(json)?;
+    serde_json::from_str(json).map_err(|error| format!("This can't be drawn: {error}."))
+}
+
 fn title(text: &str) -> String {
     let mut line = in_one_line(text);
     if let Some((end, _)) = line.char_indices().nth(LONGEST_TITLE) {
@@ -566,11 +582,20 @@ impl Ext {
         let details = |view: Value| json!({ "extension": name, "version": number, "tool": tool_name, "view": view });
         Some(match called {
             Ok(outcome) => {
-                let outcome: Outcome = read(outcome.get());
-                let view = outcome.view.map(|view| read(view.get()));
+                let Outcome { text, view } = read(outcome.get());
+                let view = match view {
+                    Some(view) => inner.block(move || read_view(view.get())).await,
+                    None => Ok(Value::Null),
+                };
+                let mut text = shorten(text, context);
+                // It has done its work, so it hasn't failed.
+                let view = view.unwrap_or_else(|problem| {
+                    let _ = write!(text, "\n\nThe user can't see the `view` of this. {problem}");
+                    Value::Null
+                });
                 ToolOutcome {
-                    details: details(view.unwrap_or_default()),
-                    ..done(shorten(outcome.text, context))
+                    details: details(view),
+                    ..done(text)
                 }
             }
             Err(Trouble::Replaced(_)) => return None,

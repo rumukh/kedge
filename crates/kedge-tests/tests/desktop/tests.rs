@@ -26,7 +26,7 @@ use crate::{
     copilot::Copilot,
     desktop,
     driver::{Driver, Part as Process, Test, play as play_with},
-    extensions,
+    extensions, heavy,
     rig::{Rig, calls},
     screen, speed, windows,
 };
@@ -122,6 +122,10 @@ pub const ALL: &[Test] = &[
         extensions::a_panel_can_have_all_kinds_of_parts,
     ),
     (
+        "what_extensions_draw_is_in_the_conversation",
+        extensions::results_and_code_are_drawn,
+    ),
+    (
         "users_run_commands_of_extensions",
         extensions::users_run_commands,
     ),
@@ -155,6 +159,7 @@ fn start_alone(rig: &Rig, name: &str) -> Process {
 /// These take long or cost money.
 pub const ON_REQUEST: &[Test] = &[
     ("measure", speed::measure),
+    ("measure_beside_a_heavy_panel", heavy::measure),
     ("on_screen", screen::on_screen),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
@@ -232,6 +237,7 @@ pub fn play(part: &str) {
         "crash/after" => play_with(after_a_crash),
         "host" => play_with(while_the_host_restarts),
         "measure" => speed::play_measure(),
+        "heavy" => heavy::play(),
         "on_screen" => screen::play(),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),

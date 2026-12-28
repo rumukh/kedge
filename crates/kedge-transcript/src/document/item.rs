@@ -14,13 +14,16 @@ use kedge_link::extension::{self, NoteExtra, StretchReason};
 
 use super::{
     Sent, Wish,
+    drawing::{self, Drawable, HEAD, count_pieces, start_of_code},
     row::{
-        Choice, Content, Failure, Gap, Key, Line, Note, Place, Question, Row, Time, Tone, Way, What,
+        Choice, Content, Drawn, Failure, Frame, Gap, Key, Line, Note, Place, Question, Row, Time,
+        Tone, Way, What,
     },
 };
 use crate::{
     call::{self, Call, Detail, Details, Tool},
     contents::Contents,
+    drawings::{Drawings, Shown, Subject},
     markdown::{self, Markdown},
     rich::Rich,
     safe, sentence, words,
@@ -33,9 +36,13 @@ const LONG_THOUGHT: i64 = 5_000;
 pub struct Context<'a> {
     pub turn: u32,
     pub turn_id: &'a str,
-    /// Everything that the user has opened.
+    /// Everything that the user has opened or closed.
     pub open: &'a HashSet<Key>,
+    pub closed: &'a HashSet<Key>,
     pub contents: &'a mut Contents,
+    pub drawings: &'a Drawings,
+    /// What the rows that are being made have from there.
+    pub subjects: Vec<Arc<Subject>>,
     /// The part whose failure has ended the turn, if nothing has come after that.
     pub failure: Option<u32>,
     pub device: Option<&'a str>,
@@ -64,6 +71,11 @@ pub struct Item {
     sent: Option<Sent>,
     /// The large contents that its rows are made of.
     used: Vec<Uri>,
+    /// What extensions have drawn there, or could draw.
+    subjects: Vec<Arc<Subject>>,
+    /// It's the last call of its tool in this turn that has something for the user. So that's
+    /// visible without a click.
+    is_newest: bool,
 }
 
 pub enum Kind {
@@ -204,6 +216,8 @@ impl Item {
             has_changed: true,
             sent: None,
             used: Vec::new(),
+            subjects: Vec::new(),
+            is_newest: false,
         }
     }
 
@@ -214,8 +228,52 @@ impl Item {
 
     /// Nobody can see it at the moment, so it needs no rows.
     pub fn hide(&mut self) {
-        (self.rows, self.used) = Default::default();
+        (self.rows, self.used, self.subjects) = Default::default();
         (self.stale, self.has_changed) = (Some(0), false);
+    }
+
+    /// See `is_newest`.
+    pub fn set_newest(&mut self, is_newest: bool) {
+        if self.is_newest != is_newest {
+            self.is_newest = is_newest;
+            self.forget();
+        }
+    }
+
+    pub fn subjects(&self) -> &[Arc<Subject>] {
+        &self.subjects
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, Kind::Text(_))
+    }
+
+    /// Whether an extension could draw something here: what the user sees of a tool, or code in one
+    /// of these languages.
+    pub fn has_drawings(&self, has_views: bool, languages: &[String]) -> bool {
+        match &self.kind {
+            Kind::Call(call) => has_views && call.view.is_some(),
+            Kind::Text(text) if !languages.is_empty() => text.blocks().iter().any(|block| {
+                let markdown::Kind::Code(code) = &block.kind else {
+                    return false;
+                };
+                code.is_first && languages.contains(&code.fence.language())
+            }),
+            _ => false,
+        }
+    }
+
+    /// The rows of the block of code that starts with this block, as the model has written it.
+    pub fn written(&self, turn: u32, block: usize) -> Option<Vec<Row>> {
+        let Kind::Text(text) = &self.kind else {
+            return None;
+        };
+        let blocks = block..block + count_pieces(text.blocks().get(block..)?);
+        Some(
+            blocks
+                .map(|block| self.block_row(turn, text, block, false))
+                .collect(),
+        )
     }
 
     pub fn uses(&self, content: &str) -> bool {
@@ -266,7 +324,8 @@ impl Item {
     /// The one line that stands for it, if it has one.
     pub fn is_step(&self) -> bool {
         match &self.kind {
-            Kind::Call(call) => !call.asks(),
+            // What the user should see isn't hidden in a group.
+            Kind::Call(call) => !call.asks() && !self.is_newest,
             Kind::Thought(_) => true,
             _ => false,
         }
@@ -312,35 +371,54 @@ impl Item {
             return (&self.rows, self.rows.len());
         };
         // In a long text, everything but its end stays as it is.
-        let first = first.min(self.rows.len());
-        let old = self.rows.split_off(first);
+        let first = match &self.kind {
+            Kind::Text(text) => start_of_code(text, first),
+            _ => 0,
+        };
+        let is_kept = |row: &Row| {
+            row.key
+                .block()
+                .is_some_and(|block| (block as usize) < first)
+        };
+        let kept = self.rows.partition_point(is_kept);
+        let old = self.rows.split_off(kept);
         let mut new = match &self.kind {
-            Kind::Text(text) => self.text_rows(context.turn, text, first, false),
+            Kind::Text(text) => self.text_rows(context, text, first, false),
             _ => self.make_rows(context),
         };
         self.used = context.contents.take_used();
+        if first == 0 {
+            self.subjects.clear();
+        }
+        self.subjects.append(&mut context.subjects);
         keep_same(&old, &mut new);
         self.rows.extend(new);
-        (&self.rows, first)
+        (&self.rows, kept)
     }
 
     fn make_rows(&self, context: &mut Context) -> Vec<Row> {
-        let is_asked = matches!(&self.kind, Kind::Call(call) if call.asks());
+        let frame = match &self.kind {
+            Kind::Call(call) if call.asks() => Frame::Question,
+            _ => Frame::None,
+        };
+        let turn = context.turn;
         let row = |place, gap, level, content| Row {
-            key: self.key(context.turn, place),
+            key: self.key(turn, place),
             gap,
             level,
-            is_asked,
+            frame,
+            wants: None,
             content: Arc::new(content),
         };
-        let is_open = context.open.contains(&self.key(context.turn, Place::Line));
+        let line = self.key(turn, Place::Line);
+        let is_open = context.open.contains(&line);
         match &self.kind {
-            Kind::Text(text) => self.text_rows(context.turn, text, 0, false),
+            Kind::Text(text) => self.text_rows(context, text, 0, false),
             Kind::Thought(thought) => {
                 let line = Content::Line(thought.line(is_open));
                 let mut rows = vec![row(Place::Line, Gap::Small, 0, line)];
                 if is_open {
-                    rows.extend(self.text_rows(context.turn, &thought.text, 0, true));
+                    rows.extend(self.text_rows(context, &thought.text, 0, true));
                     if let Some(first) = rows.get_mut(1) {
                         first.gap = Gap::Small;
                     }
@@ -379,16 +457,23 @@ impl Item {
                 rows
             }
             Kind::Call(call) => {
-                let line = Content::Line(Line {
+                let view = call.view.as_ref().filter(|_| {
+                    let is_shown = is_open || self.is_newest && !context.closed.contains(&line);
+                    is_shown && !context.drawings.is_off
+                });
+                // If there's nothing to see, nobody needs a frame that says so.
+                let view = view.map(|view| (view, context.drawings.look(&view.subject, None)));
+                let view = view.filter(|(_, (shown, _))| !matches!(shown, Shown::Nothing));
+                let content = Content::Line(Line {
                     what: What::Call(call.status),
                     tool: call.tool,
                     title: Rich::title(&call.title),
                     code: call.code,
                     note: call.note.clone(),
                     time: call.time(),
-                    is_open: Some(is_open),
+                    is_open: Some(is_open || view.is_some()),
                 });
-                let mut rows = vec![row(Place::Line, Gap::Small, 0, line)];
+                let mut rows = vec![row(Place::Line, Gap::Small, 0, content)];
                 if is_open {
                     let is_open = |section| {
                         let key = self.key(context.turn, Place::Detail(section, 0));
@@ -398,6 +483,16 @@ impl Item {
                     rows.extend(detail_rows(details, |place, gap, detail| {
                         row(place, gap, 1, Content::Detail(detail))
                     }));
+                }
+                if let Some((view, (shown, is_wanted))) = view {
+                    context.subjects.push(view.subject.clone());
+                    let head = Drawn {
+                        extension: view.extension.clone(),
+                        shows_code: None,
+                    };
+                    let mut drawn = drawing::rows(line, head, &shown);
+                    drawn[0].wants = is_wanted.then(|| view.subject.clone());
+                    rows.append(&mut drawn);
                 }
                 rows
             }
@@ -443,20 +538,68 @@ impl Item {
     }
 
     /// The rows of a text, from this block on.
-    fn text_rows(&self, turn: u32, text: &Markdown, first: usize, is_thought: bool) -> Vec<Row> {
-        let blocks = text.blocks().iter().enumerate().skip(first);
-        blocks
-            .map(|(index, block)| Row {
-                key: self.key(turn, Place::Block(index as u32)),
-                gap: block_gap(block),
-                level: is_thought.into(),
-                is_asked: false,
-                content: Arc::new(Content::Block {
-                    block: block.clone(),
-                    is_thought,
-                }),
-            })
-            .collect()
+    fn text_rows(
+        &self,
+        context: &mut Context,
+        text: &Markdown,
+        first: usize,
+        is_thought: bool,
+    ) -> Vec<Row> {
+        let turn = context.turn;
+        let mut rows = Vec::with_capacity(text.blocks().len().saturating_sub(first));
+        let mut index = first;
+        while index < text.blocks().len() {
+            let code = Drawable::find(text, index, context.drawings);
+            let Some(code) = code.filter(|_| !is_thought) else {
+                rows.push(self.block_row(turn, text, index, is_thought));
+                index += 1;
+                continue;
+            };
+            let start = rows.len();
+            let (shown, is_wanted) = context.drawings.look(&code.subject, Some(code.painter));
+            let head = self.key(turn, Place::Drawn(index as u32, HEAD));
+            let shows_code = context.open.contains(&head);
+            let has_drawing = matches!(shown, Shown::Sheet(_));
+            if has_drawing {
+                let drawn = Drawn {
+                    extension: code.painter.extension.clone(),
+                    shows_code: Some(shows_code),
+                };
+                let shown = if shows_code { Shown::Nothing } else { shown };
+                rows.append(&mut drawing::rows(head, drawn, &shown));
+                let block = &text.blocks()[index];
+                rows[start].gap = block_gap(block);
+                for row in &mut rows[start..] {
+                    row.level = block.nest.len() as u8;
+                }
+            }
+            if !has_drawing || shows_code {
+                let pieces = index..index + code.count;
+                rows.extend(pieces.map(|piece| self.block_row(turn, text, piece, false)));
+            }
+            // Whoever may only watch can't let an extension do something.
+            if is_wanted && !context.is_view_only {
+                rows[start].wants = Some(code.subject.clone());
+            }
+            context.subjects.push(code.subject);
+            index += code.count;
+        }
+        rows
+    }
+
+    fn block_row(&self, turn: u32, text: &Markdown, index: usize, is_thought: bool) -> Row {
+        let block = &text.blocks()[index];
+        Row {
+            key: self.key(turn, Place::Block(index as u32)),
+            gap: block_gap(block),
+            level: is_thought.into(),
+            frame: Frame::None,
+            wants: None,
+            content: Arc::new(Content::Block {
+                block: block.clone(),
+                is_thought,
+            }),
+        }
     }
 }
 

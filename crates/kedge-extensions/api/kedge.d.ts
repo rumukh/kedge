@@ -37,8 +37,8 @@ declare module "kedge" {
     sharedState?: SharedState & Plain<SharedState>;
     /**
      * Makes what an older version has saved fit this one, for example by giving old items a new
-     * field. Runs whenever there's such a state, before the new fields get their values. Each state
-     * comes alone, so nothing can go from one to another.
+     * field. Runs with each new version, before the new fields get their values, so look first
+     * whether there's something to do. Each state comes alone, so nothing can go from one to another.
      */
     migrate?: (saved: { sessionState?: any; projectState?: any; sharedState?: any }) => void;
 
@@ -56,8 +56,9 @@ declare module "kedge" {
     /** Follow what agents do. */
     hooks?: Hooks<Context<SessionState, ProjectState, SharedState>>;
     /**
-     * Draw code blocks in replies. The name is the language, such as `csv`. If one returns nothing,
-     * the block stays as it is.
+     * Draw code blocks in replies, for example as a chart. The name is the language in lower case,
+     * such as `csv`. If one returns nothing, the block stays as it is. Only links in there can be
+     * clicked, and the user can always look at the code, too.
      */
     renderers?: Record<string, (code: string) => Node | undefined>;
     themes?: Record<string, Theme>;
@@ -158,7 +159,11 @@ declare module "kedge" {
     run(args: Arguments<P>, context: Context & Progress): Result | Promise<Result>;
   }
 
-  /** `view` is what the user sees of it, also later. Nothing in there can be clicked. */
+  /**
+   * `view` is what the user sees of it, also later, for example a chart. Only links in there can be
+   * clicked, and a list has its first 100 rows. If the agent calls the tool again in the same turn,
+   * only the newest `view` is open. The agent just gets the text.
+   */
   export type Result = string | { text: string; view?: Node };
 
   export interface Progress {
@@ -274,8 +279,12 @@ declare module "kedge" {
   export function code(value: string, options?: { language?: string }): Node;
   /** What has changed from one text to the other. */
   export function diff(before: string, after: string, options?: { path?: string }): Node;
-  /** Opens in the browser. The user also sees the address if the label doesn't say it. */
+  /**
+   * Opens in the browser. The mouse shows where it leads. If the label looks like another address,
+   * the real one is next to it.
+   */
   export function link(label: string, url: string): Node;
+  /** A GIF doesn't move. */
   export function image(options: {
     /** In Base64. */
     data: string;
@@ -318,6 +327,10 @@ declare module "kedge" {
   export function input(options: {
     id: string;
     label: string;
+    /**
+     * What's in there. If you don't listen with `onChange`, it's there again after Enter, so an
+     * empty one makes the field empty. Without a value, the text stays and is selected.
+     */
     value?: string;
     placeholder?: string;
     multiline?: boolean;
@@ -348,7 +361,7 @@ declare module "kedge" {
     onSelect?: (item: Item) => void | Promise<void>;
   }): Node;
 
-  /** For everything else, such as charts. */
+  /** For everything else, such as charts. Nothing in there can be clicked. */
   export function drawing(options: {
     /** In pixels. It gets smaller if there's less space. */
     width: number;
@@ -357,6 +370,7 @@ declare module "kedge" {
     label: string;
     shapes: readonly Shape[];
   }): Node;
+  /** Without a colour, it has the one of text. */
   export type Shape = { fill?: Color; stroke?: Color; strokeWidth?: number } & (
     | { kind: "rectangle"; x: number; y: number; width: number; height: number; radius?: number }
     | { kind: "circle"; x: number; y: number; radius: number }
@@ -364,8 +378,10 @@ declare module "kedge" {
     | {
         kind: "text";
         x: number;
+        /** The line on which the letters stand. */
         y: number;
         text: string;
+        /** 12 if you leave it out. */
         size?: number;
         align?: "left" | "center" | "right";
       }

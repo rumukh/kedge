@@ -17,10 +17,13 @@ use ahp_types::{commands::ResourceReadResult, state::ChatState};
 use crate::{
     call::{Detail, Section},
     contents::{Contents, Read},
+    drawings::{Drawings, Painters, Shown, Subject},
     markdown::Kind,
+    parts::Sheet,
     safe,
 };
 
+mod drawing;
 mod item;
 mod position;
 mod row;
@@ -29,8 +32,8 @@ mod turn;
 pub(crate) use item::block_gap;
 pub use position::Position;
 pub use row::{
-    Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
-    Time, Tone, Way, What, Working,
+    Choice, Content, Drawn, End, Failure, Footer, Frame, Gap, Key, Line, Note, Older, Prompt,
+    Question, Row, Time, Tone, Way, What, Working,
 };
 
 use row::Place;
@@ -93,6 +96,8 @@ pub struct Document {
     /// AHP's cursor for the turns before the first one, and how loading them is going.
     older: Option<(String, Older)>,
     around: Around,
+    /// The rows that were on the screen the last time, and some around them.
+    near: Range<usize>,
 }
 
 /// What rows depend on, besides their own turn.
@@ -100,7 +105,10 @@ pub struct Document {
 struct Around {
     /// Everything that the user has opened.
     open: HashSet<Key>,
+    /// Everything that the user has closed. Some things are open without a click.
+    closed: HashSet<Key>,
     contents: Contents,
+    drawings: Drawings,
     models: Models,
     activity: Option<String>,
     hides_stop: bool,
@@ -112,6 +120,10 @@ struct Around {
 
 /// How much is shown of the name of a device, in characters. Kedge never gives them longer ones.
 const LONGEST_NAME: usize = 60;
+
+/// What extensions draw is asked for when there are this many rows left until it's on the screen. So
+/// it's usually there when the user gets to it.
+const NEARBY: usize = 20;
 
 impl Document {
     pub fn new(chat: &ChatState) -> Self {
@@ -230,6 +242,7 @@ impl Document {
                 !is_first
             }
             Content::Detail(Detail::Fold(_)) => true,
+            Content::View(_) | Content::Drawn(_) => false,
             Content::Block { block, .. } => {
                 matches!(&block.kind, Kind::Code(code) if !code.is_first)
             }
@@ -334,10 +347,17 @@ impl Document {
             },
             ..key
         };
-        let was_open = self.around.open.remove(&key);
-        if !was_open {
-            self.around.open.insert(key);
-        }
+        let row = self.find(key).map(|row| &*self.rows[row].content);
+        let was_open = match row {
+            Some(Content::Line(line)) => line.is_open == Some(true),
+            _ => self.around.open.contains(&key),
+        };
+        let (from, to) = match was_open {
+            true => (&mut self.around.open, &mut self.around.closed),
+            false => (&mut self.around.closed, &mut self.around.open),
+        };
+        from.remove(&key);
+        to.insert(key);
         self.make_again(key, !was_open)
     }
 
@@ -348,6 +368,7 @@ impl Document {
 
     fn make_again(&mut self, key: Key, tries_again: bool) -> Vec<Change> {
         self.around.contents.tries_again = tries_again;
+        self.around.drawings.tries_again = tries_again;
         let changes = self.renew(|turn| {
             let is_it = turn.number == key.turn;
             if is_it {
@@ -356,6 +377,7 @@ impl Document {
             is_it
         });
         self.around.contents.tries_again = false;
+        self.around.drawings.tries_again = false;
         changes
     }
 
@@ -377,6 +399,103 @@ impl Document {
         self.around.contents.loaded(read, result);
         let name = read.name();
         self.renew(|turn| turn.forget_content(&name))
+    }
+
+    /// Which extensions draw blocks of code. `None` if no extension may draw anything here, whether
+    /// that's code or what the user sees of a tool.
+    pub fn set_painters(&mut self, painters: Option<Painters>) -> Vec<Change> {
+        let drawings = &mut self.around.drawings;
+        let was_off = std::mem::replace(&mut drawings.is_off, painters.is_none());
+        let languages = drawings.set_painters(painters.unwrap_or_default());
+        let has_switched = was_off != drawings.is_off;
+        if drawings.is_off {
+            drawings.clear();
+        }
+        match languages {
+            None if !has_switched => Vec::new(),
+            languages => {
+                let languages = languages.unwrap_or_default();
+                self.renew(|turn| turn.forget_drawings(has_switched, &languages))
+            }
+        }
+    }
+
+    /// These rows are on the screen. Returns what has to be drawn for them and for those nearby. It
+    /// says that only once, and [`Self::drawn`] is the answer.
+    pub fn see(&mut self, rows: Range<usize>) -> Vec<Arc<Subject>> {
+        let last = self.rows.len();
+        let start = rows.start.saturating_sub(NEARBY).min(last);
+        self.near = start..(rows.end + NEARBY).min(last);
+        let wanted = self.rows[self.near.clone()].iter();
+        let wanted = wanted.filter_map(|row| row.wants.as_ref());
+        let drawings = &mut self.around.drawings;
+        wanted
+            .filter(|subject| drawings.ask(subject))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether somebody waits for what comes of this subject.
+    pub fn waits_for(&self, subject: &Subject) -> bool {
+        self.around.drawings.is_coming(subject)
+    }
+
+    /// Takes what was made for a subject, or why that didn't work. If it's empty, the extension
+    /// doesn't want to draw this.
+    pub fn drawn(&mut self, subject: &Subject, result: Result<Sheet, String>) -> Vec<Change> {
+        let shown = match result {
+            Ok(sheet) if sheet.is_empty() => Shown::Nothing,
+            Ok(sheet) => Shown::Sheet(Arc::new(sheet)),
+            Err(problem) => Shown::Failed(safe::message(&problem).into_owned()),
+        };
+        let seen = self.drawings_nearby();
+        let drawings = &mut self.around.drawings;
+        drawings.arrived(subject, shown);
+        let is_seen = |it: &Subject| it == subject || seen.iter().any(|seen| **seen == *it);
+        let gone = drawings.make_room(is_seen);
+        self.renew(|turn| {
+            turn.forget_subjects(|it| it == subject || gone.iter().any(|gone| **gone == *it))
+        })
+    }
+
+    /// What was drawn for the rows on the screen.
+    fn drawings_nearby(&self) -> Vec<Arc<Subject>> {
+        let rows = self.rows.iter().take(self.near.end).skip(self.near.start);
+        let framed = rows.filter(|row| matches!(row.frame, Frame::Extension { .. }));
+        let mut parts: Vec<(u32, u32)> = framed.map(|row| (row.key.turn, row.key.part)).collect();
+        parts.dedup();
+        let items = parts.into_iter().filter_map(|(turn, part)| {
+            let turn = self.turns.iter().find(|it| it.number == turn)?;
+            turn.items.iter().find(|item| item.part == part)
+        });
+        items
+            .flat_map(|item| item.subjects().iter().cloned())
+            .collect()
+    }
+
+    /// If a row is in the drawing of a block of code: all rows of that drawing, and those of the code
+    /// as the model has written it.
+    pub(crate) fn written(&self, index: usize) -> Option<(Range<usize>, Vec<Row>)> {
+        let key = self.rows.get(index)?.key;
+        let Place::Drawn(block, _) = key.place else {
+            return None;
+        };
+        let is_same = |row: &&Row| {
+            let is_same_block = matches!(row.key.place, Place::Drawn(it, _) if it == block);
+            is_same_block && (row.key.turn, row.key.part) == (key.turn, key.part)
+        };
+        let before = self.rows[..index].iter().rev().take_while(is_same);
+        let start = index - before.count();
+        // The code is there instead of the drawing.
+        if let Content::Drawn(drawn) = &*self.rows[start].content
+            && drawn.shows_code == Some(true)
+        {
+            return None;
+        }
+        let end = index + self.rows[index..].iter().take_while(is_same).count();
+        let turn = self.turns.iter().find(|turn| turn.number == key.turn)?;
+        let item = turn.items.iter().find(|item| item.part == key.part)?;
+        Some((start..end, item.written(key.turn, block as usize)?))
     }
 
     /// Remembers what the user has decided about a call or a turn, until the host knows it. If
@@ -447,7 +566,12 @@ impl Document {
             return Vec::new();
         }
         self.around.is_view_only = is_view_only;
-        self.renew(Turn::forget_decisions)
+        // Whoever may only watch can't let an extension draw something.
+        let languages = self.around.drawings.languages();
+        self.renew(|turn| {
+            let has_code = turn.forget_drawings(false, &languages);
+            turn.forget_decisions() || has_code
+        })
     }
 
     pub fn is_view_only(&self) -> bool {
@@ -499,7 +623,8 @@ impl Document {
             },
             gap: Gap::None,
             level: 0,
-            is_asked: false,
+            frame: Frame::None,
+            wants: None,
             content: Arc::new(Content::Older(state.clone())),
         });
         row.into_iter().collect()

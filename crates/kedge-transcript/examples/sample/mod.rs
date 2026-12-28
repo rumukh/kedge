@@ -354,6 +354,41 @@ impl Chat {
         id
     }
 
+    /// A whole call of an extension's tool that has something for the user, which is a tree of
+    /// parts.
+    pub fn show(&mut self, tool: &str, view: Value) -> String {
+        let id = self.use_tool(tool);
+        let (extension, name) = tool.split_once('.').unwrap();
+        let details = json!({ "extension": extension, "version": 1, "tool": name, "view": view });
+        self.finish(&id, "For the agent", details, 200);
+        id
+    }
+
+    /// The same, but it's so large that it has to be loaded from this address.
+    pub fn show_large(&mut self, tool: &str, uri: &str) -> String {
+        let id = self.use_tool(tool);
+        let details = json!({ "uri": uri, "sizeHint": 90_000, "contentType": "application/json" });
+        self.act(json!({
+            "type": "chat/toolCallComplete",
+            "turnId": self.turn,
+            "toolCallId": id,
+            "result": {
+                "success": true,
+                "pastTenseMessage": self.title(&id),
+                "content": [{ "type": "text", "text": "For the agent" }],
+            },
+            "_meta": self.meta(&id, json!({ "duration": 200, "details": details })),
+        }));
+        id
+    }
+
+    fn use_tool(&mut self, tool: &str) -> String {
+        let id = self.plan("ext");
+        let arguments = json!({ "tool": tool, "arguments": "{\"days\":7}" });
+        self.run(&id, &format!("Use {tool} {{\"days\":7}}"), arguments);
+        id
+    }
+
     pub fn note(&mut self, text: &str, about: Value) {
         self.part(json!({
             "kind": "systemNotification",

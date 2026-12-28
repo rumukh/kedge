@@ -1,9 +1,16 @@
 //! What the window knows about the extensions of a host.
 
+use ahp_types::common::Uri;
+use futures_util::{FutureExt, future::BoxFuture};
 use gpui_kit::*;
-use kedge_link::extensions::{
-    CommandSpec, EXTENSIONS, ExtensionsState, Listed, ListedStatus, Suggested, Theme,
+use kedge_link::{
+    client::Failure,
+    extensions::{
+        CommandSpec, EXTENSIONS, ExtensionsState, Listed, ListedStatus, RENDER, Render as Order,
+        Rendered, Suggested, Theme,
+    },
 };
+use kedge_transcript::drawings::{Draw, Painter, Painters};
 use serde::{Deserialize, Serialize};
 
 use crate::{door::Door, reader::Update};
@@ -178,10 +185,39 @@ impl Extensions {
         Some(themes.find(is_it)?.1)
     }
 
-    /// Which extension draws blocks of code in this language.
-    pub fn renderer(&self, language: &str) -> Option<&str> {
-        let mut live = self.live();
-        let draws = |it: &&Listed| it.manifest.renderers.iter().any(|it| it == language);
-        Some(&live.find(draws)?.manifest.name)
+    /// Which extensions draw blocks of code. `None` if nothing may come from extensions.
+    pub fn painters(&self) -> Option<Painters> {
+        if self.is_safe {
+            return None;
+        }
+        let mut painters = Painters::new();
+        for listed in self.live() {
+            for language in &listed.manifest.renderers {
+                // If there are several, the host takes the first one, too.
+                let painter = painters.entry(language.to_lowercase());
+                painter.or_insert_with(|| Painter {
+                    extension: listed.manifest.name.clone(),
+                    version: listed.version,
+                });
+            }
+        }
+        Some(painters)
+    }
+
+    /// Lets an extension draw a block of code of this session. The result is a tree of parts as
+    /// JSON, or nothing if the code should stay as it is.
+    pub fn draw(
+        &self,
+        session: Uri,
+        draw: &Draw,
+    ) -> BoxFuture<'static, Result<Option<String>, Failure>> {
+        let order = Order {
+            channel: session,
+            language: draw.language.clone(),
+            code: draw.code.clone(),
+        };
+        let drawn = self.door.ask::<Rendered>(RENDER, &order);
+        let drawn = drawn.map(|drawn| Ok(drawn?.tree.map(|tree| tree.get().to_owned())));
+        drawn.boxed()
     }
 }

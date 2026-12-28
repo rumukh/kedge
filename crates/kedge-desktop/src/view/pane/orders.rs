@@ -2,11 +2,15 @@
 
 use std::path::Path;
 
-use gpui_kit::{App, Context, Entity};
+use gpui_kit::{App, AppContext, Context, Entity};
 use kedge_core::id::PromptId;
 use kedge_editor::{Outgoing, Part, Prompt};
 use kedge_panels::{Extensions, commands::Order};
-use kedge_transcript::safe;
+use kedge_transcript::{
+    drawings::{Draw, Painters},
+    safe,
+    want::Want,
+};
 
 use super::{Event, Pane};
 use crate::host::Skill;
@@ -15,12 +19,53 @@ use crate::host::Skill;
 pub(super) struct GivenBack;
 
 impl Pane {
-    /// Commands come and go with their extensions.
+    /// Commands come and go with their extensions, and so does what they draw.
     pub fn extend(&mut self, extensions: Entity<Extensions>, cx: &mut Context<Self>) {
-        let changes = cx.observe(&extensions, |this, _, cx| this.tell_skills(cx));
+        let changes = cx.observe(&extensions, |this, _, cx| {
+            this.tell_skills(cx);
+            this.tell_painters(cx);
+        });
         self._subscriptions.push(changes);
         self.extensions = Some(extensions);
         self.tell_skills(cx);
+        self.tell_painters(cx);
+    }
+
+    /// The extensions that work with this session. They run in its host, and this app only knows
+    /// those of the one on this device.
+    fn extensions<'a>(&self, cx: &'a App) -> Option<&'a Extensions> {
+        let is_here = self.key.host == self.hosts.read(cx).here().id;
+        Some(self.extensions.as_ref()?.read(cx)).filter(|_| is_here)
+    }
+
+    pub(super) fn tell_painters(&self, cx: &mut Context<Self>) {
+        let (Some(transcript), Some(all)) = (&self.transcript, &self.extensions) else {
+            return;
+        };
+        // What tools have for the user is there anyway, unless the user wants nothing of extensions.
+        let painters = match self.extensions(cx) {
+            Some(extensions) => extensions.painters(),
+            None => (!all.read(cx).is_safe()).then(Painters::new),
+        };
+        transcript.update(cx, |transcript, cx| transcript.set_painters(painters, cx));
+    }
+
+    /// An extension has to draw a block of code.
+    pub(super) fn draw(&self, draw: Draw, cx: &mut Context<Self>) {
+        let (Some(transcript), Some(extensions)) = (&self.transcript, self.extensions(cx)) else {
+            return;
+        };
+        let drawn = extensions.draw(self.key.session.clone(), &draw);
+        let drawn = cx.background_spawn(drawn);
+        let transcript = transcript.downgrade();
+        cx.spawn(async move |_, cx| {
+            let drawn = drawn.await;
+            let _ = transcript.update(cx, |transcript, cx| match drawn {
+                Ok(tree) => transcript.drawn(&draw, tree, cx),
+                Err(problem) => transcript.failed(&Want::Draw(draw), problem.to_string(), cx),
+            });
+        })
+        .detach();
     }
 
     /// Runs a command that the user has chosen somewhere else. A new session has to come into being
@@ -85,7 +130,7 @@ impl Pane {
         let text = text.strip_prefix('/')?;
         let (name, text) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let (extension, name) = name.split_once('.')?;
-        let mut commands = self.extensions.as_ref()?.read(cx).commands();
+        let mut commands = self.extensions(cx)?.commands();
         let (_, command) = commands.find(|(from, it)| *from == extension && it.name == name)?;
         Some(Order {
             session: self.key.session.clone(),
@@ -98,8 +143,8 @@ impl Pane {
 
     /// In the same form as skills, because the user writes both in the same way.
     pub(super) fn commands_of_extensions(&self, cx: &App) -> Vec<Skill> {
-        let extensions = self.extensions.iter();
-        let commands = extensions.flat_map(|it| it.read(cx).commands());
+        let extensions = self.extensions(cx).into_iter();
+        let commands = extensions.flat_map(Extensions::commands);
         let commands = commands.map(|(extension, command)| Skill {
             name: format!("{extension}.{}", command.name),
             description: safe::line(&command.title),

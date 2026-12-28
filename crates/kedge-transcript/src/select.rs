@@ -140,15 +140,45 @@ impl Selected {
     }
 
     pub fn copy(&self, document: &Document) -> String {
-        let rows = (self.start.0..=self.end.0).map(|index| (index, &document.rows()[index]));
-        let parts = rows.filter_map(|(index, row)| {
-            let part = self.part(index, &row.content);
-            // Some have no text of their own, but mean something in Markdown.
-            let part = part.or_else(|| has_meaning(&row.content).then_some(0..0));
-            Some((row, part?))
+        let (first, last) = (self.start.0, self.end.0);
+        let mut chunks = Vec::new();
+        let mut index = first;
+        while index <= last {
+            match document.written(index) {
+                // Whoever wants more than a part of a drawing gets what the model has written there.
+                Some((drawing, code)) if first < drawing.start || drawing.end <= last => {
+                    index = drawing.end;
+                    chunks.push(Chunk::Written(code));
+                }
+                _ => {
+                    chunks.push(Chunk::Row(index));
+                    index += 1;
+                }
+            }
+        }
+        let parts = chunks.iter().flat_map(|chunk| match chunk {
+            Chunk::Row(index) => {
+                let row = &document.rows()[*index];
+                let part = self.part(*index, &row.content);
+                // Some have no text of their own, but mean something in Markdown.
+                let part = part.or_else(|| has_meaning(&row.content).then_some(0..0));
+                Vec::from_iter(part.map(|part| (row, part)))
+            }
+            Chunk::Written(code) => {
+                let rows = code.iter();
+                rows.map(|row| (row, 0..length(&row.content))).collect()
+            }
         });
         copy(&parts.collect::<Vec<Part>>())
     }
+}
+
+/// What a selection has.
+enum Chunk {
+    /// By its number.
+    Row(usize),
+    /// Code that's shown in another way.
+    Written(Vec<Row>),
 }
 
 fn has_meaning(content: &Content) -> bool {
@@ -266,6 +296,12 @@ fn word(text: &str, at: usize, is_code: bool) -> Range<usize> {
 }
 
 type Part<'a> = (&'a Row, Range<usize>);
+
+/// All of some code, by its rows.
+pub fn whole_code(rows: &[Row]) -> String {
+    let parts = rows.iter().map(|row| (row, 0..length(&row.content)));
+    join_code(&parts.collect::<Vec<Part>>())
+}
 
 fn copy(parts: &[Part]) -> String {
     let boxes = parts.chunk_by(|(before, _), (row, _)| is_same_box(before, row));

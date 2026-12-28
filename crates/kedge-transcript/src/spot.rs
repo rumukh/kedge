@@ -38,6 +38,7 @@ pub fn spots(content: &Content) -> Vec<Spot> {
         Content::Prompt(prompt) if prompt.fold.is_some() => spots.push(Spot::Toggle),
         Content::Line(line) if line.is_open.is_some() => spots = vec![Spot::Toggle],
         Content::Detail(Detail::Fold(_) | Detail::Toggle { .. }) => spots.push(Spot::Toggle),
+        Content::Drawn(drawn) if drawn.shows_code.is_some() => spots.push(Spot::Toggle),
         Content::Choice(choice) => {
             spots.extend(choice.can_load().then_some(Spot::Load));
             if choice.is_open() {

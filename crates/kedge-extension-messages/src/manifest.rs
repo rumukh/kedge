@@ -527,9 +527,12 @@ impl Manifest {
                 .into()
         });
         for language in &self.renderers {
-            let is_fine = !language.is_empty() && !language.contains(char::is_whitespace);
-            check.that(is_fine, || {
-                format!("`{language}` in `renderers` isn't the name of a language, such as `csv`.")
+            let is_one_word = !language.is_empty() && !language.contains(char::is_whitespace);
+            check.that(is_one_word && *language == language.to_lowercase(), || {
+                format!(
+                    "`{language}` in `renderers` isn't the name of a language in lower case, such as \
+                     `csv`. It counts for all ways to write it."
+                )
             });
         }
         check.names("theme", self.themes.iter().map(|it| it.name.as_str()));

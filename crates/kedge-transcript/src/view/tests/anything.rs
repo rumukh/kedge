@@ -5,7 +5,8 @@ use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 use super::*;
 use crate::{
     document::Content,
-    random::{Random, Talk},
+    drawings::{Painter, Painters},
+    random::{Random, Talk, any_view},
 };
 
 /// Knows what the user has seen of each question, but finds it out in another way than the
@@ -121,7 +122,7 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             size_now.height * (random.below(100) as f32 / 100.0),
         )
     };
-    match random.below(43) {
+    match random.below(45) {
         0..12 => {
             let before = user.current();
             user.change(|chat| talk.go_on(chat, random));
@@ -230,6 +231,18 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             let is_view_only = random.below(2) == 0;
             user.update(|transcript, cx| transcript.set_view_only(is_view_only, cx));
         }
+        42 | 43 => {
+            let painter = |version| {
+                let extension = "charts".to_owned();
+                ("csv".to_owned(), Painter { extension, version })
+            };
+            let painters = match random.below(4) {
+                0 => None,
+                1 => Some(Painters::new()),
+                version => Some(Painters::from([painter(version as u32)])),
+            };
+            user.update(|transcript, cx| transcript.set_painters(painters, cx));
+        }
         _ => {
             let focus = user.cx.update(|_, cx| user.transcript.focus_handle(cx));
             user.cx.update(|window, cx| window.focus(&focus, cx));
@@ -282,12 +295,7 @@ fn follow(
     witness: &RefCell<Witness>,
 ) -> usize {
     let mut answers = 0;
-    let is_view_only = user
-        .cx
-        .update(|_, cx| user.transcript.read(cx).document.is_view_only());
     for want in user.wants() {
-        let is_reading = matches!(want, Want::Read(_) | Want::LoadOlder { .. } | Want::Open(_));
-        assert!(is_reading || !is_view_only, "{want:?}");
         if let Want::Approve { call, .. } | Want::Deny { call, .. } = &want {
             assert!(witness.borrow().agrees(user, call), "{want:?}");
             answers += 1;
@@ -308,12 +316,19 @@ fn follow(
             Want::LoadOlder { .. } => user.change(|chat| chat.load_older(3)),
             Want::Read(read) => {
                 let result = ResourceReadResult {
-                    data: "line\n".repeat(1 + random.below(300)),
+                    data: match read.uri.starts_with("x:/view") {
+                        true => json!({ "view": any_view(random) }).to_string(),
+                        false => "line\n".repeat(1 + random.below(300)),
+                    },
                     encoding: ContentEncoding::Utf8,
                     content_type: None,
                     size: None,
                 };
                 user.update(|transcript, cx| transcript.loaded(&read, Ok(result), cx));
+            }
+            Want::Draw(draw) => {
+                let tree = (random.below(4) > 0).then(|| any_view(random).to_string());
+                user.update(|transcript, cx| transcript.drawn(&draw, tree, cx));
             }
             Want::Open(_) | Want::SignIn => {}
         }

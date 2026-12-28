@@ -221,7 +221,9 @@ fn note_start(folder: &Path) -> usize {
     let crashes = starts.len();
     starts.push(now);
     let json = serde_json::to_vec(&starts).unwrap_or_default();
-    if let Err(error) = fs::write(&path, json) {
+    // Nobody has made the folder before the first start.
+    let written = fs::create_dir_all(folder).and_then(|()| fs::write(&path, json));
+    if let Err(error) = written {
         tracing::warn!("can't write {}: {error}", path.display());
     }
     crashes
@@ -572,14 +574,16 @@ mod tests {
     #[test]
     fn starts_that_end_badly_are_counted() {
         let folder = tempfile::tempdir().unwrap();
-        let start = || load(folder.path()).crashes;
+        // Before the first start, there's nothing at all.
+        let folder = folder.path().join("desktop");
+        let start = || load(&folder).crashes;
         assert_eq!([start(), start(), start()], [0, 1, 2]);
-        started_well(folder.path());
+        started_well(&folder);
         assert_eq!([start(), start()], [0, 1]);
         // Longer ago, or before somebody has changed the clock.
-        fs::write(folder.path().join(STARTS), format!("[1, {}]", u64::MAX)).unwrap();
+        fs::write(folder.join(STARTS), format!("[1, {}]", u64::MAX)).unwrap();
         assert_eq!([start(), start()], [0, 1]);
-        fs::write(folder.path().join(STARTS), "?").unwrap();
+        fs::write(folder.join(STARTS), "?").unwrap();
         assert_eq!(start(), 0);
     }
 

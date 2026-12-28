@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
 use gpui_kit::{
     component::{
-        Disableable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
     },
     prelude::*,
@@ -25,8 +25,8 @@ use crate::{
     call::{Detail, Known, Role, Status, Tool},
     diff::{self, Change},
     document::{
-        Choice, Content, End, Failure, Footer, Key, Line, Note, Older, Prompt, Question, Row, Time,
-        Tone, Way, What, Working,
+        Choice, Content, Drawn, End, Failure, Footer, Frame, Key, Line, Note, Older, Prompt,
+        Question, Row, Time, Tone, Way, What, Working,
     },
     guard::Ready,
     markdown::{Alignment, Block, Column, Kind, Marker, Nest, Table},
@@ -114,6 +114,9 @@ const REMARK: f32 = 0.5;
 
 /// How far a row is to the right of what it belongs to.
 const INDENT: f32 = 1.5;
+
+/// The space between a frame and what's in it.
+const INSIDE: f32 = 0.8;
 
 /// Nothing that covers something else is narrower than this.
 const NARROW: f32 = 24.0;
@@ -280,16 +283,25 @@ impl RowView {
         self.palette().gap(self.row.gap)
     }
 
+    /// How much of the row's width is for its content.
+    fn inside(&self) -> Pixels {
+        let palette = self.palette();
+        let indent = palette.space(INDENT) * f32::from(self.row.level);
+        let frame = match self.row.frame {
+            Frame::None => px(0.0),
+            Frame::Question | Frame::Extension { .. } => palette.space(INSIDE) * 2.0 + px(2.0),
+        };
+        self.width - indent - frame
+    }
+
     fn content(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         match &*self.row.content {
-            Content::View(view) => {
-                let indent = self.palette().space(INDENT) * f32::from(self.row.level);
-                grown(self.view(view, self.width - indent, window, cx))
-            }
+            Content::View(view) => grown(self.view(view, self.inside(), window, cx)),
+            Content::Drawn(drawn) => grown(self.drawn(drawn)),
             Content::Older(older) => grown(self.older(older)),
             Content::Prompt(prompt) => grown(self.prompt(prompt)),
             Content::Block { block, is_thought } => {
-                grown(self.block(block, 0, *is_thought, self.space(), self.width))
+                grown(self.block(block, 0, *is_thought, self.space(), self.inside()))
             }
             Content::Line(line) => grown(self.line(line)),
             Content::Detail(detail) => grown(self.detail(detail)),
@@ -556,6 +568,11 @@ impl RowView {
         if let Content::View(_) = &*self.row.content {
             return None;
         }
+        let space = self.palette().space(0.3);
+        Some(self.copy_icon().absolute().top(space).right(space))
+    }
+
+    fn copy_icon(&self) -> Div {
         let palette = self.palette();
         let (transcript, key) = (self.shared.transcript.clone(), self.row.key);
         let button = div()
@@ -569,15 +586,13 @@ impl RowView {
             .on_click(move |_, _, cx| {
                 let _ = transcript.update(cx, |transcript, cx| transcript.copy_box(key, cx));
             });
-        let place = div()
+        div()
             .debug_selector(|| "copy".into())
-            .absolute()
-            .top(palette.space(0.3))
-            .right(palette.space(0.3))
+            .flex_none()
             .invisible()
             .group_hover("code", |style| style.visible())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        Some(place.child(button))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(button)
     }
 
     fn table(&self, table: &Table, block: &Block, start: usize, width: Pixels) -> Div {
@@ -878,6 +893,43 @@ impl RowView {
             .children(self.copy_button().filter(|_| is_first))
     }
 
+    /// Whatever comes below this can look like anything, so it says who has drawn that.
+    fn drawn(&self, drawn: &Drawn) -> Div {
+        let palette = self.palette();
+        let text = match (&*drawn.extension, drawn.shows_code) {
+            // The code is from the model.
+            (name, Some(true)) => format!("The extension {name} can draw this"),
+            ("", _) => "From an extension".to_owned(),
+            (name, _) => format!("From the extension {name}"),
+        };
+        let row = div()
+            .w_full()
+            .group("code")
+            .relative()
+            .flex()
+            .items_center()
+            .gap(palette.space(REMARK))
+            .child(self.icon(Icon::Extension, palette.muted))
+            .child(self.label(text, Class::Small).flex_1().min_w_0().truncate());
+        let Some(shows_code) = drawn.shows_code else {
+            return row;
+        };
+        let label = match shows_code {
+            true => "Show what the extension makes of this",
+            false => "Show the code",
+        };
+        let button = Button::new("drawing")
+            .icon(Icon::Code.in_button())
+            .tooltip(label)
+            .accessibility_label(label)
+            .selected(shows_code)
+            .xsmall()
+            .ghost();
+        // The code has a sign of its own for that.
+        row.when(!shows_code, |row| row.child(self.copy_icon()))
+            .child(self.button(button, Spot::Toggle, true).flex_none())
+    }
+
     fn question(&self, question: &Question) -> Div {
         let palette = self.palette();
         let head = Look {
@@ -1151,42 +1203,58 @@ impl Render for RowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shared.texts.forget(self.row.key);
         let palette = self.palette();
-        let (space, content) = (self.space(), self.content(window, cx));
+        let content = self.content(window, cx);
+        let space = match &*self.row.content {
+            // It has its space already.
+            Content::Block { .. } => px(0.0),
+            _ => self.space(),
+        };
         let row = div()
             .size_full()
             .flex()
             .flex_col()
             .pl(palette.space(INDENT) * f32::from(self.row.level));
-        if let Content::Block { .. } = &*self.row.content {
-            // It has its space already.
-            return row.child(content);
-        }
-        if !self.row.is_asked {
-            return row.pt(space).child(content);
-        }
-        // Rows of a question have a common frame, so the space between them is in there.
-        let is_first = matches!(&*self.row.content, Content::Question(_));
-        let is_last = matches!(&*self.row.content, Content::Choice(_));
-        let inside = palette.space(0.8);
+        // Rows of a frame are together, so the space between them is in there.
+        let (is_first, is_last, color, below) = match self.row.frame {
+            Frame::None => return row.pt(space).child(content),
+            Frame::Question => (
+                matches!(&*self.row.content, Content::Question(_)),
+                matches!(&*self.row.content, Content::Choice(_)),
+                palette.warning.opacity(0.6),
+                px(self.shared.below_buttons()),
+            ),
+            Frame::Extension { is_last } => (
+                matches!(&*self.row.content, Content::Drawn(_)),
+                is_last,
+                palette.border,
+                palette.space(0.7),
+            ),
+        };
+        let above = match self.row.frame {
+            Frame::Extension { .. } => palette.space(0.35),
+            _ => palette.space(INSIDE),
+        };
         let row = row.relative().when(is_first, |row| row.pt(space));
         let frame = div()
             .w_full()
             .flex_grow_1()
             .flex()
             .flex_col()
-            .px(inside)
-            .pt(if is_first { inside } else { space })
-            .bg(palette.warning.opacity(0.07))
-            .border_color(palette.warning.opacity(0.6))
+            .px(palette.space(INSIDE))
+            .pt(if is_first { above } else { space })
+            .border_color(color)
             .border_x_1()
             .when(is_first, |row| row.border_t_1().rounded_t(palette.radius))
             .when(is_last, |row| {
-                row.border_b_1()
-                    .rounded_b(palette.radius)
-                    .pb(px(self.shared.below_buttons()))
-            })
-            .child(content);
-        row.child(frame).child(self.place())
+                row.border_b_1().rounded_b(palette.radius).pb(below)
+            });
+        match self.row.frame {
+            Frame::Question => {
+                let frame = frame.bg(palette.warning.opacity(0.07));
+                row.child(frame.child(content)).child(self.place())
+            }
+            _ => row.child(frame.child(content)),
+        }
     }
 }
 

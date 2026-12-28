@@ -246,14 +246,18 @@ impl Session<'_> {
     /// Does what the loop does, with a user who allows everything. Returns whether it went well, and
     /// the text for the agent.
     pub async fn call(&self, tool: &str, arguments: Value) -> (bool, String) {
-        let checked = match self.check(tool, arguments.clone()) {
-            Ok(checked) => checked,
-            Err(problem) => return (false, problem),
-        };
+        match self.outcome(tool, arguments).await {
+            Ok(outcome) => (!outcome.is_error, text(&outcome)),
+            Err(problem) => (false, problem),
+        }
+    }
+
+    /// The same with everything that Kedge knows about it. The error is why it can't run.
+    pub async fn outcome(&self, tool: &str, arguments: Value) -> Result<ToolOutcome, String> {
+        let checked = self.check(tool, arguments.clone())?;
         let arguments = json!({ "tool": tool, "arguments": arguments.to_string() });
         let context = self.context(checked.needs_approval, CancellationToken::new());
-        let outcome = self.ext.run(arguments, context).await;
-        (!outcome.is_error, text(&outcome))
+        Ok(self.ext.run(arguments, context).await)
     }
 
     pub async fn ok(&self, tool: &str, arguments: Value) -> String {

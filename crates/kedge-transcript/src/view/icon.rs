@@ -18,6 +18,7 @@ pub enum Icon {
     Info,
     Down,
     Copy,
+    Code,
     Dot,
     /// A box in a list of tasks, and one that's done.
     Task,
@@ -55,6 +56,7 @@ impl Icon {
             Self::Info => "<circle cx='8' cy='8' r='5.5'/><path d='M8 7.4v3.4M8 5.1v.4'/>",
             Self::Down => "<path d='M8 3v10M4 9l4 4 4-4'/>",
             Self::Copy => "<path d='M5.5 5.5h7v7h-7zM10.5 5.5v-2h-7v7h2'/>",
+            Self::Code => "<path d='M5.6 4.6L2.2 8l3.4 3.4M10.4 4.6L13.8 8l-3.4 3.4'/>",
             Self::Dot => "<circle cx='8' cy='8' r='2.6' fill='black'/>",
             Self::Network => {
                 "<circle cx='8' cy='8' r='5.5'/><path d='M2.5 8h11M8 2.5c-3.2 3.4-3.2 7.6 0 11M8 \

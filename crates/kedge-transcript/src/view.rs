@@ -23,6 +23,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -34,11 +35,12 @@ use gpui_kit::{
 };
 
 use crate::{
-    contents::Read,
+    contents::{self, Read},
     document::{Change, Content, Document, Key, Models, Older, Position, Row},
+    drawings::{self, Draw, Painters, Subject},
     guard::{Guard, Presses, Ready},
     link::Link,
-    parts::{Entry, Part, View},
+    parts::{Entry, Part, Sheet, View},
     scroll::{Item, Scroll},
     select::{Selected, Selection},
     spot::{Spot, spots},
@@ -490,7 +492,58 @@ impl Transcript {
         result: Result<ResourceReadResult, String>,
         cx: &mut Context<Self>,
     ) {
+        let subject = Subject::Far(read.clone());
+        if self.document.waits_for(&subject) {
+            let text = result.and_then(|result| contents::whole_text(&result));
+            return match text {
+                Ok(json) => Self::make(subject.into(), json, cx),
+                Err(problem) => self.made(&subject, Err(problem), cx),
+            };
+        }
         let changes = self.document.loaded(read, result);
+        self.apply(&changes, cx);
+    }
+
+    /// Which extensions draw blocks of code. `None` if nothing here may come from extensions,
+    /// whether that's code or what the user sees of a tool. This can change at any time.
+    pub fn set_painters(&mut self, painters: Option<Painters>, cx: &mut Context<Self>) {
+        let changes = self.document.set_painters(painters);
+        self.apply(&changes, cx);
+    }
+
+    /// The tree of parts that an extension has made of a block of code, as JSON, see
+    /// [`Want::Draw`]. `None` if it leaves that as it is.
+    pub fn drawn(&mut self, draw: &Draw, tree: Option<String>, cx: &mut Context<Self>) {
+        let subject = Subject::Code(draw.clone());
+        match tree {
+            Some(json) => Self::make(subject.into(), json, cx),
+            None => self.made(&subject, Ok(Sheet::default()), cx),
+        }
+    }
+
+    /// Somebody sees the place for something that an extension draws.
+    fn ask_for(&self, subject: &Arc<Subject>, cx: &mut Context<Self>) {
+        match &**subject {
+            Subject::Code(draw) => cx.emit(Want::Draw(draw.clone())),
+            Subject::Far(read) => cx.emit(Want::Read(read.clone())),
+            Subject::Details(json) => Self::make(subject.clone(), json.clone(), cx),
+        }
+    }
+
+    /// Code gets its colours there, for example, and pictures are decoded. So the thread of the
+    /// window doesn't do that.
+    fn make(subject: Arc<Subject>, json: String, cx: &mut Context<Self>) {
+        let about = subject.clone();
+        let made = cx.background_spawn(async move { drawings::make(&about, &json) });
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            let _ = this.update(cx, |this, cx| this.made(&subject, made, cx));
+        })
+        .detach();
+    }
+
+    fn made(&mut self, subject: &Subject, sheet: Result<Sheet, String>, cx: &mut Context<Self>) {
+        let changes = self.document.drawn(subject, sheet);
         self.apply(&changes, cx);
     }
 
@@ -504,7 +557,10 @@ impl Transcript {
                 }
                 self.document.older(Older::Failed(problem))
             }
-            Want::Read(read) => self.document.loaded(read, Err(problem)),
+            Want::Read(read) => return self.loaded(read, Err(problem), cx),
+            Want::Draw(draw) => {
+                return self.made(&Subject::Code(draw.clone()), Err(problem), cx);
+            }
             want => match want.wish() {
                 Some((id, wish)) => self.document.sent(id, wish, Some(problem)),
                 None => return,

@@ -568,6 +568,7 @@ impl Pane {
         self._subscriptions.extend([wants, moves]);
         self.transcript = Some(transcript);
         self.tell_models(cx);
+        self.tell_painters(cx);
         self.chat_changed(cx);
         self.learn_earlier_prompts(cx);
     }
@@ -853,6 +854,7 @@ impl Pane {
                 })
                 .detach();
             }
+            Want::Draw(draw) => self.draw(draw, cx),
             Want::Open(target) => {
                 let this = cx.weak_entity();
                 let missing = move |path: &Path, cx: &mut App| {
@@ -911,6 +913,10 @@ impl Pane {
             });
         }));
         cx.notify();
+    }
+
+    pub fn transcript(&self) -> Option<&Entity<Transcript>> {
+        self.transcript.as_ref()
     }
 
     /// Stops the agent.

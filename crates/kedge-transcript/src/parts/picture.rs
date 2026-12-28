@@ -73,6 +73,15 @@ impl Pictures {
         self.known.insert(source, picture.clone());
         Ok(picture)
     }
+
+    /// How many bytes their pixels need.
+    pub fn memory(&self) -> usize {
+        let sizes = self.known.values().map(|picture| {
+            let pixels = picture.image.size(0);
+            (pixels.width.0.max(0) as usize) * (pixels.height.0.max(0) as usize) * 4
+        });
+        sizes.sum()
+    }
 }
 
 impl Picture {

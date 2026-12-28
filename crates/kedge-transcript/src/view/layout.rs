@@ -290,6 +290,11 @@ impl Transcript {
         for read in self.document.take_wanted() {
             cx.emit(Want::Read(read));
         }
+        if !self.is_panel() {
+            for subject in self.document.see(self.visible()) {
+                self.ask_for(&subject, cx);
+            }
+        }
         let has_clock = |view: &Entity<RowView>| view.read(cx).has_clock();
         let is_clock_needed = self.views.values().any(has_clock);
         if is_clock_needed && self.clock.is_none() {

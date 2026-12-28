@@ -44,6 +44,7 @@ mod look {
     };
     use kedge_transcript::{
         document::{Content, Document, Key, What},
+        drawings::{Painter, Painters},
         view::{self, Transcript},
         want::Want,
     };
@@ -146,6 +147,14 @@ mod look {
             ..scene("tricks", tricks)
         },
         scene("offline", offline),
+        scene("drawn", drawn),
+        Scene {
+            // This shows the code instead of what the extension makes of it.
+            keys: "tab tab shift-tab enter",
+            width: 560.0,
+            scale: 1.6,
+            ..scene("drawn-code", drawn)
+        },
         Scene {
             width: 420.0,
             device: Some("The old computer below the desk in the kitchen"),
@@ -272,16 +281,27 @@ mod look {
                     let mut transcript = Transcript::new(document, source, cx);
                     transcript.set_device(scene.device.map(Into::into), cx);
                     transcript.set_view_only(scene.is_view_only, cx);
+                    let painter = Painter {
+                        extension: "charts".into(),
+                        version: 1,
+                    };
+                    let painters = Painters::from([("csv".into(), painter)]);
+                    transcript.set_painters(Some(painters), cx);
                     transcript
                 });
                 // There's no host that could send a large content.
                 let answer = |transcript: Entity<Transcript>, want: &Want, cx: &mut App| {
-                    if let Want::Read(_) = want {
-                        let problem = "There's no connection to the host.".to_owned();
-                        transcript.update(cx, |transcript, cx| {
+                    transcript.update(cx, |transcript, cx| match want {
+                        Want::Read(_) => {
+                            let problem = "There's no connection to the host.".to_owned();
                             transcript.failed(want, problem, cx);
-                        });
-                    }
+                        }
+                        Want::Draw(draw) => {
+                            let tree = chart(&draw.code).to_string();
+                            transcript.drawn(draw, Some(tree), cx);
+                        }
+                        _ => {}
+                    });
                 };
                 cx.subscribe(&transcript, answer).detach();
                 *shown.borrow_mut() = Some(transcript.clone());
@@ -548,6 +568,43 @@ mod look {
         chat.prompt("- one more thing\n- and *another* one, see https://example.com/runs/__all__");
         chat.say("All right.");
         chat.end(2_000);
+    }
+
+    /// What an extension draws: the result of a tool, and a block of code.
+    fn drawn(chat: &mut Chat) {
+        chat.prompt("What has my week cost?");
+        let week = "day,credits\nMon,12\nTue,30\nWed,21\nThu,44\nFri,17";
+        chat.show("charts.costs", chart(week));
+        chat.say(
+            "Most of it was on Thursday. The weekend looks different:\n\n\
+             ```csv\nday,credits\nSat,4\nSun,9\n```\n\nShall I look for the reason?",
+        );
+        chat.usage(80_000_000);
+        chat.end(4_000);
+    }
+
+    /// A bar for each line of a table.
+    fn chart(code: &str) -> Value {
+        let lines = code.lines().skip(1).filter_map(|line| line.split_once(','));
+        let mut shapes = Vec::new();
+        for (index, (day, credits)) in lines.enumerate() {
+            let (x, height) = (8 + index * 64, 2.0 * credits.parse::<f64>().unwrap_or(0.0));
+            shapes.push(json!({
+                "kind": "rectangle", "x": x, "y": 90.0 - height, "width": 48, "height": height,
+                "radius": 3, "fill": "accent",
+            }));
+            for (y, text, tone) in [(84.0 - height, credits, "normal"), (108.0, day, "muted")] {
+                shapes.push(json!({
+                    "kind": "text", "x": x + 24, "y": y, "text": text, "align": "center",
+                    "fill": tone,
+                }));
+            }
+        }
+        let title = json!({ "kind": "text", "value": "Credits", "style": "heading" });
+        let bars = json!({
+            "kind": "drawing", "width": 336, "height": 116, "label": "A chart", "shapes": shapes,
+        });
+        json!({ "kind": "column", "children": [title, bars] })
     }
 
     fn offline(chat: &mut Chat) {

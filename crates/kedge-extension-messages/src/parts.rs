@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Changed, Event};
 
-/// A panel has to be quick to draw, or an extension could make the app slow without breaking any
+/// Whatever is drawn has to be quick to draw, or an extension could make the app slow without breaking any
 /// other rule. Counting the parts says little, because an input takes as long as five texts. What
 /// counts is how long it takes to draw them, see [`Part::drawing_time`].
 mod limits {
@@ -477,7 +477,7 @@ impl<'a> Check<'a> {
         let what = if self.is_in_row {
             "A row of a list"
         } else {
-            "The panel"
+            "This"
         };
         if self.is_in_row
             && let Part::List { id, .. } | Part::Table { id, .. } = part
@@ -868,7 +868,7 @@ Docs <https://a.example>
         assert!(
             read(&long(30_000))
                 .unwrap_err()
-                .contains("The panel is too much")
+                .contains("This is too much")
         );
         assert!(read(&list([long(500)])).is_ok());
         let problem = read(&list([long(1_000)])).unwrap_err();

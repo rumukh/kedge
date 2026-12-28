@@ -23,6 +23,9 @@ mod driver;
 #[path = "desktop/extensions.rs"]
 mod extensions;
 #[cfg(windows)]
+#[path = "desktop/heavy.rs"]
+mod heavy;
+#[cfg(windows)]
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;

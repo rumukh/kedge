@@ -191,6 +191,11 @@ impl Markdown {
         &self.blocks
     }
 
+    /// How many of them are complete, so that nothing in them changes any more.
+    pub fn done(&self) -> usize {
+        self.closed
+    }
+
     /// Takes over the whole text, which has usually become longer. Returns the first block that
     /// may be different, or `None` if nothing is. Blocks that aren't different stay the same
     /// objects.
@@ -444,6 +449,12 @@ impl Fence {
             closing: closing.to_owned(),
             indent,
         }
+    }
+
+    /// The first word behind the backticks, in lower case.
+    pub fn language(&self) -> String {
+        let first = self.info.split_whitespace().next();
+        first.unwrap_or_default().to_lowercase()
     }
 }
 

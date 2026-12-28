@@ -220,10 +220,12 @@ impl Frame {
         files::open(target, folder, missing, cx);
     }
 
-    /// The session on the screen, if the host knows it already.
+    /// The session on the screen, if the host knows it already. Panels of sessions on other devices
+    /// would come from the extensions there.
     pub(super) fn tell_session(&self, cx: &mut Context<Self>) {
+        let here = &self.hosts.read(cx).here().id;
         let pane = self.pane().map(|pane| pane.read(cx));
-        let session = pane.filter(|pane| !pane.is_new());
+        let session = pane.filter(|pane| !pane.is_new() && pane.key.host == *here);
         let session = session.map(|pane| pane.key.id().to_owned());
         let area = &self.extending.area;
         area.update(cx, |area, cx| area.set_session(session.as_deref(), cx));

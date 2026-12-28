@@ -1,8 +1,10 @@
 //! What a tool call is about: one line when it's closed, and everything when it's open.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
-use ahp_types::state::{ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent};
+use ahp_types::state::{
+    ContentRef, ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent,
+};
 use jiff::Timestamp;
 use kedge_highlight::{Kind, Language, Span};
 use kedge_link::{
@@ -14,8 +16,9 @@ use serde_json::{Map, Value};
 
 use crate::{
     code,
-    contents::{Content, Contents},
+    contents::{Content, Contents, Read},
     diff::{self, Maker},
+    drawings::Subject,
     link::Target,
     rich::Rich,
     safe, sentence, words,
@@ -101,6 +104,17 @@ pub struct Call {
     pub took: Option<i64>,
     /// It publishes an extension, and that wants to be allowed something.
     privileges: Option<Privileges>,
+    /// What the user should see of it.
+    pub view: Option<ToolView>,
+}
+
+/// What a tool of an extension has for the user.
+#[derive(Clone, Debug)]
+pub struct ToolView {
+    pub extension: String,
+    /// With the name of its extension, as in `todo.add`.
+    pub tool: String,
+    pub subject: Arc<Subject>,
 }
 
 /// A row in an open call.
@@ -194,10 +208,12 @@ impl Call {
             code: None,
             note: String::new(),
             took: extra.duration,
+            view: None,
             privileges: extra.question.and_then(Privileges::new),
             state: state.clone(),
         };
         call.title = call.find_title();
+        call.view = call.find_view(extra.details.as_ref());
         if call.tool == Tool::Command && call.title.starts_with("Run ") {
             call.code = Some("Run ".len());
         }
@@ -325,11 +341,44 @@ impl Call {
         Some(safe::joined(text, LONGEST_PROBLEM)).filter(|text| !text.is_empty())
     }
 
+    /// `details` are those that the state doesn't have, because they're large.
+    fn find_view(&self, details: Option<&ContentRef>) -> Option<ToolView> {
+        let ToolCallState::Completed(call) = &self.state else {
+            return None;
+        };
+        if name(&self.state) != input::EXTENSION {
+            return None;
+        }
+        let subject = match (&call.structured_content, details) {
+            (Some(all), _) => {
+                all.get("view").filter(|view| view.is_object())?;
+                Subject::Details(serde_json::to_string(all).ok()?)
+            }
+            // Nothing else could need so much space.
+            (None, Some(details)) => {
+                Subject::Far(Read::whole(&details.uri, details.nonce.as_deref()))
+            }
+            (None, None) => return None,
+        };
+        // The host says `Use todo.add {"text": "Milk"}`.
+        let tool = self.title.split_whitespace().nth(1).unwrap_or_default();
+        let extension = tool.split('.').next().unwrap_or_default();
+        Some(ToolView {
+            extension: extension.to_owned(),
+            tool: tool.to_owned(),
+            subject: Arc::new(subject),
+        })
+    }
+
     /// What Kedge's tools say about what they did.
     fn details(&self, contents: &mut Contents) -> Map<String, Value> {
         let ToolCallState::Completed(call) = &self.state else {
             return Map::new();
         };
+        // The rest of what's in there is known already.
+        if self.view.is_some() {
+            return Map::new();
+        }
         if let Some(details) = &call.structured_content {
             return details.clone();
         }
@@ -768,7 +817,7 @@ fn note(text: &str) -> Detail {
     Detail::Note(Rich::literal(&safe::message(text)))
 }
 
-fn problem(text: &str) -> Detail {
+pub(crate) fn problem(text: &str) -> Detail {
     Detail::Problem(Rich::literal(&safe::message(text)))
 }
 
