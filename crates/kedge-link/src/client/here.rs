@@ -1,6 +1,8 @@
 //! The host on this computer.
 
 use std::{
+    env,
+    ffi::OsString,
     fmt, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -173,8 +175,16 @@ fn did_not_start(reason: &str) -> String {
 /// stays in the list of processes when it has ended.
 pub fn start_host(program: &Path, place: &Place) -> io::Result<Child> {
     let _ = fs::remove_file(place.logs().join(START_PROBLEM));
+    let own = env::current_exe();
+    let from_cargo = from_cargo(env::vars_os(), own.ok().as_deref().and_then(Path::parent));
     let command = || {
         let mut command = Command::new(program);
+        for (name, value) in &from_cargo {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         command
             .env("KEDGE_FOLDER", &place.folder)
             .env("KEDGE_PIPE", &place.pipe)
@@ -203,5 +213,112 @@ pub fn start_host(program: &Path, place: &Place) -> io::Result<Child> {
         // The host leaves our terminal by itself. It couldn't if it had its own group already.
         // Tokio notices when it ends, so that nothing of it stays behind.
         tokio::process::Command::from(command()).spawn()
+    }
+}
+
+type Variable = (OsString, OsString);
+
+/// If somebody has started this program with `cargo run`, Cargo has told it a lot about how it was
+/// built. That isn't for the host. Otherwise, all commands of its agents would use this version of
+/// Rust, whatever they build, and find the programs in `built` before the ones that run.
+///
+/// Returns what to change. Without a value, the variable has to go.
+fn from_cargo(
+    all: impl Iterator<Item = Variable>,
+    built: Option<&Path>,
+) -> Vec<(OsString, Option<OsString>)> {
+    let all: Vec<_> = all.collect();
+    let get = |wanted: &str| {
+        let mut all = all.iter();
+        all.find(|(name, _)| name == wanted).map(|(_, value)| value)
+    };
+    if get("CARGO_MANIFEST_DIR").is_none() {
+        return Vec::new();
+    }
+    let rust = get("RUSTUP_HOME").zip(get("RUSTUP_TOOLCHAIN"));
+    let rust = rust.map(|(home, name)| Path::new(home).join("toolchains").join(name));
+    let is_from_cargo = |place: &PathBuf| {
+        let mut folders = built.into_iter().chain(rust.as_deref());
+        folders.any(|folder| place.starts_with(folder))
+    };
+    // Somebody may have set it for everything that they do.
+    let has_chosen = get("RUSTUP_TOOLCHAIN_SOURCE").is_some_and(|source| source == "env");
+    let change = |(name, value): &Variable| {
+        // On Windows, it's called `Path`.
+        let known = match cfg!(windows) {
+            true => name.to_str()?.to_uppercase(),
+            false => name.to_str()?.to_owned(),
+        };
+        let value = match &*known {
+            "CARGO" | "RUST_RECURSION_COUNT" => None,
+            "RUSTUP_TOOLCHAIN" | "RUSTUP_TOOLCHAIN_SOURCE" if !has_chosen => None,
+            it if it.starts_with("CARGO_PKG_") || it.starts_with("CARGO_MANIFEST_") => None,
+            "PATH" | "LD_LIBRARY_PATH" | "DYLD_FALLBACK_LIBRARY_PATH" => {
+                let places = env::split_paths(value).filter(|place| !is_from_cargo(place));
+                env::join_paths(places).ok().filter(|it| !it.is_empty())
+            }
+            _ => return None,
+        };
+        Some((name.clone(), value))
+    };
+    all.iter().filter_map(change).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_doesnt_know_that_cargo_has_started_it() {
+        let paths = |paths: &[&str]| env::join_paths(paths).unwrap();
+        let folder = |name: &str| {
+            if cfg!(windows) {
+                format!(r"C:\{name}")
+            } else {
+                format!("/{name}")
+            }
+        };
+        let [home, built, rust, usual] = [
+            "rustup",
+            "code/target/handover",
+            "rustup/toolchains/1.99.0",
+            "bin",
+        ]
+        .map(folder);
+        let path = if cfg!(windows) { "Path" } else { "PATH" };
+        let own_rust = Path::new(&rust).join("bin");
+        let variables = |source: &str| -> Vec<Variable> {
+            let all: [(&str, OsString); 9] = [
+                ("CARGO", "cargo".into()),
+                ("CARGO_HOME", folder("cargo").into()),
+                ("CARGO_MANIFEST_DIR", folder("code").into()),
+                ("CARGO_PKG_NAME", "kedge-cli".into()),
+                ("LD_LIBRARY_PATH", paths(&[&built, &rust])),
+                (path, paths(&[&built, own_rust.to_str().unwrap(), &usual])),
+                ("RUSTUP_HOME", (&home).into()),
+                ("RUSTUP_TOOLCHAIN", "1.99.0".into()),
+                ("RUSTUP_TOOLCHAIN_SOURCE", source.into()),
+            ];
+            all.map(|(name, value)| (name.into(), value)).into()
+        };
+        let changes = |all: Vec<Variable>| from_cargo(all.into_iter(), Some(Path::new(&built)));
+
+        let expected = [
+            ("CARGO", None),
+            ("CARGO_MANIFEST_DIR", None),
+            ("CARGO_PKG_NAME", None),
+            ("LD_LIBRARY_PATH", None),
+            (path, Some(OsString::from(&usual))),
+            ("RUSTUP_TOOLCHAIN", None),
+            ("RUSTUP_TOOLCHAIN_SOURCE", None),
+        ];
+        let expected = expected.map(|(name, value)| (OsString::from(name), value));
+        assert_eq!(changes(variables("toolchain-file")), expected);
+        // The user wants this one everywhere.
+        assert_eq!(changes(variables("env")), expected[..5]);
+        // Without Cargo, everything is what the user has set.
+        let mut own = variables("env");
+        own.retain(|(name, _)| name != "CARGO_MANIFEST_DIR");
+        assert_eq!(changes(own), []);
     }
 }

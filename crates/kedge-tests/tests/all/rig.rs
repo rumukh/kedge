@@ -248,6 +248,8 @@ impl Rig {
         command.envs(self.environment()).stdin(Stdio::null());
         // An agent of Kedge may run these tests.
         command.env_remove(AGENT_MARK).env_remove(SESSION_MARK);
+        // These programs belong to the test, and Cargo doesn't start them.
+        command.env_remove("CARGO_MANIFEST_DIR");
         hide_window(&mut command);
         command
     }
