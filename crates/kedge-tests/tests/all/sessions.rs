@@ -194,14 +194,19 @@ async fn a_long_conversation_keeps_its_session_open() {
     };
     client.ask(&long, &prompt("Long", &[step])).await;
     client.ask(&small, &prompt("Small", &[say("Yes.")])).await;
+    // On a busy computer, that also happens before the client has opened a new one.
+    let [long_before, small_before] = [&long, &small].map(|it| times_closed(&rig, it));
     drop(client);
 
     for times in 1..=2 {
-        let is_closed = async || (times_closed(&rig, &small) == times).then_some(());
+        let is_closed = async || {
+            let closed = times_closed(&rig, &small) - small_before;
+            (closed == times).then_some(())
+        };
         eventually("the end of the small one", is_closed).await;
         rig.client().await.open(&small, None).await;
     }
-    assert_eq!(times_closed(&rig, &long), 0);
+    assert_eq!(times_closed(&rig, &long), long_before);
 }
 
 /// How often this session was closed because nobody needed it any more.
