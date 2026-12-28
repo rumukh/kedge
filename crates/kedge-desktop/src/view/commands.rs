@@ -61,7 +61,9 @@ actions!(
     ]
 );
 
-/// The whole window.
+/// Everything, also a dialog. That's the kit's name for it.
+const ROOT: &str = "Root";
+/// The whole window, but not a dialog above it.
 pub const WINDOW: &str = "Kedge";
 /// The list of sessions with its search.
 pub const LIST: &str = "SessionList";
@@ -87,7 +89,7 @@ pub struct Command {
     /// The first one is shown.
     pub keys: &'static [&'static str],
     pub action: fn() -> Box<dyn Action>,
-    bind: fn(&'static str) -> KeyBinding,
+    bind: fn(&'static str, &str) -> KeyBinding,
 }
 
 macro_rules! commands {
@@ -97,7 +99,7 @@ macro_rules! commands {
             group: $group,
             keys: &$keys,
             action: || Box::new($action),
-            bind: |keys| KeyBinding::new(keys, $action, Some(WINDOW)),
+            bind: |keys, place| KeyBinding::new(keys, $action, Some(place)),
         }),*),*]
     };
 }
@@ -131,6 +133,7 @@ pub const COMMANDS: &[Command] = commands! {
         "Copy the ID" CopyId [],
         "Delete" Delete [],
     ],
+    // These have nothing to do with a session. A few of them also work in dialogs.
     "Kedge": [
         "All commands and keys" ShowCommands ["f1", "ctrl-shift-p"],
         "Settings" OpenSettings ["ctrl-,"],
@@ -217,12 +220,12 @@ pub const HINTS: &[Hint] = &[
 
 pub fn bind(cx: &mut App) {
     for command in COMMANDS {
-        cx.bind_keys(
-            command
-                .keys
-                .iter()
-                .map(|keys| (command.bind)(lasting(keys))),
-        );
+        let place = match command.group {
+            "Kedge" => ROOT,
+            _ => WINDOW,
+        };
+        let keys = command.keys.iter();
+        cx.bind_keys(keys.map(|keys| (command.bind)(lasting(keys), place)));
     }
     for list in [LIST, CHOICES, WAITING, START] {
         cx.bind_keys([

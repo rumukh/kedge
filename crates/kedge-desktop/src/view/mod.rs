@@ -5,7 +5,10 @@
 
 use gpui_kit::{App, Window};
 
-use crate::{settings::Settings, store::Store};
+use crate::{
+    settings::{Settings, TextSize},
+    store::Store,
+};
 
 pub mod app;
 pub mod choices;
@@ -65,6 +68,23 @@ pub fn change_settings(cx: &mut App, change: impl FnOnce(&mut Settings)) {
     cx.refresh_windows();
 }
 
+/// The settings are in a dialog, and right there, users try these keys.
+fn listen_for_text_sizes(cx: &mut App) {
+    cx.on_action(|_: &commands::LargerText, cx| {
+        change_settings(cx, |settings| {
+            settings.text = settings.text.larger().unwrap_or(settings.text);
+        });
+    });
+    cx.on_action(|_: &commands::SmallerText, cx| {
+        change_settings(cx, |settings| {
+            settings.text = settings.text.smaller().unwrap_or(settings.text);
+        });
+    });
+    cx.on_action(|_: &commands::NormalText, cx| {
+        change_settings(cx, |settings| settings.text = TextSize::default());
+    });
+}
+
 /// Call this once, when the app starts. For `is_test`, see [`IsTest`].
 pub fn init(settings: Settings, fonts: look::Fonts, is_test: bool, cx: &mut App) {
     cx.set_global(IsTest(is_test));
@@ -79,4 +99,5 @@ pub fn init(settings: Settings, fonts: look::Fonts, is_test: bool, cx: &mut App)
     }
     kedge_transcript::view::init(cx);
     commands::bind(cx);
+    listen_for_text_sizes(cx);
 }

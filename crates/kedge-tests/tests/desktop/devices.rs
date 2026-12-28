@@ -537,6 +537,19 @@ async fn take_along(app: &mut Driver) {
         is_called(pane, "note.txt Look at it", cx)
     })
     .await;
+
+    // The settings also show what the user trusts there.
+    let is_trusted = |pane: &Pane, cx: &App| pane.extra(cx).trusted;
+    app.until_pane("trust", |pane, cx| is_trusted(pane, cx) == Some(true))
+        .await;
+    app.press("ctrl-,");
+    app.until_there(("forget", 0_usize)).await;
+    app.picture("settings");
+    app.click(("forget", 0_usize));
+    app.until_pane("no trust", |pane, cx| is_trusted(pane, cx) == Some(false))
+        .await;
+    app.until_gone(("forget", 0_usize)).await;
+    // The app also has to end from here.
 }
 
 async fn begin_there(app: &mut Driver) {

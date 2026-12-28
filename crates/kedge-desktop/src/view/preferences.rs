@@ -22,6 +22,7 @@ use super::{
 use crate::{
     folder::Folder,
     host::{Host, News},
+    key::HostId,
     settings::{Appearance, Settings, TextSize},
 };
 
@@ -89,7 +90,7 @@ fn choice<T: Copy + PartialEq + 'static>(
 }
 
 fn row(
-    title: &'static str,
+    title: impl Into<SharedString>,
     about: Option<SharedString>,
     control: impl IntoElement,
     cx: &App,
@@ -113,17 +114,24 @@ fn row(
                 .flex()
                 .flex_col()
                 .gap(cx.space(0.15))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title.into()))
                 .children(about),
         )
         .child(div().flex_none().child(control))
 }
 
 impl Preferences {
-    fn trusted_folder(&self, index: usize, folder: Folder, cx: &mut Context<Self>) -> Div {
-        let shown = self.hosts.read(cx).here().paths.show(&folder);
+    fn trusted_folder(
+        &self,
+        index: usize,
+        id: &HostId,
+        folder: Folder,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let shown = self.hosts.read(cx).get(id).paths.show(&folder);
+        let id = id.clone();
         let forget = cx.listener(move |this, _, _, cx| {
-            let link = this.hosts.read(cx).here().link.clone();
+            let link = this.hosts.read(cx).get(&id).link.clone();
             let folder = folder.clone();
             this.try_to(async move { link.trust(&folder, false).await }, cx);
         });
@@ -146,27 +154,41 @@ impl Preferences {
             )
     }
 
-    fn trusted_folders(&self, cx: &mut Context<Self>) -> Div {
-        let about = self.hosts.read(cx).here().about.as_ref();
-        let mut folders = about.map_or_else(Vec::new, |about| about.trusted_folders.clone());
-        folders.sort_by_key(|folder| folder.to_lowercase());
-        let text = match folders.is_empty() {
-            true => "None yet. Kedge asks when you start a session in a new folder.",
-            false => {
-                "Agents work in these, and in everything below them, without asking. They only ask \
-                 before they do something that can't be undone."
-            }
-        };
-        let rows: Vec<Div> = folders
-            .into_iter()
-            .enumerate()
-            .map(|(index, folder)| self.trusted_folder(index, Folder::new(folder), cx))
+    /// Those of this computer, and those of other devices if there are any.
+    fn trusted_folders(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let hosts = self.hosts.read(cx).places();
+        let hosts: Vec<_> = hosts
+            .map(|host| {
+                let about = host.about.as_ref();
+                let folders = about.map_or_else(Vec::new, |about| about.trusted_folders.clone());
+                (host.id.clone(), host.on(), folders)
+            })
+            .filter(|(id, _, folders)| id.is_here() || !folders.is_empty())
             .collect();
-        row("Folders you trust", Some(text.into()), div(), cx)
-            .flex_col()
-            .items_start()
-            .gap(cx.space(0.4))
-            .children(rows)
+        let mut indices = 0..;
+        let lists = hosts.into_iter().map(|(id, on, mut folders)| {
+            folders.sort_by_key(|folder| folder.to_lowercase());
+            let text = match (id.is_here(), folders.is_empty()) {
+                (false, _) => None,
+                (_, true) => Some("None yet. Kedge asks when you start a session in a new folder."),
+                (_, false) => Some(
+                    "Agents work in these, and in everything below them, without asking. They only \
+                     ask before they do something that can't be undone.",
+                ),
+            };
+            let rows: Vec<Div> = folders
+                .into_iter()
+                .zip(&mut indices)
+                .map(|(folder, index)| self.trusted_folder(index, &id, Folder::new(folder), cx))
+                .collect();
+            let title = format!("Folders you trust{on}");
+            row(title, text.map(Into::into), div(), cx)
+                .flex_col()
+                .items_start()
+                .gap(cx.space(0.4))
+                .children(rows)
+        });
+        lists.collect()
     }
 
     fn account(&self, cx: &mut Context<Self>) -> Div {
@@ -314,7 +336,7 @@ impl Render for Preferences {
             .child(row("Text", Some("Ctrl+= and Ctrl+-".into()), text, cx))
             .child(row("Enter", Some(about_enter.into()), enter, cx))
             .child(line())
-            .child(self.trusted_folders(cx))
+            .children(self.trusted_folders(cx))
             .child(line())
             .child(self.account(cx))
             .child(line())

@@ -1191,11 +1191,12 @@ async fn change_settings(app: &mut Driver) {
     app.click(("appearance", 2_usize));
     app.click(("text", 3_usize));
     app.click(("enter", 1_usize));
+    // The page names these keys, so they have to work there.
+    app.press("ctrl-=");
     app.wait(Duration::from_millis(500)).await;
     app.picture("page");
     app.press("escape");
     app.until_editor().await;
-    app.press("ctrl-=");
     app.press("enter");
     app.until_pane("a new line", |pane, cx| draft(pane, cx).ends_with(".\n"))
         .await;

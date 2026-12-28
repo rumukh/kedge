@@ -4,14 +4,14 @@ use std::time::{Duration, Instant};
 
 use ahp_types::common::Uri;
 use gpui_kit::{
-    AnyView, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    AnyView, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     InteractiveElement, SharedString, Subscription, Task, Window, WindowBounds,
     component::{WindowExt as _, button::ButtonVariant, notification::Notification},
 };
 use kedge_link::client::Failure;
 
 use super::{
-    change_settings, commands,
+    commands,
     devices::DevicesPage,
     hosts::{Changed, Hosts},
     list::{List, Unsent, Wanted},
@@ -26,7 +26,7 @@ use crate::{
     host::{self, News},
     key::{HostId, SessionKey},
     link::Link,
-    settings::{Settings, TextSize},
+    settings::Settings,
     store::{self, Loaded, Saved, State, Store},
     work::When,
 };
@@ -157,6 +157,7 @@ impl Frame {
             _subscriptions: subscriptions,
         };
         frame.look_again_later(cx);
+        Self::listen_in_dialogs(window, cx);
         Self::listen_to_alerts(window, cx);
         Self::watch_the_disk(cx);
         frame
@@ -837,9 +838,6 @@ impl Frame {
             }))
             .on_action(cx.listener(|this, _: &commands::OpenFolder, _, cx| this.open_folder(cx)))
             .on_action(cx.listener(|this, _: &commands::CopyId, _, cx| this.copy_id(cx)))
-            .on_action(cx.listener(|_, _: &commands::FullScreen, window, _| {
-                window.toggle_fullscreen();
-            }))
             .on_action(cx.listener(|this, _: &commands::OpenSettings, window, cx| {
                 if !window.has_active_dialog(cx) {
                     Preferences::open(&this.hosts, window, cx);
@@ -848,24 +846,29 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::ShowDevices, window, cx| {
                 this.show_devices(window, cx);
             }))
-            .on_action(cx.listener(|_, _: &commands::LargerText, _, cx| {
-                change_settings(cx, |settings| {
-                    settings.text = settings.text.larger().unwrap_or(settings.text);
-                });
-            }))
-            .on_action(cx.listener(|_, _: &commands::SmallerText, _, cx| {
-                change_settings(cx, |settings| {
-                    settings.text = settings.text.smaller().unwrap_or(settings.text);
-                });
-            }))
-            .on_action(cx.listener(|_, _: &commands::NormalText, _, cx| {
-                change_settings(cx, |settings| settings.text = TextSize::default());
-            }))
-            .on_action(cx.listener(|this, _: &commands::Quit, window, cx| {
-                if this.is_ready_to_close(window, cx) {
-                    cx.quit();
-                }
-            }))
+    }
+
+    /// A dialog is above the frame, and not a part of it. These work there, too.
+    fn listen_in_dialogs(window: &Window, cx: &mut Context<Self>) {
+        let (window, frame) = (window.window_handle(), cx.weak_entity());
+        // The window is busy with the key while it comes here, so it has to wait a moment.
+        App::on_action(cx, move |_: &commands::FullScreen, cx| {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
+            });
+        });
+        App::on_action(cx, move |_: &commands::Quit, cx| {
+            let frame = frame.clone();
+            cx.defer(move |cx| {
+                let quit = |_, window: &mut Window, cx: &mut App| {
+                    let is_ready = frame.update(cx, |this, cx| this.is_ready_to_close(window, cx));
+                    if is_ready.unwrap_or(true) {
+                        cx.quit();
+                    }
+                };
+                let _ = window.update(cx, quit);
+            });
+        });
     }
 
     fn show_devices(&self, window: &mut Window, cx: &mut Context<Self>) {
