@@ -61,6 +61,7 @@ pub fn ask(
                 retry_after: None,
             },
         };
+        be_silent_if_ending();
         reports.send(Job::Report(Input::ReplyFailed { request, error }));
     });
     Asking(task.abort_handle())

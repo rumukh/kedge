@@ -685,6 +685,7 @@ impl Driver {
             return;
         }
         self.is_lost = true;
+        tracing::debug!("the connection is lost");
         self.tell(Event::Lost {
             since: self.last_word.1,
         });
@@ -911,6 +912,7 @@ impl Driver {
 
     fn ask(&mut self, connection: &Connection, open: Open) {
         self.last_request += 1;
+        tracing::debug!(request = self.last_request, open.method, "asking");
         let message = open.message(self.last_request);
         if message.len() > LONGEST_REQUEST {
             if let Some(answer) = open.answer {
@@ -1005,6 +1007,7 @@ impl Driver {
         let Some(open) = message.id.and_then(|id| self.open.remove(&id)) else {
             return Ok(());
         };
+        tracing::debug!(request = message.id, "answered");
         self.has_answers = true;
         self.long_message
             .take_if(|long| message.id.is_some_and(|id| id >= *long));
@@ -1096,7 +1099,9 @@ impl Driver {
         let Target::Here { place, host } = &self.options.to else {
             return Err(Problem::clear("The host isn't on this computer."));
         };
+        tracing::debug!("connecting");
         let (stream, started) = here::reach(place, host.as_ref()).await?;
+        tracing::debug!("waiting for the first word of the host");
         let found = greet(stream, self.greeting(), LONGEST_HELLO, true).await?;
         let connection = self.go_on_with(found);
         let host = self.host.as_ref().map(|host| host.identity.process);
@@ -1215,6 +1220,7 @@ impl Driver {
         let before = self.host.replace(host.clone());
         let is_other = |before: Welcome| before.identity.instance != host.identity.instance;
         let restarted = before.is_some_and(is_other);
+        tracing::debug!(host = host.identity.process, restarted, "connected");
         self.tell_connected(restarted);
         self.remember(host);
         if restarted {

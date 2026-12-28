@@ -35,7 +35,8 @@ impl Pane {
     /// those of the one on this device.
     fn extensions<'a>(&self, cx: &'a App) -> Option<&'a Extensions> {
         let is_here = self.key.host == self.hosts.read(cx).here().id;
-        Some(self.extensions.as_ref()?.read(cx)).filter(|_| is_here)
+        let extensions = self.extensions.as_ref().filter(|_| is_here);
+        Some(extensions?.read(cx))
     }
 
     pub(super) fn tell_painters(&self, cx: &mut Context<Self>) {
