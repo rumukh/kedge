@@ -76,6 +76,8 @@ pub enum Event {
     Changed,
     /// The session exists now.
     Started,
+    /// There has never been such a session.
+    NeverThere,
     /// The user is at another place in the chat.
     Scrolled,
 }
@@ -108,6 +110,8 @@ pub struct Pane {
     following: Task<()>,
     /// Why there's nothing to see.
     trouble: Option<Trouble>,
+    /// See [`Self::doubt`].
+    is_unsure: bool,
     opened: Instant,
     /// Something that the user wanted didn't work.
     problem: Option<SharedString>,
@@ -169,7 +173,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut pane = Self::new(hosts, key, chat, None, window, cx);
+        let mut pane = Self::new(hosts, key, chat, window, cx);
         pane.follow(cx);
         pane
     }
@@ -182,10 +186,16 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let host = key.host.clone();
-        let start = cx.new(|cx| Start::new(hosts.clone(), host, folder, window, cx));
         let chat = key.chat();
-        let mut pane = Self::new(hosts, key, chat, Some(start.clone()), window, cx);
+        let mut pane = Self::new(hosts, key, chat, window, cx);
+        pane.begin(folder, window, cx);
+        pane
+    }
+
+    /// Asks where the agent should work.
+    fn begin(&mut self, folder: Option<Folder>, window: &mut Window, cx: &mut Context<Self>) {
+        let (hosts, host) = (self.hosts.clone(), self.key.host.clone());
+        let start = cx.new(|cx| Start::new(hosts, host, folder, window, cx));
         let heard = cx.subscribe_in(&start, window, |this, _, event, window, cx| {
             this.look_for_obstacles(cx);
             let start = this.start.as_ref();
@@ -201,16 +211,15 @@ impl Pane {
             cx.emit(Event::Changed);
             cx.notify();
         });
-        pane._subscriptions.push(heard);
-        pane.look_for_obstacles(cx);
-        pane
+        self._subscriptions.push(heard);
+        self.start = Some(start);
+        self.look_for_obstacles(cx);
     }
 
     fn new(
         hosts: Entity<Hosts>,
         key: SessionKey,
         chat: Uri,
-        start: Option<Entity<Start>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -229,7 +238,7 @@ impl Pane {
             key,
             chat,
             focus: cx.focus_handle(),
-            start,
+            start: None,
             transcript: None,
             place: None,
             editor,
@@ -242,6 +251,7 @@ impl Pane {
             interrupting: None,
             following: Task::ready(()),
             trouble: None,
+            is_unsure: false,
             opened: Instant::now(),
             problem: None,
             hidden: Vec::new(),
@@ -322,6 +332,48 @@ impl Pane {
             store.remove_draft(&before, &self.chat);
         }
         self.look_for_obstacles(cx);
+        cx.emit(Event::Changed);
+        cx.notify();
+    }
+
+    /// This was the page for a new session, but nothing says any more what the user has chosen
+    /// there. Maybe the session exists by now. If it doesn't, this becomes such a page again.
+    pub fn doubt(&mut self) {
+        self.is_unsure = self.start.is_none();
+    }
+
+    /// Whether the host doesn't have this session any more.
+    pub fn is_gone(&self) -> bool {
+        matches!(self.trouble, Some(Trouble::Gone))
+    }
+
+    /// There's no such session, so this becomes the page for a new one. What the user has written is
+    /// still there.
+    pub fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.start.is_some() || self.is_restoring {
+            return;
+        }
+        let key = SessionKey::fresh(&self.key.host);
+        let chat = std::mem::replace(&mut self.chat, key.chat());
+        let before = std::mem::replace(&mut self.key, key);
+        self.following = Task::ready(());
+        self.trouble = None;
+        self.is_unsure = false;
+        self.transcript = None;
+        self.place = None;
+        self.stopping = None;
+        self.hidden.clear();
+        self.begin(None, window, cx);
+        self.editor
+            .update(cx, |editor, cx| editor.set_waiting(Vec::new(), cx));
+        self.bring_back(
+            "Its session doesn't exist any more. You can send it to a new one.",
+            cx,
+        );
+        self.save(cx);
+        if let Some(store) = cx.try_global::<Store>() {
+            store.remove_draft(&before, &chat);
+        }
         cx.emit(Event::Changed);
         cx.notify();
     }
@@ -435,12 +487,21 @@ impl Pane {
         if self.transcript.is_some() {
             // An old state is better than none.
             self.problem = Some(problem.to_string().into());
+        } else if matches!(problem.code(), Some(NOT_FOUND | SESSION_NOT_FOUND)) {
+            self.has_gone(cx);
         } else {
-            self.trouble = Some(match problem.code() {
-                Some(NOT_FOUND | SESSION_NOT_FOUND) => Trouble::Gone,
-                _ => Trouble::NotShown(problem.to_string().into()),
-            });
+            self.trouble = Some(Trouble::NotShown(problem.to_string().into()));
             self.look_for_obstacles(cx);
+        }
+        cx.notify();
+    }
+
+    fn has_gone(&mut self, cx: &mut Context<Self>) {
+        self.trouble = Some(Trouble::Gone);
+        self.transcript = None;
+        self.look_for_obstacles(cx);
+        if self.is_unsure {
+            cx.emit(Event::NeverThere);
         }
         cx.notify();
     }
@@ -481,10 +542,7 @@ impl Pane {
                 cx.notify();
             }
             News::Gone(channel) if *channel == self.chat || *channel == self.key.session => {
-                self.trouble = Some(Trouble::Gone);
-                self.transcript = None;
-                self.look_for_obstacles(cx);
-                cx.notify();
+                self.has_gone(cx);
             }
             News::Models => {
                 self.tell_models(cx);
@@ -513,6 +571,7 @@ impl Pane {
 
     fn chat_opened(&mut self, cx: &mut Context<Self>) {
         self.trouble = None;
+        self.is_unsure = false;
         self.look_at_chat(cx);
         if self.start.take().is_some() {
             cx.emit(Event::Started);
@@ -973,6 +1032,10 @@ impl Pane {
         self.outbox_changed(cx);
         self.word_later(cx);
         self.save_soon(cx);
+        if self.is_gone() {
+            // Until now, this couldn't start over.
+            self.has_gone(cx);
+        }
         // What the editor sends again comes first.
         let this = cx.weak_entity();
         cx.defer(move |cx| {
@@ -999,6 +1062,18 @@ impl Pane {
                 .label("Try again")
                 .on_click(cx.listener(|this, _, _, cx| this.try_again(cx)))
         });
+        // Somebody may have deleted it elsewhere while the user was writing here.
+        let has_text = damage.is_none() && self.is_gone() && !self.is_blank(cx);
+        let over = has_text.then(|| {
+            Button::new("start-over")
+                .small()
+                .outline()
+                .label("Take my text to a new session")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.start_over(window, cx);
+                    this.focus(window, cx);
+                }))
+        });
         let trouble = damage.or_else(|| self.trouble.as_ref().map(Trouble::text));
         let is_slow = self.opened.elapsed() >= PATIENCE;
         let text = trouble.or_else(|| match self.host(cx).is_connected() {
@@ -1019,7 +1094,8 @@ impl Pane {
                 .p(cx.space(2.0))
                 .text_color(cx.quiet())
                 .child(div().max_w(cx.space(30.0)).child(text))
-                .children(again),
+                .children(again)
+                .children(over),
         )
     }
 

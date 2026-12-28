@@ -8,7 +8,7 @@
 
 use std::{
     env, fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -109,9 +109,16 @@ pub fn wander() {
             let mut part = Part::start_with(&pair.laptop, "wander", &[(SEED, seed.as_ref())]);
             let start = Instant::now();
             let mut next = start;
-            while !part.has_ended() {
+            loop {
+                let end = part.end();
                 let is_alive = start.elapsed() < Duration::from_secs(LONGEST_WALK + 200);
-                assert!(is_alive, "it doesn't come to its end");
+                if end == Some(false) || !is_alive {
+                    keep(&pair);
+                    panic!("this walk has gone wrong");
+                }
+                if end.is_some() {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let is_calm = calm.exists();
                 // The user can also restart a host, and here, nobody else starts it.
@@ -150,6 +157,22 @@ pub fn wander() {
             }
         }
     });
+}
+
+/// What the app has saved, for whoever wants to know what has gone wrong. It's next to the pictures.
+fn keep(pair: &Pair) {
+    let Some(to) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) else {
+        return;
+    };
+    let from = pair.laptop.place.folder.join("desktop");
+    for folder in [from.clone(), from.join("drafts")] {
+        for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let _ = fs::copy(file.path(), to.join(file.file_name()));
+        }
+    }
+    for (name, rig) in [("here", &pair.laptop), ("there", &pair.server)] {
+        fs::write(to.join(format!("host-{name}.log")), rig.log()).unwrap();
+    }
 }
 
 /// What the window shows at the end, and what the hosts say.
@@ -601,8 +624,9 @@ impl Driver {
                 .all(|host| host.is_connected() && host.sessions.is_complete)
         })
         .await;
-        self.until_pane("a chat, or why there's none", |pane, cx| {
-            pane.is_new() || pane.state(cx).is_some() || pane.trouble().is_some()
+        self.until_it("a chat", |frame, cx| {
+            let pane = frame.pane().map(|pane| pane.read(cx));
+            pane.is_none_or(|pane| pane.is_new() || pane.state(cx).is_some())
         })
         .await;
         let start = Instant::now();

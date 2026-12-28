@@ -461,7 +461,7 @@ impl Frame {
         let key = SessionKey::fresh(host);
         let hosts = self.hosts.clone();
         let pane = cx.new(|cx| Pane::start(hosts, key, folder, window, cx));
-        self.follow(&pane, cx);
+        self.follow(&pane, window, cx);
         self.tell_known_skills(&pane, cx);
         self.show(pane, window, cx);
     }
@@ -516,7 +516,7 @@ impl Frame {
             pane.go_to(place);
             pane
         });
-        self.follow(&pane, cx);
+        self.follow(&pane, window, cx);
         self.tell_known_skills(&pane, cx);
         if let Some(saved) = saved {
             pane.update(cx, |pane, cx| pane.restore(saved, cx));
@@ -531,15 +531,16 @@ impl Frame {
     }
 
     /// Both end with the pane.
-    fn follow(&mut self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
-        cx.subscribe(pane, |this, pane, event, cx| {
+    fn follow(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(pane, window, |this, pane, event, window, cx| {
             match event {
-                pane::Event::Scrolled => this.remember_place(&pane, cx),
+                pane::Event::Scrolled => this.remember_place(pane, cx),
                 pane::Event::Changed | pane::Event::Started => {
                     this.tell_current(cx);
                     this.tell_unsent(cx);
-                    this.tell_known_skills(&pane, cx);
+                    this.tell_known_skills(pane, cx);
                 }
+                pane::Event::NeverThere => pane.update(cx, |pane, cx| pane.start_over(window, cx)),
             }
             this.save_soon(cx);
             cx.notify();
@@ -658,8 +659,22 @@ impl Frame {
             let pane = self.make(key, chat, Some(saved), window, cx);
             self.panes.push(pane);
         }
-        match self.state.shown.clone() {
-            Some((key, chat)) => self.open_chat(key, chat, window, cx),
+        let shown = self.state.shown.clone().map(|(key, chat)| {
+            // Just before the end, this page may have moved to another device.
+            let mut panes = self.panes.iter().map(|pane| pane.read(cx));
+            let moved = panes.find(|pane| pane.is_new() && pane.key.session == key.session);
+            moved.map_or((key, chat), |pane| (pane.key.clone(), pane.chat.clone()))
+        });
+        match shown {
+            Some((key, chat)) => {
+                let was_new = self.state.shown_is_new;
+                self.open_chat(key, chat, window, cx);
+                self.with_pane(cx, |pane, _| {
+                    if was_new {
+                        pane.doubt();
+                    }
+                });
+            }
             None => {
                 window.focus(&self.focus, cx);
                 // The host may have been faster than the window.
@@ -686,11 +701,10 @@ impl Frame {
         closed.sort();
         self.state.list.by = wish.by;
         self.state.list.closed = closed;
-        self.state.shown = self.pane().and_then(|pane| {
-            let pane = pane.read(cx);
-            let is_kept = !pane.is_new() || !pane.is_blank(cx);
-            is_kept.then(|| (pane.key.clone(), pane.chat.clone()))
-        });
+        let pane = self.pane().map(|pane| pane.read(cx));
+        let pane = pane.filter(|pane| !pane.is_new() || !pane.is_blank(cx));
+        self.state.shown_is_new = pane.is_some_and(Pane::is_new);
+        self.state.shown = pane.map(|pane| (pane.key.clone(), pane.chat.clone()));
         if let Some(store) = cx.try_global::<Store>() {
             store.save_state(self.state.clone());
         }

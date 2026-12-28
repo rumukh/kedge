@@ -508,12 +508,17 @@ impl Pane {
             return;
         }
         let reason = self.host(cx).only_watched().unwrap_or_default();
+        self.bring_back(&reason, cx);
+    }
+
+    /// Prompts on their way to the host become a part of the draft again.
+    pub(super) fn bring_back(&mut self, reason: &str, cx: &mut Context<Self>) {
         while !self.outbox.is_empty() {
             let last = self.outbox.prompts.len() - 1;
             let old = self.outbox.withdraw(last);
             self.editor.update(cx, |editor, cx| match old.is_removal() {
                 true => editor.arrived(old.id, cx),
-                false => editor.failed(old.id, reason.clone(), cx),
+                false => editor.failed(old.id, reason, cx),
             });
         }
         self.save(cx);

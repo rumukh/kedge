@@ -56,6 +56,8 @@ pub struct State {
     pub list: List,
     /// The session that was on the screen, and its chat.
     pub shown: Option<(SessionKey, Uri)>,
+    /// It was the page for a new session. So maybe it's nowhere else but in its draft.
+    pub shown_is_new: bool,
     /// The skills that agents had in a folder, for a session that doesn't exist yet. The latest
     /// come last. See [`skills_key`] for how the folders are written.
     pub skills: Vec<(String, Vec<Skill>)>,

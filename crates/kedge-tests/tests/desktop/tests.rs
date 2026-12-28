@@ -122,6 +122,18 @@ pub const ALL: &[Test] = &[
         before.kill();
         Process::start(&rig, "crash/after").finish();
     }),
+    ("what_was_written_outlives_its_session", || {
+        let rig = Rig::with_host();
+        let part = Process::start(&rig, "gone/before");
+        rig.wait_for_file("session.txt");
+        let session = std::fs::read_to_string(rig.place.folder.join("session.txt")).unwrap();
+        let end = rig.kedge(&["delete", &session]).status().unwrap();
+        assert!(end.success());
+        part.finish();
+        // As if the app had ended just before this was written.
+        std::fs::remove_dir_all(rig.place.folder.join("desktop/drafts")).unwrap();
+        Process::start(&rig, "gone/after").finish();
+    }),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");
@@ -218,6 +230,8 @@ pub fn play(part: &str) {
         "restart/after" => play_with(after_a_restart),
         "crash/before" => play_with(before_a_crash),
         "crash/after" => play_with(after_a_crash),
+        "gone/before" => play_with(outlive_a_session),
+        "gone/after" => play_with(start_over),
         "host" => play_with(while_the_host_restarts),
         #[cfg(windows)]
         "measure" => speed::play_measure(),
@@ -1400,6 +1414,50 @@ async fn after_a_restart(app: &mut Driver) {
         pane.is_new() && draft(pane, cx) == "A new idea" && pane.folder(cx).is_some()
     })
     .await;
+}
+
+async fn outlive_a_session(app: &mut Driver) {
+    start(app).await;
+    send(app, "Delete me", &[say("Fine")]).await;
+    app.until_turns(1).await;
+    app.write(&prompt("Take me along", &[say("Thanks")]));
+    let id = app.look(|pane, _| pane.key.id().to_owned());
+    std::fs::write(data().join("session.new"), id).unwrap();
+    std::fs::rename(data().join("session.new"), data().join("session.txt")).unwrap();
+    app.until_there("start-over").await;
+    app.picture("gone");
+    app.press("enter");
+    app.picture("cant-go");
+    app.click("start-over");
+    app.until_pane("page for a new session", |pane, _| pane.is_new())
+        .await;
+    choose_folder(app).await;
+    app.until_editor().await;
+    app.picture("over");
+    app.press("enter");
+    app.until_turns(1).await;
+    assert_eq!(app.look(asked), ["Take me along"]);
+
+    app.press("ctrl-n");
+    app.press("enter");
+    app.until_editor().await;
+    app.write("Never saved");
+    app.wait(Duration::from_secs(1)).await;
+}
+
+/// The app only knows that there was a page for a new session.
+async fn start_over(app: &mut Driver) {
+    app.until_pane("page for a new session", |pane, cx| {
+        pane.is_new() && draft(pane, cx).is_empty() && pane.folder(cx).is_none()
+    })
+    .await;
+    app.until_editor().await;
+    app.write("Once more");
+    app.until_pane("what the user writes", |pane, cx| {
+        draft(pane, cx) == "Once more"
+    })
+    .await;
+    app.picture("new");
 }
 
 async fn before_a_crash(app: &mut Driver) {

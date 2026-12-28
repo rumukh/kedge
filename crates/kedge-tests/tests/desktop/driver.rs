@@ -113,14 +113,11 @@ impl Part {
         assert!(end.success(), "a part of the test has failed: {end}");
     }
 
-    /// Whether it has come to its end.
+    /// Whether it has gone well, once it has come to its end.
     #[cfg(target_os = "linux")]
-    pub fn has_ended(&mut self) -> bool {
+    pub fn end(&mut self) -> Option<bool> {
         let end = self.0.try_wait().unwrap();
-        if let Some(end) = end {
-            assert!(end.success(), "a part of the test has failed: {end}");
-        }
-        end.is_some()
+        end.map(|end| end.success())
     }
 
     /// Ends it without a warning, like a crash.

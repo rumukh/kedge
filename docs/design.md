@@ -320,7 +320,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 - **One list has all commands and their keys.** Everything works without a mouse. A key that stops or allows something can't do it by accident: Escape has to come twice, and a question only takes an answer once the user has seen all of it.
 - **A problem is a sentence and says what to do,** mostly with a button for it: no connection, a host that doesn't start, nobody signed in, the download before the first use, a model or a folder that's gone, a full disk.
 - **Notifications** come a second after an agent is done, has failed or asks for something, and only if the window isn't active. They lead to the session and go away when the user comes back.
-- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts.
+- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts. If a session was deleted elsewhere while the user was writing in it, the text can go to a new one.
 
 **How it works:**
 
