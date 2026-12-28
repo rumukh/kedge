@@ -1,20 +1,28 @@
 //! All commands and their keys in one list. Whoever forgets a key finds it here, and whoever
 //! doesn't like keys can do without them.
 
-use gpui_kit::{App, Context, Window};
+use gpui_kit::{App, Context, Window, component::ActiveTheme as _};
 use kedge_panels::{Extensions, PanelName, keys};
 use kedge_transcript::safe;
 
 use super::Frame;
-use crate::view::{
-    choices::Choice,
-    commands::{COMMANDS, HINTS, describe},
+use crate::{
+    settings::Settings,
+    view::{
+        choices::Choice,
+        commands::{COMMANDS, HINTS, describe},
+    },
 };
 
 /// What an extension adds to the list.
 enum Added {
-    Command { extension: String, command: String },
+    Command {
+        extension: String,
+        command: String,
+    },
     Panel(PanelName),
+    /// By its extension and its own name. `None` stands for Kedge's own colours.
+    Theme(Option<(String, String)>),
 }
 
 impl Frame {
@@ -46,6 +54,11 @@ impl Frame {
                         this.run_command(extension, command, window, cx);
                     }
                     Some(Added::Panel(name)) => this.open_panel(name.clone(), window, cx),
+                    Some(Added::Theme(theme)) => {
+                        let theme = theme.as_ref();
+                        let theme = theme.map(|(extension, name)| (&**extension, &**name));
+                        this.choose_theme(theme, cx);
+                    }
                     None => {}
                 }
             };
@@ -83,6 +96,36 @@ fn added(extensions: &Extensions, cx: &App) -> Vec<(Added, Choice)> {
     }
     // Those of one extension belong together, but nothing else changes its place.
     all.sort_by(|(_, one), (_, other)| one.group.cmp(&other.group));
+    all.extend(themes(extensions, cx));
+    all
+}
+
+/// Nothing if there's no choice.
+fn themes(extensions: &Extensions, cx: &App) -> Vec<(Added, Choice)> {
+    let settings = cx.global::<Settings>();
+    let is_dark = cx.theme().mode.is_dark();
+    let mut is_any_on = false;
+    let choice = |label: String, detail: String, is_on: bool| Choice {
+        label: label.into(),
+        detail: detail.into(),
+        note: if is_on { "On" } else { "" }.into(),
+        group: "Colours".into(),
+        ..Choice::default()
+    };
+    let mut all = Vec::new();
+    for (extension, theme) in extensions.themes() {
+        let kind = if theme.dark { "Dark" } else { "Light" };
+        let detail = format!("{kind} theme of the extension {extension}");
+        let is_on = theme.dark == is_dark && settings.has_theme(extension, theme);
+        is_any_on |= is_on;
+        let name = (extension.to_owned(), theme.name.clone());
+        let choice = choice(safe::line(&theme.title), detail, is_on);
+        all.push((Added::Theme(Some(name)), choice));
+    }
+    if !all.is_empty() {
+        let own = choice("Kedge".into(), "The usual theme".into(), !is_any_on);
+        all.insert(0, (Added::Theme(None), own));
+    }
     all
 }
 

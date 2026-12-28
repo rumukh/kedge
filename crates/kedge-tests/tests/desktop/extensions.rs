@@ -2,10 +2,15 @@
 
 use std::{
     ops::Range,
+    path::Path,
     time::{Duration, Instant},
 };
 
-use gpui_kit::{App, component::WindowExt as _, test::TestWindowExt as _};
+use gpui_kit::{
+    App,
+    component::{ActiveTheme as _, WindowExt as _},
+    test::TestWindowExt as _,
+};
 use kedge_desktop::view::frame::Frame;
 use kedge_panels::PanelName;
 use kedge_tests::script::{Step, call, prompt, say};
@@ -15,12 +20,13 @@ use serde_json::json;
 use crate::{
     driver::{Driver, Part as Process, play as play_with},
     rig::Rig,
-    tests::start,
+    tests::{project, start},
 };
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
 const GALLERY: &str = include_str!("gallery.ts");
 const KITCHEN: &str = include_str!("kitchen.ts");
+const COLOURS: &str = include_str!("colours.ts");
 
 pub fn a_panel_comes_and_works() {
     let rig = Rig::with_extensions();
@@ -45,8 +51,20 @@ pub fn users_run_commands() {
     Process::start(&rig, "extensions/commands").finish();
 }
 
+/// They stay after a restart, also as long as the host isn't there.
+pub fn a_theme_changes_the_window() {
+    let rig = Rig::with_extensions();
+    rig.file("colours.ts", COLOURS);
+    rig.start_host();
+    Process::start(&rig, "extensions/themes").finish();
+    rig.kill_host();
+    Process::start(&rig, "extensions/themes after a restart").finish();
+}
+
 pub fn play(part: &str) {
     match part {
+        "extensions/themes" => play_with(themes),
+        "extensions/themes after a restart" => play_with(themes_again),
         "extensions/commands" => play_with(commands),
         "extensions/panel" => play_with(panel),
         "extensions/gallery" => play_with(gallery),
@@ -202,6 +220,99 @@ async fn commands(app: &mut Driver) {
     })
     .await;
     app.picture("8-new-session");
+}
+
+/// The background of the window, such as `#fdfdfd`.
+fn background(app: &mut Driver) -> String {
+    let color = app.window(|_, cx| cx.theme().background.to_rgb());
+    let byte = |part: f32| (part * 255.0).round() as u8;
+    let (red, green, blue) = (byte(color.r), byte(color.g), byte(color.b));
+    format!("#{red:02x}{green:02x}{blue:02x}")
+}
+
+async fn until_background(app: &mut Driver, expected: &str) {
+    let start = Instant::now();
+    loop {
+        let now = background(app);
+        if now == expected {
+            break;
+        }
+        let is_late = start.elapsed() > Duration::from_secs(20);
+        assert!(!is_late, "the background is {now} instead of {expected}");
+        app.wait(Duration::from_millis(5)).await;
+    }
+    app.wait(Duration::from_millis(100)).await;
+}
+
+fn choose_in_list(app: &mut Driver, text: &str) {
+    app.press("f1");
+    app.type_in(text);
+    app.press("enter");
+}
+
+const OWN: &str = "#fdfdfd";
+const INK: &str = "#10131a";
+const PAPER: &str = "#faf4e8";
+const RED: &str = "#1a1013";
+const DARK: &str = "#1c1e21";
+
+async fn themes(app: &mut Driver) {
+    start(app).await;
+    assert_eq!(background(app), OWN);
+    let show = json!({ "extension": "colours", "theme": "ink" }).to_string();
+    let show = call("ext", json!({ "tool": "kedge.show", "arguments": show }));
+    let script = [publish("colours.ts"), show, say("How do you like it?")];
+    app.write(&prompt("Make the window dark blue", &script));
+    app.press("enter");
+    until_background(app, INK).await;
+    until_note(app).await;
+    app.until_turns(1).await;
+    app.picture("1-ink");
+    app.click_label("Undo");
+    until_background(app, OWN).await;
+
+    choose_in_list(app, "theme paper");
+    until_background(app, PAPER).await;
+    app.picture("2-paper");
+    app.press("f1");
+    app.type_in("colours");
+    app.picture("3-list");
+    app.press("escape");
+    app.press("ctrl-,");
+    app.until_dialog(true).await;
+    app.picture("4-settings");
+    app.click_label("Ink");
+    app.click_label("Dark");
+    until_background(app, INK).await;
+    app.picture("5-settings-dark");
+    app.press("escape");
+    app.until_dialog(false).await;
+
+    // The next version changes the window at once.
+    let new = COLOURS.replace(INK, RED);
+    std::fs::write(Path::new(&project()).join("colours.ts"), new).unwrap();
+    app.until_editor().await;
+    app.write(&prompt("More red", &[publish("colours.ts"), say("Done.")]));
+    app.press("enter");
+    until_background(app, RED).await;
+    app.until_turns(2).await;
+}
+
+async fn themes_again(app: &mut Driver) {
+    // Nobody has to wait for the host to see the right colours.
+    assert_eq!(background(app), RED);
+    app.until_turns(2).await;
+    app.until_editor().await;
+    // A theme goes with its extension.
+    let off = json!({ "tool": "kedge.turnOff", "arguments": r#"{"extension":"colours"}"# });
+    app.write(&prompt("Switch it off", &[call("ext", off), say("Done.")]));
+    app.press("enter");
+    app.until_pane("a question", |pane, cx| pane.is_asking(cx))
+        .await;
+    app.answer(true).await;
+    until_background(app, DARK).await;
+    app.until_turns(3).await;
+    app.picture("6-off");
 }
 
 /// Whether some row of the panel says this.

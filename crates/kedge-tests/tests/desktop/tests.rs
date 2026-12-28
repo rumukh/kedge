@@ -125,6 +125,10 @@ pub const ALL: &[Test] = &[
         "users_run_commands_of_extensions",
         extensions::users_run_commands,
     ),
+    (
+        "a_theme_of_an_extension_changes_the_window",
+        extensions::a_theme_changes_the_window,
+    ),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");
@@ -233,7 +237,7 @@ fn data() -> PathBuf {
 }
 
 /// Where the rig wants the agent to work.
-fn project() -> String {
+pub fn project() -> String {
     let project = data().parent().unwrap().join("project");
     project.to_str().unwrap().to_owned()
 }

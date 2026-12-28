@@ -11,6 +11,7 @@ use crate::{door::Door, reader::Update};
 pub struct Extensions {
     pub door: Door,
     state: ExtensionsState,
+    has_arrived: bool,
     /// The user wants a window without anything of extensions.
     is_safe: bool,
     _following: Task<()>,
@@ -45,6 +46,7 @@ impl Extensions {
         Self {
             door,
             state: ExtensionsState::default(),
+            has_arrived: false,
             is_safe,
             _following: following,
         }
@@ -55,6 +57,7 @@ impl Extensions {
             Update::Extensions(state) => {
                 let old = self.panels();
                 self.state.clone_from(state);
+                self.has_arrived = true;
                 cx.emit(News::Changed);
                 let mut new = self.panels();
                 new.retain(|panel| !old.contains(panel));
@@ -89,6 +92,11 @@ impl Extensions {
 
     pub fn get(&self, name: &str) -> Option<&Listed> {
         self.state.get(name)
+    }
+
+    /// Whether an extension that isn't in here is really gone.
+    pub fn is_known(&self) -> bool {
+        self.has_arrived && self.state.problem.is_none()
     }
 
     /// Why there are none, although there were some.

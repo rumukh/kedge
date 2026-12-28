@@ -54,9 +54,14 @@ impl Extending {
             this.take_extended(extended, window, cx);
         })
         .detach();
-        cx.observe(&known, |_, known, cx| {
+        cx.observe(&known, |this, known, cx| {
             keys::bind(&known, WINDOW, cx);
+            this.follow_themes(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe_in(&known, window, |this, _, news, window, cx| {
+            this.heard_of_extensions(news, window, cx);
         })
         .detach();
         cx.subscribe_in(&area, window, |this, _, event, window, cx| {

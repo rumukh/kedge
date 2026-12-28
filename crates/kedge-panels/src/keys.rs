@@ -95,7 +95,7 @@ fn wish(command: &CommandSpec, os: OperatingSystem) -> Option<Keystroke> {
 
 /// The host has already refused what types something everywhere. But not every system is the same.
 fn read(key: &str, os: OperatingSystem) -> Option<Keystroke> {
-    if key.contains(char::is_whitespace) {
+    if key.is_empty() || key.contains(char::is_whitespace) {
         return None;
     }
     let mut key = Keystroke::parse_with_os(key, os).ok()?;
@@ -123,7 +123,7 @@ mod tests {
     fn a_key_means_the_same_on_every_system_or_nothing() {
         let show = |key: &str, os| Some(read(key, os)?.unparse(os));
         for (key, elsewhere, on_mac) in [
-            ("ctrl-shift-t", Some("ctrl-shift-t"), Some("shift-cmd-t")),
+            ("ctrl-shift-t", Some("ctrl-shift-t"), Some("cmd-shift-t")),
             ("alt-t", Some("alt-t"), None),
             ("alt-left", Some("alt-left"), Some("alt-left")),
             ("f12", Some("f12"), Some("f12")),

@@ -27,8 +27,12 @@ pub struct ChosenTheme {
     pub extension: String,
     pub theme: Theme,
     /// The extension is switched off at the moment.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "is_false")]
     pub is_off: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Settings {
