@@ -11,20 +11,22 @@ use std::{
     time::Duration,
 };
 
+use kedge_core::id::SessionId;
 use kedge_extension_messages::{
     Author, Build, Built, Failure, FailureKind, Manifest, Order, Problem, Question, Reply, Saved,
-    parts, parts::Part,
+    Session, keys, parts, parts::Part,
 };
-use kedge_store::extensions::{Code, NewVersion};
+use kedge_store::extensions::{Code, NewVersion, SavedState};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::{
     changes::{compare_code, other_changes},
     manager::{Extensions, Inner, describe, now, start},
+    owner::Owner,
     positions::Positions,
     process::Patience,
-    runner::TO_LOAD,
+    runner::{TO_LOAD, Version},
 };
 
 const LARGEST_SOURCE: usize = 500_000;
@@ -41,7 +43,7 @@ const TO_TEST: Patience = Patience {
     total: Duration::from_secs(180),
 };
 
-/// The shared state and those of the last sessions.
+/// The one that all sessions share, and the last ones of sessions and projects.
 const TRIED_STATES: u32 = 6;
 /// How many of them are kept.
 const PREPARED: usize = 8;
@@ -112,9 +114,12 @@ impl Extensions {
     }
 }
 
+/// The user agrees to the code with this fingerprint. If it was shorter, somebody could find two codes
+/// that have the same one.
 fn fingerprint(source: &str) -> String {
     let hash = Sha256::digest(source.as_bytes());
-    hash[..4].iter().map(|byte| format!("{byte:02x}")).collect()
+    let bytes = hash[..16].iter();
+    bytes.map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl Inner {
@@ -129,7 +134,9 @@ impl Inner {
         source: &str,
         file: &str,
     ) -> Result<Arc<Prepared>, Unfit> {
-        let source = source.replace("\r\n", "\n");
+        // JavaScript ends a line at a lone carriage return, too. So does the diff that the user sees,
+        // but others don't, and then a new line could look like a part of an old one.
+        let source = source.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(prepared) = self.recently_prepared(&source) {
             return Ok(prepared);
         }
@@ -262,34 +269,63 @@ impl Inner {
     ) -> Result<kedge_extension_messages::Tested, Failure> {
         let (inner, name) = (self.clone(), name.to_owned());
         let started = self.block(move || {
-            // Without them, it still says whether the tests pass.
-            let states = inner.store.recent_states(&name, TRIED_STATES);
-            Ok::<_, String>((inner.start_engine()?, states.unwrap_or_default()))
+            let (saved, sessions) = inner.last_states(&name);
+            Ok::<_, String>((inner.start_engine()?, saved, sessions))
         });
-        let (mut process, states) = started.await.map_err(cannot_start)?;
-        let saved = states.into_iter().map(|state| Saved {
-            session: state.session.map(|id| id.to_string()),
-            state: RawValue::from_string(state.json).ok(),
-            is_foreign: true,
-        });
-        let mut saved: Vec<_> = saved.collect();
-        if saved.first().is_some_and(|first| first.session.is_some()) {
-            let shared = Saved {
-                session: None,
-                state: None,
-                is_foreign: false,
-            };
-            saved.insert(0, shared);
-        }
+        let (mut process, saved, sessions) = started.await.map_err(cannot_start)?;
         let test = Order::Test {
             javascript: javascript.to_owned(),
             saved,
+            sessions,
         };
         let reply: Reply = process.ask(&test, TO_TEST).await?;
         match reply.failure {
             Some(failure) => Err(failure),
             None => Ok(reply.tested.unwrap_or_default()),
         }
+    }
+
+    /// Some sessions with all of their states, to find out whether a new version can draw them.
+    /// Without any, its tests still say whether it works.
+    fn last_states(&self, name: &str) -> (Vec<Saved>, Vec<Session>) {
+        let recent = self.store.recent_states(name, TRIED_STATES);
+        let recent = recent.unwrap_or_default();
+        let mut states: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let (mut sessions, mut projects) = (Vec::new(), Vec::new());
+        for SavedState { owner, json, .. } in recent {
+            match Owner::read(&owner) {
+                Some(Owner::Session(id)) => {
+                    let project = self.host.project(id).unwrap_or_default();
+                    sessions.push((owner.clone(), Owner::project(&project).name()));
+                }
+                Some(Owner::Project(_)) => projects.push(owner.clone()),
+                Some(Owner::All) | None => {}
+            }
+            states.insert(owner, Some(json));
+        }
+        // A project may have something although none of its sessions has.
+        projects.retain(|it| sessions.iter().all(|(_, project)| project != it));
+        let nobody = Owner::Session(SessionId::new()).name();
+        sessions.extend(projects.into_iter().map(|it| (nobody.clone(), it)));
+
+        let used = sessions.iter().flat_map(|(id, project)| [id, project]);
+        for owner in used.chain([&String::new()]) {
+            states.entry(owner.clone()).or_insert_with(|| {
+                let state = self.store.state(name, owner);
+                Some(state.ok()??.json)
+            });
+        }
+        let saved = states.into_iter().map(|(owner, json)| Saved {
+            owner,
+            is_foreign: json.is_some(),
+            state: json.and_then(|json| RawValue::from_string(json).ok()),
+        });
+        let sessions = sessions.into_iter().map(|(id, project)| Session {
+            id,
+            project,
+            folder: String::new(),
+        });
+        (saved.collect(), sessions.collect())
     }
 
     fn warnings(&self, manifest: &Manifest) -> Vec<String> {
@@ -312,6 +348,7 @@ impl Inner {
                 ));
             }
         }
+        warnings.extend(keys_without_effect(manifest, &self.live()));
         if manifest.tests == 0 {
             warnings.push("It has no tests, so nobody knows yet whether it works.".into());
         }
@@ -323,14 +360,16 @@ impl Inner {
         let name = &manifest.name;
         let current = self.current(name).ok();
         let before = current.as_ref().map(|version| &*version.manifest);
-        let mut question = Question::new(before.map(|it| &it.needs), &manifest.needs)?;
+        let before_needs = before.map(|it| &it.needs);
+        let source = &prepared.code.source;
+        let mut question = Question::new(before_needs, &manifest.needs, source)?;
         if let Some(current) = &current {
-            let source = self.source(name, current.number).await.unwrap_or_default();
-            if source == prepared.code.source {
+            let old = self.source(name, current.number).await.unwrap_or_default();
+            if old == *source {
                 // The user has already agreed to exactly this.
                 return None;
             }
-            let (words, diff) = compare_code(&source, &prepared.code.source);
+            let (words, diff) = compare_code(&old, source);
             question.changes = other_changes(before, manifest);
             question.changes.push(words);
             question.diff = diff;
@@ -387,6 +426,32 @@ impl Inner {
             }
         }
     }
+}
+
+/// Keys that something else has already. The author would tell the user about them for nothing.
+fn keys_without_effect(manifest: &Manifest, live: &[Arc<Version>]) -> Vec<String> {
+    let others = live.iter().filter(|other| *other.name != *manifest.name);
+    let others = others.flat_map(|other| {
+        let keys = other.manifest.keys();
+        keys.map(|(_, key)| (keys::ordered(key), format!("the extension {}", other.name)))
+    });
+    let mut known: BTreeMap<String, String> = others.collect();
+    let mut notes = Vec::new();
+    for (what, key) in manifest.keys() {
+        let ordered = keys::ordered(key);
+        if keys::is_taken(key) {
+            notes.push(format!(
+                "`{key}` does something else in Kedge's window, so {what} doesn't get it. Choose \
+                 another key."
+            ));
+        } else if let Some(other) = known.get(&ordered) {
+            notes.push(format!(
+                "Only one of these gets the key `{key}`: {other} or {what}. Choose another one."
+            ));
+        }
+        known.insert(ordered, what);
+    }
+    notes
 }
 
 fn cannot_start(problem: String) -> Failure {

@@ -58,6 +58,14 @@ pub struct Changed {
 
 impl EventEmitter<Changed> for Hosts {}
 
+/// A host has said something about its extensions.
+pub struct Extended {
+    pub host: HostId,
+    pub update: kedge_panels::reader::Update,
+}
+
+impl EventEmitter<Extended> for Hosts {}
+
 impl Hosts {
     pub fn new(here: Host) -> Self {
         let nobody = Host::there(HostId::nobody(), Link::to_nowhere(), Device::unknown());
@@ -114,8 +122,18 @@ impl Hosts {
     }
 
     pub fn take(&mut self, id: &HostId, update: Update, cx: &mut Context<Self>) {
-        let news = self.get_mut(id).take(update);
-        Self::tell(id, news, cx);
+        match update {
+            Update::Extensions(update) => cx.emit(Extended {
+                host: id.clone(),
+                update,
+            }),
+            // Whoever waits for this goes on after everybody has heard of what came before.
+            Update::Arrived(arrived) => drop(arrived.send(())),
+            update => {
+                let news = self.get_mut(id).take(update);
+                Self::tell(id, news, cx);
+            }
+        }
     }
 
     /// The user has seen this session.

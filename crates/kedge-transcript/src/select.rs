@@ -15,6 +15,7 @@ use crate::{
     call::Detail,
     diff,
     document::{Content, Document, Key, Row},
+    drawings::Subject,
     markdown::{Block, Code, Kind, Table},
     rich::Rich,
 };
@@ -91,7 +92,10 @@ impl Selection {
 
     pub fn all(document: &Document) -> Option<Self> {
         let rows = document.rows();
-        let mut texts = rows.iter().filter(|row| length(&row.content) > 0);
+        // Code that's only a picture at the moment is still text for whoever copies it.
+        let is_code = |row: &Row| matches!(row.subject.as_deref(), Some(Subject::Code { .. }));
+        let has_text = |row: &&Row| length(&row.content) > 0 || is_code(row);
+        let mut texts = rows.iter().filter(has_text);
         let first = texts.next()?;
         let last = texts.next_back().unwrap_or(first);
         let start = Place::new(first, 0);
@@ -140,15 +144,45 @@ impl Selected {
     }
 
     pub fn copy(&self, document: &Document) -> String {
-        let rows = (self.start.0..=self.end.0).map(|index| (index, &document.rows()[index]));
-        let parts = rows.filter_map(|(index, row)| {
-            let part = self.part(index, &row.content);
-            // Some have no text of their own, but mean something in Markdown.
-            let part = part.or_else(|| has_meaning(&row.content).then_some(0..0));
-            Some((row, part?))
+        let (first, last) = (self.start.0, self.end.0);
+        let mut chunks = Vec::new();
+        let mut index = first;
+        while index <= last {
+            match document.written(index) {
+                // Whoever wants more than a part of a drawing gets what the model has written there.
+                Some((drawing, code)) if first < drawing.start || drawing.end <= last => {
+                    index = drawing.end;
+                    chunks.push(Chunk::Written(code));
+                }
+                _ => {
+                    chunks.push(Chunk::Row(index));
+                    index += 1;
+                }
+            }
+        }
+        let parts = chunks.iter().flat_map(|chunk| match chunk {
+            Chunk::Row(index) => {
+                let row = &document.rows()[*index];
+                let part = self.part(*index, &row.content);
+                // Some have no text of their own, but mean something in Markdown.
+                let part = part.or_else(|| has_meaning(&row.content).then_some(0..0));
+                Vec::from_iter(part.map(|part| (row, part)))
+            }
+            Chunk::Written(code) => {
+                let rows = code.iter();
+                rows.map(|row| (row, 0..length(&row.content))).collect()
+            }
         });
         copy(&parts.collect::<Vec<Part>>())
     }
+}
+
+/// What a selection has.
+enum Chunk {
+    /// By its number.
+    Row(usize),
+    /// Code that's shown in another way.
+    Written(Vec<Row>),
 }
 
 fn has_meaning(content: &Content) -> bool {
@@ -164,6 +198,7 @@ fn has_meaning(content: &Content) -> bool {
 /// How long the text of a row is.
 pub fn length(content: &Content) -> usize {
     match content {
+        Content::View(view) => view.length(),
         Content::Block { block, .. } => match &block.kind {
             Kind::Table(table) => table.length(),
             _ => block.text().map_or(0, |text| text.text().len()),
@@ -172,8 +207,12 @@ pub fn length(content: &Content) -> usize {
     }
 }
 
-/// One of the texts of a row, and where it starts. Only tables have several.
+/// One of the texts of a row, and where it starts. Only tables and views have several.
 fn text(content: &Content, number: usize) -> Option<(&Rich, usize)> {
+    if let Content::View(view) = content {
+        let text = view.texts().get(number)?;
+        return Some((&text.rich, text.start));
+    }
     if let Content::Block { block, .. } = content
         && let Kind::Table(table) = &block.kind
     {
@@ -186,6 +225,11 @@ fn text(content: &Content, number: usize) -> Option<(&Rich, usize)> {
 
 /// The text at a place, with its number and its start.
 fn text_at(content: &Content, at: usize) -> Option<(usize, &Rich, usize)> {
+    if let Content::View(view) = content {
+        let number = view.text_at(at)?;
+        let text = &view.texts()[number];
+        return Some((number, &text.rich, text.start));
+    }
     if let Content::Block { block, .. } = content
         && let Kind::Table(table) = &block.kind
     {
@@ -198,15 +242,19 @@ fn text_at(content: &Content, at: usize) -> Option<(usize, &Rich, usize)> {
 
 /// What belongs together around a place.
 fn around(content: &Content, at: usize, unit: Unit) -> Range<usize> {
-    let Some((_, text, start)) = text_at(content, at) else {
+    let Some((number, text, start)) = text_at(content, at) else {
         return at..at;
+    };
+    let is_code = match content {
+        Content::View(view) => view.texts()[number].is_code,
+        content => is_code(content),
     };
     let text = text.text();
     let at = text.floor_char_boundary(at.saturating_sub(start));
     let range = match unit {
         Unit::Character => at..at,
-        Unit::Word => word(text, at, is_code(content)),
-        Unit::Line if is_code(content) => {
+        Unit::Word => word(text, at, is_code),
+        Unit::Line if is_code => {
             let line = text[..at].rfind('\n').map_or(0, |end| end + 1);
             line..text[at..].find('\n').map_or(text.len(), |end| at + end)
         }
@@ -252,6 +300,12 @@ fn word(text: &str, at: usize, is_code: bool) -> Range<usize> {
 }
 
 type Part<'a> = (&'a Row, Range<usize>);
+
+/// All of some code, by its rows.
+pub fn whole_code(rows: &[Row]) -> String {
+    let parts = rows.iter().map(|row| (row, 0..length(&row.content)));
+    join_code(&parts.collect::<Vec<Part>>())
+}
 
 fn copy(parts: &[Part]) -> String {
     let boxes = parts.chunk_by(|(before, _), (row, _)| is_same_box(before, row));
@@ -307,6 +361,8 @@ fn is_close(before: &Content, content: &Content) -> bool {
     match content {
         Content::Block { block, .. } => block.is_tight,
         Content::Line(_) => matches!(before, Content::Line(_)),
+        // They're rows of a list, or of a table.
+        Content::View(_) => matches!(before, Content::View(_)),
         _ => false,
     }
 }
@@ -335,6 +391,7 @@ fn copy_alone(parts: &[Part]) -> String {
             Kind::Text(text) | Kind::Heading(_, text) => text.copy(part.clone()),
             Kind::Rule => "---".to_owned(),
         },
+        Content::View(view) => view.copy(part),
         content if is_code(content) => join_code(parts),
         content => content
             .text()
@@ -403,6 +460,7 @@ fn copy_box(parts: &[Part]) -> String {
             }
             in_fence(&lines, "diff")
         }
+        Content::View(view) => view.copy(part),
         Content::Detail(Detail::Code { .. }) => in_fence(&join_code(parts), ""),
         Content::Detail(Detail::Want(_, text) | Detail::Change(text)) => {
             format!("- {}", text.markdown(part.clone()))
@@ -539,7 +597,7 @@ impl Table {
         })
     }
 
-    fn length(&self) -> usize {
+    pub fn length(&self) -> usize {
         self.cells().last().map_or(0, |cell| cell.end())
     }
 

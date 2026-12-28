@@ -50,6 +50,9 @@ impl Talk {
             "- item\n",
             "`code`",
             "```\n",
+            "```csv\n",
+            "\n```csv\na,b\n```\n",
+            "\n```csv\nc,d\n```",
             "| a |\n",
             "\n# Title\n",
         ];
@@ -92,7 +95,15 @@ impl Talk {
             }
             return;
         }
-        match random.below(20) {
+        match random.below(23) {
+            20 | 21 => {
+                let tool = ["charts.costs", "charts.days", "todo.list"][random.below(3)];
+                chat.show(tool, any_view(random));
+            }
+            22 => {
+                let uri = ["x:/view/1", "x:/view/2"][random.below(2)];
+                chat.show_large("charts.costs", uri);
+            }
             0..5 => open.push((chat.say(text), Stage::Text)),
             5..7 => open.push((chat.think(""), Stage::Thought)),
             7..13 => open.push((
@@ -159,6 +170,28 @@ impl Talk {
         if let Some(index) = running {
             let (id, _) = self.0.remove(index);
             chat.finish_large(&id, &format!("x:/{id}"), 90_000);
+        }
+    }
+}
+
+/// What an extension wants the user to see. Not all of it can be drawn.
+pub fn any_view(random: &mut Random) -> Value {
+    let text = |text: &str| json!({ "kind": "text", "value": text });
+    match random.below(8) {
+        0 => Value::Null,
+        1 => json!({ "kind": "column", "children": [] }),
+        2 => json!({ "kind": "row" }),
+        3 => {
+            json!({ "kind": "markdown", "value": "# A\n\n- [b](https://c.d)\n\n```rs\nfn e() {}\n```" })
+        }
+        4 => json!({ "kind": "code", "value": "line\n".repeat(random.below(200)) }),
+        5 => json!({
+            "kind": "drawing", "width": 300, "height": 120, "label": "A chart",
+            "shapes": [{ "kind": "circle", "x": 9, "y": 9, "radius": 9, "fill": "accent" }],
+        }),
+        _ => {
+            let lines = (0..random.below(40)).map(|line| text(&format!("Line {line}")));
+            json!({ "kind": "column", "children": lines.collect::<Vec<_>>() })
         }
     }
 }

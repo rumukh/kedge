@@ -18,7 +18,7 @@ use kedge_link::{
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
-    frame::Frame,
+    frame::{self, Frame},
     hosts::{Changed, Hosts, Reach},
     icon::Pictures,
     look::Fonts,
@@ -101,10 +101,11 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     let is_test = start.is_test;
     application.run(move |cx| {
         system::mark_start("GPUI");
-        let (loaded, fonts, devices) = reading.join().unwrap_or_else(|_| {
+        let (mut loaded, fonts, devices) = reading.join().unwrap_or_else(|_| {
             // It has already written into the log why.
             (Loaded::default(), Fonts::find(), None)
         });
+        frame::be_careful(&mut loaded, &store);
         super::init(loaded.settings.clone(), fonts, is_test, cx);
         system::mark_start("gpui-kit");
         if cfg!(target_os = "macos") {

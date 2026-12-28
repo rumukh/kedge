@@ -12,10 +12,11 @@ use kedge_link::extension::{self, MessageExtra, UsageExtra};
 use super::{
     Around, Models, Sent, Wish,
     item::{self, About, Context, Item, Kind},
-    row::{Content, End, Footer, Gap, Key, Line, Place, Prompt, Row, Time, What, Working},
+    row::{Content, End, Footer, Frame, Gap, Key, Line, Place, Prompt, Row, Time, What, Working},
 };
 use crate::{
     call::{Status, Tool},
+    drawings::Subject,
     markdown::prompt,
     rich::Rich,
     safe, words,
@@ -239,6 +240,42 @@ impl Turn {
         has_any
     }
 
+    /// The same for rows with something that an extension has drawn or could draw.
+    pub fn forget_subjects(&mut self, subjects: &[Arc<Subject>]) -> bool {
+        let is_it = |subject: &Arc<Subject>| subjects.contains(subject);
+        self.forget_items(|item| item.subjects().iter().any(is_it))
+    }
+
+    /// The same for what the user sees of tools, and for code in these languages.
+    pub fn forget_drawings(&mut self, has_views: bool, languages: &[String]) -> bool {
+        self.forget_items(|item| item.has_drawings(has_views, languages))
+    }
+
+    fn forget_items(&mut self, is_it: impl Fn(&Item) -> bool) -> bool {
+        let mut has_any = false;
+        for item in self.items.iter_mut().filter(|item| is_it(item)) {
+            item.forget();
+            has_any = true;
+        }
+        has_any
+    }
+
+    /// Finds the last call of each tool that has something for the user.
+    fn find_newest(&mut self, is_off: bool) {
+        let mut tools: Vec<String> = Vec::new();
+        for item in self.items.iter_mut().rev() {
+            let Kind::Call(call) = &item.kind else {
+                continue;
+            };
+            let view = call.view.as_ref().filter(|_| !is_off);
+            let is_newest = view.is_some_and(|view| !tools.contains(&view.tool));
+            if is_newest {
+                tools.extend(view.map(|view| view.tool.clone()));
+            }
+            item.set_newest(is_newest);
+        }
+    }
+
     /// The rows of the part with this key have to be made again.
     pub fn forget(&mut self, key: Key) {
         if let Place::Prompt(_) = key.place {
@@ -251,12 +288,15 @@ impl Turn {
     /// Makes all rows, but skips those at the start that are the same as the last time. Returns
     /// how many these are, and all others.
     pub fn lay_out(&mut self, around: &mut Around) -> (usize, Vec<Row>) {
+        self.find_newest(around.drawings.is_off);
         let id = self.id.clone();
         let context = &mut Context {
             turn: self.number,
             turn_id: &id,
             open: &around.open,
+            closed: &around.closed,
             contents: &mut around.contents,
+            drawings: &around.drawings,
             failure: self.failure().map(|item| item.part),
             device: around.device.as_deref(),
             is_view_only: around.is_view_only,
@@ -408,7 +448,9 @@ impl Turn {
                 key: key(index as u32),
                 gap: if index == 0 { Gap::Turn } else { Gap::None },
                 level: 0,
-                is_asked: false,
+                frame: Frame::None,
+                subject: None,
+                is_wanted: false,
                 content: Arc::new(Content::Prompt(prompt)),
             }
         });
@@ -471,7 +513,9 @@ fn other<'a>(key: Key, content: Content, mut old: impl Iterator<Item = &'a Row>)
         key,
         gap: Gap::Medium,
         level: 0,
-        is_asked: false,
+        frame: Frame::None,
+        subject: None,
+        is_wanted: false,
         content: same.map_or_else(|| Arc::new(content), |row| row.content.clone()),
     }
 }

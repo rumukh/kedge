@@ -10,20 +10,20 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenuItem},
-        tooltip::Tooltip,
     },
     div, px, relative,
 };
 use kedge_editor::File;
-use kedge_link::extension::DEFAULT_CONTEXT;
+use kedge_link::extension::{Cost, DEFAULT_CONTEXT};
 
 use super::{Pane, When};
 use crate::{
     host,
     view::{
         commands::{self, tip},
+        files::choose,
         icon::Icon,
-        look::Look as _,
+        look::{FIRST, Look as _, explain},
     },
     words,
 };
@@ -194,17 +194,18 @@ impl Pane {
     }
 
     pub fn browse_files(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Add".into()),
-        });
+        };
+        let paths = choose(options, cx);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| this.add_files(&paths, cx));
+            let paths = paths.await;
+            if !paths.is_empty() {
+                let _ = this.update(cx, |this, cx| this.add_files(&paths, cx));
+            }
         })
         .detach();
     }
@@ -250,19 +251,22 @@ impl Pane {
         let folder = folder.map(|folder| {
             let whole = host.paths.show(&folder);
             let short = words::short_path(whole.clone(), LONGEST_PATH);
+            // If there's little room, the path is what people miss the least.
+            let short = div().min_w_0().truncate().child(short);
             if let Some(place) = host.place() {
-                let whole = SharedString::from(format!("{whole} on {place}"));
-                let line = div().id("folder").px(cx.space(0.4)).child(short);
-                let line = line.tooltip(move |window, cx| {
-                    let whole = whole.clone();
-                    Tooltip::new(whole).build(window, cx)
-                });
+                let line = div()
+                    .id("folder")
+                    .flex_shrink(FIRST)
+                    .min_w_0()
+                    .px(cx.space(0.4))
+                    .child(short);
+                let line = line.tooltip(explain(format!("{whole} on {place}")));
                 return line.into_any_element();
             }
-            let mut button = Button::new("folder").ghost().xsmall().label(short);
-            button = button.tooltip(format!("Open {whole}"));
+            let button = Button::new("folder").ghost().xsmall().child(short);
+            let button = button.tooltip(format!("Open {whole}"));
             let button = button.on_click(commands::run(commands::OpenFolder));
-            button.into_any_element()
+            button.flex_shrink(FIRST).min_w_0().into_any_element()
         });
         let extra = self.extra(cx);
         let trust = extra.trusted.map(|is_trusted| match host.can_change() {
@@ -272,18 +276,31 @@ impl Pane {
         let context = extra.context.map(|context| {
             let share = context.used as f32 / context.limit.max(1) as f32;
             let (used, limit) = (words::tokens(context.used), words::tokens(context.limit));
-            let explain =
-                "When it's full, Kedge clears old outputs. The agent can read them again.";
             div()
                 .id("context")
-                .tooltip(move |window, cx| Tooltip::new(explain).build(window, cx))
+                .tooltip(explain(
+                    "When it's full, Kedge clears old outputs. The agent can read them again.",
+                ))
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(cx.space(0.45))
-                .child(meter(share, cx))
-                .child(format!("{used} of {limit} tokens"))
+                .child(meter(share, cx).flex_shrink(FIRST).min_w_0())
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{used} of {limit} tokens")),
+                )
         });
-        let cost = extra.cost.as_ref().map(kedge_transcript::words::cost);
+        let cost = extra.cost.as_ref().map(|cost| {
+            div()
+                .id("cost")
+                .flex_none()
+                .pl(cx.space(0.6))
+                .tooltip(explain(explain_cost(extra.cost_of_keeping.as_ref())))
+                .child(kedge_transcript::words::cost(cost))
+        });
         div()
             .w_full()
             .h(cx.space(2.0))
@@ -298,7 +315,7 @@ impl Pane {
             .children(trust)
             .child(div().flex_1())
             .children(context)
-            .children(cost.map(|cost| div().pl(cx.space(0.6)).child(cost)))
+            .children(cost)
     }
 
     fn trust_button(&self, is_trusted: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -336,6 +353,19 @@ impl Pane {
     }
 }
 
+/// `kept` is a part of what the session has cost.
+fn explain_cost(kept: Option<&Cost>) -> String {
+    let mut text = "What this session has cost so far.".to_owned();
+    if let Some(kept) = kept {
+        let kept = kedge_transcript::words::cost(kept);
+        text.push_str(&format!(
+            " {kept} of that kept the conversation in the model's cache while you were away, so that \
+             your next question costs less."
+        ));
+    }
+    text
+}
+
 fn trust(is_trusted: bool) -> (Icon, &'static str) {
     match is_trusted {
         true => (Icon::Shield, "Trusted"),
@@ -347,6 +377,7 @@ fn trust(is_trusted: bool) -> (Icon, &'static str) {
 fn trust_line(is_trusted: bool, cx: &App) -> Div {
     let (icon, label) = trust(is_trusted);
     div()
+        .flex_none()
         .px(cx.space(0.4))
         .flex()
         .items_center()
@@ -387,4 +418,20 @@ fn meter(share: f32, cx: &App) -> Div {
         .overflow_hidden()
         .bg(theme.border)
         .child(full)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_cost_says_what_it_was_for() {
+        assert_eq!(explain_cost(None), "What this session has cost so far.");
+        let kept = json!({ "nanos": 4_000_000_000_u64, "unit": "copilot_ai_credit" });
+        let kept: Cost = serde_json::from_value(kept).unwrap();
+        let text = explain_cost(Some(&kept));
+        assert!(text.contains(". 4 credits of that kept"), "{text}");
+    }
 }

@@ -17,14 +17,15 @@ use ahp_types::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, HitboxBehavior, InteractiveElement as _,
-    IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas,
+    IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Task, Window, canvas,
     component::{Sizable as _, button::Button},
-    div, relative,
+    div,
 };
 use kedge_core::id::PromptId;
 use kedge_editor::{Draft, Editor};
 use kedge_link::{client::Failure, extension::SessionExtra};
+use kedge_panels::{Extensions, commands::Order};
 use kedge_transcript::{
     document::Position,
     view::{Scrolled, Transcript},
@@ -51,6 +52,7 @@ use crate::{
 mod composer;
 mod models;
 mod notes;
+mod orders;
 mod outbox;
 mod suggest;
 mod waiting;
@@ -69,7 +71,7 @@ const SAVE_AFTER: Duration = Duration::from_millis(300);
 
 /// Lines of text get hard to read if they're longer, as a multiple of the font's size. It's the
 /// same in the transcript.
-const WIDEST: f32 = 54.0;
+pub const WIDEST: f32 = 54.0;
 
 pub enum Event {
     /// The list may have to show it in another way.
@@ -80,6 +82,9 @@ pub enum Event {
     NeverThere,
     /// The user is at another place in the chat.
     Scrolled,
+    /// A command of an extension can run now, because its session is there. If it comes from a
+    /// prompt, [`Pane::command_ended`] wants to know when it's over.
+    Run(Order, Option<PromptId>),
 }
 
 pub struct Pane {
@@ -98,6 +103,8 @@ pub struct Pane {
     when: Option<When>,
     /// Prompts that the host doesn't have yet.
     outbox: outbox::Outbox,
+    /// Those of the prompts that the draft still has that are commands of extensions.
+    orders: Vec<PromptId>,
     waiting: waiting::Waiting,
     models: models::Models,
     /// The model that the user has chosen for a session that doesn't exist yet.
@@ -124,6 +131,8 @@ pub struct Pane {
     looking: Task<()>,
     /// See [`Self::set_known_skills`].
     known_skills: Vec<Skill>,
+    /// They have commands that the user can write into a prompt.
+    extensions: Option<Entity<Extensions>>,
     /// The skills that the editor knows.
     commands: Vec<String>,
     /// The beginning of what the user is writing, as it was saved last.
@@ -244,6 +253,7 @@ impl Pane {
             editor,
             when: None,
             outbox: outbox::Outbox::default(),
+            orders: Vec::new(),
             waiting: waiting::Waiting::new(cx),
             models: models::Models::default(),
             model: None,
@@ -259,6 +269,7 @@ impl Pane {
             placeholder: String::new(),
             looking: Task::ready(()),
             known_skills: Vec::new(),
+            extensions: None,
             commands: Vec::new(),
             line: SharedString::default(),
             saving: None,
@@ -327,6 +338,7 @@ impl Pane {
         self.model = model.filter(|model| self.host(cx).model(&model.id).is_some());
         self.models = models::Models::default();
         self.problem = None;
+        self.tell_skills(cx);
         self.save(cx);
         if let Some(store) = cx.try_global::<Store>() {
             store.remove_draft(&before, &self.chat);
@@ -619,6 +631,7 @@ impl Pane {
         self.transcript = Some(transcript);
         self.tell_device(cx);
         self.tell_models(cx);
+        self.tell_painters(cx);
         self.chat_changed(cx);
         self.learn_earlier_prompts(cx);
     }
@@ -753,6 +766,7 @@ impl Pane {
                 })
                 .detach();
             }
+            Want::Draw(order) => self.draw(order, cx),
             Want::Open(target) => {
                 let place = self.host(cx).place();
                 let refusal = place.and_then(|place| super::files::refusal(&target, place));
@@ -828,6 +842,10 @@ impl Pane {
             });
         }));
         cx.notify();
+    }
+
+    pub fn transcript(&self) -> Option<&Entity<Transcript>> {
+        self.transcript.as_ref()
     }
 
     /// Stops the agent.
@@ -962,6 +980,9 @@ impl Pane {
             return;
         }
         let draft = self.editor.read(cx).draft();
+        let sent = draft.sent();
+        self.orders
+            .retain(|order| sent.iter().any(|outgoing| outgoing.id == *order));
         let line = message::line(draft.prompt());
         if *self.line != *line {
             self.line = line.into();
@@ -984,6 +1005,7 @@ impl Pane {
                 draft,
                 later: self.outbox.later(),
                 outbox: self.outbox.saved(),
+                orders: self.orders.clone(),
                 start,
             });
         }
@@ -991,6 +1013,7 @@ impl Pane {
 
     /// Brings back what the user was writing. Prompts that were on their way are sent again.
     pub fn restore(&mut self, saved: Saved, cx: &mut Context<Self>) {
+        self.orders = saved.orders;
         if let (Some(start), Some(saved)) = (&self.start, saved.start) {
             start.update(cx, |start, cx| start.restore(&saved, cx));
             self.model = saved.model;
@@ -1025,7 +1048,7 @@ impl Pane {
         outbox: Vec<OnItsWay>,
         cx: &mut Context<Self>,
     ) {
-        self.outbox.restore(&draft, later, outbox);
+        self.outbox.restore(&draft, later, outbox, &self.orders);
         // It sends the same prompts once more.
         self.editor
             .update(cx, |editor, cx| editor.restore(draft, cx));
@@ -1101,25 +1124,7 @@ impl Pane {
 
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(start) = &self.start {
-            let start = div()
-                .flex_none()
-                .w_full()
-                .max_w(cx.space(WIDEST))
-                .child(start.clone());
-            // It gets longer and shorter while the user types, so it isn't in the middle.
-            let above = div().flex_none().h(relative(0.14));
-            return div()
-                .id("start")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .items_center()
-                .px(cx.space(1.5))
-                .pb(cx.space(1.0))
-                .child(above)
-                .child(start)
-                .into_any_element();
+            return start.clone().into_any_element();
         }
         match &self.transcript {
             Some(transcript) if self.trouble.is_none() => transcript.clone().into_any_element(),

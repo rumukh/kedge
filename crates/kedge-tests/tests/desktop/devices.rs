@@ -246,6 +246,9 @@ pub async fn pair_with_home() -> Pair {
     }
     start_server(&server);
     let pair = Pair::between(server, line, Rights::Full).await;
+    // If the user lets somebody in here, too, that's still only for this computer. Otherwise, Windows
+    // would ask whoever works here about the network.
+    pair::only_way_to(&pair.laptop, json!({})).await;
     pair.laptop.start_host();
     pair
 }

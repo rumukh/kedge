@@ -26,6 +26,7 @@ use kedge_link::{
 
 use super::{
     commands,
+    files::open_address,
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
@@ -892,7 +893,7 @@ impl Render for DevicesPage {
             .link()
             .small()
             .label("What to do about a lost device")
-            .on_click(|_, _, cx| cx.open_url(LOST_DEVICE));
+            .on_click(|_, _, cx| open_address(LOST_DEVICE, cx));
         div()
             .w_full()
             .flex()

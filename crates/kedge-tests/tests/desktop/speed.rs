@@ -139,14 +139,14 @@ impl Server {
 }
 
 /// How much of all cores was in use.
-struct Load(windows::Cores);
+pub struct Load(windows::Cores);
 
 impl Load {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self(windows::cores())
     }
 
-    fn said(&self) -> String {
+    pub fn said(&self) -> String {
         let now = windows::cores();
         let (idle, all) = (now.idle - self.0.idle, now.all - self.0.all);
         let used = 100.0 - 100.0 * idle.as_secs_f64() / all.as_secs_f64();
@@ -243,7 +243,14 @@ fn write_turns(log: &mut Log, turns: usize, calls: usize, output: &str) {
     }
 }
 
-fn sum_up(what: &str, mut times: Vec<Duration>) {
+pub fn print_head() {
+    println!(
+        "{:<52} {:>7} {:>7} {:>7} {:>7}",
+        "in milliseconds", "median", "95%", "99%", "longest"
+    );
+}
+
+pub fn sum_up(what: &str, mut times: Vec<Duration>) {
     times.sort();
     if times.is_empty() {
         return println!("{what:<52} never");
@@ -272,10 +279,7 @@ pub fn play_measure() {
         let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
         link.look_for_sessions().await.unwrap();
         println!("they are imported after {:.1?}", start.elapsed());
-        println!(
-            "{:<52} {:>7} {:>7} {:>7} {:>7}",
-            "in milliseconds", "median", "95%", "99%", "longest"
-        );
+        print_head();
         // Otherwise, a project only shows a few of its sessions.
         let list = app.list();
         app.window(|_, cx| list.update(cx, |list, cx| list.group_by(By::Time, cx)));
@@ -291,7 +295,7 @@ pub fn play_measure() {
     });
 }
 
-type Times = Rc<RefCell<Vec<Duration>>>;
+pub type Times = Rc<RefCell<Vec<Duration>>>;
 
 fn press_and_wait(app: &mut Driver, keys: &'static str, times: &Times) {
     let times = times.clone();
@@ -375,12 +379,16 @@ async fn switching(app: &mut Driver) {
     sum_up("switching between 800 MB and another one", times.take());
 }
 
-/// Types while a reply comes in. The keys come from another thread, as from a keyboard.
 async fn typing(app: &mut Driver) {
     app.until_pane("the large session", |pane, cx| {
         is_called(pane, &format!("Session {COUNT}"), cx)
     })
     .await;
+    type_during_reply(app, "from a key to the window, while a reply comes in").await;
+}
+
+/// Types while a reply comes in. The keys come from another thread, as from a keyboard.
+pub async fn type_during_reply(app: &mut Driver, what: &str) {
     app.until_editor().await;
     let words = "Some words of a reply that goes on for quite a while, with `code` in it. ";
     let reply = Step {
@@ -442,17 +450,14 @@ async fn typing(app: &mut Driver) {
     app.wait(Duration::from_millis(200)).await;
     drop(heard);
     app.picture("typing");
-    sum_up(
-        "from a key to the window, while a reply comes in",
-        times.take(),
-    );
+    sum_up(what, times.take());
     sum_up("until the UI thread has time for something else", waits);
     app.press("ctrl-shift-backspace");
     app.until_chat("the end", |chat| chat.active_turn.is_none())
         .await;
 }
 
-fn host() -> u32 {
+pub fn host() -> u32 {
     let folder = env::var_os("KEDGE_FOLDER").unwrap();
     hosts::newest(Path::new(&folder)).unwrap()
 }

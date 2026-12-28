@@ -77,6 +77,8 @@ pub struct Scroll<K> {
     goal: Goal<K>,
     placed: Vec<Placed>,
     is_end_visible: bool,
+    /// Whether the view goes on with what's new when it's at the end.
+    follows: bool,
     moves: usize,
 }
 
@@ -95,7 +97,17 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             goal: Goal::End,
             placed: Vec::new(),
             is_end_visible: true,
+            follows: true,
             moves: 0,
+        }
+    }
+
+    /// The same for a list that people read from its start. It never follows what's new.
+    pub fn from_start(margins: (f32, f32), width: f32) -> Self {
+        Self {
+            goal: Goal::Stay,
+            follows: false,
+            ..Self::new(margins, width)
         }
     }
 
@@ -133,6 +145,10 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
 
     /// Takes over changes of the list. `item` says what's in a row after all changes.
     pub fn change(&mut self, changes: &[Change], mut item: impl FnMut(usize) -> Item<K>) {
+        // Whoever reads from the start wants to see what comes before it, unless they went on.
+        let is_at_start = !self.follows && self.anchor == 0 && self.offset >= self.margins.0 - TINY;
+        let mut changed = changes.iter();
+        let is_exchange = changed.all(|change| self.is_exchange(change.old.len(), change.new));
         for Change { old, new } in changes {
             let heights: HashMap<K, f32> = self.rows[old.clone()]
                 .iter()
@@ -151,6 +167,18 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             self.move_placed(old, &rows);
             self.rows.splice(old.clone(), rows);
         }
+        if is_at_start {
+            (self.anchor, self.offset, self.share) = (0, self.margins.0, None);
+        } else if self.is_end_visible && is_exchange {
+            // The rows can be higher than their places were, and the last one stays visible.
+            self.goal = Goal::End;
+        }
+    }
+
+    /// In a panel, rows are exchanged one for one when those arrive that were missing so far. Then the
+    /// new ones are where the old ones were.
+    fn is_exchange(&self, old: usize, new: usize) -> bool {
+        !self.follows && old == new
     }
 
     /// What's on the screen is still there, but it has other numbers.
@@ -163,6 +191,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             }
             None => HashMap::new(),
         };
+        let is_exchange = self.is_exchange(old.len(), new.len());
         let rows = &self.rows;
         self.placed.retain_mut(|row| {
             if row.index >= old.end {
@@ -170,7 +199,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             } else if row.index >= old.start {
                 match places.get(&rows[row.index].item.key) {
                     Some(index) => row.index = *index,
-                    None => return false,
+                    None => return is_exchange,
                 }
             }
             true
@@ -191,6 +220,9 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             let place = new.iter().position(|row| row.item.key == key)?;
             Some((index, start + place))
         };
+        if self.is_exchange(end - start, new.len()) && still_there(self.anchor).is_none() {
+            return;
+        }
         let below = (self.anchor..end).find_map(still_there);
         let below = below.or((end < self.rows.len()).then_some((end, start + new.len())));
         let above = || (start..self.anchor).rev().find_map(still_there);
@@ -304,6 +336,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             is_last && row.bottom() <= end + TINY
         });
         self.goal = match self.goal {
+            _ if !self.follows => Goal::Stay,
             Goal::End => Goal::End,
             Goal::StayOrEnd | Goal::Reveal(_) if self.is_end_visible => Goal::End,
             _ => Goal::Stay,
@@ -459,9 +492,13 @@ mod tests {
 
     impl List {
         fn new(heights: &[f32]) -> Self {
+            Self::with(Scroll::new((TOP, BOTTOM), 500.0), heights)
+        }
+
+        fn with(scroll: Scroll<u32>, heights: &[f32]) -> Self {
             let mut list = Self {
                 rows: Vec::new(),
-                scroll: Scroll::new((TOP, BOTTOM), 500.0),
+                scroll,
             };
             list.scroll.resize(500.0, HEIGHT);
             let rows: Vec<(u32, f32)> = (1..).zip(heights.iter().copied()).collect();
@@ -533,6 +570,57 @@ mod tests {
         list.replace(last..last + 1, &[(19, 90.0)]);
         list.lay_out();
         assert_eq!(list.top(19), Some(HEIGHT - BOTTOM - 90.0));
+    }
+
+    #[test]
+    fn a_panel_starts_at_its_top_and_shows_what_is_new_there() {
+        let scroll = Scroll::from_start((TOP, BOTTOM), 500.0);
+        let mut list = List::with(scroll, &[40.0; 30]);
+        assert_eq!(list.top(1), Some(TOP));
+        list.replace(0..0, &[(100, 40.0)]);
+        list.lay_out();
+        assert_eq!(list.top(100), Some(TOP));
+
+        // Whoever has gone on reads in peace, also at the end.
+        list.scroll.scroll_by(60.0);
+        list.lay_out();
+        let before = list.top(3);
+        list.replace(0..0, &[(101, 40.0)]);
+        list.lay_out();
+        assert_eq!(list.top(3), before);
+        list.scroll.go_to_end();
+        list.lay_out();
+        let before = list.top(30);
+        assert!(before.is_some());
+        let end = list.rows.len();
+        list.replace(end..end, &[(102, 40.0)]);
+        list.lay_out();
+        assert_eq!(list.top(30), before);
+    }
+
+    #[test]
+    fn rows_that_were_missing_are_where_their_places_were() {
+        let scroll = Scroll::from_start((TOP, BOTTOM), 500.0);
+        let mut list = List::with(scroll, &[40.0; 60]);
+        list.scroll.scroll_by(900.0);
+        list.lay_out();
+        let (first, top) = (list.scroll.placed()[0].index, list.scroll.placed()[0].top);
+        let new: Vec<(u32, f32)> = (1000..1060).map(|key| (key, 40.0)).collect();
+        list.replace(0..60, &new);
+        assert_eq!(list.scroll.placed()[0].index, first);
+        list.lay_out();
+        assert_eq!(
+            (list.scroll.placed()[0].index, list.scroll.placed()[0].top),
+            (first, top)
+        );
+
+        // Whoever has gone to the end is still there, also if the new ones are higher.
+        list.scroll.go_to_end();
+        list.lay_out();
+        let new: Vec<(u32, f32)> = (2000..2060).map(|key| (key, 55.0)).collect();
+        list.replace(0..60, &new);
+        list.lay_out();
+        assert_eq!(list.top(2059), Some(HEIGHT - BOTTOM - 55.0));
     }
 
     #[test]

@@ -1,18 +1,24 @@
 //! Hands and eyes for the desktop app.
 
 use std::{
+    cell::Cell,
     env,
     ffi::OsStr,
     panic,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 use ahp_types::state::{ChatState, ToolCallState, TurnState};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::px;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
-    Focusable as _, Pixels, PlatformInput, Point, Window, test::TestWindowExt as _,
+    Focusable as _, Pixels, PlatformInput, Point, Window,
+    component::WindowExt as _,
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use kedge_desktop::{
     program,
@@ -35,6 +41,10 @@ use crate::{
 
 /// In the environment of a process that plays a part.
 pub const PART: &str = "KEDGE_TEST_PART";
+
+/// The same for how large everything is on its screen. 1.5 stands for 150 %. All tests also run with
+/// another scale.
+pub const SCALE: &str = "KEDGE_SCALE";
 
 /// Nothing takes this long, unless something is broken or the computer is very busy.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -81,6 +91,14 @@ pub fn run_all(tests: &[&[Test]], on_request: &[Test]) {
 /// Another process that uses the app.
 pub struct Part(Child);
 
+/// The folder for pictures, if somebody wants to have some. They must never get into the repository,
+/// so a path that isn't complete starts in the folder for temporary files, and nothing at all is no
+/// path.
+pub fn pictures() -> Option<PathBuf> {
+    let folder = env::var_os("KEDGE_PICTURES").filter(|folder| !folder.is_empty())?;
+    Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder))
+}
+
 impl Part {
     pub fn start(rig: &Rig, name: &str) -> Self {
         Self::start_with(rig, name, &[])
@@ -92,6 +110,12 @@ impl Part {
         // The rig has one. If the app was faster and started another one, no test could end that.
         command.env("KEDGE_HOST", "nothing");
         command.envs(variables.iter().copied());
+        // On Windows, the window comes to such a screen later, see `Driver::find_screen`.
+        let given = variables.iter().find(|(name, _)| *name == SCALE);
+        let scale = given.map(|(_, scale)| (*scale).to_owned());
+        if let Some(scale) = scale.or_else(|| env::var_os(SCALE)) {
+            command.env("GPUI_X11_SCALE_FACTOR", scale);
+        }
         Self(command.spawn().unwrap())
     }
 
@@ -113,8 +137,13 @@ impl Part {
         assert!(end.success(), "a part of the test has failed: {end}");
     }
 
+    #[cfg(not(target_os = "macos"))]
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+
     /// Whether it has gone well, once it has come to its end.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     pub fn end(&mut self) -> Option<bool> {
         let end = self.0.try_wait().unwrap();
         end.map(|end| end.success())
@@ -155,9 +184,16 @@ fn play_with(
     let place = Place::from_env().unwrap();
     program::start_log(&place.logs());
     let log = place.logs().join("desktop.log");
+    let log = move || std::fs::read_to_string(&log).unwrap_or_default();
+    let all_of_it = log.clone();
     panic::set_hook(Box::new(move |problem| {
         eprintln!("{problem}\n----- the end of the app's log -----");
-        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let log = log();
+        // Next to the pictures, there's all of it.
+        if let Some(folder) = pictures() {
+            let part = env::var(PART).unwrap_or_default().replace('/', "-");
+            let _ = std::fs::write(folder.join(format!("{part}.log")), &log);
+        }
         let lines: Vec<&str> = log.lines().collect();
         for line in &lines[lines.len().saturating_sub(30)..] {
             eprintln!("{line}");
@@ -173,6 +209,8 @@ fn play_with(
         host: Some(host),
         is_test: true,
     };
+    let may_end = Rc::new(Cell::new(false));
+    let driver_may = may_end.clone();
     let end = app::run(start, |running, cx| {
         cx.spawn(async move |cx| {
             let mut driver = Driver {
@@ -180,14 +218,22 @@ fn play_with(
                 running,
                 cx: cx.clone(),
                 patience: PATIENCE,
+                may_end: driver_may,
             };
             driver.window(activate);
+            driver.find_screen().await;
             part(&mut driver).await;
+            // There's nothing where an icon should be, and nobody else would notice.
+            let log = all_of_it();
+            let blank = log.lines().find(|line| line.contains("renders blank"));
+            assert_eq!(blank, None);
+            driver.may_end.set(true);
             driver.press("ctrl-q");
         })
         .detach();
     });
     end.unwrap();
+    assert!(may_end.get(), "the app has ended before its part was over");
 }
 
 /// With `KEDGE_TEST_TRACE`, a test says what it's doing.
@@ -211,6 +257,8 @@ pub struct Driver {
     running: Running,
     cx: AsyncApp,
     pub patience: Duration,
+    /// Otherwise, it's a failure if the app ends.
+    pub may_end: Rc<Cell<bool>>,
 }
 
 impl Driver {
@@ -220,7 +268,43 @@ impl Driver {
         done.expect("the window is open")
     }
 
-    #[cfg(target_os = "linux")]
+    /// Goes to a screen with the scale that this part should have.
+    async fn find_screen(&mut self) {
+        let scale = env::var(SCALE).ok().filter(|_| !cfg!(target_os = "macos"));
+        let Some(scale) = scale.map(|scale| scale.parse::<f32>().unwrap()) else {
+            return;
+        };
+        #[cfg(windows)]
+        self.window(|window, _| desktop::set_scale(window, scale));
+        while self.window(|window, _| window.scale_factor()) != scale {
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Fails if something is cut off at the sides of the window. If it's too long, people can scroll.
+    #[cfg(not(target_os = "macos"))]
+    pub fn assert_not_cut(&mut self, id: impl Into<ElementId>) {
+        let id = id.into();
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let (place, all) = (window.find(id.clone()).bounds(), window.viewport_size());
+            let is_whole = place.left() >= px(0.0) && place.right() <= all.width;
+            assert!(is_whole, "{id} is at {place:?} in a window with {all:?}");
+        });
+    }
+
+    /// Fails if somebody would have to scroll to see it.
+    #[cfg(not(target_os = "macos"))]
+    pub fn assert_visible(&mut self, id: impl Into<ElementId>) {
+        let id = id.into();
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let is_visible = window.find(id.clone()).visible();
+            assert!(is_visible, "{id} isn't on the screen");
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn is_open(&mut self) -> bool {
         let window = self.running.window;
         window.update(&mut self.cx, |_, _, _| ()).is_ok()
@@ -381,6 +465,18 @@ impl Driver {
         self.window(|window, cx| window.press(keys, cx));
     }
 
+    /// Holds them down for so long that Windows repeats them five times.
+    pub fn hold(&mut self, keys: &str) {
+        let keys = &on_this_system(keys);
+        self.window(|window, cx| {
+            window.key_down(keys, false, cx);
+            for _ in 0..5 {
+                window.key_down(keys, true, cx);
+            }
+            window.key_up(keys, cx);
+        });
+    }
+
     /// All at once, as if it came from an input method.
     pub fn write(&mut self, text: &str) {
         self.window(|window, cx| window.input(text, cx));
@@ -441,6 +537,48 @@ impl Driver {
         });
     }
 
+    /// The same by what it's called for people who can't see it.
+    pub fn click_label(&mut self, label: &str) {
+        // Nobody can click on something before it's there. What has just been drawn for the first
+        // time only starts to listen after that.
+        self.window(Window::render_frame);
+        self.window(|window, cx| {
+            let place = window.find_by_label(label).bounds().center();
+            window.drag(place, place, cx);
+        });
+    }
+
+    /// Waits until the window asks something, or until it doesn't any more.
+    pub async fn until_dialog(&mut self, is_there: bool) {
+        let start = Instant::now();
+        while self.window(|window, cx| window.has_active_dialog(cx)) != is_there {
+            assert!(start.elapsed() < self.patience, "dialog: not {is_there}");
+            self.wait(Duration::from_millis(5)).await;
+        }
+        // It moves for a moment.
+        self.wait(Duration::from_millis(300)).await;
+    }
+
+    /// Waits until this is in the field with this label.
+    pub async fn until_field(&mut self, label: &str, text: &str) {
+        let start = Instant::now();
+        loop {
+            let found = self.window(|window, cx| {
+                window.render_frame(cx);
+                let field = window.find_by_label(label);
+                field.value().map(str::to_owned)
+            });
+            if found.as_deref() == Some(text) {
+                return;
+            }
+            assert!(
+                start.elapsed() < self.patience,
+                "{label} has {found:?} instead of {text:?}"
+            );
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Comes with files from somewhere else, and lets go of them at this place.
     pub fn drop_files(&mut self, files: &[PathBuf], place: impl FnOnce(&Window) -> Point<Pixels>) {
         trace("drops files");
@@ -475,7 +613,7 @@ impl Driver {
 
     /// For people who want to see what a test sees.
     pub fn picture(&mut self, name: &str) {
-        let Some(folder) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) else {
+        let Some(folder) = pictures() else {
             return;
         };
         let part = env::var(PART).unwrap().replace(['/', ':'], "-");

@@ -273,6 +273,7 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
             cache_minutes: None,
             cache_minutes_from_start: None,
             cache_renews: false,
+            new_effort_price: None,
         },
         endpoint: Endpoint::new(api, "http://localhost", [], vec![]).unwrap(),
         adaptive_thinking: true,

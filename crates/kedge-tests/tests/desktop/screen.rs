@@ -17,7 +17,6 @@
 use std::{
     cell::Cell,
     env,
-    path::PathBuf,
     process::Command,
     rc::Rc,
     time::{Duration, Instant},
@@ -33,7 +32,7 @@ use serde_json::json;
 
 use crate::{
     desktop,
-    driver::{Driver, Part, play_on_screen},
+    driver::{Driver, Part, pictures, play_on_screen},
     marker::{CELL, HEIGHT, Marker},
     speed::{COUNT, write_sessions},
     tests::is_called,
@@ -170,7 +169,7 @@ pub fn play() {
 
         if let Some(watch) = env::var_os("KEDGE_WATCH") {
             let window = app.window(|window, _| desktop::handle(window) as isize);
-            let out = env::var_os("KEDGE_PICTURES").map_or_else(env::temp_dir, PathBuf::from);
+            let out = pictures().unwrap_or_else(env::temp_dir);
             let mut watch = Command::new(watch)
                 .args(["watch", "--label", "Kedge", "--target"])
                 .arg(format!("{window},{}", std::process::id()))

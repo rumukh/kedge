@@ -42,23 +42,15 @@ impl Privileges {
         extensions::other_reasons(asked, &self.0).join("\n")
     }
 
-    /// What the author has chosen in there, such as names, which could look like others.
+    /// What the author has chosen in there, such as names, which could look like others. The host
+    /// has already looked for that in the code.
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         let titles = self.0.wants.iter().map(|want| &want.title);
         titles.chain(&self.0.changes).map(String::as_str)
     }
 
-    /// The code of this version, as far as it's known: what's new in it, and the lines around that.
-    pub fn code(&self) -> String {
-        let lines = self.0.diff.iter();
-        let lines = lines.flat_map(|diff| diff::lines(diff, Maker::Host));
-        // If one goes on after a lone carriage return, nobody knows what the rest is.
-        let is_gone = |line: &&str| line.starts_with('-') && !line.trim_end().contains('\r');
-        let lines = lines.filter(|line| !is_gone(line));
-        lines.collect::<Vec<_>>().join("\n")
-    }
-
-    /// `shows_code` says whether the user wants to see what's different in its code.
+    /// What it could do comes first. Everything after that only says why. `shows_code` says whether
+    /// the user wants to see what's different in its code.
     pub(super) fn show(&self, status: Status, shows_code: bool, body: &mut Body) {
         let own = Section::Privileges;
         let question = &self.0;
@@ -67,16 +59,15 @@ impl Privileges {
             let text = sentence::with_clear_quotes(&safe::ends(text, LONGEST_REASON));
             Rich::sentence(&safe::code_line(&text))
         };
-        // Who says it, for the first one.
-        let mut author = "Its author says: ";
-        let mut quote = |words: &str| {
+        let quote = |who: &str, words: &str| {
             let words = sentence::quote(&safe::ends(words, LONGEST_REASON));
-            (!words.is_empty()).then(|| {
-                let who = std::mem::take(&mut author);
-                Detail::Quote(Rich::title(&format!("{who}“{words}”")))
-            })
+            (!words.is_empty()).then(|| Detail::Quote(Rich::title(&format!("{who}“{words}”"))))
         };
-        if let Some(quote) = quote(&question.description) {
+        let means = question.means.iter().filter(|text| !text.trim().is_empty());
+        for sentence in means {
+            body.add(own, Detail::Means(text(sentence)));
+        }
+        if let Some(quote) = quote("Its author says: ", &question.description) {
             body.add(own, quote);
         }
         let caption = match status {
@@ -92,7 +83,7 @@ impl Privileges {
         body.add(own, Detail::Caption(Rich::title(caption)));
         for Privilege { kind, title, why } in &question.wants {
             body.add(own, Detail::Want(*kind, text(title)));
-            if let Some(quote) = quote(why) {
+            if let Some(quote) = quote("", why) {
                 body.add(own, quote);
             }
         }
@@ -103,29 +94,12 @@ impl Privileges {
         for change in &question.changes {
             body.add(own, Detail::Change(text(change)));
         }
-        match &question.diff {
-            Some(diff) if !diff.is_empty() => show_code(diff, status, shows_code, body),
-            None if !question.changes.is_empty() => {
-                body.add(own, Detail::Means(text(CODE_IS_TOO_LONG)))
-            }
-            _ => {}
+        // It's missing if it's too long to read here.
+        if let Some(diff) = question.diff.as_ref().filter(|diff| !diff.is_empty()) {
+            show_code(diff, status, shows_code, body);
         }
-        let means = question.means.iter().filter(|text| !text.trim().is_empty());
-        for sentence in means {
-            body.add(own, Detail::Means(text(sentence)));
-        }
-        let version = format!(
-            "This is version {} ({}).",
-            question.version,
-            safe::title(&question.fingerprint)
-        );
-        body.add(own, Detail::Note(Rich::title(&version)));
     }
 }
-
-/// The host leaves it out then.
-const CODE_IS_TOO_LONG: &str = "What's different in its code is too long to show it here, and \
-                                Kedge hasn't checked it for characters that hide something.";
 
 /// Most people can't read code, so only those who want to see it do.
 fn show_code(diff: &str, status: Status, is_open: bool, body: &mut Body) {

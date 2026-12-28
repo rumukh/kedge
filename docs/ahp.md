@@ -62,13 +62,15 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 | `x-kedge-panel:/{extension}/{panel}/{session}`, `x-kedge/panelChanged` | A panel for a session, as a tree of building blocks. It's only drawn while a client has subscribed to it. After each change, the whole tree comes again |
 | `x-kedge/showRows` | Which rows of a list the user can see. Without this, a list has its first 100 |
 | `x-kedge/panelEvent` | A click, a changed field, something that was sent, or the wish to see what's new. Whatever has changed in the panel arrives before the answer |
-| `x-kedge/runCommand`, `x-kedge/render` | A command of an extension, and a block of code that one can draw |
+| `x-kedge/runCommand`, `x-kedge/render` | A command of an extension, and a block of code that one can draw. Without a tree in the answer, the code stays as it is |
 | `x-kedge/publishExtension`, `x-kedge/changeExtension`, `x-kedge/setSecret` | What `kedge extension` does: adding a version, going back, switching on and off, removing, and entering a secret |
 | `x-kedge/extensionVersions`, `x-kedge/extensionSource`, `x-kedge/extensionLog` | Everything about one of them |
 
 - **Requests that change something have an ID** and happen once, also if a client repeats them after a lost connection. That ends with the host: if it was restarted in the meantime, nobody knows, and the client has to say so instead of asking again.
 - **A question about privileges is a tool call like any other** that waits for approval. `question` in its details has each privilege with the author's reason, and what they add up to. For a new version of an extension, it also says what's different, with a diff of the code. Clients that don't know it show the same as text. Names that the author has chosen are between backticks there, because a folder could be called like a sentence of Kedge.
 - **Something needs a yes first?** Then the answer to `x-kedge/panelEvent` and `x-kedge/runCommand` is an error, and its `data` has the question and the version that asks it. Once the user has said yes, the client sends the same again with a new ID and that in `confirmed`. If there's another version or another question by then, the user is asked once more.
+- **What the user decides is about what they've seen.** `seen` in `x-kedge/changeExtension` is the version that counted then, and `server` in `x-kedge/setSecret` is the only one that gets the secret. If one of them is different by now, nothing happens, and the answer says so.
+- **What a tool has for the user** is `view` in the details of its call, next to the names of the extension and the tool. It's a tree of the same building blocks as a panel, but nothing in it can be clicked except for links. A large one has to be read like all large contents. Clients that don't know it show the text for the agent.
 - **A device that may only watch** gets the list, but no panels and no blocks of code that an extension draws. For those, the host would have to run its code.
 - **A prompt from an extension** has the origin `tool`, and its details say which one it was. Notes of extensions for the agent and news about extensions are system notifications of their own kinds.
 

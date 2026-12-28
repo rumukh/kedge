@@ -14,13 +14,13 @@ use ahp_types::{
         SessionState, SessionStatus, SessionSummary,
     },
 };
-use kedge_core::agent::Status;
+use kedge_core::{agent::Status, id::SessionId};
 use kedge_import::{COPILOT, Client, Found, Project, Source};
 use kedge_link::{
     extension::{self, ImportClient, ImportExtra, SessionExtra},
     files,
 };
-use kedge_store::{Listed, SessionInfo};
+use kedge_store::{Listed, SessionInfo, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -239,6 +239,13 @@ fn client(client: Client) -> ImportClient {
         Client::Cli => ImportClient::Cli,
         Client::Other => ImportClient::Other,
     }
+}
+
+/// The one of a session that isn't open. Asks the disk.
+pub fn of_closed(store: &Store, session: SessionId) -> Option<SessionSummary> {
+    let info = store.read(session).and_then(|reader| reader.info()).ok()?;
+    let source = Source::of(&info);
+    Some(summary(&info, &Marks::of(&info), source.as_ref(), None))
 }
 
 pub fn listed(listed: &Listed) -> SessionSummary {

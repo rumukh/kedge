@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ahp_types::{
@@ -20,6 +20,7 @@ use ahp_types::{
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
+use kedge_panels::area::Tabs;
 use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
@@ -54,6 +55,7 @@ const MOST_PLACES: usize = 300;
 pub struct State {
     pub window: Option<Place>,
     pub list: List,
+    pub panels: Panels,
     /// The session that was on the screen, and its chat.
     pub shown: Option<(SessionKey, Uri)>,
     /// It was the page for a new session. So maybe it's nowhere else but in its draft.
@@ -94,6 +96,25 @@ impl Default for List {
             width: 280.0,
             by: By::default(),
             closed: Vec::new(),
+        }
+    }
+}
+
+/// The place for panels of extensions, next to the session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Panels {
+    pub is_open: bool,
+    pub width: f32,
+    pub tabs: Tabs,
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            width: 380.0,
+            tabs: Tabs::default(),
         }
     }
 }
@@ -154,6 +175,10 @@ pub struct Saved {
     /// All prompts on their way to the host, in this order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<OnItsWay>,
+    /// Those of the sent prompts in the draft that are commands of extensions. Nobody knows whether
+    /// they have run, so they don't go out again by themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<PromptId>,
     /// The session doesn't exist before its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Start>,
@@ -225,6 +250,40 @@ pub struct Loaded {
     pub state: State,
     /// Without the content of their images, see [`load_images`].
     pub drafts: Vec<Saved>,
+    /// How often the app has ended lately without a reason, soon after its start.
+    pub crashes: usize,
+}
+
+/// When the app was started, in milliseconds since 1970, as long as nobody knows whether that went
+/// well.
+const STARTS: &str = "starts.json";
+
+/// Starts from longer ago have nothing to do with this one.
+const FORGET_STARTS: Duration = Duration::from_secs(600);
+
+/// Notes down that the app starts, and returns how many of the last starts have ended badly. This
+/// doesn't wait for the [`Store`], because the next crash may come at once.
+fn note_start(folder: &Path) -> usize {
+    let path = folder.join(STARTS);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_millis() as u64;
+    let mut starts: Vec<u64> = read(&path).unwrap_or_default();
+    let oldest = now.saturating_sub(FORGET_STARTS.as_millis() as u64);
+    starts.retain(|start| (oldest..=now).contains(start));
+    let crashes = starts.len();
+    starts.push(now);
+    let json = serde_json::to_vec(&starts).unwrap_or_default();
+    // Nobody has made the folder before the first start.
+    let written = fs::create_dir_all(folder).and_then(|()| fs::write(&path, json));
+    if let Err(error) = written {
+        tracing::warn!("can't write {}: {error}", path.display());
+    }
+    crashes
+}
+
+/// The app works, or it ends as it should.
+pub fn started_well(folder: &Path) {
+    let _ = fs::remove_file(folder.join(STARTS));
 }
 
 /// Reads everything. Blocks.
@@ -248,6 +307,7 @@ pub fn load(folder: &Path) -> Loaded {
         settings: read(&folder.join(SETTINGS)).unwrap_or_default(),
         state: read(&folder.join(STATE)).unwrap_or_default(),
         drafts,
+        crashes: note_start(folder),
     }
 }
 
@@ -551,6 +611,7 @@ mod tests {
             draft: Draft::from(prompt.into()),
             later: Vec::new(),
             outbox: Vec::new(),
+            orders: Vec::new(),
             start: None,
         }
     }
@@ -564,6 +625,22 @@ mod tests {
             name: None,
             content: Some(Bytes::from_static(b"png")),
         })
+    }
+
+    #[test]
+    fn starts_that_end_badly_are_counted() {
+        let folder = tempfile::tempdir().unwrap();
+        // Before the first start, there's nothing at all.
+        let folder = folder.path().join("desktop");
+        let start = || load(&folder).crashes;
+        assert_eq!([start(), start(), start()], [0, 1, 2]);
+        started_well(&folder);
+        assert_eq!([start(), start()], [0, 1]);
+        // Longer ago, or before somebody has changed the clock.
+        fs::write(folder.join(STARTS), format!("[1, {}]", u64::MAX)).unwrap();
+        assert_eq!([start(), start()], [0, 1]);
+        fs::write(folder.join(STARTS), "?").unwrap();
+        assert_eq!(start(), 0);
     }
 
     #[test]
