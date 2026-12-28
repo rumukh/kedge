@@ -1400,19 +1400,64 @@ export default extension({
     assert!(extensions.render("csv", "", place).await.is_none());
     assert!(extensions.render("rust", "fn", place).await.is_none());
 
-    let show = json!({ "extension": "more", "theme": "night" });
+    let show = json!({ "extension": "more", "panel": "main", "theme": "night" });
     session.ok("kedge.show", show).await;
+    let panel = Suggestion::Panel {
+        extension: "more".into(),
+        panel: "main".into(),
+    };
     let theme = Suggestion::Theme {
         extension: "more".into(),
         theme: "night".into(),
     };
-    assert_eq!(*world.host.suggestions.lock().unwrap(), [theme]);
-    let show = json!({ "extension": "more", "panel": "no" });
+    assert_eq!(*world.host.suggestions.lock().unwrap(), [panel, theme]);
+    let show = json!({ "extension": "more", "panel": "no", "theme": "night" });
     let problem = session.err("kedge.show", show).await;
     assert!(
         problem.contains("Its panels: main. Its themes: night."),
         "{problem}"
     );
+}
+
+/// Or it would tell the user about a key that does something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_hears_if_a_key_has_no_effect() {
+    let world = World::new();
+    let session = world.session();
+    let source = |name: &str| {
+        let source = r#"
+import { extension, text } from "kedge";
+export default extension({
+  name: "NAME",
+  description: "Keys.",
+  sharedState: {},
+  commands: {
+    go: { title: "Go", key: "ctrl-shift-g", run() {} },
+    start: { title: "Start", key: "ctrl-n", run() {} },
+  },
+  panels: { main: { title: "Main", key: "shift-ctrl-g", view: () => text("Here") } },
+});
+"#;
+        source.replace("NAME", name)
+    };
+    let publish = async |name: &str| {
+        session.file(&format!("{name}.ts"), &source(name));
+        let path = json!({ "path": format!("{name}.ts") });
+        session.ok("kedge.publish", path).await
+    };
+    let first = publish("first").await;
+    for expected in [
+        "`ctrl-n` does something else in Kedge's window, so the command `start` doesn't get it.",
+        "Only one of these gets the key `shift-ctrl-g`: the command `go` or the panel `main`.",
+        "The user can run the command /first.go (Go), also with `ctrl-shift-g`.",
+        "The user can open the panel main, also with `shift-ctrl-g`.",
+        "F9 shows or hides the panels",
+    ] {
+        assert!(first.contains(expected), "{expected}\n---\n{first}");
+    }
+    let second = publish("second").await;
+    let expected = "gets the key `ctrl-shift-g`: the extension first or the command `go`.";
+    assert!(second.contains(expected), "{second}");
 }
 
 /// The agent can repair that. But the tool has done its work, so the call hasn't failed.
@@ -1662,13 +1707,23 @@ export default extension({
 "#;
     world.publish(beat).await;
     session.show("beat.main");
-    let count = || fs::read_dir(session.place.folder.join("beats")).map_or(0, Iterator::count);
+    // While a file is written, it has another name.
+    let is_done = |entry: &fs::DirEntry| {
+        let name = entry.file_name();
+        name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
+    };
+    let count = || {
+        let files = fs::read_dir(session.place.folder.join("beats"));
+        files.map_or(0, |files| files.flatten().filter(is_done).count())
+    };
     while count() < 2 {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     world.extensions.remove("beat").await.unwrap();
-    let before = count();
     session.sees("beat.main", "no extension called beat").await;
+    // The last one can still be on its way to the disk.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = count();
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert_eq!(count(), before);
 }

@@ -242,6 +242,11 @@ declare module "kedge" {
   export interface Panel<Context> {
     title: string;
     /**
+     * Shows the panel and goes there, and hides it the next time. Write it as for a command. The
+     * user can also open it without one.
+     */
+    key?: string;
+    /**
      * Says what the user sees. It runs again after every change of the state, so it only looks at
      * the state and never changes it. Handlers in it, such as `onClick`, do that.
      */
@@ -379,6 +384,7 @@ declare module "kedge" {
     | { kind: "circle"; x: number; y: number; radius: number }
     | { kind: "line"; points: readonly (readonly [x: number, y: number])[]; closed?: boolean }
     | {
+        /** A letter is about `size * 0.55` wide. Leave out labels that would touch each other. */
         kind: "text";
         x: number;
         /** The line on which the letters stand. */

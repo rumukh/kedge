@@ -22,7 +22,7 @@ use ahp_types::{actions::StateAction, common::Uri};
 pub use kedge_extension_messages::{
     Author, Changed, CommandSpec, Confirmation, Event, HookName, Listed, ListedStatus,
     ListedVersion, Manifest, PanelSpec, PanelState, Privilege, PrivilegeKind, Question, Setback,
-    Theme, ToolSpec, is_name, other_reasons, parts, quoted,
+    Theme, ToolSpec, is_name, keys, other_reasons, parts, quoted,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};

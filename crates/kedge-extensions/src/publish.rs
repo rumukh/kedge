@@ -14,7 +14,7 @@ use std::{
 use kedge_core::id::SessionId;
 use kedge_extension_messages::{
     Author, Build, Built, Failure, FailureKind, Manifest, Order, Problem, Question, Reply, Saved,
-    Session, parts, parts::Part,
+    Session, keys, parts, parts::Part,
 };
 use kedge_store::extensions::{Code, NewVersion, SavedState};
 use serde_json::value::RawValue;
@@ -26,7 +26,7 @@ use crate::{
     owner::Owner,
     positions::Positions,
     process::Patience,
-    runner::TO_LOAD,
+    runner::{TO_LOAD, Version},
 };
 
 const LARGEST_SOURCE: usize = 500_000;
@@ -348,6 +348,7 @@ impl Inner {
                 ));
             }
         }
+        warnings.extend(keys_without_effect(manifest, &self.live()));
         if manifest.tests == 0 {
             warnings.push("It has no tests, so nobody knows yet whether it works.".into());
         }
@@ -425,6 +426,32 @@ impl Inner {
             }
         }
     }
+}
+
+/// Keys that something else has already. The author would tell the user about them for nothing.
+fn keys_without_effect(manifest: &Manifest, live: &[Arc<Version>]) -> Vec<String> {
+    let others = live.iter().filter(|other| *other.name != *manifest.name);
+    let others = others.flat_map(|other| {
+        let keys = other.manifest.keys();
+        keys.map(|(_, key)| (keys::ordered(key), format!("the extension {}", other.name)))
+    });
+    let mut known: BTreeMap<String, String> = others.collect();
+    let mut notes = Vec::new();
+    for (what, key) in manifest.keys() {
+        let ordered = keys::ordered(key);
+        if keys::is_taken(key) {
+            notes.push(format!(
+                "`{key}` does something else in Kedge's window, so {what} doesn't get it. Choose \
+                 another key."
+            ));
+        } else if let Some(other) = known.get(&ordered) {
+            notes.push(format!(
+                "Only one of these gets the key `{key}`: {other} or {what}. Choose another one."
+            ));
+        }
+        known.insert(ordered, what);
+    }
+    notes
 }
 
 fn cannot_start(problem: String) -> Failure {

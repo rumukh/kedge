@@ -355,6 +355,17 @@ async fn until_note(app: &mut Driver) {
     app.wait(Duration::from_millis(400)).await;
 }
 
+/// Waits until the keys go to the panel.
+async fn until_in_panel(app: &mut Driver) {
+    let area = app.frame_now(|frame, _| frame.area().clone());
+    let start = Instant::now();
+    while !app.window(|window, cx| area.read(cx).has_focus(window, cx)) {
+        assert!(start.elapsed() < app.patience, "the panel has no focus");
+        app.wait(Duration::from_millis(5)).await;
+    }
+    assert!(app.is_there("panel-menu"));
+}
+
 async fn commands(app: &mut Driver) {
     start(app).await;
     let script = [publish("kitchen.ts"), say("There it is.")];
@@ -390,6 +401,20 @@ async fn commands(app: &mut Driver) {
     app.press("ctrl-shift-b");
     app.until_it("a cup by key", |frame, cx| says(frame, cx, "6 cups"))
         .await;
+
+    // The key of the panel goes there and hides it, as the one for all panels does.
+    for key in ["ctrl-shift-y", "f9"] {
+        app.press(key);
+        until_in_panel(app).await;
+        app.press(key);
+        app.until_editor().await;
+        assert!(!app.is_there("panel-menu"), "{key}");
+    }
+    app.press("ctrl-shift-y");
+    until_in_panel(app).await;
+    app.press("escape");
+    app.until_editor().await;
+    assert!(app.is_there("panel-menu"));
 
     // From the list, with a question.
     app.press("f1");

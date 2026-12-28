@@ -153,7 +153,7 @@ static OWN_TOOLS: LazyLock<Vec<(Own, ExtensionTool)>> = LazyLock::new(|| {
             Own::Show,
             "show",
             true,
-            "Opens a panel for the user, or switches to a theme. They can undo that.",
+            "Opens a panel for the user, switches to a theme, or both. They can undo that.",
             json!([
                 extension,
                 { "name": "panel", "type": "string", "optional": true },
@@ -455,7 +455,19 @@ impl Ext {
                     },
                     Own::Source => allowed(&format!("Get the source of {extension}"), true),
                     Own::Status => allowed(&format!("Look at the state of {extension}"), true),
-                    Own::Show => allowed(&format!("Show something of {extension}"), true),
+                    Own::Show => {
+                        let named = |kind: &str| match text(&input, kind) {
+                            "" => None,
+                            name => Some(format!("the {kind} {name}")),
+                        };
+                        let named: Vec<_> =
+                            ["panel", "theme"].into_iter().flat_map(named).collect();
+                        let what = match named.is_empty() {
+                            true => "something".to_owned(),
+                            false => named.join(" and "),
+                        };
+                        allowed(&format!("Show {what} of {extension}"), true)
+                    }
                     Own::GoBack => {
                         inner.current(extension)?;
                         let to = match version(&input) {
@@ -818,23 +830,31 @@ impl Ext {
                 let _ = write!(text, "\n- {}", in_short(name, tool));
             }
         }
+        let with = |key: &Option<String>| {
+            let key = key.as_ref();
+            key.map_or(String::new(), |key| format!(", also with `{key}`"))
+        };
         for command in &manifest.commands {
             let _ = write!(
                 text,
-                "\n\nThe user can run the command /{name}.{} ({}).",
-                command.name, command.title
+                "\n\nThe user can run the command /{name}.{} ({}){}.",
+                command.name,
+                command.title,
+                with(&command.key)
             );
         }
         for (panel, content) in panels {
             let mut specs = manifest.panels.iter();
-            let loads = specs.any(|spec| spec.name == *panel && spec.refresh.is_some());
-            let when = match loads {
+            let spec = specs.find(|spec| spec.name == *panel);
+            let when = match spec.is_some_and(|spec| spec.refresh.is_some()) {
                 true => "before it has loaded its data, which it does as soon as it opens",
                 false => "at the beginning",
             };
             let _ = write!(
                 text,
-                "\n\nThe panel {panel} {when}, with IDs in parentheses:\n{content}"
+                "\n\nThe user can open the panel {panel}{}. That's how it looks {when}, with IDs \
+                 in parentheses:\n{content}",
+                with(&spec.and_then(|spec| spec.key.clone()))
             );
         }
         for theme in &manifest.themes {
@@ -842,6 +862,12 @@ impl Ext {
                 text,
                 "\n\nThe user can choose the theme {}. kedge.show switches to it.",
                 theme.name
+            );
+        }
+        if !manifest.commands.is_empty() || !panels.is_empty() || !manifest.themes.is_empty() {
+            text.push_str(
+                "\n\nIn Kedge's window, F1 lists all commands, panels and themes, and F9 shows or \
+                 hides the panels.",
             );
         }
         text
@@ -942,34 +968,35 @@ impl Ext {
 
     fn show(&self, name: &str, input: &Value, session: SessionId) -> Result<String, String> {
         let version = self.inner().current(name)?;
-        let extension = name.to_owned();
         let manifest = &version.manifest;
-        let suggestion = match (text(input, "panel"), text(input, "theme")) {
-            (panel, "") if manifest.panels.iter().any(|it| it.name == panel) => Suggestion::Panel {
-                extension,
-                panel: panel.to_owned(),
-            },
-            ("", theme) if manifest.themes.iter().any(|it| it.name == theme) => Suggestion::Theme {
-                extension,
-                theme: theme.to_owned(),
-            },
-            _ => {
-                let names = |names: Vec<&String>| match names.is_empty() {
-                    true => "none".to_owned(),
-                    false => names.into_iter().cloned().collect::<Vec<_>>().join(", "),
-                };
-                return Err(format!(
-                    "Name one `panel` or one `theme` of {name}. Its panels: {}. Its themes: {}.",
-                    names(manifest.panels.iter().map(|it| &it.name).collect()),
-                    names(manifest.themes.iter().map(|it| &it.name).collect()),
-                ));
-            }
-        };
-        self.inner().host.suggest(session, suggestion);
-        Ok("Kedge shows it to the user, if they have a window open.".into())
+        let (panel, theme) = (text(input, "panel"), text(input, "theme"));
+        let has_panel = manifest.panels.iter().any(|it| it.name == panel);
+        let has_theme = manifest.themes.iter().any(|it| it.name == theme);
+        let is_known = (panel.is_empty() || has_panel) && (theme.is_empty() || has_theme);
+        if !is_known || !(has_panel || has_theme) {
+            let names = |names: Vec<&String>| match names.is_empty() {
+                true => "none".to_owned(),
+                false => names.into_iter().cloned().collect::<Vec<_>>().join(", "),
+            };
+            return Err(format!(
+                "Name a `panel` or a `theme` of {name}, or both. Its panels: {}. Its themes: {}.",
+                names(manifest.panels.iter().map(|it| &it.name).collect()),
+                names(manifest.themes.iter().map(|it| &it.name).collect()),
+            ));
+        }
+        let host = &self.inner().host;
+        let extension = || name.to_owned();
+        if has_panel {
+            let (extension, panel) = (extension(), panel.to_owned());
+            host.suggest(session, Suggestion::Panel { extension, panel });
+        }
+        if has_theme {
+            let (extension, theme) = (extension(), theme.to_owned());
+            host.suggest(session, Suggestion::Theme { extension, theme });
+        }
+        Ok("The user sees it now, if they have a window open.".into())
     }
 }
-
 /// Puts a source where the agent can change it. If there's another file with this name, somebody may
 /// still be working on that.
 fn write_source(folder: &Path, name: &str, version: u32, source: &str) -> Result<PathBuf, String> {

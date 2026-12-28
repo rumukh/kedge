@@ -15,6 +15,7 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
+pub mod keys;
 mod listed;
 mod manifest;
 pub mod parts;

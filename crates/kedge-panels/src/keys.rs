@@ -1,10 +1,10 @@
-//! Keys for the commands of extensions.
+//! Keys for the commands and panels of extensions.
 //!
 //! An extension only suggests a key. It gets it if that types nothing, and if nobody else has it,
-//! wherever that works. A command without a key is still in the list of all commands.
+//! wherever that works. Everything is in the list of all commands, too, so nothing depends on a key.
 //!
-//! GPUI can't take a binding back. So a key stays bound once a command had it, and which command it
-//! runs is found when somebody presses it.
+//! GPUI can't take a binding back. So a key stays bound once somebody had it, and what it does is
+//! found when somebody presses it.
 
 use std::{collections::HashSet, mem::swap, rc::Rc, slice::from_ref};
 
@@ -12,14 +12,22 @@ use gpui_kit::{
     Action, App, Entity, Global, KeyBinding, KeyBindingContextPredicate, Keystroke,
     OperatingSystem, component::kbd::Kbd,
 };
-use kedge_link::extensions::CommandSpec;
 
 use crate::extensions::Extensions;
 
-/// Somebody has pressed a key that a command of an extension has, or had once.
+/// Somebody has pressed a key that an extension has, or had once.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = kedge_panels, no_json)]
 pub struct Pressed(Keystroke);
+
+/// What a key can be for, by the name of the extension and its own name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keyed<'a> {
+    /// Runs it.
+    Command(&'a str, &'a str),
+    /// Shows it and goes there, and hides it the next time.
+    Panel(&'a str, &'a str),
+}
 
 /// The keys that are bound for extensions.
 #[derive(Default)]
@@ -27,13 +35,13 @@ struct Bound(HashSet<Keystroke>);
 
 impl Global for Bound {}
 
-/// Binds the keys of all commands that don't have theirs yet, in this context.
+/// Binds all keys that extensions want and that aren't bound yet, in this context.
 pub fn bind(extensions: &Entity<Extensions>, context: &str, cx: &mut App) {
     let os = cx.platform_info().os;
-    let keys = extensions.read(cx).commands();
-    let keys: Vec<Keystroke> = keys.filter_map(|(_, it)| wish(it, os)).collect();
+    let keys = extensions.read(cx).keys();
+    let keys: Vec<Keystroke> = keys.filter_map(|(_, key)| read(key, os)).collect();
     for key in keys {
-        if cx.default_global::<Bound>().0.contains(&key) || is_taken(&key, cx) {
+        if cx.default_global::<Bound>().0.contains(&key) || is_bound(&key, cx) {
             continue;
         }
         let context = KeyBindingContextPredicate::parse(context).ok().map(Rc::new);
@@ -45,20 +53,22 @@ pub fn bind(extensions: &Entity<Extensions>, context: &str, cx: &mut App) {
     }
 }
 
-/// Whether Kedge does something with this key anywhere.
-fn is_taken(key: &Keystroke, cx: &App) -> bool {
+/// Whether somebody does something with this key anywhere.
+fn is_bound(key: &Keystroke, cx: &App) -> bool {
     let all = cx.key_bindings();
     let all = all.borrow();
     all.bindings()
         .any(|binding| binding.match_keystrokes(from_ref(key)).is_some())
 }
 
-/// The command that this key runs at the moment, and its extension.
-pub fn find<'a>(
-    extensions: &'a Extensions,
-    pressed: &Pressed,
-    cx: &App,
-) -> Option<(&'a str, &'a CommandSpec)> {
+/// Whether no extension can have this key here, because it's for something else.
+pub fn is_taken(key: &str, cx: &App) -> bool {
+    let key = read(key, cx.platform_info().os);
+    key.is_none_or(|key| is_bound(&key, cx))
+}
+
+/// What this key does at the moment.
+pub fn find<'a>(extensions: &'a Extensions, pressed: &Pressed, cx: &App) -> Option<Keyed<'a>> {
     first_with(extensions, &pressed.0, cx.platform_info().os)
 }
 
@@ -67,32 +77,23 @@ fn first_with<'a>(
     extensions: &'a Extensions,
     key: &Keystroke,
     os: OperatingSystem,
-) -> Option<(&'a str, &'a CommandSpec)> {
-    let mut commands = extensions.commands();
-    commands.find(|(_, command)| wish(command, os).as_ref() == Some(key))
+) -> Option<Keyed<'a>> {
+    let mut keys = extensions.keys();
+    let first = keys.find(|(_, wish)| read(wish, os).as_ref() == Some(key));
+    first.map(|(keyed, _)| keyed)
 }
 
-/// The key that a command really has, such as `Ctrl+Shift+T`.
-pub fn describe(
-    extensions: &Extensions,
-    extension: &str,
-    command: &CommandSpec,
-    cx: &App,
-) -> Option<String> {
+/// The key that something really has, such as `Ctrl+Shift+T`.
+pub fn describe(extensions: &Extensions, keyed: Keyed, cx: &App) -> Option<String> {
     let os = cx.platform_info().os;
-    let key = wish(command, os)?;
-    let first = first_with(extensions, &key, os);
-    let has_it = first.is_some_and(|(from, it)| from == extension && it.name == command.name);
+    let (_, wish) = extensions.keys().find(|(it, _)| *it == keyed)?;
+    let key = read(wish, os)?;
+    let has_it = first_with(extensions, &key, os) == Some(keyed);
     let is_bound = cx
         .try_global::<Bound>()
         .is_some_and(|bound| bound.0.contains(&key));
     (has_it && is_bound).then(|| Kbd::format(&key))
 }
-
-fn wish(command: &CommandSpec, os: OperatingSystem) -> Option<Keystroke> {
-    read(command.key.as_deref()?, os)
-}
-
 /// The host has already refused what types something everywhere. But not every system is the same.
 fn read(key: &str, os: OperatingSystem) -> Option<Keystroke> {
     if key.is_empty() || key.contains(char::is_whitespace) {

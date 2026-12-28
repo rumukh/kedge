@@ -192,7 +192,8 @@ impl Area {
         open.collect()
     }
 
-    fn current(&self, cx: &App) -> Option<PanelName> {
+    /// The one on top.
+    pub fn current(&self, cx: &App) -> Option<PanelName> {
         let open = self.open_panels(cx);
         let current = self.tabs.current.as_ref();
         let mut names = open.iter().map(|(name, _)| name);

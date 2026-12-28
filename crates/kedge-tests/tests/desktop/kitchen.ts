@@ -37,6 +37,7 @@ export default extension({
   panels: {
     main: {
       title: "Kitchen",
+      key: "ctrl-shift-y",
       view: ({ sharedState }) => column([text(`${sharedState.cups} cups`)]),
     },
   },

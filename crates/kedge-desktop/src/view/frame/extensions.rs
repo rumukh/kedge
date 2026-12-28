@@ -18,7 +18,7 @@ use kedge_panels::{
     area::{self, Event},
     commands::Order,
     door::Door,
-    keys::{self, Pressed},
+    keys::{self, Keyed, Pressed},
     manage,
 };
 use kedge_transcript::{link::Target, view::icon::Icon};
@@ -153,7 +153,7 @@ impl Frame {
         kedge_panels::commands::run(&door, order, window, cx);
     }
 
-    /// Somebody has pressed the key of a command.
+    /// Somebody has pressed a key of an extension.
     pub(super) fn pressed(
         &mut self,
         pressed: &Pressed,
@@ -161,9 +161,15 @@ impl Frame {
         cx: &mut Context<Self>,
     ) {
         let known = self.extending.known.read(cx);
-        let found = keys::find(known, pressed, cx);
-        match found.map(|(extension, command)| (extension.to_owned(), command.name.clone())) {
-            Some((extension, command)) => self.run_command(&extension, &command, window, cx),
+        match keys::find(known, pressed, cx) {
+            Some(Keyed::Command(extension, command)) => {
+                let (extension, command) = (extension.to_owned(), command.to_owned());
+                self.run_command(&extension, &command, window, cx);
+            }
+            Some(Keyed::Panel(extension, panel)) => {
+                let (extension, panel) = (extension.to_owned(), panel.to_owned());
+                self.toggle_panel(PanelName { extension, panel }, window, cx);
+            }
             // The extension isn't there any more, so it's a key like any other.
             None => cx.propagate(),
         }
@@ -327,6 +333,15 @@ impl Frame {
         });
     }
 
+    /// The key of a panel does the same with it as the one for all panels.
+    fn toggle_panel(&mut self, name: PanelName, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.extending.area.read(cx);
+        match area.current(cx).as_ref() == Some(&name) && area.has_focus(window, cx) {
+            true => self.toggle_panels(window, cx),
+            false => self.open_panel(name, window, cx),
+        }
+    }
+
     /// One key for all: it opens the panels, goes there, and closes them.
     pub(super) fn toggle_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let area = self.extending.area.clone();
@@ -441,5 +456,32 @@ impl Frame {
             .tooltip(tip(text, &commands::TogglePanels))
             .on_click(cx.listener(|this, _, window, cx| this.click_panels(window, cx)));
         Some(div().occlude().child(button))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use kedge_link::extensions::keys::{every, is_taken};
+    use kedge_panels::keys;
+
+    use crate::{
+        settings::Settings,
+        view::{self, look::Fonts},
+    };
+
+    /// The host tells an author if a key can't have an effect, without asking any window.
+    #[gpui_kit::test]
+    fn the_host_knows_which_keys_are_taken(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            view::init(Settings::default(), Fonts::find(), true, cx);
+            kedge_panels::area::init(cx);
+            let wrong = every().filter(|key| keys::is_taken(key, cx) != is_taken(key));
+            let wrong: Vec<String> = wrong.collect();
+            assert!(
+                wrong.is_empty(),
+                "`TAKEN` in `kedge-extension-messages` isn't right about these: {wrong:?}"
+            );
+        });
     }
 }

@@ -51,9 +51,10 @@ export function manifestOf(definition) {
       key,
       confirm,
     })),
-    panels: entries(definition.panels).map(([name, { title, refresh }]) => ({
+    panels: entries(definition.panels).map(([name, { title, key, refresh }]) => ({
       name,
       title,
+      key,
       refresh: refresh?.seconds,
     })),
     hooks: HOOKS.filter((name) => typeof definition.hooks?.[name] === "function"),

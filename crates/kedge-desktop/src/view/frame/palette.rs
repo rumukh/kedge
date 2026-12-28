@@ -1,8 +1,11 @@
 //! All commands and their keys in one list. Whoever forgets a key finds it here, and whoever
 //! doesn't like keys can do without them.
 
-use gpui_kit::{App, Context, Window, component::ActiveTheme as _};
-use kedge_panels::{Extensions, PanelName, keys};
+use gpui_kit::{App, Context, SharedString, Window, component::ActiveTheme as _};
+use kedge_panels::{
+    Extensions, PanelName,
+    keys::{self, Keyed},
+};
 use kedge_transcript::safe;
 
 use super::Frame;
@@ -69,13 +72,15 @@ impl Frame {
 /// The commands and panels of each extension.
 fn added(extensions: &Extensions, cx: &App) -> Vec<(Added, Choice)> {
     let mut all = Vec::new();
+    let key = |keyed: Keyed<'_>| {
+        let key = keys::describe(extensions, keyed, cx);
+        SharedString::from(key.unwrap_or_default())
+    };
     for (extension, command) in extensions.commands() {
         let choice = Choice {
             label: safe::line(&command.title).into(),
             detail: format!("/{extension}.{}", command.name).into(),
-            note: keys::describe(extensions, extension, command, cx)
-                .unwrap_or_default()
-                .into(),
+            note: key(Keyed::Command(extension, &command.name)),
             group: format!("The extension {extension}").into(),
             ..Choice::default()
         };
@@ -89,6 +94,7 @@ fn added(extensions: &Extensions, cx: &App) -> Vec<(Added, Choice)> {
         let title = extensions.title(&name).unwrap_or_default();
         let choice = Choice {
             label: format!("Open {title}").into(),
+            note: key(Keyed::Panel(&name.extension, &name.panel)),
             group: format!("The extension {}", name.extension).into(),
             ..Choice::default()
         };

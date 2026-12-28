@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::words::is_hidden;
+use crate::{keys::is_key, words::is_hidden};
 
 /// In characters. The user reads these.
 const LONGEST_TITLE: usize = 80;
@@ -173,6 +173,9 @@ pub struct CommandSpec {
 pub struct PanelSpec {
     pub name: String,
     pub title: String,
+    /// Shows it and goes there, and hides it the next time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// How often it gets new data, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh: Option<f64>,
@@ -267,43 +270,6 @@ fn is_folder(path: &str) -> bool {
     inside.split(['/', '\\']).all(is_name)
         && !is_hidden(path)
         && path.chars().count() <= LONGEST_FOLDER
-}
-
-/// `ctrl-shift-t`. With neither `ctrl` nor `alt`, it would be in the way when somebody types. With
-/// both, too: on many keyboards, that's the key for further characters.
-fn is_key(key: &str) -> bool {
-    const NAMED: [&str; 14] = [
-        "enter",
-        "escape",
-        "space",
-        "tab",
-        "backspace",
-        "delete",
-        "up",
-        "down",
-        "left",
-        "right",
-        "home",
-        "end",
-        "pageup",
-        "pagedown",
-    ];
-    let mut parts: Vec<&str> = key.split('-').collect();
-    let last = parts.pop().unwrap_or_default();
-    let mut chars = last.chars();
-    let is_char = matches!((chars.next(), chars.next()), (Some(char), None)
-        if !char.is_whitespace() && !char.is_uppercase());
-    let is_function = last
-        .strip_prefix('f')
-        .and_then(|number| number.parse::<u8>().ok())
-        .is_some_and(|number| (1..=24).contains(&number));
-    let has = |modifier: &str| parts.contains(&modifier);
-    let are_known = parts
-        .iter()
-        .all(|part| matches!(*part, "ctrl" | "alt" | "shift"));
-    (is_char || is_function || NAMED.contains(&last))
-        && are_known
-        && (has("ctrl") != has("alt") || is_function)
 }
 
 fn is_color(value: &Value) -> bool {
@@ -466,6 +432,16 @@ impl Manifest {
         serde_json::from_value(Value::Object(all)).unwrap_or_default()
     }
 
+    /// The keys that it wants, and for what, in words for the author.
+    pub fn keys(&self) -> impl Iterator<Item = (String, &str)> {
+        let commands = self.commands.iter();
+        let commands = commands.map(|it| (format!("the command `{}`", it.name), &it.key));
+        let panels = self.panels.iter();
+        let panels = panels.map(|it| (format!("the panel `{}`", it.name), &it.key));
+        let all = commands.chain(panels);
+        all.filter_map(|(what, key)| Some((what, key.as_deref()?)))
+    }
+
     /// What's wrong with it, in words for the author. The type checker has already found the rest.
     pub fn problems(&self) -> Vec<String> {
         let mut check = Check(Vec::new());
@@ -497,15 +473,6 @@ impl Manifest {
                 let what = format!("`confirm` of the command `{name}`");
                 check.text(&what, confirm, LONGEST_DESCRIPTION);
             }
-            let key = command.key.as_deref();
-            check.that(key.is_none_or(is_key), || {
-                format!(
-                    "`{}` can't be the key of the command `{name}`. Write it like `ctrl-shift-t`: \
-                     ctrl or alt, maybe shift, and then a key. Not ctrl with alt, because on many \
-                     keyboards that types a character.",
-                    key.unwrap_or_default()
-                )
-            });
         }
         check.names("panel", self.panels.iter().map(|it| it.name.as_str()));
         for panel in &self.panels {
@@ -517,6 +484,15 @@ impl Manifest {
                 format!(
                     "The panel `{name}` gets new data too often. At least {SHORTEST_REFRESH} \
                      seconds have to be in between."
+                )
+            });
+        }
+        for (what, key) in self.keys() {
+            check.that(is_key(key), || {
+                format!(
+                    "`{key}` can't be the key of {what}. Write it like `ctrl-shift-t`: ctrl or \
+                     alt, maybe shift, and then a key. Not ctrl with alt, because on many \
+                     keyboards that types a character."
                 )
             });
         }
@@ -676,26 +652,6 @@ mod tests {
         .unwrap();
         assert_eq!(list[0].manifest.name, "a");
         assert_eq!(list[0].status, ListedStatus::Other);
-    }
-
-    #[test]
-    fn keys_never_get_in_the_way_of_typing() {
-        for key in ["ctrl-t", "alt-shift-up", "ctrl-,", "f5", "shift-f12"] {
-            assert!(is_key(key), "{key}");
-        }
-        for key in [
-            "t",
-            "shift-t",
-            "ctrl",
-            "ctrl-T",
-            "cmd-t",
-            "ctrl-foo",
-            "",
-            "f0",
-            "ctrl-alt-t",
-        ] {
-            assert!(!is_key(key), "{key}");
-        }
     }
 
     #[test]

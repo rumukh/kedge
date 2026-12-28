@@ -13,7 +13,7 @@ use kedge_link::{
 use kedge_transcript::drawings::{Painter, Painters};
 use serde::{Deserialize, Serialize};
 
-use crate::{door::Door, reader::Update};
+use crate::{door::Door, keys::Keyed, reader::Update};
 
 pub struct Extensions {
     pub door: Door,
@@ -169,6 +169,19 @@ impl Extensions {
             let name = it.manifest.name.as_str();
             let commands = it.manifest.commands.iter();
             commands.map(move |command| (name, command))
+        })
+    }
+
+    /// Everything that wants a key, and which one.
+    pub fn keys(&self) -> impl Iterator<Item = (Keyed<'_>, &str)> {
+        self.live().flat_map(|it| {
+            let name = it.manifest.name.as_str();
+            let commands = it.manifest.commands.iter();
+            let commands = commands.map(move |it| (Keyed::Command(name, &it.name), &it.key));
+            let panels = it.manifest.panels.iter();
+            let panels = panels.map(move |it| (Keyed::Panel(name, &it.name), &it.key));
+            let all = commands.chain(panels);
+            all.filter_map(|(keyed, key)| Some((keyed, key.as_deref()?)))
         })
     }
 
