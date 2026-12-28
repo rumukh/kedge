@@ -27,6 +27,7 @@ use kedge_link::files;
 
 use super::{
     commands,
+    files::choose,
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
@@ -395,20 +396,17 @@ impl FolderPicker {
             let home = self.host(cx).paths.enter("", "~");
             return self.go_to(&home, window, cx);
         }
-        let paths = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Work in this folder".into()),
-        });
+        };
+        let folders = choose(options, cx);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(folder) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| this.take(folder, cx));
+            if let Some(folder) = folders.await.into_iter().next() {
+                let _ = this.update(cx, |this, cx| this.take(folder, cx));
+            }
         })
         .detach();
     }
@@ -511,6 +509,10 @@ impl FolderPicker {
             )
     }
 
+    pub fn has_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
     fn row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(index) else {
             return div().into_any_element();
@@ -534,9 +536,10 @@ impl FolderPicker {
             .test_support()
             .h(cx.space(ROW))
             .w_full()
-            .px(cx.space(0.9))
+            .px(cx.space(0.5))
             .flex()
             .items_center()
+            .rounded(theme.radius)
             .map(|it| match index == self.selected {
                 true => it.bg(theme.list_active),
                 false => it.hover(|it| it.bg(theme.list_hover)),
@@ -606,11 +609,16 @@ impl Render for FolderPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.rows.len();
         let height = cx.space(ROW) * count.min(SHOWN) as f32;
+        let margin = cx.space(0.4);
         let rows = uniform_list(
             "folders",
             count,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                range.map(|index| this.row(index, cx)).collect()
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let rows = range.map(|index| {
+                    let row = this.row(index, cx);
+                    div().w_full().px(margin).child(row)
+                });
+                rows.collect()
             }),
         );
         let bar = div()
@@ -653,6 +661,7 @@ impl Render for FolderPicker {
             .children((count > 0).then(|| {
                 div()
                     .relative()
+                    .my(margin)
                     .h(height)
                     .child(rows.size_full().track_scroll(&self.scroll))
                     .when(count > SHOWN, |list| list.child(bar))

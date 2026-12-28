@@ -1,16 +1,19 @@
 //! Somebody who does anything in any order, while hosts and the network come and go.
 //!
-//! A click may open a link or a folder in another program. So it only runs on Linux, where the
-//! virtual screen of the tests is all that there is.
+//! A click may be meant to open a link or a folder in another program. In tests, the app does nothing
+//! then, and Windows doesn't let it touch the clipboard. So nothing gets from here to a person.
 //!
-//! `KEDGE_WANDER` is how many seconds it takes. It prints its seed, and with `KEDGE_SEED`, the same
-//! person comes again. But it's never quite the same, because the hosts take different times.
+//! `KEDGE_WANDER` is how many seconds it takes, and `KEDGE_WALK` how many at most until the app is
+//! started again. It prints its seed, and with `KEDGE_SEED`, the same person comes again. But it's
+//! never quite the same, because the hosts take different times.
 
 use std::{
     env, fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
+use std::{fs::File, os::windows::fs::OpenOptionsExt as _};
 
 use ahp_types::state::ChatState;
 use gpui_kit::{
@@ -24,14 +27,17 @@ use kedge_desktop::{
     view::{commands::COMMANDS, frame::Frame},
     work::When,
 };
-use kedge_link::{devices::Rights, remote::known::Known};
+use kedge_link::{
+    devices::{CHANGE_DEVICE, ChangeDevice, DEVICES, REMOVE_DEVICE, RemoveDevice, Rights},
+    remote::known::Known,
+};
 use kedge_tests::script::{Failure, Step, call, prompt, say};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     devices::{in_the_background, make_session, pair_with_home, start_server},
-    driver::{Driver, Part},
+    driver::{Driver, Part, SCALE},
     pair::{Pair, Weather, introduce},
     rig::{Rig, Talk, message, text},
     tests::{data, draft, project, tell_the_rig},
@@ -39,9 +45,8 @@ use crate::{
 
 const SEED: &str = "KEDGE_SEED";
 const SECONDS: &str = "KEDGE_WANDER";
+const WALK: &str = "KEDGE_WALK";
 
-/// After this, the hosts and the network are there again, and everything has to work.
-const LONGEST_WALK: u64 = 40;
 /// A step takes a few frames at most, or one for each letter. This leaves room for a debug build on
 /// a busy computer.
 const LONGEST_STEP: Duration = Duration::from_secs(30);
@@ -49,6 +54,9 @@ const LONGEST_STEP: Duration = Duration::from_secs(30);
 const LONGEST_DOUBT: Duration = Duration::from_secs(40);
 /// So long, no key may go to nobody.
 const LONGEST_GAP: Duration = Duration::from_secs(2);
+
+/// How large everything can be on a screen.
+const SCALES: &[&str] = &["1", "1.25", "1.5", "2"];
 
 /// Random numbers that can come again.
 struct Dice(u64);
@@ -76,6 +84,26 @@ fn number(name: &str) -> Option<u64> {
     env::var(name).ok()?.parse().ok()
 }
 
+/// After so many seconds at most, the hosts and the network are there again, and everything has to
+/// work.
+fn longest_walk() -> u64 {
+    number(WALK).unwrap_or(40).max(10)
+}
+
+/// How many megabytes a process has.
+#[cfg(windows)]
+fn memory_of(process: u32) -> u64 {
+    crate::windows::used(process).memory as u64 / (1 << 20)
+}
+
+#[cfg(unix)]
+fn memory_of(process: u32) -> u64 {
+    let about = fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
+    let own = about.lines().find(|line| line.starts_with("RssAnon:"));
+    let kilobytes = own.and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok());
+    kilobytes.unwrap_or_default() / 1_024
+}
+
 /// What happens around the person.
 pub fn wander() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -90,6 +118,12 @@ pub fn wander() {
             make_session(&mut owner, &pair.server, title).await;
         }
         drop(owner);
+        let mut disk = Disk {
+            folder: pair.laptop.place.folder.join("desktop"),
+            #[cfg(windows)]
+            held: None,
+        };
+        let mut are_apart = false;
         let end = Instant::now() + Duration::from_secs(number(SECONDS).unwrap_or(60));
         while Instant::now() < end {
             let seed = people.number().to_string();
@@ -98,26 +132,28 @@ pub fn wander() {
             if !pair.server.has_host() {
                 start_server(&pair.server);
             }
-            if Known::new(folder).list().unwrap().is_empty() {
-                pair.line.set(Weather::Fine);
-                introduce(&pair.server, &pair.line.address, &pair.laptop, Rights::Full).await;
-            }
             let calm = folder.join("calm");
             for file in ["calm", SHOWN, EXPECTED, "agreed"] {
                 let _ = fs::remove_file(folder.join(file));
             }
-            let mut part = Part::start_with(&pair.laptop, "wander", &[(SEED, seed.as_ref())]);
+            let scale = *dice.pick(SCALES);
+            let variables = [(SEED, seed.as_ref()), (SCALE, scale.as_ref())];
+            let mut part = Part::start_with(&pair.laptop, "wander", &variables);
             let start = Instant::now();
-            let mut next = start;
+            let (mut next, mut weighed) = (start, start);
             loop {
                 let end = part.end();
-                let is_alive = start.elapsed() < Duration::from_secs(LONGEST_WALK + 200);
+                let is_alive = start.elapsed() < Duration::from_secs(longest_walk() + 200);
                 if end == Some(false) || !is_alive {
                     keep(&pair);
                     panic!("this walk has gone wrong");
                 }
                 if end.is_some() {
                     break;
+                }
+                if weighed.elapsed() > Duration::from_secs(60) {
+                    weighed = Instant::now();
+                    println!("{} MB after {:.0?}", memory_of(part.id()), start.elapsed());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let is_calm = calm.exists();
@@ -130,6 +166,13 @@ pub fn wander() {
                 }
                 if is_calm {
                     pair.line.set(Weather::Fine);
+                    disk.allow();
+                    // The user may also have forgotten the server in the window.
+                    let is_known = !Known::new(folder).list().unwrap().is_empty();
+                    if std::mem::take(&mut are_apart) || !is_known {
+                        let address = &pair.line.address;
+                        introduce(&pair.server, address, &pair.laptop, Rights::Full).await;
+                    }
                     compare(&pair).await;
                     continue;
                 }
@@ -137,7 +180,7 @@ pub fn wander() {
                     continue;
                 }
                 next = Instant::now() + Duration::from_millis(dice.roll(4_000) as u64);
-                match dice.roll(14) {
+                match dice.roll(18) {
                     0 | 1 => pair.line.set(Weather::Gone),
                     2 => {
                         let slow = Weather::Slow(Duration::from_millis(150), 100_000);
@@ -147,16 +190,93 @@ pub fn wander() {
                     4 => pair.line.forget(),
                     5 if pair.laptop.has_host() => pair.laptop.kill_host(),
                     6 if pair.server.has_host() => pair.server.kill_host(),
-                    7 if dice.roll(3) == 0 => {
+                    // On a long walk, that's rarer.
+                    7 if dice.roll(longest_walk() as usize / 13 + 1) == 0 => {
                         println!("the app is killed");
                         part.kill();
                         break;
                     }
+                    8 | 9 if pair.server.has_host() => {
+                        are_apart = true;
+                        come_apart(&pair, &mut dice).await;
+                    }
+                    10 => disk.refuse(),
+                    11 | 12 => disk.allow(),
                     _ => pair.line.set(Weather::Fine),
                 }
             }
+            disk.allow();
         }
     });
+}
+
+/// Where the app saves everything. At times, that doesn't work.
+struct Disk {
+    folder: PathBuf,
+    /// Nobody can replace a file that's open like this.
+    #[cfg(windows)]
+    held: Option<File>,
+}
+
+#[cfg(windows)]
+impl Disk {
+    fn refuse(&mut self) {
+        let file = self.folder.join("window.json");
+        self.held = File::options().read(true).share_mode(0).open(file).ok();
+    }
+
+    fn allow(&mut self) {
+        self.held = None;
+    }
+}
+
+#[cfg(unix)]
+impl Disk {
+    fn refuse(&mut self) {
+        self.set_mode(0o500);
+    }
+
+    fn allow(&mut self) {
+        self.set_mode(0o700);
+    }
+
+    fn set_mode(&self, mode: u32) {
+        for folder in [self.folder.join("drafts"), self.folder.clone()] {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            let _ = fs::set_permissions(folder, mode);
+        }
+    }
+}
+
+/// Somebody changes what the two devices have to do with each other.
+async fn come_apart(pair: &Pair, dice: &mut Dice) {
+    let known = Known::new(&pair.laptop.place.folder);
+    let server = &pair.way.device;
+    let owner = pair.server.client().await;
+    let (channel, device) = (DEVICES.to_owned(), pair.laptop_id());
+    let rights = match dice.roll(5) {
+        0 => return known.forget(server).unwrap(),
+        1 => {
+            let name = dice.pick(&["server", "attic", "the small computer under the stairs"]);
+            // It may be forgotten already.
+            let _ = known.rename(server, name);
+            return;
+        }
+        2 => {
+            let params = RemoveDevice { channel, device };
+            let _ = owner.client.request::<Value>(REMOVE_DEVICE, params).await;
+            return;
+        }
+        3 => Rights::Full,
+        _ => Rights::ViewOnly,
+    };
+    let params = ChangeDevice {
+        channel,
+        device,
+        name: None,
+        rights: Some(rights),
+    };
+    let _ = owner.client.request::<Value>(CHANGE_DEVICE, params).await;
 }
 
 /// What the app has saved, for whoever wants to know what has gone wrong. It's next to the pictures.
@@ -530,8 +650,12 @@ impl Driver {
 }
 
 pub async fn walk(app: &mut Driver) {
+    // Whoever does anything also closes the window at times.
+    app.may_end.set(true);
     let mut dice = Dice(number(SEED).unwrap());
-    let end = Instant::now() + Duration::from_secs(5 + dice.roll(LONGEST_WALK as usize - 5) as u64);
+    let longest = longest_walk();
+    let seconds = longest / 8 + dice.number() % (longest * 7 / 8);
+    let end = Instant::now() + Duration::from_secs(seconds);
     let mut last_focus = Instant::now();
     let mut steps = 0;
     while Instant::now() < end {
@@ -552,6 +676,21 @@ pub async fn walk(app: &mut Driver) {
         let pause = *dice.pick(&[0, 1, 5, 20, 100]);
         app.wait(Duration::from_millis(pause)).await;
         app.stay_until_the_end().await;
+        // Elsewhere, nobody can go to another window without a person.
+        #[cfg(windows)]
+        if dice.roll(40) == 0 {
+            app.leave().await;
+            let pause = dice.roll(3_000) as u64;
+            crate::driver::trace(&format!("looks away for {pause} ms"));
+            app.wait(Duration::from_millis(pause)).await;
+            app.come_back().await;
+        }
+        #[cfg(windows)]
+        if dice.roll(100) == 0 {
+            let scale = *dice.pick(SCALES);
+            crate::driver::trace(&format!("goes to a screen with {scale}"));
+            app.window(|window, _| crate::desktop::set_scale(window, scale.parse().unwrap()));
+        }
     }
     println!("{steps} steps");
 
@@ -567,6 +706,15 @@ pub async fn walk(app: &mut Driver) {
     }
     app.picture("after");
     app.agree().await;
+    app.until_it("end of the notifications", |frame, _| {
+        frame.alerts().is_empty()
+    })
+    .await;
+    app.until_it("way for a prompt to the agent", |frame, cx| {
+        let pane = frame.pane().map(|pane| pane.read(cx));
+        pane.is_none_or(|pane| pane.trouble().is_none())
+    })
+    .await;
     app.press("ctrl-n");
     app.until_pane("a page for a new session", |pane, cx| {
         pane.is_new() && pane.host(cx).id.is_here()

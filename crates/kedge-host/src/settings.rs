@@ -12,6 +12,7 @@ use std::{
 
 use kedge_core::{
     agent::ModelChoice,
+    message::Cost,
     model::{ModelInfo, PriceStep},
 };
 #[cfg(test)]
@@ -168,6 +169,13 @@ impl Remembered {
         self.lock().choose_again(choice)
     }
 
+    /// See [`ModelInfo::cost_of_new_effort`].
+    pub fn cost_of_new_effort(&self, model: &str, tokens: u64) -> Option<Cost> {
+        let memory = self.lock();
+        let info = memory.models.iter().find(|info| info.id == model)?;
+        info.cost_of_new_effort(tokens)
+    }
+
     /// Whether the user trusts this folder or one above it. It has to be written like the ones
     /// from [`real_path`](kedge_link::files::real_path).
     pub fn is_trusted(&self, folder: &Path) -> bool {
@@ -286,6 +294,8 @@ mod models {
         cache_minutes_from_start: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cache_renews: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_effort_price: Option<Cost>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -304,6 +314,8 @@ mod models {
 
 #[cfg(test)]
 mod tests {
+    use kedge_core::message::CostUnit;
+
     use super::*;
 
     #[test]
@@ -326,6 +338,10 @@ mod tests {
             cache_minutes: Some(60),
             cache_minutes_from_start: None,
             cache_renews: true,
+            new_effort_price: Some(Cost {
+                nanos: 400_000,
+                unit: CostUnit::CopilotAiCredit,
+            }),
         };
         let remembered = Remembered::open(folder.path()).unwrap();
         assert!(!remembered.is_trusted(&trusted));
@@ -364,6 +380,7 @@ mod tests {
             cache_minutes: Some(30),
             cache_minutes_from_start: Some(12 * 60),
             cache_renews: false,
+            new_effort_price: None,
         };
         let step = PriceStep {
             tokens: 272_000,

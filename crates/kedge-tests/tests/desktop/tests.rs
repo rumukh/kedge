@@ -13,7 +13,7 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
-use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
+use gpui_kit::{App, Pixels, Point, Window, point, px, size, test::TestWindowExt as _};
 use kedge_desktop::{
     folder::Folder,
     sessions::State,
@@ -25,11 +25,11 @@ use kedge_link::extension;
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 use crate::wander;
 use crate::{
     copilot::Copilot,
-    driver::{Driver, Part as Process, Test, play as play_with},
+    driver::{Driver, Part as Process, SCALE, Test, play as play_with},
     rig::{Rig, calls},
 };
 #[cfg(windows)]
@@ -101,6 +101,14 @@ pub const ALL: &[Test] = &[
         Process::start(&rig, "settings/before").finish();
         Process::start(&rig, "settings/after").finish();
     }),
+    // Nobody can say on which screen a window of macOS is.
+    #[cfg(not(target_os = "macos"))]
+    ("nothing_is_cut_off_on_screens_with_another_scale", || {
+        for scale in ["1.25", "1.5", "2"] {
+            let scale = (SCALE, scale.as_ref());
+            Process::start_with(&Rig::with_host(), "scales", &[scale]).finish();
+        }
+    }),
     ("sessions_of_copilot_can_go_on", || {
         let copilot = Copilot::new();
         let rig = Rig::with_copilot(copilot.home());
@@ -150,7 +158,8 @@ pub const ON_REQUEST: &[Test] = &[
     ("measure", speed::measure),
     #[cfg(windows)]
     ("on_screen", screen::on_screen),
-    #[cfg(target_os = "linux")]
+    // On macOS, the window would be on the screen, and nobody can say who sees it.
+    #[cfg(not(target_os = "macos"))]
     ("wander", wander::wander),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
@@ -225,6 +234,8 @@ pub fn play(part: &str) {
         "alerts" => play_with(alerts),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
+        #[cfg(not(target_os = "macos"))]
+        "scales" => play_with(scales),
         "copilot" => play_with(imported),
         "restart/before" => play_with(before_a_restart),
         "restart/after" => play_with(after_a_restart),
@@ -237,7 +248,7 @@ pub fn play(part: &str) {
         "measure" => speed::play_measure(),
         #[cfg(windows)]
         "on_screen" => screen::play(),
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         "wander" => play_with(wander::walk),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
@@ -720,12 +731,38 @@ async fn models(app: &mut Driver) {
     app.press("ctrl-m");
     app.press("alt-c");
     app.press("enter");
-    send(app, "Long", &[say("Hi")]).await;
+    let long = Step {
+        tokens: 60_000,
+        ..say("Hi")
+    };
+    send(app, "Long", &[long]).await;
     app.until_turns(1).await;
     app.until_pane("a long context from the start", |pane, cx| {
         !pane.is_new() && limit(pane, cx) > Some(normal)
     })
     .await;
+
+    // Another level isn't free with this model.
+    let price = "price-of-level";
+    let place =
+        |app: &mut Driver| app.window(|window, _| window.find(("choice", 0_usize)).bounds());
+    app.press("ctrl-m");
+    app.until_there(price).await;
+    app.picture("price");
+    assert!(app.label(price).contains(" about 0.06 credits, "));
+    let before = place(app);
+    app.press("down");
+    assert!(app.label(price).starts_with("This model "));
+    assert_eq!(place(app), before);
+    app.press("up");
+    app.press("tab");
+    app.press("enter");
+    app.until_pane("another level", |pane, cx| {
+        pane.extra(cx).cost_of_new_level.is_none()
+    })
+    .await;
+    app.press("ctrl-m");
+    assert!(!app.is_there(price));
 }
 
 async fn sessions(app: &mut Driver) {
@@ -1233,6 +1270,83 @@ async fn see_settings(app: &mut Driver) {
     };
     assert_eq!(settings, expected);
     app.picture("after");
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn scales(app: &mut Driver) {
+    one_session(app).await;
+    see_everything(app, "normal").await;
+    let room = match &*env::var(SCALE).unwrap() {
+        // A whole laptop, and as small as the window can be.
+        "1.5" => size(px(960.0), px(540.0)),
+        "2" => size(px(560.0), px(400.0)),
+        _ => return,
+    };
+    app.press("ctrl-tab");
+    app.window(|window, _| window.resize(room));
+    app.wait(Duration::from_millis(500)).await;
+    see_everything(app, "small").await;
+}
+
+/// Goes through everything that comes above the window or fills it.
+#[cfg(not(target_os = "macos"))]
+async fn see_everything(app: &mut Driver, size: &str) {
+    let scale = format!("{}-{size}", env::var(SCALE).unwrap());
+    app.picture(&format!("{scale}-session"));
+    app.assert_not_cut("send");
+    let dialogs = [
+        ("settings", "ctrl-,", &["surface", "close", "devices"][..]),
+        ("devices", "ctrl-shift-d", &["surface", "close", "pair"]),
+    ];
+    for (name, keys, inside) in dialogs {
+        app.press(keys);
+        app.until_there("surface").await;
+        app.wait(Duration::from_millis(500)).await;
+        app.picture(&format!("{scale}-{name}"));
+        for id in inside {
+            app.assert_not_cut(*id);
+        }
+        app.click("close");
+        app.until_gone("surface").await;
+    }
+    app.press("ctrl-m");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture(&format!("{scale}-models"));
+    app.assert_not_cut(("level", 0_usize));
+    app.press("escape");
+    app.press("f1");
+    app.write("delete");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture(&format!("{scale}-commands"));
+    app.press("enter");
+    app.until_there("ok").await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture(&format!("{scale}-delete"));
+    for id in ["surface", "cancel", "ok"] {
+        app.assert_not_cut(id);
+    }
+    app.click("cancel");
+    app.until_gone("surface").await;
+    app.press("ctrl-n");
+    app.until_there(("found", 0_usize)).await;
+    app.picture(&format!("{scale}-new"));
+    app.assert_not_cut("browse");
+    // It's in the same line as the field.
+    app.assert_visible("browse");
+    app.press("enter");
+    app.until_editor().await;
+    app.assert_visible("change");
+    app.click("change");
+    app.until_there(("found", 0_usize)).await;
+    // Nobody trusts this one yet.
+    app.write(data().to_str().unwrap());
+    app.press("enter");
+    app.until_there("ask").await;
+    app.picture(&format!("{scale}-trust"));
+    app.assert_visible("trust");
+    app.assert_visible("ask");
+    app.click("ask");
+    app.until_editor().await;
 }
 
 /// As the Copilot CLI would have recorded it in the folder of the project, with a model that

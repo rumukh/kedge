@@ -46,7 +46,7 @@ mod screen;
 mod speed;
 #[path = "desktop/tests.rs"]
 mod tests;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 #[path = "desktop/wander.rs"]
 mod wander;
 #[cfg(windows)]

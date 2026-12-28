@@ -480,6 +480,11 @@ pub struct SessionExtra {
     /// nobody asked anything. Missing if that's nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_of_keeping: Option<Cost>,
+    /// What it costs to change the thinking level now, because the model then has to read the whole
+    /// conversation again. Missing if it doesn't have to, or if the next question makes it do so
+    /// anyway: before the first one, after a long break, or if another level was just chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_of_new_level: Option<Cost>,
 }
 
 fn is_false(value: &bool) -> bool {

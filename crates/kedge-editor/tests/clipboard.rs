@@ -18,7 +18,7 @@ fn main() {
         println!("skipped, because this would change the clipboard of whoever works here");
         return;
     }
-    desktop::hide();
+    desktop::hide_with_clipboard();
     window::run(kedge_editor::init, content::test);
 }
 
