@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use crate::{
     cli,
     rig::{
-        Follower, Proxy, Rig, Talk, calls, eventually, in_time, is_complete, text, turn_started,
+        Follower, Proxy, Rig, Talk, calls, end_of, eventually, in_time, is_complete, text,
+        turn_started,
     },
 };
 
@@ -412,7 +413,8 @@ async fn only_one_host_uses_a_folder() {
         .env("KEDGE_FOLDER", &rig.place.folder)
         .env("KEDGE_PIPE", &rig.place.pipe);
     crate::rig::hide_window(&mut second);
-    let end = tokio::task::spawn_blocking(move || second.status().unwrap());
+    let mut second = second.spawn().unwrap();
+    let end = tokio::task::spawn_blocking(move || end_of(&mut second));
     assert_eq!(end.await.unwrap().code(), Some(kedge_link::client::IN_USE));
 }
 

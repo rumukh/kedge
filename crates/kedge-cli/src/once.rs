@@ -26,7 +26,7 @@ use crate::{
     args::{Command, ExtensionCommand, How, Origin, QueueChange},
     devices,
     extensions::{self, asked_by},
-    link::{Link, Result, Talk, is_quotable, is_word},
+    link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, question, show_turn},
     work::{self, Answer, End, Prompt},
@@ -56,7 +56,13 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             archived,
             from,
         } => {
-            let mut list = link.list().await?;
+            // A person sees at once what there is. A script may not notice that something is missing.
+            let sessions = match json && from != Some(Origin::Kedge) {
+                true => link.complete_list().await?,
+                false => link.list().await?,
+            };
+            let is_complete = !sessions.is_looking || from == Some(Origin::Kedge);
+            let mut list = sessions.items;
             list.retain(|it| from.is_none_or(|from| work::is_from(it, from)));
             let all = list.len();
             list.retain(|it| archived || !work::is_archived(it));
@@ -64,10 +70,16 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             list.truncate(limit.unwrap_or(usize::MAX));
             if json {
                 print_json(&list);
-                return Ok(DONE);
+                return match is_complete {
+                    true => Ok(DONE),
+                    false => Err(NOT_ALL.into()),
+                };
             }
             list.iter()
                 .for_each(|it| line(&work::describe_session(link, it)));
+            if !is_complete {
+                Script.note(NOT_ALL);
+            }
             if hidden > 0 && limit.is_none() {
                 Script.note(&format!(
                     "Not shown because they're archived: {hidden}. `--archived` shows them."
@@ -278,7 +290,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 print_json(&report);
                 return Ok(DONE);
             }
-            let list = link.list().await?;
+            let list = link.list().await?.items;
             let lines = work::describe_report(&report, &list);
             lines.iter().for_each(|it| line(it));
         }
@@ -566,6 +578,21 @@ pub async fn stop_host_there(link: &mut Link) -> Result<u8> {
             Ok(Ok(_)) => {}
         }
     }
+}
+
+pub fn had_host_here() -> Result<bool> {
+    let place = Place::from_env().map_err(|error| error.to_string())?;
+    Ok(place.had_host())
+}
+
+/// For a device that never had a host. The first one gets GitHub's runtime right away, and that
+/// would be a large download only to find nobody.
+pub fn nobody_to_sign_out(json: bool) -> u8 {
+    match json {
+        true => print_json(&json!({ "signIn": extension::SignIn::Unknown })),
+        false => line(work::NO_SIGN_IN),
+    }
+    DONE
 }
 
 /// Returns when the host on this device has really ended, so that its program can be replaced, for
@@ -1000,7 +1027,10 @@ async fn sign_in(link: &mut Link, plain_text: bool) -> Result<()> {
 
 async fn status(link: &mut Link, json: bool) -> Result<()> {
     use ahp_types::state::SessionStatus as Status;
-    let list = link.list().await?;
+    let Sessions {
+        items: list,
+        is_looking,
+    } = link.list().await?;
     let count = |bits: Status| {
         list.iter()
             .filter(|it| Status(it.status).contains(bits))
@@ -1022,6 +1052,7 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
                 "working": working,
                 "asking": asking,
                 "fromCopilot": copilot,
+                "isLooking": is_looking,
             },
         }));
         return Ok(());
@@ -1048,6 +1079,9 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
         line(&format!(
             "{copilot} of the sessions are from Copilot.{left}"
         ));
+    }
+    if is_looking {
+        line(NOT_ALL);
     }
     match host.trusted_folders[..] {
         [] => line("No trusted folders."),

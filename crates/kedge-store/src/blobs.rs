@@ -1,22 +1,32 @@
 //! Images and other large content, in files named after their hash.
 
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::SystemTime,
 };
 
 use bytes::Bytes;
 use kedge_core::blob::{BlobId, Blobs};
 use sha2::{Digest, Sha256};
 
-use crate::disk::{retry, sync_folder};
+use crate::{
+    Swept,
+    disk::{retry, sync_folder},
+};
 
 pub(crate) struct BlobFiles {
     folder: PathBuf,
     /// For the names of unfinished files.
     count: AtomicU64,
+    /// Whoever has this can look how old a file is and delete it, and nobody renews it in between.
+    age: Mutex<()>,
 }
 
 impl BlobFiles {
@@ -25,6 +35,7 @@ impl BlobFiles {
         let files = Self {
             folder: folder.to_owned(),
             count: AtomicU64::new(0),
+            age: Mutex::default(),
         };
         // Whatever a crash has left unfinished.
         let unfinished = files.unfinished();
@@ -36,8 +47,55 @@ impl BlobFiles {
     }
 
     pub fn has(&self, id: &BlobId, size: u64) -> bool {
-        let metadata = self.path(id).and_then(fs::metadata);
-        metadata.is_ok_and(|file| file.len() == size)
+        let is_it = |path: &Path| fs::metadata(path).is_ok_and(|file| file.len() == size);
+        self.path(id)
+            .is_ok_and(|path| is_it(&path) && renew(&path, &self.age()))
+    }
+
+    fn age(&self) -> MutexGuard<'_, ()> {
+        self.age.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Deletes everything but `needed`, and what somebody has written or renewed since `before`.
+    pub fn sweep(&self, needed: &HashSet<String>, before: SystemTime) -> io::Result<Swept> {
+        let mut swept = Swept::default();
+        for folder in fs::read_dir(&self.folder)? {
+            let folder = folder?;
+            if !folder.file_type()?.is_dir() || folder.path() == self.unfinished() {
+                continue;
+            }
+            for file in fs::read_dir(folder.path())? {
+                let file = file?;
+                let name = file.file_name();
+                let is_unneeded = |name: &str| is_hash(name) && !needed.contains(name);
+                if !name.to_str().is_some_and(is_unneeded) {
+                    continue;
+                }
+                match self.delete_if_old(&file.path(), before) {
+                    Ok(Some(size)) => {
+                        swept.files += 1;
+                        swept.bytes += size;
+                    }
+                    Ok(None) => swept.left += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, "couldn't delete content that nobody needs");
+                        swept.left += 1;
+                    }
+                }
+            }
+        }
+        Ok(swept)
+    }
+
+    /// Returns the size if it's gone.
+    fn delete_if_old(&self, path: &Path, before: SystemTime) -> io::Result<Option<u64>> {
+        let _guard = self.age();
+        let about = fs::metadata(path)?;
+        if about.modified()? >= before {
+            return Ok(None);
+        }
+        retry(|| fs::remove_file(path))?;
+        Ok(Some(about.len()))
     }
 
     fn unfinished(&self) -> PathBuf {
@@ -45,12 +103,7 @@ impl BlobFiles {
     }
 
     fn path(&self, id: &BlobId) -> io::Result<PathBuf> {
-        let is_hash = id.0.len() == 64
-            && id
-                .0
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        if !is_hash {
+        if !is_hash(&id.0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "that's no hash",
@@ -71,12 +124,16 @@ impl Blobs for BlobFiles {
         Ok(content.into())
     }
 
+    fn keep(&self, id: &BlobId) -> bool {
+        self.path(id).is_ok_and(|path| renew(&path, &self.age()))
+    }
+
     fn write(&self, content: &[u8]) -> io::Result<BlobId> {
         let id = hash(content);
         let path = self.path(&id)?;
         let folder = path.parent().unwrap_or(&self.folder);
         // If it was damaged, this repairs it.
-        let is_there = self.read(&id).is_ok();
+        let is_there = self.keep(&id) && self.read(&id).is_ok();
         if !is_there {
             if !folder.exists() {
                 fs::create_dir_all(folder)?;
@@ -98,6 +155,20 @@ impl Blobs for BlobFiles {
         sync_folder(folder)?;
         Ok(id)
     }
+}
+
+fn is_hash(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Makes a file as young as a new one, so that a sweep leaves it alone. Returns whether it's there.
+fn renew(path: &Path, _guard: &MutexGuard<'_, ()>) -> bool {
+    let file = retry(|| OpenOptions::new().write(true).open(path));
+    file.and_then(|file| file.set_modified(SystemTime::now()))
+        .is_ok()
 }
 
 fn hash(content: &[u8]) -> BlobId {

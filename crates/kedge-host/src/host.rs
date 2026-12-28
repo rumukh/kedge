@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use kedge_contain::be_silent_if_ending;
 use kedge_core::{
     agent::{Limits, ModelChoice, Setup},
+    id::GrantId,
     model::{ModelErrorKind, ModelProvider},
     tool::{Tool, ToolSpec},
 };
@@ -79,6 +80,8 @@ pub struct Host {
     pub sessions: Sessions,
     /// See [`Parts::linger`].
     pub linger: Duration,
+    /// See [`Parts::keep_content`].
+    pub keep_content: Duration,
     /// The clients that are connected.
     pub connections: TaskTracker,
     /// Where models, tools and other slow things run. A tool that blocks its thread mustn't keep
@@ -176,6 +179,7 @@ impl Host {
             warm_up: parts.warm_up,
             sessions: Sessions::default(),
             linger: parts.linger,
+            keep_content: parts.keep_content,
             connections: TaskTracker::new(),
             work,
             stop,
@@ -477,20 +481,27 @@ impl Host {
         }
     }
 
-    /// `plain_text` says whether the token may be saved without a keyring.
-    pub fn sign_in(self: &Arc<Self>, plain_text: Option<bool>) {
+    /// `plain_text` says whether the token may be saved without a keyring, and `by` who wants this,
+    /// see [`Devices::check`].
+    pub fn sign_in(
+        self: &Arc<Self>,
+        plain_text: Option<bool>,
+        by: Option<GrantId>,
+    ) -> Result<(), Fault> {
         let mut signing_in = self.signing_in();
+        // Only now, because `end_lost_sign_in` needs the lock, too.
+        self.devices.check(by)?;
         let running = signing_in.as_ref().filter(|it| !it.task.is_finished());
         if let Some(running) = running {
             if let Some(answer) = plain_text {
                 let _ = running.plain_text.send(Some(answer));
             }
-            return;
+            return Ok(());
         }
         let before = self.about.get().sign_in;
         // Someone who shares the sign-in of another program may want one of their own.
         if matches!(before, SignIn::SignedIn { through: None, .. }) {
-            return;
+            return Ok(());
         }
         // Whatever went wrong last time is over. If it goes wrong again, everyone sees it.
         let sign_in = SignIn::SignedOut { problem: None };
@@ -515,22 +526,59 @@ impl Host {
             }
             host.ask_for_models.notify_one();
         });
-        *signing_in = Some(SigningIn { task, plain_text });
+        *signing_in = Some(SigningIn {
+            task,
+            plain_text,
+            by,
+        });
+        Ok(())
     }
 
     pub async fn sign_out(&self) -> Result<(), Fault> {
         // This also ends an attempt to sign in. Until all of it is gone, it's in the way.
         let signing_in = self.signing_in().take();
+        let had_begun = signing_in.as_ref().is_some_and(|it| !it.task.is_finished());
         if let Some(signing_in) = signing_in {
-            signing_in.task.abort();
-            let _ = signing_in.task.await;
+            signing_in.end().await;
         }
         let signed_out = self.account.sign_out().await;
+        if signed_out == Ok(false) && !had_begun {
+            // Nothing has changed. Asking again could take long, see `Parts::first_use`.
+            return Ok(());
+        }
         // Also after a failure, because the attempt has ended.
+        self.look_who_is_signed_in().await;
+        signed_out.map(drop).map_err(Fault::internal)
+    }
+
+    /// Ends an attempt to sign in if it's from a device that may not do this any more. Its user
+    /// could still enter the code. Returns whether there was one.
+    pub async fn end_lost_sign_in(self: &Arc<Self>) -> bool {
+        let is_lost = |it: &mut SigningIn| self.devices.check(it.by).is_err();
+        let signing_in = self.signing_in().take_if(is_lost);
+        let Some(signing_in) = signing_in.filter(|it| !it.task.is_finished()) else {
+            return false;
+        };
+        tracing::info!("a lost device was signing in, so that's over");
+        signing_in.end().await;
+        // Nobody has to wait for that.
+        let host = self.clone();
+        self.work
+            .spawn(async move { host.look_who_is_signed_in().await });
+        true
+    }
+
+    /// After an attempt to sign in has ended, or somebody has signed out.
+    async fn look_who_is_signed_in(&self) {
         let sign_in = self.ask_who_is_signed_in().await;
-        self.set_new_sign_in(sign_in);
+        {
+            let signing_in = self.signing_in();
+            // Somebody may have started over in the meantime, and clients show that.
+            if signing_in.as_ref().is_none_or(|it| it.task.is_finished()) {
+                self.set_new_sign_in(sign_in);
+            }
+        }
         self.ask_for_models.notify_one();
-        signed_out.map_err(Fault::internal)
     }
 
     fn set_new_sign_in(&self, sign_in: SignIn) {
@@ -600,6 +648,16 @@ fn not_saved(error: std::io::Error) -> Fault {
 struct SigningIn {
     task: JoinHandle<()>,
     plain_text: watch::Sender<Option<bool>>,
+    /// Who has begun it.
+    by: Option<GrantId>,
+}
+
+impl SigningIn {
+    /// Returns when all of it is gone.
+    async fn end(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
 }
 
 /// All clients together are the user who signs in.

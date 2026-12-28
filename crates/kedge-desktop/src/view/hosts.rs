@@ -130,16 +130,43 @@ impl Hosts {
             // Whoever waits for this goes on after everybody has heard of what came before.
             Update::Arrived(arrived) => drop(arrived.send(())),
             update => {
+                let is_welcome = matches!(update, Update::Welcome(_));
                 let news = self.get_mut(id).take(update);
                 Self::tell(id, news, cx);
+                if is_welcome {
+                    self.tell_seen(id, cx);
+                }
             }
         }
     }
 
-    /// The user has seen this session.
+    /// The user has seen this session. The list doesn't wait for its host. Otherwise, what's on the
+    /// screen would look new for a moment.
     pub fn mark_read(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
         let news = self.get_mut(&key.host).mark_read(&key.session);
         Self::tell(&key.host, news, cx);
+        self.tell_seen(&key.host, cx);
+    }
+
+    /// Lets a host know what the user has seen there, unless they may only watch.
+    fn tell_seen(&mut self, id: &HostId, cx: &mut Context<Self>) {
+        let host = self.get_mut(id);
+        let link = host.link.clone();
+        for session in host.take_seen() {
+            let (link, id) = (link.clone(), id.clone());
+            let mark = {
+                let session = session.clone();
+                cx.background_spawn(async move { link.mark_read(&session, true).await })
+            };
+            cx.spawn(async move |this, cx| {
+                if let Err(problem) = mark.await {
+                    tracing::warn!("can't mark a session as read: {problem}");
+                    // It may be that the user has just lost the right to do that.
+                    let _ = this.update(cx, |this, _| this.get_mut(&id).keep_seen(session));
+                }
+            })
+            .detach();
+        }
     }
 
     fn tell(id: &HostId, news: Vec<News>, cx: &mut Context<Self>) {

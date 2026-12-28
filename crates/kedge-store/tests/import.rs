@@ -45,6 +45,7 @@ fn info(id: SessionId, title: &str) -> SessionInfo {
         created: NOW,
         changed: NOW,
         status: Status::Idle,
+        grants: Vec::new(),
         extra: BTreeMap::from([("import".to_owned(), json!({"from": "test"}))]),
     }
 }
@@ -95,6 +96,7 @@ fn turn(number: u128) -> Vec<Entry> {
             parts: vec![Part::Text("output ".repeat(1_000))],
             details: Value::Null,
             state: None,
+            by: None,
             left_out: LeftOut::default(),
         }),
     ];
@@ -266,6 +268,7 @@ fn an_import_knows_what_an_agent_has_added() {
         delivery: Delivery::Queue,
         model: None,
         extra: Value::Null,
+        by: None,
     };
     session.handle(NOW, Input::Prompt(prompt)).unwrap();
     drop(session);

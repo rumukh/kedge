@@ -15,6 +15,9 @@ use serde_json::Value;
 /// What the user can set, in the folder of the host.
 pub const SETTINGS: &str = "settings.json";
 
+/// A host keeps this locked for as long as it lives. The file stays when it ends.
+const LOCK: &str = "lock";
+
 /// Locked by whoever starts the hosts here.
 const SERVICE: &str = "service.lock";
 
@@ -129,10 +132,14 @@ impl Place {
         file.is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
     }
 
+    /// Whether there has ever been a host here.
+    pub fn had_host(&self) -> bool {
+        self.folder.join(LOCK).exists()
+    }
+
     /// Waits until no host uses the folder. Returns false if that takes too long. Blocks.
     pub fn wait_until_unused(&self, patience: Duration) -> io::Result<bool> {
-        // A host keeps this file locked for as long as it lives.
-        let lock = match fs::File::open(self.folder.join("lock")) {
+        let lock = match fs::File::open(self.folder.join(LOCK)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             lock => lock?,
         };

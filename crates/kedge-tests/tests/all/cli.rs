@@ -1,10 +1,15 @@
 //! The command line, used the way people and scripts use it.
 
 use std::{
-    io::{Read, Write},
+    fs,
+    io::{Read, Seek, SeekFrom, Write},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{RecvTimeoutError, channel},
+    },
     thread,
+    time::Duration,
 };
 
 use kedge_tests::script::{self, Failure, Step, call, prompt, say};
@@ -13,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     copilot::Copilot,
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
-    rig::{PATIENCE, Rig, output_within, wait_until},
+    rig::{PATIENCE, Rig, end_of, output_within, wait_until},
 };
 
 /// What a run of `kedge` has left behind.
@@ -159,11 +164,28 @@ fn a_host_that_cant_start_says_why() {
     assert!(broken.err.starts_with("kedge: "), "{broken:?}");
 }
 
+/// Runs a command that needs the models. They're only there once it has said that it waits for them.
+fn before_the_models(rig: &Rig, arguments: &[&str]) -> Done {
+    let late = rig.place.folder.join(script::LATE);
+    std::fs::write(&late, "").unwrap();
+    let said = rig.place.folder.join("said.txt");
+    let mut command = rig.kedge(arguments);
+    command.stderr(std::fs::File::create(&said).unwrap());
+    let child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let said = || std::fs::read_to_string(&said).unwrap();
+    wait_until("the note about the models", || !said().is_empty());
+    std::fs::remove_file(late).unwrap();
+    let done = end(child);
+    Done {
+        err: said().replace("\r\n", "\n"),
+        ..done
+    }
+}
+
 #[test]
 fn the_first_list_of_models_waits_until_there_are_some() {
     let rig = Rig::new();
-    let mut first = rig.kedge(&["model"]);
-    let done = end(start(first.env(script::DELAY, "1500")));
+    let done = before_the_models(&rig, &["model"]);
     assert_eq!(done.code, 0, "{done:?}");
     assert!(done.out.contains("* scripted-large"), "{done:?}");
     assert_eq!(done.err, "Making up some models.\n");
@@ -178,8 +200,7 @@ fn the_first_list_of_models_waits_until_there_are_some() {
 #[test]
 fn the_first_session_waits_for_the_models() {
     let rig = Rig::new();
-    let mut first = rig.kedge(&["new", "Hello"]);
-    let done = end(start(first.env(script::DELAY, "1500")));
+    let done = before_the_models(&rig, &["new", "Hello"]);
     assert_eq!(done.code, 0, "{done:?}");
     assert_eq!(done.out, "Deterministic echo: Hello\n\n");
     assert!(done.err.starts_with("Making up some models.\n"), "{done:?}");
@@ -764,6 +785,58 @@ fn an_import_says_what_it_has_done() {
     );
 }
 
+/// Copilot's app changes its database all the time here. So a look tries for more than a second to
+/// get a copy that fits together, before it goes on without one.
+#[test]
+fn a_list_says_if_something_is_missing() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    // Whoever had everything once waits only a moment for the first look.
+    let memory = json!({ "has_imported": true }).to_string();
+    fs::write(rig.place.folder.join("host.json"), memory).unwrap();
+    new_log(&copilot, &rig, 1).prompt("Hi");
+    let database = copilot.database();
+    let large = "INSERT INTO sessions VALUES ('x', hex(zeroblob(2000000)), NULL)";
+    database.execute_batch(large).unwrap();
+    drop(database);
+    let file = copilot.home().join("data.db");
+    let mut file = fs::OpenOptions::new().write(true).open(file).unwrap();
+    let (is_busy, end_of_that) = channel::<()>();
+    let app = thread::spawn(move || {
+        const MOMENT: Duration = Duration::from_millis(1);
+        for number in 0_u64.. {
+            // SQLite doesn't care about this part.
+            file.seek(SeekFrom::Start(72)).unwrap();
+            file.write_all(&number.to_le_bytes()).unwrap();
+            if end_of_that.recv_timeout(MOMENT) == Err(RecvTimeoutError::Disconnected) {
+                return;
+            }
+        }
+    });
+
+    // A busy computer may only ask when the look is over.
+    let mut lists = (0..10).map(|_| {
+        rig.kill_started_hosts();
+        kedge(&rig, &["list"])
+    });
+    let first = lists.find(|list| list.out.is_empty()).unwrap();
+    assert_eq!(first.code, 0, "{first:?}");
+    assert!(first.err.contains("That's not all."), "{first:?}");
+    // Whoever has to know waits for the rest.
+    let all = start(&mut rig.kedge(&["list", "--json"]));
+    let shown = start(&mut rig.kedge(&["show", "Session 1"]));
+    thread::sleep(Duration::from_millis(300));
+    drop(is_busy);
+    app.join().unwrap();
+    let all = end(all);
+    assert_eq!(all.code, 0, "{all:?}");
+    let all: Value = serde_json::from_str(&all.out).unwrap();
+    assert_eq!(all[0]["title"], "Session 1", "{all}");
+    let shown = end(shown);
+    assert_eq!(shown.code, 0, "{shown:?}");
+}
+
 #[test]
 fn nobody_waits_for_a_session_that_is_gone() {
     let rig = Rig::new();
@@ -886,6 +959,20 @@ fn signing_in_shows_a_code() {
     let signed_out = fine(&rig, &["sign-out"]);
     assert!(signed_out.contains("aren't signed in"), "{signed_out}");
     assert_eq!(state()["state"], "signedOut");
+}
+
+/// The first host downloads a lot before it can say who's signed in.
+#[test]
+fn signing_out_is_quick_if_nobody_has_signed_in() {
+    let rig = Rig::new();
+    let nobody = "Kedge has no sign-in of its own.\n";
+    assert_eq!(fine(&rig, &["sign-out"]), nobody);
+    assert!(!rig.place.had_host(), "nobody needs a host for that");
+
+    fs::write(rig.place.folder.join(script::LATE), "").unwrap();
+    rig.start_host();
+    wait_until("the host", || rig.place.had_host());
+    assert_eq!(fine(&rig, &["sign-out"]), nobody);
 }
 
 #[test]
@@ -1169,7 +1256,7 @@ fn older_turns_go_on_where_they_were_after_a_restart() {
     // The client has only three turns now, but the screen has more.
     assert_eq!(more(&mut live), (18..=37).collect::<Vec<_>>());
     live.write("/quit");
-    assert!(live.child.wait().unwrap().success());
+    assert!(end_of(&mut live.child).success());
 }
 
 #[test]

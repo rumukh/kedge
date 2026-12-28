@@ -14,7 +14,7 @@ use ahp_types::{
 };
 use kedge_core::{
     agent::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
-    id::{ExecutionId, PromptId},
+    id::{ExecutionId, GrantId, PromptId},
 };
 use kedge_link::files;
 use kedge_store::StoreError;
@@ -79,23 +79,27 @@ impl From<StoreError> for Trouble {
 
 impl Open {
     /// Carries out what a client wants, and tells everyone what follows from it. If it isn't
-    /// saved, give the [answer](Open::answer_later) for the client to this session.
+    /// saved, give the [answer](Open::answer_later) for the client to this session. `by` is the
+    /// right with which it does this, if it's on another device.
     pub fn carry_out(
         &mut self,
         part: Part,
         action: StateAction,
         origin: ActionOrigin,
         connection: ConnectionId,
+        by: Option<GrantId>,
     ) -> Result<Accepted, Trouble> {
         if self.is_late(&action) {
             return Err(Trouble::NotSaved);
         }
         let client = origin.client_id.clone();
         self.echo = Some((action.clone(), origin));
+        self.by = by;
         let result = match part {
             Part::Session => self.change_session(&action, &client, connection),
             Part::Chat => self.change_chat(&action),
         };
+        self.by = None;
         if !matches!(result, Err(Trouble::NotSaved)) {
             self.echo = None;
         }
@@ -247,10 +251,17 @@ impl Open {
 
     // Prompts.
 
-    /// From an extension.
-    pub fn take_prompt(&mut self, prompt: Prompt) -> Result<Accepted, Trouble> {
+    /// From an extension. `by` is the right of whoever has done something in it.
+    pub fn take_prompt(
+        &mut self,
+        prompt: Prompt,
+        by: Option<GrantId>,
+    ) -> Result<Accepted, Trouble> {
         self.need_model()?;
-        self.pass_on(Input::Prompt(prompt))
+        self.by = by;
+        let taken = self.pass_on(Input::Prompt(prompt));
+        self.by = None;
+        taken
     }
 
     fn read_prompt(

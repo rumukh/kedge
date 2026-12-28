@@ -6,7 +6,7 @@ use kedge_core::{
     agent::{
         Agent, Entry, Input, KnownPrompt, ModelChoice, Output, Record, Saved, Setup, Step, Turn,
     },
-    id::{PromptId, SessionId},
+    id::{GrantId, PromptId, SessionId},
     message::{Part, UserMessage},
     time::Timestamp,
 };
@@ -42,7 +42,7 @@ pub trait Disk {
 }
 
 pub trait SavedSession {
-    fn handle(&mut self, now: Timestamp, input: Input) -> Output;
+    fn handle(&mut self, by: Option<GrantId>, now: Timestamp, input: Input) -> Output;
     fn agent(&self) -> &Agent;
     fn consults(&mut self, consults: bool);
     fn keeps_cache(&mut self, keeps: bool);
@@ -64,6 +64,8 @@ pub enum Sabotage {
     RewritesHistory,
     /// Something is done before it's saved.
     ActsFirst,
+    /// What a lost device has sent goes on.
+    TrustsForever,
 }
 
 /// A log in memory. It goes through JSON like on a real disk.
@@ -194,8 +196,11 @@ impl Disk for Memory {
 }
 
 impl SavedSession for MemorySession {
-    fn handle(&mut self, now: Timestamp, input: Input) -> Output {
+    fn handle(&mut self, by: Option<GrantId>, now: Timestamp, input: Input) -> Output {
         let input = match input {
+            Input::TakeBack(_) if self.disk.sabotage == Sabotage::TrustsForever => {
+                Input::TakeBack(Vec::new())
+            }
             Input::Prompt(mut prompt) if self.disk.sabotage == Sabotage::AcceptsTwice => {
                 let start = format!("\"turn_started\":{{\"turn\":\"{}\"", prompt.id);
                 if self.disk.log.borrow().iter().any(|it| it.contains(&start)) {
@@ -205,7 +210,7 @@ impl SavedSession for MemorySession {
             }
             input => input,
         };
-        let step = self.agent.handle(now, input);
+        let step = self.agent.handle_for(by, now, input);
         self.disk.save(step)
     }
 
@@ -307,9 +312,9 @@ impl Disk for Files {
 }
 
 impl SavedSession for FileSession {
-    fn handle(&mut self, now: Timestamp, input: Input) -> Output {
+    fn handle(&mut self, by: Option<GrantId>, now: Timestamp, input: Input) -> Output {
         let session = self.session.as_mut().unwrap();
-        session.handle(now, input).unwrap()
+        session.handle_for(by, now, input).unwrap()
     }
 
     fn agent(&self) -> &Agent {

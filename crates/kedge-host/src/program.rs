@@ -19,7 +19,7 @@ use kedge_models::{
 use kedge_store::Store;
 use kedge_tools::Tools;
 
-use crate::{Account, LINGER, Parts, Programs, SignedIn, User, start};
+use crate::{Account, KEEP_CONTENT, LINGER, Parts, Programs, SignedIn, User, start};
 
 pub fn main() -> ExitCode {
     start::main_with(parts)
@@ -57,6 +57,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         }),
         warm_up: Box::new(move || tools.warm_up()),
         linger: LINGER,
+        keep_content: KEEP_CONTENT,
     })
 }
 
@@ -135,7 +136,7 @@ impl Account for CopilotAccount {
         account.map(signed_in).map_err(|error| error.message)
     }
 
-    async fn sign_out(&self) -> Result<(), String> {
+    async fn sign_out(&self) -> Result<bool, String> {
         self.0.sign_out().await.map_err(|error| error.message)
     }
 }

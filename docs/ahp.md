@@ -39,12 +39,13 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | `x-kedge/dispatchAction` | `dispatchAction` has no answer, so after a lost connection nobody knows whether a prompt arrived. This one can be repeated until there is an answer, and still counts once |
 | `x-kedge/useModel` | AHP has a model for each message, but none for an agent that's already working |
 | `x-kedge/moveSession` | AHP only lets clients change folders if a session can have several. All clients then get its `session/workingDirectoryReplaced` |
+| Whether some sessions are still missing, in the answer to `listSessions` | Kedge doesn't wait long for its first look for sessions of GitHub Copilot, and AHP can't say that a list isn't complete yet. The rest arrives as `root/sessionAdded` |
 | `x-kedge/import` | Kedge looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
 | `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 | `x-kedge/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
 | The channel `x-kedge-extensions://`, and one for each open panel that starts with `x-kedge-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
 | The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, and restarting the host |
-| The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do |
+| The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do. When one of them loses rights, the answer says what it had set going, because that ends then |
 | `x-kedge/addressesChanged`, for other devices | Where the host can be reached from now on |
 | `x-kedge/listening`, from both sides between two devices | That a long message is still arriving, and so the other side hasn't gone |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, what a notification is about, and what a turn costs |

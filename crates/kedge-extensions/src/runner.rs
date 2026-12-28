@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kedge_core::{id::SessionId, time::Timestamp};
+use kedge_core::{
+    id::{GrantId, SessionId},
+    time::Timestamp,
+};
 use kedge_extension_messages::{
     Answer, Confirmation, Ended, Event, Failure, FailureKind, Finish, Late, Manifest, NewPanel,
     NewState, Order, Reply, Saved, Session, Task, Thrown, Want, Wish, WishId, WorkId, parts::Part,
@@ -141,6 +144,8 @@ pub struct Start {
     /// What the user has said yes to.
     pub confirmed: Option<Confirmation>,
     pub limit: Duration,
+    /// See [`Host::prompt`](super::manager::Host::prompt).
+    pub by: Option<GrantId>,
     pub cancel: CancellationToken,
     pub progress: Option<Progress>,
     pub answers: Vec<oneshot::Sender<Outcome>>,
@@ -260,6 +265,7 @@ struct Work {
     session: SessionId,
     project: Owner,
     asking: Asking,
+    by: Option<GrantId>,
     may_prompt: bool,
     prompts: usize,
     /// The panel that it gets new data for.
@@ -524,6 +530,7 @@ impl Actor {
             asking,
             confirmed,
             limit,
+            by,
             cancel,
             progress,
             answers,
@@ -559,6 +566,7 @@ impl Actor {
             session,
             project: project.clone(),
             asking,
+            by,
             may_prompt,
             prompts: 0,
             refreshes,
@@ -753,6 +761,7 @@ impl Actor {
             asking: shown.asking.clone(),
             confirmed: None,
             limit: REFRESH,
+            by: None,
             cancel: CancellationToken::new(),
             progress: None,
             answers,
@@ -1035,7 +1044,7 @@ impl Actor {
                     // Whoever has clicked only hears that it's done when it is.
                     work.open += 1;
                     let host = &self.owner.host;
-                    let sent = host.prompt(work.session, &self.version.name, text);
+                    let sent = host.prompt(work.session, &self.version.name, text, work.by);
                     let report = self.report.clone();
                     tokio::spawn(async move {
                         let sent = sent.await;

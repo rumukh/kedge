@@ -7,7 +7,7 @@
 //! for one.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::ControlFlow,
     path::Path,
     time::Duration,
@@ -18,7 +18,7 @@ use kedge_core::{
         CallEnded, Ended, Entry, KnownPrompt, Record, Saved, Status, Stretch, Turn, TurnEnd,
         TurnHead,
     },
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Cost, Part, Usage},
     time::Timestamp,
 };
@@ -85,6 +85,9 @@ const BRANCHES: &str = "
 /// Prefix of the [host's own values](SessionInfo::extra) in `info`.
 const EXTRA: &str = "extra:";
 
+/// How a [`Part::Image`] looks in JSON, up to its hash.
+const BLOB: &str = "\"blob\":\"";
+
 /// What an import has left in `info` for the next one.
 const IMPORT: &str = "import";
 
@@ -117,6 +120,8 @@ struct Now {
     changed: Timestamp,
     status: Status,
     unfinished: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grants: Vec<GrantId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -386,6 +391,33 @@ impl SessionFile {
         set_info(&self.db, info, false)
     }
 
+    /// Adds the hashes of all content that this session has.
+    pub fn add_blobs(&self, all: &mut HashSet<String>) -> Result<(), StoreError> {
+        let mut query = self.db.prepare("SELECT id FROM blobs")?;
+        for id in query.query_map([], |row| row.get(0))? {
+            all.insert(id?);
+        }
+        // The prompts of imported sessions aren't in that table. What a stretch has comes from
+        // records that are, but it's better to look once too often. Reading the JSON would take much
+        // longer than this.
+        let mut query = self.db.prepare(
+            "SELECT body, bulk FROM log WHERE seq IN (SELECT first FROM turns)
+             UNION ALL SELECT body, bulk FROM log WHERE kind = 'stretch_started'",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..2 {
+                let text: Option<String> = row.get(column)?;
+                let text = text.unwrap_or_default();
+                for (at, name) in text.match_indices(BLOB) {
+                    let id = text[at + name.len()..].split('"').next();
+                    all.extend(id.map(str::to_owned));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn remove_branch(&self, id: SessionId) -> Result<(), StoreError> {
         let sql = "DELETE FROM branches WHERE id = ?1";
         self.db.execute(sql, [id.to_string()])?;
@@ -462,6 +494,7 @@ fn set_now(db: &Connection, info: &SessionInfo, unfinished: bool) -> Result<(), 
         changed: info.changed,
         status: info.status,
         unfinished,
+        grants: info.grants.clone(),
     };
     set(db, "now", &now)
 }
@@ -634,6 +667,7 @@ pub(crate) fn read_info(db: &Connection) -> Result<Option<(SessionInfo, bool)>, 
         created: take(&mut values, "created")?,
         changed: now.changed,
         status: now.status,
+        grants: now.grants,
         extra: values
             .into_iter()
             .filter_map(|(key, value)| Some((key.strip_prefix(EXTRA)?.to_owned(), value)))

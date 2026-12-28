@@ -107,6 +107,7 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         delivery: Delivery::Queue,
         model: None,
         extra: json!(extra),
+        by: None,
     }
 }
 
@@ -164,6 +165,7 @@ pub fn read(
         delivery,
         model,
         extra,
+        by: None,
     })
 }
 
@@ -183,10 +185,18 @@ fn read_attachment(
             return read_embedded(embedded, blobs);
         }
         MessageAttachment::Resource(resource) => match Content::parse(&resource.uri) {
-            Some(Content::Blob(blob)) => Part::Image {
-                blob,
-                media_type: resource.content_type.clone().unwrap_or_default(),
-            },
+            Some(Content::Blob(blob)) => {
+                // The session that it comes from may be gone.
+                if !blobs.keep(&blob) {
+                    let label = &resource.label;
+                    let message = format!("The image \"{label}\" is gone. Attach it once more.");
+                    return Err(Fault::invalid(message));
+                }
+                Part::Image {
+                    blob,
+                    media_type: resource.content_type.clone().unwrap_or_default(),
+                }
+            }
             _ => Part::Text(describe(resource)),
         },
         _ => {
@@ -389,7 +399,8 @@ mod tests {
 
     impl Blobs for FakeBlobs {
         fn read(&self, id: &BlobId) -> io::Result<Bytes> {
-            Ok(self.0.lock().unwrap()[id].clone())
+            let content = self.0.lock().unwrap().get(id).cloned();
+            content.ok_or_else(|| io::ErrorKind::NotFound.into())
         }
 
         fn write(&self, content: &[u8]) -> io::Result<BlobId> {
@@ -401,8 +412,12 @@ mod tests {
     }
 
     fn read_json(name: &str, message: Value) -> Result<Prompt, Fault> {
+        read_with(&FakeBlobs::default(), name, message)
+    }
+
+    fn read_with(blobs: &FakeBlobs, name: &str, message: Value) -> Result<Prompt, Fault> {
         let message = serde_json::from_value(message).unwrap();
-        read(name, &message, Delivery::Queue, None, &FakeBlobs::default())
+        read(name, &message, Delivery::Queue, None, blobs)
     }
 
     fn shown(prompt: &Prompt) -> Value {
@@ -489,7 +504,8 @@ mod tests {
                 }],
             })
         };
-        let prompt = read_json("turn-1", embedded(image)).unwrap();
+        let blobs = FakeBlobs::default();
+        let prompt = read_with(&blobs, "turn-1", embedded(image)).unwrap();
 
         let expected = Part::Image {
             blob: BlobId(format!("blob-{}", image.len())),
@@ -500,9 +516,11 @@ mod tests {
         assert_eq!(message["attachments"][0]["type"], "resource");
         assert!(message["attachments"][0].get("data").is_none());
         // Somebody edits the prompt and sends it again.
-        let again = read_json("turn-2", message.clone()).unwrap();
+        let again = read_with(&blobs, "turn-2", message.clone()).unwrap();
         assert_eq!(again.message, prompt.message);
         assert_eq!(shown(&again), message);
+        // By now, the image may be gone, together with its session.
+        assert!(read_json("turn-2", message).is_err());
 
         assert!(read_json("turn-3", embedded(b"\xFF\x00 no idea")).is_err());
     }
