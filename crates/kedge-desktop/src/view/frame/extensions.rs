@@ -32,7 +32,7 @@ use crate::{
     key::HostId,
     link::Link,
     settings::Settings,
-    store::{Loaded, Store},
+    store::{Loaded, Panels, Store},
     view::{
         change_settings,
         commands::{self, WINDOW, tip},
@@ -150,13 +150,14 @@ impl Frame {
 
     /// The same panels as before. The window that was there until now may just have changed whether
     /// there are any.
-    pub(super) fn restore_panels(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restore_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_safe = cx.global::<Settings>().safe_mode;
         for (_, known) in &self.extending.known {
             known.update(cx, |known, cx| known.set_safe(is_safe, cx));
         }
-        let tabs = self.state.panels.tabs.clone();
-        self.area().update(cx, |area, cx| area.restore(tabs, cx));
+        let Panels { tabs, texts, .. } = self.state.panels.clone();
+        self.area()
+            .update(cx, |area, cx| area.restore(tabs, texts, window, cx));
     }
 
     /// The app has just been started, and nobody knows yet whether that goes well.

@@ -1,7 +1,7 @@
 //! What the user does in a panel, without a real window or a host. The test decides when the
 //! extension answers.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
@@ -52,7 +52,7 @@ impl<'a> User<'a> {
         let mut shown = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let channel = "x-kedge-panel:/todo/todos/1".to_owned();
-            let panel = cx.new(|cx| Panel::new(channel, "todo", door, cx));
+            let panel = cx.new(|cx| Panel::new(channel, "todo", BTreeMap::new(), door, cx));
             shown = Some(panel.clone());
             let frame = cx.new(|_| Frame(panel));
             Root::new(frame, window, cx)
@@ -139,6 +139,22 @@ impl<'a> User<'a> {
             window.render_frame(cx);
             window.find_by_label(label).disabled() == Some(true)
         })
+    }
+
+    /// These are from an earlier window.
+    fn restore(&mut self, texts: &[(&str, &str)]) {
+        let texts = texts.iter();
+        let texts = texts.map(|(id, text)| ((*id).to_owned(), (*text).to_owned()));
+        self.panel.update_in(self.cx, |panel, window, cx| {
+            panel.restore(texts.collect(), window, cx);
+        });
+        self.cx.run_until_parked();
+    }
+
+    /// What's nowhere else than in the fields.
+    fn texts(&self) -> Vec<(String, String)> {
+        let texts = self.panel.read_with(self.cx, Panel::texts);
+        texts.into_iter().collect()
     }
 
     /// What's on its way to the extension.
@@ -379,7 +395,7 @@ fn a_panel_that_is_gone_is_not_open_any_more(cx: &mut TestAppContext) {
     let door = Door::new(user.host.clone());
     let other = user.cx.update(|window, cx| {
         let channel = "x-kedge-panel:/todo/other/1".to_owned();
-        let other = cx.new(|cx| Panel::new(channel, "todo", door, cx));
+        let other = cx.new(|cx| Panel::new(channel, "todo", BTreeMap::new(), door, cx));
         other.update(cx, |panel, cx| {
             panel.follow(cx);
             // The click waits until the extension knows the choice.
@@ -392,6 +408,51 @@ fn a_panel_that_is_gone_is_not_open_any_more(cx: &mut TestAppContext) {
     user.cx.update(|_, _| drop(other));
     user.cx.run_until_parked();
     assert_eq!(user.host.happened(), [OPEN, PANEL_EVENT, CLOSE]);
+}
+
+#[gpui_kit::test]
+fn a_text_from_before_waits_for_its_field(cx: &mut TestAppContext) {
+    let field =
+        |value: &str| json!({ "kind": "input", "id": "name", "label": "Name", "value": value });
+    let has = |text: &str| vec![("name".to_owned(), text.to_owned())];
+    let mut user = User::new(cx, json!({ "kind": "text", "value": "Just a moment" }));
+    user.restore(&[("name", "Half\na")]);
+    assert_eq!(user.texts(), has("Half\na"));
+    // It has only one line now, and the extension wants something else in there.
+    user.show(field("Me"));
+    assert_eq!(user.field("Name"), "Half a");
+    user.show(field("Me"));
+    assert_eq!(user.field("Name"), "Half a");
+    assert_eq!(user.texts(), has("Half a"));
+
+    // The next window hears twice what the user has written, and the last one counts.
+    user.restore(&[("name", "Half a sentence")]);
+    assert_eq!(user.field("Name"), "Half a sentence");
+    user.keys("tab");
+    user.keys("enter");
+    user.answer(Ok(Value::Null));
+    assert_eq!(user.texts(), []);
+    user.show(field("Half a sentence"));
+    user.restore(&[("name", "Another")]);
+    user.restore(&[]);
+    assert_eq!(user.field("Name"), "Half a sentence");
+}
+
+#[gpui_kit::test]
+fn an_extension_that_listens_hears_a_text_from_before(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, json!({ "kind": "text", "value": "Just a moment" }));
+    user.restore(&[("draft", "x")]);
+    user.show(form(""));
+    assert_eq!(user.field("Draft"), "x");
+    user.cx.run_until_parked();
+    assert_eq!(user.answer(refused("No x")), change("draft", "x"));
+    assert_eq!(user.texts(), [("draft".to_owned(), "x".to_owned())]);
+    user.click("Draft");
+    user.keys("end");
+    user.write("y");
+    user.show(form("xy"));
+    user.answer(Ok(Value::Null));
+    assert_eq!((user.field("Draft"), user.texts()), ("xy".into(), vec![]));
 }
 
 #[gpui_kit::test]

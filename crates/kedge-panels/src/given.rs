@@ -51,6 +51,11 @@ impl Given {
         })
     }
 
+    /// What the extension wants the field to show.
+    pub fn last(&self) -> String {
+        self.last.clone().unwrap_or_default()
+    }
+
     pub fn is_refused(&self) -> bool {
         self.refused.is_some()
     }

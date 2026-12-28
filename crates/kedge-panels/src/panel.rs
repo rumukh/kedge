@@ -81,6 +81,8 @@ pub enum Event {
     Open(Target),
     /// The title or the problems are different now.
     Changed,
+    /// What the user has written here is different now, or somebody else has it as well.
+    Written,
 }
 
 pub struct Panel {
@@ -100,6 +102,9 @@ pub struct Panel {
     sheet: Option<Arc<Sheet>>,
     rows: Entity<Transcript>,
     fields: HashMap<String, Field>,
+    /// What the user has written in an earlier window, until its field is here. A row in a long list
+    /// only comes when somebody scrolls there.
+    texts: BTreeMap<String, String>,
     /// What the user has chosen, until the extension knows it.
     chosen: HashMap<String, Changed>,
     menu: Option<Menu>,
@@ -161,7 +166,14 @@ impl Focusable for Panel {
 }
 
 impl Panel {
-    pub fn new(channel: Uri, extension: &str, door: Door, cx: &mut Context<Self>) -> Self {
+    /// `texts` is what the user has written there in an earlier window, by the IDs of the fields.
+    pub fn new(
+        channel: Uri,
+        extension: &str,
+        texts: BTreeMap<String, String>,
+        door: Door,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let controls = Rc::new(Hands(cx.weak_entity()));
         let rows = cx.new(|cx| Transcript::of_rows(controls, cx));
         let heard = [
@@ -184,6 +196,7 @@ impl Panel {
             sheet: None,
             rows,
             fields: HashMap::new(),
+            texts,
             chosen: HashMap::new(),
             menu: None,
             outgoing: Outgoing::default(),
@@ -236,11 +249,64 @@ impl Panel {
 
     /// Whether the user would lose something without it.
     pub fn is_needed(&self, cx: &App) -> bool {
-        let has_text = |(id, field): (&String, &Field)| {
-            let listens = matches!(self.control(id), Some(Part::Input { listens: true, .. }));
-            field.given.is_only_here(&field.text(cx), listens)
+        self.is_waiting() || !self.texts(cx).is_empty()
+    }
+
+    fn listens(&self, id: &str) -> bool {
+        matches!(self.control(id), Some(Part::Input { listens: true, .. }))
+    }
+
+    /// What the user has written and that's nowhere else, by the IDs of the fields.
+    pub fn texts(&self, cx: &App) -> BTreeMap<String, String> {
+        let written = self.fields.iter().filter_map(|(id, field)| {
+            let text = field.text(cx);
+            let is_only_here = field.given.is_only_here(&text, self.listens(id));
+            is_only_here.then(|| (id.clone(), text))
+        });
+        self.texts.clone().into_iter().chain(written).collect()
+    }
+
+    /// Goes on with the texts from an earlier window. What isn't in there, the user has sent or
+    /// removed.
+    pub fn restore(
+        &mut self,
+        mut texts: BTreeMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old = self.texts(cx);
+        self.texts.clear();
+        for (id, field) in &self.fields {
+            match (texts.remove(id), old.get(id)) {
+                (Some(text), old) if old != Some(&text) => {
+                    self.texts.insert(id.clone(), text);
+                }
+                (None, Some(_)) => field.go_on_with(field.given.last(), window, cx),
+                _ => {}
+            }
+        }
+        let here: Vec<String> = self.texts.keys().cloned().collect();
+        self.texts.extend(texts);
+        for id in here {
+            self.put_back(&id, window, cx);
+        }
+    }
+
+    /// Puts the text from an earlier window into its field.
+    fn put_back(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let listens = self.listens(id);
+        let (Some(field), Some(text)) = (self.fields.get(id), self.texts.remove(id)) else {
+            return;
         };
-        self.is_waiting() || self.fields.iter().any(has_text)
+        field.go_on_with(text, window, cx);
+        if listens {
+            // The field may just be drawn for the first time.
+            let (id, text) = (id.to_owned(), field.text(cx));
+            cx.defer_in(window, move |this, window, cx| {
+                let value = Changed::Text(text);
+                this.act(Did::Change { id, value }.into(), window, cx);
+            });
+        }
     }
 
     pub fn shown(&self) -> &Shown {
@@ -548,6 +614,7 @@ impl Panel {
         }
         self.sync(window, cx);
         self.send(window, cx);
+        cx.emit(Event::Written);
         cx.notify();
     }
 
@@ -697,6 +764,7 @@ impl Panel {
                 field.take_over(old, window, cx);
             }
             self.fields.insert(id.to_owned(), field);
+            self.put_back(id, window, cx);
         }
         self.fields.get_mut(id)
     }
@@ -713,7 +781,7 @@ impl Panel {
                 let value = Changed::Text(text);
                 self.act(Did::Change { id, value }.into(), window, cx);
             }
-            Heard::Written(_) => {}
+            Heard::Written(_) => cx.emit(Event::Written),
             Heard::Sent(value) => {
                 if self.enter.is_pressed(id.clone(), Instant::now()) {
                     self.act(Did::Submit { id, value }.into(), window, cx);

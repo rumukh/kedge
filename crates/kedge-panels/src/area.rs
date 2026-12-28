@@ -4,6 +4,8 @@
 //! around a panel belongs to the window, so everybody sees that it comes from an extension, and from
 //! which one.
 
+use std::collections::BTreeMap;
+
 use ahp_types::common::Uri;
 use gpui_kit::{
     base::TestSupportExt as _,
@@ -29,6 +31,9 @@ use crate::{
 /// So many panels stay as they are, so that going back to a session takes no time.
 const KEPT: usize = 24;
 
+/// So many texts of the user are saved. Nobody writes in this many fields.
+const MOST_TEXTS: usize = 50;
+
 const CONTEXT: &str = "Panels";
 
 actions!(panels, [Leave]);
@@ -45,10 +50,19 @@ pub struct Tabs {
     pub current: Option<PanelName>,
 }
 
+/// What the user has written into a field, as long as nobody else has it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    /// The panel in its session, see [`link::Panel`].
+    pub channel: Uri,
+    pub field: String,
+    pub text: String,
+}
+
 pub enum Event {
     /// The user wants to go there.
     Open(Target),
-    /// Other panels are open now.
+    /// Other panels are open now, or the user has written something into one.
     Changed,
     /// Somebody wants to show a panel, so there has to be a place for it.
     Show,
@@ -78,6 +92,8 @@ pub struct Area {
     tabs: Tabs,
     /// The one that the user has looked at last comes first.
     kept: Vec<Entity<Panel>>,
+    /// What the user has written in an earlier window, until its panel is here.
+    texts: Vec<Written>,
     focus: FocusHandle,
     _heard: Subscription,
 }
@@ -98,6 +114,7 @@ impl Area {
             is_visible: false,
             tabs: Tabs::default(),
             kept: Vec::new(),
+            texts: Vec::new(),
             focus: cx.focus_handle(),
             _heard: heard,
         }
@@ -117,11 +134,44 @@ impl Area {
         &self.tabs
     }
 
-    /// Shows the same panels as before.
-    pub fn restore(&mut self, tabs: Tabs, cx: &mut Context<Self>) {
+    /// What the user has written and that's nowhere else. The latest are at the end.
+    pub fn texts(&self, cx: &App) -> Vec<Written> {
+        let kept = self.kept.iter().rev().flat_map(|panel| {
+            let panel = panel.read(cx);
+            let texts = panel.texts(cx).into_iter();
+            texts.map(|(field, text)| Written {
+                channel: panel.channel().to_owned(),
+                field,
+                text,
+            })
+        });
+        let mut texts: Vec<Written> = self.texts.iter().cloned().chain(kept).collect();
+        let surplus = texts.len().saturating_sub(MOST_TEXTS);
+        texts.drain(..surplus);
+        texts
+    }
+
+    /// Shows the same panels as before, with what the user had written there.
+    pub fn restore(
+        &mut self,
+        tabs: Tabs,
+        texts: Vec<Written>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.tabs = tabs;
+        self.texts = texts;
+        for panel in self.kept.clone() {
+            let texts = self.take_texts(panel.read(cx).channel());
+            panel.update(cx, |panel, cx| panel.restore(texts, window, cx));
+        }
         self.follow_current(cx);
         cx.notify();
+    }
+
+    fn take_texts(&mut self, channel: &str) -> BTreeMap<String, String> {
+        let texts = self.texts.extract_if(.., |it| it.channel == channel);
+        texts.map(|it| (it.field, it.text)).collect()
     }
 
     /// Something that the host has said.
@@ -186,6 +236,10 @@ impl Area {
     }
 
     // --- What's visible
+
+    pub fn is_visible(&self) -> bool {
+        self.is_visible
+    }
 
     /// Maybe another session is on the screen now, or the user may do something else with it.
     pub fn set_place(&mut self, place: Place<'_>, window: &mut Window, cx: &mut Context<Self>) {
@@ -252,9 +306,9 @@ impl Area {
         })
     }
 
-    /// Whether the user has written something into a panel that's nowhere else yet.
-    pub fn is_needed(&self, cx: &App) -> bool {
-        self.kept.iter().any(|panel| panel.read(cx).is_needed(cx))
+    /// Whether the user has done something in any of the panels that has no answer yet.
+    pub fn is_waiting(&self, cx: &App) -> bool {
+        self.kept.iter().any(|panel| panel.read(cx).is_waiting())
     }
 
     fn channel(&self, name: &PanelName) -> Option<Uri> {
@@ -293,12 +347,14 @@ impl Area {
         });
     }
 
-    fn make(&self, channel: Uri, name: &PanelName, cx: &mut Context<Self>) -> Entity<Panel> {
+    fn make(&mut self, channel: Uri, name: &PanelName, cx: &mut Context<Self>) -> Entity<Panel> {
         let door = self.extensions.read(cx).door.clone();
-        let panel = cx.new(|cx| Panel::new(channel, &name.extension, door, cx));
+        let texts = self.take_texts(&channel);
+        let panel = cx.new(|cx| Panel::new(channel, &name.extension, texts, door, cx));
         cx.subscribe(&panel, |_, _, event: &panel::Event, cx| match event {
             panel::Event::Open(target) => cx.emit(Event::Open(target.clone())),
             panel::Event::Changed => cx.notify(),
+            panel::Event::Written => cx.emit(Event::Changed),
         })
         .detach();
         panel

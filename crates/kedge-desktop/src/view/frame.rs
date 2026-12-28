@@ -685,7 +685,7 @@ impl Frame {
     /// again when there's something newer.
     pub fn prepare(&mut self, loaded: &Loaded, window: &mut Window, cx: &mut Context<Self>) {
         self.is_coming = true;
-        self.take_state(loaded.state.clone(), cx);
+        self.take_state(loaded.state.clone(), window, cx);
         if let Some((key, chat)) = loaded.shown() {
             let place = self.state.place_in(&key, &chat);
             if let Some(pane) = self.known_pane(&key, &chat, cx).cloned() {
@@ -695,10 +695,10 @@ impl Frame {
         }
     }
 
-    fn take_state(&mut self, state: State, cx: &mut Context<Self>) {
+    fn take_state(&mut self, state: State, window: &mut Window, cx: &mut Context<Self>) {
         let list = state.list.clone();
         self.state = state;
-        self.restore_panels(cx);
+        self.restore_panels(window, cx);
         self.list.update(cx, |it, _| {
             it.wish.by = list.by;
             it.wish.closed = list.closed.into_iter().collect();
@@ -707,7 +707,7 @@ impl Frame {
 
     /// Shows everything as it was before.
     pub fn restore(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        self.take_state(loaded.state, cx);
+        self.take_state(loaded.state, window, cx);
         self.begin_probation(loaded.crashes, cx);
         for saved in loaded.drafts {
             if let Some(pane) = self.known_pane(&saved.session, &saved.chat, cx).cloned() {
@@ -770,7 +770,8 @@ impl Frame {
         closed.sort();
         self.state.list.by = wish.by;
         self.state.list.closed = closed;
-        self.state.panels.tabs = self.area().read(cx).tabs().clone();
+        let area = self.area().read(cx);
+        (self.state.panels.tabs, self.state.panels.texts) = (area.tabs().clone(), area.texts(cx));
         let pane = self.pane().map(|pane| pane.read(cx));
         let pane = pane.filter(|pane| !pane.is_new() || !pane.is_blank(cx));
         self.state.shown_is_new = pane.is_some_and(Pane::is_new);
@@ -831,13 +832,11 @@ impl Frame {
     }
 
     /// Whether something would be lost if the window changed now: an image that's still loading, what
-    /// the user is just choosing or has written into a panel, or how it goes with another device
-    /// that has just got the code.
+    /// the user is just choosing, or how it goes with another device that has just got the code.
     pub fn is_busy(&self, cx: &App) -> bool {
         let mut panes = self.panes.iter();
         is_choosing(cx)
             || self.hosts.read(cx).is_pairing()
-            || self.area().read(cx).is_needed(cx)
             || panes.any(|pane| pane.read(cx).editor.read(cx).is_busy())
     }
 
@@ -848,8 +847,9 @@ impl Frame {
             || self.picker.is_some()
             || self.renaming.is_some()
             || window.has_active_dialog(cx)
-            // The next window couldn't say how a command has ended.
+            // The next window couldn't say how a command has ended, or a click in a panel.
             || panes.any(|pane| pane.read(cx).runs_command())
+            || self.area().read(cx).is_waiting(cx)
     }
 
     /// What the user is doing right now. From here on, the next window goes on with it, and this one
@@ -863,6 +863,7 @@ impl Frame {
         Late {
             drafts: panes.filter_map(|pane| pane.read(cx).saved(cx)).collect(),
             shown: shown.map(|pane| (pane.key.clone(), pane.chat.clone())),
+            texts: self.area().read(cx).texts(cx),
         }
     }
 

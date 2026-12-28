@@ -15,21 +15,26 @@ use kedge_desktop::{
     store::{self, Saved, State, Store},
 };
 use kedge_editor::{Draft, Part, Prompt};
-use kedge_link::devices::Rights;
+use kedge_link::{
+    devices::Rights,
+    extension::{HOST, TRUST_FOLDER},
+};
 use kedge_supervisor::{launch::Launcher, state::Version, version::program};
 use kedge_tests::{
     Flavour,
     script::{prompt, say},
 };
+use serde_json::{Value, json};
 use tokio::{runtime::Runtime, time::timeout};
 use uuid::Uuid;
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{VK_F2, VK_F11, VK_RETURN},
+    Input::KeyboardAndMouse::{VK_F2, VK_F9, VK_F11, VK_RETURN, VK_TAB},
     WindowsAndMessaging::{SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE},
 };
 
 use crate::{
     desktop,
+    extensions::publish,
     pair::{self, Line, Weather},
     rig::{Follower, Rig, Talk, text, wait_until},
     windows::{self, Shown},
@@ -51,13 +56,16 @@ struct Test {
 impl Test {
     /// With the app of the first version. It shows a session in which the user is writing something.
     async fn new() -> Self {
-        Self::with(None).await
+        Self::with(Self::rig(), None).await
+    }
+
+    fn rig() -> Rig {
+        Rig::supervised_with(Some(env!("CARGO_BIN_EXE_kedge-test-desktop")))
     }
 
     /// The session can also be on another device, with a line that leads there.
-    async fn with(device: Option<(&Rig, &Line)>) -> Self {
+    async fn with(rig: Rig, device: Option<(&Rig, &Line)>) -> Self {
         desktop::assert_hidden();
-        let rig = Rig::supervised_with(Some(env!("CARGO_BIN_EXE_kedge-test-desktop")));
         // Nobody starts it here, but windows say that it's what starts them.
         let launcher = launcher(&rig);
         fs::create_dir_all(launcher.parent().unwrap()).unwrap();
@@ -151,12 +159,14 @@ impl Test {
     }
 
     fn until_draft(&self, wanted: &str) {
-        let start = Instant::now();
-        while self.draft() != wanted {
-            let draft = self.draft();
-            assert!(start.elapsed() < SAVED * 20, "{draft:?} isn't {wanted:?}");
-            sleep(Duration::from_millis(20));
-        }
+        until_saved(wanted, || self.draft());
+    }
+
+    /// What's on the disk of what's only in panels.
+    fn texts(&self) -> String {
+        let state = store::look(&self.rig.place.folder.join("desktop")).state;
+        let texts = state.panels.texts.into_iter();
+        texts.map(|it| it.text).collect::<Vec<_>>().join(", ")
     }
 
     /// Waits until the host has heard that the window works. A new version only needs one if there
@@ -177,6 +187,18 @@ impl Test {
         // The first one was over long ago, or at least it doesn't have to watch the others any more.
         let end = self.app.wait().unwrap();
         assert!(end.success(), "{end}");
+    }
+}
+
+fn until_saved(wanted: &str, look: impl Fn() -> String) {
+    let start = Instant::now();
+    loop {
+        let saved = look();
+        if saved == wanted {
+            return;
+        }
+        assert!(start.elapsed() < SAVED * 20, "{saved:?} isn't {wanted:?}");
+        sleep(Duration::from_millis(20));
     }
 }
 
@@ -341,7 +363,7 @@ pub fn a_session_on_another_device_comes_along() {
     run(async {
         let (server, line) = pair::server().await;
         server.start_host();
-        let mut test = Test::with(Some((&server, &line))).await;
+        let mut test = Test::with(Test::rig(), Some((&server, &line))).await;
         let first = test.window_of("first");
         windows::press(first.window, b'T');
         let second = test.change_to("second").await;
@@ -376,6 +398,57 @@ pub fn a_session_on_another_device_comes_along() {
         assert_eq!(owner.chat(&talk).turns.len(), 2);
         assert!(owner.chat(&talk).active_turn.is_none());
         test.close(fourth);
+    });
+}
+
+/// The extension only hears about this one when somebody presses Enter.
+const NOTES: &str = r#"
+import { extension, input } from "kedge";
+
+export default extension({
+  name: "notes",
+  description: "Takes notes.",
+  panels: {
+    main: {
+      title: "Notes",
+      view: () => input({ id: "note", label: "Note", onSubmit: () => {} }),
+    },
+  },
+});
+"#;
+
+/// A text that only the window knows doesn't keep it from changing. It goes along.
+pub fn a_text_in_a_panel_comes_along() {
+    run(async {
+        let mut test = Test::with(Test::rig().and_extensions(), None).await;
+        test.rig.file("notes.ts", NOTES);
+        let trust = json!({ "channel": HOST, "folder": test.rig.project(), "trusted": true });
+        let trusted = test.client.client.request::<Value>(TRUST_FOLDER, trust);
+        trusted.await.unwrap();
+        // The window shows a panel that somebody has asked for.
+        let make = prompt("Notes", &[publish("notes.ts"), say("There they are.")]);
+        test.client.ask(&test.talk, &make).await;
+        let desktop = test.rig.place.folder.join("desktop");
+        wait_until("the panel", || store::look(&desktop).state.panels.is_open);
+
+        let write = |window: Shown, letters: &[u8]| {
+            // Until it's there, nobody can write in it.
+            sleep(SAVED * 2);
+            for key in [VK_F9 as u8, VK_TAB as u8].iter().chain(letters) {
+                windows::press(window.window, *key);
+            }
+        };
+        let first = test.window_of("first");
+        write(first, b"MILK");
+        until_saved("milk", || test.texts());
+        let second = test.change_to("second").await;
+        assert_eq!(test.texts(), "milk");
+        write(second, b"SHAKE");
+        until_saved("milkshake", || test.texts());
+        windows::press(second.window, VK_RETURN as u8);
+        until_saved("", || test.texts());
+        assert_eq!(test.draft(), DRAFT);
+        test.close(second);
     });
 }
 

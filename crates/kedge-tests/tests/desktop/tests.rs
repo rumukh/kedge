@@ -196,6 +196,11 @@ pub const ALL: &[Test] = &[
     ),
     #[cfg(windows)]
     (
+        "a_text_in_a_panel_comes_along",
+        versions::a_text_in_a_panel_comes_along,
+    ),
+    #[cfg(windows)]
+    (
         "a_window_in_use_can_stay_after_all",
         versions::a_window_in_use_can_stay_after_all,
     ),
