@@ -69,7 +69,13 @@ fn write_out(text: &str) {
 
 /// Prints a line to the standard error output. If nobody sees it, that's fine.
 pub fn note(line: &str) {
-    let _ = writeln!(anstream::stderr(), "{}", clean(line));
+    write_note(&format!("{}\n", clean(line)));
+}
+
+/// In one piece, or a program that joins both of our outputs could put something else between a
+/// line and its end.
+fn write_note(line: &str) {
+    let _ = anstream::stderr().write_all(line.as_bytes());
 }
 
 /// Shows characters that would do something to the terminal, or that change what other text looks
@@ -121,7 +127,16 @@ impl Screen for Script {
     }
 
     fn note(&mut self, line: &str) {
-        let _ = writeln!(anstream::stderr(), "{DIM}{}{PLAIN}", clean(line));
+        // A program that takes out the colours writes what's between them in one piece.
+        write_note(&format!("{DIM}{}\n{PLAIN}", clean(line)));
+    }
+
+    /// The model's words follow at once. A program that joins both outputs may get those first, and
+    /// then this would be in the middle of a sentence.
+    fn aside(&mut self, line: &str) {
+        if io::stderr().is_terminal() {
+            self.note(line);
+        }
     }
 
     /// The user has just written it.
