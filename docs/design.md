@@ -169,9 +169,20 @@ In other folders, everything except reading needs approval.
 | For example | Accepts | A long request costs | Normal | Long |
 |---|---|---|---|---|
 | Claude Opus 5.6 | 1,000,000 tokens | the same | 800,000 | |
-| GPT-6.2 Sol | 872,000 | twice as much above 272,000 | 245,000 | 698,000 |
+| GPT-6.2 Sol | 1,050,000 | twice as much above 272,000 | 245,000 | 840,000 |
 | Claude Haiku 5.5 | 936,000 | five times as much above 100,000 | 90,000 | 749,000 |
 | Claude Haiku 4.5 | 136,000 | the same | 109,000 | |
+
+**A higher limit costs more, not less.** The agent remembers what it has read for longer, and that's the reason for it. But every step reads the whole conversation once more. From the server's cache, that's cheap, but it adds up. And the cache only lasts for an hour, so after a longer break, all of it costs the full price again. In a replay, seven real sessions with 1,158 steps and their real breaks would have cost this much with Claude Opus 5.6:
+
+| Limit | AI credits | Cleared |
+|---|---|---|
+| 200,000 tokens | 18,300 | 45 times |
+| 400,000 | 22,500 | 19 times |
+| 600,000 | 25,100 | 10 times |
+| 800,000 | 29,700 | 6 times |
+
+If the agent has to read half of what was cleared again, 800,000 still cost 50% more than 200,000. With GPT-6.2 Sol, a long context would have cost 2.7 times as much as the normal one.
 
 Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
 
@@ -179,10 +190,10 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 2. Older tool outputs are cleared if they have more than 1 KB or an image. Older thinking goes out, too.
 3. If that still leaves more than 60%, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10%.
 
-**A fresh stretch starts small,** however much the model accepts, because nothing of it is in the cache. So these shares are of 400,000 tokens at most, and never of a long context. That way, it has up to 240,000 tokens and always starts at the normal price. In a replay of 1,158 steps of real work with Claude's prices, twice as much would have cost 14% more, and half as much only 5% less.
+**A fresh stretch starts small,** however much the model accepts, because nothing of it is in the cache. So these shares are of 400,000 tokens at most, and never of a long context. That way, it has up to 240,000 tokens and always starts at the normal price. In the same replay, twice as much would have cost 12% more, and half as much only 6% less.
 
 - **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: what was said, each call, and the start and the end of its output, which get shorter the less room there is. So already its first request fits.
-- **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most.
+- **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most, unless this conversation has already shown how that family of models counts.
 - **A note says what was cleared,** without any alarm, because it's normal upkeep.
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.

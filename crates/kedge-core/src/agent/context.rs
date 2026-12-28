@@ -12,7 +12,7 @@
 //!
 //! For the same code, Claude Opus 5.6 counts a token for every 2.3 bytes, and GPT-6 for every 3.6.
 //! So our own estimate is what Claude would count. It's only for what no server has counted yet, and
-//! it's corrected by [what one has counted](ratio).
+//! it's corrected by [what they have counted before](ratio).
 
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use super::{
     input::ModelChoice,
     record::{Stretch, StretchReason},
     retell::retell,
-    state::{Measured, State},
+    state::{Counted, Measured, State},
     words,
 };
 use crate::{
@@ -119,10 +119,11 @@ pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
         }
         return start(StretchReason::Repair, material);
     }
-    // It can't get any smaller, unless the server disagrees.
-    let is_smallest = state.history.len() == head.messages
-        && head.smallest_for.as_ref() == Some(&state.carried.model);
-    let is_full = !is_smallest && used(state, setup) > limit(state, setup);
+    // If it was made for this model, it's small enough, or it can't get any smaller. Unless the
+    // server disagrees, of course.
+    let is_fine = state.history.len() == head.messages
+        && head.made_for.as_ref() == Some(&state.carried.model);
+    let is_full = !is_fine && used(state, setup) > limit(state, setup);
     if is_full || trouble.too_long > head.too_long {
         return shrink(state, setup);
     }
@@ -382,31 +383,34 @@ impl Sizes {
     }
 }
 
-/// How many tokens the server has counted for each one we have estimated.
+/// How many tokens the server of this model counts for each one we have estimated.
 ///
 /// Without this, a fresh stretch could still be too large by the server's count. Then every step
 /// would start another one.
 fn ratio(state: &State) -> f64 {
-    let (Some(measured), Some(head)) = (&state.measured, &state.stretch) else {
-        return 1.0;
+    let ratio = |counted: &Counted| {
+        // The lowest one is what GPT counts. With less than that, there was much that didn't count,
+        // but what stays may.
+        (counted.tokens as f64 / counted.estimate.max(1) as f64).clamp(0.6, 8.0)
     };
-    let sent = &state.history[..measured.sent];
-    let estimate = fixed(&head.system, &head.tools) + tokens(sent);
-    // The lowest one is what GPT counts. With less than that, there was much that didn't count, but
-    // what stays may.
-    let ratio = (measured.input as f64 / estimate.max(1) as f64).clamp(0.6, 8.0);
-    match counts(state, measured) {
-        true => ratio,
+    let counted = &state.carried.counted;
+    match counted.get(family(&state.carried.model.model)) {
+        Some(counted) => ratio(counted),
         // Maybe this is the model that counts the most.
-        false => ratio.max(1.0),
+        None => counted.values().map(ratio).fold(1.0, f64::max),
     }
 }
 
-/// Whether what the server has counted also holds for the current model. Models of one family count
-/// alike, such as `gpt-6-sol` and `gpt-6-luna`.
-fn counts(state: &State, measured: &Measured) -> bool {
-    let family = |name: &str| name.split('-').next().map(str::to_owned);
-    family(&measured.model) == family(&state.carried.model.model)
+/// Models of one family count alike, such as `gpt-6-sol` and `gpt-6-luna`.
+pub(super) fn family(model: &str) -> &str {
+    model.split('-').next().unwrap_or(model)
+}
+
+/// Our own estimate for a request with this many messages.
+pub(super) fn estimate(state: &State, messages: usize) -> u64 {
+    let head = state.stretch.as_ref();
+    let fixed = head.map_or(0, |head| fixed(&head.system, &head.tools));
+    fixed + tokens(&state.history[..messages])
 }
 
 /// The most tokens the next request may have. If the server has rejected one, it's half of that,
@@ -440,13 +444,13 @@ fn used(state: &State, setup: &Setup) -> u64 {
 
 /// The same once there's a stretch. The part that the server has already counted is exact.
 pub(super) fn size(state: &State) -> u64 {
-    if let Some(measured) = state.measured.as_ref().filter(|it| counts(state, it)) {
-        let new = tokens(&state.history[measured.messages..]);
-        return measured.tokens + (new as f64 * ratio(state)) as u64;
-    }
-    let head = state.stretch.as_ref();
-    let fixed = head.map_or(0, |head| fixed(&head.system, &head.tools));
-    ((fixed + tokens(&state.history)) as f64 * ratio(state)) as u64
+    let model = &state.carried.model.model;
+    let is_alike = |measured: &&Measured| family(&measured.model) == family(model);
+    let (known, new) = match state.measured.as_ref().filter(is_alike) {
+        Some(measured) => (measured.tokens, tokens(&state.history[measured.messages..])),
+        None => (0, estimate(state, state.history.len())),
+    };
+    known + (new as f64 * ratio(state)) as u64
 }
 
 pub(super) fn context_use(state: &State, setup: &Setup) -> ContextUse {
