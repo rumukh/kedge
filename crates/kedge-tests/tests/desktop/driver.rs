@@ -302,6 +302,15 @@ impl Driver {
         }
     }
 
+    /// What a screen reader would say about it.
+    pub fn label(&mut self, id: impl Into<ElementId>) -> String {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let label = window.find(id).label().map(str::to_owned);
+            label.expect("it has a label")
+        })
+    }
+
     pub fn is_there(&mut self, id: impl Into<ElementId>) -> bool {
         self.window(|window, cx| {
             window.render_frame(cx);

@@ -5,10 +5,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{Context, EventEmitter};
+use gpui_kit::{App, AppContext as _, Context, EventEmitter, Task};
 use kedge_link::{
     client::{Options, Patience, Target},
-    remote::{known, reach::Way},
+    remote::{
+        address::Address,
+        code::Code,
+        key::{DeviceId, DeviceKey},
+        known::{self, Known},
+        pairing::{own_name, pair},
+        reach::Way,
+    },
 };
 use tokio::{sync::mpsc::UnboundedReceiver, task::yield_now};
 
@@ -186,6 +193,68 @@ impl Hosts {
         for id in changed {
             Self::tell(&id, vec![News::Device, News::List], cx);
         }
+    }
+
+    /// Who this computer is for the others.
+    pub fn own_id(&self, cx: &App) -> Task<Option<DeviceId>> {
+        let Some(reach) = &self.reach else {
+            return Task::ready(None);
+        };
+        let folder = reach.folder.clone();
+        cx.background_spawn(async move {
+            let key = DeviceKey::load(&folder).ok()?;
+            Some(key.public().id())
+        })
+    }
+
+    /// Changes the list of the devices that are paired with this one, and shows that at once. Every
+    /// error is for the user.
+    pub fn change_devices(
+        &self,
+        change: impl FnOnce(&Known) -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(reach) = &self.reach else {
+            return Task::ready(Err("There's no list of devices.".into()));
+        };
+        let known = Known::new(&reach.folder);
+        let work = async move { (change(&known), known.list().ok()) };
+        let work = cx.background_spawn(work);
+        cx.spawn(async move |this, cx| {
+            let (done, list) = work.await;
+            if let Some(list) = list {
+                let _ = this.update(cx, |this, cx| this.set_devices(&list, cx));
+            }
+            done
+        })
+    }
+
+    /// Pairs this computer with the device that shows this code. The error is for the user.
+    pub fn pair(
+        &self,
+        addresses: Vec<Address>,
+        code: Code,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<known::Device, String>> {
+        let Some(reach) = &self.reach else {
+            return Task::ready(Err("There's no list of devices.".into()));
+        };
+        let folder = reach.folder.clone();
+        let link = self.here().link.clone();
+        let work = async move {
+            let name = own_name();
+            let pairing = pair(&folder, &addresses, &code, &name);
+            let device = link.with_tokio(pairing).await?;
+            Ok::<_, String>((device, Known::new(&folder).list().ok()))
+        };
+        let work = cx.background_spawn(work);
+        cx.spawn(async move |this, cx| {
+            let (device, list) = work.await?;
+            if let Some(list) = list {
+                let _ = this.update(cx, |this, cx| this.set_devices(&list, cx));
+            }
+            Ok(device)
+        })
     }
 
     /// Makes sure that this host is here. The user may have forgotten its device, but there's still

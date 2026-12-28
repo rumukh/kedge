@@ -40,6 +40,7 @@ actions!(
         /// What sub-agents did.
         ShowChats,
         OpenSettings,
+        ShowDevices,
         LargerText,
         SmallerText,
         NormalText,
@@ -133,6 +134,7 @@ pub const COMMANDS: &[Command] = commands! {
     "Kedge": [
         "All commands and keys" ShowCommands ["f1", "ctrl-shift-p"],
         "Settings" OpenSettings ["ctrl-,"],
+        "Other devices" ShowDevices ["ctrl-shift-d"],
         "Larger text" LargerText ["ctrl-=", "ctrl-+"],
         "Smaller text" SmallerText ["ctrl--"],
         "Normal text" NormalText ["ctrl-0"],

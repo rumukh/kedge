@@ -22,11 +22,16 @@ use jiff::Timestamp;
 use kedge_editor::{Part, Prompt};
 use kedge_link::{
     client::Failure,
+    devices::{
+        CHANGE_DEVICE, ChangeDevice, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice,
+        Rights, STOP_PAIRING, StartPairing, StopPairing,
+    },
     extension::{
         self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder,
         UseModel,
     },
     files,
+    remote::key::DeviceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -382,6 +387,45 @@ impl Link {
         let channel: Uri = HOST.into();
         let params = json!({ "channel": channel });
         self.request::<Value>(method, params).await.map(drop)
+    }
+}
+
+/// The devices that get in there.
+impl Link {
+    /// Whoever has this code gets in. An older one isn't good any more.
+    pub async fn make_code(&self, rights: Rights) -> Result<PairingCode, Failure> {
+        let channel = DEVICES.into();
+        self.request(PAIR, StartPairing { channel, rights }).await
+    }
+
+    pub async fn take_code_back(&self, id: &str) -> Done {
+        let params = StopPairing {
+            channel: DEVICES.into(),
+            id: id.to_owned(),
+        };
+        self.request::<Value>(STOP_PAIRING, params).await.map(drop)
+    }
+
+    /// What it's called, or what it may do. Without one of them, that stays as it is.
+    pub async fn change_guest(
+        &self,
+        device: DeviceId,
+        name: Option<String>,
+        rights: Option<Rights>,
+    ) -> Done {
+        let params = ChangeDevice {
+            channel: DEVICES.into(),
+            device,
+            name,
+            rights,
+        };
+        self.request::<Value>(CHANGE_DEVICE, params).await.map(drop)
+    }
+
+    pub async fn lock_out(&self, device: DeviceId) -> Done {
+        let channel = DEVICES.into();
+        let params = RemoveDevice { channel, device };
+        self.request::<Value>(REMOVE_DEVICE, params).await.map(drop)
     }
 }
 

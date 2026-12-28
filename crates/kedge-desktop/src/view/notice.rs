@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use kedge_link::{client::NOT_WELCOME, extension::SignIn};
 
-use super::{icon::Icon, look::Look as _};
+use super::{commands, icon::Icon, look::Look as _};
 use crate::{
     host::{Host, PATIENCE},
     link::Connection,
@@ -214,6 +214,12 @@ impl Notice {
     }
 
     fn buttons(&self, host: &Host) -> Vec<Button> {
+        let is_over = matches!(self, Self::NoHost(problem) if problem == NOT_WELCOME);
+        if is_over || *self == Self::NotPaired {
+            // Only a new code helps, and that's entered there.
+            let devices = Button::new("devices").small().outline().label("Devices…");
+            return vec![devices.on_click(commands::run(commands::ShowDevices))];
+        }
         if !host.can_change() {
             return Vec::new();
         }
@@ -339,6 +345,7 @@ mod tests {
             rights: Rights::Full,
             seen: None,
             is_paired: true,
+            address: None,
         };
         let there = HostId::nobody();
         let mut host = Host::there(there, Link::to_nowhere(), device.clone());
@@ -348,6 +355,7 @@ mod tests {
         assert_eq!(title(&host).unwrap(), "server isn't there");
         host.take(Update::Connection(Connection::NoHost(NOT_WELCOME.into())));
         assert_eq!(title(&host).unwrap(), "server doesn't let you in");
+        assert_eq!(after(&host, 3).unwrap().buttons(&host).len(), 1);
         host.take(Update::Connection(Connection::Connected {
             restarted: false,
         }));
@@ -364,7 +372,7 @@ mod tests {
             ..device
         });
         assert_eq!(after(&host, 0), Some(Notice::NotPaired));
-        assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 0);
+        assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 1);
     }
 
     #[test]

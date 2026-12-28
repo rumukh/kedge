@@ -27,6 +27,7 @@ use ahp_types::{
 use jiff::Timestamp;
 use kedge_link::{
     client::{Client, Event, Failure, Options},
+    devices::{DEVICES, DevicesState},
     extension::{self, Dispatched, HostState, Welcome},
 };
 use kedge_transcript::document::Document;
@@ -72,6 +73,8 @@ pub enum Update {
     Connection(Connection),
     Models(Vec<SessionModelInfo>),
     About(Box<HostState>),
+    /// Which devices get in there. Only comes if somebody has asked for it.
+    Guests(Box<DevicesState>),
     /// All sessions there are.
     Sessions(Vec<SessionSummary>),
     SessionAdded(Box<SessionSummary>),
@@ -363,6 +366,12 @@ impl Follower {
                 };
                 Update::About(about.into())
             }
+            Event::Changed(change) if change.channel == DEVICES => {
+                let Some(guests) = DevicesState::from_action(&change.action) else {
+                    return;
+                };
+                Update::Guests(guests.into())
+            }
             Event::Changed(change) => Update::Changed(change),
             Event::Gone(channel) => Update::Gone(channel),
             Event::Unavailable { channel, problem } => Update::Unavailable { channel, problem },
@@ -398,6 +407,12 @@ impl Follower {
             SnapshotState::Unknown(state) if channel == extension::HOST => {
                 match serde_json::from_value::<HostState>(state) {
                     Ok(about) => self.tell(Update::About(about.into())),
+                    Err(error) => tracing::warn!("the host says strange things: {error}"),
+                }
+            }
+            SnapshotState::Unknown(state) if channel == DEVICES => {
+                match serde_json::from_value::<DevicesState>(state) {
+                    Ok(guests) => self.tell(Update::Guests(guests.into())),
                     Err(error) => tracing::warn!("the host says strange things: {error}"),
                 }
             }

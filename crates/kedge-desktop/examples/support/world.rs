@@ -177,6 +177,23 @@ pub fn sessions(status: u32) -> Update {
     ])))
 }
 
+/// The devices that get in somewhere.
+pub fn guests() -> Update {
+    Update::Guests(from(json!({
+        "devices": [
+            {
+                "id": "a1", "name": "laptop", "rights": "full", "pairedAt": ago(60 * 24 * 12),
+                "connectedSince": ago(95), "lastSeen": ago(0),
+            },
+            {
+                "id": "b2", "name": "living room", "rights": "viewOnly",
+                "pairedAt": ago(60 * 24 * 3), "pairedBy": "laptop", "lastSeen": ago(60 * 26),
+            },
+        ],
+        "network": { "port": 7373 },
+    })))
+}
+
 /// The sessions on another device, which has other paths. The user is looking at the first one.
 pub fn sessions_there(status: u32) -> Update {
     let day = 24 * 60;

@@ -344,7 +344,7 @@ The typing test showed what GPUI needs on Windows to stay fast:
 
 ### Sessions on other devices
 
-The window shows the sessions of all devices that are paired with this one, in the same list. `kedge pair` makes two devices know each other, and the app notices that within a second.
+The window shows the sessions of all devices that are paired with this one, in the same list. If `kedge` changes something about them, the app notices that within a second.
 
 - **Never on the wrong computer.** The name of the device is at each of its rows and projects in the list. It's the first thing above the conversation, and it's in the prompt, in every question and on the button that allows something. What's on this computer has no name. In the code, whoever asks for a host never gets another one instead. Paths on another device are of a type of their own, so nothing here can open them by mistake.
 - **Nothing here waits for another device.** Each has a connection of its own, on other threads. So the start, the list, typing and the sessions here are as fast as without any. That was measured with a second device that also had 300 sessions, once with nothing getting through to it, and once with a very slow network. While the app looks for a device that's gone, it needs 0.5 % of a core.
@@ -352,6 +352,9 @@ The window shows the sessions of all devices that are paired with this one, in t
 - **A prompt waits for its device** above the editor, like one that waits for the agent, and with the same buttons and keys. It's still there after a restart, runs once when the device is back, and doesn't run at all if the user has taken it back. For that, the client sends nothing as long as the user knows that there's no connection.
 - **A new session says on which device it is.** Ctrl+N always starts with this computer, so the same keys never mean another one. Ctrl+Shift+N goes to the next device, and the plus next to a project stays on the device of that project. What the user has already written goes along. The host there looks for folders, so choosing one is the same everywhere. If the device isn't there, the first prompt waits like any other. For that, the app remembers which folders the user trusts there, but that host still has the last word when the session begins.
 - **A file from this computer goes along.** If the user drops one on a prompt for another device, the app copies it there before it sends the prompt, and the agent gets its new path. If it's a folder, or if the file is gone, the user hears that at once, and not when the device is back.
+- **Pairing starts on either side.** On the page "Other devices", the user enters the address and the code that another device shows, for example a server without a screen on which they've run `kedge pair`. Or the page shows both, so that another device gets in here. Kedge doesn't listen to the network before that, because Windows then asks the user about it. The code isn't good any more once the page is closed.
+- **The page says who gets in,** here and on each other device where the user has full control. So a lost device can be locked out everywhere from one place. Nobody can lock out the computer that they're using by mistake.
+- **A device that the user forgets gets nothing any more.** Prompts that still wait for it go back into their drafts. Otherwise, they would go out if the two are paired again a month later.
 - **Where the user may only watch,** there's no prompt, and nothing else that could change something. What they've seen isn't new any more, but only here.
 - **What only exists there** can't be opened here. That goes for files and also for addresses such as `localhost`, which would lead to this computer. The window says so instead.
 

@@ -500,6 +500,26 @@ impl Pane {
         self.outbox_changed(cx);
     }
 
+    /// If the user has forgotten the device, nothing goes there any more. Otherwise, prompts from long
+    /// ago would go out if the two are paired again. They become a part of the draft.
+    pub(super) fn look_for_the_end(&mut self, cx: &mut Context<Self>) {
+        let device = self.host(cx).device.as_ref();
+        if self.outbox.is_empty() || device.is_none_or(|device| device.is_paired) {
+            return;
+        }
+        let reason = self.host(cx).only_watched().unwrap_or_default();
+        while !self.outbox.is_empty() {
+            let last = self.outbox.prompts.len() - 1;
+            let old = self.outbox.withdraw(last);
+            self.editor.update(cx, |editor, cx| match old.is_removal() {
+                true => editor.arrived(old.id, cx),
+                false => editor.failed(old.id, reason.clone(), cx),
+            });
+        }
+        self.save(cx);
+        self.outbox_changed(cx);
+    }
+
     /// Whether the session is coming into being right now, with the folder and the model that the
     /// user has chosen.
     pub(super) fn is_locked(&self) -> bool {

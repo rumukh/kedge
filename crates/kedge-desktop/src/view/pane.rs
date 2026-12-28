@@ -502,6 +502,7 @@ impl Pane {
                 cx.notify();
             }
             News::Device => {
+                self.look_for_the_end(cx);
                 self.tell_device(cx);
                 self.look_for_obstacles(cx);
                 cx.notify();
@@ -972,6 +973,11 @@ impl Pane {
         self.outbox_changed(cx);
         self.word_later(cx);
         self.save_soon(cx);
+        // What the editor sends again comes first.
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |this, cx| this.look_for_the_end(cx));
+        });
     }
 }
 

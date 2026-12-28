@@ -21,7 +21,8 @@ use ahp_types::{
 };
 use jiff::Timestamp;
 use kedge_link::{
-    devices::Rights,
+    client::NOT_WELCOME,
+    devices::{DEVICES, DevicesState, Rights},
     extension::{self, CONTEXT_TIER, HostState, SessionExtra, THINKING_LEVEL, Welcome},
     remote::known,
 };
@@ -52,6 +53,8 @@ pub struct Device {
     pub seen: Option<Timestamp>,
     /// If the user has forgotten it, there can still be drafts for its sessions.
     pub is_paired: bool,
+    /// Where it was the last time.
+    pub address: Option<String>,
 }
 
 impl Device {
@@ -62,6 +65,7 @@ impl Device {
             rights: Rights::ViewOnly,
             seen: None,
             is_paired: false,
+            address: None,
         }
     }
 }
@@ -74,6 +78,7 @@ impl From<&known::Device> for Device {
             rights: device.rights,
             seen: seen.and_then(|seen| seen.try_into().ok()),
             is_paired: true,
+            address: device.addresses.first().map(ToString::to_string),
         }
     }
 }
@@ -91,6 +96,8 @@ pub struct Host {
     /// The folders that the user trusted there the last time, as long as nothing newer is known.
     trusted: Vec<String>,
     pub models: Vec<SessionModelInfo>,
+    /// The devices that get in there, as long as somebody wants to know that.
+    pub guests: Option<DevicesState>,
     pub sessions: Sessions,
     /// The states of sessions that somebody looks at.
     open: HashMap<Uri, SessionState>,
@@ -110,6 +117,8 @@ pub enum News {
     /// Who's signed in, which folders are trusted, and the like.
     About,
     Models,
+    /// Which devices get in there.
+    Guests,
     /// Something in the list of sessions.
     List,
     /// A session has come to a point that the user may want to know about.
@@ -137,6 +146,7 @@ impl Host {
             about: None,
             trusted: Vec::new(),
             models: Vec::new(),
+            guests: None,
             open: HashMap::new(),
             chats: HashMap::new(),
             documents: HashMap::new(),
@@ -198,12 +208,18 @@ impl Host {
         })
     }
 
+    /// Whether the other device doesn't let this one in. Then only pairing the two again helps.
+    pub fn is_locked_out(&self) -> bool {
+        matches!(&self.connection, Connection::NoHost(why) if why == NOT_WELCOME)
+    }
+
     /// Why nothing can be changed there at the moment. It would only happen when the device is back,
     /// and nobody would expect it then.
     pub fn refusal(&self, now: Instant) -> Option<String> {
         let place = self.place()?;
         match self.is_there(now) {
             true => self.only_watched(),
+            false if self.is_locked_out() => Some(format!("{place} doesn't let you in.")),
             false => Some(format!("{place} isn't there at the moment.")),
         }
     }
@@ -275,6 +291,10 @@ impl Host {
             Update::About(about) => {
                 self.about = Some(*about);
                 vec![News::About]
+            }
+            Update::Guests(guests) => {
+                self.guests = Some(*guests);
+                vec![News::Guests]
             }
             Update::Sessions(summaries) => {
                 let seen = self.only_seen_here();
@@ -367,6 +387,11 @@ impl Host {
     /// Something doesn't exist any more.
     fn forget(&mut self, channel: Uri) -> Vec<News> {
         self.trouble.remove(&channel);
+        if channel == DEVICES {
+            // The user may only watch there from now on.
+            self.guests = None;
+            return vec![News::Guests];
+        }
         drop_elsewhere(self.documents.remove(&channel));
         if let Some(chat) = self.chats.remove(&channel) {
             drop_elsewhere(Some(chat));
@@ -387,6 +412,9 @@ impl Host {
     pub fn close(&mut self, channel: &str) {
         self.link.unsubscribe(channel);
         self.trouble.remove(channel);
+        if channel == DEVICES {
+            self.guests = None;
+        }
         drop_elsewhere(self.documents.remove(channel));
         drop_elsewhere(self.chats.remove(channel));
         drop_elsewhere(self.open.remove(channel));
@@ -609,6 +637,7 @@ mod tests {
             rights,
             seen: None,
             is_paired: true,
+            address: None,
         }
     }
 

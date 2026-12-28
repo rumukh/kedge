@@ -2,8 +2,8 @@
 //! the folders that the user trusts, and the account.
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Window,
+    Action as _, App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::{
         ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonGroup, ButtonVariants as _},
@@ -14,13 +14,14 @@ use kedge_link::{client::Failure, extension::SignIn};
 
 use super::{
     change_settings,
+    commands::ShowDevices,
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
 };
 use crate::{
     folder::Folder,
-    host::News,
+    host::{Host, News},
     settings::{Appearance, Settings, TextSize},
 };
 
@@ -227,6 +228,27 @@ impl Preferences {
         )
     }
 
+    fn devices(&self, cx: &mut Context<Self>) -> Div {
+        let hosts = self.hosts.read(cx).iter();
+        let names: Vec<&str> = hosts.filter_map(Host::place).collect();
+        let text = match names.is_empty() {
+            true => {
+                "Work with the sessions on your other devices from here, or with these from there."
+                    .to_owned()
+            }
+            false => format!("From here, you work with {}.", names.join(", ")),
+        };
+        let open = Button::new("devices")
+            .label("Devices…")
+            .outline()
+            .small()
+            .on_click(|_, window, cx| {
+                window.close_dialog(cx);
+                window.dispatch_action(ShowDevices.boxed_clone(), cx);
+            });
+        row("Other devices", Some(text.into()), open, cx)
+    }
+
     fn host(&self, cx: &mut Context<Self>) -> Div {
         let link = self.hosts.read(cx).here().link.clone();
         let text = format!(
@@ -295,6 +317,8 @@ impl Render for Preferences {
             .child(self.trusted_folders(cx))
             .child(line())
             .child(self.account(cx))
+            .child(line())
+            .child(self.devices(cx))
             .child(line())
             .child(self.host(cx))
             .children(problem)

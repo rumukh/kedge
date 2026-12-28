@@ -226,7 +226,7 @@ pub fn play(part: &str) {
     }
 }
 
-fn data() -> PathBuf {
+pub fn data() -> PathBuf {
     env::var_os("KEDGE_FOLDER").unwrap().into()
 }
 

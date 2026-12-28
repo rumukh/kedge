@@ -269,6 +269,14 @@ const SCENES: &[Scene] = &[
         keys: &["ctrl-,"],
     },
     Scene {
+        name: "devices",
+        updates: || with(finished(), [world::guests()]),
+        there: || with(server("full", 1 | 32), [world::guests()]),
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-d"],
+    },
+    Scene {
         name: "imported",
         updates: || {
             let import = json!({ "from": "copilot", "client": "desktop" });

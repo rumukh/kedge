@@ -12,6 +12,7 @@ use kedge_link::client::Failure;
 
 use super::{
     change_settings, commands,
+    devices::DevicesPage,
     hosts::{Changed, Hosts},
     list::{List, Unsent, Wanted},
     look::apply,
@@ -22,7 +23,7 @@ use super::{
 };
 use crate::{
     folder::Folder,
-    host::{self, Host, News},
+    host::{self, News},
     key::{HostId, SessionKey},
     link::Link,
     settings::{Settings, TextSize},
@@ -118,8 +119,13 @@ impl Frame {
                 apply(&settings, window.appearance(), cx);
             }),
             cx.observe_keystrokes(|this, _, _, _| this.paint_soon()),
-            // What had it isn't there any more, and without it, no key would do anything.
-            cx.on_focus_lost(window, |this, window, cx| this.focus_pane(window, cx)),
+            // What had it isn't there any more, and without it, no key would do anything. Dialogs see
+            // to that themselves.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.focus_pane(window, cx);
+                }
+            }),
             // The kit draws its short notices outside of this. They go away by themselves, so the
             // Tab key shouldn't lead there. None of the window's keys would work from there.
             cx.on_focus_out(&focus, window, |this, _, window, cx| {
@@ -469,14 +475,7 @@ impl Frame {
             .map(|host| (host.id.clone(), host.is_there(now)))
             .collect();
         if places.len() < 2 {
-            let watched = hosts.iter().find_map(Host::only_watched);
-            let text = watched.unwrap_or_else(|| {
-                "This computer isn't paired with another one yet. Run `kedge pair` on the other \
-                 one, and it says how that works."
-                    .into()
-            });
-            window.push_notification(Notification::info(text).id::<Refused>(), cx);
-            return;
+            return self.show_devices(window, cx);
         }
         let pane = self.pane().cloned();
         let current = pane.as_ref().map(|pane| pane.read(cx).key.host.clone());
@@ -846,6 +845,9 @@ impl Frame {
                     Preferences::open(&this.hosts, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &commands::ShowDevices, window, cx| {
+                this.show_devices(window, cx);
+            }))
             .on_action(cx.listener(|_, _: &commands::LargerText, _, cx| {
                 change_settings(cx, |settings| {
                     settings.text = settings.text.larger().unwrap_or(settings.text);
@@ -864,6 +866,12 @@ impl Frame {
                     cx.quit();
                 }
             }))
+    }
+
+    fn show_devices(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.has_active_dialog(cx) {
+            DevicesPage::open(&self.hosts, window, cx);
+        }
     }
 
     /// Whether something can be done with the session on the screen. If not, it says why.

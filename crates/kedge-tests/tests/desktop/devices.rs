@@ -6,12 +6,17 @@ use ahp_types::state::{SessionStatus, SessionSummary};
 use gpui_kit::App;
 use kedge_desktop::{
     host::Host,
+    link::Connection,
     sessions::State,
     view::{frame::Frame, pane::Pane},
 };
-use kedge_link::{devices::Rights, remote::known::Known};
+use kedge_link::{
+    client::NOT_WELCOME,
+    devices::{DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice, Rights, StartPairing},
+    remote::{key::DeviceKey, known::Known, pairing, reach::knock},
+};
 use kedge_tests::script::{call, prompt, say};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::runtime;
 
 use crate::{
@@ -19,8 +24,8 @@ use crate::{
     pair::{self, Pair, Weather, introduce},
     rig::{Follower, Rig, calls},
     tests::{
-        asked, beside_the_text, change_first_line, draft, into_the_text, is_called, project, send,
-        start, state_of, tell_the_rig,
+        asked, beside_the_text, change_first_line, data, draft, into_the_text, is_called, project,
+        send, start, state_of, tell_the_rig,
     },
 };
 
@@ -122,6 +127,57 @@ pub const ALL: &[Test] = &[
             assert!(!status.contains(SessionStatus::IsArchived), "{status:?}");
         });
     }),
+    ("devices_are_paired_in_the_window", || {
+        in_the_background(async || {
+            let (server, line) = pair::server().await;
+            server.start_host();
+            let mut owner = server.client().await;
+            make_session(&mut owner, &server, "Made there").await;
+            let code = make_code(&owner).await;
+            // The laptop also has something to offer, but nobody outside of this computer sees it.
+            let laptop = Rig::new();
+            let way = pair::only_way_to(&laptop, json!({})).await;
+            laptop.start_host();
+            let shown = format!("{}\n{code}", line.address);
+            fs::write(laptop.place.folder.join("server.txt"), shown).unwrap();
+            let part = Part::start(&laptop, "devices/pair");
+
+            laptop.wait_for_file("shown");
+            let code = fs::read_to_string(laptop.place.folder.join("laptop.txt")).unwrap();
+            let phone = Rig::new();
+            let folder = &phone.place.folder;
+            let addresses = std::slice::from_ref(&way.address);
+            let code = code.parse().unwrap();
+            let laptop_there = pairing::pair(folder, addresses, &code, "phone").await;
+            let me = DeviceKey::load(folder).unwrap();
+            let key = laptop_there.unwrap().key;
+            laptop.wait_for_file("let-in");
+            assert!(knock(&way.address, &me, key).await.is_ok());
+            laptop.wait_for_file("locked");
+            let mut stream = knock(&way.address, &me, key).await.unwrap();
+            let end = tokio::io::AsyncReadExt::read_u8(&mut stream).await;
+            assert!(end.is_err(), "it's locked out");
+            part.finish();
+        });
+    }),
+    ("whoever_is_locked_out_can_pair_again", || {
+        with_server(Rights::Full, async |pair| {
+            let mut owner = pair.server.client().await;
+            make_session(&mut owner, &pair.server, "Made there").await;
+            let part = Part::start(&pair.laptop, "devices/again");
+            pair.laptop.wait_for_file("open");
+            let params = RemoveDevice {
+                channel: DEVICES.into(),
+                device: pair.laptop_id(),
+            };
+            let done = owner.client.request::<Value>(REMOVE_DEVICE, params);
+            done.await.unwrap();
+            pair.laptop.wait_for_file("waits");
+            let code = make_code(&owner).await;
+            fs::write(pair.laptop.place.folder.join("server.txt"), code).unwrap();
+            part.finish();
+        });
+    }),
     ("a_device_comes_and_goes", || {
         in_the_background(async || {
             let (server, line) = pair::server().await;
@@ -136,6 +192,8 @@ pub const ALL: &[Test] = &[
             let known = Known::new(&laptop.place.folder);
             known.rename(&id, "attic").unwrap();
             laptop.wait_for_file("renamed");
+            line.set(Weather::Gone);
+            laptop.wait_for_file("waits");
             known.forget(&id).unwrap();
             part.finish();
         });
@@ -154,6 +212,8 @@ pub fn play(part: &str) {
         "devices/begun" => play_with(see_it_begin),
         "devices/move" => play_with(choose_another_folder),
         "devices/watch" => play_with(only_watch),
+        "devices/pair" => play_with(pair_by_hand),
+        "devices/again" => play_with(pair_again),
         "devices/new" => play_with(pair_and_forget),
         "devices/remember" => play_with(remember),
         _ => panic!("nobody knows the part {part}"),
@@ -198,6 +258,16 @@ async fn make_session(owner: &mut Follower, rig: &Rig, title: &str) {
     while !owner.list().await.iter().any(is_there) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Whoever has it gets into this host.
+async fn make_code(owner: &Follower) -> String {
+    let params = StartPairing {
+        channel: DEVICES.into(),
+        rights: Rights::Full,
+    };
+    let code: PairingCode = owner.client.request(PAIR, params).await.unwrap();
+    code.code
 }
 
 /// The host on the other device.
@@ -642,6 +712,137 @@ async fn remember(app: &mut Driver) {
     app.wait(Duration::from_secs(5)).await;
 }
 
+async fn pair_by_hand(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    let shown = fs::read_to_string(data().join("server.txt")).unwrap();
+    let (address, code) = shown.split_once('\n').unwrap();
+    // There's no other device yet, so this leads to where the user can pair one.
+    app.press("ctrl-shift-n");
+    app.until_there("pair").await;
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("page");
+    app.write(&format!("kedge pair {address}"));
+    app.press("enter");
+    app.write("K7QF");
+    app.press("enter");
+    app.picture("wrong");
+    for _ in 0.."K7QF".len() {
+        app.press("backspace");
+    }
+    app.write(code);
+    app.press("enter");
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    app.picture("paired");
+
+    // The other way round, somebody else enters the code that's on the screen here.
+    app.click("let-in");
+    app.until_there("Code").await;
+    app.picture("code");
+    let code = app.label("Code");
+    fs::write(data().join("laptop.txt"), code).unwrap();
+    tell_the_rig("shown");
+    let guests = |frame: &Frame, cx: &App| {
+        let guests = frame.hosts().read(cx).here().guests.as_ref();
+        guests
+            .map(|guests| guests.devices.clone())
+            .unwrap_or_default()
+    };
+    app.until_it("the phone", |frame, cx| {
+        guests(frame, cx)
+            .iter()
+            .any(|device| device.name == "phone")
+    })
+    .await;
+    app.until_gone("Code").await;
+    app.picture("let-in");
+    tell_the_rig("let-in");
+    // First comes the server, and then the phone.
+    app.click(("lock-out", 2_usize));
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("lock-out");
+    app.click("ok");
+    app.until_it("nobody who gets in", |frame, cx| {
+        guests(frame, cx).is_empty()
+    })
+    .await;
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("locked");
+    tell_the_rig("locked");
+
+    app.click(("rename", 1_usize));
+    app.write("nothing");
+    app.press("escape");
+    assert!(app.is_there("pair"), "only the new name is gone");
+    app.click(("rename", 1_usize));
+    app.write("attic");
+    app.press("enter");
+    app.until_it("another name", |frame, cx| {
+        server(frame, cx).is_some_and(|host| host.place() == Some("attic"))
+    })
+    .await;
+    app.picture("renamed");
+    app.click(("forget", 1_usize));
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("forget");
+    app.click("ok");
+    app.until_it("no other device", |frame, cx| server(frame, cx).is_none())
+        .await;
+    app.wait(Duration::from_millis(400)).await;
+    app.press("escape");
+    app.until_gone("pair").await;
+
+    app.press("ctrl-,");
+    app.until_there("devices").await;
+    app.wait(Duration::from_millis(400)).await;
+    app.click("devices");
+    app.until_there("pair").await;
+    app.press("escape");
+    app.until_gone("pair").await;
+}
+
+async fn pair_again(app: &mut Driver) {
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    find(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    tell_the_rig("open");
+    app.until_it("lockout", |frame, cx| {
+        let server = server(frame, cx).map(|host| &host.connection);
+        matches!(server, Some(Connection::NoHost(why)) if why == NOT_WELCOME)
+    })
+    .await;
+    send(app, "And then?", &[say("Welcome back")]).await;
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("locked-out");
+    tell_the_rig("waits");
+    let code = loop {
+        match fs::read_to_string(data().join("server.txt")) {
+            Ok(code) if !code.is_empty() => break code,
+            _ => app.wait(Duration::from_millis(20)).await,
+        }
+    };
+    app.press("ctrl-shift-d");
+    app.until_there(("pair-again", 1_usize)).await;
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("page");
+    // The address is known already.
+    app.click(("pair-again", 1_usize));
+    app.write(&code);
+    app.press("enter");
+    app.until_it("the server", is_there).await;
+    app.press("escape");
+    app.until_gone("pair").await;
+    // What was waiting goes out now.
+    app.until_turns(2).await;
+    assert_eq!(app.look(asked), ["Made there", "And then?"]);
+}
+
 async fn pair_and_forget(app: &mut Driver) {
     start(app).await;
     send(app, "Made here", &[say("Hi")]).await;
@@ -659,16 +860,24 @@ async fn pair_and_forget(app: &mut Driver) {
         place(pane, cx).as_deref() == Some("attic")
     })
     .await;
+    tell_the_rig("renamed");
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    app.write("Too late");
+    app.press("enter");
     app.write("Not sent yet");
     app.wait(Duration::from_millis(400)).await;
     app.picture("renamed");
-    tell_the_rig("renamed");
+    tell_the_rig("waits");
     app.until_it("no other device", |frame, cx| server(frame, cx).is_none())
         .await;
-    // Nothing goes there any more, but what the user has written is still there.
+    // Nothing goes there any more, also not if the two are paired again. But what the user has
+    // written is still there.
     app.press("enter");
     app.wait(Duration::from_millis(500)).await;
     app.picture("forgotten");
-    assert_eq!(app.look(draft), "Not sent yet");
+    let text = app.look(draft);
+    let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines, ["Too late", "Not sent yet"]);
     assert!(app.frame_now(|frame, cx| state_of(frame, "Made there", cx).is_none()));
 }

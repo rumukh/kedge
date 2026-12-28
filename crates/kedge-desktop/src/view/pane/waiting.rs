@@ -299,8 +299,12 @@ impl Pane {
             Some(problem) if sending.is_stuck || host.is_connected() => problem.clone(),
             _ if host.is_connected() => "Sending…".into(),
             _ => {
-                let host = host.place().unwrap_or("the host");
-                format!("goes to {host} as soon as it's there").into()
+                let place = host.place().unwrap_or("the host");
+                let when = match host.is_locked_out() {
+                    true => "when the two are paired again",
+                    false => "as soon as it's there",
+                };
+                format!("goes to {place} {when}").into()
             }
         }
     }

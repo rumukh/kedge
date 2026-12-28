@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use kedge_link::remote::known::{Device, Known};
+use kedge_link::remote::{
+    address::Address,
+    known::{Device, Known},
+};
 use tokio::{sync::mpsc::UnboundedSender, task::spawn_blocking, time::sleep};
 
 use crate::key::HostId;
@@ -53,6 +56,27 @@ pub async fn watch(
     }
 }
 
+/// What the user has entered to find another device: one address or several, or all of the command
+/// that `kedge pair` shows. The error is for the user.
+pub fn addresses(text: &str) -> Result<Vec<Address>, String> {
+    let text = text.trim();
+    let text = text.strip_prefix("kedge pair").unwrap_or(text);
+    let words = text.split(|it: char| it.is_whitespace() || it == ',');
+    let words = words.filter(|word| !word.is_empty());
+    let found = words
+        .map(str::parse)
+        .collect::<Result<Vec<Address>, String>>()?;
+    match found.is_empty() {
+        true => Err("Enter the address that the other device shows.".into()),
+        false => Ok(found),
+    }
+}
+
+/// Texts that are also for the command line have marks around commands.
+pub fn plain(text: &str) -> String {
+    text.replace('`', "")
+}
+
 /// Forgets the sessions of devices that aren't in the list any more. Blocks.
 fn clean_up(memories: &Path, devices: &[Device]) {
     let known: Vec<String> = devices
@@ -76,6 +100,24 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
+
+    #[test]
+    fn an_address_can_come_with_its_command() {
+        let found = |text: &str| {
+            let found = addresses(text)?;
+            Ok::<_, String>(found.iter().map(Address::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(found(" 192.168.1.20 ").unwrap(), ["192.168.1.20"]);
+        assert_eq!(found("kedge pair 192.168.1.20").unwrap(), ["192.168.1.20"]);
+        assert_eq!(
+            found("192.168.1.20, 100.64.0.9:7400 server").unwrap(),
+            ["192.168.1.20", "100.64.0.9:7400", "server"]
+        );
+        // That's a good name for a server.
+        assert_eq!(found("kedge").unwrap(), ["kedge"]);
+        assert!(found("kedge pair").is_err());
+        assert!(plain(&found("http://server").unwrap_err()).contains("isn't an address"));
+    }
 
     #[tokio::test]
     async fn whoever_pairs_a_device_sees_it_soon() {

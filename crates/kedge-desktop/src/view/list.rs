@@ -733,13 +733,16 @@ impl List {
     }
 
     /// Which devices aren't there.
-    fn missing(&self, cx: &App) -> Vec<Div> {
+    fn missing(&self, cx: &App) -> Vec<impl IntoElement + use<>> {
         let (instant, now) = (Instant::now(), Zoned::now());
         let hosts = self.hosts.read(cx).iter();
         let missing = hosts.filter(|host| !host.is_there(instant));
         let lines = missing.filter_map(|host| missing_line(host, &now));
-        let lines = lines.map(|line| {
+        let lines = lines.enumerate().map(|(index, line)| {
             div()
+                .id(("missing", index))
+                .on_click(commands::run(commands::ShowDevices))
+                .hover(|line| line.text_color(cx.theme().sidebar_foreground))
                 .flex_none()
                 .px(cx.space(1.1))
                 .py(cx.space(0.4))
@@ -787,6 +790,9 @@ fn missing_line(host: &Host, now: &Zoned) -> Option<String> {
     let name = &device.name;
     if !matches!(host.connection, Connection::NoHost(_)) {
         return Some(format!("Connecting to {name}…"));
+    }
+    if host.is_locked_out() {
+        return Some(format!("{name} doesn't let you in"));
     }
     let seen = device.seen.map(|seen| words::since(seen, now));
     Some(match seen {
@@ -950,6 +956,7 @@ mod tests {
             rights: Rights::Full,
             seen: Some("2026-06-10T14:05:00Z".parse().unwrap()),
             is_paired: true,
+            address: None,
         };
         let mut host = Host::there(HostId::nobody(), Link::to_nowhere(), device);
         assert_eq!(missing_line(&host, &now).unwrap(), "Connecting to server…");

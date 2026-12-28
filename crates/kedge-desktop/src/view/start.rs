@@ -280,8 +280,15 @@ impl Start {
                     }
                 }))
         });
+        let buttons = buttons.collect::<Vec<_>>();
+        let more = Button::new("devices")
+            .small()
+            .ghost()
+            .icon(Icon::New.in_button())
+            .tooltip(tip("Other devices", &commands::ShowDevices))
+            .on_click(commands::run(commands::ShowDevices));
         let row = div().flex().flex_wrap().gap(cx.space(0.4));
-        Some(row.children(buttons.collect::<Vec<_>>()))
+        Some(row.children(buttons).child(more))
     }
 
     fn chosen(&self, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {

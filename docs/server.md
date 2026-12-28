@@ -48,7 +48,7 @@ Log in again if `kedge --version` isn't found: many systems only look into `~/.l
    kedge pair
    ```
 
-   This shows a command and a code. Within ten minutes, run the command on your PC, and enter the code there. From then on, the two know each other. With `kedge pair --view-only`, the other device can only watch.
+   This shows a command with an address, and a code. Within ten minutes, enter the address and the code in the desktop app on your PC, under "Other devices" (Ctrl+Shift+D). Or run the command there, and it asks for the code. From then on, the two know each other. With `kedge pair --view-only`, the other device can only watch.
 
 If the server has a firewall, it has to let your devices reach TCP port 7373. For example with `ufw`, for a home network:
 
@@ -60,7 +60,7 @@ With [Tailscale](https://tailscale.com) on both, your PC also finds the server w
 
 ## Use it
 
-On the PC, with the name that `kedge pair` has shown:
+In the desktop app, the sessions of the server are in the list, with its name next to them. Ctrl+Shift+N starts a new one there. In a terminal on the PC, with the name that `kedge pair` has shown:
 
 ```sh
 kedge --on server                                        # talk to the agent of the latest session
@@ -74,7 +74,7 @@ Paths start in your home folder on the server. The agents go on when you close t
 
 ## A lost device
 
-1. **Lock it out** with `kedge devices revoke NAME` on the server, or with `kedge --on server devices revoke NAME` on another paired device. That counts at once, and codes from `kedge pair` that nobody has used yet aren't good any more.
+1. **Lock it out** with `kedge devices revoke NAME` on the server, or from another paired device: in the desktop app under "Other devices", or with `kedge --on server devices revoke NAME`. That counts at once, and codes from `kedge pair` that nobody has used yet aren't good any more.
 2. **See who else is in.** `kedge` then lists all devices that still get in, and since when. Lock out those that aren't yours.
 
 That's all if the device could only watch, or if nobody else can have used it, for example because it was locked and its disk is encrypted.

@@ -10,6 +10,7 @@ use crate::{settings::Settings, store::Store};
 pub mod app;
 pub mod choices;
 pub mod commands;
+pub mod devices;
 pub mod files;
 pub mod folder_picker;
 pub mod frame;
