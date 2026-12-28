@@ -2,7 +2,6 @@
 
 use std::{
     env,
-    io::{self, Write},
     time::{Duration, SystemTime},
 };
 
@@ -34,6 +33,7 @@ use tokio::{
 
 use crate::{
     args::{DeviceRights, DevicesChange},
+    editor,
     link::{self, Link, Result, Talk},
     once::{DONE, INTERRUPTED, line, print_json},
     screen::{has_user, note},
@@ -204,17 +204,9 @@ pub async fn use_code(address: &str, code: Option<&str>, json: bool) -> Result<u
 
 /// A script writes the code to the standard input.
 async fn ask_for_code() -> Result<Code> {
-    let read = || {
-        let mut line = String::new();
-        let count = io::stdin().read_line(&mut line)?;
-        Ok::<_, io::Error>((count > 0).then_some(line))
-    };
     let is_person = has_user();
     loop {
-        if is_person {
-            let _ = write!(anstream::stderr(), "The code on the other device: ");
-        }
-        let line = spawn_blocking(read).await;
+        let line = spawn_blocking(|| editor::ask("The code on the other device: ")).await;
         let line = line.map_err(|error| error.to_string())?;
         let line = line.map_err(|error| format!("Can't read the code: {error}."))?;
         match line.ok_or("There's no code.")?.parse::<Code>() {

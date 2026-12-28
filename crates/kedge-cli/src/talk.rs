@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     future::pending,
-    io::{self, BufRead, IsTerminal},
+    io::{self, IsTerminal},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -31,7 +31,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    extensions,
+    editor, extensions,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
@@ -76,7 +76,8 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /wait           wait until the agent is done, for scripts
   /quit           leave. The agent goes on without you.
 
-If a line ends with \\, the next one belongs to it, too.
+If a line ends with \\, the next one belongs to it, too. Pasted text can have several lines, and
+nothing is sent before you press Enter.
 Ctrl+C stops the agent, or leaves if it isn't working.";
 
 /// How many of the latest turns are shown when a session is opened.
@@ -849,24 +850,31 @@ fn read_action(text: &str) -> Result<Option<InPanel>> {
     }))
 }
 
+/// Somebody may still write in a terminal, for example with `kedge | tee log.txt`.
 fn read_pipe() -> Input {
     let (lines, received) = unbounded_channel();
     let (next, wait) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let mut input = io::stdin().lock().lines();
+        let mut input = editor::Lines::open();
         while wait.recv().is_ok() {
             let mut end = Line::End;
-            let text = read_whole(|is_first| match input.next() {
-                Some(Ok(line)) => Some(line),
-                Some(Err(error)) => {
-                    end = Line::Broken(error);
-                    None
-                }
-                None if is_first => None,
-                None => {
-                    let problem = "it should go on after a line that ends with \\";
-                    end = Line::Broken(io::Error::new(io::ErrorKind::UnexpectedEof, problem));
-                    None
+            let text = read_whole(|is_first| {
+                let line = match &mut input {
+                    Ok(input) => input.next(""),
+                    Err(error) => Err(io::Error::other(error.to_string())),
+                };
+                terminal::keep_on();
+                match line {
+                    Ok(None) if !is_first => {
+                        let problem = "it should go on after a line that ends with \\";
+                        end = Line::Broken(io::Error::new(io::ErrorKind::UnexpectedEof, problem));
+                        None
+                    }
+                    Ok(line) => line,
+                    Err(error) => {
+                        end = Line::Broken(error);
+                        None
+                    }
                 }
             });
             let is_over = text.is_none();
@@ -924,7 +932,7 @@ async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
             // Without colours, it wouldn't ask for the prompt.
             .color_mode(ColorMode::Forced)
             .build();
-        let mut editor = match Editor::<Above, DefaultHistory>::with_config(config) {
+        let mut editor = match editor::new::<Above>(config) {
             Ok(editor) => editor,
             Err(error) => return drop(ready.send(Err(error.to_string()))),
         };

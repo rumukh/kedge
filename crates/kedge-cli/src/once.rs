@@ -1,7 +1,7 @@
 //! Single commands, for people in a hurry and for scripts.
 
 use std::{
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     args::{Command, ExtensionCommand, How, Origin, QueueChange},
-    devices,
+    devices, editor,
     extensions::{self, asked_by},
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
     screen::{self, Page, Script, Silent, has_user, print},
@@ -554,7 +554,7 @@ async fn add_extension(
 async fn read_secret(name: &str) -> Result<String> {
     let prompt = format!("{name} (it isn't shown): ");
     let read = spawn_blocking(move || match has_user() {
-        true => screen::read_hidden(&prompt),
+        true => screen::read_hidden(&prompt).map(Option::unwrap_or_default),
         false => {
             let mut text = String::new();
             io::stdin().read_to_string(&mut text)?;
@@ -837,7 +837,7 @@ struct User {
     /// The call that's on the screen, and since when.
     seen: Option<(String, Instant)>,
     /// The next line that the user writes, and which call it's about.
-    line: Option<(String, JoinHandle<io::Result<Written>>)>,
+    line: Option<(String, JoinHandle<io::Result<Option<Written>>>)>,
 }
 
 /// A line, and when the user pressed Enter.
@@ -846,26 +846,25 @@ struct Written {
     at: Instant,
 }
 
-fn read_line() -> io::Result<Written> {
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+fn read_line(prompt: &str) -> io::Result<Option<Written>> {
+    let line = editor::ask(prompt)?;
     let at = Instant::now();
-    Ok(Written { line, at })
+    Ok(line.map(|line| Written { line, at }))
 }
 
 /// Asks something else than whether a call is fine. Without an answer, it's a no.
 pub async fn confirm(question: &str) -> Result<bool> {
     loop {
-        let _ = write!(anstream::stderr(), "{question} ");
+        let prompt = format!("{question} ");
         let asked = Instant::now();
-        let written = spawn_blocking(read_line).await;
+        let written = spawn_blocking(move || read_line(&prompt)).await;
         let written = written.map_err(|error| error.to_string())?;
         let written = written.map_err(|error| format!("Can't read your answer: {error}."))?;
-        if written.line.is_empty() {
+        let Some(Written { line, at }) = written else {
             return Ok(false);
-        }
-        if written.at.duration_since(asked) > TOO_SOON {
-            return Ok(read_answer(&written.line).is_some_and(|answer| answer.is_ok()));
+        };
+        if at.duration_since(asked) > TOO_SOON {
+            return Ok(read_answer(&line).is_some_and(|answer| answer.is_ok()));
         }
     }
 }
@@ -883,18 +882,14 @@ impl User {
         }
         loop {
             let (call, line) = self.line.get_or_insert_with(|| {
-                let _ = write!(anstream::stderr(), "  Allow it? y, or n and why: ");
-                let _ = io::stderr().flush();
-                (question.call.clone(), spawn_blocking(read_line))
+                let line = spawn_blocking(|| read_line("  Allow it? y, or n and why: "));
+                (question.call.clone(), line)
             });
             tokio::select! {
                 written = line => {
                     let is_about_this = *call == question.call;
                     self.line = None;
-                    let Ok(Ok(Written { line, at })) = written else { return Ok(false) };
-                    if line.is_empty() {
-                        return Ok(false);
-                    }
+                    let Ok(Ok(Some(Written { line, at }))) = written else { return Ok(false) };
                     // Whoever wrote this may not have seen what it's about now.
                     let is_read = self.seen.as_ref().is_some_and(|(_, since)| {
                         at.duration_since(*since) > TOO_SOON
