@@ -27,6 +27,19 @@ until_it() {
 runs() { kedge versions | grep -Eq "^\* $1( |\$)" && ! kedge versions | grep -q probation; }
 says() { grep -q "$1" <<< "$("${@:2}" 2>&1)"; }
 fails() { ! "$@"; }
+# Nobody is signed in here, so there's no model that could answer. But most people come with sessions
+# of Copilot. This one is made up.
+session=0a1b2c3d-0000-4000-8000-000000000001
+use_copilot() {
+    local place=~/.copilot/session-state/$session time='"timestamp":"2026-12-01T10:00:00.000Z","parentId":null'
+    mkdir -p "$place"
+    printf 'id: %s\ncwd: %s\nclient_name: github/cli\nname: From before\n' $session ~ > "$place/workspace.yaml"
+    {
+        echo '{"type":"session.start","data":{"selectedModel":"m-1"},"id":"'$session'",'"$time"'}'
+        echo '{"type":"user.message","data":{"content":"Hello?","attachments":[]},"id":"'${session/%1/2}'",'"$time"'}'
+        echo '{"type":"assistant.message","data":{"content":"Hello!","model":"m-1","toolRequests":[]},"id":"'${session/%1/3}'",'"$time"'}'
+    } > "$place/events.jsonl"
+}
 unpacked() {
     rm -rf ~/download && mkdir ~/download
     tar -xzf "$folder/$1/kedge-linux-x86_64.tar.gz" -C ~/download
@@ -42,13 +55,15 @@ trap show ERR EXIT
 
 say "== Kedge $first gets onto $(. /etc/os-release && echo "$PRETTY_NAME")"
 before=$(ls -A ~)
+use_copilot
 "$(unpacked first)"/kedge install
 rm -r ~/download
 until_it "$first runs" runs "$first"
 is "a shell finds it" says kedge kedge --version
-mkdir ~/project
-session=$(kedge new --folder ~/project)
-is "it knows its session" says "$session" kedge list --json
+kedge import
+# From now on, it's only in Kedge.
+rm -r ~/.copilot
+is "it has the session of Copilot" says "$session" kedge list --json
 
 if [ -n "$service" ]; then
     say "== systemd looks after it"
@@ -82,9 +97,9 @@ is "the sessions are" test -d "$data/sessions"
 say "== It comes back, and goes with everything"
 "$(unpacked next)"/kedge install
 rm -r ~/download
-is "the session is there again" says "$session" kedge list --json
+is "the session is there again" says "Hello!" kedge show $session
 kedge uninstall --yes --with-data
-rmdir ~/project ~/.local/bin ~/.local/share 2> /dev/null || true
+rmdir ~/.local/bin ~/.local/share 2> /dev/null || true
 rmdir ~/.local ~/.config/systemd/user ~/.config/systemd 2> /dev/null || true
 is "nothing is left in Kedge's folder" test ! -e "$data"
 say "in the home folder: before [$(echo $before)], after [$(ls -A ~ | xargs)]"

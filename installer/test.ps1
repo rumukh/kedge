@@ -17,6 +17,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $env:CI) { throw 'This installs and removes Kedge for real. Only CI should do that.' }
 
+# Whoever starts this for another user passes on their own variables.
+$env:USERNAME = [Environment]::UserName
+$env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
+$env:APPDATA = [Environment]::GetFolderPath('ApplicationData')
+$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
+$env:TEMP = $env:TMP = "$env:LOCALAPPDATA\Temp"
+
 $kedgeFolder = "$env:LOCALAPPDATA\Kedge"
 $bin = "$kedgeFolder\bin"
 $setupFolder = "$env:LOCALAPPDATA\Programs\Kedge"
@@ -72,17 +79,17 @@ function Get-Current {
     ($all | Where-Object isCurrent).name
 }
 
-function Get-Programs { @(Get-Process | Where-Object { $_.Path -like "$kedgeFolder\*" }) }
+function Get-Programs { Get-Process | Where-Object { $_.Path -like "$kedgeFolder\*" } }
 
 # The windows of Kedge's app, by the version that they belong to.
 function Get-Windows {
-    @(Get-Programs | Where-Object { $_.Name -eq 'kedge-desktop' -and $_.MainWindowHandle -ne 0 } |
-        ForEach-Object { Split-Path (Split-Path $_.Path) -Leaf })
+    Get-Programs | Where-Object { $_.Name -eq 'kedge-desktop' -and $_.MainWindowHandle -ne 0 } |
+        ForEach-Object { Split-Path (Split-Path $_.Path) -Leaf }
 }
 
 function Wait-Window([string] $version) {
     Wait-Until "the window of $version is the only one" {
-        $windows = Get-Windows
+        $windows = @(Get-Windows)
         $windows.Count -eq 1 -and $windows[0] -eq $version
     }
 }
@@ -100,6 +107,28 @@ function Save-Picture([string] $name) {
     $graphics = [System.Drawing.Graphics]::FromImage($picture)
     $graphics.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
     $picture.Save("$Results\$name.png")
+}
+
+# Nobody is signed in here, so there's no model that could answer. But most people come with sessions
+# of Copilot. This one is made up.
+$session = '0a1b2c3d-0000-4000-8000-000000000001'
+function Use-Copilot {
+    $place = New-Item -ItemType Directory "$env:USERPROFILE\.copilot\session-state\$session"
+    "id: $session`ncwd: $env:USERPROFILE`nclient_name: github/cli`nname: From before`n" | Set-Content "$place\workspace.yaml" -NoNewline
+    $events = @(
+        @('session.start', @{ selectedModel = 'm-1' }),
+        @('user.message', @{ content = 'Hello?'; attachments = @() }),
+        @('assistant.message', @{ content = 'Hello!'; model = 'm-1'; toolRequests = @() })
+    )
+    $number = 0
+    $lines = foreach ($event in $events) {
+        $number++
+        [ordered]@{
+            type = $event[0]; data = $event[1]; id = $session -replace '1$', $number
+            timestamp = '2026-12-01T10:00:00.000Z'; parentId = $null
+        } | ConvertTo-Json -Compress -Depth 5
+    }
+    ($lines -join "`n") + "`n" | Set-Content "$place\events.jsonl" -NoNewline
 }
 
 # Everything of this user that an installer usually changes.
@@ -157,14 +186,16 @@ public static class Desktops {
 '@
 
 New-Item -ItemType Directory -Force $Results | Out-Null
-$identity = [Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
-Assert (-not $identity.IsInRole('Administrators')) "$env:USERNAME isn't an administrator"
-# Something of the user that has to stay.
-[Environment]::SetEnvironmentVariable('Path', "$env:USERPROFILE\my tools;%USERPROFILE%\other", 'User')
-$path = Get-UserPath
-$before = Get-Traces
 
 try {
+    $identity = [Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
+    Assert (-not $identity.IsInRole('Administrators')) "$env:USERNAME isn't an administrator"
+    # Something of the user that has to stay.
+    [Environment]::SetEnvironmentVariable('Path', "$env:USERPROFILE\my tools;%USERPROFILE%\other", 'User')
+    $path = Get-UserPath
+    $before = Get-Traces
+    Use-Copilot
+
     Say "== Kedge $First gets onto the computer"
     Assert ((Invoke-Setup (Setup 'first')) -eq 0) 'it installs'
     Assert ((Get-UserPath) -eq "$path;$bin") 'the PATH has one part more'
@@ -180,8 +211,10 @@ try {
     }
 
     Say '== The user works with it'
-    $projects = New-Item -ItemType Directory "$env:USERPROFILE\project"
-    $session = (Invoke-Kedge @('new', '--folder', $projects.FullName)).Trim()
+    Invoke-Kedge @('import') | Write-Host
+    # From now on, it's only in Kedge.
+    Remove-Item "$env:USERPROFILE\.copilot" -Recurse
+    Assert ((Invoke-Kedge @('list', '--json')) -match $session) 'it has the session of Copilot'
     Start-Process $shortcut
     Wait-Window $First
     Start-Sleep 3
@@ -234,7 +267,7 @@ try {
     Say '== It goes, and what the user has done stays'
     Assert ((Invoke-Setup "$setupFolder\unins000.exe") -eq 0) "it's removed"
     Wait-Until 'the uninstaller is gone' { -not (Test-Path $setupFolder) }
-    Assert ((Get-Programs).Count -eq 0) 'nothing runs any more'
+    Assert (@(Get-Programs).Count -eq 0) 'nothing runs any more'
     Assert ((Get-UserPath) -eq $path) 'the PATH is as before'
     Assert (-not (Test-Path $shortcut) -and -not (Test-Path $listed)) "Windows doesn't know it any more"
     $left = @(Get-ChildItem $kedgeFolder -Force | ForEach-Object Name)
@@ -244,10 +277,9 @@ try {
 
     Say '== It comes back, and goes with everything'
     Assert ((Invoke-Setup (Setup 'next')) -eq 0) 'it installs'
-    Assert ((Invoke-Kedge @('list', '--json')) -match [regex]::Escape($session)) 'the session is there again'
+    Assert ((Invoke-Kedge @('show', $session)) -match 'Hello!') 'the session is there again'
     Assert ((Invoke-Setup "$setupFolder\unins000.exe" @('/WITHDATA')) -eq 0) "it's removed"
     Wait-Until 'the uninstaller is gone' { -not (Test-Path $setupFolder) }
-    Remove-Item $projects -Recurse
     $after = Get-Traces
     $traces = @(Compare-Object $before $after | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
     $traces | ForEach-Object { Say "trace: $_" }

@@ -11,6 +11,7 @@ on:
       - installer/**
       - crates/kedge-package/**
       - crates/kedge-launcher/**
+      - crates/kedge-supervisor/**
       - crates/kedge-cli/src/install.rs
       - crates/kedge-cli/src/uninstall.rs
       - crates/kedge-cli/src/update.rs
@@ -28,10 +29,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    name: Build for Windows
-    runs-on: windows-latest
-    timeout-minutes: 60
+  # The version, and another one that comes after it for the tests.
+  number:
+    name: Find out which version it is
+    runs-on: ubuntu-latest
     outputs:
       number: ${{ steps.number.outputs.number }}
       next: ${{ steps.number.outputs.next }}
@@ -42,9 +43,7 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
-      # The version, and another one that comes after it for the tests.
       - id: number
-        shell: bash
         run: |
           number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kedge-cli").version')
           if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$number" ]]; then
@@ -63,14 +62,26 @@ jobs:
             echo "next=$major.$minor.$((patch + 1))"
             echo "about=$about"
           } | tee -a "$GITHUB_OUTPUT"
+
+  windows:
+    name: Build for Windows
+    runs-on: windows-latest
+    needs: number
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
       - uses: ./.github/actions/inno-setup
         id: inno
       - name: Build it
         shell: bash
         env:
-          NUMBER: ${{ steps.number.outputs.number }}
-          NEXT: ${{ steps.number.outputs.next }}
-          ABOUT: ${{ steps.number.outputs.about }}
+          NUMBER: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+          ABOUT: ${{ needs.number.outputs.about }}
           ISCC: ${{ steps.inno.outputs.program }}
         run: |
           make() {
@@ -102,7 +113,7 @@ jobs:
     runs-on: ubuntu-latest
     # Its C library is from 2018, so what's built with it runs nearly everywhere.
     container: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
-    needs: windows
+    needs: number
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,9 +128,9 @@ jobs:
       - name: Build it
         shell: bash
         env:
-          NUMBER: ${{ needs.windows.outputs.number }}
-          NEXT: ${{ needs.windows.outputs.next }}
-          ABOUT: ${{ needs.windows.outputs.about }}
+          NUMBER: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+          ABOUT: ${{ needs.number.outputs.about }}
         run: |
           make() {
             cargo run --quiet --locked --package kedge-package -- release --target x86_64-unknown-linux-gnu \
@@ -147,7 +158,7 @@ jobs:
   together:
     name: Put it together
     runs-on: ubuntu-latest
-    needs: [windows, linux]
+    needs: [number, windows, linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -166,9 +177,9 @@ jobs:
           merge-multiple: true
       - name: Write down what there is
         env:
-          NUMBER: ${{ needs.windows.outputs.number }}
-          NEXT: ${{ needs.windows.outputs.next }}
-          ABOUT: ${{ needs.windows.outputs.about }}
+          NUMBER: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+          ABOUT: ${{ needs.number.outputs.about }}
         run: |
           cargo run --quiet --locked --package kedge-package -- list --folder release --number "$NUMBER" ${ABOUT:+--about "$ABOUT"}
           cargo run --quiet --locked --package kedge-package -- list --folder next --number "$NEXT" --about "Only for a test."
@@ -193,7 +204,7 @@ jobs:
       matrix:
         os: [windows-2025, windows-2022]
     runs-on: ${{ matrix.os }}
-    needs: [windows, together]
+    needs: [number, together]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -211,8 +222,8 @@ jobs:
       - name: Install, change, go back and remove it
         shell: pwsh
         env:
-          FIRST: ${{ needs.windows.outputs.number }}
-          NEXT: ${{ needs.windows.outputs.next }}
+          FIRST: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
         run: |
           $ErrorActionPreference = 'Stop'
           $place = 'C:\Test'
@@ -250,7 +261,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    needs: [windows, together]
+    needs: [number, together]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -266,8 +277,8 @@ jobs:
           path: both/next
       - name: As a service, for somebody who has never used Kedge
         env:
-          FIRST: ${{ needs.windows.outputs.number }}
-          NEXT: ${{ needs.windows.outputs.next }}
+          FIRST: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
         run: |
           sudo useradd --create-home --shell /bin/bash somebody
           sudo loginctl enable-linger somebody
@@ -276,8 +287,8 @@ jobs:
       - name: On other systems, without systemd
         if: matrix.os == 'ubuntu-24.04'
         env:
-          FIRST: ${{ needs.windows.outputs.number }}
-          NEXT: ${{ needs.windows.outputs.next }}
+          FIRST: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
         run: |
           try() {
             docker run --rm --volume /srv:/srv:ro "$1" sh -c "
@@ -293,7 +304,7 @@ jobs:
     name: Publish it
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    needs: [windows, together, test-windows, test-linux]
+    needs: [number, together, test-windows, test-linux]
     permissions:
       # For the release, and to write down where its files come from.
       contents: write
@@ -311,8 +322,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          NUMBER: ${{ needs.windows.outputs.number }}
-          ABOUT: ${{ needs.windows.outputs.about }}
+          NUMBER: ${{ needs.number.outputs.number }}
+          ABOUT: ${{ needs.number.outputs.about }}
         run: |
           {
             echo "$ABOUT"
