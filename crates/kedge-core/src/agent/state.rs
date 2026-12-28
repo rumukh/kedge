@@ -70,6 +70,16 @@ pub struct Carried {
     /// See [`State::unseen_since`]. Only there while a stretch starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) since: Option<Timestamp>,
+    /// The last request to each [family](context::family) of models.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) counted: BTreeMap<String, Counted>,
+}
+
+/// The size of a request in tokens: as its server has counted it, and as we have estimated it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Counted {
+    pub tokens: u64,
+    pub estimate: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -190,9 +200,8 @@ pub(super) struct Head {
     pub summary: Option<usize>,
     /// The part of [`Trouble::too_long`] that it already takes into account.
     pub too_long: u32,
-    /// The model for which it was made as small as it gets. `None` if it has started for another
-    /// reason, because then it has everything.
-    pub smallest_for: Option<ModelChoice>,
+    /// The model for which it was made. `None` if nobody has looked whether it takes that much.
+    pub made_for: Option<ModelChoice>,
 }
 
 /// The size of a request, as the server counted it.
@@ -270,6 +279,7 @@ impl Carried {
             usage: Usage::default(),
             reminders: 0,
             since: None,
+            counted: BTreeMap::new(),
         }
     }
 }
@@ -555,9 +565,9 @@ impl State {
             messages: stretch.history.len(),
             summary: stretch.summary_at.filter(|at| *at < stretch.history.len()),
             too_long: stretch.carried.trouble.too_long,
-            smallest_for: match stretch.why {
-                StretchReason::Full | StretchReason::TooLong => Some(stretch.carried.model.clone()),
-                StretchReason::First | StretchReason::NewTools | StretchReason::Repair => None,
+            made_for: match stretch.why {
+                StretchReason::First | StretchReason::Repair => None,
+                _ => Some(stretch.carried.model.clone()),
             },
         });
         self.history = stretch.history.clone();
@@ -614,6 +624,12 @@ impl State {
         self.carried.usage += *usage;
         // No request is empty, so zero means that the server doesn't know.
         if usage.input > 0 {
+            let counted = Counted {
+                tokens: usage.input,
+                estimate: context::estimate(self, sent),
+            };
+            let family = context::family(&reply.model).to_owned();
+            self.carried.counted.insert(family, counted);
             self.measured = Some(Measured {
                 model: reply.model.clone(),
                 input: usage.input,
@@ -711,7 +727,7 @@ impl State {
                 "messages": head.messages,
                 "summary": head.summary,
                 "too_long": head.too_long,
-                "smallest_for": head.smallest_for,
+                "made_for": head.made_for,
             })),
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
