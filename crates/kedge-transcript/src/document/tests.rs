@@ -9,6 +9,7 @@ use crate::{
     markdown::Kind,
     random::{Random, Talk},
     sample::{Chat, question},
+    spot::{Spot, spots},
 };
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
@@ -91,8 +92,14 @@ fn show_content(content: &Content) -> String {
         }
         Content::Detail(Detail::Fold(text)) => format!("fold {}", text.text()),
         Content::Detail(_) => format!("detail {text}"),
-        Content::Question(question) => format!("? {}: {text}", question.title),
+        Content::Question(question) => {
+            let place = question.device.iter().map(|name| format!(" on {name}"));
+            format!("? {}{}: {text}", question.title, place.collect::<String>())
+        }
+        Content::Choice(choice) if choice.is_view_only => "choice of somebody else".to_owned(),
         Content::Choice(choice) => {
+            let place = choice.device.iter().map(|name| format!(" on {name}"));
+            let place: String = place.collect();
             let known = match choice.known {
                 Known::All => "",
                 Known::Coming => " coming",
@@ -103,7 +110,10 @@ fn show_content(content: &Content) -> String {
                 .answer
                 .map_or(String::new(), |it| format!(" sent {it}"));
             let problem = choice.problem.iter().map(|it| format!(" ({it})"));
-            format!("choice{known}{answer}{}", problem.collect::<String>())
+            format!(
+                "choice{place}{known}{answer}{}",
+                problem.collect::<String>()
+            )
         }
         Content::Note(note) => format!("{:?} {text}", note.tone),
         Content::Failure(failure) => {
@@ -114,7 +124,11 @@ fn show_content(content: &Content) -> String {
         }
         Content::Footer(footer) => format!("{:?} {}", footer.end, footer.parts.join(", ")),
         Content::Working(working) => {
-            let asks = if working.asks { " asks" } else { "" };
+            let asks = match (working.asks, working.is_view_only) {
+                (false, _) => "",
+                (true, false) => " asks",
+                (true, true) => " asks somebody else",
+            };
             let stopping = if working.is_stopping { " stopping" } else { "" };
             let activity = working.activity.as_deref().unwrap_or_default();
             format!("working{asks}{stopping} {activity}")
@@ -487,6 +501,113 @@ fn a_question_stands_alone() {
 }
 
 /// Whether there's an older file is what matters most about it.
+/// The start of a long one isn't visible any more where the buttons are.
+#[test]
+fn a_question_says_twice_on_which_device_it_is() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("shell");
+    chat.ask(&id, "Run x", json!({ "command": "x" }), "Why");
+    let mut follower = Follower::new();
+    follower.check(&chat);
+    let here = show(&follower.document);
+    for (name, shown) in [
+        ("server", "server"),
+        (" My\n old  PC ", "My old PC"),
+        ("a\u{202e}b", "a[U+202E]b"),
+        // Nobody should think that it's this one.
+        ("", "another device"),
+    ] {
+        let changes = follower.document.set_device(Some(name));
+        // The same command does something else there, so all of it has to be read again.
+        let changed: Vec<_> = changes.iter().map(|it| (it.old.clone(), it.new)).collect();
+        assert_eq!(changed, [(1..4, 3)], "{name:?}");
+        follower.apply(changes);
+        let mut expected = here.clone();
+        expected[1] = format!("#? The agent wants to run a command on {shown}: Why");
+        expected[3] = format!(":choice on {shown}");
+        assert_eq!(show(&follower.document), expected);
+        assert_eq!(follower.document.set_device(Some(name)), []);
+    }
+    // So does every question after that.
+    chat.answer(&id, true);
+    let next = chat.plan("ext");
+    chat.ask_extension(&next, &question(), "");
+    follower.update(&chat);
+    let rows = show(&follower.document);
+    for expected in [
+        ":? The agent wants to add the extension checks on another device: ",
+        ":choice on another device",
+    ] {
+        assert!(rows.iter().any(|row| row == expected), "{rows:?}");
+    }
+
+    let changes = follower.document.set_device(None);
+    follower.apply(changes);
+    follower.check(&chat);
+}
+
+/// Everything is there, except for what would change something.
+#[test]
+fn whoever_may_only_watch_has_nothing_to_decide() {
+    fn decisions(document: &Document) -> Vec<Spot> {
+        let rows = document.rows().iter();
+        let spots = rows.flat_map(|row| spots(&row.content));
+        let is_reading = |spot: &Spot| matches!(spot, Spot::Toggle | Spot::Link(_) | Spot::Load);
+        spots.filter(|spot| !is_reading(spot)).collect()
+    }
+    /// This can happen while something is open.
+    fn change(follower: &mut Follower, is_view_only: bool) -> Vec<Spot> {
+        let changes = follower.document.set_view_only(is_view_only);
+        assert_ne!(changes, []);
+        follower.apply(changes);
+        assert_eq!(follower.document.set_view_only(is_view_only), []);
+        decisions(&follower.document)
+    }
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let mut follower = Follower::new();
+    follower.check(&chat);
+    assert_eq!(decisions(&follower.document), [Spot::Stop]);
+    assert_eq!(change(&mut follower, true), []);
+
+    let id = chat.plan("shell");
+    chat.ask(&id, "Run x", json!({ "command": "x" }), "Why");
+    follower.update(&chat);
+    let expected = [
+        "=> Go",
+        "#? The agent wants to run a command: Why",
+        ",detail x",
+        ":choice of somebody else",
+        ":working asks somebody else",
+    ];
+    assert_eq!(show(&follower.document), expected);
+    let all = [Spot::Deny, Spot::Approve, Spot::Stop];
+    assert_eq!(change(&mut follower, false), all);
+    // It's as if it had always been like this.
+    follower.check(&chat);
+    assert_eq!(change(&mut follower, true), []);
+    assert_eq!(show(&follower.document), expected);
+
+    for (kind, all) in [
+        ("connection", &[Spot::Resume][..]),
+        ("signInNeeded", &[Spot::SignIn, Spot::Resume]),
+    ] {
+        chat.fail(kind, "It failed.");
+        follower.update(&chat);
+        let rows = show(&follower.document);
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with("failure Elsewhere It failed.")),
+            "{rows:?}"
+        );
+        assert_eq!(decisions(&follower.document), []);
+        assert_eq!(change(&mut follower, false), all);
+        follower.check(&chat);
+        assert_eq!(change(&mut follower, true), []);
+        chat.prompt("Again");
+    }
+}
 #[test]
 fn a_question_says_if_a_file_would_be_replaced() {
     let mut chat = Chat::default();

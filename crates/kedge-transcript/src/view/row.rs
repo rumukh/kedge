@@ -899,15 +899,62 @@ impl RowView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(sized(&head).child(SharedString::from(question.title.clone())))
+                    .child(self.wish(question, &head))
                     .when(!question.reason.is_empty(), |text| {
                         text.child(self.text(&question.reason, Class::Body))
                     }),
             )
     }
 
+    /// What the agent wants to do, and where if that's another device.
+    fn wish(&self, question: &Question, look: &Look) -> Div {
+        let Some(device) = &question.device else {
+            return sized(look).child(SharedString::from(question.title.clone()));
+        };
+        let palette = self.palette();
+        let title = SharedString::from(format!("{} on", question.title));
+        // It looks like code in a sentence, which doesn't touch the next line either.
+        let name = div()
+            .min_w_0()
+            .px(palette.space(0.3))
+            .line_height(look.line * 0.8)
+            .rounded(px(4.0))
+            .bg(palette.chip)
+            .child(SharedString::from(device.clone()));
+        sized(look)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(palette.space(0.3))
+            .child(div().min_w_0().child(title))
+            .child(name)
+    }
+
     fn choice(&self, choice: &Choice) -> Div {
         let palette = self.palette();
+        let load = choice.can_load().then(|| {
+            let button = Button::new("load").label("Load it again");
+            let button = match choice.is_view_only {
+                true => button.outline(),
+                false => button.primary(),
+            };
+            self.button(button, Spot::Load, true)
+        });
+        let problem = choice.problem.as_ref().map(|problem| {
+            let text = format!("Your answer didn't get through: {problem}");
+            self.label(text, Class::Small).text_color(palette.danger)
+        });
+        let row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(palette.space(0.3));
+        if choice.is_view_only {
+            let text = "Somebody with full control has to answer this.";
+            let text = self.label(text, Class::Small).min_w_0();
+            return row.child(text).children(load).children(problem);
+        }
         let is_ready = choice.is_open() && self.state.ready == Ready::Now;
         let hint = match (choice.answer, choice.known, self.state.ready) {
             (Some(true), ..) => "Allowing…",
@@ -919,24 +966,39 @@ impl RowView {
             }
             (None, Known::All, _) => "",
         };
-        let allow = Button::new("allow").label("Allow");
+        let allow = Button::new("allow");
+        let allow = match &choice.device {
+            None => allow.label("Allow"),
+            Some(device) => {
+                let label = SharedString::from(format!("Allow on {device}"));
+                // A long name can need several lines, and nothing of it may be missing.
+                allow
+                    .accessibility_label(label.clone())
+                    .h_auto()
+                    .min_h_8()
+                    .py_1()
+                    .child(
+                        div()
+                            .debug_selector(|| "name".into())
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(label),
+                    )
+            }
+        };
         let allow = match choice.known {
             Known::All | Known::Coming => allow.primary(),
             // It shouldn't be the first thing to do.
             Known::Failed | Known::Hidden => allow.outline(),
         };
         let deny = Button::new("deny").label("Deny").outline();
-        let load = (choice.is_open() && choice.known == Known::Failed).then(|| {
-            let button = Button::new("load").label("Load it again").primary();
-            self.button(button, Spot::Load, true)
+        // Beside a long name, there may not be enough space for the longest hint that this question
+        // can have. Then hints go below it.
+        let longest = palette.space(match choice.known {
+            Known::All => 13.0,
+            Known::Coming | Known::Failed | Known::Hidden => 18.0,
         });
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(palette.space(0.3))
-            .child(self.button(allow, Spot::Approve, is_ready))
+        row.child(self.button(allow, Spot::Approve, is_ready).min_w_0())
             .child(self.button(deny, Spot::Deny, is_ready))
             .children(load)
             // It may come and go, but the height has to stay the same.
@@ -947,13 +1009,11 @@ impl RowView {
                     })
                     .pl(palette.space(0.4))
                     .flex_1()
+                    .when(choice.device.is_some(), |label| label.flex_basis(longest))
                     .min_w_0()
                     .truncate(),
             )
-            .children(choice.problem.as_ref().map(|problem| {
-                let text = format!("Your answer didn't get through: {problem}");
-                self.label(text, Class::Small).text_color(palette.danger)
-            }))
+            .children(problem)
     }
 
     fn note(&self, note: &Note) -> Div {
@@ -1000,7 +1060,7 @@ impl RowView {
         let sign_in = Button::new("sign-in").label("Sign in").primary().small();
         let sign_in = self.button(sign_in, Spot::SignIn, true);
         let buttons = match failure.way {
-            Way::Over | Way::Prompt => Vec::new(),
+            Way::Over | Way::Prompt | Way::Elsewhere => Vec::new(),
             Way::Resume => vec![again],
             Way::SignIn => vec![sign_in, again],
         };
@@ -1053,6 +1113,7 @@ impl RowView {
     fn working(&self, working: &Working) -> Div {
         let palette = self.palette();
         let text = match &working.activity {
+            _ if working.asks && working.is_view_only => "Waiting for an answer".to_owned(),
             _ if working.asks => "Waiting for your answer".to_owned(),
             _ if working.is_stopping => "Stopping…".to_owned(),
             Some(activity) => activity.clone(),
