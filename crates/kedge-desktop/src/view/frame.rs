@@ -413,7 +413,7 @@ impl Frame {
         let key = SessionKey::fresh(&HostId::here());
         let hosts = self.hosts.clone();
         let pane = cx.new(|cx| Pane::start(hosts, key, folder, window, cx));
-        self.follow(&pane, cx);
+        self.follow(&pane, window, cx);
         self.tell_known_skills(&pane, cx);
         self.show(pane, window, cx);
     }
@@ -438,7 +438,7 @@ impl Frame {
             pane.go_to(place);
             pane
         });
-        self.follow(&pane, cx);
+        self.follow(&pane, window, cx);
         self.tell_known_skills(&pane, cx);
         if let Some(saved) = saved {
             pane.update(cx, |pane, cx| pane.restore(saved, cx));
@@ -453,13 +453,15 @@ impl Frame {
     }
 
     /// Both end with the pane.
-    fn follow(&mut self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
-        cx.subscribe(pane, |this, pane, event, cx| {
+    fn follow(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
+        self.extend(pane, cx);
+        cx.subscribe_in(pane, window, |this, pane, event, window, cx| {
             match event {
-                pane::Event::Scrolled => this.remember_place(&pane, cx),
+                pane::Event::Scrolled => this.remember_place(pane, cx),
+                pane::Event::Run(order) => return this.run(order.clone(), window, cx),
                 pane::Event::Changed | pane::Event::Started => {
                     this.tell_unsent(cx);
-                    this.tell_known_skills(&pane, cx);
+                    this.tell_known_skills(pane, cx);
                     this.tell_session(cx);
                 }
             }
@@ -679,6 +681,7 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::TogglePanels, window, cx| {
                 this.toggle_panels(window, cx);
             }))
+            .on_action(cx.listener(Self::pressed))
             .on_action(cx.listener(|this, _: &commands::FindSession, window, cx| {
                 this.find_session(window, cx);
             }))

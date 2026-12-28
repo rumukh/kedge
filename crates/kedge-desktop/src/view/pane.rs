@@ -29,6 +29,7 @@ use gpui_kit::{
 use kedge_core::id::PromptId;
 use kedge_editor::{Editor, Outgoing};
 use kedge_link::{client::Failure, extension::SessionExtra};
+use kedge_panels::{Extensions, commands::Order};
 use kedge_transcript::{
     document::Position,
     view::{Scrolled, Transcript},
@@ -55,6 +56,7 @@ use crate::{
 mod composer;
 mod models;
 mod notes;
+mod orders;
 mod suggest;
 mod waiting;
 
@@ -84,6 +86,8 @@ pub enum Event {
     Started,
     /// The user is at another place in the chat.
     Scrolled,
+    /// A command of an extension can run now, because its session is there.
+    Run(Order),
 }
 
 pub struct Pane {
@@ -104,6 +108,8 @@ pub struct Pane {
     sending: Vec<Sending>,
     /// Those of them that the agent should get when it's done.
     later: Vec<PromptId>,
+    /// Those of them that aren't for the agent, but for an extension.
+    orders: Vec<PromptId>,
     /// Changes of waiting prompts from before the app was closed. Only the chat knows what else
     /// belongs to these prompts, so they go out when it's there.
     held: Vec<Outgoing>,
@@ -132,6 +138,8 @@ pub struct Pane {
     looking: Task<()>,
     /// See [`Self::set_known_skills`].
     known_skills: Vec<Skill>,
+    /// They have commands that the user can write into a prompt.
+    extensions: Option<Entity<Extensions>>,
     /// The skills that the editor knows.
     commands: Vec<String>,
     /// The beginning of what the user is writing, as it was saved last.
@@ -154,6 +162,8 @@ struct Sending {
     when: When,
     /// Why it takes a while.
     problem: Option<SharedString>,
+    /// What it wants from an extension, if it isn't for the agent.
+    order: Option<Order>,
     end: End,
     /// It's given up when this is gone.
     _task: Task<()>,
@@ -168,6 +178,8 @@ impl Sending {
 
 /// What a prompt does with those that wait at the host.
 enum What {
+    /// Nothing goes to the agent. The session just has to be there.
+    Order,
     New,
     Change(String),
     /// Also says when the agent would have got it.
@@ -273,6 +285,7 @@ impl Pane {
             when: None,
             sending: Vec::new(),
             later: Vec::new(),
+            orders: Vec::new(),
             held: Vec::new(),
             waiting: waiting::Waiting::new(cx),
             models: models::Models::default(),
@@ -289,6 +302,7 @@ impl Pane {
             home: std::env::home_dir(),
             looking: Task::ready(()),
             known_skills: Vec::new(),
+            extensions: None,
             commands: Vec::new(),
             line: SharedString::default(),
             saving: None,
@@ -661,8 +675,13 @@ impl Pane {
             self.held.push(outgoing);
             return;
         }
+        let Ok(order) = self.find_order(&outgoing, cx) else {
+            return;
+        };
         self.problem = None;
-        if let Some(trust) = self.trust.take() {
+        if order.is_none()
+            && let Some(trust) = self.trust.take()
+        {
             self.hidden.push(trust);
         }
         let id = outgoing.id;
@@ -712,10 +731,11 @@ impl Pane {
                 (model, Vec::new())
             }
         };
-        if let (Some(transcript), None) = (&self.transcript, &changes) {
+        if let (Some(transcript), None, None) = (&self.transcript, &changes, &order) {
             transcript.update(cx, |transcript, cx| transcript.go_to_end(cx));
         }
         let what = match changes {
+            None if order.is_some() => What::Order,
             None => What::New,
             Some(id) if outgoing.prompt.is_empty() => What::Remove(id, old_when.unwrap_or(when)),
             Some(id) => What::Change(id),
@@ -742,6 +762,7 @@ impl Pane {
             let prompt = message::message(&outgoing.prompt, model, kept);
             let trouble = |problem| drop(trouble.send(problem));
             match what {
+                What::Order => Ok(()),
                 What::New => {
                     let id = id.to_string();
                     insist(|| link.prompt(&chat, &id, &prompt, when), trouble).await
@@ -761,6 +782,7 @@ impl Pane {
             since: Instant::now(),
             when,
             problem: None,
+            order,
             end: end.shared(),
             _task: cx.spawn(async move |this, cx| {
                 let done = done.await;
@@ -797,9 +819,14 @@ impl Pane {
             }
             return cx.notify();
         }
-        self.sending.retain(|sending| sending.id != id);
+        let sending = self.sending.iter().position(|sending| sending.id == id);
+        let order = sending.and_then(|at| self.sending.remove(at).order);
         self.lock_start(cx);
         self.later.retain(|later| *later != id);
+        self.orders.retain(|order| *order != id);
+        if let (Some(order), Ok(())) = (order, &done) {
+            cx.emit(Event::Run(order));
+        }
         self.editor.update(cx, |editor, cx| match done {
             Ok(()) => editor.arrived(id, cx),
             Err(problem) => editor.failed(id, problem.to_string(), cx),
@@ -1034,6 +1061,7 @@ impl Pane {
                 chat: self.chat.clone(),
                 draft,
                 later: self.later.clone(),
+                orders: self.orders.clone(),
                 start,
             });
         }
@@ -1042,6 +1070,7 @@ impl Pane {
     /// Brings back what the user was writing. Prompts that were on their way are sent again.
     pub fn restore(&mut self, saved: Saved, cx: &mut Context<Self>) {
         self.later = saved.later;
+        self.orders = saved.orders;
         if let (Some(start), Some(saved)) = (&self.start, saved.start) {
             start.update(cx, |start, cx| start.restore(&saved, cx));
             self.model = saved.model;

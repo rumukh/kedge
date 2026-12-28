@@ -9,6 +9,7 @@ pub mod commands;
 mod extensions;
 mod field;
 mod given;
+pub mod keys;
 mod look;
 mod menu;
 mod outgoing;

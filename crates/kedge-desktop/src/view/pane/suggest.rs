@@ -103,12 +103,15 @@ impl Pane {
             .collect()
     }
 
-    /// For a session that doesn't exist yet, they're what the last one in this folder had.
+    /// Everything that can come after `/`. For a session that doesn't exist yet, the skills are what
+    /// the last one in this folder had.
     fn skills(&self, cx: &App) -> Vec<Skill> {
-        match self.host(cx).session(&self.key.session) {
+        let mut skills = match self.host(cx).session(&self.key.session) {
             Some(session) => host::skills(session),
             None => self.known_skills.clone(),
-        }
+        };
+        skills.extend(self.commands_of_extensions(cx));
+        skills
     }
 
     fn find_skills(&self, text: &str, cx: &App) -> Vec<Suggestion> {

@@ -64,6 +64,8 @@ fn start(
         confirmed,
     };
     let answer = door.ask::<CommandDone>(RUN_COMMAND, &request);
+    // What the last one had to say is old now.
+    window.remove_notification::<Note>(cx);
     window
         .spawn(cx, async move |cx: &mut AsyncWindowContext| {
             let pause = cx.background_executor().timer(PATIENCE);

@@ -14,17 +14,20 @@ use gpui_kit::{
     div, px,
 };
 use kedge_panels::{
-    Area, Extensions,
+    Area, Extensions, PanelName,
     area::{self, Event},
+    commands::Order,
     door::Door,
+    keys::{self, Pressed},
 };
 use kedge_transcript::{link::Target, view::icon::Icon};
 
 use super::{Drag, Frame, WIDEST_LIST};
 use crate::view::{
-    commands::{self, tip},
+    commands::{self, WINDOW, tip},
     files,
     hosts::{Extended, Hosts},
+    pane::Pane,
 };
 
 const NARROWEST: f32 = 240.0;
@@ -51,7 +54,11 @@ impl Extending {
             this.take_extended(extended, window, cx);
         })
         .detach();
-        cx.observe(&known, |_, _, cx| cx.notify()).detach();
+        cx.observe(&known, |_, known, cx| {
+            keys::bind(&known, WINDOW, cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe_in(&area, window, |this, _, event, window, cx| {
             this.area_wants(event, window, cx);
         })
@@ -65,6 +72,55 @@ impl Frame {
     /// Where the panels are.
     pub fn area(&self) -> &Entity<Area> {
         &self.extending.area
+    }
+
+    pub(super) fn known_extensions(&self) -> &Entity<Extensions> {
+        &self.extending.known
+    }
+
+    pub(super) fn extend(&self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
+        let known = self.extending.known.clone();
+        pane.update(cx, |pane, cx| pane.extend(known, cx));
+    }
+
+    /// Runs a command of an extension. Its session is there.
+    pub(super) fn run(&mut self, order: Order, window: &mut Window, cx: &mut Context<Self>) {
+        self.paint_soon();
+        let door = self.extending.known.read(cx).door.clone();
+        kedge_panels::commands::run(&door, order, window, cx);
+    }
+
+    /// Somebody has pressed the key of a command.
+    pub(super) fn pressed(
+        &mut self,
+        pressed: &Pressed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let known = self.extending.known.read(cx);
+        let found = keys::find(known, pressed, cx);
+        match found.map(|(extension, command)| (extension.to_owned(), command.name.clone())) {
+            Some((extension, command)) => self.run_command(&extension, &command, window, cx),
+            // The extension isn't there any more, so it's a key like any other.
+            None => cx.propagate(),
+        }
+    }
+
+    /// For the session on the screen.
+    pub(super) fn run_command(
+        &mut self,
+        extension: &str,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.pane().cloned() {
+            Some(pane) => pane.update(cx, |pane, cx| pane.run(extension, command, cx)),
+            None => {
+                let note = Notification::info("Open a session first, because this works in one.");
+                window.push_notification(note, cx);
+            }
+        }
     }
 
     fn take_extended(&mut self, extended: &Extended, window: &mut Window, cx: &mut Context<Self>) {
@@ -110,6 +166,21 @@ impl Frame {
         let session = session.map(|pane| pane.key.id().to_owned());
         let area = &self.extending.area;
         area.update(cx, |area, cx| area.set_session(session.as_deref(), cx));
+    }
+
+    /// Shows a panel, and goes there.
+    pub(super) fn open_panel(
+        &mut self,
+        name: PanelName,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let area = self.extending.area.clone();
+        area.update(cx, |area, cx| area.open(name, cx));
+        // It's only there once it has been drawn.
+        cx.defer_in(window, move |_, window, cx| {
+            area.update(cx, |area, cx| area.focus(window, cx));
+        });
     }
 
     /// One key for all: it opens the panels, goes there, and closes them.

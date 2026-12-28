@@ -148,6 +148,10 @@ pub struct Saved {
     /// Prompts on their way to the host that the agent should get when it's done, not at once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later: Vec<PromptId>,
+    /// Those of them that are commands of extensions. Nobody knows whether they have run, so they
+    /// don't go out again by themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<PromptId>,
     /// The session doesn't exist before its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Start>,
@@ -516,6 +520,7 @@ mod tests {
             session,
             draft: Draft::from(prompt.into()),
             later: Vec::new(),
+            orders: Vec::new(),
             start: None,
         }
     }

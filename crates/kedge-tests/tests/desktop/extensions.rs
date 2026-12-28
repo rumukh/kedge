@@ -1,8 +1,11 @@
 //! Extensions in the window: an agent makes one, and the user has it at once.
 
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
-use gpui_kit::{App, test::TestWindowExt as _};
+use gpui_kit::{App, component::WindowExt as _, test::TestWindowExt as _};
 use kedge_desktop::view::frame::Frame;
 use kedge_panels::PanelName;
 use kedge_tests::script::{Step, call, prompt, say};
@@ -17,6 +20,7 @@ use crate::{
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
 const GALLERY: &str = include_str!("gallery.ts");
+const KITCHEN: &str = include_str!("kitchen.ts");
 
 pub fn a_panel_comes_and_works() {
     let rig = Rig::with_extensions();
@@ -33,8 +37,17 @@ pub fn a_panel_can_have_all_kinds_of_parts() {
     Process::start(&rig, "extensions/gallery").finish();
 }
 
+/// By prompt, by key and from the list of all commands.
+pub fn users_run_commands() {
+    let rig = Rig::with_extensions();
+    rig.file("kitchen.ts", KITCHEN);
+    rig.start_host();
+    Process::start(&rig, "extensions/commands").finish();
+}
+
 pub fn play(part: &str) {
     match part {
+        "extensions/commands" => play_with(commands),
         "extensions/panel" => play_with(panel),
         "extensions/gallery" => play_with(gallery),
         _ => panic!("nobody knows the part {part}"),
@@ -87,6 +100,108 @@ async fn panel(app: &mut Driver) {
     })
     .await;
     app.picture("3-two");
+}
+
+async fn until_note(app: &mut Driver) {
+    let start = Instant::now();
+    while app.window(|window, cx| window.notifications(cx).is_empty()) {
+        assert!(start.elapsed() < Duration::from_secs(20), "there's no note");
+        app.wait(Duration::from_millis(5)).await;
+    }
+    // It moves for a moment.
+    app.wait(Duration::from_millis(400)).await;
+}
+
+async fn commands(app: &mut Driver) {
+    start(app).await;
+    let script = [publish("kitchen.ts"), say("There it is.")];
+    app.write(&prompt("Make a kitchen", &script));
+    app.press("enter");
+    app.until_it("panel", |frame, cx| says(frame, cx, "0 cups"))
+        .await;
+    app.until_turns(1).await;
+
+    // In the prompt, as a whole.
+    app.until_editor().await;
+    app.type_in("/kitchen.brew 3");
+    app.press("enter");
+    app.until_it("coffee", |frame, cx| says(frame, cx, "3 cups"))
+        .await;
+    assert!(app.look(|pane, cx| pane.editor.read(cx).is_empty()));
+    until_note(app).await;
+    app.picture("1-answer");
+
+    // Whoever doesn't know the name finds it.
+    app.type_in("/coffee");
+    app.until_pane("commands", |pane, cx| {
+        pane.editor.read(cx).suggested().len() == 2
+    })
+    .await;
+    app.picture("2-suggested");
+    app.press("enter");
+    app.type_in("2");
+    app.press("enter");
+    app.until_it("more coffee", |frame, cx| says(frame, cx, "5 cups"))
+        .await;
+
+    app.press("ctrl-shift-b");
+    app.until_it("a cup by key", |frame, cx| says(frame, cx, "6 cups"))
+        .await;
+
+    // From the list, with a question.
+    app.press("f1");
+    app.type_in("kitchen");
+    app.picture("3-list");
+    app.type_in(" spill");
+    app.press("enter");
+    app.until_dialog(true).await;
+    app.picture("4-asks");
+    app.press("escape");
+    app.until_dialog(false).await;
+    app.press("f1");
+    app.type_in("spill");
+    app.press("enter");
+    app.until_dialog(true).await;
+    app.press("tab");
+    app.press("enter");
+    app.until_it("nothing", |frame, cx| says(frame, cx, "0 cups"))
+        .await;
+    app.until_dialog(false).await;
+
+    app.type_in("/kitchen.burn");
+    app.press("enter");
+    app.wait(Duration::from_millis(700)).await;
+    app.picture("5-failed");
+    app.type_in("/kitchen.explain");
+    app.press("enter");
+    app.until_dialog(true).await;
+    app.picture("6-long-answer");
+    app.press("escape");
+    app.until_dialog(false).await;
+
+    // The agent has heard of none of this.
+    app.until_turns(1).await;
+
+    // Kedge keeps its own keys. A command can also be the first thing in a session.
+    app.press("ctrl-n");
+    app.until_pane("page for a new session", |pane, _| pane.is_new())
+        .await;
+    app.press("ctrl-shift-b");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("7-no-folder");
+    app.press("enter");
+    app.until_pane("folder", |pane, cx| pane.folder(cx).is_some())
+        .await;
+    app.until_editor().await;
+    app.press("ctrl-shift-b");
+    app.until_pane("a session", |pane, _| !pane.is_new()).await;
+    app.until_it("the first cup here", |frame, cx| says(frame, cx, "1 cups"))
+        .await;
+    app.until_chat("an empty chat", |chat| {
+        chat.turns.is_empty() && chat.active_turn.is_none()
+    })
+    .await;
+    app.picture("8-new-session");
 }
 
 /// Whether some row of the panel says this.

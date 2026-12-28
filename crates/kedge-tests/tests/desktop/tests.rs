@@ -121,6 +121,10 @@ pub const ALL: &[Test] = &[
         "a_panel_can_have_all_kinds_of_parts",
         extensions::a_panel_can_have_all_kinds_of_parts,
     ),
+    (
+        "users_run_commands_of_extensions",
+        extensions::users_run_commands,
+    ),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");
