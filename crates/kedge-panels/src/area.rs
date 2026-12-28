@@ -209,6 +209,30 @@ impl Area {
                 self.follow_current(cx);
                 cx.notify();
             }
+            _ => self.look_for_new(&self.extensions.clone(), news, cx),
+        }
+    }
+
+    /// The same for those of a device whose session isn't on the screen. Something in there can be for the
+    /// user once they go there.
+    pub fn hear_of_others(
+        &mut self,
+        extensions: &Entity<Extensions>,
+        news: &News,
+        cx: &mut Context<Self>,
+    ) {
+        if self.extensions != *extensions {
+            self.look_for_new(extensions, news, cx);
+        }
+    }
+
+    fn look_for_new(
+        &mut self,
+        extensions: &Entity<Extensions>,
+        news: &News,
+        cx: &mut Context<Self>,
+    ) {
+        match news {
             News::Suggested(suggested) => {
                 let session = suggested.session.strip_prefix("ahp-session:/");
                 if let Some((session, panel)) = session.zip(suggested.panel.clone()) {
@@ -219,7 +243,7 @@ impl Area {
             // Whoever has asked an agent for a panel wants to see it.
             News::Panels(new) => {
                 let mut first: BTreeMap<String, PanelName> = BTreeMap::new();
-                let extensions = self.extensions.read(cx);
+                let extensions = extensions.read(cx);
                 for name in new {
                     let extension = extensions.get(&name.extension);
                     if let Some(author) = extension.and_then(|it| it.author.session.clone()) {
@@ -230,7 +254,7 @@ impl Area {
                     self.open_in(&session, name, cx);
                 }
             }
-            News::WentBack(_) | News::NeedsSecret(_) => {}
+            News::Changed | News::WentBack(_) | News::NeedsSecret(_) => {}
         }
     }
 

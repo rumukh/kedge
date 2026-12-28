@@ -130,7 +130,7 @@ const BAD: &[Bad] = &[
         helpers: "const nest = (depth: number): Node => depth === 0 ? text('end') : column([nest(depth - 1)]);",
         view: "nest(sessionState.clicks)",
         go: "sessionState.clicks = 40;",
-        after: Back("deep"),
+        after: Grown,
     },
     Bad {
         name: "a view that throws",

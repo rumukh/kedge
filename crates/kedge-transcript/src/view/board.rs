@@ -7,12 +7,13 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    ops::Range,
     rc::Rc,
     sync::{Arc, LazyLock},
 };
 
-use gpui_kit::{component::tooltip::Tooltip, prelude::*, *};
-use kedge_link::extensions::Place;
+use gpui_kit::{prelude::*, *};
+use kedge_link::extensions::{Place, parts::is_number};
 
 use super::{
     palette::{Class, Look, Palette},
@@ -28,7 +29,7 @@ mod grid;
 mod letters;
 
 use grid::Grid;
-use letters::{LINE, Letters, Needs, readable, sizes, wrap};
+use letters::{LINE, Letters, Needs, Widths, fitting, readable, sizes, wrap};
 
 /// Cells aren't wider than this, as a multiple of the font's size.
 const LARGEST: f32 = 4.5;
@@ -59,9 +60,14 @@ struct Placed {
     bounds: Bounds<Pixels>,
 }
 
-/// All boards on the screen, by the rows that they're in.
+/// All boards on the screen.
 #[derive(Default)]
-pub struct Boards(RefCell<HashMap<Key, Vec<Placed>>>);
+pub struct Boards {
+    /// By the rows that they're in.
+    placed: RefCell<HashMap<Key, Vec<Placed>>>,
+    /// In the font of the palette that these belong to.
+    widths: RefCell<Widths>,
+}
 
 /// The cell of a board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,16 +83,16 @@ pub struct Pointed {
 impl Boards {
     /// The row is drawn again.
     pub fn forget(&self, row: Key) {
-        self.0.borrow_mut().remove(&row);
+        self.placed.borrow_mut().remove(&row);
     }
 
     /// Only these rows are still on the screen.
     pub fn keep(&self, is_there: impl Fn(Key) -> bool) {
-        self.0.borrow_mut().retain(|row, _| is_there(*row));
+        self.placed.borrow_mut().retain(|row, _| is_there(*row));
     }
 
     fn add(&self, row: Key, placed: Placed) {
-        let mut boards = self.0.borrow_mut();
+        let mut boards = self.placed.borrow_mut();
         let boards = boards.entry(row).or_default();
         boards.retain(|it| it.number != placed.number);
         boards.push(placed);
@@ -94,7 +100,7 @@ impl Boards {
 
     /// The cell at a point of the window.
     pub fn at(&self, at: Point<Pixels>) -> Option<Pointed> {
-        let boards = self.0.borrow();
+        let boards = self.placed.borrow();
         let mut all = boards.iter().flat_map(|(row, boards)| {
             let boards = boards.iter();
             boards.map(|board| (*row, board))
@@ -110,18 +116,18 @@ impl Boards {
         })
     }
 
-    /// What the mouse shows if it rests on a cell.
-    pub fn title(&self, pointed: Pointed) -> Option<String> {
-        let boards = self.0.borrow();
+    /// What the mouse shows if it rests on a cell, and where the board is.
+    pub fn title(&self, pointed: Pointed) -> Option<(String, Bounds<Pixels>)> {
+        let boards = self.placed.borrow();
         let boards = boards.get(&pointed.row)?;
         let placed = boards.iter().find(|it| it.number == pointed.board)?;
         let title = &placed.board.cell(pointed.cell)?.title;
-        (!title.is_empty()).then(|| title.clone())
+        (!title.is_empty()).then(|| (title.clone(), placed.bounds))
     }
 
     /// Where a cell is in the window.
     pub fn place(&self, id: &str, cell: Place) -> Option<Bounds<Pixels>> {
-        let boards = self.0.borrow();
+        let boards = self.placed.borrow();
         let placed = boards.values().flatten().find(|it| it.board.id == id)?;
         placed.board.cell(cell)?;
         Some(placed.grid.inside(cell) + placed.bounds.origin)
@@ -146,16 +152,33 @@ struct Painting {
 struct Paints {
     fill: Option<Hsla>,
     text: Option<Lettering>,
-    notes: Vec<Option<ShapedLine>>,
-    corner: Option<ShapedLine>,
+    notes: Vec<Option<Line>>,
+    corner: Option<Line>,
 }
 
 /// A text of a cell, ready to be painted.
 struct Lettering {
-    lines: Vec<ShapedLine>,
+    lines: Vec<Line>,
     /// How far down from the top of the cell its middle is.
     middle: f32,
 }
+
+/// Pieces that are painted one after the other. A number has one for each digit, see [`is_number`], and
+/// every other text is a single one.
+struct Line {
+    pieces: Vec<Rc<ShapedLine>>,
+    width: Pixels,
+}
+
+impl Line {
+    fn size(&self) -> f32 {
+        let piece = self.pieces.first();
+        piece.map_or(0.0, |piece| f32::from(piece.font_size))
+    }
+}
+
+/// Whatever makes a digit look different: its size, whether it's bold, and its colour.
+type Digit = (char, u32, bool, [u32; 4]);
 
 struct Pen<'a> {
     origin: Point<Pixels>,
@@ -163,52 +186,103 @@ struct Pen<'a> {
     palette: &'a Palette,
     /// How high capital letters are, as a multiple of their size.
     cap: f32,
+    widths: &'a RefCell<Widths>,
+    digits: RefCell<HashMap<Digit, Rc<ShapedLine>>>,
 }
 
+fn shape(
+    look: &Look,
+    text: &str,
+    size: f32,
+    color: Hsla,
+    is_bold: bool,
+    window: &Window,
+) -> ShapedLine {
+    let mut run = look.run(text.len());
+    run.color = color;
+    if is_bold {
+        run.font.weight = FontWeight::BOLD;
+    }
+    if text.contains('\u{FE0E}') {
+        run.font.fallbacks = Some(PLAIN.clone());
+    }
+    let text = SharedString::from(text.to_owned());
+    let system = window.text_system();
+    system.shape_line(text, px(size), &[run], None)
+}
+
+/// How wide a text is when it's laid out, as a multiple of its size.
+fn measure(look: &Look, text: &str, is_bold: bool, window: &Window) -> f32 {
+    let line = shape(look, text, REFERENCE, black(), is_bold, window);
+    f32::from(line.width()) / REFERENCE
+}
+
+/// The same without laying it out, which is nearly right.
+fn width(widths: &RefCell<Widths>, look: &Look, text: &str, is_bold: bool, window: &Window) -> f32 {
+    // A sign can have a font of its own, and what comes after it can change it.
+    if !text.is_ascii() && text.chars().nth(4).is_none() {
+        return measure(look, text, is_bold, window);
+    }
+    let mut widths = widths.borrow_mut();
+    let widths = text
+        .chars()
+        .map(|char| widths.of(char, is_bold, |text| measure(look, text, is_bold, window)));
+    widths.sum()
+}
 impl Pen<'_> {
-    fn shape(
-        &self,
-        text: &str,
-        size: f32,
-        color: Hsla,
-        is_bold: bool,
-        window: &Window,
-    ) -> ShapedLine {
-        let mut run = self.look.run(text.len());
-        run.color = color;
-        if is_bold {
-            run.font.weight = FontWeight::BOLD;
-        }
-        if text.contains('\u{FE0E}') {
-            run.font.fallbacks = Some(PLAIN.clone());
-        }
-        let text = SharedString::from(text.to_owned());
-        let system = window.text_system();
-        system.shape_line(text, px(size), &[run], None)
+    fn line(&self, text: &str, size: f32, color: Hsla, is_bold: bool, window: &Window) -> Line {
+        let whole = |text: &str| Rc::new(shape(&self.look, text, size, color, is_bold, window));
+        let pieces: Vec<Rc<ShapedLine>> = match is_number(text) {
+            true => {
+                let mut digits = self.digits.borrow_mut();
+                let Hsla { h, s, l, a } = color;
+                let color = [h, s, l, a].map(f32::to_bits);
+                let digits = text.chars().map(|char| {
+                    let digit = digits.entry((char, size.to_bits(), is_bold, color));
+                    digit
+                        .or_insert_with(|| whole(char.encode_utf8(&mut [0; 4])))
+                        .clone()
+                });
+                digits.collect()
+            }
+            false => vec![whole(text)],
+        };
+        let width = pieces.iter().map(|piece| piece.width()).sum();
+        Line { pieces, width }
     }
 
-    /// How wide a text is, as a multiple of its size.
+    /// How wide a letter is, as a multiple of its size.
+    fn wide(&self, char: char, is_bold: bool, window: &Window) -> f32 {
+        let mut widths = self.widths.borrow_mut();
+        widths.of(char, is_bold, |text| {
+            measure(&self.look, text, is_bold, window)
+        })
+    }
+
+    /// The same for a text.
     fn width(&self, text: &str, is_bold: bool, window: &Window) -> f32 {
-        let line = self.shape(text, REFERENCE, black(), is_bold, window);
-        f32::from(line.width()) / REFERENCE
+        width(self.widths, &self.look, text, is_bold, window)
     }
 
     /// Paints a line with its middle at this height of the board. `share` is how much of it is to
     /// the left of the place.
     fn write(
         &self,
-        line: &ShapedLine,
+        line: &Line,
         (x, y): (f32, f32),
         share: f32,
         window: &mut Window,
         cx: &mut App,
     ) {
-        // Capital letters and digits are in the middle then.
-        let base = px(y) + line.font_size * (self.cap / 2.0);
-        let place = point(px(x) - line.width() * share, base - line.ascent);
-        let height = line.ascent + line.descent;
-        let place = self.origin + place;
-        let _ = line.paint(place, height, TextAlign::Left, None, window, cx);
+        let mut left = px(x) - line.width * share;
+        for piece in &line.pieces {
+            // Capital letters and digits are in the middle then.
+            let base = px(y) + piece.font_size * (self.cap / 2.0);
+            let place = self.origin + point(left, base - piece.ascent);
+            let height = piece.ascent + piece.descent;
+            let _ = piece.paint(place, height, TextAlign::Left, None, window, cx);
+            left += piece.width();
+        }
     }
 
     fn fill(
@@ -245,19 +319,25 @@ impl Painting {
             palette,
             // Not every font says it.
             cap: if (0.4..1.0).contains(&cap) { cap } else { 0.7 },
+            widths: &self.shared.boards.widths,
+            digits: RefCell::default(),
         };
-        let kinds = self.kinds(&pen, window);
+        // A board can be far higher than the window.
+        let seen = window.content_mask().bounds;
+        let height = |y: Pixels| f32::from(y - pen.origin.y);
+        let rows = self.grid.rows_in(height(seen.top()), height(seen.bottom()));
+        let kinds = self.kinds(&rows, &pen, window);
         let mask = Some(ContentMask {
             bounds: bounds.dilate(px(1.0)),
         });
         window.with_content_mask(mask, |window| {
             // In a layer, all rectangles are below all texts.
             window.paint_layer(|window| {
-                self.fills(&pen, &kinds, window);
-                self.lines(&pen, window);
+                self.fills(&rows, &pen, &kinds, window);
+                self.lines(&rows, &pen, window);
                 self.marks(&pen, window);
-                self.labels(&pen, window, cx);
-                for row in 0..self.grid.rows {
+                self.labels(&rows, &pen, window, cx);
+                for row in rows {
                     for column in 0..self.grid.columns {
                         self.text(Place(row, column), &pen, &kinds, window, cx);
                     }
@@ -266,15 +346,27 @@ impl Painting {
         });
     }
 
-    /// Everything that has to be found out only once for all cells that look alike.
-    fn kinds(&self, pen: &Pen, window: &Window) -> Vec<Paints> {
+    /// Everything that has to be found out only once for all cells that look alike. `None` for those
+    /// that aren't in these rows.
+    fn kinds(&self, rows: &Range<u32>, pen: &Pen, window: &Window) -> Vec<Option<Paints>> {
+        let mut is_seen = vec![false; self.board.kinds.len()];
+        for row in rows.clone() {
+            for column in 0..self.grid.columns {
+                let kind = self.board.kind(Place(row, column));
+                if let Some(is_seen) = kind.and_then(|kind| is_seen.get_mut(kind)) {
+                    *is_seen = true;
+                }
+            }
+        }
         let base = f32::from(pen.palette.size);
         let inside = self.grid.inside(Place(0, 0)).size;
         let (width, height) = (f32::from(inside.width), f32::from(inside.height));
         let corner = (height * 0.29).clamp(6.5, base * 0.75);
-        let above = |cell: &Cell| match cell.corner.is_empty() {
-            true => 0.0,
-            false => corner * 0.55,
+        let above = |cell: &Cell| match Letters::of(&cell.text) {
+            _ if cell.corner.is_empty() => 0.0,
+            // It can have more than one line, and the first one would touch the corner.
+            Letters::Words => corner * 1.05,
+            _ => corner * 0.55,
         };
         let needs = |cell: &Cell| {
             let widths = cell.text.iter();
@@ -291,7 +383,10 @@ impl Painting {
         let notes = self.note_size(pen, window);
 
         let kinds = self.board.kinds.iter().zip(needs).zip(sizes);
-        let paints = kinds.map(|((cell, needs), size)| {
+        let paints = kinds.zip(is_seen).map(|(((cell, needs), size), is_seen)| {
+            if !is_seen {
+                return None;
+            }
             let fill = cell.fill;
             let fill = fill.map(|(paint, strength)| pen.color(paint).opacity(strength));
             let background = pen.palette.background;
@@ -301,16 +396,17 @@ impl Painting {
             let quiet = own.unwrap_or_else(|| readable(pen.palette.muted, below, 3.5));
 
             let text = needs.map(|needs| {
-                let shape = |line: &str| pen.shape(line, size, color, cell.bold, window);
-                let fits = |line: &str| f32::from(shape(line).width()) <= width * 0.95;
                 let most = ((needs.space.1 / (size * LINE)) as usize).max(1);
-                let is_fine = cell.text.len() <= most && cell.text.iter().all(|line| fits(line));
+                let is_fine = cell.text.len() <= most && needs.width * size <= width * 0.95;
+                let wide = |char: char| pen.wide(char, cell.bold, window) * size;
                 let lines = match is_fine {
                     true => cell.text.clone(),
-                    false => wrap(&cell.text, most, fits),
+                    false => wrap(&cell.text, most, width * 0.95, wide),
                 };
+                let lines = lines.iter();
+                let lines = lines.map(|line| pen.line(line, size, color, cell.bold, window));
                 Lettering {
-                    lines: lines.iter().map(|line| shape(line)).collect(),
+                    lines: lines.collect(),
                     middle: above(cell) + needs.space.1 / 2.0,
                 }
             });
@@ -318,15 +414,15 @@ impl Painting {
             let has_notes = text.is_none() && notes >= 4.0;
             let notes = cell.notes.iter().filter(|_| has_notes).map(|note| {
                 let is_there = !note.is_empty();
-                is_there.then(|| pen.shape(note, notes, quiet, cell.bold, window))
+                is_there.then(|| pen.line(note, notes, quiet, cell.bold, window))
             });
             let has_corner = !cell.corner.is_empty();
-            Paints {
+            Some(Paints {
                 fill,
                 notes: notes.collect(),
                 text,
-                corner: has_corner.then(|| pen.shape(&cell.corner, corner, quiet, false, window)),
-            }
+                corner: has_corner.then(|| pen.line(&cell.corner, corner, quiet, false, window)),
+            })
         });
         paints.collect()
     }
@@ -346,15 +442,15 @@ impl Painting {
         by_height.min(by_width).min(most)
     }
 
-    fn fills(&self, pen: &Pen, kinds: &[Paints], window: &mut Window) {
+    fn fills(&self, rows: &Range<u32>, pen: &Pen, kinds: &[Option<Paints>], window: &mut Window) {
         let grid = &self.grid;
         let fill_of = |row: u32, column: u32| {
             let kind = self.board.kind(Place(row, column))?;
-            kinds.get(kind)?.fill
+            kinds.get(kind)?.as_ref()?.fill
         };
         if self.board.lines == Lines::Gaps {
             let empty = pen.palette.text.opacity(0.06);
-            for row in 0..grid.rows {
+            for row in rows.clone() {
                 for column in 0..grid.columns {
                     let area = grid.inside(Place(row, column)) + pen.origin;
                     let color = fill_of(row, column).unwrap_or(empty);
@@ -363,7 +459,7 @@ impl Painting {
             }
             return;
         }
-        for row in 0..grid.rows {
+        for row in rows.clone() {
             let mut column = 0;
             while column < grid.columns {
                 let start = column;
@@ -386,14 +482,14 @@ impl Painting {
         px(least * 0.14).min(self.shared.palette.radius)
     }
 
-    fn lines(&self, pen: &Pen, window: &mut Window) {
+    fn lines(&self, rows: &Range<u32>, pen: &Pen, window: &mut Window) {
         let grid = &self.grid;
         let (left, top) = (grid.left, grid.top);
         let (right, bottom) = (grid.right(), grid.bottom());
         if grid.line > 0.0 {
             // It can be seen on every colour like that.
             let color = pen.palette.text.opacity(0.17);
-            for row in 0..=grid.rows {
+            for row in rows.start..=rows.end {
                 let y = top + row as f32 * grid.cell.1;
                 pen.fill((left, y, right, y + grid.line), color, window);
             }
@@ -402,12 +498,13 @@ impl Painting {
                 pen.fill((x, top, x + grid.line, bottom), color, window);
             }
         }
-        let Some((rows, columns)) = grid.groups.filter(|_| grid.gap == 0.0) else {
+        let Some((group, columns)) = grid.groups.filter(|_| grid.gap == 0.0) else {
             return;
         };
         let strong = grid.line.max(1.0 / window.scale_factor()) * 2.0;
         let color = pen.palette.background.blend(pen.palette.text.opacity(0.6));
-        for row in (0..grid.rows).step_by(rows as usize).chain([grid.rows]) {
+        let ends = |row: &u32| row.is_multiple_of(group) || *row == grid.rows;
+        for row in (rows.start..=rows.end).filter(ends) {
             // The last one is inside of the board, too.
             let y = (top + row as f32 * grid.cell.1).min(bottom - strong);
             pen.fill((left, y, right, y + strong), color, window);
@@ -454,9 +551,16 @@ impl Painting {
         }
     }
 
-    fn text(&self, place: Place, pen: &Pen, kinds: &[Paints], window: &mut Window, cx: &mut App) {
+    fn text(
+        &self,
+        place: Place,
+        pen: &Pen,
+        kinds: &[Option<Paints>],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let kind = self.board.kind(place).and_then(|kind| kinds.get(kind));
-        let Some(kind) = kind else {
+        let Some(kind) = kind.and_then(Option::as_ref) else {
             return;
         };
         let area = self.grid.inside(place);
@@ -465,7 +569,7 @@ impl Painting {
         if let Some(text) = &kind.text {
             let above = (text.lines.len() - 1) as f32 / 2.0;
             for (number, line) in text.lines.iter().enumerate() {
-                let down = (number as f32 - above) * f32::from(line.font_size) * LINE;
+                let down = (number as f32 - above) * line.size() * LINE;
                 let place = (left + width / 2.0, top + text.middle + down);
                 pen.write(line, place, 0.5, window, cx);
             }
@@ -481,16 +585,15 @@ impl Painting {
             pen.write(note, place, 0.5, window, cx);
         }
         if let Some(corner) = &kind.corner {
-            let size = f32::from(corner.font_size);
+            let size = corner.size();
             let place = (left + size * 0.3, top + size * 0.65);
             pen.write(corner, place, 0.0, window, cx);
         }
     }
 
-    fn labels(&self, pen: &Pen, window: &mut Window, cx: &mut App) {
+    fn labels(&self, rows: &Range<u32>, pen: &Pen, window: &mut Window, cx: &mut App) {
         let size = label_size(pen.palette);
         let color = pen.palette.muted;
-        let shape = |text: &str, window: &Window| pen.shape(text, size, color, false, window);
         let grid = &self.grid;
         let end = grid.left - size * 0.4;
         let mut free = f32::NEG_INFINITY;
@@ -501,15 +604,23 @@ impl Painting {
                 continue;
             }
             free = middle + size / 2.0;
-            if let Some(label) = fitting(label, end, |text| shape(text, window)) {
+            if !rows.contains(&(row as u32)) {
+                continue;
+            }
+            let label = fitting(label, end, |char| pen.wide(char, false, window) * size);
+            if let Some(label) = label {
+                let label = pen.line(&label, size, color, false, window);
                 pen.write(&label, (end, middle), 1.0, window, cx);
             }
         }
 
         let labels = &self.board.column_labels;
+        if labels.is_empty() || rows.start > 0 {
+            return;
+        }
         let own = grid.cell.0;
-        let shaped: Vec<_> = labels.iter().map(|label| shape(label, window)).collect();
-        let is_narrow = shaped.iter().all(|label| f32::from(label.width()) <= own);
+        let mut widths = labels.iter();
+        let is_narrow = widths.all(|label| pen.width(label, false, window) * size <= own);
         let middle = grid.top / 2.0 - size * 0.08;
         for (column, label) in labels.iter().enumerate() {
             if label.is_empty() {
@@ -518,7 +629,8 @@ impl Painting {
             let start = grid.x(column as u32);
             if is_narrow {
                 let place = (start + (own - grid.gap + grid.line) / 2.0, middle);
-                pen.write(&shaped[column], place, 0.5, window, cx);
+                let label = pen.line(label, size, color, false, window);
+                pen.write(&label, place, 0.5, window, cx);
                 continue;
             }
             let mut rest = labels[column + 1..].iter();
@@ -526,25 +638,15 @@ impl Painting {
             let end = next.map_or(grid.right(), |next| {
                 grid.x((column + 1 + next) as u32) - size * 0.3
             });
-            if let Some(label) = fitting(label, end - start, |text| shape(text, window)) {
+            let label = fitting(label, end - start, |char| {
+                pen.wide(char, false, window) * size
+            });
+            if let Some(label) = label {
+                let label = pen.line(&label, size, color, false, window);
                 pen.write(&label, (start, middle), 0.0, window, cx);
             }
         }
     }
-}
-
-/// A label, or as much of it as fits. `None` if that says nothing.
-fn fitting(label: &str, width: f32, shape: impl Fn(&str) -> ShapedLine) -> Option<ShapedLine> {
-    let fits = |line: &ShapedLine| f32::from(line.width()) <= width;
-    let whole = shape(label);
-    if fits(&whole) {
-        return Some(whole);
-    }
-    let count = label.chars().count();
-    (2..count).rev().find_map(|count| {
-        let start: String = label.chars().take(count).collect();
-        Some(shape(&format!("{}…", start.trim_end()))).filter(fits)
-    })
 }
 
 fn label_size(palette: &Palette) -> f32 {
@@ -552,16 +654,12 @@ fn label_size(palette: &Palette) -> f32 {
 }
 
 /// The space beside and above the cells.
-fn label_space(board: &Board, width: f32, palette: &Palette, window: &Window) -> (f32, f32) {
-    let size = label_size(palette);
-    let look = palette.look(Class::Small);
-    let widths = board.row_labels.iter().map(|label| {
-        let run = look.run(label.len());
-        let system = window.text_system();
-        let line = system.shape_line(label.clone().into(), px(size), &[run], None);
-        f32::from(line.width())
-    });
-    let widest = widths.fold(0.0, f32::max);
+fn label_space(board: &Board, across: f32, shared: &Shared, window: &Window) -> (f32, f32) {
+    let size = label_size(&shared.palette);
+    let look = shared.palette.look(Class::Line);
+    let widths = board.row_labels.iter();
+    let widths = widths.map(|label| width(&shared.boards.widths, &look, label, false, window));
+    let widest = widths.fold(0.0, f32::max) * size;
     let left = if widest > 0.0 {
         widest + size * 0.4
     } else {
@@ -569,7 +667,7 @@ fn label_space(board: &Board, width: f32, palette: &Palette, window: &Window) ->
     };
     let has_labels = board.column_labels.iter().any(|label| !label.is_empty());
     let top = if has_labels { size * 1.5 } else { 0.0 };
-    (left.min(width * 0.4), top)
+    (left.min(across * 0.4), top)
 }
 
 impl RowView {
@@ -585,7 +683,7 @@ impl RowView {
         let shared = self.shared().clone();
         let palette = &shared.palette;
         let width = f32::from(width);
-        let labels = label_space(board, width, palette, window);
+        let labels = label_space(board, width, &shared, window);
         let largest = f32::from(palette.size) * LARGEST;
         let grid = Grid::new(board, width, labels, largest, window.scale_factor());
 
@@ -605,22 +703,9 @@ impl RowView {
             pointed: pointed.filter(|_| is_live),
         };
 
-        // GPUI's own tooltips belong to whole elements, and this one to the cell below the mouse.
-        let title = self.rests().zip(pointed).and_then(|(mouse, pointed)| {
-            let title = board.cell(pointed)?.title.clone();
-            let view = (!title.is_empty()).then(|| Tooltip::new(title).build(window, cx))?;
-            Some(AnyTooltip {
-                view,
-                mouse_position: mouse,
-                check_visible_and_update: Rc::new(|_, _, _| true),
-            })
-        });
         let place = {
             let (board, key) = (board.clone(), self.key());
-            move |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
-                if let Some(title) = title {
-                    window.set_tooltip(title);
-                }
+            move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| {
                 let placed = Placed {
                     number,
                     board,

@@ -2,7 +2,7 @@
 
 const { parse, stringify } = JSON;
 
-/** The most levels that parts can have. */
+/** The most levels that parts can have. The host says what's wrong with more. */
 const DEEPEST = 16;
 
 // A `kind` in the options would win otherwise.
@@ -42,8 +42,10 @@ export function show(value) {
   }
 }
 
-/** The most cells of a board. The host checks it, too, but here nobody has to make them first. */
+/** The most cells of a board. The host says what's wrong with more, and nobody has to make them first. */
 const MOST_CELLS = 2_500;
+/** The host can't read a larger one. */
+const LARGEST_COUNT = 2 ** 32 - 1;
 
 /** Something's wrong with a part, so the author has to know which one. */
 const fail = (message) => {
@@ -72,7 +74,7 @@ export class Drawing {
     if (typeof part === "string" || typeof part === "number") {
       return { kind: "text", value: clean(part) };
     }
-    if (depth === DEEPEST) fail(`The parts are nested more than ${DEEPEST} levels deep.`);
+    if (depth === DEEPEST) return { kind: "column", children: [] };
     const draw = this[`_${part.kind}`];
     if (typeof draw !== "function") {
       fail(
@@ -229,16 +231,13 @@ export class Drawing {
   _board(part, scope) {
     const { rows, columns, cell, onSelect: moved, onClick: click, onRightClick: rightClick } = part;
     for (const count of [rows, columns]) {
-      if (!Number.isInteger(count) || count < 1) {
+      if (!Number.isInteger(count) || count < 0) {
         fail(`The board "${part.id}" needs whole numbers of rows and columns, not ${show(count)}.`);
       }
     }
-    if (rows * columns > MOST_CELLS) {
-      fail(
-        `The board "${part.id}" has ${rows} × ${columns} cells, that's ${rows * columns}, and ` +
-          `${MOST_CELLS} are possible.`,
-      );
-    }
+    // Like a list without items.
+    if (rows * columns === 0) return undefined;
+    const isTooLarge = rows * columns > MOST_CELLS;
     const at = (act) => act && (([row, column]) => act(row, column));
     const fits = (value) => Array.isArray(value) && value[0] < rows && value[1] < columns;
     // Then only the extension moves the cursor.
@@ -257,7 +256,7 @@ export class Drawing {
     // Most boards have only a few kinds of cells.
     const kinds = new Map();
     const cells = [];
-    for (let row = 0; row < rows; row++) {
+    for (let row = 0; row < rows && !isTooLarge; row++) {
       for (let column = 0; column < columns; column++) {
         const json = stringify(cellOf(cell(row, column)));
         if (!kinds.has(json)) kinds.set(json, kinds.size);
@@ -269,8 +268,8 @@ export class Drawing {
       kind: "board",
       id,
       label: clean(part.label ?? ""),
-      rows,
-      columns,
+      rows: Math.min(rows, LARGEST_COUNT),
+      columns: Math.min(columns, LARGEST_COUNT),
       kinds: [...kinds.keys()].map((json) => parse(json)),
       cells,
       lines: part.lines,
@@ -334,7 +333,7 @@ export function visibleText(tree) {
       const words = part.kinds.map(({ text, corner }) => text || corner || ".");
       const cells = part.cells.map((kind) => words[kind].replaceAll("\n", " "));
       if (part.columnLabels) lines.push(part.columnLabels.join(" "));
-      for (let row = 0; row < part.rows; row++) {
+      for (let row = 0; row < cells.length / part.columns; row++) {
         const line = cells.slice(row * part.columns, (row + 1) * part.columns).join(" ");
         const label = part.rowLabels?.[row];
         lines.push(label ? `${label} ${line}` : line);

@@ -39,6 +39,9 @@ const HIGHEST: f32 = 1_000.0;
 const WIDEST: f32 = 600.0;
 const NARROWEST: f32 = 300.0;
 
+/// In bytes. Models refuse larger ones, and then a session is stuck. Only photos need so much.
+const LARGEST: usize = 2_500_000;
+
 /// Reads what to draw, and answers with the pictures.
 pub fn run(place: &Place) -> io::Result<()> {
     let draw: Draw = read(&mut io::stdin().lock())?.ok_or(io::ErrorKind::UnexpectedEof)?;
@@ -103,5 +106,9 @@ async fn picture(
     });
     let picture = picture.top((f32::from(height) * SCALE).ceil() as u32);
     let _ = window.update(cx, |_, window, _| window.remove_window());
-    picture.png().map_err(|error| error.to_string())
+    let mut png = picture.png();
+    if png.as_ref().is_ok_and(|png| png.len() > LARGEST) {
+        png = picture.half().png();
+    }
+    png.map_err(|error| error.to_string())
 }

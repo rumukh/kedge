@@ -1054,13 +1054,12 @@ fn a_board_says_what_is_wrong_with_it() {
             .collect::<String>()
     };
     assert_eq!(problem(""), "");
+    // Like a list without items. The host says what's wrong with too many.
+    assert_eq!(problem("rows: 0"), "");
+    assert_eq!(problem("rows: 1e9, columns: 1e9"), "");
     for (options, expected) in [
-        ("rows: 0", "whole numbers of rows and columns, not 0"),
+        ("rows: -1", "whole numbers of rows and columns, not -1"),
         ("columns: 1.5", "not 1.5"),
-        (
-            "rows: 60, columns: 60",
-            "60 × 60 cells, that's 3600, and 2500 are possible",
-        ),
         ("cell: () => text(\"a\")", "is a text or an object"),
         (
             "cell: () => ({ notes: \"0123456789\".split(\"\") })",

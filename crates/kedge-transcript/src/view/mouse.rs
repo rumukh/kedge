@@ -4,7 +4,10 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    component::menu::{PopupMenu, PopupMenuItem},
+    component::{
+        ActiveTheme as _,
+        menu::{PopupMenu, PopupMenuItem},
+    },
     *,
 };
 use kedge_link::extensions::Place;
@@ -218,6 +221,48 @@ impl Transcript {
     pub fn place_of_cell(&self, board: &str, cell: Place) -> Option<Point<Pixels>> {
         let place = self.shared.boards.place(board, cell)?.center();
         self.bounds.contains(&place).then_some(place)
+    }
+
+    /// What an extension has to say about the cell below the mouse. A tooltip of GPUI could be above
+    /// anything in the window. This one stays within what the extension has drawn, so nobody takes it for
+    /// something that Kedge says.
+    pub(super) fn title(&self, cx: &App) -> Option<Div> {
+        /// Below the picture of the mouse.
+        const BELOW: Pixels = px(20.0);
+        const MARGIN: Pixels = px(4.0);
+        let (mouse, pointed) = self.rests.zip(self.pointed)?;
+        let (title, board) = self.shared.boards.title(pointed)?;
+        let place = match self.is_panel() {
+            true => self.bounds,
+            false => board.intersect(&self.bounds),
+        };
+        let theme = cx.theme();
+        let title = div()
+            .absolute()
+            .overflow_hidden()
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .shadow_md()
+            .text_sm()
+            .child(title);
+        // It goes where there's more space.
+        let (left, right) = (mouse.x - place.left(), place.right() - mouse.x);
+        let title = match right >= left {
+            true => title.left(mouse.x - self.bounds.left()).max_w(right),
+            false => title.right(self.bounds.right() - mouse.x).max_w(left),
+        };
+        let (above, below) = (mouse.y - place.top(), place.bottom() - mouse.y - BELOW);
+        Some(match below >= above {
+            true => title.top(mouse.y - self.bounds.top() + BELOW).max_h(below),
+            false => title
+                .bottom(self.bounds.bottom() - mouse.y + MARGIN)
+                .max_h(above - MARGIN),
+        })
     }
 
     /// Finds out what's below the mouse. Returns whether it's something else than before.

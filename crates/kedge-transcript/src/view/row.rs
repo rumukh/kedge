@@ -138,8 +138,6 @@ pub struct State {
     pub has_keys: bool,
     /// The number of a board, and its cell below the mouse.
     pub pointed: Option<(usize, Cell)>,
-    /// Where the mouse is, if it rests there.
-    pub rests: Option<Point<Pixels>>,
 }
 
 pub struct RowView {
@@ -285,10 +283,6 @@ impl RowView {
     pub(super) fn pointed(&self, board: usize) -> Option<Cell> {
         let (it, cell) = self.state.pointed?;
         (it == board).then_some(cell)
-    }
-
-    pub(super) fn rests(&self) -> Option<Point<Pixels>> {
-        self.state.rests
     }
 
     /// Whether the keyboard is at this spot.

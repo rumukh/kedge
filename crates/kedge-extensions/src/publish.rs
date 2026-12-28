@@ -93,6 +93,9 @@ pub struct Unfit {
     pub problems: Vec<String>,
     /// It's the source. If not, Kedge couldn't check it, maybe because the computer is too busy.
     pub is_wrong: bool,
+    /// Everything works, but a test leads to something that can't be drawn. An older version of Kedge
+    /// didn't look at that.
+    pub is_only_in_tests: bool,
     pub looks: Vec<Look>,
 }
 
@@ -101,6 +104,7 @@ impl Unfit {
         Self {
             problems,
             is_wrong: true,
+            is_only_in_tests: false,
             looks: Vec::new(),
         }
     }
@@ -194,7 +198,7 @@ impl Inner {
                 failure.message
             )],
             is_wrong: false,
-            looks: Vec::new(),
+            ..Unfit::wrong(Vec::new())
         })?;
         let mut problems: Vec<String> = built
             .problems
@@ -220,9 +224,8 @@ impl Inner {
                 ..failure
             });
             Unfit {
-                problems: vec![format!("{what}: {why}")],
                 is_wrong,
-                looks: Vec::new(),
+                ..Unfit::wrong(vec![format!("{what}: {why}")])
             }
         };
         let manifest = match self.load(&code.javascript).await {
@@ -272,6 +275,7 @@ impl Inner {
                 Err(problem) => problems.push(format!("The panel `{panel}`: {problem}")),
             }
         }
+        let is_only_in_tests = problems.is_empty();
         // At the beginning, there's often little in a panel. So a test can find out what would only
         // go wrong once the user has done something.
         let mut told = BTreeSet::new();
@@ -301,6 +305,7 @@ impl Inner {
             problems.extend(longest_time(&tested.times));
             return Err(Unfit {
                 looks,
+                is_only_in_tests,
                 ..Unfit::wrong(problems)
             });
         }

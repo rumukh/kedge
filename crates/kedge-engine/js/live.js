@@ -429,8 +429,9 @@ export function draw({ session, panel, rows }) {
   isDrawing = true;
   try {
     const part = definition.panels[panel].view(contextOf(session, { prompt }));
-    const tree = new Drawing(handlers, wanted).draw(part);
-    if (!tree) throw new TypeError("`view` has to return something to draw.");
+    if (!part && part !== 0) throw new TypeError("`view` has to return something to draw.");
+    // A board can have no cells at the moment.
+    const tree = new Drawing(handlers, wanted).draw(part) ?? { kind: "column", children: [] };
     return { tree, handlers };
   } finally {
     isDrawing = false;

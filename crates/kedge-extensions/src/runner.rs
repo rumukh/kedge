@@ -788,8 +788,8 @@ impl Actor {
                     return Ok(());
                 }
                 // Whatever has led to this was right, so the version stays, and nothing gets undone.
+                // The user still sees the last one, so its questions count, too.
                 Err(problem) if problem.is_too_much => {
-                    self.questions.remove(&(session, key.panel.clone()));
                     self.log(vec![format!("The panel `{}`: {problem}", key.panel)]);
                     self.owner
                         .has_grown(&self.version, &key.panel, &problem.why);

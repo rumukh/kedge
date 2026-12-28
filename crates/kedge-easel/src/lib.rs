@@ -81,6 +81,15 @@ impl Picture {
         Self(image::imageops::crop(&mut self.0, 0, 0, width, height).to_image())
     }
 
+    /// The same with half as many pixels in each direction.
+    #[must_use]
+    pub fn half(&self) -> Self {
+        let (width, height) = self.size();
+        let (width, height) = ((width / 2).max(1), (height / 2).max(1));
+        let filter = image::imageops::FilterType::Triangle;
+        Self(image::imageops::resize(&self.0, width, height, filter))
+    }
+
     pub fn png(&self) -> ImageResult<Vec<u8>> {
         let mut png = Cursor::new(Vec::new());
         self.0.write_to(&mut png, ImageFormat::Png)?;

@@ -1322,8 +1322,12 @@ impl Inner {
             return false;
         };
         let file = format!("{name}.ts");
-        let unfit = match self.prepare(&source, &file).await {
-            Ok(_) => {
+        let checked = match self.prepare(&source, &file).await {
+            Err(unfit) if unfit.is_only_in_tests => Ok(()),
+            checked => checked.map(drop),
+        };
+        let unfit = match checked {
+            Ok(()) => {
                 let (inner, name) = (self.clone(), name.to_owned());
                 let checked = fingerprint.to_owned();
                 let saved = self.block(move || inner.store.set_checked(&name, number, &checked));

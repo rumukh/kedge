@@ -339,26 +339,51 @@ impl Board {
         }
     }
 
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), Undrawable> {
         let (rows, columns) = (self.rows as usize, self.columns as usize);
         let count = rows.saturating_mul(columns);
         let id = &self.id;
         if count == 0 {
-            return Err(format!("The board \"{id}\" has no cells."));
+            return Err(format!("The board \"{id}\" has no cells.").into());
         }
         if count > limits::CELLS {
-            return Err(format!(
+            return Err(Undrawable::too_much(format!(
                 "The board \"{id}\" has {rows} × {columns} cells, that's {count}, and {} are \
                  possible.",
                 limits::CELLS
-            ));
+            )));
         }
         let is_known = |kind: &u32| (*kind as usize) < self.kinds.len();
         match self.cells.len() == count && self.cells.iter().all(is_known) {
             true => Ok(()),
-            false => Err(format!("The board \"{id}\" doesn't have all of its cells.")),
+            false => Err(format!("The board \"{id}\" doesn't have all of its cells.").into()),
         }
     }
+
+    /// See [`Part::drawing_time`]. Numbers are put together from digits. Every other text has to be laid
+    /// out, as far as it fits into a cell.
+    fn drawing_time(&self) -> usize {
+        const VISIBLE: usize = 60;
+        let time = |text: &str| match text.len() {
+            0 => 0,
+            _ if is_number(text) => 1,
+            length => 20 + length.min(VISIBLE) * 2 / 5,
+        };
+        let kinds = self.kinds.iter().map(|cell| {
+            let notes = cell.notes.iter().map(|note| time(note));
+            time(&cell.text) + time(&cell.corner) + notes.sum::<usize>()
+        });
+        let labels = self.row_labels.iter().chain(&self.column_labels);
+        let texts = kinds.sum::<usize>() + labels.map(|label| time(label)).sum::<usize>();
+        100 + self.cells.len() / 2 + texts
+    }
+}
+
+/// Whether a text only has digits and what's between them. A board puts such texts together from single
+/// digits, so a thousand different ones cost hardly more than one.
+pub fn is_number(text: &str) -> bool {
+    let is_part = |byte: u8| byte.is_ascii_digit() || b" .,:+-/%".contains(&byte);
+    text.bytes().all(is_part)
 }
 
 /// The size of a text in a drawing if its author doesn't say one.
@@ -418,6 +443,15 @@ pub struct Undrawable {
     pub why: String,
     /// There's nothing wrong with it, but it has grown too large.
     pub is_too_much: bool,
+}
+
+impl Undrawable {
+    fn too_much(why: String) -> Self {
+        Self {
+            why,
+            is_too_much: true,
+        }
+    }
 }
 
 impl From<String> for Undrawable {
@@ -548,10 +582,20 @@ impl Part {
             let next = next.filter(|next| board.selects && board.cell(*next).is_some());
             return next.map(|next| board.go(next)).into_iter().collect();
         }
+        let at = board.zip(cursor);
+        if let Some((board, cell)) = at.filter(|(board, _)| board.clicks)
+            && matches!(key, "Enter" | " ")
+        {
+            return vec![Event::Cell {
+                id: board.id.clone(),
+                cell,
+                right: false,
+            }];
+        }
         vec![Event::Key {
             key: key.into(),
             typed: None,
-            at: board.zip(cursor).map(|(board, at)| (board.id.clone(), at)),
+            at: at.map(|(board, at)| (board.id.clone(), at)),
         }]
     }
 
@@ -619,8 +663,7 @@ impl Part {
                 });
                 50 + letters(label) + shapes.sum::<usize>()
             }
-            // Its cells aren't parts of their own, and most of them look like others.
-            Self::Board(board) => 100 + board.cells.len() / 2 + 20 * board.kinds.len().min(100),
+            Self::Board(board) => board.drawing_time(),
         }
     }
 
@@ -801,13 +844,13 @@ struct Check<'a> {
 }
 
 impl<'a> Check<'a> {
-    fn part(&mut self, part: &'a Part, depth: usize) -> Result<(), String> {
+    fn part(&mut self, part: &'a Part, depth: usize) -> Result<(), Undrawable> {
         if self.is_in_row
             && let Part::List { id, .. } | Part::Table { id, .. } = part
         {
-            return Err(format!(
-                "\"{id}\" is in a row of another list. A list can't have lists in it."
-            ));
+            let why =
+                format!("\"{id}\" is in a row of another list. A list can't have lists in it.");
+            return Err(why.into());
         }
         if depth == limits::DEPTH {
             let what = match self.is_in_row {
@@ -815,12 +858,13 @@ impl<'a> Check<'a> {
                 false => "This",
             };
             let most = limits::DEPTH;
-            return Err(format!("{what} has more than {most} levels."));
+            let why = format!("{what} has more than {most} levels.");
+            return Err(Undrawable::too_much(why));
         }
         if let Some(id) = part.id()
             && !self.ids.insert(id)
         {
-            return Err(format!("Two parts have the ID \"{id}\"."));
+            return Err(format!("Two parts have the ID \"{id}\".").into());
         }
         match part {
             Part::Column { children, .. } | Part::Row { children, .. } => {
@@ -829,12 +873,12 @@ impl<'a> Check<'a> {
                 }
             }
             Part::Select { id, choices, .. } if choices.len() > limits::CHOICES => {
-                return Err(format!(
+                return Err(Undrawable::too_much(format!(
                     "\"{id}\" has {} choices, and a `select` can have up to {}. For more, use an \
                      `input` to search and a `list` to choose from.",
                     choices.len(),
                     limits::CHOICES
-                ));
+                )));
             }
             Part::Code { value, .. } => check_length(value)?,
             Part::Diff { before, after, .. } => {
@@ -859,7 +903,7 @@ impl<'a> Check<'a> {
         &mut self,
         contents: impl Iterator<Item = &'a Part>,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), Undrawable> {
         self.is_in_row = true;
         for content in contents {
             self.part(content, depth + 1)?;
@@ -909,16 +953,16 @@ impl Used {
             why.push_str(" For equal cells below and beside each other, use one `board`.");
         }
         why.push_str(match what {
+            _ if one == "board" => {
+                " All boards together can have about 200 different texts. Numbers hardly count."
+            }
             "This" => {
                 " For what can get long, use `list` or `table`, because only their visible rows are \
                  drawn."
             }
             _ => " Show less in each row.",
         });
-        Err(Undrawable {
-            why,
-            is_too_much: true,
-        })
+        Err(Undrawable::too_much(why))
     }
 }
 
@@ -931,13 +975,14 @@ fn check_each<'a>(id: &str, rows: impl Iterator<Item = Vec<&'a Part>>) -> Result
     }
     Ok(())
 }
-fn check_length(code: &str) -> Result<(), String> {
+
+fn check_length(code: &str) -> Result<(), Undrawable> {
     if code.len() > limits::CODE {
-        return Err(format!(
+        return Err(Undrawable::too_much(format!(
             "Code and diffs can have up to {} kB, and this has {} kB. Show a part of it.",
             limits::CODE / 1000,
             code.len() / 1000
-        ));
+        )));
     }
     Ok(())
 }
@@ -1346,6 +1391,48 @@ Docs <https://a.example>
     }
 
     #[test]
+    fn numbers_cost_little_and_words_have_to_be_laid_out() {
+        let cells = |count: u32, text: fn(u32) -> String| {
+            let kinds = (0..count).map(|number| json!({ "text": text(number) }));
+            let more = json!({
+                "kinds": kinds.collect::<Vec<_>>(), "cells": (0..count).collect::<Vec<_>>(),
+            });
+            Part::read(&board(count, 1, more).to_string())
+        };
+        assert!(cells(2_500, |number| format!("{number}.5")).is_ok());
+        assert!(cells(150, |number| format!("Word {number}")).is_ok());
+        // Only what fits into a cell is laid out.
+        assert!(cells(90, |number| format!("{number} {}", "word ".repeat(100))).is_ok());
+        let problem = cells(2_500, |number| format!("Word {number}")).unwrap_err();
+        assert!(problem.is_too_much);
+        assert!(
+            problem.why.contains("about 200 different texts"),
+            "{problem}"
+        );
+    }
+
+    /// The first ones can happen to a user whose data grows, and the others are mistakes.
+    #[test]
+    fn too_much_is_no_mistake() {
+        let is_too_much = |tree: Value| Part::read(&tree.to_string()).unwrap_err().is_too_much;
+        let code = json!({ "kind": "code", "value": "x".repeat(300_000) });
+        let choice = json!({ "value": "a", "label": "A" });
+        let select = json!({ "kind": "select", "id": "s", "label": "S", "value": "a", "choices": vec![choice; 201] });
+        let deep = (0..limits::DEPTH).fold(text("deep"), |part, _| column(vec![part]));
+        for tree in [board(51, 51, json!({})), code, select, deep] {
+            assert!(is_too_much(tree));
+        }
+        let twice = column(vec![board(1, 1, json!({})), board(1, 1, json!({}))]);
+        for tree in [
+            board(2, 2, json!({ "cells": [0] })),
+            twice,
+            json!({ "kind": "text" }),
+        ] {
+            assert!(!is_too_much(tree));
+        }
+    }
+
+    #[test]
     fn a_board_says_which_cells_can_be_clicked() {
         let events = |more: Value, event: Value| {
             let part = read(&board(9, 9, more)).unwrap();
@@ -1405,6 +1492,10 @@ Docs <https://a.example>
         let fixed = read(&board(9, 9, fixed)).unwrap().press("ArrowDown");
         let down = json!([{ "key": { "key": "ArrowDown", "at": ["grid", [3, 4]] } }]);
         assert_eq!(serde_json::to_value(fixed).unwrap(), down);
+        let clicks = json!({ "clicks": true, "selected": [3, 4] });
+        let entered = read(&board(9, 9, clicks)).unwrap().press("Enter");
+        let clicked = json!([clicked]);
+        assert_eq!(serde_json::to_value(entered).unwrap(), clicked);
         let plain = read(&text("a")).unwrap().press("ArrowUp");
         let up = json!([{ "key": { "key": "ArrowUp" } }]);
         assert_eq!(serde_json::to_value(plain).unwrap(), up);

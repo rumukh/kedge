@@ -44,7 +44,13 @@ export default extension({
               delete game.cells[`${row}/${column}`];
             },
           }),
-          button({ id: "more", label: "More", onClick: () => void (game.buttons = 100) }),
+          button({ id: "more", label: "More", onClick: () => (game.buttons = 100) }),
+          button({
+            id: "clear",
+            label: "Clear",
+            confirm: "Start again?",
+            onClick: () => (game.cells = {}),
+          }),
           ...Array.from({ length: game.buttons }, (_, number) =>
             button({ id: `b${number}`, label: `${number}`, onClick() {} }),
           ),
@@ -214,12 +220,16 @@ async fn a_panel_that_gets_too_large_takes_nothing_back() {
     client.sees(&uri, "more in it now than can be drawn").await;
     let listed = client.extension("game", |it| it.version == 1).await;
     assert_eq!(listed.status, ListedStatus::On);
+    // The buttons are still there, and what has to be asked before, too.
+    let refused = client.does(&uri, click("clear")).await.unwrap_err();
+    let refused = format!("{refused:?}");
+    assert!(refused.contains("Start again?"), "{refused}");
 
     // The agent hears how much is possible, once.
     let turn = client.ask(&talk, &prompt("Hello", &[say("Hello.")])).await;
     let heard = notes(&turn, &NoteExtra::News).join("\n");
     assert!(heard.contains("In version 1 of game"), "{heard}");
-    assert!(heard.contains("It has 101 buttons, and"), "{heard}");
+    assert!(heard.contains("It has 102 buttons, and"), "{heard}");
     let turn = client.ask(&talk, &prompt("Again", &[say("Hello.")])).await;
     assert_eq!(notes(&turn, &NoteExtra::News), Vec::<String>::new());
 

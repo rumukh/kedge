@@ -775,6 +775,10 @@ impl Transcript {
         if self.press.as_ref().is_some_and(|press| press.is_selecting) {
             return;
         }
+        // Whoever clicks on a cell means that, and not the row of a list that it's in.
+        if self.pressed_cell.is_some() && matches!(spot, Spot::Entry(_)) {
+            return;
+        }
         match spot {
             Spot::Entry(_) | Spot::Control(_) => self.touch(key, spot, window, cx),
             _ => self.act(key, spot, cx),
@@ -933,6 +937,7 @@ impl Render for Transcript {
             .on_action(cx.listener(Self::press))
             .on_key_up(cx.listener(|this, _, _, _| this.is_down = false))
             .child(List::new(cx.entity()))
+            .children(self.title(cx))
             .child(
                 div()
                     .absolute()

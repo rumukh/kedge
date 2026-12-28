@@ -77,12 +77,13 @@ impl Transcript {
             ("enter" | "space", _) if is_plain && is_elsewhere => {
                 self.press(&Press, window, cx);
             }
+            // Without a board, they go through a list first.
             ("up" | "down", _) if is_plain && meaning != Meaning::Board => {
                 let is_next = key.key == "down";
                 if meaning == Meaning::Nothing || self.next_entry(is_next).is_some() {
                     self.step(is_next, window, cx);
                 } else {
-                    self.give_key(event, None, window, cx);
+                    self.give_key(event, board, window, cx);
                 }
             }
             (_, Meaning::Nothing) => return,

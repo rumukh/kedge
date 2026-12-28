@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     fmt::Write,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock,
@@ -516,7 +516,13 @@ impl Ext {
                         let prepared = match inner.runtime.block_on(prepare) {
                             Ok(prepared) if !is_check(&input) => prepared,
                             // Nothing changes, and `run` says what's wrong.
-                            Ok(_) | Err(_) => return Ok(allowed("Check an extension", true)),
+                            _ => {
+                                let title = match is_check(&input) {
+                                    true => "Check an extension",
+                                    false => "Publish an extension",
+                                };
+                                return Ok(allowed(title, true));
+                            }
                         };
                         let name = &prepared.manifest.name;
                         let title = match inner.newest(name) {
@@ -689,6 +695,7 @@ impl Ext {
         let source = read.map_err(|error| Unfit {
             problems: vec![format!("{file}: {error}")],
             is_wrong: false,
+            is_only_in_tests: false,
             looks: Vec::new(),
         })?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -707,31 +714,38 @@ impl Ext {
         }
         let inner = self.inner();
         let trees = looks.iter().map(|look| &*look.tree);
-        let drawn = pictures::draw(inner.programs.app.as_deref(), &inner.folder, trees).await;
+        let drawing = pictures::draw(inner.programs.app.as_deref(), &inner.folder, trees);
+        // Whoever stops an agent doesn't wait for this.
+        let Some(drawn) = context.cancel.run_until_cancelled(drawing).await else {
+            return outcome;
+        };
         let blobs = context.blobs.clone();
         let written = match drawn {
             Ok(pictures) => {
+                let abouts: Vec<String> = looks.iter().map(|look| look.about.clone()).collect();
                 let write = move || {
-                    pictures
-                        .iter()
-                        .map(|picture| blobs.write(picture))
-                        .collect()
+                    let drawn = abouts.into_iter().zip(pictures);
+                    // One that couldn't be drawn is empty.
+                    let drawn = drawn.filter(|(_, picture)| !picture.is_empty());
+                    let written = drawn.map(|(about, picture)| Ok((about, blobs.write(&picture)?)));
+                    written.collect::<io::Result<Vec<_>>>()
                 };
-                let written: Result<Vec<_>, _> = inner.block(write).await;
+                let written = inner.block(write).await;
                 written.map_err(|error| format!("There are no pictures: {error}"))
             }
             Err(problem) => Err(problem),
         };
         let mut parts = outcome.parts;
         match written {
-            Ok(blobs) => {
-                let abouts = looks.iter().map(|look| format!("- {}", look.about));
+            Ok(pictures) if pictures.is_empty() => {}
+            Ok(pictures) => {
+                let abouts = pictures.iter().map(|(about, _)| format!("- {about}"));
                 let abouts: Vec<String> = abouts.collect();
                 parts.push(Part::Text(format!(
                     "Pictures, about as the user would see them, in this order:\n{}",
                     abouts.join("\n")
                 )));
-                parts.extend(blobs.into_iter().map(|blob| Part::Image {
+                parts.extend(pictures.into_iter().map(|(_, blob)| Part::Image {
                     blob,
                     media_type: "image/png".into(),
                 }));
@@ -827,7 +841,9 @@ impl Ext {
             let seen = self.look(key, place(&context.place)).await;
             (panel.name.clone(), seen)
         });
-        let seen: BTreeMap<_, _> = join_all(loading).await.into_iter().collect();
+        let loading = context.cancel.run_until_cancelled(join_all(loading));
+        let seen = loading.await.unwrap_or_default();
+        let seen: BTreeMap<_, _> = seen.into_iter().collect();
         let setback = self.inner().setback(name);
         if let Some(setback) = setback.filter(|it| it.version == version) {
             let now = match setback.now {
@@ -1175,7 +1191,9 @@ impl Ext {
             extension: name.to_owned(),
             panel: panel.to_owned(),
         };
-        let Seen { look, problem } = self.look(key, place(&context.place)).await;
+        let look = self.look(key, place(&context.place));
+        let seen = context.cancel.run_until_cancelled(look).await;
+        let Seen { look, problem } = seen.unwrap_or_default();
         if let Some(problem) = problem {
             let _ = write!(shown, " {problem}");
         }
@@ -1188,7 +1206,15 @@ impl Ext {
         /// No other client has these numbers.
         static NOBODY: AtomicU64 = AtomicU64::new(u64::MAX);
         const TRIES: usize = 250;
+        /// Closes the panel again, also if nobody waits for this any more.
+        struct Open<'a>(&'a Extensions, &'a PanelKey, u64);
+        impl Drop for Open<'_> {
+            fn drop(&mut self) {
+                self.0.hide(self.1, self.2);
+            }
+        }
         let client = NOBODY.fetch_sub(1, Ordering::Relaxed);
+        let _open = Open(&self.extensions, &key, client);
         let show = || {
             let (key, place) = (key.clone(), place.clone());
             self.extensions.show(key, place, client, Clone::clone)
@@ -1209,7 +1235,6 @@ impl Ext {
             Err(_) => Some(format!("It's still loading after {} s.", LOADING.as_secs())),
         };
         let tree = show().ok().and_then(|state| state.tree);
-        self.extensions.hide(&key, client);
         let look = tree.map(|tree| Look {
             about: format!("The panel `{}` as it is now", key.panel),
             tree: tree.get().to_owned(),

@@ -91,8 +91,11 @@ impl Panel {
     }
 
     pub(super) fn meaning(&self, key: &Keystroke, board: Option<&str>) -> Meaning {
+        let sheet = self.sheet.as_ref();
+        let has_board = sheet.is_some_and(|sheet| !sheet.boards().is_empty());
         match self.use_of(key, board) {
-            Some(Use::Tell(_)) => Meaning::Extension,
+            Some(Use::Tell(_)) if !has_board => Meaning::Extension,
+            // Also if only the extension moves the cursor.
             Some(_) => Meaning::Board,
             None => Meaning::Nothing,
         }

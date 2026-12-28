@@ -1,5 +1,7 @@
 //! Where each cell of a board is.
 
+use std::ops::Range;
+
 use gpui_kit::{Bounds, Pixels, point, px, size};
 use kedge_link::extensions::Place;
 
@@ -100,21 +102,26 @@ impl Grid {
         if x < self.left || y < self.top || x >= self.right() || y >= self.bottom() {
             return None;
         }
+        let mut column = (((x - self.left) / self.cell.0) as u32).min(self.columns - 1);
+        while column > 0 && self.x(column) > x {
+            column -= 1;
+        }
+        Some(Place(self.row_at(y), column))
+    }
+
+    /// The row at this height, or the nearest one.
+    fn row_at(&self, y: f32) -> u32 {
         // Space between groups moves everything after it, so this can be too far.
-        let find = |count: u32, guess: f32, starts: &dyn Fn(u32) -> bool| {
-            let mut number = (guess as u32).min(count - 1);
-            while number > 0 && !starts(number) {
-                number -= 1;
-            }
-            number
-        };
-        let row = find(self.rows, (y - self.top) / self.cell.1, &|row| {
-            self.y(row) <= y
-        });
-        let column = find(self.columns, (x - self.left) / self.cell.0, &|column| {
-            self.x(column) <= x
-        });
-        Some(Place(row, column))
+        let mut row = (((y - self.top) / self.cell.1) as u32).min(self.rows - 1);
+        while row > 0 && self.y(row) > y {
+            row -= 1;
+        }
+        row
+    }
+
+    /// The rows between these heights, also those that are only partly there.
+    pub fn rows_in(&self, top: f32, bottom: f32) -> Range<u32> {
+        self.row_at(top)..self.row_at(bottom) + 1
     }
 }
 

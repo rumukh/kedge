@@ -1,5 +1,7 @@
 //! How large the texts of a board are, and which colour they have.
 
+use std::collections::HashMap;
+
 use gpui_kit::{Hsla, Rgba, black, white};
 
 /// The distance between two lines of a text, as a multiple of its size.
@@ -7,6 +9,31 @@ pub const LINE: f32 = 1.2;
 
 /// Smaller than this, as a multiple of the font's size, nobody can read it.
 const SMALLEST: f32 = 0.72;
+
+/// How wide letters are, as multiples of their size.
+///
+/// A board has to know that for each of its texts before it can choose a size, and again for each line
+/// that could be too long. Adding up letters takes far less time than laying out a text.
+#[derive(Default)]
+pub struct Widths(HashMap<(char, bool), f32>);
+
+impl Widths {
+    /// No text has so many different letters, so somebody makes them up.
+    const MOST: usize = 5_000;
+
+    /// `measure` finds out how wide a text is that nobody has asked for yet.
+    pub fn of(&mut self, char: char, is_bold: bool, measure: impl FnOnce(&str) -> f32) -> f32 {
+        // These only say how the sign before them looks.
+        if matches!(char, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}') {
+            return 0.0;
+        }
+        if self.0.len() >= Self::MOST {
+            self.0.clear();
+        }
+        let width = self.0.entry((char, is_bold));
+        *width.or_insert_with(|| measure(char.encode_utf8(&mut [0; 4])))
+    }
+}
 
 /// What a text consists of. All that are alike have the same size, because different ones beside
 /// each other would look bad.
@@ -102,49 +129,74 @@ pub fn sizes(needs: &[Option<Needs>], base: f32) -> Vec<f32> {
     sizes.collect()
 }
 
-/// Breaks lines between words, so that all of them fit. If there are more than `most`, the last one
-/// ends with an ellipsis.
-pub fn wrap(lines: &[String], most: usize, fits: impl Fn(&str) -> bool) -> Vec<String> {
+/// Breaks lines between words, so that all of them fit into `space`. If there are more than `most`, the
+/// last one ends with an ellipsis. `wide` says how much space a letter needs.
+pub fn wrap(lines: &[String], most: usize, space: f32, wide: impl Fn(char) -> f32) -> Vec<String> {
     let most = most.max(1);
     let mut wrapped: Vec<String> = Vec::new();
     for line in lines {
-        if wrapped.len() > most {
-            break;
-        }
-        let mut now = String::new();
+        let (mut now, mut used) = (String::new(), 0.0);
         for word in line.split_whitespace() {
-            let longer = match now.is_empty() {
-                true => word.to_owned(),
-                false => format!("{now} {word}"),
-            };
-            if fits(&longer) {
-                now = longer;
+            // Nobody sees more than that.
+            if wrapped.len() > most {
+                break;
+            }
+            let width: f32 = word.chars().map(&wide).sum();
+            let blank = if now.is_empty() { 0.0 } else { wide(' ') };
+            if used + blank + width <= space {
+                if !now.is_empty() {
+                    now.push(' ');
+                }
+                now.push_str(word);
+                used += blank + width;
                 continue;
             }
             if !now.is_empty() {
                 wrapped.push(std::mem::take(&mut now));
+                used = 0.0;
             }
             for char in word.chars() {
-                now.push(char);
-                if !fits(&now) && now.chars().count() > 1 {
-                    now.pop();
-                    wrapped.push(std::mem::replace(&mut now, char.to_string()));
+                let width = wide(char);
+                if !now.is_empty() && used + width > space {
+                    wrapped.push(std::mem::take(&mut now));
+                    used = 0.0;
                 }
+                now.push(char);
+                used += width;
             }
         }
         wrapped.push(now);
+        if wrapped.len() > most {
+            break;
+        }
     }
     if wrapped.len() > most {
         wrapped.truncate(most);
         if let Some(last) = wrapped.last_mut() {
-            while !last.is_empty() && !fits(&format!("{last}…")) {
-                last.pop();
-            }
-            last.truncate(last.trim_end().len());
-            last.push('…');
+            *last = shorten(last, space, &wide);
         }
     }
     wrapped
+}
+
+/// As much of a text as fits with an ellipsis behind it.
+fn shorten(text: &str, space: f32, wide: impl Fn(char) -> f32) -> String {
+    let mut used = wide('…');
+    let fits = text.chars().take_while(|char| {
+        used += wide(*char);
+        used <= space
+    });
+    let fits: String = fits.collect();
+    format!("{}…", fits.trim_end())
+}
+
+/// A label, or as much of it as fits. `None` if that says nothing.
+pub fn fitting(label: &str, space: f32, wide: impl Fn(char) -> f32) -> Option<String> {
+    if label.chars().map(&wide).sum::<f32>() <= space {
+        return Some(label.to_owned());
+    }
+    let short = shorten(label, space, wide);
+    (short.chars().count() > 2).then_some(short)
 }
 
 /// How bright a colour is for the eye, from 0 to 1.
@@ -236,13 +288,40 @@ mod tests {
     fn long_texts_get_more_lines() {
         let wrap = |text: &str, most: usize| {
             let lines: Vec<String> = text.lines().map(Into::into).collect();
-            super::wrap(&lines, most, |line| line.chars().count() <= 6)
+            super::wrap(&lines, most, 6.0, |_| 1.0)
         };
         assert_eq!(wrap("Team lunch", 3), ["Team", "lunch"]);
         assert_eq!(wrap("a b c d e", 3), ["a b c", "d e"]);
         assert_eq!(wrap("Donaudampfschiff", 3), ["Donaud", "ampfsc", "hiff"]);
         assert_eq!(wrap("one two three four", 2), ["one", "two…"]);
         assert_eq!(wrap("12\nLunch with", 3), ["12", "Lunch", "with"]);
+        assert_eq!(wrap("12\n\nLunch", 3), ["12", "", "Lunch"]);
+        // Letters that are wider than the space still get their lines.
+        let narrow = super::wrap(&["ab".into()], 3, 0.5, |_| 1.0);
+        assert_eq!(narrow, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_label_is_as_long_as_its_space() {
+        let fitting = |label: &str| super::fitting(label, 6.0, |_| 1.0);
+        assert_eq!(fitting("Monday").as_deref(), Some("Monday"));
+        assert_eq!(fitting("Wednesday").as_deref(), Some("Wedne…"));
+        assert_eq!(super::fitting("Wednesday", 2.0, |_| 1.0), None);
+    }
+
+    #[test]
+    fn a_letter_is_measured_once() {
+        let mut widths = Widths::default();
+        let mut count = 0;
+        for char in "ababa\u{FE0E}".chars() {
+            widths.of(char, false, |_| {
+                count += 1;
+                0.5
+            });
+        }
+        assert_eq!(count, 2);
+        assert_eq!(widths.of('\u{FE0E}', false, |_| 1.0), 0.0);
+        assert_eq!(widths.of('a', true, |_| 0.6), 0.6);
     }
 
     #[test]

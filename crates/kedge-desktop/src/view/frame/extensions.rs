@@ -439,6 +439,8 @@ impl Frame {
             return;
         }
         let (on, place) = (from.on(), from.place().map(str::to_owned));
+        self.area()
+            .update(cx, |area, cx| area.hear_of_others(known, news, cx));
         match news {
             News::Suggested(suggested) => self.suggest_theme(host, suggested, window, cx),
             News::WentBack(name) => {

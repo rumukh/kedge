@@ -461,7 +461,6 @@ struct Marks {
     current: Option<(Key, Spot)>,
     has_keys: bool,
     pointed: Option<Pointed>,
-    rests: Option<Point<Pixels>>,
     ready: Option<Ready>,
 }
 
@@ -472,7 +471,6 @@ impl Transcript {
             current: self.current,
             has_keys: self.is_panel() && self.focus.is_focused(window),
             pointed: self.pointed,
-            rests: self.rests,
             ready: None,
         }
     }
@@ -490,6 +488,5 @@ fn state(index: usize, row: &Row, marks: Marks) -> State {
         ready: marks.ready.unwrap_or_default(),
         has_keys: marks.has_keys && has_board,
         pointed: pointed.map(|pointed| (pointed.board, pointed.cell)),
-        rests: marks.rests.filter(|_| pointed.is_some()),
     }
 }
