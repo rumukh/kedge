@@ -7,9 +7,12 @@
 #
 #     test.sh FOLDER FIRST NEXT [--service]
 #
-# In the folder, `first` and `next` have everything of the two releases.
+# In the folder, `first` and `next` have everything of the two releases. If there's another one called
+# `before`, that's the last one that people have, and this starts with it.
 set -euo pipefail
 [ -n "${CI:-}" ] || { echo "This installs and removes Kedge for real. Only CI should do that."; exit 1; }
+# The computers of GitHub set these for all users, but they only fit for one.
+unset XDG_CONFIG_HOME XDG_DATA_HOME
 folder=$(realpath "$1") first=$2 next=$3 service=${4:-}
 data=$HOME/.local/share/kedge
 export PATH=$HOME/.local/bin:$PATH
@@ -56,6 +59,12 @@ trap show ERR EXIT
 say "== Kedge $first gets onto $(. /etc/os-release && echo "$PRETTY_NAME")"
 before=$(ls -A ~)
 use_copilot
+if [ -d "$folder/before" ]; then
+    last=$(sed -n 's/^ *"number": "\(.*\)",$/\1/p' "$folder/before/release.json")
+    say "People have $last"
+    "$(unpacked before)"/kedge install
+    until_it "$last runs" runs "$last"
+fi
 "$(unpacked first)"/kedge install
 rm -r ~/download
 until_it "$first runs" runs "$first"

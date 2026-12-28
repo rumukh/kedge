@@ -72,15 +72,37 @@ ConfirmUninstall=This ends Kedge with all of its agents, and removes it from thi
 
 [Code]
 var
+  { Where all of Kedge is, once somebody has asked for it. }
+  Folder: String;
   { The new version waits until the agents of the last one have come to rest. }
   IsWaiting: Boolean;
 
-{ The same as in `kedge_link::place`. }
+function SetEnvironmentVariable(Name, Value: String): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+{ The same as in `kedge_link::place`. Once Kedge is in a folder, it stays there. }
 function KedgeFolder(Unused: String): String;
+var
+  Last, Wanted: String;
 begin
-  Result := GetEnv('KEDGE_FOLDER');
-  if Result = '' then
-    Result := ExpandConstant('{localappdata}\Kedge');
+  if Folder = '' then
+  begin
+    Last := GetPreviousData('Folder', '');
+    Wanted := GetEnv('KEDGE_FOLDER');
+    if (Wanted = '') or (IsUninstaller and (Last <> '')) then
+      Wanted := Last;
+    if Wanted = '' then
+      Wanted := ExpandConstant('{localappdata}\Kedge');
+    Folder := RemoveBackslashUnlessRoot(Wanted);
+    { For every `kedge` that runs from somewhere else. }
+    SetEnvironmentVariable('KEDGE_FOLDER', Folder);
+  end;
+  Result := Folder;
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'Folder', KedgeFolder(''));
 end;
 
 { The value with this name in what `kedge --json` has said, or nothing. }
@@ -108,18 +130,21 @@ begin
   end;
 end;
 
-{ Runs `kedge` without a window. Returns why it doesn't work, or nothing. }
-function RunKedge(const Kedge, Arguments: String; var Output: TExecOutput): String;
+{ Runs `kedge` without a window. Returns false if it doesn't start. Otherwise, the problem is what it
+  has said, or nothing if all went well. }
+function RunKedge(const Kedge, Arguments: String; var Output: TExecOutput; var Problem: String): Boolean;
 var
   Code, I: Integer;
 begin
-  Result := '';
+  Problem := '';
   Log('Running ' + Kedge + ' ' + Arguments);
   { The current folder mustn't be one that has to go afterwards. }
-  if not ExecAndCaptureOutput(Kedge, Arguments, GetEnv('USERPROFILE'), SW_HIDE,
-    ewWaitUntilTerminated, Code, Output) then
+  Result := ExecAndCaptureOutput(Kedge, Arguments, GetEnv('USERPROFILE'), SW_HIDE,
+    ewWaitUntilTerminated, Code, Output);
+  if not Result then
   begin
-    Result := 'Kedge doesn''t start here: ' + SysErrorMessage(Code);
+    Problem := 'Kedge doesn''t start here: ' + SysErrorMessage(Code);
+    Log(Problem);
     Exit;
   end;
   for I := 0 to GetArrayLength(Output.StdOut) - 1 do
@@ -128,35 +153,51 @@ begin
   begin
     Log('kedge notes: ' + Output.StdErr[I]);
     if Code <> 0 then
-      Result := Result + Output.StdErr[I] + #13#10;
+      Problem := Problem + Output.StdErr[I] + #13#10;
   end;
-  if (Code <> 0) and (Result = '') then
-    Result := 'Kedge has ended with the code ' + IntToStr(Code) + '.';
+  if (Code <> 0) and (Problem = '') then
+    Problem := 'Kedge has ended with the code ' + IntToStr(Code) + '.';
+  { Windows has large numbers for programs that crash, or miss something that they need. }
+  Result := (Code >= 0) and (Code < 256);
 end;
 
-{ This comes before anything else is changed. If it returns something, that's the reason why nothing
-  is installed, and Setup shows it. }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+{ Returns why it doesn't work, or nothing. }
+function InstallKedge: String;
 var
   Output: TExecOutput;
   Kedge, Refusal: String;
 begin
+  { `kedge` has to know it. }
+  Log('Kedge''s folder is ' + KedgeFolder(''));
   WizardForm.PreparingLabel.Caption := 'Unpacking Kedge...';
+  WizardForm.PreparingLabel.Visible := True;
   WizardForm.Refresh;
   ExtractTemporaryFiles('{tmp}\kedge\*');
   WizardForm.PreparingLabel.Caption := 'Looking whether this version works here...';
   WizardForm.Refresh;
   Kedge := ExpandConstant('{tmp}\kedge\kedge.exe');
-  Result := RunKedge(Kedge, 'install --no-wait --json', Output);
+  RunKedge(Kedge, 'install --no-wait --json', Output, Result);
   Refusal := Answer(Output, 'refused');
   if Refusal <> '' then
   begin
     Result := Refusal;
     if SuppressibleMsgBox(Refusal + #13#10#13#10 + 'Do you want to install this version all the same?',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
-      Result := RunKedge(Kedge, 'install --no-wait --json --anyway', Output);
+      RunKedge(Kedge, 'install --no-wait --json --anyway', Output, Result);
   end;
   IsWaiting := Answer(Output, 'state') = 'requested';
+end;
+
+{ This comes before anything else is changed. If it returns something, that's the reason why nothing
+  is installed, and Setup shows it. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  try
+    Result := InstallKedge;
+  except
+    { Such as a full disk. Setup would only show it, and then go on. }
+    Result := GetExceptionMessage;
+  end;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -174,23 +215,24 @@ begin
   Result := CompareText(RemoveBackslash(Trim(Part)), Folder) = 0;
 end;
 
-{ Puts Kedge's programs into the PATH of this user, or takes them out. }
+{ Puts Kedge's programs into the PATH of this user, or takes them out. Everything else stays exactly
+  as it is. }
 procedure ChangePath(IsIn: Boolean);
 var
   Path, Rest, Part, Bin: String;
   Place: Integer;
+  WasIn: Boolean;
 begin
   Bin := KedgeFolder('') + '\bin';
-  Path := '';
+  Rest := '';
   if RegValueExists(HKCU, 'Environment', 'Path')
-    and not RegQueryStringValue(HKCU, 'Environment', 'Path', Path) then
+    and not RegQueryStringValue(HKCU, 'Environment', 'Path', Rest) then
   begin
     Log('The PATH isn''t a text, so it stays as it is.');
     Exit;
   end;
-  { Everything else stays exactly the same. }
-  Rest := Path;
   Path := '';
+  WasIn := False;
   while Rest <> '' do
   begin
     Place := Pos(';', Rest);
@@ -199,17 +241,30 @@ begin
     Part := Copy(Rest, 1, Place);
     Delete(Rest, 1, Place);
     if not IsFolder(Part, Bin) then
-      Path := Path + Part;
+      Path := Path + Part
+    else
+    begin
+      WasIn := True;
+      { At the end, it has come with a semicolon in front of it. }
+      if (Part[Length(Part)] <> ';') and (Path <> '') then
+        Delete(Path, Length(Path), 1);
+    end;
   end;
+  if IsIn = WasIn then
+    Exit;
   if IsIn then
   begin
-    if (Path <> '') and (Path[Length(Path)] <> ';') then
-      Path := Path + ';';
-    Path := Path + Bin;
+    if Path = '' then
+      Path := Bin
+    else if Path[Length(Path)] = ';' then
+      Path := Path + Bin + ';'
+    else
+      Path := Path + ';' + Bin;
   end;
   if Path = '' then
     RegDeleteValue(HKCU, 'Environment', 'Path')
-  else if not RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Path) then
+  { This keeps the kind of text that it is. }
+  else if not RegWriteStringValue(HKCU, 'Environment', 'Path', Path) then
     Log('The PATH can''t be changed.');
 end;
 
@@ -217,6 +272,70 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
     ChangePath(True);
+end;
+
+function IsLater(const One, Other: TFileTime): Boolean;
+begin
+  if One.dwHighDateTime <> Other.dwHighDateTime then
+    Result := One.dwHighDateTime > Other.dwHighDateTime
+  else
+    Result := One.dwLowDateTime > Other.dwLowDateTime;
+end;
+
+{ The `kedge.exe` of all versions. The one that has come last is the first one, because it knows most. }
+function FindKedges: TArrayOfString;
+var
+  Found: TFindRec;
+  Times: array of TFileTime;
+  Versions: String;
+  Count, I: Integer;
+begin
+  Versions := KedgeFolder('') + '\versions\';
+  Count := 0;
+  if FindFirst(Versions + '*', Found) then
+  try
+    repeat
+      if FileExists(Versions + Found.Name + '\kedge.exe') then
+      begin
+        Count := Count + 1;
+        SetArrayLength(Result, Count);
+        SetArrayLength(Times, Count);
+        I := Count - 1;
+        while (I > 0) and IsLater(Found.LastWriteTime, Times[I - 1]) do
+        begin
+          Result[I] := Result[I - 1];
+          Times[I] := Times[I - 1];
+          I := I - 1;
+        end;
+        Result[I] := Versions + Found.Name + '\kedge.exe';
+        Times[I] := Found.LastWriteTime;
+      end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+{ Kedge itself knows best how to end and delete everything. But a program can't delete itself, so a
+  copy does it. Returns false if none of them starts. }
+function RunCopyOfKedge(const Arguments: String; var Output: TExecOutput; var Problem: String): Boolean;
+var
+  Kedges: TArrayOfString;
+  Copy: String;
+  I: Integer;
+begin
+  Result := False;
+  Copy := ExpandConstant('{tmp}\kedge.exe');
+  Kedges := FindKedges;
+  for I := 0 to GetArrayLength(Kedges) - 1 do
+  begin
+    if CopyFile(Kedges[I], Copy, False) then
+      Result := RunKedge(Copy, Arguments, Output, Problem)
+    else
+      Log(Kedges[I] + ' can''t be copied.');
+    if Result then
+      Exit;
+  end;
 end;
 
 function WantsDataToGo: Boolean;
@@ -235,47 +354,49 @@ begin
     Result := Result or (CompareText(ParamStr(I), '/WITHDATA') = 0);
 end;
 
-procedure DeleteFolder(const Folder: String);
-var
-  Tries: Integer;
-begin
-  { Windows needs a moment to clean up after a program. }
-  for Tries := 1 to 20 do
-  begin
-    if not DirExists(Folder) or DelTree(Folder, True, True, True) then
-      Exit;
-    Sleep(500);
-  end;
-  Log(Folder + ' can''t be deleted.');
-end;
-
 procedure RemoveKedge;
 var
   Output: TExecOutput;
-  Kedge, Arguments, Problem: String;
+  Arguments, Problem, Notes: String;
+  I: Integer;
 begin
-  Kedge := KedgeFolder('') + '\bin\kedge.exe';
+  { Somebody has deleted it by hand. }
+  if not DirExists(KedgeFolder('')) then
+    Exit;
   Arguments := 'uninstall --yes';
   if WantsDataToGo then
     Arguments := Arguments + ' --with-data';
-  if FileExists(Kedge) then
+  if not RunCopyOfKedge(Arguments, Output, Problem) then
   begin
-    Problem := RunKedge(Kedge, Arguments, Output);
-    if (Problem <> '') and (SuppressibleMsgBox(Problem + #13#10 + 'Do you want to remove Kedge all the same?',
-      mbError, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDNO) then
-      Abort;
+    SuppressibleMsgBox('None of Kedge''s programs starts any more, so nobody can end it and delete ' +
+      'what it has made. Restart Windows and delete this folder yourself:' + #13#10 + KedgeFolder(''),
+      mbError, MB_OK, IDOK);
+    Exit;
   end;
-  { These two couldn't delete themselves. }
-  DeleteFolder(KedgeFolder('') + '\bin');
-  DeleteFolder(KedgeFolder('') + '\versions');
-  { Only if nothing is left in there. }
-  RemoveDir(KedgeFolder(''));
+  if Problem <> '' then
+  begin
+    { If its programs are still there, this can be tried once more. Otherwise, that's all that's left. }
+    if GetArrayLength(FindKedges) = 0 then
+      SuppressibleMsgBox(Problem, mbInformation, MB_OK, IDOK)
+    else if SuppressibleMsgBox(Problem + #13#10 + 'So Kedge stays. Do you want to take it out of the ' +
+      'Start menu and the list of apps all the same?', mbError, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDNO then
+      Abort;
+    Exit;
+  end;
+  Notes := '';
+  for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+    if Copy(Output.StdErr[I], 1, 2) = '! ' then
+      Notes := Notes + Copy(Output.StdErr[I], 3, Length(Output.StdErr[I])) + #13#10;
+  if Notes <> '' then
+    SuppressibleMsgBox(Notes, mbInformation, MB_OK, IDOK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
     RemoveKedge;
-  if CurUninstallStep = usPostUninstall then
+    { Right after this, all other programs hear that the PATH has changed. }
     ChangePath(False);
+  end;
 end;
