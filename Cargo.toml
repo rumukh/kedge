@@ -97,6 +97,11 @@ debug = "line-tables-only"
 incremental = true
 codegen-units = 256
 
+# With all debug information, build folders are about twice as large. This is enough for a backtrace
+# with functions and lines.
+[profile.dev]
+debug = "line-tables-only"
+
 # It runs on every line of code that's shown, so debug builds would feel slow without this.
 [profile.dev.package.kedge-highlight]
 opt-level = 2
