@@ -418,8 +418,9 @@ async fn steering_changes_what_a_running_agent_does() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;
     let talk = client.new_session(&rig).await;
+    rig.hold("first");
     let script = [
-        call("run", json!({ "id": "first", "ms": 300 })),
+        call("run", json!({ "id": "first" })),
         call("run", json!({ "id": "never" })),
     ];
     client
@@ -432,6 +433,7 @@ async fn steering_changes_what_a_running_agent_does() {
         .pending(&talk, PendingMessageKind::Steering, "new", &steer)
         .await
         .unwrap();
+    rig.release("first");
 
     let new = client.end_of(&talk, "new").await;
     assert_eq!(text(&new), "Something else, then.");

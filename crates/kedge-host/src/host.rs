@@ -534,13 +534,18 @@ impl Host {
     pub async fn sign_out(&self) -> Result<(), Fault> {
         // This also ends an attempt to sign in. Until all of it is gone, it's in the way.
         let signing_in = self.signing_in().take();
+        let had_begun = signing_in.as_ref().is_some_and(|it| !it.task.is_finished());
         if let Some(signing_in) = signing_in {
             signing_in.end().await;
         }
         let signed_out = self.account.sign_out().await;
+        if signed_out == Ok(false) && !had_begun {
+            // Nothing has changed. Asking again could take long, see `Parts::first_use`.
+            return Ok(());
+        }
         // Also after a failure, because the attempt has ended.
         self.look_who_is_signed_in().await;
-        signed_out.map_err(Fault::internal)
+        signed_out.map(drop).map_err(Fault::internal)
     }
 
     /// Ends an attempt to sign in if it's from a device that may not do this any more. Its user

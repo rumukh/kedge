@@ -531,7 +531,8 @@ async fn a_session_can_grow_while_its_imported() {
     client.open(&talk, Some(3)).await;
     let early = client.chat(&talk).clone();
     assert!(client.is_coming(&talk));
-    let wait = &early.turns[2];
+    // How many come with it depends on how fast the computer can read.
+    let wait = early.turns.last().unwrap();
     assert_eq!(wait.message.text, "Wait");
     // Copilot is still at work on it, so nothing has failed.
     assert_eq!(wait.state, TurnState::Cancelled);
@@ -554,7 +555,7 @@ async fn a_session_can_grow_while_its_imported() {
     client.assert_up_to_date(&rig, &talk).await;
     let chat = client.chat(&talk);
     let last = &chat.turns[chat.turns.len() - 2..];
-    assert_eq!(last[0].id, early.turns[2].id);
+    assert_eq!(last[0].id, wait.id);
     assert_eq!(text(&last[0]), "I've waited.");
     assert_eq!(last[1].message.text, "Once more");
     assert!(SessionStatus(chat.status).contains(SessionStatus::Error));

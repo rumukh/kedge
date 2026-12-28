@@ -33,6 +33,7 @@ use kedge_tests::script::{Failure, Step, calls, prompt};
 use serde_json::{Value, json};
 
 use crate::{
+    cli,
     pair::{self, Line, Weather},
     rig::{Follower, HOST, PATIENCE, Proxy, Rig, Talk, options, output_within},
 };
@@ -508,11 +509,7 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         from_afar: AtomicU64::new(0),
     });
     for number in 0..SESSIONS {
-        let created = world
-            .rig
-            .kedge(&["new", "--id", &format!("kills-{number}")])
-            .output();
-        assert!(created.unwrap().status.success());
+        cli::fine(&world.rig, &["new", "--id", &format!("kills-{number}")]);
     }
 
     let device =

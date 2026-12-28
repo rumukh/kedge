@@ -913,7 +913,7 @@ async fn a_repeated_click_gets_its_answer_after_what_it_has_changed() {
             .request::<Value>(link::PANEL_EVENT, event_in(&count, click("more")));
         let cut = async {
             // It's done, but whoever has clicked never hears about it.
-            proxy.caught().await;
+            in_time("the answer", proxy.caught()).await;
             proxy.cut();
             tokio::time::sleep(Duration::from_millis(100)).await;
             proxy.release();

@@ -106,9 +106,8 @@ impl Account for FakeAccount {
         Ok(Self::own())
     }
 
-    async fn sign_out(&self) -> Result<(), String> {
+    async fn sign_out(&self) -> Result<bool, String> {
         let _busy = Busy::start(&self.is_busy)?;
-        IS_SIGNED_IN.store(false, Ordering::Relaxed);
-        Ok(())
+        Ok(IS_SIGNED_IN.swap(false, Ordering::Relaxed))
     }
 }
