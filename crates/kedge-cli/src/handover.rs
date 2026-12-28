@@ -39,7 +39,7 @@ pub async fn run(wish: Handover, json: bool) -> Result<()> {
         None => env::current_dir().map_err(|error| format!("There's no folder: {error}."))?,
     };
     let code = Code::find(&folder).await?;
-    let running = running(&place, &versions).await;
+    let running = running(&place, &versions).await?;
     if let (Running::Host(running), false) = (&running, wish.anyway) {
         code.has_all_of(running).await?;
     }

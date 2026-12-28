@@ -571,6 +571,49 @@ async fn kedge_handover_builds_the_next_version() {
     client.runs("A calendar").await;
 }
 
+/// An agent tries something in a folder of its own. Then it takes both variables out of its shell,
+/// or only one of them, or leaves one of them behind. Whatever it does, the new version goes to the
+/// Kedge that the agent runs in, or nowhere.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_never_goes_into_another_folder() {
+    let rig = Rig::supervised();
+    let mut client = start(&rig).await;
+    client.settles("first").await;
+    let code = Code::new(&rig);
+    // If this was wrong, it shouldn't be in the real folder of whoever runs this test.
+    let usual = rig.project().join("usual");
+    let other = rig.project().join("other");
+    let handover = |change: &dyn Fn(&mut Command)| {
+        let mut command = code.handover(&rig, &[]);
+        command.env("LOCALAPPDATA", &usual);
+        command.env("XDG_DATA_HOME", &usual);
+        change(&mut command);
+        command.output().unwrap()
+    };
+
+    code.commit("A clock");
+    let output = handover(&|command| {
+        command.env("KEDGE_FOLDER", &other);
+    });
+    assert!(!output.status.success());
+    assert!(words(&output).contains("two different ones"), "{output:?}");
+    assert!(!other.join("versions").exists());
+
+    let output = handover(&|command| {
+        command.env_remove("KEDGE_FOLDER");
+    });
+    assert!(output.status.success(), "{}", words(&output));
+    client.runs("A clock").await;
+    code.commit("A calendar");
+    let output = handover(&|command| {
+        command.env_remove("KEDGE_FOLDER").env_remove("KEDGE_PIPE");
+    });
+    assert!(output.status.success(), "{}", words(&output));
+    client.runs("A calendar").await;
+    assert!(!usual.exists());
+}
+
 /// Two agents start from the same version. The one who comes second has to look at what the first one
 /// has done, or it would be gone.
 #[tokio::test(flavor = "multi_thread")]

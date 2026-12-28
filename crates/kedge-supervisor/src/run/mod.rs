@@ -189,8 +189,7 @@ pub fn main_with(options: Options) -> ExitCode {
         }
     };
     let (variables, about_them) = runtime.block_on(variables(reason));
-    // The shell may say something else about where the user keeps their data. Then that's where
-    // clients look for the host.
+    // The shell may say something else about where the host is. Then that's where clients look for it.
     let get = |wanted: &str| {
         let mut variables = variables.iter();
         let found = variables.find(|(name, _)| is_same_name(name, wanted));

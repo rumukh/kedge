@@ -23,6 +23,7 @@ use std::{
 };
 
 use jiff::Timestamp;
+use kedge_link::place;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -34,12 +35,12 @@ use crate::{
 };
 
 /// The folder for all of them, in Kedge's folder.
-pub const FOLDER: &str = "versions";
+pub const FOLDER: &str = place::VERSIONS;
 
 /// The folder for the programs that start the version that counts. Its path never changes.
 pub const LAUNCHERS: &str = "bin";
 
-const MANIFEST: &str = "version.json";
+const MANIFEST: &str = place::ABOUT_VERSION;
 const NEW: &str = ".new";
 const OLD: &str = ".old";
 

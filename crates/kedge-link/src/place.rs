@@ -18,6 +18,12 @@ pub const SETTINGS: &str = "settings.json";
 /// Locked by whoever starts the hosts here.
 const SERVICE: &str = "service.lock";
 
+/// Has a folder for each version of Kedge.
+pub const VERSIONS: &str = "versions";
+
+/// What's known about a version, in its folder.
+pub const ABOUT_VERSION: &str = "version.json";
+
 /// What the programs have put into the folder. If all of it is gone, the next installation brings
 /// it back. A name also stands for what's written next to it, such as `index.db-wal` for `index`.
 pub const PROGRAMS: [&str; 7] = [
@@ -62,22 +68,22 @@ pub struct Place {
 }
 
 impl Place {
-    /// The usual folder of the current user, unless `KEDGE_FOLDER` or `KEDGE_PIPE` say otherwise.
+    /// The folder that this program is installed in, or the usual one of the current user.
+    /// `KEDGE_FOLDER` and `KEDGE_PIPE` count more than both.
     pub fn from_env() -> io::Result<Place> {
         Self::from_variables(|name| env::var_os(name))
     }
 
-    /// Where a program looks that gets these variables.
+    /// The same if the environment was this one.
     pub fn from_variables(get: impl Fn(&str) -> Option<OsString>) -> io::Result<Place> {
         let set = |name: &str| get(name).filter(|value| !value.is_empty());
-        let folder = match set("KEDGE_FOLDER") {
-            Some(folder) => folder.into(),
-            None => usual_folder(set).ok_or_else(|| {
-                io::Error::other(
-                    "There's no home folder for Kedge's data. Set KEDGE_FOLDER to a folder.",
-                )
-            })?,
-        };
+        let folder: Option<PathBuf> = set("KEDGE_FOLDER").map(Into::into);
+        let folder = folder.or_else(own_folder).or_else(|| usual_folder(set));
+        let folder = folder.ok_or_else(|| {
+            io::Error::other(
+                "There's no home folder for Kedge's data. Set KEDGE_FOLDER to a folder.",
+            )
+        })?;
         let mut place = Place::new(&folder)?;
         if let Some(pipe) = set("KEDGE_PIPE") {
             place.pipe = pipe.into();
@@ -96,6 +102,13 @@ impl Place {
 
     pub fn logs(&self) -> PathBuf {
         self.folder.join("logs")
+    }
+
+    /// Whether it's the folder that Kedge has if nobody wants another one, such as a test.
+    pub fn is_usual(&self) -> bool {
+        let usual = usual_folder(|name| env::var_os(name).filter(|value| !value.is_empty()));
+        let usual = usual.and_then(|usual| fs::canonicalize(usual).ok());
+        usual.is_some_and(|usual| without_prefix(usual) == self.folder)
     }
 
     /// Whether a host may run here. Ask this before anything is written into the folder. The error
@@ -191,6 +204,21 @@ fn is_administrator() -> bool {
     false
 }
 
+/// The folder of the Kedge that this program is a part of. `None` if it isn't installed.
+pub fn own_folder() -> Option<PathBuf> {
+    let program = env::current_exe().and_then(fs::canonicalize).ok()?;
+    let folder = installed_in(&program)?;
+    Some(without_prefix(folder.to_owned()))
+}
+
+/// The same for any program.
+fn installed_in(program: &Path) -> Option<&Path> {
+    let version = program.parent()?;
+    let versions = version.parent()?;
+    let is_version = versions.ends_with(VERSIONS) && version.join(ABOUT_VERSION).is_file();
+    versions.parent().filter(|_| is_version)
+}
+
 fn usual_folder(set: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let home = || set("HOME").map(PathBuf::from).or_else(env::home_dir);
     if cfg!(windows) {
@@ -281,6 +309,23 @@ mod tests {
             Place::new(&base.path().join("Other")).unwrap().pipe,
             place.pipe
         );
+    }
+
+    #[test]
+    fn an_installed_program_knows_its_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let version = base.path().join("versions/0.1.0");
+        fs::create_dir_all(&version).unwrap();
+        let program = version.join("kedge");
+        // Somebody has only called their folder like that.
+        assert_eq!(installed_in(&program), None);
+        fs::write(version.join(ABOUT_VERSION), "{}").unwrap();
+        assert_eq!(installed_in(&program), Some(base.path()));
+        // The folder of a release that somebody has unpacked.
+        let unpacked = base.path().join("kedge-linux-x86_64");
+        fs::create_dir(&unpacked).unwrap();
+        fs::write(unpacked.join(ABOUT_VERSION), "{}").unwrap();
+        assert_eq!(installed_in(&unpacked.join("kedge")), None);
     }
 
     #[cfg(windows)]

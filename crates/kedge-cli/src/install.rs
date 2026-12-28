@@ -4,7 +4,7 @@
 //! somewhere and calls this, and so does an earlier version that has downloaded a later one. So the
 //! arguments of this command may only grow.
 
-use std::{env, path::Path};
+use std::path::Path;
 
 use kedge_link::{place::Place, versions::RunningVersion};
 use kedge_supervisor::{
@@ -45,7 +45,7 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
         allow(&number, &about.unwrap_or_default())
     };
 
-    let running = running(&place, &versions).await;
+    let running = running(&place, &versions).await?;
     if let (Running::Host(running), false) = (&running, wish.anyway)
         && let Err(reason) = compare(running)
     {
@@ -64,7 +64,8 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
     };
     let compare = async |other: &RunningVersion| compare(other);
     bring_in(place.clone(), running, &version, how, compare).await?;
-    if is_usual(&place) {
+    // Whatever else is on this computer has nothing to do with another folder.
+    if place.is_usual() {
         #[cfg(unix)]
         link_into_path(&place);
         #[cfg(windows)]
@@ -75,13 +76,6 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Another folder is for tests, or for somebody who knows what they're doing. Whatever else there is
-/// on this computer has nothing to do with it.
-fn is_usual(place: &Place) -> bool {
-    let usual = |name: &str| env::var_os(name).filter(|_| name != "KEDGE_FOLDER");
-    Place::from_variables(usual).is_ok_and(|usual| usual.folder == place.folder)
 }
 
 /// A release doesn't take the place of a later one, or of something that only this computer has,
@@ -121,7 +115,7 @@ pub fn is_later(first: &str, second: &str) -> bool {
 /// Lets a shell find `kedge`. If somebody has another program with this name, that one stays.
 #[cfg(unix)]
 fn link_into_path(place: &Place) {
-    use std::{fs, os::unix::fs::symlink};
+    use std::{env, fs, os::unix::fs::symlink};
 
     use kedge_supervisor::version::{LAUNCHERS, program};
 

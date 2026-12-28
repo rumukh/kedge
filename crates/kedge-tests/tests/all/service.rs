@@ -22,6 +22,8 @@ use kedge_link::{
     client::{Options, Target},
     place::Place,
 };
+#[cfg(target_os = "linux")]
+use kedge_supervisor::{state::Version, version::program};
 use kedge_tests::Flavour;
 use rustix::process::{Pid, Signal, kill_process};
 
@@ -151,7 +153,7 @@ async fn a_service_knows_what_the_users_shell_knows() {
 }
 
 /// Some users keep their data somewhere else, and only their shell knows where. Their other programs
-/// look there, too.
+/// look there, too. A Kedge that's installed is always in the folder that it belongs to.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_is_where_the_shell_says() {
@@ -161,23 +163,37 @@ async fn a_service_is_where_the_shell_says() {
     let elsewhere = home.join("elsewhere");
     let pipe = home.join("another.sock");
     let usual = Place::new(&home.join(".local/share/kedge")).unwrap();
-    for (variable, value, place) in [
+    let with_pipe = |place: &Place| Place {
+        pipe: pipe.clone(),
+        ..place.clone()
+    };
+    let folder = format!("XDG_DATA_HOME='{}'", elsewhere.display());
+    let pipe = format!("KEDGE_PIPE='{}'", pipe.display());
+    let installed = rig.versions().folder(&Version::named("first"));
+    // As cargo leaves it behind.
+    let built = rig.project().join("built");
+    fs::create_dir(&built).unwrap();
+    for entry in fs::read_dir(&installed).unwrap().flatten() {
+        if entry.file_name() != "version.json" {
+            fs::hard_link(entry.path(), built.join(entry.file_name())).unwrap();
+        }
+    }
+    for (programs, says, place) in [
         (
-            "XDG_DATA_HOME",
-            &elsewhere,
+            &built,
+            folder.clone(),
             Place::new(&elsewhere.join("kedge")).unwrap(),
         ),
+        (&built, pipe.clone(), with_pipe(&usual)),
         (
-            "KEDGE_PIPE",
-            &pipe,
-            Place {
-                pipe: pipe.clone(),
-                ..usual.clone()
-            },
+            &installed,
+            format!("{folder} {pipe}"),
+            with_pipe(&rig.place),
         ),
     ] {
-        let shell = write_shell(&rig, &format!("export {variable}='{}'", value.display()));
-        let mut command = rig.service();
+        let shell = write_shell(&rig, &format!("export {says}"));
+        let mut command = rig.command_for(program::path(programs, program::SUPERVISOR));
+        command.arg("--service");
         command.env("SHELL", shell).env("HOME", &home);
         command.env_remove("KEDGE_FOLDER").env_remove("KEDGE_PIPE");
         let mut service = command.spawn().unwrap();

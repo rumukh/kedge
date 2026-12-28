@@ -6,9 +6,14 @@
 use std::{
     env,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
-use kedge_link::{AGENT_MARK, client::HostProgram, place::Place, versions::RunningVersion};
+use kedge_link::{
+    AGENT_MARK,
+    place::{self, Place},
+    versions::RunningVersion,
+};
 use kedge_supervisor::{
     by_hand::{self, Progress},
     client,
@@ -19,7 +24,7 @@ use kedge_supervisor::{
     version::{Manifest, Source, Versions, program},
 };
 use serde_json::json;
-use tokio::task::spawn_blocking;
+use tokio::{task::spawn_blocking, time::sleep};
 use uuid::Uuid;
 
 use crate::{
@@ -30,8 +35,8 @@ use crate::{
     work::own_session,
 };
 
-/// How long the supervisor may take to answer.
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the supervisor may take to answer, or to write something down.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Puts a new version into Kedge's folder.
 pub async fn add(
@@ -78,10 +83,13 @@ pub async fn bring_in(
     let versions = Versions::of(&place.folder);
     let running = match running {
         // Somebody may have started it since.
-        Running::Nothing => connected(&place, None).await,
-        running => Ok(running),
+        Running::Nothing => match Link::connect_here(place.clone(), None).await {
+            Ok(link) => Some(version_of(&place, &link).await?),
+            Err(_) => None,
+        },
+        Running::Host(running) => Some(running),
     };
-    let Ok(Running::Host(running)) = running else {
+    let Some(running) = running else {
         // There's nobody who could hand over to it.
         by_hand::put(&place, version).await?;
         let host = host_program(&place, &versions.folder(version));
@@ -182,7 +190,18 @@ pub enum Running {
     Host(RunningVersion),
 }
 
-pub async fn running(place: &Place, versions: &Versions) -> Running {
+pub async fn running(place: &Place, versions: &Versions) -> Result<Running> {
+    let is_agent = env::var_os(AGENT_MARK).is_some();
+    let own = place::own_folder().filter(|own| is_agent && *own != place.folder);
+    if let Some(own) = own {
+        // It may want that, for a test. But more likely, a test before this one has left it behind.
+        note(&format!(
+            "! `KEDGE_FOLDER` is {} in this shell, so this isn't about the Kedge that you run in. \
+             That one is in {}.",
+            place.folder.display(),
+            own.display()
+        ));
+    }
     let state = state::read(&versions.state()).ok().flatten();
     let is_there = state.is_some_and(|state| state.current.is_some());
     // If it's only not running at the moment, it still has to hand over. Then nothing that this
@@ -191,21 +210,46 @@ pub async fn running(place: &Place, versions: &Versions) -> Running {
         Ok(own) if is_there => Some(host_program(place, &own)),
         _ => None,
     };
-    connected(place, host).await.unwrap_or_else(|problem| {
-        if is_there {
-            note(&format!(
-                "! The last version doesn't start any more. {problem}"
-            ));
+    match Link::connect_here(place.clone(), host).await {
+        Ok(link) => version_of(place, &link).await.map(Running::Host),
+        Err(problem) => {
+            if is_there {
+                note(&format!(
+                    "! The last version doesn't start any more. {problem}"
+                ));
+            }
+            Ok(Running::Nothing)
         }
-        Running::Nothing
-    })
+    }
 }
 
-async fn connected(place: &Place, host: Option<HostProgram>) -> Result<Running> {
-    let link = Link::connect_here(place.clone(), host).await?;
-    // Without a supervisor, the host itself says that it can't change.
-    let running = link.host().running.clone();
-    Ok(Running::Host(running.unwrap_or_default()))
+/// The version of a host that has answered. Fails if that isn't the one of this folder, because then
+/// the new version would go somewhere where nobody looks for it.
+async fn version_of(place: &Place, link: &Link) -> Result<RunningVersion> {
+    let host = link.host();
+    let Some(running) = host.running.clone() else {
+        // Nobody looks after it, so it says itself that it can't change.
+        return Ok(RunningVersion::default());
+    };
+    let start = Instant::now();
+    loop {
+        let state = state::read(&Versions::of(&place.folder).state());
+        let state = state.ok().flatten().unwrap_or_default();
+        let hosts = state.active.iter().chain(&state.candidate);
+        let mut processes = hosts.filter_map(|host| host.process);
+        if processes.any(|process| process.number == host.identity.process) {
+            return Ok(running);
+        }
+        // It may just have taken over.
+        if start.elapsed() > PATIENCE {
+            return Err(format!(
+                "The Kedge that answers doesn't belong to {}. `KEDGE_FOLDER` and `KEDGE_PIPE` lead \
+                 to two different ones in this shell. Without both of them, `kedge` finds its own.",
+                place.folder.display()
+            ));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
 }
 
 impl Running {

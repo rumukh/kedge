@@ -40,4 +40,5 @@ Commands of other agents get a minute to come to their end. If they need longer,
 - **An older version has to read what this one writes,** because it may come back at any time. So only add to what's saved, and never give something a new meaning.
 - `kedge versions` lists all versions, where each comes from, and which one runs.
 - The shell of an agent finds the `kedge` of the version that runs. In another terminal, it's `bin/kedge` in Kedge's folder.
+- If you try something with a Kedge of its own, `KEDGE_FOLDER` and `KEDGE_PIPE` say where that is. Set them only for these commands. If they stay in your shell, everything after that is about the other Kedge.
 - Never end Kedge's processes to help a change along. If something hangs, Kedge finds out by itself.
