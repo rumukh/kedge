@@ -8,13 +8,15 @@ use std::{
     sync::Arc,
 };
 
-use kedge_tests::CLIENT_LOGS;
+use kedge_tests::{CLIENT_LOGS, hosts};
 use tracing::Level;
 
 fn main() -> ExitCode {
     if let Some(folder) = env::var_os(CLIENT_LOGS) {
-        let log = Path::new(&folder).join(format!("{}.log", process::id()));
-        let log = File::create(log).expect("the folder for logs is there");
+        let folder = Path::new(&folder);
+        hosts::write_down(folder).expect("the folder for logs is there");
+        let log = File::create(folder.join(format!("{}.log", process::id())));
+        let log = log.expect("the folder for logs is there");
         tracing_subscriber::fmt()
             .with_max_level(Level::DEBUG)
             .with_ansi(false)
