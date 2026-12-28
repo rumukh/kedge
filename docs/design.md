@@ -105,6 +105,11 @@ Kedge starts the official runtime as a separate process, asks it for the model l
 - **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls. Models know only user messages, so a note from Kedge says that the user didn't write it.
 - **Same bytes.** A test compares requests with saved ones. If a new version of Kedge sent anything else, all running sessions would lose their prompt cache. Tests with real models use a strict mode, in which lost thinking is an error.
 - **Cache lifetime.** Claude keeps its prompt cache for 5 minutes, or for an hour if asked to. Kedge asks for the hour. Writing then costs 2 times the normal price instead of 1.25 times, but people often pause for longer than 5 minutes, and without the cache the whole conversation has to be written again. GPT keeps its cache for about half an hour, and Copilot ignores the setting for more.
+- **A new effort.** A server only finds a conversation in its cache if the effort of the whole request is the same as before. So a request keeps the one of the first request to the same model, and says within the conversation where another one began to count. Claude from 5.5 on and GPT from 6 on understand that. For all others, the new effort counts for the whole request, and they read everything again. GPT follows a new effort at once. In the middle of a turn, Claude only does so if there's a note with it. A lower one then counts nearly at once, a higher one only in part until the next prompt. The effort `none` is special: a GPT that got it doesn't reliably start to think again. So when it's over, GPT reads everything since then again.
+- **Requests count, not replies.** If the user stops a model while it's still thinking, nothing of that is in the history. But the server has the whole conversation in its cache. So Kedge remembers who was asked with which effort before a request goes out.
+- **Another model in between.** From the end of a request, the servers only look back over about 20 messages for something in their cache. So Kedge marks where the last requests to the same model ended. Then a model still finds its part after another one has worked for a long time.
+- **A simulation** checks all of this with random conversations against caches that follow the rules of Anthropic and OpenAI, because a mistake would only show on the bill.
+- **Newer features.** The model list doesn't say who understands new efforts and marks. If a server refuses such a request because of its form, Kedge sends it without them, and remembers that until it ends.
 - **Refused token.** Kedge asks the runtime once more, then asks the user to sign in.
 - **Runtime.** Each Kedge release pins one stable version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off. Kedge speaks its protocol directly, without the SDK.
 - **No trace in Copilot.** Endpoints belong to a session, so the runtime has to create one. Kedge tells it that the session's files are stored in Kedge, and drops them. So nothing appears in the user's Copilot history, even if Kedge is killed.
@@ -112,6 +117,18 @@ Kedge starts the official runtime as a separate process, asks it for the model l
 - **Machines without a keyring,** such as a headless server. If the user agrees, the runtime saves the token as plain text in that folder. The runtime can't sign out there, so Kedge deletes the folder.
 - **After signing out,** GitHub goes on accepting the token until the user revokes it.
 - **Time limits.** 5 minutes for the first byte and 3 minutes of silence after it. That's long because a model that gets cut off while it's thinking is paid for twice. A dead connection is noticed within 30 seconds, because HTTP/2 lets Kedge check it. Behind a proxy that only speaks HTTP/1.1, the time limits have to do.
+
+**What the user can change in the middle of a conversation,** and what that does to the cache:
+
+| Change | Cache |
+|---|---|
+| Effort | Stays with Claude from 5.5 on and GPT from 6 on. The others read everything again, but still find it if the old effort comes back in time |
+| Model | The new one reads everything once. On the way back, the old one finds its part again, unless the conversation had to get smaller for the new one |
+| Normal or long context | Stays. Only when it goes back to normal above that limit, a fresh stretch starts |
+| Extensions | Stays, because agents hear of them in notes |
+| Instructions and skills | Stays, because they wait for the next stretch |
+| Another folder, or other tools after an update of Kedge | A fresh stretch starts |
+| A break | Lost after the time above |
 
 Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Kedge identifies itself honestly and never imitates another client.
 

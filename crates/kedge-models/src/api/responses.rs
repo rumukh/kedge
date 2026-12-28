@@ -14,7 +14,8 @@ use serde_json::{
 
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
-    history::{Entry, ImageUrl, Piece, entries},
+    effort::Efforts,
+    history::{Entry, ImageUrl, Piece, entries, note},
     lenient, parse,
     parts::Parts,
 };
@@ -77,6 +78,14 @@ enum Built<'a> {
         call_id: Cow<'a, str>,
         output: Output<'a>,
     },
+    ConfigurationUpdate {
+        reasoning: NewEffort<'a>,
+    },
+}
+
+#[derive(Serialize)]
+struct NewEffort<'a> {
+    effort: &'a str,
 }
 
 #[derive(Serialize)]
@@ -84,14 +93,33 @@ enum Built<'a> {
 enum Content<'a> {
     InputText {
         text: Cow<'a, str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_breakpoint: Option<Breakpoint>,
     },
     InputImage {
         image_url: ImageUrl<'a>,
         detail: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_breakpoint: Option<Breakpoint>,
     },
     OutputText {
         text: String,
     },
+}
+
+/// Here, the server should look for the conversation in its cache.
+#[derive(Clone, Copy, Serialize)]
+struct Breakpoint {
+    mode: &'static str,
+}
+
+impl<'a> Content<'a> {
+    fn text(text: impl Into<Cow<'a, str>>) -> Self {
+        Self::InputText {
+            text: text.into(),
+            prompt_cache_breakpoint: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -104,10 +132,11 @@ enum Output<'a> {
 impl<'a> From<Piece<'a>> for Content<'a> {
     fn from(piece: Piece<'a>) -> Self {
         match piece {
-            Piece::Text(text) => Self::InputText { text },
+            Piece::Text(text) => Self::text(text),
             Piece::Image(image) => Self::InputImage {
                 image_url: ImageUrl(image),
                 detail: "auto",
+                prompt_cache_breakpoint: None,
             },
         }
     }
@@ -126,7 +155,7 @@ impl<'a> From<Vec<Piece<'a>>> for Output<'a> {
     }
 }
 
-pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
+pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8>> {
     let request = input.request;
     let mut items = Vec::new();
     let say = |role, content: Vec<_>| {
@@ -134,11 +163,34 @@ pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
     };
     if !request.system.trim().is_empty() {
         // Not in `instructions`: from GPT-6.2 on, those come after the input and are never cached.
-        let text = (&*request.system).into();
-        items.extend(say("developer", vec![Content::InputText { text }]));
+        items.extend(say("developer", vec![Content::text(&*request.system)]));
     }
-    for entry in entries(&request.history, Api::Responses, input.images) {
+    let mut entries = entries(input, &efforts).into_iter().peekable();
+    while let Some(entry) = entries.next() {
         match entry {
+            // By itself, the server only looks at the ends of the last 20 messages.
+            Entry::EarlierRequest { is_far } => {
+                if is_far && input.has_cache_options() {
+                    mark(items.last_mut());
+                }
+            }
+            // Before the results of the reply's calls if they're new. Behind them, GPT-6.1 Terra
+            // doesn't always follow it.
+            Entry::NewEffort(change) => {
+                // The next request may have something else instead of the note.
+                if entries.peek().is_none() && input.has_cache_options() {
+                    mark(items.last_mut());
+                }
+                items.push(Item::Built(Built::ConfigurationUpdate {
+                    reasoning: NewEffort {
+                        effort: change.effort,
+                    },
+                }));
+                if !change.has_input {
+                    let text = Content::text(note(&change.explain()));
+                    items.extend(say("user", vec![text]));
+                }
+            }
             Entry::User(pieces) => {
                 items.extend(say("user", pieces.into_iter().map(Content::from).collect()));
             }
@@ -180,13 +232,43 @@ pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
         include: ["reasoning.encrypted_content"],
         prompt_cache_key: &request.cache_key,
         max_output_tokens: request.max_output_tokens,
-        reasoning: (!input.model.info.efforts.is_empty()).then(|| Reasoning {
-            effort: input.effort(),
+        reasoning: (!input.model.info.efforts.is_empty()).then_some(Reasoning {
+            effort: efforts.whole,
             summary: "auto",
         }),
         tools: tools.collect(),
         input: items,
     })
+}
+
+fn mark(item: Option<&mut Item>) {
+    let content = match item {
+        Some(Item::Built(Built::Message { content, .. })) => content,
+        Some(Item::Built(Built::FunctionCallOutput { output, .. })) => {
+            // Only a list can have a mark. For the model, it's the same.
+            if let Output::Text(text) = output {
+                *output = Output::Content(vec![Content::text(std::mem::take(text))]);
+            }
+            let Output::Content(content) = output else {
+                return;
+            };
+            content
+        }
+        _ => return,
+    };
+    if let Some(
+        Content::InputText {
+            prompt_cache_breakpoint,
+            ..
+        }
+        | Content::InputImage {
+            prompt_cache_breakpoint,
+            ..
+        },
+    ) = content.last_mut()
+    {
+        *prompt_cache_breakpoint = Some(Breakpoint { mode: "explicit" });
+    }
 }
 
 /// All events of this API in one.

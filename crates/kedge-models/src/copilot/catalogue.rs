@@ -22,6 +22,7 @@ struct Entry {
     capabilities: Capabilities,
     policy: Option<Policy>,
     supported_reasoning_efforts: Option<Vec<String>>,
+    default_reasoning_effort: Option<String>,
     /// Read later, because a model is useful without it, too.
     #[serde(default)]
     billing: Value,
@@ -109,7 +110,27 @@ fn price_step(model: &str, billing: Value) -> Option<PriceStep> {
 /// A model that may be usable, if there's an endpoint for it.
 pub(super) struct Candidate {
     pub info: ModelInfo,
-    adaptive_thinking: bool,
+    adaptive_thinking: Option<String>,
+    default_effort: Option<String>,
+}
+
+/// The list doesn't say it. But the Claude models that can do it are exactly those that always
+/// decide by themselves whether to think, and OpenAI promises it for GPT-6 and later. If a model
+/// refuses it after all, [`Provider`](crate::Provider) does without it.
+fn can_change_effort(id: &str, adaptive_thinking: Option<&str>) -> bool {
+    adaptive_thinking == Some("adaptive_only") || gpt(id) >= Some((6, 0))
+}
+
+/// The list doesn't say this either.
+fn has_cache_options(id: &str) -> bool {
+    gpt(id) >= Some((5, 6))
+}
+
+/// The version of a GPT.
+fn gpt(id: &str) -> Option<(u32, u32)> {
+    let version = id.strip_prefix("gpt-")?.split('-').next()?;
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 /// Reads the list and leaves out what an agent can't use: models that are turned off, that can't
@@ -140,6 +161,8 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             Some(window.saturating_sub(max_output_tokens))
         })?;
         Some(Candidate {
+            adaptive_thinking: supports.adaptive_thinking,
+            default_effort: entry.default_reasoning_effort,
             info: ModelInfo {
                 price_step: price_step(&entry.id, entry.billing),
                 id: entry.id,
@@ -150,9 +173,6 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 efforts: entry.supported_reasoning_efforts.unwrap_or_default(),
                 accepts_images: supports.vision.unwrap_or(false),
             },
-            adaptive_thinking: supports
-                .adaptive_thinking
-                .is_some_and(|support| support != "unsupported"),
         })
     };
     Ok(entries.into_iter().filter_map(candidate).collect())
@@ -190,10 +210,36 @@ impl Candidate {
             headers.push((token.header, token.token.clone()));
             secrets.push(token.token);
         }
+        let adaptive_thinking = self.adaptive_thinking.as_deref();
         Ok(Model {
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
+            adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
+            can_change_effort: can_change_effort(&self.info.id, adaptive_thinking),
+            has_cache_options: has_cache_options(&self.info.id),
+            default_effort: self.default_effort,
             info: self.info,
-            adaptive_thinking: self.adaptive_thinking,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_models_can_do_more() {
+        for (id, thinking, effort, cache) in [
+            ("claude-haiku-5.5", "adaptive_only", true, false),
+            ("claude-sonnet-5", "required", false, false),
+            ("gpt-6-luna", "unsupported", true, true),
+            ("gpt-10.1-sol", "unsupported", true, true),
+            ("gpt-5.6-sol-fast", "unsupported", false, true),
+            ("gpt-5.3-codex", "unsupported", false, false),
+            ("gpt-next", "unsupported", false, false),
+            ("grok-6.1", "unsupported", false, false),
+        ] {
+            let can = (can_change_effort(id, Some(thinking)), has_cache_options(id));
+            assert_eq!(can, (effort, cache), "{id}");
+        }
     }
 }
