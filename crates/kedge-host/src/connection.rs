@@ -119,6 +119,10 @@ const RECEIPT: Duration = Duration::from_millis(500);
 /// How long the last messages may take when the connection ends.
 pub const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
 
+/// How long the client may take after that to close the connection, too. If it doesn't, nobody is
+/// there any more, for example because its computer sleeps.
+const LONGEST_CLOSING: Duration = Duration::from_secs(1);
+
 /// How long a client that comes back waits for a session that can't be opened at the moment.
 /// Without it, most clients think that the session is gone. Kedge's own ones ask once more.
 const LONGEST_OPENING: Duration = Duration::from_secs(30);
@@ -233,13 +237,16 @@ pub fn over_pipe(stream: Stream) -> (Source, Target) {
 }
 
 pub fn over_network(stream: Stream, rights: Rights) -> (Source, Target) {
-    let longest = match rights {
-        Rights::Full => LONGEST_REQUEST,
-        Rights::ViewOnly => LONGEST_OF_VIEWER,
-    };
-    let (lines, traffic, write) = split(stream, longest);
+    let (lines, traffic, write) = split(stream, longest_from(rights));
     let source = Source::Network(lines, traffic.arrivals.clone());
     (source, Target::Network(write, traffic))
+}
+
+fn longest_from(rights: Rights) -> usize {
+    match rights {
+        Rights::Full => LONGEST_REQUEST,
+        Rights::ViewOnly => LONGEST_OF_VIEWER,
+    }
 }
 
 type Parts = (
@@ -284,6 +291,19 @@ impl Source {
                     Some(Err(error)) => return Err(io::Error::other(error)),
                 }
             },
+        }
+    }
+
+    /// Ignores what the client still says, until it has closed the connection, too.
+    ///
+    /// If something arrives after this side is gone, the client hears that the connection is broken.
+    /// Then Windows throws away over there what the client hasn't read yet, and that may be the last
+    /// answer. Pipes keep it.
+    async fn skip_rest(&mut self) {
+        match self {
+            Self::Pipe(_) => {}
+            Self::Network(lines, _) => lines.skip_rest().await,
+            Self::Web(messages) => while let Some(Ok(_)) = messages.next().await {},
         }
     }
 }
@@ -418,6 +438,7 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
     }
     tracing::debug!(connection = id, "a client has connected");
     let listening = rpc::notification(extension::LISTENING, &json!({ "channel": extension::HOST }));
+    let mut is_too_long = false;
     loop {
         // The first message a client gets has to be the answer to its greeting.
         let (hub, has_said_hello) = (client.host.hub.clone(), client.name.is_some());
@@ -441,7 +462,8 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
             Err(error) => {
                 tracing::debug!(connection = id, %error, "a connection broke");
                 if error.kind() == io::ErrorKind::InvalidData {
-                    let limit = LONGEST_REQUEST / (1024 * 1024);
+                    is_too_long = true;
+                    let limit = longest_from(client.who.rights()) / (1024 * 1024);
                     let message = format!("This message is too long. The limit is {limit} MB.");
                     let fault = Fault::new(code::INVALID_REQUEST, message);
                     client.outbox.send(rpc::refusal(RawValue::NULL, &fault));
@@ -453,6 +475,10 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
     client.leave();
     end.cancel();
     let _ = writer.await;
+    if is_too_long || client.host.stop.is_cancelled() {
+        // This side has had the last word.
+        let _ = timeout(LONGEST_CLOSING, source.skip_rest()).await;
+    }
     tracing::debug!(connection = id, "a client has gone");
 }
 

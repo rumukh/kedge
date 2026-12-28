@@ -725,6 +725,77 @@ async fn nobody_hears_that_theyre_out_if_they_arent() {
     }
 }
 
+/// A server with a host, and a client on another device that writes its messages by hand. There's
+/// nothing between the two that would be faster than the client.
+async fn direct_connection(rights: Rights) -> (Rig, Raw) {
+    let (server, laptop) = (Rig::new(), Rig::new());
+    let address = pair::direct_way_to(&server);
+    server.start_host();
+    let id = pair::introduce(&server, &address, &laptop, rights).await;
+    let folder = &laptop.place.folder;
+    let me = DeviceKey::load(folder).unwrap();
+    let them = Known::new(folder).get(&id).unwrap().unwrap().key;
+    let mut client = Raw::over(knock(&address, &me, them).await.unwrap());
+    client.hello(&[]).await;
+    (server, client)
+}
+
+/// The host closes the connection while the rest of the message is still on its way. Whoever writes
+/// such a client has to find out what's wrong with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_says_too_much_learns_why_the_connection_ends() {
+    let (_server, mut client) = direct_connection(Rights::ViewOnly).await;
+    client.send(&"x".repeat(2 * 1024 * 1024)).await;
+    sleep(Duration::from_millis(200)).await;
+    let refused = client.next().await.expect("no reason");
+    let reason = "This message is too long. The limit is 1 MB.";
+    assert_eq!(refused["error"]["message"], reason);
+}
+
+/// Clients say something all the time, for example that they're still there. If that arrives when the
+/// host has ended, Windows throws away what the client hasn't read yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_answer_of_a_host_arrives() {
+    let (server, mut client) = direct_connection(Rights::Full).await;
+    let params = json!({ "channel": HOST });
+    let stop =
+        json!({ "jsonrpc": "2.0", "id": "last", "method": extension::STOP_HOST, "params": params });
+    client.send(&stop.to_string()).await;
+    // This computer is busy.
+    sleep(Duration::from_millis(200)).await;
+    client.notify(extension::LISTENING, json!({})).await;
+    sleep(Duration::from_millis(200)).await;
+    let answer = client.until("the answer", |it| it["id"] == "last").await;
+    assert!(answer["error"].is_null(), "{answer}");
+
+    // The client never closes the connection, and that doesn't keep the host.
+    assert_eq!(server.wait_for_end(), Some(0));
+}
+
+/// It gets lost all the same, for example with the connection, and there's no other host that could
+/// give it once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_the_answer_of_a_host_that_has_ended() {
+    let pair = Pair::new().await;
+    // So there's time to cut it before the answer has arrived.
+    let slow = Weather::Slow(Duration::from_millis(400), 10_000_000);
+    pair.line.set(slow);
+    let stopping = start(&mut pair.kedge(&["stop-host"]));
+    let log = || pair.server.log();
+    let has_heard = async || {
+        log()
+            .contains("a client wants the host to end")
+            .then_some(())
+    };
+    eventually("the wish", has_heard).await;
+    pair.line.cut();
+    let start = Instant::now();
+    let done = end(stopping);
+    assert_eq!(done.code, 0, "{done:?}");
+    assert!(done.err.ends_with("The host has ended.\n"), "{done:?}");
+    assert!(start.elapsed() < Duration::from_secs(30), "{done:?}");
+}
+
 /// A device that's gone may have let others in, and they're still there.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_guests_of_a_lost_device_are_named() {

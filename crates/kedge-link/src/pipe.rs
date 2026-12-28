@@ -315,6 +315,11 @@ impl<R: AsyncRead + Unpin> Lines<R> {
             false => Ok(false),
         }
     }
+
+    /// Ignores what still comes, until the other side has closed the connection.
+    pub async fn skip_rest(&mut self) {
+        let _ = tokio::io::copy_buf(&mut self.reader, &mut tokio::io::sink()).await;
+    }
 }
 #[cfg(windows)]
 mod system {
