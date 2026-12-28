@@ -1,4 +1,5 @@
-//! Hosts that clients have started, so that nobody holds a handle to them.
+//! Hosts that clients have started, and clients that a failed test has left behind. Nobody holds a
+//! handle to them.
 
 use std::{
     fs::{self, OpenOptions},
@@ -8,7 +9,7 @@ use std::{
 
 /// Every host of a test writes its number into this file, inside the folder for the data, and when
 /// it was started. Windows soon gives the number to another process, and that can be a host of the
-/// test beside it.
+/// test beside it. Clients do the same in the folder for their logs.
 const NUMBERS: &str = "hosts.txt";
 
 pub fn write_down(folder: &Path) -> io::Result<()> {
@@ -22,7 +23,7 @@ pub fn write_down(folder: &Path) -> io::Result<()> {
     file.write_all(format!("{number} {start}\n").as_bytes())
 }
 
-/// The hosts that were started in a folder.
+/// The hosts or clients that were started in a folder.
 #[derive(Default)]
 pub struct Hosts {
     /// So many of them are dead for sure.
@@ -80,10 +81,12 @@ fn start_of(process: u32) -> Option<u64> {
     (found != 0).then_some(start)
 }
 
-/// Nobody gets a number again for a long time here.
+/// Nobody gets a number again for a long time here, so it's enough that there is one.
 #[cfg(unix)]
-fn start_of(_: u32) -> Option<u64> {
-    Some(0)
+fn start_of(process: u32) -> Option<u64> {
+    use rustix::process::{Pid, test_kill_process};
+    let process = Pid::from_raw(i32::try_from(process).ok()?)?;
+    test_kill_process(process).is_ok().then_some(0)
 }
 
 /// Kills a process and waits until it's gone, but only if it runs this program.
@@ -134,22 +137,21 @@ pub fn kill(process: u32, program: &Path) -> bool {
         thread,
         time::{Duration, Instant},
     };
-    let name = || {
-        let mut ps = Command::new("ps");
-        let ps = ps
-            .args(["-o", "comm=", "-p", &process.to_string()])
-            .output();
-        ps.map(|ps| String::from_utf8_lossy(&ps.stdout).trim().to_owned())
-            .unwrap_or_default()
-    };
     let program = program.file_name().unwrap_or_default().to_string_lossy();
-    // Linux cuts names after 15 letters, and macOS shows the whole path.
-    let is_it = |name: &str| {
-        let name = name.rsplit('/').next().unwrap_or_default();
-        !name.is_empty() && !name.contains("defunct") && program.starts_with(name)
+    let runs = || {
+        let mut ps = Command::new("ps");
+        ps.args(["-o", "stat=", "-o", "comm=", "-p", &process.to_string()]);
+        let output = ps.output().map(|ps| ps.stdout).unwrap_or_default();
+        let output = String::from_utf8_lossy(&output);
+        let (state, name) = output.trim().split_once(' ').unwrap_or_default();
+        // Linux cuts names after 15 letters, and macOS shows the whole path.
+        let name = name.trim().rsplit('/').next().unwrap_or_default();
+        // One that has ended keeps its number until its parent has noticed.
+        let has_ended = state.starts_with('Z');
+        !has_ended && !name.is_empty() && program.starts_with(name)
     };
     let pid = i32::try_from(process).ok().and_then(Pid::from_raw);
-    let Some(pid) = pid.filter(|_| is_it(&name())) else {
+    let Some(pid) = pid.filter(|_| runs()) else {
         return false;
     };
     // It lives on until the disk has done what it was just asked for.
@@ -159,7 +161,7 @@ pub fn kill(process: u32, program: &Path) -> bool {
         assert_eq!(error, Errno::SRCH);
         return false;
     }
-    while is_it(&name()) {
+    while runs() {
         assert!(
             start.elapsed().as_secs() < 60,
             "process {process} doesn't die"
