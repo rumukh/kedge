@@ -47,7 +47,13 @@ jobs:
       - id: number
         run: |
           number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kedge-cli").version')
+          IFS=. read -r major minor patch <<< "${number%%-*}"
           if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            released=$(git ls-remote --tags origin "refs/tags/v$number")
+            if [[ -n "$released" ]]; then
+              # That one is out, and this is newer.
+              number="$major.$minor.$((patch + 1))"
+            fi
             # This comes before the real one. So whoever has installed it can still update to that.
             number="$number-ci.$GITHUB_RUN_NUMBER"
           elif [[ "$GITHUB_REF_NAME" != "v$number" ]]; then
@@ -55,7 +61,6 @@ jobs:
             exit 1
           fi
           # The same goes for the other one: every real version that comes later is later than this.
-          IFS=. read -r major minor patch <<< "${number%%-*}"
           case "$number" in
             *-*) next="$number.1" ;;
             *) next="$major.$minor.$((patch + 1))-test" ;;
