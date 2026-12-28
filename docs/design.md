@@ -77,6 +77,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-editor` | The prompt editor of the desktop app |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-panels` | What extensions add to the desktop app: panels, commands with keys, and the page with all extensions |
+| `kedge-easel` | Windows in memory, for pictures of panels without a screen |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 | `kedge-package` | Puts together what Kedge ships: a version with all its programs, ripgrep, and the licences of everything in it. It isn't shipped itself |
@@ -267,14 +268,21 @@ Extension hooks can add to a request but never rewrite what was already sent.
 Extensions can add agent tools, loop hooks, commands with keys, panels, ways to draw code blocks, and themes. Each one is a single TypeScript file.
 
 1. The agent saves the file and publishes it with one call. A user can do the same with `kedge extension add`.
-2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it.
+2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it, and pictures of the panels.
 3. If it wants new privileges, or uses a secret or the conversations, the user is asked. The approval applies only to exactly this source.
 4. It becomes an immutable version and goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
 5. If it crashes, hangs or exceeds its limits, Kedge returns to the last good version and tells the agent why.
 
 `tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two.
 
-**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Kedge's own such as `kedge.publish`. `kedge.guide` returns a short guide, the types and an example, in about 7,500 tokens. Until an agent asks for that, extensions cost it only the description of `ext`. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
+**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Kedge's own such as `kedge.publish`. `kedge.guide` returns a short guide, the types and two examples, in 9,500 to 14,500 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
+
+**From a wish to a panel.** The first thing that somebody wanted from an installed Kedge was a sudoku. It took the agent 31 minutes and seven versions. Boards had to be made of 81 buttons, which were too many. Nobody said what the limits are, so it tried them out. It couldn't see its panel, so it took pictures of the user's screen. And it tested in Node how fast its code is. So now:
+
+- **The guide wants a small version first,** and the rest while the user already has that on the screen. A new panel opens by itself in the session of its author.
+- **One round has everything.** The tests run even if the types are wrong already. Each problem comes with the line of code. The answer also says how long the code has computed. `check: true` only does this and changes nothing.
+- **Pictures** show the panels at the beginning and as each test has left them, and `kedge.show` has one of a panel as it is now. `kedge-desktop --draw-panels` makes them with the code that draws the window, in the user's theme and width, but without a window or a graphics card. So they never have anything in them but the panel. If the app isn't there, the answer says why there are no pictures.
+- **Limits have numbers,** in the guide and in each error.
 
 **Privileges.**
 
@@ -306,7 +314,7 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 **Hooks** hear about each prompt, call and end of a turn, in all sessions. So each extension with one needs the privilege for conversations. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Kedge ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
 
-**Limits.** The engine stops code that runs for more than 250 ms, or needs more than 64 MB. If it can't, the host ends the process after 750 ms, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Tools have 10 minutes, clicks and commands one.
+**Limits.** The engine stops code that computes for more than 2 s without a break, or needs more than 64 MB. If it can't, the host ends the process after 3 s, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Nothing but the panel of the extension waits for that. The engine is an interpreter, so with less, making a puzzle would already be too much. Tools have 10 minutes, clicks and commands one.
 
 **Processes.** An extension only has one while somebody needs it, and for a minute after that. All of them end with the host. One needs 1.4 MB of memory of its own, and 3 MB with a panel of 100 rows.
 
@@ -320,7 +328,10 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 | What three hooks add before a request leaves | 2 ms | 2 ms |
 | Starting a host with 24 extensions, until a client has their list | 67 ms | 86 ms |
 
-**UI as data.** Extensions describe their UI with native building blocks: text, lists, inputs, tables, code, diffs, images, and drawings of simple shapes, for example for charts. The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text. How long something takes to draw is limited, too. If it's too much, the author hears about it.
+**UI as data.** Extensions describe their UI with native building blocks: text, lists, inputs, tables, code, diffs, images, and drawings of simple shapes, for example for charts. The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text.
+
+- **Boards** have up to 2,500 equal cells, for games, calendars and heatmaps. Each is one part that is drawn as one thing. The mouse and the arrows work in it without any code of the extension. That decides what a click means, and where the cursor is if it wants to.
+- **Too much to draw?** Then the panel shows a note in its place. The version stays on, nothing is undone, and the agent that has written it hears how much there was and what's possible. Publishing something like that is refused.
 
 This protects against mistakes and bad code. It doesn't contain a malicious agent, because the agent also has an unsandboxed shell.
 
@@ -331,6 +342,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 - **Panels** are next to the conversation. The same ones stay open for all sessions, and each session has its own content in them. If an agent makes one that somebody has asked for, it opens. Only the visible one is kept up to date.
 - **Each device has its own extensions.** The panels, commands and keys of a session come from the device that it's on, and the page with all extensions shows that one, too. Only themes count for the whole window, whichever device they come from. While the other device is away, a panel stays as it was, and what the user does in it waits. Somebody who may only watch there has no panels, because the code of an extension would have to run for them.
 - **What the user does in a panel** arrives in this order, also if the host restarts in between or the user looks at something else by then. A text that an extension refuses stays in its field. What came after it doesn't happen, and the panel says so. The app saves what somebody has written into a field and that the extension doesn't have yet, like a draft. So it's there again after a restart, in the next version of the window, and when the panel is open again.
+- **Keys** go to the extension while the keyboard is in its panel, but not in a field, and if it wants to hear them. Tab, Escape and everything with Ctrl or Alt stay with the window, so nobody gets stuck there. If an extension is slow, a key that's held down doesn't pile up.
 - **What a tool has for the user** is below its call, for example a chart. An agent can call the same tool a hundred times in a turn, so only the newest one is open without a click.
 - **Blocks of code** that an extension can draw stay code until they're complete and the drawing is there. The code is one click away, and copying gives what the model has written.
 - **Commands** run from the prompt as `/todo.add Buy milk`, with a key, or from the list of all commands. A panel can have a key, too, which shows and hides it. Kedge's own keys and those that type a character can't be taken. An author who wants one of them hears that at once, or the agent would tell the user about a key that does something else.
