@@ -7,7 +7,7 @@ use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::{
-        ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonGroup, ButtonVariants as _},
         notification::Notification,
     },
@@ -26,6 +26,7 @@ use super::{
 use crate::{
     host::News,
     settings::{Appearance, Settings, TextSize},
+    update::{Latest, Updater},
     words,
 };
 
@@ -34,9 +35,23 @@ pub struct Preferences {
     home: Option<PathBuf>,
     /// The versions on this computer: the one that counts, and the ones before it.
     versions: Vec<Listed>,
+    update: Update,
     /// Something that the user wanted here didn't work.
     problem: Option<SharedString>,
     _subscriptions: [Subscription; 2],
+}
+
+/// What this page knows about the latest release. It only looks if the user wants that, because
+/// it's on the internet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Update {
+    Unknown,
+    Looking,
+    Known(Latest),
+    /// It's being downloaded.
+    Getting(Latest),
+    /// It takes over as soon as the agents have come to rest.
+    Coming(Latest),
 }
 
 impl Preferences {
@@ -47,6 +62,7 @@ impl Preferences {
                 hosts: hosts.clone(),
                 home: std::env::home_dir(),
                 versions: Vec::new(),
+                update: Update::Unknown,
                 problem: None,
                 _subscriptions: [
                     cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
@@ -179,7 +195,91 @@ impl Preferences {
         words.join(" ")
     }
 
-    /// With the way back to the last version, if there's one.
+    /// Does something with `kedge update`, and shows what comes of it.
+    fn update<T, F>(
+        &mut self,
+        work: impl FnOnce(Updater) -> F,
+        meanwhile: Update,
+        done: impl FnOnce(T) -> Update + 'static,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        F: Future<Output = Result<T, String>> + Send + 'static,
+    {
+        let Some(here) = cx.try_global::<Here>() else {
+            return;
+        };
+        let work = here.runtime.spawn(work(here.versioned.updater()));
+        let before = std::mem::replace(&mut self.update, meanwhile);
+        self.problem = None;
+        cx.spawn(async move |this, cx| {
+            let result = work.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(result) => done(result),
+                    Err(problem) => {
+                        this.problem = Some(problem.into());
+                        before
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The way to the latest release, in words and as a button.
+    fn latest(&self, cx: &mut Context<Self>) -> (Option<String>, Option<Button>) {
+        if cx.try_global::<Here>().is_none() {
+            return (None, None);
+        }
+        let button = |label: String| Button::new("update").label(label).outline().small();
+        let look = |label: &str| {
+            button(label.to_owned()).on_click(cx.listener(|this, _, _, cx| {
+                let look = async |it: Updater| it.look().await;
+                this.update(look, Update::Looking, Update::Known, cx);
+            }))
+        };
+        match &self.update {
+            Update::Unknown => (None, Some(look("Look for a new one"))),
+            Update::Looking => (None, Some(look("Looking...").disabled(true))),
+            Update::Known(latest) if !latest.is_new => {
+                let text = format!("Version {} is the latest one.", latest.number);
+                (Some(text), Some(look("Look again")))
+            }
+            Update::Known(latest) => {
+                let about = latest.about.as_deref().map(words::sentence);
+                let text = format!(
+                    "Version {} is there. {}",
+                    latest.number,
+                    about.unwrap_or_default()
+                );
+                let latest = latest.clone();
+                let change = button(format!("Change to {}", latest.number)).primary();
+                let change = change.on_click(cx.listener(move |this, _, _, cx| {
+                    let change = async |it: Updater| it.change().await;
+                    let (meanwhile, coming) = (latest.clone(), latest.clone());
+                    let coming = move |()| Update::Coming(coming);
+                    this.update(change, Update::Getting(meanwhile), coming, cx);
+                }));
+                (Some(text.trim_end().to_owned()), Some(change))
+            }
+            Update::Getting(latest) => {
+                let text = format!("Getting version {}.", latest.number);
+                (Some(text), Some(look("One moment...").disabled(true)))
+            }
+            Update::Coming(latest) => {
+                let text = format!(
+                    "Version {} comes as soon as your agents have finished what they're doing.",
+                    latest.number
+                );
+                (Some(text), None)
+            }
+        }
+    }
+
+    /// With the way back to the last version, if there's one, and to the latest one.
     fn version(&self, cx: &mut Context<Self>) -> Div {
         let here = cx.try_global::<Here>();
         let place = here.map(|here| (here.versioned.place.clone(), here.runtime.clone()));
@@ -209,8 +309,15 @@ impl Preferences {
             let button = Button::new("go-back").label("Go back").outline().small();
             button.tooltip(tip).on_click(back)
         });
-        let text = self.about_version(cx);
-        row("Kedge", Some(text.into()), div().children(back), cx)
+        let (latest, update) = self.latest(cx);
+        let text = [Some(self.about_version(cx)), latest];
+        let text = text.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let buttons = div()
+            .flex()
+            .gap(cx.space(0.5))
+            .children(back)
+            .children(update);
+        row("Kedge", Some(text.into()), buttons, cx)
     }
 
     fn trusted_folder(&self, index: usize, folder: &str, cx: &mut Context<Self>) -> Div {

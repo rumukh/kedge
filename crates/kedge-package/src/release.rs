@@ -1,5 +1,8 @@
 //! What people download: for each system an archive with one folder in it, and a list of all
 //! archives. `kedge install` reads what's in the folder, and `kedge update` the list.
+//!
+//! The names of the files are the same for all versions, so that a link to the latest one always
+//! works.
 
 use std::{
     collections::BTreeMap,
@@ -38,7 +41,7 @@ pub struct Release<'a> {
 impl Release<'_> {
     /// Puts all files into a folder of their own in this one. Returns that.
     pub fn write(&self, to: &Path) -> Result<PathBuf, String> {
-        let folder = to.join(format!("kedge-{}-{}", self.number, self.system));
+        let folder = to.join(format!("kedge-{}", self.system));
         self.fill(&folder)
             .map_err(|problem| format!("{}: {problem}", folder.display()))?;
         Ok(folder)
@@ -128,7 +131,7 @@ pub fn list(folder: &Path, number: &str, about: Option<&str>) -> Result<(), Stri
         for name in names {
             let hash = hash(&folder.join(&name))?;
             sums += &format!("{hash}  {name}\n");
-            let system = name.strip_prefix(&format!("kedge-{number}-"));
+            let system = name.strip_prefix("kedge-");
             if let Some(system) = system.and_then(|it| it.strip_suffix(ARCHIVE)) {
                 let size = fs::metadata(folder.join(&name))?.len();
                 let archive = json!({ "name": name, "size": size, "sha256": hash });
@@ -136,9 +139,7 @@ pub fn list(folder: &Path, number: &str, about: Option<&str>) -> Result<(), Stri
             }
         }
         if archives.is_empty() {
-            return Err(io::Error::other(format!(
-                "there's no archive of Kedge {number}"
-            )));
+            return Err(io::Error::other("there's no archive of Kedge"));
         }
         let about = json!({ "number": number, "about": about, "archives": archives });
         fs::write(folder.join(LIST), serde_json::to_vec_pretty(&about)?)?;

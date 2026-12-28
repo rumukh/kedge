@@ -46,7 +46,7 @@ fn unpacked(rig: &Rig, number: &str) -> PathBuf {
         system: &system(),
         files: &files.map(|(name, path)| (name, path.into())).into(),
     };
-    release.write(&rig.project()).unwrap()
+    release.write(&rig.project().join(number)).unwrap()
 }
 
 fn system() -> String {
@@ -289,9 +289,7 @@ async fn kedge_changes_to_the_latest_release() {
     );
 
     // Somebody has changed it on the way.
-    let archive = releases
-        .folder
-        .join(format!("kedge-0.2.0-{}.tar.gz", system()));
+    let archive = releases.folder.join(format!("kedge-{}.tar.gz", system()));
     let content = fs::read(&archive).unwrap();
     let mut other = content.clone();
     let middle = other.len() / 2;

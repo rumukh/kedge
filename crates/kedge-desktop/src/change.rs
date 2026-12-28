@@ -39,7 +39,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::store::{Heard, Late};
+use crate::{
+    store::{Heard, Late},
+    update::Updater,
+};
 
 /// Tells an app that it takes over from another one, which listens at the pipe with the name after
 /// this.
@@ -133,6 +136,14 @@ impl Versioned {
     pub fn launcher(&self) -> PathBuf {
         let own = self.versions.folder(&self.own);
         start::lasting(&self.place, &own, program::DESKTOP)
+    }
+
+    /// For whoever wants a later release.
+    pub fn updater(&self) -> Updater {
+        Updater {
+            kedge: self.versions.program(&self.own, program::CLI),
+            place: self.place.clone(),
+        }
     }
 
     /// Tells the supervisor that the window of a version doesn't work, until it has heard it.

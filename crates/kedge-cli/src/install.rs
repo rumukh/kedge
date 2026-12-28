@@ -13,11 +13,13 @@ use kedge_supervisor::{
     version::{Manifest, Versions, unpacked},
 };
 use semver::Version as Number;
+use serde_json::json;
 use tokio::task::spawn_blocking;
 
 use crate::{
     args::Install,
     link::Result,
+    once::print_json,
     takeover::{How, Running, add, bring_in, running},
     work::only_for_users,
 };
@@ -44,8 +46,14 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
     };
 
     let running = running(&place, &versions).await;
-    if let (Running::Host(running), false) = (&running, wish.anyway) {
-        compare(running)?;
+    if let (Running::Host(running), false) = (&running, wish.anyway)
+        && let Err(reason) = compare(running)
+    {
+        if json {
+            // The installer for Windows asks the user then.
+            print_json(&json!({ "refused": reason }));
+        }
+        return Err(format!("{reason} `--anyway` installs it all the same."));
     }
     let version = add(&versions, &running, manifest, sources).await?;
     let how = How {
@@ -73,16 +81,14 @@ pub fn allow(number: &str, current: &Manifest) -> Result<()> {
         let source = source.map(|source| format!(" from the code in {source}"));
         return Err(format!(
             "The version {} was built{}. Kedge {number} doesn't have what was changed there, so \
-             that would be gone. `--anyway` installs it all the same, and `kedge versions back` \
-             undoes that.",
+             that would be gone.",
             current.name,
             source.unwrap_or_default(),
         ));
     }
     match is_later(&current.number, number) {
         true => Err(format!(
-            "Kedge {} is installed already, and that's later than {number}. `--anyway` installs \
-             {number} all the same.",
+            "Kedge {} is installed already, and that's later than {number}.",
             current.number
         )),
         false => Ok(()),

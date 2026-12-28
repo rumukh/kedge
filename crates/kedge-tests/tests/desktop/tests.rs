@@ -13,12 +13,13 @@ use std::{
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
 use gpui_kit::{App, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
+    change::Versioned,
     sessions::State,
     settings::{Appearance, Settings, TextSize},
-    view::{frame::Frame, pane::Pane},
+    view::{frame::Frame, next::Here, pane::Pane},
 };
 use kedge_editor::Part;
-use kedge_link::extension;
+use kedge_link::{extension, place::Place};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
@@ -1170,8 +1171,24 @@ async fn alerts(app: &mut Driver) {
 async fn change_settings(app: &mut Driver) {
     start(app).await;
     app.write("A prompt that says how large everything is.");
+    // As if this app was installed, so that the page has everything.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let place = Place::from_env().unwrap();
+    let versioned = Versioned::new(place.clone(), &place.folder.join("versions/0.1.0"));
+    let runtime_of_app = runtime.handle().clone();
+    app.window(|_, cx| {
+        cx.set_global(Here {
+            versioned,
+            runtime: runtime_of_app,
+        });
+    });
     app.press("ctrl-,");
     app.wait(Duration::from_millis(500)).await;
+    // It says why that doesn't work, and nothing else happens.
+    app.click("update");
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("no-update");
+    app.click("update");
     app.click(("appearance", 2_usize));
     app.click(("text", 3_usize));
     app.click(("enter", 1_usize));

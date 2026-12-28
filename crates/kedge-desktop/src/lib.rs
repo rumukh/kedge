@@ -21,6 +21,7 @@ pub mod sessions;
 pub mod settings;
 pub mod single;
 pub mod store;
+pub mod update;
 #[cfg(windows)]
 pub mod view;
 pub mod words;

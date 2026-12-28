@@ -1,0 +1,329 @@
+name: release
+
+# A tag such as `v0.1.0` publishes a release. It has to be the version in `Cargo.toml`. Everything
+# else only builds one and tries it out: a push that changes how that's done, or somebody by hand.
+on:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths:
+      - .github/workflows/release.yml
+      - installer/**
+      - crates/kedge-package/**
+      - crates/kedge-launcher/**
+      - crates/kedge-cli/src/install.rs
+      - crates/kedge-cli/src/uninstall.rs
+      - crates/kedge-cli/src/update.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Nobody should stop one that's about to be published.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Build for Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      number: ${{ steps.number.outputs.number }}
+      next: ${{ steps.number.outputs.next }}
+      about: ${{ steps.number.outputs.about }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      # The version, and another one that comes after it for the tests.
+      - id: number
+        shell: bash
+        run: |
+          number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kedge-cli").version')
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$number" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $number."
+            exit 1
+          fi
+          # What somebody has written about it: `git tag --annotate v0.1.0`.
+          about=""
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            git fetch --quiet --force origin "$GITHUB_REF:$GITHUB_REF"
+            about=$(git for-each-ref --format='%(contents:subject)' "$GITHUB_REF")
+          fi
+          IFS=. read -r major minor patch <<< "${number%%-*}"
+          {
+            echo "number=$number"
+            echo "next=$major.$minor.$((patch + 1))"
+            echo "about=$about"
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/inno-setup
+        id: inno
+      - name: Build it
+        shell: bash
+        env:
+          NUMBER: ${{ steps.number.outputs.number }}
+          NEXT: ${{ steps.number.outputs.next }}
+          ABOUT: ${{ steps.number.outputs.about }}
+          ISCC: ${{ steps.inno.outputs.program }}
+        run: |
+          make() {
+            cargo run --quiet --locked --package kedge-package -- release --target x86_64-pc-windows-msvc \
+              --folder "$1" --number "$2" --commit "$GITHUB_SHA" ${3:+--about "$3"}
+            MSYS2_ARG_CONV_EXCL="*" "$ISCC" /Q "/DNumber=$2" "/DRelease=$(cygpath -w "$PWD/$1/kedge-windows-x86_64")" \
+              "/O$(cygpath -w "$PWD/$1")" installer/kedge.iss
+          }
+          make release "$NUMBER" "$ABOUT"
+          make next "$NEXT" "Only for a test."
+          ls -l release next
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows
+          path: release/kedge-*.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: next-windows
+          path: next/kedge-*.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  linux:
+    name: Build for Linux
+    runs-on: ubuntu-latest
+    # Its C library is from 2018, so what's built with it runs nearly everywhere.
+    container: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+    needs: windows
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          . "$HOME/.cargo/env"
+          rustup toolchain install
+      - name: Build it
+        shell: bash
+        env:
+          NUMBER: ${{ needs.windows.outputs.number }}
+          NEXT: ${{ needs.windows.outputs.next }}
+          ABOUT: ${{ needs.windows.outputs.about }}
+        run: |
+          make() {
+            cargo run --quiet --locked --package kedge-package -- release --target x86_64-unknown-linux-gnu \
+              --folder "$1" --number "$2" --commit "$GITHUB_SHA" ${3:+--about "$3"}
+          }
+          make release "$NUMBER" "$ABOUT"
+          make next "$NEXT" "Only for a test."
+          ls -l release next
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux
+          path: release/kedge-*.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: next-linux
+          path: next/kedge-*.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # From here on, nobody has the code any more, only what people download.
+  together:
+    name: Put it together
+    runs-on: ubuntu-latest
+    needs: [windows, linux]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: next-*
+          path: next
+          merge-multiple: true
+      - name: Write down what there is
+        env:
+          NUMBER: ${{ needs.windows.outputs.number }}
+          NEXT: ${{ needs.windows.outputs.next }}
+          ABOUT: ${{ needs.windows.outputs.about }}
+        run: |
+          cargo run --quiet --locked --package kedge-package -- list --folder release --number "$NUMBER" ${ABOUT:+--about "$ABOUT"}
+          cargo run --quiet --locked --package kedge-package -- list --folder next --number "$NEXT" --about "Only for a test."
+          cat release/release.json release/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/*
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: next
+          path: next/*
+          compression-level: 0
+          retention-days: 1
+
+  test-windows:
+    name: Try it on Windows
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.os }}
+    needs: [windows, together]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: both/first
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: next
+          path: both/next
+      # Somebody who isn't an administrator, and has never used Kedge.
+      - name: Install, change, go back and remove it
+        shell: pwsh
+        env:
+          FIRST: ${{ needs.windows.outputs.number }}
+          NEXT: ${{ needs.windows.outputs.next }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $place = 'C:\Test'
+          New-Item -ItemType Directory $place, "$place\results" | Out-Null
+          Move-Item both "$place\both"
+          Copy-Item installer\test.ps1 $place
+          icacls $place /grant 'Users:(OI)(CI)M' /T /Q
+          $secret = [Guid]::NewGuid().ToString() + 'aA1!'
+          $password = ConvertTo-SecureString $secret -AsPlainText -Force
+          New-LocalUser -Name somebody -Password $password | Out-Null
+          Add-LocalGroupMember -SID S-1-5-32-545 -Member somebody
+          $person = [PSCredential]::new('somebody', $password)
+          $arguments = "-NoProfile -ExecutionPolicy Bypass -Command `"`$env:CI='true'; & '$place\test.ps1' -Folder '$place\both' -First '$env:FIRST' -Next '$env:NEXT' -Results '$place\results' *>&1 | Tee-Object '$place\results\output.txt'; exit `$LASTEXITCODE`""
+          $test = Start-Process pwsh -Credential $person -LoadUserProfile -WorkingDirectory $place -ArgumentList $arguments -PassThru
+          $handle = $test.Handle
+          $seen = 0
+          while (-not $test.HasExited -or $seen -lt @(Get-Content "$place\results\output.txt" -ErrorAction SilentlyContinue).Count) {
+            Start-Sleep 1
+            $lines = @(Get-Content "$place\results\output.txt" -ErrorAction SilentlyContinue)
+            $lines | Select-Object -Skip $seen
+            $seen = $lines.Count
+          }
+          if ($test.ExitCode -ne 0) { throw "The test has failed with $($test.ExitCode)." }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.os }}
+          path: C:\Test\results
+          retention-days: 7
+
+  test-linux:
+    name: Try it on Linux
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    needs: [windows, together]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: both/first
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: next
+          path: both/next
+      - name: As a service, for somebody who has never used Kedge
+        env:
+          FIRST: ${{ needs.windows.outputs.number }}
+          NEXT: ${{ needs.windows.outputs.next }}
+        run: |
+          sudo useradd --create-home --shell /bin/bash somebody
+          sudo loginctl enable-linger somebody
+          sudo cp -r both installer/test.sh /srv && sudo chmod -R a+rX /srv
+          sudo su - somebody -c "CI=true XDG_RUNTIME_DIR=/run/user/\$(id -u) bash /srv/test.sh /srv/both $FIRST $NEXT --service"
+      - name: On other systems, without systemd
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          FIRST: ${{ needs.windows.outputs.number }}
+          NEXT: ${{ needs.windows.outputs.next }}
+        run: |
+          try() {
+            docker run --rm --volume /srv:/srv:ro "$1" sh -c "
+              ($2) > /dev/null 2>&1
+              useradd --create-home --shell /bin/bash somebody
+              su - somebody -c 'CI=true bash /srv/test.sh /srv/both $FIRST $NEXT'"
+          }
+          try debian:11 'apt-get update && apt-get install -y python3 procps'
+          try almalinux:8 'dnf install -y python3 procps-ng util-linux'
+          try fedora:latest 'dnf install -y python3 procps-ng util-linux'
+
+  publish:
+    name: Publish it
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: [windows, together, test-windows, test-linux]
+    permissions:
+      # For the release, and to write down where its files come from.
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.windows.outputs.number }}
+          ABOUT: ${{ needs.windows.outputs.about }}
+        run: |
+          {
+            echo "$ABOUT"
+            echo
+            echo "- **Windows:** \`kedge-windows-x86_64-setup.exe\`. It isn't signed, so Windows asks whether you want to run it: *More info*, then *Run anyway*."
+            echo "- **Linux, without a screen:** \`kedge-linux-x86_64.tar.gz\`, see [Kedge on a server](https://github.com/$GH_REPO/blob/v$NUMBER/docs/server.md)."
+            echo "- **You have Kedge already?** \`kedge update\`"
+            echo
+            echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has the hashes of all files."
+          } > notes.md
+          kind=(); [[ "$NUMBER" != *-* ]] || kind=(--prerelease)
+          # It only becomes visible when all files are there.
+          gh release create "v$NUMBER" --draft --verify-tag --title "Kedge $NUMBER" --notes-file notes.md "${kind[@]}" release/*
+          gh release edit "v$NUMBER" --draft=false

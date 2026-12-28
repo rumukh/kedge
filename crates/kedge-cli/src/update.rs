@@ -105,7 +105,8 @@ pub async fn run(wish: Update, json: bool) -> Result<()> {
             return Ok(());
         }
         // Nobody should wait for a download that's of no use then.
-        allow(number, &current.unwrap_or_default())?;
+        allow(number, &current.unwrap_or_default())
+            .map_err(|reason| format!("{reason} `--anyway` installs it all the same."))?;
     }
 
     let system = format!("{}-{}", env::consts::OS, env::consts::ARCH);
