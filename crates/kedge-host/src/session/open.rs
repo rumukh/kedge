@@ -1376,13 +1376,49 @@ fn automatic_title(message: &UserMessage) -> Option<String> {
         message::Part::Text(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
         message::Part::Image { .. } => None,
     });
-    let line = lines.next()?;
+    let line = for_people(lines.next()?);
     let Some((end, _)) = line.char_indices().nth(LONGEST_AUTOMATIC_TITLE) else {
-        return Some(line.to_owned());
+        return Some(line);
     };
     let start = &line[..end];
     let words = start.rsplit_once(' ').map_or(start, |(words, _)| words);
     Some(format!("{}…", words.trim_end()))
+}
+
+/// If the user adds a file or mentions another session, the agent gets the whole path or the ID.
+/// For people, the name says more.
+fn for_people(line: &str) -> String {
+    let mut parts = line.split(" (Kedge session ");
+    let mut line = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        line.push_str(part.split_once(')').map_or("", |(_, rest)| rest));
+    }
+    let parts: Vec<&str> = line.split('`').collect();
+    let last = parts.len() - 1;
+    let mut short = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        // Every second one is code, but only if there's a mark after it, too.
+        match name_of(part).filter(|_| index % 2 == 1 && index < last) {
+            Some(name) => short.push_str(name),
+            None if index % 2 == 1 && index < last => short.push_str(&format!("`{part}`")),
+            None if index % 2 == 1 => short.push_str(&format!("`{part}")),
+            None => short.push_str(part),
+        }
+    }
+    short
+}
+
+/// The name at the end of a whole path. `None` if it's something else.
+fn name_of(path: &str) -> Option<&str> {
+    let is_separator = |it: char| it == '/' || it == '\\';
+    let has_drive =
+        matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    // With only one slash, it's more likely a command, such as `/review`.
+    let is_whole =
+        has_drive || path.starts_with(is_separator) && path.matches(is_separator).count() > 1;
+    path.rsplit(is_separator)
+        .find(|it| !it.is_empty())
+        .filter(|_| is_whole)
 }
 
 #[cfg(test)]
@@ -1408,5 +1444,27 @@ mod tests {
         assert!(long.ends_with("wörter…"), "{long}");
         assert!(long.chars().count() <= LONGEST_AUTOMATIC_TITLE + 1);
         assert_eq!(title(&"x".repeat(100)).unwrap().chars().count(), 61);
+    }
+
+    #[test]
+    fn a_title_has_names_and_not_paths() {
+        for (line, title) in [
+            (r"`D:\a\b c\note.txt` Look at it", "note.txt Look at it"),
+            (
+                "Compare `/srv/a/x.rs` and `/srv/b/y.rs`",
+                "Compare x.rs and y.rs",
+            ),
+            (r"What's in `\\server\share\`?", "What's in share?"),
+            ("Rename `Place` to `Spot`", "Rename `Place` to `Spot`"),
+            ("Try `/review` or `cd /`", "Try `/review` or `cd /`"),
+            ("One ` alone, /srv/a/b", "One ` alone, /srv/a/b"),
+            (
+                "Go on with \"Fix it\" (Kedge session 0198c2de-7a10) here",
+                "Go on with \"Fix it\" here",
+            ),
+            ("Broken (Kedge session 0198", "Broken"),
+        ] {
+            assert_eq!(for_people(line), title);
+        }
     }
 }

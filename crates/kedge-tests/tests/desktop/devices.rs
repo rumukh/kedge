@@ -462,6 +462,11 @@ async fn take_along(app: &mut Driver) {
     let there = text.split('`').nth(1).unwrap();
     assert!(!there.starts_with(&project()), "{text}");
     assert_eq!(fs::read_to_string(there).unwrap(), "From the laptop");
+    // Nobody wants to see all of that path in the list.
+    app.until_pane("a short title", |pane, cx| {
+        is_called(pane, "note.txt Look at it", cx)
+    })
+    .await;
 }
 
 async fn begin_there(app: &mut Driver) {
