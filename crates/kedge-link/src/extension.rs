@@ -488,9 +488,18 @@ pub struct SessionExtra {
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,
-    /// What all turns together have cost. Missing in lists.
+    /// What it has cost until now. Missing in lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    /// The part of `cost` that only kept the conversation in the cache of the model's server, while
+    /// nobody asked anything. Missing if that's nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_of_keeping: Option<Cost>,
+    /// What it costs to change the thinking level now, because the model then has to read the whole
+    /// conversation again. Missing if it doesn't have to, or if the next question makes it do so
+    /// anyway: before the first one, after a long break, or if another level was just chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_of_new_level: Option<Cost>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -634,6 +643,9 @@ pub enum StretchReason {
     Repair,
     /// The model couldn't have taken the conversation any more.
     TooLong,
+    /// After a long break, the server doesn't have the conversation in its cache any more, so all of
+    /// it has to be paid for again. That was a good moment to make it smaller.
+    Break,
     /// The conversation had reached its limit. That's normal upkeep, and nothing that the user has
     /// to care about.
     // Also stands for anything a newer version may add, so it has to come last.

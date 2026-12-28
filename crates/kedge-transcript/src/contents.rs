@@ -37,6 +37,16 @@ fn name(uri: &str, nonce: Option<&str>) -> String {
 }
 
 impl Read {
+    /// Everything, however large it is.
+    pub fn whole(uri: &str, nonce: Option<&str>) -> Self {
+        Self {
+            uri: uri.to_owned(),
+            nonce: nonce.map(str::to_owned),
+            position: None,
+            length: None,
+        }
+    }
+
     /// The name of the content.
     pub fn name(&self) -> String {
         name(&self.uri, self.nonce.as_deref())
@@ -158,6 +168,11 @@ impl Contents {
         };
         self.known.insert(name, content);
     }
+}
+
+/// All of a text that was loaded at once, or what it is instead.
+pub fn whole_text(result: &ResourceReadResult) -> Result<String, String> {
+    text(result, false).map(|(text, _)| text)
 }
 
 /// The text in it and how many bytes that is, or what it is instead.

@@ -1,6 +1,5 @@
 //! The desktop app for tests. Cargo only tells tests where the programs of their own crate are.
 
-#[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use std::{env, process, thread, time::Duration};
 
@@ -33,6 +32,3 @@ fn main() -> std::process::ExitCode {
         .detach();
     })
 }
-
-#[cfg(not(windows))]
-fn main() {}

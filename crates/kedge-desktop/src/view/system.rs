@@ -5,7 +5,6 @@
 
 use std::{
     ffi::OsStr,
-    io::{self, Write as _},
     iter,
     os::windows::ffi::OsStrExt as _,
     path::Path,
@@ -19,7 +18,6 @@ use std::{
 };
 
 use gpui_kit::Window;
-use kedge_supervisor::launch::LAUNCHED;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
@@ -85,6 +83,8 @@ use windows_sys::Win32::{
     },
 };
 
+use crate::program::tell_launcher;
+
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain(iter::once(0)).collect()
 }
@@ -141,17 +141,6 @@ pub fn show_problem(kind: &str, problem: &str, is_test: bool) {
     }
     let (text, title) = (wide(problem), wide("Kedge"));
     unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
-}
-
-/// Says something to the program that watches this one. Returns whether there is one.
-pub fn tell_launcher(words: &str) -> bool {
-    let is_watched = std::env::var_os(LAUNCHED).is_some();
-    if is_watched {
-        // It has gone if nobody listens.
-        let words = words.replace(['\r', '\n'], " ");
-        let _ = writeln!(io::stdout(), "{words}");
-    }
-    is_watched
 }
 
 /// How long this process has been running. `None` if Windows doesn't say it.

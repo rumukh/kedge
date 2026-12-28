@@ -14,12 +14,15 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use super::{Pane, Sending, When};
+use super::{Pane, When, outbox::Sending};
 use crate::{
     message,
     view::{commands, icon::Icon, look::Look as _},
     words,
 };
+
+const CHANGE: (Icon, &str) = (Icon::Pencil, "Change  Enter");
+const REMOVE: (Icon, &str) = (Icon::Close, "Remove  Delete");
 
 /// As many characters as could fit into a line.
 const LINE: usize = 160;
@@ -41,9 +44,24 @@ impl Waiting {
 
 /// What the user does with them.
 impl Pane {
+    /// The names of the prompts in the list: those that wait at the host, and those that it doesn't
+    /// have yet.
+    fn listed(&self, cx: &App) -> Vec<String> {
+        let waiting = self.all_waiting(cx).into_iter();
+        let waiting = waiting.map(|waiting| waiting.id.clone());
+        let sending = self.on_their_way(cx).map(|sending| sending.name.clone());
+        waiting.chain(sending).collect()
+    }
+
+    /// Only those that take a while, or the list would flicker with every prompt.
+    fn on_their_way<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Sending> {
+        let sending = self.outbox.iter().filter(|sending| sending.is_slow());
+        sending.filter(|sending| !sending.is_removal() && !self.is_shown(&sending.name, cx))
+    }
+
     pub fn focus_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.all_waiting(cx).len();
-        if count > 0 {
+        let count = self.listed(cx).len();
+        if count > 0 && self.host(cx).can_change() {
             // It's the one next to the editor.
             self.waiting.selected = count - 1;
             window.focus(&self.waiting.focus, cx);
@@ -52,7 +70,7 @@ impl Pane {
     }
 
     fn select_waiting(&mut self, is_next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let last = self.all_waiting(cx).len().saturating_sub(1);
+        let last = self.listed(cx).len().saturating_sub(1);
         let selected = self.waiting.selected.min(last);
         if is_next && selected == last {
             self.focus_editor(window, cx);
@@ -69,15 +87,14 @@ impl Pane {
     }
 
     fn selected_waiting(&self, cx: &App) -> Option<String> {
-        let waiting = self.all_waiting(cx);
-        let last = waiting.len().checked_sub(1)?;
-        Some(waiting[self.waiting.selected.min(last)].id.clone())
+        let listed = self.listed(cx);
+        let last = listed.len().checked_sub(1)?;
+        listed.into_iter().nth(self.waiting.selected.min(last))
     }
 
-    /// What the user has made of a waiting prompt, as long as the host has the old one.
+    /// What the user has made of a waiting prompt, if that's still on its way.
     fn new_version(&self, waiting: &PendingMessage) -> Option<&Sending> {
-        let mut sending = self.sending.iter();
-        sending.find(|sending| sending.replaces.as_ref() == Some(waiting))
+        self.outbox.find(&waiting.id)
     }
 
     /// One that the user can do something with. If there's a new version of it on its way, the old
@@ -90,10 +107,15 @@ impl Pane {
 
     /// Loads it into the editor. The draft comes back afterwards.
     fn change_waiting(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(waiting) = self.settled(id, cx) else {
-            return;
+        // A new version that's still here is what the user sees.
+        let is_connected = self.host(cx).is_connected();
+        let prompt = match self.outbox.hold(id, is_connected) {
+            Some(prompt) => prompt,
+            None => match self.settled(id, cx) {
+                Some(waiting) => message::prompt(&waiting.message),
+                None => return,
+            },
         };
-        let prompt = message::prompt(&waiting.message);
         self.editor
             .update(cx, |editor, cx| editor.change(id, prompt, cx));
         self.focus_editor(window, cx);
@@ -101,6 +123,9 @@ impl Pane {
     }
 
     fn remove_waiting(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.outbox.find(id).is_some() {
+            return self.take_back(id, cx);
+        }
         let Some(waiting) = self.settled(id, cx) else {
             return;
         };
@@ -171,24 +196,27 @@ impl Pane {
             let waiting = self.all_waiting(cx).into_iter();
             waiting.cloned().collect()
         };
+        let count = self.listed(cx).len();
+        if count == 0 {
+            return None;
+        }
         let has_focus = self.waiting.focus.is_focused(window);
-        let selected = self.waiting.selected.min(waiting.len().saturating_sub(1));
-        let rows: Vec<AnyElement> = waiting
-            .iter()
-            .enumerate()
+        let selected = has_focus.then(|| self.waiting.selected.min(count - 1));
+        let rows = waiting.iter().enumerate();
+        let mut rows: Vec<AnyElement> = rows
             .map(|(index, waiting)| {
-                self.waiting_prompt(index, waiting, has_focus && index == selected, cx)
+                self.waiting_prompt(index, waiting, selected == Some(index), cx)
             })
             .collect();
-        // Only those that take a while, or the list would flicker with every prompt.
-        let sending = self.sending.iter().filter(|sending| sending.is_slow());
-        let sending = sending.filter(|sending| sending.replaces.is_none());
-        let sending = sending.filter(|sending| !self.has_arrived(sending, cx));
-        let sending: Vec<Div> = sending
-            .map(|sending| self.sending_prompt(sending, cx))
-            .collect();
-        if rows.is_empty() && sending.is_empty() {
-            return None;
+        let sending = self.on_their_way(cx).map(|sending| {
+            let line = (sending.name.clone(), sending.line.clone());
+            (line, sending.when, self.on_its_way(sending, cx))
+        });
+        for ((name, line), when, note) in sending.collect::<Vec<_>>() {
+            let index = rows.len();
+            let row = self.waiting_line(when, line, cx);
+            let row = row.child(self.note(note, cx));
+            rows.push(self.sending_prompt(index, name, row, selected == Some(index), cx));
         }
         let theme = cx.theme();
         let list = div()
@@ -234,7 +262,7 @@ impl Pane {
                     this.remove_waiting(&id, cx);
                 }
             }));
-        Some(list.children(rows).children(sending))
+        Some(list.children(rows))
     }
 
     fn waiting_line(&self, when: When, text: SharedString, cx: &App) -> Div {
@@ -261,24 +289,85 @@ impl Pane {
             .child(text)
     }
 
-    /// The chat already shows it, only the answer of the host isn't here yet.
-    fn has_arrived(&self, sending: &Sending, cx: &App) -> bool {
-        let id = sending.id.to_string();
-        self.turn(cx) == Some(&*id) || self.find_waiting(&id, cx).is_some()
-    }
-
     /// Why the host doesn't have it yet.
     fn on_its_way(&self, sending: &Sending, cx: &App) -> SharedString {
-        match (&sending.problem, self.host(cx).is_connected()) {
-            (Some(problem), _) => problem.clone(),
-            (None, true) => "Sending…".into(),
-            (None, false) => "goes to the host as soon as it's there".into(),
+        let host = self.host(cx);
+        if self.editor.read(cx).changing() == Some(&*sending.name) {
+            return "you're changing it".into();
+        }
+        match &sending.problem {
+            Some(problem) if sending.is_stuck || host.is_connected() => problem.clone(),
+            _ if host.is_connected() => "Sending…".into(),
+            _ => {
+                let place = host.place().unwrap_or("the host");
+                let when = match host.is_locked_out() {
+                    true => "when the two are paired again",
+                    false => "as soon as it's there",
+                };
+                format!("goes to {place} {when}").into()
+            }
         }
     }
 
-    fn sending_prompt(&self, sending: &Sending, cx: &App) -> Div {
-        let line = self.waiting_line(sending.when, sending.line.clone(), cx);
-        line.child(self.note(self.on_its_way(sending, cx), cx))
+    /// Turns the line of a prompt that the host doesn't have yet into one that the user can do
+    /// something with.
+    fn sending_prompt(
+        &self,
+        index: usize,
+        name: String,
+        line: Div,
+        is_selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = SharedString::from(name);
+        let change = self.button_of(&name, ("change", index), CHANGE, Self::change_waiting, cx);
+        let remove = self.button_of(&name, ("remove", index), REMOVE, Self::remove_this, cx);
+        let theme = cx.theme();
+        line.id(("waiting", index))
+            .map(|row| match is_selected {
+                true => row.bg(theme.list_active),
+                false => row.hover(|row| row.bg(theme.list_hover)),
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(cx.space(0.1))
+                    .child(change)
+                    .child(remove),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.waiting.selected = index;
+                this.change_waiting(&name, window, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// Does something with the prompt that has this name.
+    fn button_of(
+        &self,
+        name: &SharedString,
+        id: (&'static str, usize),
+        (icon, tooltip): (Icon, &'static str),
+        work: fn(&mut Self, &str, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let name = name.clone();
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .icon(icon.in_button())
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                work(this, &name, window, cx);
+            }))
+    }
+
+    fn remove_this(&mut self, name: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.remove_waiting(name, cx);
     }
 
     fn waiting_prompt(
@@ -296,89 +385,65 @@ impl Pane {
             (_, Some(new)) if new.is_slow() => self.on_its_way(new, cx),
             _ if is_changing => "you're changing it".into(),
             _ if !is_working => "waits for you".into(),
-            (When::Now, _) if self.is_asking(cx) => "after your answer".into(),
+            (When::Now, _) if self.is_asking(cx) => "after the answer".into(),
             (When::Now, _) => "at the next step".into(),
             (When::Later, _) => "after this turn".into(),
         };
         let id: SharedString = waiting.id.clone().into();
         let has_up = self.neighbour(&id, false, cx).is_some();
         let has_down = self.neighbour(&id, true, cx).is_some();
-        let button =
+        let is_new = new.is_some();
+        // The host has the old version, so all of this has to wait for the new one.
+        let mut button =
             |name: &'static str,
-             icon: Icon,
-             tooltip: &'static str,
+             what: (Icon, &'static str),
              work: fn(&mut Self, &str, &mut Window, &mut Context<Self>)| {
-                let id = id.clone();
-                Button::new((name, index))
-                    .ghost()
-                    .xsmall()
-                    .tab_stop(false)
-                    .icon(icon.in_button())
-                    .disabled(new.is_some())
-                    .tooltip(tooltip)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        work(this, &id, window, cx);
-                    }))
+                let button = self.button_of(&id, (name, index), what, work, cx);
+                button.disabled(is_new)
             };
         let up = has_up.then(|| {
-            button("up", Icon::Up, "Move up  Alt+Up", |this, id, _, cx| {
+            button("up", (Icon::Up, "Move up  Alt+Up"), |this, id, _, cx| {
                 this.move_waiting(id, false, cx);
             })
         });
         let down = has_down.then(|| {
-            button(
-                "down",
-                Icon::Down,
-                "Move down  Alt+Down",
-                |this, id, _, cx| {
-                    this.move_waiting(id, true, cx);
-                },
-            )
+            let what = (Icon::Down, "Move down  Alt+Down");
+            button("down", what, |this, id, _, cx| {
+                this.move_waiting(id, true, cx);
+            })
         });
         let switch = match when {
-            _ if !is_working => button("start", Icon::Send, "Send it", |this, id, _, cx| {
+            _ if !is_working => button("start", (Icon::Send, "Send it"), |this, id, _, cx| {
                 this.start_waiting(id, cx);
             }),
-            When::Now => button(
-                "when",
-                Icon::Later,
-                "Send it after this turn instead",
-                |this, id, _, cx| this.change_when(id, When::Later, cx),
-            ),
-            When::Later => button(
-                "when",
-                Icon::Send,
-                "Send it now instead",
-                |this, id, _, cx| {
+            When::Now => {
+                let what = (Icon::Later, "Send it after this turn instead");
+                button("when", what, |this, id, _, cx| {
+                    this.change_when(id, When::Later, cx);
+                })
+            }
+            When::Later => {
+                let what = (Icon::Send, "Send it now instead");
+                button("when", what, |this, id, _, cx| {
                     this.change_when(id, When::Now, cx);
-                },
-            ),
+                })
+            }
         };
-        let change = button(
-            "change",
-            Icon::Pencil,
-            "Change  Enter",
-            Self::change_waiting,
-        );
-        let remove = button(
-            "remove",
-            Icon::Close,
-            "Remove  Delete",
-            |this, id, _, cx| {
-                this.remove_waiting(id, cx);
-            },
-        );
-        let buttons = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(cx.space(0.1))
-            .children(up)
-            .children(down)
-            .child(switch)
-            .child(change)
-            .child(remove);
+        let change = self.button_of(&id, ("change", index), CHANGE, Self::change_waiting, cx);
+        let remove = self.button_of(&id, ("remove", index), REMOVE, Self::remove_this, cx);
+        let can_change = self.host(cx).can_change();
+        let buttons = can_change.then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(cx.space(0.1))
+                .children(up)
+                .children(down)
+                .child(switch)
+                .child(change)
+                .child(remove)
+        });
         // One that's being removed has no text any more.
         let line = new.map(|new| new.line.clone());
         let line = line.filter(|line| !line.is_empty());
@@ -398,11 +463,13 @@ impl Pane {
                 false => row.hover(|row| row.bg(theme.list_hover)),
             })
             .child(self.note(note, cx))
-            .child(buttons)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.waiting.selected = index;
-                this.change_waiting(&id, window, cx);
-            }))
+            .children(buttons)
+            .when(can_change, |row| {
+                row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.waiting.selected = index;
+                    this.change_waiting(&id, window, cx);
+                }))
+            })
             .into_any_element()
     }
 }

@@ -3,12 +3,16 @@
 //! GPUI takes letters from where they are on an American keyboard if the layout has other ones. So
 //! Ctrl+N also works where that key types т or ν.
 
-use gpui_kit::{Action, App, KeyBinding, SharedString, Window, actions, component::kbd::Kbd};
+use gpui_kit::{
+    Action, App, KeyBinding, Keystroke, OperatingSystem, SharedString, Window, actions,
+    component::kbd::Kbd,
+};
 
 actions!(
     kedge,
     [
         NewSession,
+        NewSessionThere,
         FindSession,
         ShowCommands,
         NextSession,
@@ -16,6 +20,8 @@ actions!(
         LastSession,
         NextUrgent,
         ToggleList,
+        /// Opens the panels, goes there, and closes them again.
+        TogglePanels,
         Rename,
         Archive,
         Delete,
@@ -36,6 +42,8 @@ actions!(
         /// What sub-agents did.
         ShowChats,
         OpenSettings,
+        ShowExtensions,
+        ShowDevices,
         LargerText,
         SmallerText,
         NormalText,
@@ -56,7 +64,9 @@ actions!(
     ]
 );
 
-/// The whole window.
+/// Everything, also a dialog. That's the kit's name for it.
+const ROOT: &str = "Root";
+/// The whole window, but not a dialog above it.
 pub const WINDOW: &str = "Kedge";
 /// The list of sessions with its search.
 pub const LIST: &str = "SessionList";
@@ -82,7 +92,7 @@ pub struct Command {
     /// The first one is shown.
     pub keys: &'static [&'static str],
     pub action: fn() -> Box<dyn Action>,
-    bind: fn(&'static str) -> KeyBinding,
+    bind: fn(&'static str, &str) -> KeyBinding,
 }
 
 macro_rules! commands {
@@ -92,7 +102,7 @@ macro_rules! commands {
             group: $group,
             keys: &$keys,
             action: || Box::new($action),
-            bind: |keys| KeyBinding::new(keys, $action, Some(WINDOW)),
+            bind: |keys, place| KeyBinding::new(keys, $action, Some(place)),
         }),*),*]
     };
 }
@@ -101,12 +111,14 @@ macro_rules! commands {
 pub const COMMANDS: &[Command] = commands! {
     "Sessions": [
         "New session" NewSession ["ctrl-n"],
+        "New session on another device" NewSessionThere ["ctrl-shift-n"],
         "Find a session" FindSession ["ctrl-k"],
         "Go to the next one that needs you" NextUrgent ["f8"],
         "Go to the one from before" LastSession ["ctrl-tab"],
         "Go to the next one in the list" NextSession ["ctrl-pagedown"],
         "Go to the previous one in the list" PreviousSession ["ctrl-pageup"],
         "Show or hide the list" ToggleList ["ctrl-shift-l"],
+        "Show or hide the panels" TogglePanels ["f9"],
     ],
     "This session": [
         "Send after this turn" SendLater ["alt-enter"],
@@ -125,9 +137,12 @@ pub const COMMANDS: &[Command] = commands! {
         "Copy the ID" CopyId [],
         "Delete" Delete [],
     ],
+    // These have nothing to do with a session. A few of them also work in dialogs.
     "Kedge": [
         "All commands and keys" ShowCommands ["f1", "ctrl-shift-p"],
         "Settings" OpenSettings ["ctrl-,"],
+        "Extensions" ShowExtensions ["ctrl-shift-e"],
+        "Other devices" ShowDevices ["ctrl-shift-d"],
         "Larger text" LargerText ["ctrl-=", "ctrl-+"],
         "Smaller text" SmallerText ["ctrl--"],
         "Normal text" NormalText ["ctrl-0"],
@@ -135,6 +150,26 @@ pub const COMMANDS: &[Command] = commands! {
         "Quit" Quit ["ctrl-q"],
     ],
 };
+
+/// A Mac has Cmd where others have Ctrl. A few of those belong to macOS itself.
+pub fn on_this_system(keys: &str) -> String {
+    match keys {
+        _ if !cfg!(target_os = "macos") => keys.to_owned(),
+        "ctrl-tab" | "ctrl-pagedown" | "ctrl-pageup" => keys.to_owned(),
+        "ctrl-m" => "cmd-shift-m".to_owned(),
+        // In a text, this goes up by a paragraph.
+        "alt-up" => "cmd-j".to_owned(),
+        _ => keys.replace("ctrl-", "cmd-"),
+    }
+}
+
+/// GPUI wants keys that stay as long as the app.
+fn lasting(keys: &'static str) -> &'static str {
+    match cfg!(target_os = "macos") {
+        true => Box::leak(on_this_system(keys).into_boxed_str()),
+        false => keys,
+    }
+}
 
 /// Something that works in one place, so it's not a command.
 pub struct Hint {
@@ -190,12 +225,12 @@ pub const HINTS: &[Hint] = &[
 
 pub fn bind(cx: &mut App) {
     for command in COMMANDS {
-        cx.bind_keys(
-            command
-                .keys
-                .iter()
-                .map(|keys: &&'static str| (command.bind)(keys)),
-        );
+        let place = match command.group {
+            "Kedge" => ROOT,
+            _ => WINDOW,
+        };
+        let keys = command.keys.iter();
+        cx.bind_keys(keys.map(|keys| (command.bind)(lasting(keys), place)));
     }
     for list in [LIST, CHOICES, WAITING, START] {
         cx.bind_keys([
@@ -226,9 +261,18 @@ pub fn keys(action: &dyn Action) -> String {
     keys.map_or(String::new(), |keys| describe(keys))
 }
 
+/// The keys of a [`Hint`] on this system.
+pub fn describe_hint(hint: &Hint) -> String {
+    match cfg!(target_os = "macos") {
+        true => hint.keys.replace("Ctrl+", "Cmd+"),
+        false => hint.keys.to_owned(),
+    }
+}
+
 /// `Ctrl+Shift+P` instead of `ctrl-shift-p`.
-pub fn describe(keys: &'static str) -> String {
-    match gpui_kit::Keystroke::parse(keys) {
+pub fn describe(keys: &str) -> String {
+    // The system only matters for an alias that nothing in here uses.
+    match Keystroke::parse_with_os(&on_this_system(keys), OperatingSystem::Unknown) {
         Ok(stroke) => Kbd::format(&stroke),
         Err(_) => String::new(),
     }

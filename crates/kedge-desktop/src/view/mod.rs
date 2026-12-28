@@ -3,16 +3,19 @@
 //! Everything in here runs on the UI thread, so nothing in here waits for a file, a process or a
 //! host, and nothing takes longer because a chat is long.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use gpui_kit::{App, Window};
 
-use gpui_kit::{App, PathPromptOptions};
-
-use crate::{settings::Settings, store::Store};
+use crate::{
+    settings::{Settings, TextSize},
+    store::Store,
+};
 
 pub mod app;
 pub mod choices;
 pub mod commands;
+pub mod devices;
 pub mod files;
+pub mod folder_picker;
 pub mod frame;
 pub mod hosts;
 pub mod icon;
@@ -22,53 +25,42 @@ pub mod next;
 pub mod notice;
 pub mod pane;
 pub mod preferences;
+#[cfg(windows)]
 mod rest;
 pub mod start;
+#[cfg(not(windows))]
+#[path = "others.rs"]
 pub mod system;
+#[cfg(windows)]
+pub mod system;
+
+#[cfg(not(windows))]
+use system::rest;
 
 impl gpui_kit::Global for Settings {}
 impl gpui_kit::Global for Store {}
 
 /// Whether somebody may be using this computer for something else in the meantime. Then nothing
-/// touches the clipboard, there are no notifications, and no window comes to the front.
+/// touches the clipboard, there are no notifications, no window comes to the front, and no other
+/// program is started.
 pub struct IsTest(pub bool);
 
 impl gpui_kit::Global for IsTest {}
 
-/// How many windows of Windows are open in which the user chooses files or folders. They'd be gone
-/// with the window of the app.
-#[derive(Default)]
-struct Choosing(Rc<Cell<usize>>);
-
-impl gpui_kit::Global for Choosing {}
-
-/// One of them.
-struct Choice(Rc<Cell<usize>>);
-
-impl Drop for Choice {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
+/// Takes the user to the window.
+pub fn come_to_front(window: &Window, cx: &mut App) {
+    #[cfg(windows)]
+    if let Some(number) = system::number(window) {
+        // Windows calls the window back at once.
+        cx.spawn(async move |_| system::activate(number)).detach();
     }
-}
-
-fn is_choosing(cx: &App) -> bool {
-    let choosing = cx.try_global::<Choosing>();
-    choosing.is_some_and(|choosing| choosing.0.get() > 0)
-}
-
-/// Lets the user choose files or folders. `None` if they don't want any.
-fn choose(
-    options: PathPromptOptions,
-    cx: &mut App,
-) -> impl Future<Output = Option<Vec<PathBuf>>> + use<> {
-    let count = cx.default_global::<Choosing>().0.clone();
-    count.set(count.get() + 1);
-    let choice = Choice(count);
-    let paths = cx.prompt_for_paths(options);
-    async move {
-        let paths = paths.await;
-        drop(choice);
-        paths.ok()?.ok()?
+    #[cfg(not(windows))]
+    {
+        // On macOS, that needs the whole app to come to the front.
+        if cfg!(target_os = "macos") {
+            cx.activate(true);
+        }
+        window.activate_window();
     }
 }
 
@@ -98,6 +90,23 @@ fn save_settings(cx: &App) {
     }
 }
 
+/// The settings are in a dialog, and right there, users try these keys.
+fn listen_for_text_sizes(cx: &mut App) {
+    cx.on_action(|_: &commands::LargerText, cx| {
+        change_settings(cx, |settings| {
+            settings.text = settings.text.larger().unwrap_or(settings.text);
+        });
+    });
+    cx.on_action(|_: &commands::SmallerText, cx| {
+        change_settings(cx, |settings| {
+            settings.text = settings.text.smaller().unwrap_or(settings.text);
+        });
+    });
+    cx.on_action(|_: &commands::NormalText, cx| {
+        change_settings(cx, |settings| settings.text = TextSize::default());
+    });
+}
+
 /// Call this once, when the app starts. For `is_test`, see [`IsTest`].
 pub fn init(settings: Settings, fonts: look::Fonts, is_test: bool, cx: &mut App) {
     cx.set_global(IsTest(is_test));
@@ -112,4 +121,5 @@ pub fn init(settings: Settings, fonts: look::Fonts, is_test: bool, cx: &mut App)
     }
     kedge_transcript::view::init(cx);
     commands::bind(cx);
+    listen_for_text_sizes(cx);
 }

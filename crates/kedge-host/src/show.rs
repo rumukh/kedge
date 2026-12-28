@@ -194,15 +194,21 @@ fn fresh_stretch(
     summarised: bool,
 ) -> ResponsePart {
     use kedge_link::extension::StretchReason as Shown;
+    let smaller = |purpose| made_smaller(cleared, images, summarised, purpose);
     let (why, text) = match why {
-        StretchReason::Full => (Shown::Full, made_room(cleared, images, summarised)),
-        StretchReason::TooLong => (
-            Shown::TooLong,
-            format!(
-                "The conversation was too long for the model. {}",
-                made_room(cleared, images, summarised)
-            ),
-        ),
+        StretchReason::Full => (Shown::Full, smaller("to make room")),
+        StretchReason::TooLong => {
+            let smaller = smaller("to make room");
+            let text = format!("The conversation was too long for the model. {smaller}");
+            (Shown::TooLong, text)
+        }
+        StretchReason::Break => {
+            let smaller = smaller("to save some of that");
+            let text = format!(
+                "After a long break, the whole conversation has to be paid for again. {smaller}"
+            );
+            (Shown::Break, text)
+        }
         StretchReason::NewTools => (
             Shown::NewTools,
             "From here on, the agent has other tools.".into(),
@@ -227,7 +233,7 @@ fn fresh_stretch(
 }
 
 /// This is normal upkeep, so it shouldn't alarm anyone.
-fn made_room(outputs: u32, images: u32, summarised: bool) -> String {
+fn made_smaller(outputs: u32, images: u32, summarised: bool, purpose: &str) -> String {
     let count = |count: u32, what: &str| match count {
         0 => None,
         1 => Some(format!("1 {what}")),
@@ -244,15 +250,15 @@ fn made_room(outputs: u32, images: u32, summarised: bool) -> String {
                 "shortened"
             };
             return format!(
-                "The older part of the conversation was {what} to make room. You still see all of \
-                 it here."
+                "The older part of the conversation was {what} {purpose}. You still see all of it \
+                 here."
             );
         }
         1 => ("was", "it"),
         _ => ("were", "them"),
     };
     let cleared = cleared.join(" and ");
-    format!("{cleared} {were} cleared to make room. The agent can read {them} again.")
+    format!("{cleared} {were} cleared {purpose}. The agent can read {them} again.")
 }
 
 fn turn_state(end: &TurnEnd) -> TurnState {
@@ -655,7 +661,7 @@ impl Show<'_> {
                 action.into_iter().collect()
             }
             Event::Summarising { .. } => {
-                let doing = "Summarising the older part of the conversation, to make room";
+                let doing = "Summarising the older part of the conversation";
                 return vec![activity(Some(doing.into()))];
             }
             Event::Retrying { failure, at, .. } => {
@@ -1065,7 +1071,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        use StretchReason::{Full, TooLong};
+        use StretchReason::{Break, Full, TooLong};
         for (why, cleared, summarised, expected) in [
             (
                 Full,
@@ -1105,6 +1111,21 @@ mod tests {
                 (2, 0),
                 true,
                 "The older part of the conversation was summarised to make room. You still see all \
+                 of it here.",
+            ),
+            (
+                Break,
+                (25, 0),
+                false,
+                "After a long break, the whole conversation has to be paid for again. 25 old \
+                 outputs were cleared to save some of that. The agent can read them again.",
+            ),
+            (
+                Break,
+                (25, 0),
+                true,
+                "After a long break, the whole conversation has to be paid for again. The older \
+                 part of the conversation was summarised to save some of that. You still see all \
                  of it here.",
             ),
         ] {

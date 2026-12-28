@@ -73,7 +73,8 @@ impl Default for DocumentId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(u64);
 
-fn next_number() -> u64 {
+/// Never gives the same one again.
+pub(crate) fn next_number() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::Relaxed)
 }
@@ -553,6 +554,26 @@ impl Document {
 
     pub fn has_picture(&self, picture: &Picture) -> bool {
         self.chips.iter().any(|placed| placed.chip.is(picture))
+    }
+
+    /// Changes what the chips stand for, also in what undo and redo can bring back. Where `change`
+    /// gives none, only the text of the chip is left.
+    pub fn change_chips(&mut self, change: impl Fn(&Chip) -> Option<Chip>) {
+        self.finish_composition();
+        // At first, each chip stays a chip. That way, all places in the history are still right.
+        let with_chip = |chip: &Chip| change(chip).unwrap_or_else(|| chip.as_pasted());
+        self.history.change_chips(with_chip);
+        let mut texts = Vec::new();
+        for Placed { at, chip } in &mut self.chips {
+            if change(chip).is_none() {
+                let text = Fragment::from_text(chip.as_text());
+                texts.push((*at..*at + CHIP.len_utf8(), text));
+            }
+            *chip = with_chip(chip);
+        }
+        if !texts.is_empty() {
+            self.step(Kind::Other, |this| this.replace_all(texts));
+        }
     }
 
     /// Whether there are images in it that nobody has read yet.

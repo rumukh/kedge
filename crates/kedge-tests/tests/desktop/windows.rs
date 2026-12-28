@@ -5,20 +5,30 @@
 #![allow(unsafe_code)]
 
 use std::{
+    arch::x86_64::_rdtsc,
     ffi::c_void,
     mem,
     path::{Path, PathBuf},
     ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{
+            CloseHandle, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT, WPARAM,
+        },
         Graphics::Gdi::ClientToScreen,
         System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
             Power::{
                 DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, POWERBROADCAST_SETTING,
                 PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
@@ -32,10 +42,11 @@ use windows_sys::{
             },
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
             Threading::{
-                GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+                GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+                TerminateProcess, WaitForSingleObject,
             },
+            WindowsProgramming::QueryProcessCycleTime,
         },
         UI::{
             Input::KeyboardAndMouse::{MOUSEEVENTF_MOVE, mouse_event},
@@ -44,8 +55,8 @@ use windows_sys::{
                 GetForegroundWindow, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
                 GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
                 SHOW_WINDOW_CMD, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
-                WindowFromPoint,
+                SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN,
+                WM_KEYUP, WindowFromPoint,
             },
         },
     },
@@ -221,15 +232,25 @@ pub fn write(window: isize, text: &str) {
     }
 }
 
+/// A message that means nothing, except that something happens.
+pub fn nudge(window: isize) {
+    unsafe { PostMessageW(window as HWND, WM_APP, 0, 0) };
+}
+
 /// What a process has needed so far.
 pub struct Used {
+    /// How long it had a core.
+    ///
+    /// Windows' usual times aren't good for this. They grow in steps of 15.6 ms, and whoever runs at
+    /// that moment gets the whole step. Something short that a timer starts runs exactly then, so it
+    /// looks much more expensive than it is.
     pub time: Duration,
     /// What only this process has in memory, in bytes.
     pub memory: usize,
 }
 
 pub fn used(process: u32) -> Used {
-    let mut times = [FILETIME::default(); 4];
+    let mut cycles = 0;
     let mut memory = PROCESS_MEMORY_COUNTERS_EX2 {
         cb: mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
         ..Default::default()
@@ -237,21 +258,55 @@ pub fn used(process: u32) -> Used {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
         assert!(!process.is_null(), "there's no such process");
-        let [created, ended, kernel, user] = &mut times;
-        assert!(GetProcessTimes(process, created, ended, kernel, user) != 0);
+        assert!(QueryProcessCycleTime(process, &raw mut cycles) != 0);
         let size = memory.cb;
         assert!(K32GetProcessMemoryInfo(process, (&raw mut memory).cast(), size) != 0);
         CloseHandle(process);
     }
     Used {
-        time: duration(times[2]) + duration(times[3]),
+        time: Duration::from_secs_f64(cycles as f64 / cycles_in_a_second()),
         memory: memory.PrivateWorkingSetSize,
     }
+}
+
+/// They're always the same, however fast the processor runs at the moment.
+fn cycles_in_a_second() -> f64 {
+    static CYCLES: OnceLock<f64> = OnceLock::new();
+    *CYCLES.get_or_init(|| {
+        let now = || unsafe { _rdtsc() };
+        let (start, before) = (Instant::now(), now());
+        thread::sleep(Duration::from_millis(100));
+        (now() - before) as f64 / start.elapsed().as_secs_f64()
+    })
 }
 
 fn duration(time: FILETIME) -> Duration {
     let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     Duration::from_nanos(ticks * 100)
+}
+
+/// The processes that this one has started and that are still there, with the names of their programs.
+pub fn children(process: u32) -> Vec<(String, u32)> {
+    let mut entry = PROCESSENTRY32W {
+        dwSize: mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut children = Vec::new();
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        assert!(all != INVALID_HANDLE_VALUE);
+        let mut is_there = Process32FirstW(all, &mut entry);
+        while is_there != 0 {
+            if entry.th32ParentProcessID == process {
+                let end = entry.szExeFile.iter().position(|unit| *unit == 0);
+                let name = &entry.szExeFile[..end.unwrap_or(entry.szExeFile.len())];
+                children.push((String::from_utf16_lossy(name), entry.th32ProcessID));
+            }
+            is_there = Process32NextW(all, &mut entry);
+        }
+        CloseHandle(all);
+    }
+    children
 }
 
 /// What all cores together have done since the computer was started.

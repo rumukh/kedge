@@ -214,6 +214,10 @@ mod tests {
                 input: 2.0,
                 output: 1.5,
             }),
+            cache_minutes: None,
+            cache_minutes_from_start: None,
+            cache_renews: false,
+            new_effort_price: None,
         }
     }
 

@@ -10,32 +10,34 @@ const open = (todos: Todo[]) => todos.filter((todo) => !todo.done);
 
 export default extension({
   name: "todo",
-  description: "A todo list that you share with the agent.",
-  sessionState: { todos: [] as Todo[], nextId: 1, draft: "" },
+  description: "A todo list for the project that you share with its agents.",
+  // The list is still there in the next session. What the user is writing belongs to this one.
+  projectState: { todos: [] as Todo[], nextId: 1 },
+  sessionState: { draft: "" },
 
   tools: {
     add: {
       description:
-        "Adds a todo to the list that the user sees. Use it for work with several steps.",
+        "Adds a todo to the list of the project that the user sees. Use it for what has to be done later.",
       parameters: {
         title: { type: "string", description: "What has to be done, in a few words" },
         first: { type: "boolean", description: "Before all others", optional: true },
       },
-      run({ title, first }, { sessionState }) {
-        const todo = { id: sessionState.nextId++, title, done: false };
-        if (first) sessionState.todos.unshift(todo);
-        else sessionState.todos.push(todo);
+      run({ title, first }, { projectState }) {
+        const todo = { id: projectState.nextId++, title, done: false };
+        if (first) projectState.todos.unshift(todo);
+        else projectState.todos.push(todo);
         return `Added as number ${todo.id}.`;
       },
     },
     done: {
       description: "Ticks off a todo.",
       parameters: { id: { type: "integer" } },
-      run({ id }, { sessionState }) {
-        const todo = sessionState.todos.find((todo) => todo.id === id);
+      run({ id }, { projectState }) {
+        const todo = projectState.todos.find((todo) => todo.id === id);
         if (!todo) throw new Error(`There's no todo with the number ${id}.`);
         todo.done = true;
-        const [next] = open(sessionState.todos);
+        const [next] = open(projectState.todos);
         return next ? `The next one is ${next.id}: ${next.title}` : "That was the last one.";
       },
     },
@@ -44,13 +46,13 @@ export default extension({
   panels: {
     todos: {
       title: "Todo",
-      view({ sessionState }) {
-        const { todos } = sessionState;
+      view({ projectState, sessionState }) {
+        const { todos } = projectState;
         const left = open(todos);
         const add = () => {
           const title = sessionState.draft.trim();
           if (title === "") return;
-          todos.push({ id: sessionState.nextId++, title, done: false });
+          todos.push({ id: projectState.nextId++, title, done: false });
           sessionState.draft = "";
         };
         return column([
@@ -62,7 +64,7 @@ export default extension({
                 id: "tidy",
                 label: "Remove what's done",
                 onClick: () => {
-                  sessionState.todos = left;
+                  projectState.todos = left;
                 },
               }),
           ]),
@@ -100,12 +102,12 @@ export default extension({
   },
 
   tests: {
-    async "the user can tick off what the agent has added"({ call, panel, sessionState }) {
+    async "the user can tick off what the agent has added"({ call, panel, projectState }) {
       await call("add", { title: "Buy milk" });
       const todos = panel("todos");
       assert(todos.text.includes("1 open"));
       await todos.change("todos/1/done", true);
-      assert(sessionState.todos[0]?.done);
+      assert(projectState.todos[0]?.done);
       assert(todos.text.includes("0 open"));
     },
     async "the user can add one, too"({ panel }) {

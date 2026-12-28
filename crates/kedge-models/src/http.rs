@@ -2,7 +2,6 @@
 
 use std::{collections::VecDeque, error::Error, time::Duration};
 
-use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use kedge_core::model::{ModelError, ModelErrorKind, ReplyEvent, ReplyStream};
 use reqwest::{
@@ -14,7 +13,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     access::Endpoint,
-    api::{Api, Progress, ReadReply},
+    api::{Api, Prepared, Progress, ReadReply},
     error::{Complaint, error, retry_after, shorten},
     sse::Decoder,
 };
@@ -63,6 +62,8 @@ pub(crate) struct Http {
 pub(crate) enum Failure {
     /// The server doesn't accept the credential.
     Credential(ModelError),
+    /// The server may not know something that's in the request.
+    Format(ModelError),
     Other(ModelError),
 }
 
@@ -92,8 +93,7 @@ impl Http {
     pub async fn ask(
         &self,
         endpoint: &Endpoint,
-        strict: bool,
-        body: Bytes,
+        prepared: Prepared,
         reader: Box<dyn ReadReply>,
     ) -> Result<ReplyStream, Failure> {
         let mut request = self
@@ -104,12 +104,17 @@ impl Http {
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
         if endpoint.api == Api::Messages {
             request = request.header(VERSION.0, VERSION.1);
-            if strict {
-                request = request.header(STRICT.0, STRICT.1);
+            let betas = [
+                prepared.strict.then_some(STRICT),
+                prepared.changes_effort.then_some(CHANGED_EFFORT),
+            ];
+            let betas: Vec<_> = betas.into_iter().flatten().collect();
+            if !betas.is_empty() {
+                request = request.header("anthropic-beta", betas.join(","));
             }
         }
         let first_byte = Instant::now() + self.limits.first_byte;
-        let response = timeout_at(first_byte, request.body(body).send())
+        let response = timeout_at(first_byte, request.body(prepared.body).send())
             .await
             .map_err(|_| Failure::Other(silent("didn't answer", self.limits.first_byte)))?
             .map_err(|reason| {
@@ -143,16 +148,17 @@ impl Http {
         .boxed())
     }
 }
+
 const VERSION: (HeaderName, HeaderValue) = (
     HeaderName::from_static("anthropic-version"),
     HeaderValue::from_static("2023-06-01"),
 );
 
 /// Claude then says which earlier thoughts were lost, and why.
-const STRICT: (HeaderName, HeaderValue) = (
-    HeaderName::from_static("anthropic-beta"),
-    HeaderValue::from_static("thinking-binding-controls-2026-08-01"),
-);
+const STRICT: &str = "thinking-binding-controls-2026-08-01";
+
+/// Claude then accepts a new effort within the conversation.
+const CHANGED_EFFORT: &str = "mid-conversation-output-config-2026-07-01";
 
 /// A reply on its way. Dropping it cancels the request.
 struct Reading {
@@ -243,6 +249,7 @@ fn presentable(mut reason: ModelError, endpoint: &Endpoint) -> ModelError {
     reason.message = shorten(&endpoint.hide(&reason.message));
     reason
 }
+
 /// What the server says about a request that it refused.
 async fn refusal(mut response: Response, endpoint: &Endpoint, until: Instant) -> Failure {
     const LONGEST: usize = 64 * 1024;
@@ -256,14 +263,14 @@ async fn refusal(mut response: Response, endpoint: &Endpoint, until: Instant) ->
         body.extend_from_slice(&chunk);
     }
     let complaint = Complaint::from_answer(status, &String::from_utf8_lossy(&body));
-    let is_about_credentials = complaint.is_about_credentials();
+    let failure = match &complaint {
+        it if it.is_about_credentials() => Failure::Credential,
+        it if it.is_about_format() => Failure::Format,
+        _ => Failure::Other,
+    };
     let mut error = presentable(complaint.into_error(), endpoint);
     error.retry_after = wait;
-    if is_about_credentials {
-        Failure::Credential(error)
-    } else {
-        Failure::Other(error)
-    }
+    failure(error)
 }
 
 fn silent(what: &str, limit: Duration) -> ModelError {

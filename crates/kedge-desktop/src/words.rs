@@ -4,6 +4,18 @@ use std::{io, path::Path};
 
 use jiff::{Timestamp, Zoned};
 
+/// Since when something is the case, for a sentence: `14:05`, or `Mon 14:05`.
+pub fn since(at: Timestamp, now: &Zoned) -> String {
+    let at = at.to_zoned(now.time_zone().clone());
+    let days = at.date().until(now.date()).map_or(0, |it| it.get_days());
+    let format = match days {
+        ..=0 => "%H:%M",
+        1..7 => "%a %H:%M",
+        _ => "%-d %b",
+    };
+    at.strftime(format).to_string()
+}
+
 /// How long ago something was, for a list where there's little room.
 pub fn age(at: Timestamp, now: &Zoned) -> String {
     let seconds = now.timestamp().as_second() - at.as_second();
@@ -61,16 +73,6 @@ pub fn tokens(count: u64) -> String {
     }
 }
 
-/// A path as people write it: the folder of the user is `~`.
-pub fn path(path: &Path, home: Option<&Path>) -> String {
-    let rest = home.and_then(|home| path.strip_prefix(home).ok());
-    match rest {
-        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => Path::new("~").join(rest).display().to_string(),
-        None => path.display().to_string(),
-    }
-}
-
 /// Leaves out folders in the middle of a long path. What's at its end says the most.
 pub fn short_path(path: String, most: usize) -> String {
     let is_separator = |it: char| it == '/' || it == '\\';
@@ -93,8 +95,8 @@ pub fn short_path(path: String, most: usize) -> String {
     shortest.unwrap_or(path)
 }
 
-/// The last part of a path, which is what people call a folder.
-pub fn folder(path: &Path) -> String {
+/// The last part of a path on this computer.
+pub fn file(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
 }
@@ -166,6 +168,17 @@ mod tests {
             ("2025-12-31T10:00:00Z", "Dec 2025"),
         ] {
             assert_eq!(age(at.parse().unwrap(), &now()), shown);
+        }
+    }
+
+    #[test]
+    fn a_time_says_which_day_it_was() {
+        for (at, shown) in [
+            ("2026-06-10T12:05:00Z", "14:05"),
+            ("2026-06-09T12:05:00Z", "Tue 14:05"),
+            ("2026-06-01T12:05:00Z", "1 Jun"),
+        ] {
+            assert_eq!(since(at.parse().unwrap(), &now()), shown);
         }
     }
 

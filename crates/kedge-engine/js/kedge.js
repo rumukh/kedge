@@ -18,5 +18,5 @@ export {
   table,
   text,
 } from "kedge:parts";
-export { extension, secret, sleep } from "kedge:live";
+export { costs, extension, secret, sleep } from "kedge:live";
 export { assert, assertEqual, assertThrows } from "kedge:tests";

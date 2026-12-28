@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
 use gpui_kit::{
     component::{
-        Disableable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
     },
     prelude::*,
@@ -18,17 +18,18 @@ use super::{
     Transcript,
     icon::Icon,
     palette::{Class, Look, Palette},
+    parts::Controls,
     passage::{Gutter, GutterLine, Passage, Texts, Wraps},
 };
 use crate::{
     call::{Detail, Known, Role, Status, Tool},
     diff::{self, Change},
     document::{
-        Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
-        Time, Tone, Way, What, Working,
+        Choice, Content, Drawn, End, Failure, Footer, Frame, Key, Line, Note, Older, Prompt,
+        Question, Row, Time, Tone, Way, What, Working,
     },
     guard::Ready,
-    markdown::{Alignment, Block, Kind, Marker, Nest, Table},
+    markdown::{Alignment, Block, Column, Kind, Marker, Nest, Table},
     rich::Rich,
     select::Place,
     spot::Spot,
@@ -39,16 +40,18 @@ use crate::{
 pub struct Shared {
     pub palette: Palette,
     /// See [`Palette::breadth`]. Measuring takes a moment.
-    breadth: f32,
+    pub breadth: f32,
     pub texts: Texts,
     /// Where the rows of questions are.
     places: RefCell<HashMap<Key, Hitbox>>,
     pub transcript: WeakEntity<Transcript>,
+    /// Only if the user can do something with what an extension has drawn.
+    pub controls: Option<Rc<dyn Controls>>,
     zone: TimeZone,
 }
 
 impl Shared {
-    pub fn new(cx: &Context<Transcript>) -> Rc<Self> {
+    pub fn new(controls: Option<Rc<dyn Controls>>, cx: &Context<Transcript>) -> Rc<Self> {
         let palette = Palette::new(cx);
         Rc::new(Self {
             breadth: palette.breadth(cx),
@@ -56,6 +59,7 @@ impl Shared {
             texts: Texts::default(),
             places: RefCell::default(),
             transcript: cx.weak_entity(),
+            controls,
             zone: TimeZone::system(),
         })
     }
@@ -107,6 +111,12 @@ impl Shared {
 
 /// The space between a sign and its text.
 const REMARK: f32 = 0.5;
+
+/// How far a row is to the right of what it belongs to.
+const INDENT: f32 = 1.5;
+
+/// The space between a frame and what's in it.
+const INSIDE: f32 = 0.8;
 
 /// Nothing that covers something else is narrower than this.
 const NARROW: f32 = 24.0;
@@ -160,16 +170,26 @@ impl RowView {
         }
     }
 
-    fn palette(&self) -> &Palette {
+    pub(super) fn palette(&self) -> &Palette {
         &self.shared.palette
     }
 
+    pub(super) fn shared(&self) -> &Rc<Shared> {
+        &self.shared
+    }
+
+    pub(super) fn key(&self) -> Key {
+        self.row.key
+    }
+
     /// Does what a spot is for.
-    fn act(&self, spot: Spot) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    pub(super) fn act(&self, spot: Spot) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let (transcript, key) = (self.shared.transcript.clone(), self.row.key);
-        move |_, _, cx| {
+        move |_, window, cx| {
             // It's gone if the window is closing.
-            let _ = transcript.update(cx, |transcript, cx| transcript.click(key, spot, cx));
+            let _ = transcript.update(cx, |transcript, cx| {
+                transcript.click(key, spot, window, cx);
+            });
         }
     }
 
@@ -198,8 +218,9 @@ impl RowView {
         }
     }
 
-    /// A text of this row that shows what's selected in it.
-    fn passage(&self, text: &Rich, start: usize, look: &Look) -> Passage {
+    /// A text of this row that shows what's selected in it. It starts at this place in the text of
+    /// the row.
+    pub(super) fn passage(&self, text: &Rich, start: usize, look: &Look) -> Passage {
         let palette = self.palette();
         let current = match self.state.current {
             Some(Spot::Link(at)) => {
@@ -214,19 +235,19 @@ impl RowView {
     }
 
     fn text(&self, text: &Rich, class: Class) -> Div {
-        self.text_with(text, self.look(class))
+        self.text_with(text, 0, self.look(class))
     }
 
-    fn text_with(&self, text: &Rich, look: Look) -> Div {
-        let passage = self.passage(text, 0, &look);
+    fn text_with(&self, text: &Rich, start: usize, look: Look) -> Div {
+        let passage = self.passage(text, start, &look);
         sized(&look).w_full().cursor_text().child(passage)
     }
 
     /// `continues` says that its first line has started in the row before.
-    fn code(&self, text: &Rich, continues: bool) -> Div {
+    pub(super) fn code(&self, text: &Rich, start: usize, continues: bool) -> Div {
         let look = self.look(Class::Code);
         let wraps = self.wraps(self.palette().space(0.5), continues);
-        let passage = self.passage(text, 0, &look).with_wraps(wraps);
+        let passage = self.passage(text, start, &look).with_wraps(wraps);
         sized(&look).w_full().cursor_text().child(passage)
     }
 
@@ -247,30 +268,41 @@ impl RowView {
     }
 
     /// Whether the keyboard is at this spot.
-    fn ring(&self, spot: Spot) -> Hsla {
-        match self.state.current == Some(spot) {
+    pub(super) fn is_at(&self, spot: Spot) -> bool {
+        self.state.current == Some(spot)
+    }
+
+    pub(super) fn ring(&self, spot: Spot) -> Hsla {
+        match self.is_at(spot) {
             true => self.palette().ring,
             false => transparent_black(),
         }
     }
 
     fn space(&self) -> Pixels {
-        let palette = self.palette();
-        match self.row.gap {
-            Gap::None => Pixels::ZERO,
-            Gap::Tiny => palette.space(0.1),
-            Gap::Small => palette.space(0.4),
-            Gap::Medium => palette.space(0.8),
-            Gap::Large => palette.space(1.3),
-            Gap::Turn => palette.space(2.2),
-        }
+        self.palette().gap(self.row.gap)
     }
 
-    fn content(&self) -> AnyElement {
+    /// How much of the row's width is for its content.
+    fn inside(&self) -> Pixels {
+        let palette = self.palette();
+        let indent = palette.space(INDENT) * f32::from(self.row.level);
+        let frame = match self.row.frame {
+            Frame::None => px(0.0),
+            Frame::Question | Frame::Extension { .. } => palette.space(INSIDE) * 2.0 + px(2.0),
+        };
+        self.width - indent - frame
+    }
+
+    fn content(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         match &*self.row.content {
+            Content::View(view) => grown(self.view(view, self.inside(), window, cx)),
+            Content::Drawn(drawn) => grown(self.drawn(drawn)),
             Content::Older(older) => grown(self.older(older)),
             Content::Prompt(prompt) => grown(self.prompt(prompt)),
-            Content::Block { block, is_thought } => grown(self.block(block, *is_thought)),
+            Content::Block { block, is_thought } => {
+                grown(self.block(block, 0, *is_thought, self.space(), self.inside()))
+            }
             Content::Line(line) => grown(self.line(line)),
             Content::Detail(detail) => grown(self.detail(detail)),
             Content::Question(question) => grown(self.question(question)),
@@ -347,7 +379,7 @@ impl RowView {
         let text = match prompt.code {
             None => self.text(&prompt.text, Class::Body),
             Some((is_first, is_last)) => {
-                let code = self.code(&prompt.text, prompt.continues);
+                let code = self.code(&prompt.text, 0, prompt.continues);
                 let inside = palette.space(0.45);
                 let around = |row: Div, space: Pixels| {
                     row.when(is_first, |row| row.pt(space))
@@ -390,7 +422,15 @@ impl RowView {
             }))
     }
 
-    fn block(&self, block: &Block, is_thought: bool) -> Div {
+    /// `space` is the one above it.
+    pub(super) fn block(
+        &self,
+        block: &Block,
+        start: usize,
+        is_thought: bool,
+        space: Pixels,
+        width: Pixels,
+    ) -> Div {
         let mut look = self.look(match &block.kind {
             Kind::Heading(level, _) => Class::Heading(*level),
             _ => Class::Body,
@@ -401,28 +441,28 @@ impl RowView {
         }
         let line = look.line;
         let content = match &block.kind {
-            Kind::Text(text) | Kind::Heading(_, text) => self.text_with(text, look),
+            Kind::Text(text) | Kind::Heading(_, text) => self.text_with(text, start, look),
             Kind::Code(code) => {
                 let info = code.is_first.then_some(&*code.fence.info);
-                let text = self.code(&code.text, code.continues);
+                let text = self.code(&code.text, start, code.continues);
                 self.code_box(text, info, code.is_first, code.is_last)
             }
-            Kind::Table(table) => self.table(table, block),
+            Kind::Table(table) => self.table(table, block, start, width),
             Kind::Rule => {
                 let line = div().w_full().h(px(1.0)).bg(self.palette().border);
                 div().w_full().py(self.palette().space(0.4)).child(line)
             }
         };
-        self.nested(block, content, line)
+        self.nested(block, content, line, space)
     }
 
     /// Puts a block into its lists and quotes.
-    fn nested(&self, block: &Block, content: Div, line: Pixels) -> Div {
+    fn nested(&self, block: &Block, content: Div, line: Pixels, space: Pixels) -> Div {
         let palette = self.palette();
         let mut row = content;
         let mut markers = Some(&block.markers).filter(|markers| !markers.is_empty());
         // The space above it is inside of what also contains the row above.
-        let spaced = |row: Div| filled(div().w_full().pt(self.space()), row);
+        let spaced = |row: Div| filled(div().w_full().pt(space), row);
         for (depth, nest) in block.nest.iter().enumerate().rev() {
             if depth + 1 == block.shared {
                 row = spaced(row);
@@ -482,7 +522,13 @@ impl RowView {
     }
 
     /// The box around code. Long code is in several rows, each with a part of the box.
-    fn code_box(&self, code: Div, info: Option<&str>, is_first: bool, is_last: bool) -> Div {
+    pub(super) fn code_box(
+        &self,
+        code: Div,
+        info: Option<&str>,
+        is_first: bool,
+        is_last: bool,
+    ) -> Div {
         let palette = self.palette();
         let info = info.filter(|info| !info.is_empty());
         let row = self.boxed(is_first, is_last).group("code");
@@ -491,7 +537,7 @@ impl RowView {
             row.child(self.label(info, Class::Small).pb(palette.space(0.2)))
         })
         .child(code)
-        .when(is_first, |row| row.child(self.copy_button()))
+        .children(self.copy_button().filter(|_| is_first))
     }
 
     fn boxed(&self, is_first: bool, is_last: bool) -> Div {
@@ -517,7 +563,16 @@ impl RowView {
     }
 
     /// Copies everything in the box. It's only there while the mouse is.
-    fn copy_button(&self) -> Div {
+    fn copy_button(&self) -> Option<Div> {
+        // The box isn't all of the row, so nobody could say what belongs to it.
+        if let Content::View(_) = &*self.row.content {
+            return None;
+        }
+        let space = self.palette().space(0.3);
+        Some(self.copy_icon().absolute().top(space).right(space))
+    }
+
+    fn copy_icon(&self) -> Div {
         let palette = self.palette();
         let (transcript, key) = (self.shared.transcript.clone(), self.row.key);
         let button = div()
@@ -533,16 +588,14 @@ impl RowView {
             });
         div()
             .debug_selector(|| "copy".into())
-            .absolute()
-            .top(palette.space(0.3))
-            .right(palette.space(0.3))
+            .flex_none()
             .invisible()
             .group_hover("code", |style| style.visible())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(button)
     }
 
-    fn table(&self, table: &Table, block: &Block) -> Div {
+    fn table(&self, table: &Table, block: &Block, start: usize, width: Pixels) -> Div {
         let palette = self.palette();
         let padding = palette.space(0.6);
         let lists = block
@@ -553,7 +606,7 @@ impl RowView {
         let quotes = block.nest.len() - lists;
         let outside = self.indent() * lists as f32 + palette.space(0.95) * quotes as f32;
         let size = palette.size * self.shared.breadth;
-        let widths = widths(table, self.width - outside, size, padding * 2.0);
+        let widths = widths(&table.columns, width - outside, size, padding * 2.0);
         let look = self.look(Class::Body);
         let mut head = look.clone();
         head.font.weight = FontWeight::SEMIBOLD;
@@ -575,7 +628,7 @@ impl RowView {
                     Alignment::Center => place.justify_center(),
                     Alignment::Right => place.justify_end(),
                 };
-                let passage = self.passage(cell.text, cell.start, look);
+                let passage = self.passage(cell.text, start + cell.start, look);
                 place.child(sized(look).min_w_0().cursor_text().child(passage))
             });
             let border = if is_head { 1.0 } else { 0.6 };
@@ -715,6 +768,7 @@ impl RowView {
                     PrivilegeKind::Program => Icon::Command,
                     PrivilegeKind::Folder => Icon::Folder,
                     PrivilegeKind::Conversation => Icon::Conversation,
+                    PrivilegeKind::Costs => Icon::Costs,
                     PrivilegeKind::Other => Icon::Other,
                 };
                 self.remark(icon, palette.text, text, Class::Body)
@@ -750,7 +804,7 @@ impl RowView {
                 is_first,
                 is_last,
             } => {
-                let code = self.code(text, *continues);
+                let code = self.code(text, 0, *continues);
                 let row = self.code_box(code, None, *is_first, *is_last);
                 match role {
                     Role::Command => row.bg(palette.background),
@@ -761,7 +815,7 @@ impl RowView {
                 piece,
                 is_first,
                 is_last,
-            } => self.diff(piece, *is_first, *is_last),
+            } => self.diff(piece, 0, *is_first, *is_last),
             Detail::Fold(text) => {
                 let label = SharedString::from(text.text().to_owned());
                 let button = Button::new("fold").label(label).small().ghost();
@@ -774,7 +828,13 @@ impl RowView {
         }
     }
 
-    fn diff(&self, piece: &diff::Piece, is_first: bool, is_last: bool) -> Div {
+    pub(super) fn diff(
+        &self,
+        piece: &diff::Piece,
+        start: usize,
+        is_first: bool,
+        is_last: bool,
+    ) -> Div {
         let palette = self.palette();
         let look = self.look(Class::Code);
         let largest = piece
@@ -815,7 +875,7 @@ impl RowView {
         let column = look.size * 0.6;
         let width = column * (digits + 3) as f32;
         let mut passage = self
-            .plain_passage(&piece.text, 0, &look)
+            .plain_passage(&piece.text, start, &look)
             .with_gutter(gutter, width)
             .with_wraps(self.wraps(column * 2.0, piece.continues));
         for line in &piece.lines {
@@ -823,14 +883,52 @@ impl RowView {
                 Change::Added => palette.added,
                 _ => palette.removed,
             };
-            let changed = Some(line.changed.clone()).filter(|changed| changed.start < changed.end);
+            let Range { start: from, end } = line.changed;
+            let changed = (from < end).then_some(start + from..start + end);
             passage = passage.mark(changed, color.opacity(0.22));
         }
         let passage = passage.mark(self.state.selected.clone(), palette.selection);
         self.boxed(is_first, is_last)
             .group("code")
             .child(sized(&look).w_full().pl(width).cursor_text().child(passage))
-            .when(is_first, |row| row.child(self.copy_button()))
+            .children(self.copy_button().filter(|_| is_first))
+    }
+
+    /// Whatever comes below this can look like anything, so it says who has drawn that.
+    fn drawn(&self, drawn: &Drawn) -> Div {
+        let palette = self.palette();
+        let text = match (&*drawn.extension, drawn.shows_code) {
+            // The code is from the model.
+            (name, Some(true)) => format!("The extension {name} can draw this"),
+            ("", _) => "From an extension".to_owned(),
+            (name, _) => format!("From the extension {name}"),
+        };
+        let row = div()
+            .w_full()
+            .group("code")
+            .relative()
+            .flex()
+            .items_center()
+            .gap(palette.space(REMARK))
+            .child(self.icon(Icon::Extension, palette.muted))
+            .child(self.label(text, Class::Small).flex_1().min_w_0().truncate());
+        let Some(shows_code) = drawn.shows_code else {
+            return row;
+        };
+        let label = match shows_code {
+            true => "Show what the extension makes of this",
+            false => "Show the code",
+        };
+        let button = Button::new("drawing")
+            .icon(Icon::Code.in_button())
+            .tooltip(label)
+            .accessibility_label(label)
+            .selected(shows_code)
+            .xsmall()
+            .ghost();
+        // The code has a sign of its own for that.
+        row.when(!shows_code, |row| row.child(self.copy_icon()))
+            .child(self.button(button, Spot::Toggle, true).flex_none())
     }
 
     fn question(&self, question: &Question) -> Div {
@@ -854,15 +952,62 @@ impl RowView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(sized(&head).child(SharedString::from(question.title.clone())))
+                    .child(self.wish(question, &head))
                     .when(!question.reason.is_empty(), |text| {
                         text.child(self.text(&question.reason, Class::Body))
                     }),
             )
     }
 
+    /// What the agent wants to do, and where if that's another device.
+    fn wish(&self, question: &Question, look: &Look) -> Div {
+        let Some(device) = &question.device else {
+            return sized(look).child(SharedString::from(question.title.clone()));
+        };
+        let palette = self.palette();
+        let title = SharedString::from(format!("{} on", question.title));
+        // It looks like code in a sentence, which doesn't touch the next line either.
+        let name = div()
+            .min_w_0()
+            .px(palette.space(0.3))
+            .line_height(look.line * 0.8)
+            .rounded(px(4.0))
+            .bg(palette.chip)
+            .child(SharedString::from(device.clone()));
+        sized(look)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(palette.space(0.3))
+            .child(div().min_w_0().child(title))
+            .child(name)
+    }
+
     fn choice(&self, choice: &Choice) -> Div {
         let palette = self.palette();
+        let load = choice.can_load().then(|| {
+            let button = Button::new("load").label("Load it again");
+            let button = match choice.is_view_only {
+                true => button.outline(),
+                false => button.primary(),
+            };
+            self.button(button, Spot::Load, true)
+        });
+        let problem = choice.problem.as_ref().map(|problem| {
+            let text = format!("Your answer didn't get through: {problem}");
+            self.label(text, Class::Small).text_color(palette.danger)
+        });
+        let row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(palette.space(0.3));
+        if choice.is_view_only {
+            let text = "Somebody with full control has to answer this.";
+            let text = self.label(text, Class::Small).min_w_0();
+            return row.child(text).children(load).children(problem);
+        }
         let is_ready = choice.is_open() && self.state.ready == Ready::Now;
         let hint = match (choice.answer, choice.known, self.state.ready) {
             (Some(true), ..) => "Allowing…",
@@ -874,24 +1019,39 @@ impl RowView {
             }
             (None, Known::All, _) => "",
         };
-        let allow = Button::new("allow").label("Allow");
+        let allow = Button::new("allow");
+        let allow = match &choice.device {
+            None => allow.label("Allow"),
+            Some(device) => {
+                let label = SharedString::from(format!("Allow on {device}"));
+                // A long name can need several lines, and nothing of it may be missing.
+                allow
+                    .accessibility_label(label.clone())
+                    .h_auto()
+                    .min_h_8()
+                    .py_1()
+                    .child(
+                        div()
+                            .debug_selector(|| "name".into())
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(label),
+                    )
+            }
+        };
         let allow = match choice.known {
             Known::All | Known::Coming => allow.primary(),
             // It shouldn't be the first thing to do.
             Known::Failed | Known::Hidden => allow.outline(),
         };
         let deny = Button::new("deny").label("Deny").outline();
-        let load = (choice.is_open() && choice.known == Known::Failed).then(|| {
-            let button = Button::new("load").label("Load it again").primary();
-            self.button(button, Spot::Load, true)
+        // Beside a long name, there may not be enough space for the longest hint that this question
+        // can have. Then hints go below it.
+        let longest = palette.space(match choice.known {
+            Known::All => 13.0,
+            Known::Coming | Known::Failed | Known::Hidden => 18.0,
         });
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(palette.space(0.3))
-            .child(self.button(allow, Spot::Approve, is_ready))
+        row.child(self.button(allow, Spot::Approve, is_ready).min_w_0())
             .child(self.button(deny, Spot::Deny, is_ready))
             .children(load)
             // It may come and go, but the height has to stay the same.
@@ -902,13 +1062,11 @@ impl RowView {
                     })
                     .pl(palette.space(0.4))
                     .flex_1()
+                    .when(choice.device.is_some(), |label| label.flex_basis(longest))
                     .min_w_0()
                     .truncate(),
             )
-            .children(choice.problem.as_ref().map(|problem| {
-                let text = format!("Your answer didn't get through: {problem}");
-                self.label(text, Class::Small).text_color(palette.danger)
-            }))
+            .children(problem)
     }
 
     fn note(&self, note: &Note) -> Div {
@@ -955,7 +1113,7 @@ impl RowView {
         let sign_in = Button::new("sign-in").label("Sign in").primary().small();
         let sign_in = self.button(sign_in, Spot::SignIn, true);
         let buttons = match failure.way {
-            Way::Over | Way::Prompt => Vec::new(),
+            Way::Over | Way::Prompt | Way::Elsewhere => Vec::new(),
             Way::Resume => vec![again],
             Way::SignIn => vec![sign_in, again],
         };
@@ -980,7 +1138,7 @@ impl RowView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(self.text_with(&failure.text, look))
+                    .child(self.text_with(&failure.text, 0, look))
                     .when(!buttons.is_empty(), |text| {
                         let row = div().flex().gap(palette.space(0.2)).pt(palette.space(0.4));
                         text.child(row.children(buttons))
@@ -1008,6 +1166,7 @@ impl RowView {
     fn working(&self, working: &Working) -> Div {
         let palette = self.palette();
         let text = match &working.activity {
+            _ if working.asks && working.is_view_only => "Waiting for an answer".to_owned(),
             _ if working.asks => "Waiting for your answer".to_owned(),
             _ if working.is_stopping => "Stopping…".to_owned(),
             Some(activity) => activity.clone(),
@@ -1042,45 +1201,61 @@ impl RowView {
 }
 
 impl Render for RowView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shared.texts.forget(self.row.key);
         let palette = self.palette();
-        let (space, content) = (self.space(), self.content());
+        let content = self.content(window, cx);
+        let space = match &*self.row.content {
+            // It has its space already.
+            Content::Block { .. } => px(0.0),
+            _ => self.space(),
+        };
         let row = div()
             .size_full()
             .flex()
             .flex_col()
-            .pl(palette.space(1.5) * f32::from(self.row.level));
-        if let Content::Block { .. } = &*self.row.content {
-            // It has its space already.
-            return row.child(content);
-        }
-        if !self.row.is_asked {
-            return row.pt(space).child(content);
-        }
-        // Rows of a question have a common frame, so the space between them is in there.
-        let is_first = matches!(&*self.row.content, Content::Question(_));
-        let is_last = matches!(&*self.row.content, Content::Choice(_));
-        let inside = palette.space(0.8);
+            .pl(palette.space(INDENT) * f32::from(self.row.level));
+        // Rows of a frame are together, so the space between them is in there.
+        let (is_first, is_last, color, below) = match self.row.frame {
+            Frame::None => return row.pt(space).child(content),
+            Frame::Question => (
+                matches!(&*self.row.content, Content::Question(_)),
+                matches!(&*self.row.content, Content::Choice(_)),
+                palette.warning.opacity(0.6),
+                px(self.shared.below_buttons()),
+            ),
+            Frame::Extension { is_last } => (
+                matches!(&*self.row.content, Content::Drawn(_)),
+                is_last,
+                palette.border,
+                palette.space(0.7),
+            ),
+        };
+        let above = match self.row.frame {
+            Frame::Extension { .. } => palette.space(0.35),
+            _ => palette.space(INSIDE),
+        };
         let row = row.relative().when(is_first, |row| row.pt(space));
         let frame = div()
             .w_full()
             .flex_grow_1()
             .flex()
             .flex_col()
-            .px(inside)
-            .pt(if is_first { inside } else { space })
-            .bg(palette.warning.opacity(0.07))
-            .border_color(palette.warning.opacity(0.6))
+            .px(palette.space(INSIDE))
+            .pt(if is_first { above } else { space })
+            .border_color(color)
             .border_x_1()
             .when(is_first, |row| row.border_t_1().rounded_t(palette.radius))
             .when(is_last, |row| {
-                row.border_b_1()
-                    .rounded_b(palette.radius)
-                    .pb(px(self.shared.below_buttons()))
-            })
-            .child(content);
-        row.child(frame).child(self.place())
+                row.border_b_1().rounded_b(palette.radius).pb(below)
+            });
+        match self.row.frame {
+            Frame::Question => {
+                let frame = frame.bg(palette.warning.opacity(0.07));
+                row.child(frame.child(content)).child(self.place())
+            }
+            _ => row.child(frame.child(content)),
+        }
     }
 }
 
@@ -1096,7 +1271,7 @@ fn filled(outside: Div, inside: Div) -> Div {
     outside.flex().flex_col().child(inside.flex_grow_1())
 }
 
-fn sized(look: &Look) -> Div {
+pub fn sized(look: &Look) -> Div {
     div()
         .font(look.font.clone())
         .text_size(look.size)
@@ -1116,9 +1291,8 @@ fn tool_icon(tool: Tool) -> Icon {
 /// How wide the columns of a table are. If there isn't enough space, those with much text get
 /// more of it, but each has at least enough for its longest word, if that's possible. `size` is
 /// the one of the font, or more if that's a wide one.
-fn widths(table: &Table, space: Pixels, size: Pixels, padding: Pixels) -> Vec<Pixels> {
-    let columns = table.columns.iter();
-    let sizes = columns.map(|column| {
+pub fn widths(columns: &[Column], space: Pixels, size: Pixels, padding: Pixels) -> Vec<Pixels> {
+    let sizes = columns.iter().map(|column| {
         // The widths are only estimates.
         let least = size * column.least * 1.08 + padding + px(2.0);
         let most = size * column.most * 1.08 + padding + px(2.0);

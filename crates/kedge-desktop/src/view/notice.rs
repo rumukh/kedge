@@ -1,11 +1,11 @@
 //! What the user has to know about a host, and what to do about it: there's no connection, nobody
 //! is signed in, it isn't ready yet, or it's about to change to another version of Kedge.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Div, FontWeight, Hsla, InteractiveElement as _,
-    ParentElement as _, SharedString, Styled as _, Window,
+    App, AppContext as _, ClipboardItem, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -13,16 +13,18 @@ use gpui_kit::{
     div,
 };
 use kedge_link::{
+    client::NOT_WELCOME,
     extension::SignIn,
     versions::{Decision, VersionChange},
 };
+use kedge_panels::Extensions;
 use uuid::Uuid;
 
-use super::{icon::Icon, look::Look as _};
-use crate::{host::Host, link::Connection};
-
-/// A host that was restarted is back within this time. Nobody has to know.
-pub const PATIENCE: Duration = Duration::from_secs(2);
+use super::{commands, files::open_address, icon::Icon, look::Look as _};
+use crate::{
+    host::{Host, PATIENCE},
+    link::Connection,
+};
 
 /// What's in the way of working with a host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub enum Notice {
         is_first: bool,
     },
     NoHost(String),
+    /// The user doesn't have this device in their list any more.
+    NotPaired,
     SignedOut(Option<String>),
     /// The user has to enter the code at this address.
     EnterCode {
@@ -50,15 +54,25 @@ pub enum Notice {
     },
     /// It's about this computer and not about a host. What the user writes could get lost.
     NotSaved(String),
+    /// The window shows nothing of extensions. The user wants that, or the app has crashed.
+    Safe {
+        extensions: Entity<Extensions>,
+        has_crashed: bool,
+    },
 }
 
 impl Notice {
     /// The most important one. It's about a moment, so ask again after [`PATIENCE`].
     pub fn of(host: &Host, now: Instant) -> Option<Self> {
+        if host.device.as_ref().is_some_and(|device| !device.is_paired) {
+            return Some(Self::NotPaired);
+        }
         let is_slow = now.saturating_duration_since(host.since) >= PATIENCE;
         match &host.connection {
             Connection::Starting => return is_slow.then_some(Self::Connecting { is_first: true }),
-            Connection::Lost => return is_slow.then_some(Self::Connecting { is_first: false }),
+            Connection::Lost { .. } => {
+                return is_slow.then_some(Self::Connecting { is_first: false });
+            }
             Connection::NoHost(problem) => return Some(Self::NoHost(problem.clone())),
             Connection::Connected { .. } => {}
         }
@@ -96,35 +110,39 @@ impl Notice {
         })
     }
 
-    fn text(&self) -> (&'static str, SharedString) {
-        match self {
-            Self::Connecting { is_first: true } => (
-                "Kedge is starting its host",
+    /// A title, and what else there's to say. If it's about another device, it says which one.
+    fn text(&self, host: &Host) -> (String, String) {
+        let on = host.on();
+        // Whoever only watches doesn't write anything.
+        let and_safe = match host.can_change() {
+            true => " What you write is safe.",
+            false => "",
+        };
+        let (title, text) = match (self, host.place()) {
+            (Self::Connecting { is_first: true }, None) => (
+                "Kedge is starting its host".into(),
                 "Agents work in there. The first start after an update can take a minute.".into(),
             ),
-            Self::Connecting { is_first: false } => (
-                "Connecting to the host again",
+            (Self::Connecting { is_first: false }, None) => (
+                "Connecting to the host again".into(),
                 "What you write is safe. It's sent as soon as the host is back.".into(),
             ),
-            Self::NoHost(problem) => (
-                "Kedge can't reach its host",
-                format!("{problem} Kedge goes on trying. What you write is safe.").into(),
+            (Self::Connecting { .. }, Some(place)) => (
+                format!("Connecting to {place}"),
+                format!("Until then, you see what was there the last time.{and_safe}"),
             ),
-            Self::SignedOut(None) => (
-                "You aren't signed in",
-                "Kedge uses the models of your GitHub Copilot subscription.".into(),
+            (Self::NoHost(problem), None) => (
+                "Kedge can't reach its host".into(),
+                format!("{problem} Kedge goes on trying. What you write is safe."),
             ),
-            Self::SignedOut(Some(problem)) => ("You aren't signed in", problem.clone().into()),
-            Self::EnterCode { address, .. } => (
-                "Enter this code to sign in",
-                format!("Do it at {address}, on this device or any other one.").into(),
+            (Self::NoHost(problem), Some(place)) if problem == NOT_WELCOME => {
+                (format!("{place} doesn't let you in"), problem.clone())
+            }
+            (Self::NoHost(problem), Some(place)) => (
+                format!("{place} isn't there"),
+                format!("{problem} Kedge goes on trying.{and_safe}"),
             ),
-            Self::NoKeyring => (
-                "This computer has nowhere safe for your sign-in",
-                "Kedge can save it in a file that only you can read, but as plain text.".into(),
-            ),
-            Self::Preparing(what) => ("Almost ready", what.clone().into()),
-            Self::Changing { commands, .. } => {
+            (Self::Changing { commands, .. }, _) => {
                 let running = match &commands[..] {
                     [] => "The agents finish what they're doing.".to_owned(),
                     [only] => format!("Still running: {only}."),
@@ -133,39 +151,90 @@ impl Notice {
                     }
                 };
                 (
-                    "Kedge wants to change to another version of itself",
-                    format!("{running} Agents start nothing new before that, and go on after it.")
-                        .into(),
+                    format!("Kedge{on} wants to change to another version of itself"),
+                    format!("{running} Agents start nothing new before that, and go on after it."),
                 )
             }
-            Self::NotSaved(problem) => (
-                "Kedge can't save what you write",
-                format!("{problem} Your drafts are safe only as long as Kedge is open. It goes on trying.")
+            (Self::NotPaired, _) => (
+                "This session is on another device".into(),
+                "It isn't paired with this one any more. What you've written here is still there."
                     .into(),
             ),
-        }
+            (Self::SignedOut(problem), _) => (
+                format!("You aren't signed in{on}"),
+                problem.clone().unwrap_or_else(|| {
+                    "Kedge uses the models of your GitHub Copilot subscription.".into()
+                }),
+            ),
+            (Self::EnterCode { address, .. }, _) => (
+                format!("Enter this code to sign in{on}"),
+                format!("Do it at {address}, on this device or any other one."),
+            ),
+            (Self::NoKeyring, place) => (
+                format!(
+                    "{} has nowhere safe for your sign-in",
+                    place.unwrap_or("This computer")
+                ),
+                "Kedge can save it in a file that only you can read, but as plain text.".into(),
+            ),
+            (Self::Preparing(what), None) => ("Almost ready".into(), what.clone()),
+            (Self::Preparing(what), Some(place)) => {
+                (format!("{place} is almost ready"), what.clone())
+            }
+            (
+                Self::Safe {
+                    has_crashed: false, ..
+                },
+                _,
+            ) => (
+                "Safe mode is on".into(),
+                "This window shows nothing of extensions.".into(),
+            ),
+            (Self::Safe { .. }, _) => (
+                "This window shows nothing of extensions".into(),
+                "Kedge has ended several times without a reason, and one of them may be it.".into(),
+            ),
+            (Self::NotSaved(problem), _) => (
+                "Kedge can't save what you write".into(),
+                format!(
+                    "{problem} Your drafts are safe only as long as Kedge is open. It goes on \
+                     trying."
+                ),
+            ),
+        };
+        (title, text)
     }
 
-    fn color(&self, cx: &App) -> Hsla {
+    fn color(&self, host: &Host, cx: &App) -> Hsla {
         match self {
+            // That's nothing unusual for another device.
+            Self::NoHost(_) if host.device.is_some() => cx.theme().warning,
             Self::NoHost(_) | Self::NotSaved(_) => cx.theme().danger,
             Self::SignedOut(_)
             | Self::EnterCode { .. }
             | Self::NoKeyring
+            | Self::NotPaired
             | Self::Changing { asks: true, .. } => cx.theme().warning,
             Self::Connecting { .. } | Self::Preparing(_) | Self::Changing { .. } => {
                 cx.theme().muted_foreground
             }
+            Self::Safe { has_crashed, .. } => match has_crashed {
+                true => cx.theme().warning,
+                false => cx.theme().muted_foreground,
+            },
         }
     }
 
     /// A bar over the whole width.
-    pub fn show(&self, host: &Host, cx: &App) -> Div {
-        let (title, text) = self.text();
+    pub fn show(&self, host: &Host, cx: &App) -> impl IntoElement + use<> {
+        let (title, text) = self.text(host);
         let theme = cx.theme();
         let icon = match self {
             Self::Connecting { .. } | Self::Preparing(_) | Self::Changing { .. } => Icon::Clock,
+            Self::NoHost(_) if host.device.is_some() => Icon::Device,
+            Self::NotPaired => Icon::Device,
             Self::NoHost(_) | Self::NotSaved(_) => Icon::Warning,
+            Self::Safe { .. } => Icon::Shield,
             _ => Icon::Person,
         };
         let code = match self {
@@ -185,23 +254,28 @@ impl Notice {
             ),
             _ => None,
         };
+        // There can be one for this computer and one for another device.
         div()
+            .id(SharedString::from(host.id.name().to_owned()))
             .w_full()
             .flex_none()
             .px(cx.space(1.1))
             .py(cx.space(0.65))
             .flex()
+            // In a narrow window, the buttons go below the text.
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap(cx.space(0.8))
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.muted)
             .debug_selector(|| "notice".into())
-            .child(icon.show(cx.space(1.3), self.color(cx)))
+            .child(icon.show(cx.space(1.3), self.color(host, cx)))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(cx.space(14.0))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
@@ -215,6 +289,15 @@ impl Notice {
     }
 
     fn buttons(&self, host: &Host) -> Vec<Button> {
+        let is_over = matches!(self, Self::NoHost(problem) if problem == NOT_WELCOME);
+        if is_over || *self == Self::NotPaired {
+            // Only a new code helps, and that's entered there.
+            let devices = Button::new("devices").small().outline().label("Devices…");
+            return vec![devices.on_click(commands::run(commands::ShowDevices))];
+        }
+        if !host.can_change() {
+            return Vec::new();
+        }
         let link = host.link.clone();
         let sign_in = |plain_text: Option<bool>| {
             let link = link.clone();
@@ -238,11 +321,6 @@ impl Notice {
         };
         let button = |id: &'static str, label: &'static str| Button::new(id).small().label(label);
         match self {
-            Self::NoHost(_) => vec![
-                button("try", "Try again")
-                    .outline()
-                    .on_click(move |_, _, _| link.try_again()),
-            ],
             Self::SignedOut(_) => vec![
                 button("sign-in", "Sign in with GitHub")
                     .primary()
@@ -263,7 +341,7 @@ impl Notice {
                         .primary()
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                            cx.open_url(&address);
+                            open_address(&address, cx);
                         }),
                 ]
             }
@@ -299,17 +377,37 @@ impl Notice {
                 let wait = asks.then_some(wait);
                 [not_now].into_iter().chain(stop).chain(wait).collect()
             }
-            Self::Connecting { .. } | Self::Preparing(_) | Self::NotSaved(_) => Vec::new(),
+            Self::Safe { extensions, .. } => {
+                let extensions = extensions.clone();
+                vec![
+                    button("show-extensions", "Show them again")
+                        .outline()
+                        .on_click(move |_, _, cx| {
+                            extensions.update(cx, |extensions, cx| extensions.set_safe(false, cx));
+                        }),
+                ]
+            }
+            // Everything else gets better by itself.
+            Self::Connecting { .. }
+            | Self::NoHost(_)
+            | Self::NotPaired
+            | Self::Preparing(_)
+            | Self::NotSaved(_) => Vec::new(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use jiff::Timestamp;
+    use kedge_link::devices::Rights;
     use serde_json::json;
 
     use super::*;
     use crate::{
+        host::Device,
         key::HostId,
         link::{Link, Update},
     };
@@ -335,7 +433,9 @@ mod tests {
             restarted: false,
         }));
         assert_eq!(after(&host, 3), None);
-        host.take(Update::Connection(Connection::Lost));
+        host.take(Update::Connection(Connection::Lost {
+            since: Timestamp::now(),
+        }));
         assert_eq!(after(&host, 1), None);
         assert_eq!(
             after(&host, 3),
@@ -348,18 +448,66 @@ mod tests {
     }
 
     #[test]
+    fn whatever_is_about_another_device_says_so() {
+        let device = Device {
+            name: "server".into(),
+            rights: Rights::Full,
+            seen: None,
+            is_paired: true,
+            address: None,
+        };
+        let there = HostId::nobody();
+        let mut host = Host::there(there, Link::to_nowhere(), device.clone());
+        let title = |host: &Host| after(host, 3).map(|notice| notice.text(host).0);
+        assert_eq!(title(&host).unwrap(), "Connecting to server");
+        host.take(Update::Connection(Connection::NoHost("It's off.".into())));
+        assert_eq!(title(&host).unwrap(), "server isn't there");
+        host.take(Update::Connection(Connection::NoHost(NOT_WELCOME.into())));
+        assert_eq!(title(&host).unwrap(), "server doesn't let you in");
+        assert_eq!(after(&host, 3).unwrap().buttons(&host).len(), 1);
+        host.take(Update::Connection(Connection::Connected {
+            restarted: false,
+        }));
+        assert_eq!(title(&host), None);
+        tell(
+            &mut host,
+            json!({ "state": "signedOut", "problem": null }),
+            None,
+        );
+        assert_eq!(title(&host).unwrap(), "You aren't signed in on server");
+        assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 1);
+        host.take(changing(json!({ "commands": [], "asks": true })));
+        let expected = "Kedge on server wants to change to another version of itself";
+        assert_eq!(title(&host).unwrap(), expected);
+        assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 2);
+        host.device.as_mut().unwrap().rights = Rights::ViewOnly;
+        assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 0);
+        host.set_device(Device {
+            is_paired: false,
+            ..device
+        });
+        assert_eq!(after(&host, 0), Some(Notice::NotPaired));
+        assert_eq!(after(&host, 0).unwrap().buttons(&host).len(), 1);
+    }
+
+    /// Another version is there, or it's still being checked.
+    fn changing(waiting: serde_json::Value) -> Update {
+        let about = json!({
+            "instance": Uuid::nil(), "version": "1", "process": 1, "trustedFolders": [],
+            "signIn": { "state": "signedIn", "account": "me", "through": null },
+            "change": { "id": Uuid::nil(), "to": "next", "waiting": waiting },
+        });
+        Update::About(serde_json::from_value(about).unwrap())
+    }
+
+    #[test]
     fn another_version_only_disturbs_if_it_takes_long() {
         let mut host = Host::new(HostId::here(), Link::to_nowhere());
         host.take(Update::Connection(Connection::Connected {
             restarted: false,
         }));
         let mut tell = |waiting: serde_json::Value| {
-            let about = json!({
-                "instance": Uuid::nil(), "version": "1", "process": 1, "trustedFolders": [],
-                "signIn": { "state": "signedIn", "account": "me", "through": null },
-                "change": { "id": Uuid::nil(), "to": "next", "waiting": waiting },
-            });
-            host.take(Update::About(serde_json::from_value(about).unwrap()));
+            host.take(changing(waiting));
             [0, 3].map(|seconds| after(&host, seconds))
         };
         // It's still being checked.

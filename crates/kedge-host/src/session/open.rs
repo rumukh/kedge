@@ -149,6 +149,7 @@ pub type Asked = (StateAction, ActionOrigin);
 struct Gauges {
     context: Option<Context>,
     cost: Option<Cost>,
+    cost_of_keeping: Option<Cost>,
     is_old: bool,
 }
 
@@ -299,6 +300,7 @@ impl Open {
         let start = Instant::now();
         self.agent
             .consults(self.host.extensions.all.may_have_news());
+        self.agent.keeps_cache(self.keeps_cache());
         let output = self.agent.handle(now(), input);
         let took = start.elapsed();
         if took > SLOW_STEP {
@@ -307,9 +309,20 @@ impl Open {
         self.start(output)
     }
 
+    /// Whether the user may come back to this conversation soon.
+    fn keeps_cache(&self) -> bool {
+        let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
+        self.host.settings.keep_cache && !is_archived && !self.marks.chat_archived
+    }
+
     /// The same for something that nobody waits for.
     pub fn report(&mut self, input: Input) {
         match &input {
+            Input::Refreshed { request, .. } => {
+                self.asks.remove(request);
+                // Clients see what it has cost, and nothing else.
+                self.gauges.is_old = true;
+            }
             Input::ReplyFailed { request, .. } => drop(self.asks.remove(request)),
             Input::Reply {
                 request,
@@ -428,6 +441,11 @@ impl Open {
                 (self.host.warm_up)();
                 self.sign_in = self.host.sign_in_number();
                 let asking = work::ask(&self.host, id, request, cancel, reports);
+                self.asks.insert(id, asking);
+            }
+            Action::Refresh { id, request, until } => {
+                let left = until.since(now());
+                let asking = work::refresh(&self.host, id, request, left, reports);
                 self.asks.insert(id, asking);
             }
             Action::Abort { id } => {
@@ -594,7 +612,10 @@ impl Open {
     /// Whether nothing would be lost or late if the session was closed.
     pub fn is_idle(&self) -> bool {
         let is_saved = self.unsaved.is_none() && self.marks_due.is_none();
-        is_saved && self.is_at_rest() && !self.agent.agent().is_unfinished()
+        let is_done = self.is_at_rest() && !self.agent.agent().is_unfinished();
+        // The agent may still want to keep the conversation in the server's cache.
+        let has_plans = self.wake.is_some() || !self.asks.is_empty();
+        is_saved && is_done && !has_plans
     }
 
     pub fn is_watched(&self) -> bool {
@@ -1227,7 +1248,11 @@ impl Open {
             .read(self.id)
             .and_then(|reader| reader.cost())
         {
-            Ok(cost) => self.gauges.cost = cost.map(show::cost),
+            Ok(spent) => {
+                self.gauges.cost = spent.map(|spent| show::cost(spent.all));
+                let kept = spent.and_then(|spent| spent.kept);
+                self.gauges.cost_of_keeping = kept.map(show::cost);
+            }
             Err(error) => {
                 tracing::warn!(session = %self.id, %error, "couldn't find out what a session costs");
             }
@@ -1245,15 +1270,23 @@ impl Open {
             import.problem = problem.or(import.problem);
             import
         });
+        let model = self.current_model();
+        // If the server has forgotten the conversation, another level costs nothing on top.
+        let is_cached = self.agent.agent().is_cached(now());
+        let context = self.gauges.context.filter(|_| is_cached);
+        let known = &self.host.remembered;
+        let of_new_level = context.and_then(|it| known.cost_of_new_effort(&model.model, it.used));
         extension::to_meta(&SessionExtra {
             trusted: Some(self.is_trusted()),
-            model: Some(models::selection(&self.current_model())),
+            model: Some(models::selection(&model)),
             damaged: None,
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
             import,
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
+            cost_of_keeping: self.gauges.cost_of_keeping.clone(),
+            cost_of_new_level: of_new_level.map(show::cost),
         })
     }
 
@@ -1443,13 +1476,49 @@ fn automatic_title(message: &UserMessage) -> Option<String> {
         message::Part::Text(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
         message::Part::Image { .. } => None,
     });
-    let line = lines.next()?;
+    let line = for_people(lines.next()?);
     let Some((end, _)) = line.char_indices().nth(LONGEST_AUTOMATIC_TITLE) else {
-        return Some(line.to_owned());
+        return Some(line);
     };
     let start = &line[..end];
     let words = start.rsplit_once(' ').map_or(start, |(words, _)| words);
     Some(format!("{}…", words.trim_end()))
+}
+
+/// If the user adds a file or mentions another session, the agent gets the whole path or the ID.
+/// For people, the name says more.
+fn for_people(line: &str) -> String {
+    let mut parts = line.split(" (Kedge session ");
+    let mut line = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        line.push_str(part.split_once(')').map_or("", |(_, rest)| rest));
+    }
+    let parts: Vec<&str> = line.split('`').collect();
+    let last = parts.len() - 1;
+    let mut short = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        // Every second one is code, but only if there's a mark after it, too.
+        match name_of(part).filter(|_| index % 2 == 1 && index < last) {
+            Some(name) => short.push_str(name),
+            None if index % 2 == 1 && index < last => short.push_str(&format!("`{part}`")),
+            None if index % 2 == 1 => short.push_str(&format!("`{part}")),
+            None => short.push_str(part),
+        }
+    }
+    short
+}
+
+/// The name at the end of a whole path. `None` if it's something else.
+fn name_of(path: &str) -> Option<&str> {
+    let is_separator = |it: char| it == '/' || it == '\\';
+    let has_drive =
+        matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    // With only one slash, it's more likely a command, such as `/review`.
+    let is_whole =
+        has_drive || path.starts_with(is_separator) && path.matches(is_separator).count() > 1;
+    path.rsplit(is_separator)
+        .find(|it| !it.is_empty())
+        .filter(|_| is_whole)
 }
 
 #[cfg(test)]
@@ -1475,5 +1544,27 @@ mod tests {
         assert!(long.ends_with("wörter…"), "{long}");
         assert!(long.chars().count() <= LONGEST_AUTOMATIC_TITLE + 1);
         assert_eq!(title(&"x".repeat(100)).unwrap().chars().count(), 61);
+    }
+
+    #[test]
+    fn a_title_has_names_and_not_paths() {
+        for (line, title) in [
+            (r"`D:\a\b c\note.txt` Look at it", "note.txt Look at it"),
+            (
+                "Compare `/srv/a/x.rs` and `/srv/b/y.rs`",
+                "Compare x.rs and y.rs",
+            ),
+            (r"What's in `\\server\share\`?", "What's in share?"),
+            ("Rename `Place` to `Spot`", "Rename `Place` to `Spot`"),
+            ("Try `/review` or `cd /`", "Try `/review` or `cd /`"),
+            ("One ` alone, /srv/a/b", "One ` alone, /srv/a/b"),
+            (
+                "Go on with \"Fix it\" (Kedge session 0198c2de-7a10) here",
+                "Go on with \"Fix it\" here",
+            ),
+            ("Broken (Kedge session 0198", "Broken"),
+        ] {
+            assert_eq!(for_people(line), title);
+        }
     }
 }

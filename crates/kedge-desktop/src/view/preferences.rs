@@ -1,10 +1,8 @@
 //! The page with the settings. There are only a few, see [`Settings`]. The rest is about the host:
 //! the folders that the user trusts, and the account.
 
-use std::path::{Path, PathBuf};
-
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
+    Action as _, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
@@ -14,31 +12,36 @@ use gpui_kit::{
     div,
 };
 use kedge_link::{client::Failure, extension::SignIn};
+use kedge_panels::{Extensions, manage};
 use kedge_supervisor::by_hand::{self, Listed};
+use kedge_transcript::safe;
 
 use super::{
     change_settings,
+    commands::ShowDevices,
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
     next::Here,
 };
 use crate::{
-    host::News,
-    settings::{Appearance, Settings, TextSize},
+    folder::Folder,
+    host::{Host, News},
+    key::HostId,
+    settings::{Appearance, ChosenTheme, Settings, TextSize},
     update::{Latest, Updater},
     words,
 };
 
 pub struct Preferences {
     hosts: Entity<Hosts>,
-    home: Option<PathBuf>,
+    extensions: Entity<Extensions>,
     /// The versions on this computer: the one that counts, and the ones before it.
     versions: Vec<Listed>,
     update: Update,
     /// Something that the user wanted here didn't work.
     problem: Option<SharedString>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// What this page knows about the latest release. It only looks if the user wants that, because
@@ -55,12 +58,17 @@ enum Update {
 }
 
 impl Preferences {
-    pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
+    pub fn open(
+        hosts: &Entity<Hosts>,
+        extensions: &Entity<Extensions>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let page = cx.new(|cx| {
             Self::list_versions(cx);
             Self {
                 hosts: hosts.clone(),
-                home: std::env::home_dir(),
+                extensions: extensions.clone(),
                 versions: Vec::new(),
                 update: Update::Unknown,
                 problem: None,
@@ -72,6 +80,7 @@ impl Preferences {
                         }
                     }),
                     cx.observe_global::<Settings>(|_, cx| cx.notify()),
+                    cx.observe(extensions, |_, _, cx| cx.notify()),
                 ],
             }
         });
@@ -136,7 +145,7 @@ fn choice<T: Copy + PartialEq + 'static>(
 }
 
 fn row(
-    title: &'static str,
+    title: impl Into<SharedString>,
     about: Option<SharedString>,
     control: impl IntoElement,
     cx: &App,
@@ -160,7 +169,7 @@ fn row(
                 .flex()
                 .flex_col()
                 .gap(cx.space(0.15))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title.into()))
                 .children(about),
         )
         .child(div().flex_none().child(control))
@@ -231,7 +240,8 @@ impl Preferences {
 
     /// The way to the latest release, in words and as a button.
     fn latest(&self, cx: &mut Context<Self>) -> (Option<String>, Option<Button>) {
-        if cx.try_global::<Here>().is_none() {
+        // For other systems, releases don't have the app.
+        if cx.try_global::<Here>().is_none() || !cfg!(windows) {
             return (None, None);
         }
         let button = |label: String| Button::new("update").label(label).outline().small();
@@ -320,12 +330,66 @@ impl Preferences {
         row("Kedge", Some(text.into()), buttons, cx)
     }
 
-    fn trusted_folder(&self, index: usize, folder: &str, cx: &mut Context<Self>) -> Div {
-        let path = PathBuf::from(folder);
-        let shown = words::path(&path, self.home.as_deref());
+    /// Extensions can have other colours, for a light window or for a dark one. If there are none,
+    /// there's nothing to choose.
+    fn themes(&self, is_dark: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let settings = cx.global::<Settings>();
+        let themes = self.extensions.read(cx).themes();
+        let themes = themes.filter(|(_, theme)| theme.dark == is_dark);
+        let themes = themes.map(|(extension, theme)| {
+            let is_on = settings.has_theme(extension, theme);
+            let chosen = ChosenTheme {
+                extension: extension.to_owned(),
+                theme: theme.clone(),
+                is_off: false,
+            };
+            (safe::line(&theme.title), is_on, Some(chosen))
+        });
+        let mut themes: Vec<_> = themes.collect();
+        if themes.is_empty() {
+            return None;
+        }
+        let is_own = themes.iter().all(|(_, is_on, _)| !is_on);
+        themes.insert(0, ("Kedge".to_owned(), is_own, None));
+        let (title, id) = match is_dark {
+            true => ("Dark colours", "dark-theme"),
+            false => ("Light colours", "light-theme"),
+        };
+        let buttons = themes.into_iter().enumerate();
+        let buttons = buttons.map(|(index, (name, is_on, chosen))| {
+            Button::new((id, index))
+                .label(name)
+                .outline()
+                .small()
+                .selected(is_on)
+                .on_click(move |_, _, cx| {
+                    change_settings(cx, |settings| {
+                        settings.theme_mut(is_dark).clone_from(&chosen);
+                    });
+                })
+        });
+        let buttons = div()
+            .max_w(cx.space(26.0))
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap(cx.space(0.4))
+            .children(buttons);
+        Some(row(title, None, buttons, cx))
+    }
+
+    fn trusted_folder(
+        &self,
+        index: usize,
+        id: &HostId,
+        folder: Folder,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let shown = self.hosts.read(cx).get(id).paths.show(&folder);
+        let id = id.clone();
         let forget = cx.listener(move |this, _, _, cx| {
-            let link = this.hosts.read(cx).here().link.clone();
-            let folder = path.clone();
+            let link = this.hosts.read(cx).get(&id).link.clone();
+            let folder = folder.clone();
             this.try_to(async move { link.trust(&folder, false).await }, cx);
         });
         div()
@@ -347,27 +411,61 @@ impl Preferences {
             )
     }
 
-    fn trusted_folders(&self, cx: &mut Context<Self>) -> Div {
-        let about = self.hosts.read(cx).here().about.as_ref();
-        let mut folders = about.map_or_else(Vec::new, |about| about.trusted_folders.clone());
-        folders.sort_by_key(|folder| Path::new(folder).to_string_lossy().to_lowercase());
-        let text = match folders.is_empty() {
-            true => "None yet. Kedge asks when you start a session in a new folder.",
-            false => {
-                "Agents work in these, and in everything below them, without asking. They only ask \
-                 before they do something that can't be undone."
-            }
-        };
-        let rows: Vec<Div> = folders
-            .iter()
-            .enumerate()
-            .map(|(index, folder)| self.trusted_folder(index, folder, cx))
+    /// Those of this computer, and those of other devices if there are any.
+    fn trusted_folders(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let hosts = self.hosts.read(cx).places();
+        let hosts: Vec<_> = hosts
+            .map(|host| {
+                let about = host.about.as_ref();
+                let folders = about.map_or_else(Vec::new, |about| about.trusted_folders.clone());
+                (host.id.clone(), host.on(), folders)
+            })
+            .filter(|(id, _, folders)| id.is_here() || !folders.is_empty())
             .collect();
-        row("Folders you trust", Some(text.into()), div(), cx)
-            .flex_col()
-            .items_start()
-            .gap(cx.space(0.4))
-            .children(rows)
+        let mut indices = 0..;
+        let lists = hosts.into_iter().map(|(id, on, mut folders)| {
+            folders.sort_by_key(|folder| folder.to_lowercase());
+            let text = match (id.is_here(), folders.is_empty()) {
+                (false, _) => None,
+                (_, true) => Some("None yet. Kedge asks when you start a session in a new folder."),
+                (_, false) => Some(
+                    "Agents work in these, and in everything below them, without asking. They only \
+                     ask before they do something that can't be undone.",
+                ),
+            };
+            let rows: Vec<Div> = folders
+                .into_iter()
+                .zip(&mut indices)
+                .map(|(folder, index)| self.trusted_folder(index, &id, Folder::new(folder), cx))
+                .collect();
+            let title = format!("Folders you trust{on}");
+            row(title, text.map(Into::into), div(), cx)
+                .flex_col()
+                .items_start()
+                .gap(cx.space(0.4))
+                .children(rows)
+        });
+        lists.collect()
+    }
+
+    fn extensions(&self, cx: &mut Context<Self>) -> Div {
+        let extensions = self.extensions.read(cx);
+        let count = extensions.all().len();
+        let text = match count {
+            0 => "Agents can write some for you, for example with a panel or other colours.".into(),
+            1 => "There's one.".to_owned(),
+            count => format!("There are {count}."),
+        };
+        let extensions = self.extensions.clone();
+        let show = Button::new("show-extensions")
+            .label("Show them")
+            .outline()
+            .small()
+            .on_click(move |_, window, cx| {
+                window.close_dialog(cx);
+                manage::open(&extensions, None, window, cx);
+            });
+        row("Extensions", Some(text.into()), show, cx)
     }
 
     fn account(&self, cx: &mut Context<Self>) -> Div {
@@ -429,6 +527,27 @@ impl Preferences {
         )
     }
 
+    fn devices(&self, cx: &mut Context<Self>) -> Div {
+        let hosts = self.hosts.read(cx).iter();
+        let names: Vec<&str> = hosts.filter_map(Host::place).collect();
+        let text = match names.is_empty() {
+            true => {
+                "Work with the sessions on your other devices from here, or with these from there."
+                    .to_owned()
+            }
+            false => format!("From here, you work with {}.", names.join(", ")),
+        };
+        let open = Button::new("devices")
+            .label("Devices…")
+            .outline()
+            .small()
+            .on_click(|_, window, cx| {
+                window.close_dialog(cx);
+                window.dispatch_action(ShowDevices.boxed_clone(), cx);
+            });
+        row("Other devices", Some(text.into()), open, cx)
+    }
+
     fn host(&self, cx: &mut Context<Self>) -> Div {
         let link = self.hosts.read(cx).here().link.clone();
         let text = "Agents work in a program of its own, so they go on without this window. If \
@@ -488,12 +607,22 @@ impl Render for Preferences {
             .flex_col()
             .text_size(cx.theme().font_size)
             .child(row("Colours", None, appearance, cx))
+            .children(
+                [false, true]
+                    .map(|is_dark| self.themes(is_dark, cx))
+                    .into_iter()
+                    .flatten(),
+            )
             .child(row("Text", Some("Ctrl+= and Ctrl+-".into()), text, cx))
             .child(row("Enter", Some(about_enter.into()), enter, cx))
             .child(line())
-            .child(self.trusted_folders(cx))
+            .children(self.trusted_folders(cx))
+            .child(line())
+            .child(self.extensions(cx))
             .child(line())
             .child(self.account(cx))
+            .child(line())
+            .child(self.devices(cx))
             .child(line())
             .child(self.version(cx))
             .child(self.host(cx))

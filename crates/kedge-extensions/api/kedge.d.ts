@@ -7,11 +7,12 @@
 declare module "kedge" {
   export function extension<
     SessionState extends object = {},
+    ProjectState extends object = {},
     SharedState extends object = {},
     const Tools extends Record<string, unknown> = {},
-  >(definition: Definition<SessionState, SharedState, Tools>): Extension;
+  >(definition: Definition<SessionState, ProjectState, SharedState, Tools>): Extension;
 
-  export interface Definition<SessionState, SharedState, Tools> {
+  export interface Definition<SessionState, ProjectState, SharedState, Tools> {
     /** Lower-case letters, digits and dashes. With another name, it's another extension. */
     name: string;
     /** For the user, in one sentence. */
@@ -26,28 +27,38 @@ declare module "kedge" {
      * JSON can.
      */
     sessionState?: SessionState & Plain<SessionState>;
-    /** The same, but one for all sessions together. */
+    /**
+     * The same for each project: all sessions in the same Git repository or folder have it together,
+     * also later ones. Whatever the user would miss in the next session belongs here, such as todos,
+     * notes and results.
+     */
+    projectState?: ProjectState & Plain<ProjectState>;
+    /** The same, but one for all sessions everywhere, such as settings. */
     sharedState?: SharedState & Plain<SharedState>;
     /**
      * Makes what an older version has saved fit this one, for example by giving old items a new
-     * field. Runs whenever there's such a state, before the new fields get their values.
+     * field. Runs with each new version, before the new fields get their values, so look first
+     * whether there's something to do. Each state comes alone, so nothing can go from one to another.
      */
-    migrate?: (saved: { sessionState?: any; sharedState?: any }) => void;
+    migrate?: (saved: { sessionState?: any; projectState?: any; sharedState?: any }) => void;
 
     /** What it needs beyond that. */
     needs?: Needs;
 
     /** For agents. They call them `extension.tool`, for example `todo.add`. */
-    tools?: { [Name in keyof Tools]: Tool<Tools[Name], Context<SessionState, SharedState>> };
+    tools?: {
+      [Name in keyof Tools]: Tool<Tools[Name], Context<SessionState, ProjectState, SharedState>>;
+    };
     /** For the user, who runs them as `/extension.command` or with a key. */
-    commands?: Record<string, Command<Context<SessionState, SharedState>>>;
+    commands?: Record<string, Command<Context<SessionState, ProjectState, SharedState>>>;
     /** Shown next to a session. */
-    panels?: Record<string, Panel<Context<SessionState, SharedState>>>;
+    panels?: Record<string, Panel<Context<SessionState, ProjectState, SharedState>>>;
     /** Follow what agents do. */
-    hooks?: Hooks<Context<SessionState, SharedState>>;
+    hooks?: Hooks<Context<SessionState, ProjectState, SharedState>>;
     /**
-     * Draw code blocks in replies. The name is the language, such as `csv`. If one returns nothing,
-     * the block stays as it is.
+     * Draw code blocks in replies, for example as a chart. The name is the language in lower case,
+     * such as `csv`. If one returns nothing, the block stays as it is. Only links in there can be
+     * clicked, and the user can always look at the code, too.
      */
     renderers?: Record<string, (code: string) => Node | undefined>;
     themes?: Record<string, Theme>;
@@ -56,12 +67,16 @@ declare module "kedge" {
      * Kedge runs them before a version goes live. Each gets its own copy of the extension, with
      * fresh state and without the rest of the world: `fake` says what's there.
      */
-    tests?: Record<string, (test: Test<SessionState, SharedState, Tools>) => void | Promise<void>>;
+    tests?: Record<
+      string,
+      (test: Test<SessionState, ProjectState, SharedState, Tools>) => void | Promise<void>
+    >;
   }
 
-  export interface Context<SessionState, SharedState> {
-    /** Of this session. */
+  export interface Context<SessionState, ProjectState, SharedState> {
+    /** Of this session, and of its project. */
     sessionState: SessionState;
+    projectState: ProjectState;
     sharedState: SharedState;
     session: Session;
   }
@@ -118,6 +133,8 @@ declare module "kedge" {
      * say reaches the agents there.
      */
     conversation?: string;
+    /** For `costs`. */
+    costs?: string;
   }
 
   /**
@@ -125,6 +142,23 @@ declare module "kedge" {
    * puts in the real one when the request leaves. The extension never gets to see it.
    */
   export function secret(name: string): string;
+
+  /**
+   * What the user's agents have cost, in all sessions of the last `days`, 366 at most. One entry for
+   * each prompt that is done, the newest first. If there are more than 10,000, the oldest are missing.
+   */
+  export function costs(options: { days: number }): Promise<Cost[]>;
+  export interface Cost {
+    /** When the agent began, as in `new Date(time)`. */
+    time: number;
+    model: string;
+    /** AI credits of GitHub Copilot. */
+    credits: number;
+    /** The folder of the project. */
+    project: string;
+    /** The ID of the session. */
+    session: string;
+  }
 
   // --- Tools
 
@@ -144,7 +178,11 @@ declare module "kedge" {
     run(args: Arguments<P>, context: Context & Progress): Result | Promise<Result>;
   }
 
-  /** `view` is what the user sees of it, also later. Nothing in there can be clicked. */
+  /**
+   * `view` is what the user sees of it, also later, for example a chart. Only links in there can be
+   * clicked, and a list has its first 100 rows. If the agent calls the tool again in the same turn,
+   * only the newest `view` is open. The agent just gets the text.
+   */
   export type Result = string | { text: string; view?: Node };
 
   export interface Progress {
@@ -223,6 +261,11 @@ declare module "kedge" {
   export interface Panel<Context> {
     title: string;
     /**
+     * Shows the panel and goes there, and hides it the next time. Write it as for a command. The
+     * user can also open it without one.
+     */
+    key?: string;
+    /**
      * Says what the user sees. It runs again after every change of the state, so it only looks at
      * the state and never changes it. Handlers in it, such as `onClick`, do that.
      */
@@ -260,8 +303,12 @@ declare module "kedge" {
   export function code(value: string, options?: { language?: string }): Node;
   /** What has changed from one text to the other. */
   export function diff(before: string, after: string, options?: { path?: string }): Node;
-  /** Opens in the browser. The user also sees the address if the label doesn't say it. */
+  /**
+   * Opens in the browser. The mouse shows where it leads. If the label looks like another address,
+   * the real one is next to it.
+   */
   export function link(label: string, url: string): Node;
+  /** A GIF doesn't move. */
   export function image(options: {
     /** In Base64. */
     data: string;
@@ -295,7 +342,7 @@ declare module "kedge" {
     id: string;
     label: string;
     value: Choice;
-    /** Or an object with a label for each. */
+    /** 200 at most. Or an object with a label for each. */
     choices: readonly Choice[] | Readonly<Record<Choice, string>>;
     disabled?: boolean;
     onChange: (value: Choice) => void | Promise<void>;
@@ -304,12 +351,20 @@ declare module "kedge" {
   export function input(options: {
     id: string;
     label: string;
+    /**
+     * What's in there. If you don't listen with `onChange`, it's there again after Enter, so an
+     * empty one makes the field empty. Without a value, the text stays and is selected.
+     */
     value?: string;
     placeholder?: string;
     multiline?: boolean;
     disabled?: boolean;
+    /** Keep the text in a state here, and it's still there when the user starts the app again. */
     onChange?: (value: string) => void | Promise<void>;
-    /** The user has pressed Enter. */
+    /**
+     * The user has pressed Enter, or Ctrl+Enter if it's `multiline`. If `onChange` doesn't know the
+     * text yet, that runs first.
+     */
     onSubmit?: (value: string) => void | Promise<void>;
   }): Node;
 
@@ -334,7 +389,7 @@ declare module "kedge" {
     onSelect?: (item: Item) => void | Promise<void>;
   }): Node;
 
-  /** For everything else, such as charts. */
+  /** For everything else, such as charts. Nothing in there can be clicked. */
   export function drawing(options: {
     /** In pixels. It gets smaller if there's less space. */
     width: number;
@@ -343,15 +398,19 @@ declare module "kedge" {
     label: string;
     shapes: readonly Shape[];
   }): Node;
+  /** Without a colour, it has the one of text. */
   export type Shape = { fill?: Color; stroke?: Color; strokeWidth?: number } & (
     | { kind: "rectangle"; x: number; y: number; width: number; height: number; radius?: number }
     | { kind: "circle"; x: number; y: number; radius: number }
     | { kind: "line"; points: readonly (readonly [x: number, y: number])[]; closed?: boolean }
     | {
+        /** A letter is about `size * 0.55` wide. Leave out labels that would touch each other. */
         kind: "text";
         x: number;
+        /** The line on which the letters stand. */
         y: number;
         text: string;
+        /** 12 if you leave it out. */
         size?: number;
         align?: "left" | "center" | "right";
       }
@@ -402,8 +461,9 @@ declare module "kedge" {
 
   // --- Tests
 
-  export interface Test<SessionState, SharedState, Tools> {
+  export interface Test<SessionState, ProjectState, SharedState, Tools> {
     sessionState: SessionState;
+    projectState: ProjectState;
     sharedState: SharedState;
     /** Calls a tool the way an agent does. Returns what the agent gets, or fails like the tool. */
     call<Name extends keyof Tools>(tool: Name, args: Arguments<Tools[Name]>): Promise<string>;
@@ -429,6 +489,8 @@ declare module "kedge" {
       ): void;
       /** What a command such as `git status --short` returns. */
       run(command: string, result: { exitCode?: number; stdout?: string; stderr?: string }): void;
+      /** What `costs` has to choose from. */
+      costs?: Cost[];
       /** What the extension has sent with `prompt`. */
       readonly prompts: readonly string[];
     };

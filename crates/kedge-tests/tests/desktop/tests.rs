@@ -2,18 +2,23 @@
 
 use std::{
     env,
-    ffi::OsStr,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+#[cfg(windows)]
+use std::{
     fs::File,
     os::windows::fs::OpenOptionsExt as _,
-    path::{Path, PathBuf},
     process::{Child, Command},
-    time::{Duration, Instant},
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
-use gpui_kit::{App, Window, point, px, test::TestWindowExt as _};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::size;
+use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     change::Versioned,
+    folder::Folder,
     sessions::State,
     settings::{Appearance, Settings, TextSize},
     view::{frame::Frame, next::Here, pane::Pane},
@@ -25,13 +30,17 @@ use serde_json::json;
 
 use crate::{
     copilot::Copilot,
-    desktop,
     driver::{Driver, Part as Process, Test, play as play_with},
+    extensions,
     rig::{Rig, calls},
-    screen, speed, versions, windows,
 };
+#[cfg(windows)]
+use crate::{desktop, heavy, screen, speed, versions, windows};
+#[cfg(not(target_os = "macos"))]
+use crate::{driver::SCALE, wander};
 
 pub const ALL: &[Test] = &[
+    #[cfg(windows)]
     ("the_program_starts_and_ends", || one_part("program")),
     ("a_whole_task", || one_part("a_whole_task")),
     ("prompts_go_out_now_or_later", || one_part("now_or_later")),
@@ -42,6 +51,8 @@ pub const ALL: &[Test] = &[
     ("a_session_gets_another_model", || one_part("models")),
     ("files_are_dropped", || one_part("drops")),
     ("trust_can_be_taken_back", || one_part("trust")),
+    // Only Windows keeps others away from a file.
+    #[cfg(windows)]
     ("a_session_can_be_tried_again", || {
         let rig = Rig::with_host();
         Process::start(&rig, "locked/before").finish();
@@ -60,14 +71,14 @@ pub const ALL: &[Test] = &[
         let rig = Rig::with_host();
         Process::start(&rig, "late/before").finish();
         rig.kill_host();
-        let part = start_alone(&rig, "late/after");
+        let part = Process::start(&rig, "late/after");
         rig.wait_for_file("alone");
         rig.start_host();
         part.finish();
     }),
     ("prompts_go_out_in_order_or_not_at_all", || {
         let rig = Rig::with_host();
-        let part = start_alone(&rig, "away");
+        let part = Process::start(&rig, "away");
         rig.wait_for_file("trusted");
         rig.kill_host();
         rig.wait_for_file("sent");
@@ -76,7 +87,7 @@ pub const ALL: &[Test] = &[
     }),
     ("waiting_prompts_can_be_changed_without_a_host", || {
         let rig = Rig::with_host();
-        let part = start_alone(&rig, "change");
+        let part = Process::start(&rig, "change");
         rig.wait_for_file("waits");
         rig.kill_host();
         rig.wait_for_file("changed");
@@ -87,11 +98,21 @@ pub const ALL: &[Test] = &[
         one_part("sessions");
     }),
     ("files_and_skills_are_suggested", || one_part("suggestions")),
+    // Elsewhere, nobody can go to another window without a person.
+    #[cfg(windows)]
     ("whoever_looks_away_is_told", || one_part("alerts")),
     ("settings_count_at_once_and_stay", || {
         let rig = Rig::with_host();
         Process::start(&rig, "settings/before").finish();
         Process::start(&rig, "settings/after").finish();
+    }),
+    // Nobody can say on which screen a window of macOS is.
+    #[cfg(not(target_os = "macos"))]
+    ("nothing_is_cut_off_on_screens_with_another_scale", || {
+        for scale in ["1.25", "1.5", "2"] {
+            let scale = (SCALE, scale.as_ref());
+            Process::start_with(&Rig::with_host(), "scales", &[scale]).finish();
+        }
     }),
     ("sessions_of_copilot_can_go_on", || {
         let copilot = Copilot::new();
@@ -115,21 +136,71 @@ pub const ALL: &[Test] = &[
         Process::start(&rig, "crash/after").finish();
     }),
     (
+        "a_panel_of_an_extension_comes_and_works",
+        extensions::a_panel_comes_and_works,
+    ),
+    (
+        "a_panel_can_have_all_kinds_of_parts",
+        extensions::a_panel_can_have_all_kinds_of_parts,
+    ),
+    (
+        "what_extensions_draw_is_in_the_conversation",
+        extensions::results_and_code_are_drawn,
+    ),
+    (
+        "users_run_commands_of_extensions",
+        extensions::users_run_commands,
+    ),
+    (
+        "a_theme_of_an_extension_changes_the_window",
+        extensions::a_theme_changes_the_window,
+    ),
+    (
+        "users_manage_extensions_in_the_window",
+        extensions::users_manage_extensions,
+    ),
+    (
+        "an_app_that_crashes_shows_nothing_of_extensions",
+        extensions::an_app_that_crashes_gets_safe,
+    ),
+    ("what_was_written_outlives_its_session", || {
+        let rig = Rig::with_host();
+        let part = Process::start(&rig, "gone/before");
+        rig.wait_for_file("session.txt");
+        let session = std::fs::read_to_string(rig.place.folder.join("session.txt")).unwrap();
+        let end = rig.kedge(&["delete", &session]).status().unwrap();
+        assert!(end.success());
+        part.finish();
+        // As if the app had ended just before this was written.
+        std::fs::remove_dir_all(rig.place.folder.join("desktop/drafts")).unwrap();
+        Process::start(&rig, "gone/after").finish();
+    }),
+    #[cfg(windows)]
+    (
         "a_window_changes_with_the_host",
         versions::a_window_changes_with_the_host,
     ),
+    #[cfg(windows)]
     (
         "nothing_that_the_user_writes_gets_lost",
         versions::nothing_that_the_user_writes_gets_lost,
     ),
+    #[cfg(windows)]
+    (
+        "a_session_on_another_device_comes_along",
+        versions::a_session_on_another_device_comes_along,
+    ),
+    #[cfg(windows)]
     (
         "a_window_in_use_can_stay_after_all",
         versions::a_window_in_use_can_stay_after_all,
     ),
+    #[cfg(windows)]
     (
         "windows_can_die_at_any_moment_of_a_change",
         versions::windows_can_die_at_any_moment_of_a_change,
     ),
+    #[cfg(windows)]
     (
         "a_window_that_doesnt_work_leads_back",
         versions::a_window_that_doesnt_work_leads_back,
@@ -144,15 +215,17 @@ pub const ALL: &[Test] = &[
     }),
 ];
 
-/// The app can't start a host, so there's only the one of the test.
-fn start_alone(rig: &Rig, name: &str) -> Process {
-    Process::start_with(rig, name, &[("KEDGE_HOST", OsStr::new("nothing"))])
-}
-
 /// These take long or cost money.
 pub const ON_REQUEST: &[Test] = &[
+    #[cfg(windows)]
     ("measure", speed::measure),
+    #[cfg(windows)]
+    ("measure_beside_a_heavy_panel", heavy::measure),
+    #[cfg(windows)]
     ("on_screen", screen::on_screen),
+    // On macOS, the window would be on the screen, and nobody can say who sees it.
+    #[cfg(not(target_os = "macos"))]
+    ("wander", wander::wander),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
     ("look_at_copilot", || {
@@ -163,16 +236,10 @@ pub const ON_REQUEST: &[Test] = &[
         rig.start_host();
         Process::start(&rig, "look").finish();
     }),
+    ("live_extension", extensions::a_real_model_extends_the_app),
     ("live_task", || {
         let rig = Rig::new();
-        let host = env::current_exe().unwrap();
-        let host = host
-            .ancestors()
-            .find(|it| it.ends_with("debug") || it.ends_with("release"));
-        let host = host
-            .unwrap()
-            .join(format!("kedge-host{}", env::consts::EXE_SUFFIX));
-        assert!(host.exists(), "build kedge-host first");
+        let host = real_host();
         // Nothing of the user's own sessions should be in the pictures.
         let copilot = rig.place.folder.parent().unwrap().join("copilot");
         let variables = [
@@ -190,6 +257,17 @@ pub const ON_REQUEST: &[Test] = &[
     ),
 ];
 
+/// The host that people get, and not the one for tests.
+pub fn real_host() -> PathBuf {
+    let program = env::current_exe().unwrap();
+    let mut folders = program.ancestors();
+    let folder = folders.find(|it| it.ends_with("debug") || it.ends_with("release"));
+    let host = format!("kedge-host{}", env::consts::EXE_SUFFIX);
+    let host = folder.unwrap().join(host);
+    assert!(host.exists(), "build kedge-host first");
+    host
+}
+
 fn one_part(name: &str) {
     let rig = Rig::with_host();
     Process::start(&rig, name).finish();
@@ -197,7 +275,7 @@ fn one_part(name: &str) {
 
 impl Rig {
     /// A part of the test leaves this file when it has come so far.
-    fn wait_for_file(&self, name: &str) {
+    pub fn wait_for_file(&self, name: &str) {
         let file = self.place.folder.join(name);
         crate::rig::wait_until(name, || file.exists());
     }
@@ -206,6 +284,7 @@ impl Rig {
 /// Plays the part with this name.
 pub fn play(part: &str) {
     match part {
+        #[cfg(windows)]
         "program" => program(),
         "a_whole_task" => play_with(a_whole_task),
         "now_or_later" => play_with(now_or_later),
@@ -216,7 +295,9 @@ pub fn play(part: &str) {
         "models" => play_with(models),
         "drops" => play_with(drops),
         "trust" => play_with(trust),
+        #[cfg(windows)]
         "locked/before" => play_with(before_it_is_locked),
+        #[cfg(windows)]
         "locked/after" => play_with(while_it_is_locked),
         "late/before" => play_with(one_session),
         "late/after" => play_with(without_a_host),
@@ -224,35 +305,46 @@ pub fn play(part: &str) {
         "change" => play_with(change_without_a_host),
         "sessions" => play_with(sessions),
         "suggestions" => play_with(suggestions),
+        #[cfg(windows)]
         "alerts" => play_with(alerts),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
+        #[cfg(not(target_os = "macos"))]
+        "scales" => play_with(scales),
         "copilot" => play_with(imported),
         "restart/before" => play_with(before_a_restart),
         "restart/after" => play_with(after_a_restart),
         "crash/before" => play_with(before_a_crash),
         "crash/after" => play_with(after_a_crash),
+        "gone/before" => play_with(outlive_a_session),
+        "gone/after" => play_with(start_over),
         "host" => play_with(while_the_host_restarts),
+        #[cfg(windows)]
         "measure" => speed::play_measure(),
+        #[cfg(windows)]
+        "heavy" => heavy::play(),
+        #[cfg(windows)]
         "on_screen" => screen::play(),
+        #[cfg(not(target_os = "macos"))]
+        "wander" => play_with(wander::walk),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
-        _ => panic!("nobody knows the part {part}"),
+        part => extensions::play(part),
     }
 }
 
-fn data() -> PathBuf {
+pub fn data() -> PathBuf {
     env::var_os("KEDGE_FOLDER").unwrap().into()
 }
 
 /// Where the rig wants the agent to work.
-fn project() -> String {
+pub fn project() -> String {
     let project = data().parent().unwrap().join("project");
     project.to_str().unwrap().to_owned()
 }
 
-fn tell_the_rig(name: &str) {
+pub fn tell_the_rig(name: &str) {
     std::fs::write(data().join(name), "").unwrap();
 }
 
@@ -266,7 +358,7 @@ fn release(id: &str) {
 }
 
 /// The first session, in a trusted folder.
-async fn start(app: &mut Driver) {
+pub async fn start(app: &mut Driver) {
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
     choose_folder(app).await;
@@ -281,7 +373,7 @@ async fn choose_folder(app: &mut Driver) {
         .await;
 }
 
-async fn send(app: &mut Driver, title: &str, steps: &[Step]) {
+pub async fn send(app: &mut Driver, title: &str, steps: &[Step]) {
     app.write(&prompt(title, steps));
     app.press("enter");
 }
@@ -301,7 +393,7 @@ fn waiting_prompts(pane: &Pane, cx: &App) -> Vec<(String, PendingMessageKind)> {
 }
 
 /// The first lines of the prompts that the agent has got.
-fn asked(pane: &Pane, cx: &App) -> Vec<String> {
+pub fn asked(pane: &Pane, cx: &App) -> Vec<String> {
     let turns = pane.state(cx).into_iter().flat_map(|chat| &chat.turns);
     let lines = turns.map(|turn| turn.message.text.lines().next().unwrap_or_default());
     lines.map(str::to_owned).collect()
@@ -318,25 +410,26 @@ fn is_connected(frame: &Frame, cx: &App) -> bool {
 /// Whether the host says that the folder of these tests is trusted.
 fn is_trusted(frame: &Frame, cx: &App) -> bool {
     let project = project();
-    frame.hosts().read(cx).here().trusts(Path::new(&project))
+    frame.hosts().read(cx).here().trusts(&Folder::new(project))
 }
 
 fn is_changing(pane: &Pane, cx: &App) -> bool {
     pane.editor.read(cx).changing().is_some()
 }
 
-fn draft(pane: &Pane, cx: &App) -> String {
+pub fn draft(pane: &Pane, cx: &App) -> String {
     pane.editor.read(cx).draft().prompt().plain_text()
 }
 
 /// What the list says about the session with this title.
-fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
+pub fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
     let mut entries = frame.hosts().read(cx).entries();
     let entry = entries.find(|entry| entry.title == title && !entry.is_archived)?;
     Some(entry.state)
 }
 
 /// What a double click does. The other tests start the app in their own process.
+#[cfg(windows)]
 fn program() {
     desktop::assert_hidden();
     let start = || {
@@ -491,7 +584,7 @@ async fn waiting(app: &mut Driver) {
     // The last one goes up, and the one below it is changed. The draft stays.
     app.write("A draft");
     app.press("alt-up");
-    app.press("alt-up");
+    app.press_exactly("alt-up");
     app.until_pane("new order", is(&["One", "Three", "Two"]))
         .await;
     app.press("down");
@@ -540,8 +633,11 @@ async fn waiting(app: &mut Driver) {
     app.until_pane("prompt in the editor", is_changing).await;
     app.write("!");
     app.press("enter");
-    app.wait(Duration::from_secs(8)).await;
+    app.until_pane("a word about the disk", |pane, _| pane.trouble().is_some())
+        .await;
     app.picture("not-saved");
+    // By then, it has come once more.
+    app.wait(Duration::from_secs(1)).await;
     drop(file);
     app.until_pane("same order", is(&["One", "Three", "Two and a half!!!"]))
         .await;
@@ -738,12 +834,38 @@ async fn models(app: &mut Driver) {
     app.press("ctrl-m");
     app.press("alt-c");
     app.press("enter");
-    send(app, "Long", &[say("Hi")]).await;
+    let long = Step {
+        tokens: 60_000,
+        ..say("Hi")
+    };
+    send(app, "Long", &[long]).await;
     app.until_turns(1).await;
     app.until_pane("a long context from the start", |pane, cx| {
         !pane.is_new() && limit(pane, cx) > Some(normal)
     })
     .await;
+
+    // Another level isn't free with this model.
+    let price = "price-of-level";
+    let place =
+        |app: &mut Driver| app.window(|window, _| window.find(("choice", 0_usize)).bounds());
+    app.press("ctrl-m");
+    app.until_there(price).await;
+    app.picture("price");
+    assert!(app.label(price).contains(" about 0.06 credits, "));
+    let before = place(app);
+    app.press("down");
+    assert!(app.label(price).starts_with("This model "));
+    assert_eq!(place(app), before);
+    app.press("up");
+    app.press("tab");
+    app.press("enter");
+    app.until_pane("another level", |pane, cx| {
+        pane.extra(cx).cost_of_new_level.is_none()
+    })
+    .await;
+    app.press("ctrl-m");
+    assert!(!app.is_there(price));
 }
 
 async fn sessions(app: &mut Driver) {
@@ -832,20 +954,49 @@ async fn delete(app: &mut Driver) {
     app.press("enter");
 }
 
+/// A picture that takes a moment to read. No other format is as easy to write.
+fn bitmap(width: u32, height: u32) -> Vec<u8> {
+    let (head, size) = (54, width * height * 4);
+    let mut file = b"BM".to_vec();
+    let mut add = |numbers: &[u32]| file.extend(numbers.iter().flat_map(|it| it.to_le_bytes()));
+    let planes_and_bits = 1 | 32 << 16;
+    add(&[
+        head + size,
+        0,
+        head,
+        40,
+        width,
+        height,
+        planes_and_bits,
+        0,
+        size,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    file.extend((0..size).map(|index| (index / 977) as u8));
+    file
+}
+
+/// Places where people drop files. In CI, the window is small, so this has to be below everything
+/// that may be above the session.
+pub fn beside_the_text(window: &Window) -> Point<Pixels> {
+    let size = window.viewport_size();
+    point(size.width * 0.6, size.height * 0.35)
+}
+
+pub fn into_the_text(window: &Window) -> Point<Pixels> {
+    let button = window.find("send").bounds();
+    point(window.viewport_size().width * 0.6, button.top() - px(20.0))
+}
+
 async fn drops(app: &mut Driver) {
     let project = PathBuf::from(project());
     let files = ["one.rs", "two.rs", "three.rs", "four.rs"].map(|name| project.join(name));
     for file in &files {
         std::fs::write(file, "").unwrap();
     }
-    let beside_the_text = |window: &Window| {
-        let size = window.viewport_size();
-        point(size.width * 0.6, size.height * 0.2)
-    };
-    let into_the_text = |window: &Window| {
-        let button = window.find("send").bounds();
-        point(window.viewport_size().width * 0.6, button.top() - px(20.0))
-    };
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
     app.drop_files(std::slice::from_ref(&project), beside_the_text);
@@ -879,12 +1030,8 @@ async fn drops(app: &mut Driver) {
     assert_eq!(dropped, ["four.rs", "one.rs", "three.rs", "two.rs"]);
 
     // The prompt waits until an image is read. It isn't lost if the user goes on somewhere else.
-    let picture = project.join("picture.png");
-    let window = app.window(|window, cx| {
-        window.draw(cx).clear(cx);
-        window.render_to_image()
-    });
-    window.unwrap().save(&picture).unwrap();
+    let picture = project.join("picture.bmp");
+    std::fs::write(&picture, bitmap(1_280, 860)).unwrap();
     let is_busy = |app: &Driver| app.frame_now(|frame, cx| frame.is_busy(cx));
     assert!(!is_busy(app));
     app.drop_files(&[picture], beside_the_text);
@@ -908,7 +1055,7 @@ async fn trust(app: &mut Driver) {
     // Somebody takes it back, for example with `kedge`.
     let hosts = app.hosts();
     let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
-    link.trust(Path::new(&project()), false).await.unwrap();
+    link.trust(&Folder::new(project()), false).await.unwrap();
     app.until_it("no trust", |frame, cx| !is_trusted(frame, cx))
         .await;
     app.until_there("trust").await;
@@ -929,11 +1076,13 @@ async fn one_session(app: &mut Driver) {
     app.until_turns(1).await;
 }
 
+#[cfg(windows)]
 async fn before_it_is_locked(app: &mut Driver) {
     one_session(app).await;
     app.write("Half a sen");
 }
 
+#[cfg(windows)]
 async fn while_it_is_locked(app: &mut Driver) {
     app.until_there("again").await;
     app.picture("locked");
@@ -1040,43 +1189,73 @@ async fn change_without_a_host(app: &mut Driver) {
     send(app, "Start", &[first, second, say("Done")]).await;
     app.until_chat("work", |chat| chat.active_turn.is_some())
         .await;
-    app.write(&prompt("Later", &[say("Fine")]));
-    app.press("alt-enter");
-    let waits = |line: &'static str| {
-        move |pane: &Pane, cx: &App| {
-            waiting_prompts(pane, cx) == [(line.to_owned(), PendingMessageKind::Queued)]
-        }
-    };
-    app.until_pane("waiting prompt", waits("Later")).await;
+    send_later(app, "Later").await;
+    app.until_pane("waiting prompt", wait_there(&["Later"]))
+        .await;
     tell_the_rig("waits");
     app.until_it("lost connection", |frame, cx| !is_connected(frame, cx))
         .await;
 
+    // The host still has the old text. The user goes on with the new one.
+    for _ in 0..2 {
+        app.press("alt-up");
+        change_first_line(app, "!").await;
+    }
+    // The host has never heard of these. The order stays as it was.
+    for title in ["One", "Never mind", "Two"] {
+        send_later(app, title).await;
+    }
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("on-their-way");
     app.press("alt-up");
+    app.press("up");
+    app.press("delete");
+    app.press("up");
+    change_first_line(app, "?").await;
+    app.picture("changed");
+    tell_the_rig("changed");
+    app.until_pane("all of them", wait_there(&["Later!!", "One?", "Two"]))
+        .await;
+    // The first one was lost with the host.
+    let _ = std::fs::remove_file(data().join("first.hold"));
+    release("second");
+    app.until_turns(4).await;
+    assert_eq!(app.look(asked), ["Start", "Later!!", "One?", "Two"]);
+}
+
+/// Sends a prompt that the agent gets after its turn.
+pub async fn send_later(app: &mut Driver, title: &str) {
+    app.write(&prompt(title, &[say(title)]));
+    app.press("alt-enter");
+    app.until_pane("empty prompt", |pane, cx| draft(pane, cx).is_empty())
+        .await;
+}
+
+/// Whether these wait at the host, in this order.
+fn wait_there(lines: &'static [&'static str]) -> impl Fn(&Pane, &App) -> bool {
+    move |pane, cx| {
+        let waiting = waiting_prompts(pane, cx);
+        let is_later = |(_, kind): &(String, _)| *kind == PendingMessageKind::Queued;
+        waiting.iter().all(is_later) && waiting.iter().map(|(line, _)| line).eq(lines)
+    }
+}
+
+/// Opens the selected prompt in the list of those that wait, adds something to its first line, and
+/// saves it.
+pub async fn change_first_line(app: &mut Driver, more: &str) {
     app.press("enter");
     app.until_pane("prompt in the editor", is_changing).await;
-    app.press("ctrl-home");
+    app.press_exactly(match cfg!(target_os = "macos") {
+        true => "cmd-up",
+        false => "ctrl-home",
+    });
     app.press("end");
-    app.write("!");
+    app.write(more);
     app.press("enter");
     app.until_pane("empty prompt", |pane, cx| {
         !is_changing(pane, cx) && draft(pane, cx).is_empty()
     })
     .await;
-    app.wait(Duration::from_millis(600)).await;
-    app.picture("on-its-way");
-    // The host still has the old text. Nobody wants to go on with that one.
-    app.press("alt-up");
-    app.press("enter");
-    app.press("delete");
-    assert!(app.look(|pane, cx| !is_changing(pane, cx)));
-    tell_the_rig("changed");
-    app.until_pane("changed prompt", waits("Later!")).await;
-    // The first one was lost with the host.
-    let _ = std::fs::remove_file(data().join("first.hold"));
-    release("second");
-    app.until_turns(2).await;
-    assert_eq!(app.look(asked), ["Start", "Later!"]);
 }
 
 async fn suggestions(app: &mut Driver) {
@@ -1128,6 +1307,7 @@ async fn suggestions(app: &mut Driver) {
     app.press("enter");
 }
 
+#[cfg(windows)]
 async fn alerts(app: &mut Driver) {
     start(app).await;
     hold("long");
@@ -1192,11 +1372,12 @@ async fn change_settings(app: &mut Driver) {
     app.click(("appearance", 2_usize));
     app.click(("text", 3_usize));
     app.click(("enter", 1_usize));
+    // The page names these keys, so they have to work there.
+    app.press("ctrl-=");
     app.wait(Duration::from_millis(500)).await;
     app.picture("page");
     app.press("escape");
     app.until_editor().await;
-    app.press("ctrl-=");
     app.press("enter");
     app.until_pane("a new line", |pane, cx| draft(pane, cx).ends_with(".\n"))
         .await;
@@ -1210,9 +1391,87 @@ async fn see_settings(app: &mut Driver) {
         appearance: Appearance::Dark,
         text: TextSize::Huge,
         enter_is_new_line: true,
+        ..Settings::default()
     };
     assert_eq!(settings, expected);
     app.picture("after");
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn scales(app: &mut Driver) {
+    one_session(app).await;
+    see_everything(app, "normal").await;
+    let room = match &*env::var(SCALE).unwrap() {
+        // A whole laptop, and as small as the window can be.
+        "1.5" => size(px(960.0), px(540.0)),
+        "2" => size(px(560.0), px(400.0)),
+        _ => return,
+    };
+    app.press("ctrl-tab");
+    app.window(|window, _| window.resize(room));
+    app.wait(Duration::from_millis(500)).await;
+    see_everything(app, "small").await;
+}
+
+/// Goes through everything that comes above the window or fills it.
+#[cfg(not(target_os = "macos"))]
+async fn see_everything(app: &mut Driver, size: &str) {
+    let scale = format!("{}-{size}", env::var(SCALE).unwrap());
+    app.picture(&format!("{scale}-session"));
+    app.assert_not_cut("send");
+    let dialogs = [
+        ("settings", "ctrl-,", &["surface", "close", "devices"][..]),
+        ("devices", "ctrl-shift-d", &["surface", "close", "pair"]),
+    ];
+    for (name, keys, inside) in dialogs {
+        app.press(keys);
+        app.until_there("surface").await;
+        app.wait(Duration::from_millis(500)).await;
+        app.picture(&format!("{scale}-{name}"));
+        for id in inside {
+            app.assert_not_cut(*id);
+        }
+        app.click("close");
+        app.until_gone("surface").await;
+    }
+    app.press("ctrl-m");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture(&format!("{scale}-models"));
+    app.assert_not_cut(("level", 0_usize));
+    app.press("escape");
+    app.press("f1");
+    app.write("delete");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture(&format!("{scale}-commands"));
+    app.press("enter");
+    app.until_there("ok").await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture(&format!("{scale}-delete"));
+    for id in ["surface", "cancel", "ok"] {
+        app.assert_not_cut(id);
+    }
+    app.click("cancel");
+    app.until_gone("surface").await;
+    app.press("ctrl-n");
+    app.until_there(("found", 0_usize)).await;
+    app.picture(&format!("{scale}-new"));
+    app.assert_not_cut("browse");
+    // It's in the same line as the field.
+    app.assert_visible("browse");
+    app.press("enter");
+    app.until_editor().await;
+    app.assert_visible("change");
+    app.click("change");
+    app.until_there(("found", 0_usize)).await;
+    // Nobody trusts this one yet.
+    app.write(data().to_str().unwrap());
+    app.press("enter");
+    app.until_there("ask").await;
+    app.picture(&format!("{scale}-trust"));
+    app.assert_visible("trust");
+    app.assert_visible("ask");
+    app.click("ask");
+    app.until_editor().await;
 }
 
 /// As the Copilot CLI would have recorded it in the folder of the project, with a model that
@@ -1394,6 +1653,50 @@ async fn after_a_restart(app: &mut Driver) {
         pane.is_new() && draft(pane, cx) == "A new idea" && pane.folder(cx).is_some()
     })
     .await;
+}
+
+async fn outlive_a_session(app: &mut Driver) {
+    start(app).await;
+    send(app, "Delete me", &[say("Fine")]).await;
+    app.until_turns(1).await;
+    app.write(&prompt("Take me along", &[say("Thanks")]));
+    let id = app.look(|pane, _| pane.key.id().to_owned());
+    std::fs::write(data().join("session.new"), id).unwrap();
+    std::fs::rename(data().join("session.new"), data().join("session.txt")).unwrap();
+    app.until_there("start-over").await;
+    app.picture("gone");
+    app.press("enter");
+    app.picture("cant-go");
+    app.click("start-over");
+    app.until_pane("page for a new session", |pane, _| pane.is_new())
+        .await;
+    choose_folder(app).await;
+    app.until_editor().await;
+    app.picture("over");
+    app.press("enter");
+    app.until_turns(1).await;
+    assert_eq!(app.look(asked), ["Take me along"]);
+
+    app.press("ctrl-n");
+    app.press("enter");
+    app.until_editor().await;
+    app.write("Never saved");
+    app.wait(Duration::from_secs(1)).await;
+}
+
+/// The app only knows that there was a page for a new session.
+async fn start_over(app: &mut Driver) {
+    app.until_pane("page for a new session", |pane, cx| {
+        pane.is_new() && draft(pane, cx).is_empty() && pane.folder(cx).is_none()
+    })
+    .await;
+    app.until_editor().await;
+    app.write("Once more");
+    app.until_pane("what the user writes", |pane, cx| {
+        draft(pane, cx) == "Once more"
+    })
+    .await;
+    app.picture("new");
 }
 
 async fn before_a_crash(app: &mut Driver) {

@@ -3,23 +3,35 @@
 //! All of this can be repeated if nobody knows whether it has worked: names and IDs come from
 //! here, and the host counts each of them once.
 
-use std::{path::Path, time::Duration};
+use std::{fs, io, path::Path, time::Duration};
 
 use ahp_types::{
     actions::StateAction,
-    commands::{ResourceReadParams, ResourceReadResult},
+    commands::{
+        ResourceListResult, ResourceReadParams, ResourceReadResult, ResourceResolveResult,
+        ResourceType,
+    },
     common::Uri,
     errors::{
-        ahp_error_codes::{CONFLICT, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
+        ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
         json_rpc_error_codes::INTERNAL_ERROR,
     },
     state::{Message, ModelSelection, PendingMessageKind},
 };
 use jiff::Timestamp;
+use kedge_editor::{Part, Prompt};
 use kedge_link::{
     client::Failure,
-    extension::{self, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder, UseModel},
+    devices::{
+        CHANGE_DEVICE, ChangeDevice, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice,
+        Rights, STOP_PAIRING, StartPairing, StopPairing,
+    },
+    extension::{
+        self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder,
+        UseModel,
+    },
     files,
+    remote::key::DeviceId,
     versions::{DECIDE_CHANGE, DecideChange, Decision, WINDOW_WORKS, WindowWorks},
 };
 use serde::{Deserialize, Serialize};
@@ -27,7 +39,11 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use crate::link::Link;
+use crate::{
+    folder::{Folder, Paths},
+    link::Link,
+    words,
+};
 
 /// How long to wait before something is sent again that the host couldn't save.
 const PAUSES: [Duration; 4] = [
@@ -98,8 +114,7 @@ pub async fn insist<F: Future<Output = Done>>(
 impl Link {
     /// It's fine if there's one with this name already. This may have created it before the
     /// connection broke.
-    pub async fn create(&self, session: &str, folder: &Path) -> Done {
-        let folder = files::uri(folder);
+    pub async fn create(&self, session: &str, folder: &str) -> Done {
         let params = json!({ "channel": session, "workingDirectories": [folder] });
         match self.request::<Value>("createSession", params).await {
             Err(failure) if failure.code() == Some(SESSION_ALREADY_EXISTS) => Ok(()),
@@ -131,10 +146,10 @@ impl Link {
     }
 
     /// From now on, the agent works in this folder. Only while it isn't working.
-    pub async fn move_session(&self, session: &str, folder: &Path) -> Done {
+    pub async fn move_session(&self, session: &str, folder: Uri) -> Done {
         let params = MoveSession {
             channel: session.to_owned(),
-            folder: files::uri(folder),
+            folder,
         };
         let done = self.request::<Value>(extension::MOVE_SESSION, params).await;
         done.map(drop)
@@ -188,6 +203,31 @@ impl Link {
         self.dispatch(chat, &action(change)).await.map(drop)
     }
 
+    /// Copies the files of a prompt that are only [on this device](kedge_editor::File::is_here), and
+    /// tells the agent where they are now. `tell` gets the name of each one.
+    ///
+    /// The error is for the user.
+    pub async fn bring_files(
+        &self,
+        session: &str,
+        prompt: &mut Prompt,
+        paths: &Paths,
+        mut tell: impl FnMut(&str),
+    ) -> Result<(), String> {
+        let files = prompt.parts.iter_mut().filter_map(|part| match part {
+            Part::File(file) if file.is_here => Some(file),
+            _ => None,
+        });
+        for file in files {
+            tell(&file.label);
+            let there = self.add_file(session, Path::new(&file.path)).await?;
+            let path = paths.path(&there);
+            file.path = path.ok_or("The host has the file, but says strange things about it.")?;
+            file.is_here = false;
+        }
+        Ok(())
+    }
+
     pub async fn remove_waiting(&self, chat: &str, id: &str, when: When) -> Done {
         let change = json!({
             "type": "chat/pendingMessageRemoved",
@@ -235,14 +275,79 @@ impl Link {
     pub async fn read(&self, params: ResourceReadParams) -> Result<ResourceReadResult, Failure> {
         self.request("resourceRead", params).await
     }
+
+    /// What fits to this text in a folder of the host. If it isn't complete, there may be more the
+    /// next time.
+    pub async fn find_files(
+        &self,
+        folder: &str,
+        text: &str,
+        most: u32,
+    ) -> Result<FoundFiles, Failure> {
+        let params = FindFiles {
+            channel: HOST.into(),
+            folder: folder.to_owned(),
+            text: text.to_owned(),
+            most,
+        };
+        self.request(extension::FIND_FILES, params).await
+    }
+
+    /// The names of the folders in a folder of the host.
+    pub async fn folders_in(&self, folder: &str) -> Result<Vec<String>, NoFolder> {
+        let params = json!({ "channel": HOST, "uri": folder });
+        let list: ResourceListResult = self.request("resourceList", params).await?;
+        let folders = list.entries.into_iter();
+        let folders = folders.filter(|entry| entry.r#type == "directory");
+        Ok(folders.map(|entry| entry.name).collect())
+    }
+
+    /// The true name of a folder of the host, without links.
+    pub async fn find_folder(&self, folder: &str) -> Result<Uri, NoFolder> {
+        let params = json!({ "channel": HOST, "uri": folder });
+        let found: ResourceResolveResult = self.request("resourceResolve", params).await?;
+        match found.r#type == ResourceType::Directory {
+            true => Ok(found.uri),
+            false => Err(NoFolder::File),
+        }
+    }
+}
+
+/// Why something isn't a folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoFolder {
+    Nothing,
+    File,
+    /// Nobody could find out, for this reason.
+    Unknown(String),
+}
+
+impl From<Failure> for NoFolder {
+    fn from(failure: Failure) -> Self {
+        match failure.code() {
+            Some(NOT_FOUND) => Self::Nothing,
+            _ => Self::Unknown(failure.to_string()),
+        }
+    }
+}
+
+/// The same as [`Link::find_folder`] for this computer, also if its host isn't there yet. Blocks.
+pub fn find_folder_here(folder: &str) -> Result<Uri, NoFolder> {
+    let path = files::path(folder).ok_or(NoFolder::Nothing)?;
+    match files::real_path(&path) {
+        Ok(real) if real.is_dir() => Ok(files::uri(&real)),
+        Ok(_) => Err(NoFolder::File),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(NoFolder::Nothing),
+        Err(error) => Err(NoFolder::Unknown(words::problem(&error))),
+    }
 }
 
 /// The host itself.
 impl Link {
-    pub async fn trust(&self, folder: &Path, trusted: bool) -> Done {
+    pub async fn trust(&self, folder: &Folder, trusted: bool) -> Done {
         let params = TrustFolder {
             channel: HOST.into(),
-            folder: folder.to_string_lossy().into_owned(),
+            folder: folder.as_str().to_owned(),
             trusted,
         };
         let done = self.request::<Value>(extension::TRUST_FOLDER, params).await;
@@ -306,9 +411,65 @@ impl Link {
     }
 }
 
+/// The devices that get in there.
+impl Link {
+    /// Whoever has this code gets in. An older one isn't good any more.
+    pub async fn make_code(&self, rights: Rights) -> Result<PairingCode, Failure> {
+        let channel = DEVICES.into();
+        self.request(PAIR, StartPairing { channel, rights }).await
+    }
+
+    pub async fn take_code_back(&self, id: &str) -> Done {
+        let params = StopPairing {
+            channel: DEVICES.into(),
+            id: id.to_owned(),
+        };
+        self.request::<Value>(STOP_PAIRING, params).await.map(drop)
+    }
+
+    /// What it's called, or what it may do. Without one of them, that stays as it is.
+    pub async fn change_guest(
+        &self,
+        device: DeviceId,
+        name: Option<String>,
+        rights: Option<Rights>,
+    ) -> Done {
+        let params = ChangeDevice {
+            channel: DEVICES.into(),
+            device,
+            name,
+            rights,
+        };
+        self.request::<Value>(CHANGE_DEVICE, params).await.map(drop)
+    }
+
+    pub async fn lock_out(&self, device: DeviceId) -> Done {
+        let channel = DEVICES.into();
+        let params = RemoveDevice { channel, device };
+        self.request::<Value>(REMOVE_DEVICE, params).await.map(drop)
+    }
+}
+
+/// Why one of the files of a prompt can't go to another device, if that's clear already. Blocks.
+pub fn obstacle_in(prompt: &Prompt) -> Option<String> {
+    prompt.parts.iter().find_map(|part| {
+        let Part::File(file) = part else { return None };
+        let info = file.is_here.then(|| fs::metadata(&file.path))?;
+        match info {
+            Ok(info) if info.is_file() => None,
+            Ok(_) => Some(format!(
+                "{} is a folder. Only files can go to another device.",
+                file.path
+            )),
+            Err(_) => Some(format!("{} isn't there any more.", file.path)),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use ahp_types::messages::JsonRpcError;
+    use kedge_editor::File;
 
     use super::*;
 
@@ -345,6 +506,40 @@ mod tests {
         let failure = done.await.unwrap_err();
         assert_eq!(failure.code(), Some(CONFLICT));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn only_a_folder_is_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let find = |path: &Path| find_folder_here(&files::uri(path));
+        let real = files::real_path(folder.path()).unwrap();
+        assert_eq!(find(folder.path()), Ok(files::uri(&real)));
+        let file = folder.path().join("a.txt");
+        assert_eq!(find(&file), Err(NoFolder::Nothing));
+        fs::write(&file, "a").unwrap();
+        assert_eq!(find(&file), Err(NoFolder::File));
+    }
+
+    #[test]
+    fn only_files_can_go_to_another_device() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.txt");
+        fs::write(&path, "a").unwrap();
+        let prompt = |path: &Path, is_here: bool| Prompt {
+            parts: vec![Part::File(File {
+                path: path.to_string_lossy().into_owned(),
+                label: "a".into(),
+                is_here,
+            })],
+        };
+        assert_eq!(obstacle_in(&prompt(&path, true)), None);
+        let problem = obstacle_in(&prompt(folder.path(), true)).unwrap();
+        assert!(problem.contains("is a folder"), "{problem}");
+        fs::remove_file(&path).unwrap();
+        let problem = obstacle_in(&prompt(&path, true)).unwrap();
+        assert!(problem.ends_with("isn't there any more."), "{problem}");
+        // Those on the other device are none of our business.
+        assert_eq!(obstacle_in(&prompt(&path, false)), None);
     }
 
     #[test]

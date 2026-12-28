@@ -16,6 +16,7 @@ use crate::{
     code::Colours,
     content::{Draft, Outgoing, Prompt, Selection},
     desk::{Desk, Gone},
+    device::Device,
     document::{Document, DocumentId, Mark, READING},
     fragment::{Chip, Fragment, Picture},
     layout::{Caret, Hit, Layout, Location, Shaper, Source, Visible},
@@ -885,6 +886,11 @@ impl<S: Shaper> Field<S> {
     /// The app couldn't do anything with a prompt.
     pub fn failed(&mut self, id: PromptId, reason: String) {
         self.notify(reason);
+        self.put_back(id);
+    }
+
+    /// The same if somebody else tells the user why.
+    pub fn put_back(&mut self, id: PromptId) {
         self.arrive_soon(Later::PutBack(id));
     }
 
@@ -990,6 +996,19 @@ impl<S: Shaper> Field<S> {
 
     pub fn restore(&mut self, draft: Draft) {
         self.arrive_soon(Later::Restore(Box::new(draft)));
+    }
+
+    /// The agent is on another device from now on, so the chips have to change.
+    pub fn move_to(&mut self, from: Device, to: Device) {
+        // What has waited for an input method to finish is for the device from before as well.
+        self.finish_composition();
+        // An open list has the files of that device, so the app has to look again.
+        let is_looking = self.suggestions.close();
+        self.act(is_looking, |this| {
+            this.turn_to_another();
+            this.desk.change_chips(|chip| from.bring(chip, to));
+        });
+        self.has_changed = true;
     }
 
     pub fn set_earlier(&mut self, prompts: Vec<Prompt>) {

@@ -14,6 +14,7 @@ use serde_json::{
 
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted,
+    effort::Efforts,
     history::{Entry, ImageUrl, Piece, entries},
     lenient, object, parse,
     parts::Parts,
@@ -131,7 +132,7 @@ impl<'a> From<Vec<Piece<'a>>> for Content<'a> {
     }
 }
 
-pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
+pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8>> {
     let request = input.request;
     let mut messages = Vec::new();
     if !request.system.trim().is_empty() {
@@ -139,9 +140,11 @@ pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
             content: &request.system,
         }));
     }
-    for entry in entries(&request.history, Api::ChatCompletions, input.images) {
+    for entry in entries(input, &efforts) {
         messages.push(match entry {
             Entry::User(pieces) if pieces.is_empty() => continue,
+            // This format can't say either of them. There's never a new effort here.
+            Entry::NewEffort(_) | Entry::EarlierRequest { .. } => continue,
             Entry::User(pieces) => Message::Built(Built::User {
                 content: pieces.into(),
             }),
@@ -181,7 +184,7 @@ pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
             include_usage: true,
         },
         max_tokens: input.max_output(),
-        reasoning_effort: input.effort(),
+        reasoning_effort: efforts.whole,
         tools: tools.collect(),
         messages,
     })

@@ -304,9 +304,9 @@ async fn an_agent_adds_a_tool_a_panel_and_a_theme_while_everything_keeps_running
     let themes: Vec<_> = suggestions.filter_map(|it| it.theme).collect();
     assert_eq!(themes, ["night"]);
 
-    // Each session has its own list, and nothing else has noticed any of this.
-    client.catch_up().await;
-    assert!(!look(&client, &todos).contains("Sleep"));
+    // Both work on the same project, so they have the list together. Nothing else has noticed any
+    // of this.
+    client.sees(&todos, "[ ] Sleep").await;
     assert_eq!(client.mirror.host.clone().unwrap().identity, host);
     rig.release("long");
     assert!(is_complete(&client.end_of(&busy, &busy_turn).await));
@@ -370,6 +370,7 @@ async fn a_bad_version_goes_back_on_its_own_and_its_author_hears_why() {
         channel: link::EXTENSIONS.into(),
         extension: "counter".into(),
         change: ExtensionChange::Undo,
+        seen: Some(3),
     };
     let undone: ChangedTo = client
         .ask_host(link::CHANGE_EXTENSION, &undo)
@@ -380,6 +381,14 @@ async fn a_bad_version_goes_back_on_its_own_and_its_author_hears_why() {
     // Whoever repeats this after a lost connection doesn't undo it twice.
     let again: Result<ChangedTo, _> = client.ask_host(link::CHANGE_EXTENSION, &undo).await;
     assert_eq!(again.unwrap().version, Some(1));
+    // Somebody else who still sees version 3 doesn't undo another one.
+    let late = ChangeExtension {
+        id: Uuid::now_v7(),
+        ..undo
+    };
+    let late: Result<ChangedTo, _> = client.ask_host(link::CHANGE_EXTENSION, &late).await;
+    let late = late.unwrap_err().to_string();
+    assert!(late.contains("By now, version 1 of counter"), "{late}");
 }
 
 /// What the user is asked, and everything else that it says.
@@ -420,10 +429,13 @@ export default extension({
     let (asked, title, turn) = ask("Show me the news", false).await;
     assert_eq!(asked.wants[0].title, "reach `news.example`");
     assert_eq!(asked.wants[0].why, "Reads the news");
-    let means = "So it could send every file in the folders of your sessions to `news.example`.";
-    let later = "Its later versions can do the same without asking again.";
-    assert_eq!(asked.means, [means, later]);
-    assert!(title.contains(means), "{title}");
+    let means = "could send every file in the folders of your sessions to `news.example`.";
+    let later = "Later versions can do the same without asking again.";
+    assert_eq!(asked.means, [&format!("It {means}"), later]);
+    assert!(
+        title.starts_with(&format!("The extension news {means}\n")),
+        "{title}"
+    );
     assert_eq!(other_reasons(&title, &asked), Vec::<&str>::new());
     assert!(results(&turn)[0].is_empty());
 
@@ -482,6 +494,73 @@ export default extension({
     assert!(problems[0].starts_with("news.ts:1:"), "{problems:?}");
     let listed = client.extension("news", |it| it.version == 3).await;
     assert_eq!(listed.author, link::Author::default());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_knows_what_agents_have_cost() {
+    let (rig, mut client, talk) = start().await;
+    let source = r#"
+import { costs, extension } from "kedge";
+export default extension({
+  name: "costs",
+  description: "Shows the costs.",
+  needs: { costs: "Shows them" },
+  commands: {
+    all: { title: "All", run: async () => JSON.stringify(await costs({ days: 1 })) },
+  },
+});
+"#;
+    let mut wanted = PublishExtension {
+        id: Uuid::now_v7(),
+        channel: link::EXTENSIONS.into(),
+        source: source.into(),
+        file: None,
+        change: String::new(),
+        replaces: None,
+        approved: None,
+    };
+    let result = client.ask_host::<PublishResult>(link::PUBLISH_EXTENSION, &wanted);
+    let PublishResult::Question(question) = result.await.unwrap() else {
+        panic!("nobody was asked");
+    };
+    wanted.id = Uuid::now_v7();
+    wanted.approved = Some(question.fingerprint);
+    let result = client.ask_host::<PublishResult>(link::PUBLISH_EXTENSION, &wanted);
+    assert!(matches!(
+        result.await.unwrap(),
+        PublishResult::Published { .. }
+    ));
+
+    let look = async |client: &Follower| {
+        let command = RunCommand {
+            extension: "costs".into(),
+            ..command(&talk, "all", "")
+        };
+        let done = client.ask_host::<CommandDone>(link::RUN_COMMAND, command);
+        let costs = done.await.unwrap().text.unwrap();
+        serde_json::from_str::<Vec<Value>>(&costs).unwrap()
+    };
+    assert_eq!(look(&client).await, Vec::<Value>::new());
+    client.ask(&talk, &prompt("One", &[say("One.")])).await;
+    let first = look(&client).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["credits"], 0.02);
+    let project = rig.project();
+    assert_eq!(first[0]["project"], json!(project.to_str().unwrap()));
+    let id = talk.session.strip_prefix("ahp-session:/").unwrap();
+    assert_eq!(first[0]["session"], id);
+
+    // The newest one is the first, whichever session it's from.
+    let other = client.new_session(&rig).await;
+    client.ask(&other, &prompt("Two", &[say("Two.")])).await;
+    client.ask(&talk, &prompt("Three", &[say("Three.")])).await;
+    let all = look(&client).await;
+    let sessions: Vec<_> = all.iter().map(|cost| cost["session"].clone()).collect();
+    let second = other.session.strip_prefix("ahp-session:/").unwrap();
+    assert_eq!(sessions, [id, second, id]);
+    assert_eq!(all[2], first[0]);
+    let sum: f64 = all.iter().filter_map(|cost| cost["credits"].as_f64()).sum();
+    assert!((sum - 0.06).abs() < 1e-9, "{sum}");
 }
 
 const HOOKS: &str = r#"
@@ -876,6 +955,7 @@ async fn whatever_is_wrong_with_extensions_kedge_starts_and_works() {
         channel: link::EXTENSIONS.into(),
         extension: "counter".into(),
         change: ExtensionChange::TurnOn,
+        seen: None,
     };
     let on = client.ask_host::<ChangedTo>(link::CHANGE_EXTENSION, on);
     on.await.unwrap();

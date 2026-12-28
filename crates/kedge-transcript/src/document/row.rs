@@ -6,7 +6,9 @@ use jiff::Timestamp;
 
 use crate::{
     call::{Detail, Known, Section, Status, Tool},
+    drawings::Subject,
     markdown::Block,
+    parts::View,
     rich::Rich,
 };
 
@@ -28,11 +30,46 @@ pub(super) enum Place {
     Block(u32),
     Line,
     Detail(Section, u32),
+    /// Something that an extension has drawn, see `parts`. If that's a block of code in a text, this
+    /// has its number.
+    Drawn(u32, u64),
     Question,
     Choice,
     Group,
     Footer,
     Working,
+}
+
+impl Key {
+    /// For something that an extension has drawn outside of a chat. `place` tells it apart from the
+    /// rest of that.
+    pub(crate) fn of_part(place: u64) -> Self {
+        Self {
+            turn: 0,
+            part: 0,
+            place: Place::Drawn(0, place),
+        }
+    }
+
+    /// The number of the block in its text.
+    pub(super) fn block(&self) -> Option<u32> {
+        match self.place {
+            Place::Block(block) | Place::Drawn(block, _) => Some(block),
+            _ => None,
+        }
+    }
+}
+
+/// What a row is in, together with rows above and below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Frame {
+    #[default]
+    None,
+    /// It's a part of what the user is asked.
+    Question,
+    /// An extension has drawn it. The first row says which one, and nothing in there can look as if
+    /// it came from somebody else.
+    Extension { is_last: bool },
 }
 
 /// One row of the list. It's cheap to copy.
@@ -43,8 +80,11 @@ pub struct Row {
     pub gap: Gap,
     /// How far it's indented, because it belongs to something above it.
     pub level: u8,
-    /// It's a part of what the user is asked, so it's inside the frame around that.
-    pub is_asked: bool,
+    pub frame: Frame,
+    /// What an extension has drawn here, or could draw.
+    pub subject: Option<Arc<Subject>>,
+    /// Somebody has to ask for that as soon as this row is visible.
+    pub is_wanted: bool,
     pub content: Arc<Content>,
 }
 
@@ -55,7 +95,9 @@ impl Row {
         self.key == other.key
             && self.gap == other.gap
             && self.level == other.level
-            && self.is_asked == other.is_asked
+            && self.frame == other.frame
+            && self.is_wanted == other.is_wanted
+            && self.subject == other.subject
             && Arc::ptr_eq(&self.content, &other.content)
     }
 }
@@ -89,6 +131,10 @@ pub enum Content {
     Line(Line),
     /// A part of an open call, or of what the user is asked about.
     Detail(Detail),
+    /// The start of something that an extension has drawn.
+    Drawn(Drawn),
+    /// Something in there. It can have several texts.
+    View(View),
     Question(Question),
     Choice(Choice),
     Note(Note),
@@ -159,12 +205,22 @@ pub enum Time {
     Since(Timestamp),
 }
 
+/// Whose drawing this is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawn {
+    pub extension: String,
+    /// If it's a block of code: whether the user sees the code instead.
+    pub shows_code: Option<bool>,
+}
+
 /// The start of what the user is asked. The next rows say what exactly it's about, and
 /// [`Choice`] comes last.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Question {
     /// What the agent wants to do, in general.
     pub title: String,
+    /// The device where that would happen, if it's another one.
+    pub device: Option<String>,
     /// Why it isn't just done.
     pub reason: Rich,
 }
@@ -173,6 +229,10 @@ pub struct Question {
 pub struct Choice {
     pub turn: String,
     pub call: String,
+    /// The same as in [`Question`]. That can be far above this, and here it's always visible.
+    pub device: Option<String>,
+    /// Somebody else has to answer.
+    pub is_view_only: bool,
     pub known: Known,
     /// The answer that's on its way to the host.
     pub answer: Option<bool>,
@@ -183,7 +243,12 @@ pub struct Choice {
 impl Choice {
     /// Whether the user can answer: everything is there, and no answer is on its way.
     pub fn is_open(&self) -> bool {
-        self.answer.is_none() && self.known != Known::Coming
+        self.answer.is_none() && self.known != Known::Coming && !self.is_view_only
+    }
+
+    /// Whether it's worth trying once more to load what this is about.
+    pub fn can_load(&self) -> bool {
+        self.answer.is_none() && self.known == Known::Failed
     }
 }
 
@@ -218,6 +283,8 @@ pub enum Way {
     Over,
     /// Only with another prompt.
     Prompt,
+    /// Only with full control, and the user may only watch.
+    Elsewhere,
     Resume,
     SignIn,
 }
@@ -250,6 +317,8 @@ pub struct Working {
     pub since: Option<Timestamp>,
     /// It waits for an answer from the user.
     pub asks: bool,
+    /// The same, but somebody else has to answer.
+    pub is_view_only: bool,
     /// The user wants it to stop, and it hasn't stopped yet.
     pub is_stopping: bool,
     /// Whether there's a button for that. The app may have one somewhere else.
@@ -259,7 +328,7 @@ pub struct Working {
 }
 
 impl Content {
-    /// The text that can be selected. Tables have none here, because they have one for each cell.
+    /// The text that can be selected. Tables and views have none here, because they have several.
     pub fn text(&self) -> Option<&Rich> {
         match self {
             Self::Prompt(prompt) => Some(&prompt.text),
@@ -280,7 +349,12 @@ impl Content {
             Self::Question(question) => Some(&question.reason),
             Self::Note(note) => Some(&note.text),
             Self::Failure(failure) => Some(&failure.text),
-            Self::Older(_) | Self::Choice(_) | Self::Footer(_) | Self::Working(_) => None,
+            Self::View(_)
+            | Self::Drawn(_)
+            | Self::Older(_)
+            | Self::Choice(_)
+            | Self::Footer(_)
+            | Self::Working(_) => None,
         }
     }
 }

@@ -17,19 +17,23 @@ use ahp_types::{commands::ResourceReadResult, state::ChatState};
 use crate::{
     call::{Detail, Section},
     contents::{Contents, Read},
+    drawings::{Drawings, Order, Painters, Shown, Subject},
     markdown::Kind,
+    parts::Sheet,
     safe,
 };
 
+mod drawing;
 mod item;
 mod position;
 mod row;
 mod turn;
 
+pub(crate) use item::block_gap;
 pub use position::Position;
 pub use row::{
-    Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
-    Time, Tone, Way, What, Working,
+    Choice, Content, Drawn, End, Failure, Footer, Frame, Gap, Key, Line, Note, Older, Prompt,
+    Question, Row, Time, Tone, Way, What, Working,
 };
 
 use row::Place;
@@ -92,6 +96,8 @@ pub struct Document {
     /// AHP's cursor for the turns before the first one, and how loading them is going.
     older: Option<(String, Older)>,
     around: Around,
+    /// The rows that were on the screen the last time, and some around them.
+    near: Range<usize>,
 }
 
 /// What rows depend on, besides their own turn.
@@ -99,11 +105,25 @@ pub struct Document {
 struct Around {
     /// Everything that the user has opened.
     open: HashSet<Key>,
+    /// Everything that the user has closed. Some things are open without a click.
+    closed: HashSet<Key>,
     contents: Contents,
+    drawings: Drawings,
     models: Models,
     activity: Option<String>,
     hides_stop: bool,
+    /// Where the agent works, if that's another device.
+    device: Option<String>,
+    /// The user may see everything and change nothing.
+    is_view_only: bool,
 }
+
+/// How much is shown of the name of a device, in characters. Kedge never gives them longer ones.
+const LONGEST_NAME: usize = 60;
+
+/// What extensions draw is asked for when there are this many rows left until it's on the screen. So
+/// it's usually there when the user gets to it.
+const NEARBY: usize = 20;
 
 impl Document {
     pub fn new(chat: &ChatState) -> Self {
@@ -114,6 +134,49 @@ impl Document {
 
     pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+
+    /// Shows rows that aren't from a chat. Only for a document that has no chat.
+    pub fn show(&mut self, mut rows: Vec<Row>) -> Vec<Change> {
+        item::keep_same(&self.rows, &mut rows);
+        let mut edit = Edit::default();
+        // Where each of the old rows is, unless they all are where they were.
+        let mut places = HashMap::new();
+        let is_same_order = self.rows.len() == rows.len()
+            && self
+                .rows
+                .iter()
+                .zip(&rows)
+                .all(|(old, new)| old.key == new.key);
+        if !is_same_order {
+            places.extend(
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| (row.key, index)),
+            );
+        }
+        let mut next = 0;
+        for (index, row) in rows.into_iter().enumerate() {
+            let place = match is_same_order {
+                true => Some(index),
+                false => places.get(&row.key).copied(),
+            };
+            let Some(place) = place.filter(|place| *place >= next) else {
+                edit.replace(0, vec![row]);
+                continue;
+            };
+            if place > next {
+                edit.replace(place - next, Vec::new());
+            }
+            match self.rows[place].is_same(&row) {
+                true => edit.keep(1),
+                false => edit.replace(1, vec![row]),
+            }
+            next = place + 1;
+        }
+        edit.replace(self.rows.len() - next, Vec::new());
+        edit.finish(&mut self.rows)
     }
 
     /// Where a row is now.
@@ -179,6 +242,7 @@ impl Document {
                 !is_first
             }
             Content::Detail(Detail::Fold(_)) => true,
+            Content::View(_) | Content::Drawn(_) => false,
             Content::Block { block, .. } => {
                 matches!(&block.kind, Kind::Code(code) if !code.is_first)
             }
@@ -194,6 +258,9 @@ impl Document {
 
     /// The row that's closest to one that's gone, for example because a question was answered.
     pub fn nearest(&self, key: Key) -> Option<usize> {
+        if self.turns.is_empty() {
+            return None;
+        }
         let (_, rows) = self.turn_of(key)?;
         let last = rows.end.checked_sub(1).filter(|_| !rows.is_empty())?;
         if let Place::Working | Place::Footer = key.place {
@@ -280,10 +347,17 @@ impl Document {
             },
             ..key
         };
-        let was_open = self.around.open.remove(&key);
-        if !was_open {
-            self.around.open.insert(key);
-        }
+        let row = self.find(key).map(|row| &*self.rows[row].content);
+        let was_open = match row {
+            Some(Content::Line(line)) => line.is_open == Some(true),
+            _ => self.around.open.contains(&key),
+        };
+        let (from, to) = match was_open {
+            true => (&mut self.around.open, &mut self.around.closed),
+            false => (&mut self.around.closed, &mut self.around.open),
+        };
+        from.remove(&key);
+        to.insert(key);
         self.make_again(key, !was_open)
     }
 
@@ -294,6 +368,7 @@ impl Document {
 
     fn make_again(&mut self, key: Key, tries_again: bool) -> Vec<Change> {
         self.around.contents.tries_again = tries_again;
+        self.around.drawings.tries_again = tries_again;
         let changes = self.renew(|turn| {
             let is_it = turn.number == key.turn;
             if is_it {
@@ -302,6 +377,7 @@ impl Document {
             is_it
         });
         self.around.contents.tries_again = false;
+        self.around.drawings.tries_again = false;
         changes
     }
 
@@ -323,6 +399,90 @@ impl Document {
         self.around.contents.loaded(read, result);
         let name = read.name();
         self.renew(|turn| turn.forget_content(&name))
+    }
+
+    /// Which extensions draw blocks of code. `None` if no extension may draw anything here, whether
+    /// that's code or what the user sees of a tool.
+    pub fn set_painters(&mut self, painters: Option<Painters>) -> Vec<Change> {
+        let drawings = &mut self.around.drawings;
+        let was_off = std::mem::replace(&mut drawings.is_off, painters.is_none());
+        let languages = drawings.set_painters(painters.unwrap_or_default());
+        let has_switched = was_off != drawings.is_off;
+        if drawings.is_off {
+            drawings.clear();
+        }
+        match languages {
+            None if !has_switched => Vec::new(),
+            languages => {
+                let languages = languages.unwrap_or_default();
+                self.renew(|turn| turn.forget_drawings(has_switched, &languages))
+            }
+        }
+    }
+
+    /// These rows are on the screen. Returns what has to be drawn for them and for those nearby. It
+    /// says that only once, and [`Self::drawn`] is the answer.
+    pub fn see(&mut self, rows: Range<usize>) -> Vec<Order> {
+        let last = self.rows.len();
+        let start = rows.start.saturating_sub(NEARBY).min(last);
+        self.near = start..(rows.end + NEARBY).min(last);
+        let wanted = self.rows[self.near.clone()].iter();
+        let wanted = wanted.filter(|row| row.is_wanted);
+        let mut subjects: Vec<_> = wanted.filter_map(|row| row.subject.as_ref()).collect();
+        subjects.dedup();
+        let drawings = &mut self.around.drawings;
+        let orders = subjects.into_iter().filter_map(|it| drawings.ask(it));
+        orders.collect()
+    }
+
+    /// The order that somebody waits for, if there's one about this subject.
+    pub fn order(&self, subject: Subject) -> Option<Order> {
+        self.around.drawings.order(subject)
+    }
+
+    /// Takes what was made for an order, or why that didn't work. If it's empty, the extension
+    /// doesn't want to draw this. Nothing happens if there's a newer order by now.
+    pub fn drawn(&mut self, order: &Order, result: Result<Sheet, String>) -> Vec<Change> {
+        let shown = match result {
+            Ok(sheet) if sheet.is_empty() => Shown::Nothing,
+            Ok(sheet) => Shown::Sheet(Arc::new(sheet)),
+            Err(problem) => Shown::Failed(safe::message(&problem).into_owned()),
+        };
+        let drawings = &mut self.around.drawings;
+        if !drawings.answered(order, shown) {
+            return Vec::new();
+        }
+        let near = self.rows.iter().take(self.near.end).skip(self.near.start);
+        let mut seen: Vec<_> = near.filter_map(|row| row.subject.as_ref()).collect();
+        seen.push(&order.subject);
+        seen.dedup();
+        let mut gone = drawings.make_room(|it| seen.iter().any(|seen| ***seen == *it));
+        gone.push(order.subject.clone());
+        self.renew(|turn| turn.forget_subjects(&gone))
+    }
+    /// If a row is in the drawing of a block of code: all rows of that drawing, and those of the code
+    /// as the model has written it.
+    pub(crate) fn written(&self, index: usize) -> Option<(Range<usize>, Vec<Row>)> {
+        let key = self.rows.get(index)?.key;
+        let Place::Drawn(block, _) = key.place else {
+            return None;
+        };
+        let is_same = |row: &&Row| {
+            let is_same_block = matches!(row.key.place, Place::Drawn(it, _) if it == block);
+            is_same_block && (row.key.turn, row.key.part) == (key.turn, key.part)
+        };
+        let before = self.rows[..index].iter().rev().take_while(is_same);
+        let start = index - before.count();
+        // The code is there instead of the drawing.
+        if let Content::Drawn(drawn) = &*self.rows[start].content
+            && drawn.shows_code == Some(true)
+        {
+            return None;
+        }
+        let end = index + self.rows[index..].iter().take_while(is_same).count();
+        let turn = self.turns.iter().find(|turn| turn.number == key.turn)?;
+        let item = turn.items.iter().find(|item| item.part == key.part)?;
+        Some((start..end, item.written(key.turn, block as usize)?))
     }
 
     /// Remembers what the user has decided about a call or a turn, until the host knows it. If
@@ -373,8 +533,43 @@ impl Document {
         self.renew(|turn| turn.is_live())
     }
 
-    /// The turn that a row belongs to, and all rows of it.
+    /// The name of the device where the agent works, if that's another one. Every question says it.
+    pub fn set_device(&mut self, name: Option<&str>) -> Vec<Change> {
+        let device = name.map(|name| match safe::joined(name, LONGEST_NAME) {
+            // Nobody should think that it's this one.
+            name if name.is_empty() => "another device".to_owned(),
+            name => name,
+        });
+        if device == self.around.device {
+            return Vec::new();
+        }
+        self.around.device = device;
+        self.renew(Turn::forget_decisions)
+    }
+
+    /// Whether the user may only watch. Then the rows offer nothing that would change something.
+    pub fn set_view_only(&mut self, is_view_only: bool) -> Vec<Change> {
+        if is_view_only == self.around.is_view_only {
+            return Vec::new();
+        }
+        self.around.is_view_only = is_view_only;
+        // Whoever may only watch can't let an extension draw something.
+        let languages = self.around.drawings.languages();
+        self.renew(|turn| {
+            let has_code = turn.forget_drawings(false, &languages);
+            turn.forget_decisions() || has_code
+        })
+    }
+
+    pub fn is_view_only(&self) -> bool {
+        self.around.is_view_only
+    }
+
+    /// The turn that a row belongs to, and all rows of it. Without a chat, that's everything.
     fn turn_of(&self, key: Key) -> Option<(usize, Range<usize>)> {
+        if self.turns.is_empty() {
+            return Some((0, 0..self.rows.len()));
+        }
         let mut start = self.older_count();
         for (index, turn) in self.turns.iter().enumerate() {
             if turn.number == key.turn {
@@ -415,7 +610,9 @@ impl Document {
             },
             gap: Gap::None,
             level: 0,
-            is_asked: false,
+            frame: Frame::None,
+            subject: None,
+            is_wanted: false,
             content: Arc::new(Content::Older(state.clone())),
         });
         row.into_iter().collect()

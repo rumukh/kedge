@@ -36,6 +36,9 @@ const LONGEST_SAVE: Duration = Duration::from_secs(2);
 
 pub fn main() -> ExitCode {
     let arguments = Arguments::read();
+    if let Some(device) = &arguments.on {
+        link::work_on(device);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -153,7 +156,10 @@ async fn or_ctrl_c<T>(work: impl Future<Output = Result<T>>) -> Result<Option<T>
     tokio::select! {
         biased;
         Ok(()) = tokio::signal::ctrl_c() => {
-            screen::note("If the agent is working, it goes on. `kedge stop` stops it.");
+            let program = link::program();
+            screen::note(&format!(
+                "If the agent is working, it goes on. `{program} stop` stops it."
+            ));
             Ok(None)
         }
         done = work => done.map(Some),

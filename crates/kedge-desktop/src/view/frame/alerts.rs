@@ -10,7 +10,7 @@ use crate::{
     key::SessionKey,
     message,
     sessions::{Moment, State},
-    view::{IsTest, system},
+    view::{IsTest, come_to_front},
 };
 
 /// Only what's still so after this time is worth a notification. The next prompt may have been
@@ -44,10 +44,7 @@ impl Frame {
         let (this, window) = (cx.weak_entity(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
             let _ = window.update(cx, |_, window, cx| {
-                if let Some(number) = system::number(window) {
-                    // Windows calls the window back at once.
-                    cx.spawn(async move |_| system::activate(number)).detach();
-                }
+                come_to_front(window, cx);
                 let _ = this.update(cx, |this, cx| {
                     let mut alerts = this.alerts.iter();
                     let alert = alerts.find(|alert| alert.tag() == *response.tag);
@@ -92,20 +89,28 @@ impl Frame {
         let Some(entry) = hosts.entry(&key) else {
             return;
         };
+        let host = hosts.get(&key.host);
         let text = match (moment, entry.state) {
-            (Moment::Asks, State::Asks) => "The agent needs your answer.".to_owned(),
+            (Moment::Asks, State::Asks) if host.can_change() => {
+                "The agent needs your answer.".to_owned()
+            }
+            (Moment::Asks, State::Asks) => "The agent needs an answer.".to_owned(),
             (Moment::Failed, State::Failed) if !entry.is_read => {
                 "The agent couldn't go on.".to_owned()
             }
             (Moment::Done, State::New) => {
-                let chat = hosts.get(&key.host).chat(&key.chat());
+                let chat = host.chat(&key.chat());
                 let words = chat.and_then(message::last_words);
                 words.unwrap_or_else(|| "The agent is done.".into())
             }
             // It isn't like that any more, or somebody has seen it.
             _ => return,
         };
-        let title = entry.title.clone();
+        // Windows cuts off the end of a long title.
+        let title = match host.place() {
+            Some(place) => format!("{place}: {}", entry.title),
+            None => entry.title.clone(),
+        };
         self.take_back(|alert| alert.key == key, cx);
         let alert = Alert { key, title, text };
         if !cx.global::<IsTest>().0 {

@@ -209,24 +209,25 @@ async fn if_there_is_no_new_token_its_reason_counts() {
 /// the user's bill, larger than the loop knows.
 #[tokio::test]
 async fn nothing_else_is_tried_again() {
-    for (status, kind) in [
-        (400, ModelErrorKind::Rejected),
-        (413, ModelErrorKind::InputTooLong),
-        (429, ModelErrorKind::RateLimited),
-        (500, ModelErrorKind::Unavailable),
-        (529, ModelErrorKind::Unavailable),
+    let named = |code: &str| format!(r#"{{"error":{{"code":"{code}"}}}}"#);
+    for (status, code, kind) in [
+        (400, "model_not_supported", ModelErrorKind::Rejected),
+        (403, "cyber_policy", ModelErrorKind::Rejected),
+        (413, "", ModelErrorKind::InputTooLong),
+        (429, "", ModelErrorKind::RateLimited),
+        (500, "", ModelErrorKind::Unavailable),
+        (529, "", ModelErrorKind::Unavailable),
     ] {
-        let answer = Answer::new(status, "application/json", "{}").with_header("retry-after", "7");
-        let server = Server::start([answer]).await;
+        for api in APIS {
+            let answer = Answer::new(status, "application/json", named(code));
+            let server = Server::start([answer.with_header("retry-after", "7")]).await;
 
-        let reason = failure(&provider(&server.url), Api::Messages).await;
+            let reason = failure(&provider(&server.url), api).await;
 
-        assert_eq!(
-            (reason.kind, server.requests().len()),
-            (kind, 1),
-            "{status}"
-        );
-        assert_eq!(reason.retry_after, Some(Duration::from_secs(7)));
+            let requests = server.requests().len();
+            assert_eq!((reason.kind, requests), (kind, 1), "{api:?} {status}");
+            assert_eq!(reason.retry_after, Some(Duration::from_secs(7)));
+        }
     }
 }
 
@@ -256,6 +257,7 @@ async fn no_error_contains_the_token() {
         }
     }
 }
+
 #[tokio::test]
 async fn an_answer_of_another_kind_is_not_a_stream() {
     let elsewhere =

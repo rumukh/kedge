@@ -12,7 +12,7 @@ use std::{
 
 use kedge_link::place::Place;
 use kedge_supervisor::{
-    launch::{self, IN_THE_WAY, PROBLEM},
+    launch::{self, IN_THE_WAY, LAUNCHED, PROBLEM},
     platform::no_error_dialogs,
     run::{CHECK, own_folder},
     start::host_program,
@@ -123,6 +123,17 @@ pub fn run_with(
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(PROBLEM, cant_start(error)),
     }
+}
+
+/// Says something to the program that watches this one. Returns whether there is one.
+pub fn tell_launcher(words: &str) -> bool {
+    let is_watched = env::var_os(LAUNCHED).is_some();
+    if is_watched {
+        // It has gone if nobody listens.
+        let words = words.replace(['\r', '\n'], " ");
+        let _ = writeln!(io::stdout(), "{words}");
+    }
+    is_watched
 }
 
 /// For whoever wants to change to this version, see [`CHECK`].

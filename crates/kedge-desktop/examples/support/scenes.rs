@@ -3,25 +3,29 @@
 use std::{fs, path::PathBuf, time::Duration};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, Focusable as _, IntoElement,
-    Keystroke, ParentElement as _, QuitMode, Render, Styled as _, Window, WindowOptions, div, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, Focusable as _, Keystroke,
+    QuitMode, Window, WindowOptions, px, size,
 };
 use image::RgbaImage;
 use kedge_desktop::{
     change::Versioned,
+    folder::Folder,
     host::Host,
     key::{HostId, SessionKey},
     link::{Connection, Link, Update},
     settings::{Appearance, Settings},
     view::{self, frame::Frame, hosts::Hosts, look::Fonts, next::Here},
 };
-use kedge_link::place::Place;
+use kedge_link::{
+    devices::Rights,
+    place::Place,
+    remote::{key::DeviceKey, known},
+};
 use kedge_supervisor::{
     state::{self, StateFile, Version},
     version::{Manifest, Versions},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -31,27 +35,42 @@ const WIDTH: f32 = 1_280.0;
 const HEIGHT: f32 = 860.0;
 /// So that the pictures are also sharp on screens with small pixels. With more, the window would
 /// be larger than most screens, and Windows doesn't allow that.
-const SCALE: f32 = 1.6;
-
-/// The window has as many pixels as the picture, but they're smaller than usual. So the frame
-/// only gets a part of it.
-struct Part {
-    frame: Entity<Frame>,
-}
-
-impl Render for Part {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(WIDTH)).h(px(HEIGHT)).child(self.frame.clone())
-    }
-}
+const SCALE: f32 = 1.5;
 
 struct Scene {
     name: &'static str,
     updates: fn() -> Vec<Update>,
+    /// The same for a host on another device.
+    there: fn() -> Vec<Update>,
     /// What the user does then.
     then: fn(&mut Frame, &mut Window, &mut Context<Frame>),
     typed: &'static str,
     keys: &'static [&'static str],
+}
+
+fn nothing() -> Vec<Update> {
+    Vec::new()
+}
+
+fn server(rights: &str, status: u32) -> Vec<Update> {
+    vec![
+        world::welcome(rights),
+        world::connected(),
+        world::about(world::signed_in()),
+        world::models(),
+        world::sessions_there(status),
+    ]
+}
+
+fn id_there(frame: &Frame, cx: &App) -> HostId {
+    let hosts = frame.hosts().read(cx);
+    let there = hosts.iter().find(|host| host.device.is_some());
+    there.expect("the server is there").id.clone()
+}
+
+fn open_there(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    let there = SessionKey::new(&id_there(frame, cx), world::SESSION);
+    frame.open(there, window, cx);
 }
 
 fn host() -> Vec<Update> {
@@ -69,11 +88,15 @@ fn with(mut updates: Vec<Update>, more: impl IntoIterator<Item = Update>) -> Vec
 }
 
 fn finished() -> Vec<Update> {
+    finished_with(world::details(true, 82_400))
+}
+
+fn finished_with(details: Value) -> Vec<Update> {
     let title = "Drafts survive a crash";
     with(
         host(),
         [
-            world::session(title, world::details(true, 82_400)),
+            world::session(title, details),
             world::chat(&world::conversation()),
         ],
     )
@@ -128,6 +151,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "conversation",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -145,6 +169,7 @@ const SCENES: &[Scene] = &[
                 ],
             )
         },
+        there: nothing,
         then: open,
         typed: "Use the same thread as for drafts",
         keys: &[],
@@ -162,6 +187,7 @@ const SCENES: &[Scene] = &[
                 ],
             )
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -169,15 +195,41 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "new-session",
         updates: host,
-        then: |frame, window, cx| frame.start(None, window, cx),
+        there: nothing,
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
         typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "begin-there",
+        updates: host,
+        there: || server("full", 1 | 32),
+        then: |frame, window, cx| {
+            let there = id_there(frame, cx);
+            frame.start(&there, None, window, cx);
+        },
+        typed: "",
+        keys: &["down"],
+    },
+    Scene {
+        name: "trust-there",
+        updates: host,
+        there: || server("full", 1 | 32),
+        then: |frame, window, cx| {
+            let there = id_there(frame, cx);
+            let folder = Folder::new("/srv/monitoring");
+            frame.start(&there, Some(folder), window, cx);
+        },
+        typed: "Tell me when the disk is nearly full",
         keys: &[],
     },
     Scene {
         name: "trust",
         updates: host,
+        there: nothing,
         then: |frame, window, cx| {
-            frame.start(Some(r"C:\work\website".into()), window, cx);
+            let folder = Folder::new(r"C:\work\website");
+            frame.start(&HostId::here(), Some(folder), window, cx);
         },
         typed: "The menu should also work with the keyboard",
         keys: &[],
@@ -195,7 +247,8 @@ const SCENES: &[Scene] = &[
                 Update::Sessions(Vec::new()),
             ]
         },
-        then: |frame, window, cx| frame.start(None, window, cx),
+        there: nothing,
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
         typed: "",
         keys: &[],
     },
@@ -209,6 +262,7 @@ const SCENES: &[Scene] = &[
                 [Update::Connection(Connection::NoHost(problem.into()))],
             )
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -216,13 +270,31 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "models",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["ctrl-m", "down", "tab"],
     },
     Scene {
+        name: "level-with-price",
+        updates: || finished_with(world::details_with_price()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m"],
+    },
+    Scene {
+        name: "level-with-price-elsewhere",
+        updates: || finished_with(world::details_with_price()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "up"],
+    },
+    Scene {
         name: "commands",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["f1", "down"],
@@ -230,6 +302,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "rename",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["f2"],
@@ -237,6 +310,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "delete",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["f1", "d", "e", "l", "e", "t", "e", "enter"],
@@ -244,9 +318,18 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "settings",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["ctrl-,"],
+    },
+    Scene {
+        name: "devices",
+        updates: || with(finished(), [world::guests()]),
+        there: || with(server("full", 1 | 32), [world::guests()]),
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-d"],
     },
     Scene {
         name: "version",
@@ -254,6 +337,7 @@ const SCENES: &[Scene] = &[
             let waits = world::about_with(world::signed_in(), world::waiting());
             with(finished(), [waits])
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -275,6 +359,7 @@ const SCENES: &[Scene] = &[
                 ],
             )
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -291,13 +376,67 @@ const SCENES: &[Scene] = &[
                 ],
             )
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &["f7", "down"],
     },
     Scene {
+        name: "another-device",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("full", 24),
+                [
+                    world::session(title, world::details(true, 121_000)),
+                    world::chat(&world::asking()),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "device-away",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("full", 1 | 32),
+                [
+                    world::session(title, world::details(true, 82_400)),
+                    world::chat(&world::conversation()),
+                    world::away(),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "Does it also work without a network?",
+        keys: &[],
+    },
+    Scene {
+        name: "only-watching",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("viewOnly", 8),
+                [
+                    world::session(title, world::details(true, 104_000)),
+                    world::chat(&world::at_work()),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
         name: "search",
         updates: host,
+        there: nothing,
         then: |frame, window, cx| {
             let list = frame.list().clone();
             list.update(cx, |list, cx| list.focus_search(window, cx));
@@ -351,26 +490,40 @@ async fn take(scene: &'static Scene, appearance: Appearance, cx: &mut AsyncApp) 
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), Link::to_nowhere())));
-            let frame = cx.new(|cx| Frame::new(hosts, window, cx));
-            cx.new(|_| Part { frame })
+            cx.new(|cx| Frame::new(hosts, window, cx))
         })
     });
-    let (window, part) = opened.await.expect("the window can be opened");
-    let frame = part.read_with(cx, |part, _| part.frame.clone());
+    let (window, frame) = opened.await.expect("the window can be opened");
+    enlarge(window, cx).await;
     prepare(scene, window, &frame, cx).await;
     let picture = window.update(cx, |_, window, cx| {
-        window.set_scale_factor(SCALE);
         window.draw(cx).clear(cx);
         window.draw(cx).clear(cx);
         let picture = window.render_to_image();
         window.remove_window();
         picture
     });
-    let picture = picture
-        .expect("the window is open")
-        .expect("it can be drawn");
-    let (width, height) = ((WIDTH * SCALE) as u32, (HEIGHT * SCALE) as u32);
-    image::imageops::crop_imm(&picture, 0, 0, width, height).to_image()
+    let picture = picture.expect("the window is open");
+    picture.expect("it can be drawn")
+}
+
+/// Brings the window to a screen where everything is larger. It only gets a size when it's shown, and
+/// that never happens.
+async fn enlarge(window: AnyWindowHandle, cx: &mut AsyncApp) {
+    let wanted = size(px(WIDTH), px(HEIGHT));
+    let _ = window.update(cx, |_, window, _| desktop::set_scale(window, SCALE));
+    let is_done = |_, window: &mut Window, _: &mut App| {
+        let has_scale = window.scale_factor() == SCALE;
+        if has_scale && window.viewport_size() != wanted {
+            window.resize(wanted);
+        }
+        has_scale && window.viewport_size() == wanted
+    };
+    while !window.update(cx, is_done).expect("the window is open") {
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
 }
 
 async fn prepare(
@@ -380,14 +533,21 @@ async fn prepare(
     cx: &mut AsyncApp,
 ) {
     let _ = window.update(cx, |_, window, cx| {
-        // It only gets a size when it's shown, and that never happens.
-        window.resize(size(px(WIDTH * SCALE), px(HEIGHT * SCALE)));
         desktop::activate(window);
         frame.update(cx, |frame, cx| {
             let hosts = frame.hosts().clone();
             hosts.update(cx, |hosts, cx| {
                 for update in (scene.updates)() {
                     hosts.take(&HostId::here(), update, cx);
+                }
+                let there = (scene.there)();
+                if there.is_empty() {
+                    return;
+                }
+                let device = another_device();
+                hosts.set_devices(std::slice::from_ref(&device), cx);
+                for update in there {
+                    hosts.take(&HostId::of(&device.id()), update, cx);
                 }
             });
             (scene.then)(frame, window, cx);
@@ -425,6 +585,18 @@ async fn prepare(
     for _ in 0..3 {
         wait(cx).await;
         let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+    }
+}
+
+fn another_device() -> known::Device {
+    let folder = tempfile::tempdir().expect("there's a place for a key");
+    let key = DeviceKey::load(folder.path()).expect("a key can be made");
+    known::Device {
+        name: "server".into(),
+        key: key.public(),
+        rights: Rights::Full,
+        addresses: Vec::new(),
+        last_seen: None,
     }
 }
 

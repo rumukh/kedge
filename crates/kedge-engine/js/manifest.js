@@ -22,7 +22,7 @@ const parametersOf = (parameters) =>
 
 const HOOKS = ["beforePrompt", "beforeCall", "afterCall", "beforeEnd"];
 
-function needsOf({ network, secrets, programs, folders, conversation } = {}) {
+function needsOf({ network, secrets, programs, folders, conversation, costs } = {}) {
   const reasons = (record) => entries(record).map(([name, why]) => ({ name, why }));
   return {
     network: reasons(network),
@@ -30,6 +30,7 @@ function needsOf({ network, secrets, programs, folders, conversation } = {}) {
     programs: reasons(programs),
     folders: entries(folders).map(([path, { access, why }]) => ({ path, access, why })),
     conversation,
+    costs,
   };
 }
 
@@ -51,9 +52,10 @@ export function manifestOf(definition) {
       key,
       confirm,
     })),
-    panels: entries(definition.panels).map(([name, { title, refresh }]) => ({
+    panels: entries(definition.panels).map(([name, { title, key, refresh }]) => ({
       name,
       title,
+      key,
       refresh: refresh?.seconds,
     })),
     hooks: HOOKS.filter((name) => typeof definition.hooks?.[name] === "function"),

@@ -7,7 +7,7 @@ use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    message::{AssistantMessage, Message},
+    message::{AssistantMessage, Cost, Message},
     tool::ToolSpec,
 };
 
@@ -41,12 +41,30 @@ pub struct ModelRequest {
     pub model: String,
     /// One of the model's [`efforts`](ModelInfo::efforts). `None` leaves it to the server.
     pub effort: Option<String>,
+    /// Who was asked within [`history`](Self::history), and with which effort. A new entry starts
+    /// with each request for which one of the two is different than for the request before. The
+    /// last one is this request. Empty if nothing has ever changed.
+    ///
+    /// With it, a provider can send what was sent before unchanged, so that the server still finds
+    /// it in its cache. That's why a request also counts if the user has stopped it before there
+    /// was a reply.
+    pub asked: Vec<Asked>,
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     pub history: Vec<Arc<Message>>,
     /// The same for all requests of a conversation, so that they reach the same prompt cache.
     pub cache_key: String,
     pub max_output_tokens: Option<u32>,
+}
+
+/// See [`ModelRequest::asked`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    /// The first message that the request before didn't have yet, apart from its reply. If there's
+    /// none, it's the length of the history.
+    pub from: usize,
+    pub model: String,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +80,33 @@ pub struct ModelInfo {
     pub accepts_images: bool,
     /// `None` if a token costs the same in a long request.
     pub price_step: Option<PriceStep>,
+    /// How long the server keeps a conversation in its cache, from the start of the last request
+    /// that had it. What's in there costs a fraction of the normal price. `None` if nobody knows.
+    pub cache_minutes: Option<u32>,
+    /// Some servers promise to keep it for longer than that, but only from its first request on,
+    /// however many come after that one. It's in the cache until both times are over.
+    pub cache_minutes_from_start: Option<u32>,
+    /// Whether it pays off to send the last request once more before that, because then the server
+    /// keeps the conversation for as long again.
+    pub cache_renews: bool,
+    /// How much more each token of a conversation costs in the first request with another effort,
+    /// because the server then finds nothing in its cache. `None` if it still does, or if nobody
+    /// knows the price.
+    pub new_effort_price: Option<Cost>,
+}
+
+impl ModelInfo {
+    /// What it costs to change the effort in a conversation with this many tokens. See
+    /// [`new_effort_price`](Self::new_effort_price).
+    pub fn cost_of_new_effort(&self, tokens: u64) -> Option<Cost> {
+        let price = self.new_effort_price?;
+        let step = self.price_step.filter(|step| tokens > step.tokens);
+        let times = step.map_or(1.0, |step| step.input);
+        Some(Cost {
+            nanos: (tokens as f64 * price.nanos as f64 * times) as u64,
+            ..price
+        })
+    }
 }
 
 /// With more input than this, every token of a request costs more, not only those above it.

@@ -99,6 +99,7 @@ impl Computer {
         kept
     }
 }
+
 const PROGRAM: &str = "copilot-runtime.exe";
 pub const KEPT: &str = "kedge";
 
@@ -142,8 +143,19 @@ async fn models_that_cannot_be_called_are_left_out() {
             accepts_images: true,
             // Long requests cost the same.
             price_step: None,
+            cache_minutes: Some(60),
+            cache_minutes_from_start: None,
+            cache_renews: true,
+            new_effort_price: None,
         }
     );
+    // Haiku 4.5 has no price for an hour, and nobody knows it for Gemini.
+    let minutes = models[1..].iter().map(|model| model.info.cache_minutes);
+    assert_eq!(minutes.collect::<Vec<_>>(), [Some(5), Some(30), None]);
+    let promised = models[1..].iter();
+    let promised = promised.map(|model| model.info.cache_minutes_from_start);
+    assert_eq!(promised.collect::<Vec<_>>(), [None, Some(720), None]);
+    assert!(models[1..].iter().all(|model| !model.info.cache_renews));
     let steps = models[1..].iter().map(|model| model.info.price_step);
     let gpt = PriceStep {
         tokens: 272_000,
@@ -152,7 +164,19 @@ async fn models_that_cannot_be_called_are_left_out() {
     };
     assert_eq!(steps.collect::<Vec<_>>(), [None, Some(gpt), None]);
     assert!(models[0].adaptive_thinking && !models[1].adaptive_thinking);
-
+    let abilities = models.iter().map(|model| {
+        let default = model.default_effort.as_deref();
+        (default, model.can_change_effort, model.has_cache_options)
+    });
+    assert_eq!(
+        abilities.collect::<Vec<_>>(),
+        [
+            (Some("medium"), true, false),
+            (None, false, false),
+            (Some("medium"), true, true),
+            (Some("medium"), false, false),
+        ]
+    );
     // One answer is enough for everything, and then the runtime has to go.
     copilot.model("gpt-6-luna").await.unwrap();
     copilot.models().await.unwrap();
@@ -239,6 +263,7 @@ async fn it_is_clear_whether_signing_in_would_help() {
         assert_eq!(reason.kind, kind, "{reason}");
     }
 }
+
 #[tokio::test]
 async fn an_old_list_is_better_than_none() {
     let computer = Computer::new(signed_in());
@@ -361,6 +386,7 @@ async fn nobody_waits_long_for_a_newer_list() {
     copilot.account().await.unwrap();
     assert_eq!(computer.starts().len(), 3);
 }
+
 /// It would look as if there were fewer models.
 #[tokio::test]
 async fn a_list_that_is_cut_short_by_the_network_is_no_list() {

@@ -6,10 +6,14 @@ use serde_json::json;
 use super::*;
 use crate::{
     call::{Detail, Known},
+    drawings::{Painter, Painters},
     markdown::Kind,
     random::{Random, Talk},
     sample::{Chat, question},
+    spot::{Spot, spots},
 };
+
+mod drawings;
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
 fn show(document: &Document) -> Vec<String> {
@@ -33,6 +37,14 @@ fn show_content(content: &Content) -> String {
     let text = content.text().map_or("", |text| text.text());
     match content {
         Content::Older(older) => format!("older {older:?}"),
+        Content::View(view) => format!("view {}", view.copy(&(0..view.length()))),
+        Content::Drawn(drawn) => {
+            let code = match drawn.shows_code {
+                Some(true) => " (as code)",
+                Some(false) | None => "",
+            };
+            format!("from {}{code}", drawn.extension)
+        }
         Content::Prompt(prompt) => {
             let mut shown = format!("> {text}");
             for more in prompt
@@ -90,8 +102,14 @@ fn show_content(content: &Content) -> String {
         }
         Content::Detail(Detail::Fold(text)) => format!("fold {}", text.text()),
         Content::Detail(_) => format!("detail {text}"),
-        Content::Question(question) => format!("? {}: {text}", question.title),
+        Content::Question(question) => {
+            let place = question.device.iter().map(|name| format!(" on {name}"));
+            format!("? {}{}: {text}", question.title, place.collect::<String>())
+        }
+        Content::Choice(choice) if choice.is_view_only => "choice of somebody else".to_owned(),
         Content::Choice(choice) => {
+            let place = choice.device.iter().map(|name| format!(" on {name}"));
+            let place: String = place.collect();
             let known = match choice.known {
                 Known::All => "",
                 Known::Coming => " coming",
@@ -102,7 +120,10 @@ fn show_content(content: &Content) -> String {
                 .answer
                 .map_or(String::new(), |it| format!(" sent {it}"));
             let problem = choice.problem.iter().map(|it| format!(" ({it})"));
-            format!("choice{known}{answer}{}", problem.collect::<String>())
+            format!(
+                "choice{place}{known}{answer}{}",
+                problem.collect::<String>()
+            )
         }
         Content::Note(note) => format!("{:?} {text}", note.tone),
         Content::Failure(failure) => {
@@ -113,7 +134,11 @@ fn show_content(content: &Content) -> String {
         }
         Content::Footer(footer) => format!("{:?} {}", footer.end, footer.parts.join(", ")),
         Content::Working(working) => {
-            let asks = if working.asks { " asks" } else { "" };
+            let asks = match (working.asks, working.is_view_only) {
+                (false, _) => "",
+                (true, false) => " asks",
+                (true, true) => " asks somebody else",
+            };
             let stopping = if working.is_stopping { " stopping" } else { "" };
             let activity = working.activity.as_deref().unwrap_or_default();
             format!("working{asks}{stopping} {activity}")
@@ -126,14 +151,33 @@ fn show_content(content: &Content) -> String {
 /// Follows a chat, and checks after each step that everything is right.
 struct Follower {
     document: Document,
+    painters: Option<Painters>,
     /// What somebody has who only applies the changes.
     copy: Vec<Row>,
 }
 
+/// This extension draws code in `csv`.
+fn drawn_by(extension: &str, version: u32) -> Option<Painters> {
+    let extension = extension.to_owned();
+    let painter = Painter { extension, version };
+    Some(Painters::from([("csv".to_owned(), painter)]))
+}
+
+fn painters(version: u32) -> Option<Painters> {
+    drawn_by("charts", version)
+}
+
 impl Follower {
+    fn set_painters(&mut self, painters: Option<Painters>) {
+        self.painters.clone_from(&painters);
+        let changes = self.document.set_painters(painters);
+        self.apply(changes);
+    }
+
     fn new() -> Self {
         Self {
             document: Document::default(),
+            painters: Some(Painters::new()),
             copy: Vec::new(),
         }
     }
@@ -169,10 +213,12 @@ impl Follower {
     /// The same, if the user hasn't opened anything.
     fn check(&mut self, chat: &Chat) {
         self.update(chat);
-        let new = Document::new(&chat.state);
+        let mut new = Document::new(&chat.state);
+        new.set_painters(self.painters.clone());
         assert_eq!(show(&self.document), show(&new));
         for (row, new) in self.document.rows().iter().zip(new.rows()) {
             assert_eq!(row.content, new.content);
+            assert_eq!((&row.subject, row.is_wanted), (&new.subject, new.is_wanted));
         }
     }
 }
@@ -486,6 +532,113 @@ fn a_question_stands_alone() {
 }
 
 /// Whether there's an older file is what matters most about it.
+/// The start of a long one isn't visible any more where the buttons are.
+#[test]
+fn a_question_says_twice_on_which_device_it_is() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("shell");
+    chat.ask(&id, "Run x", json!({ "command": "x" }), "Why");
+    let mut follower = Follower::new();
+    follower.check(&chat);
+    let here = show(&follower.document);
+    for (name, shown) in [
+        ("server", "server"),
+        (" My\n old  PC ", "My old PC"),
+        ("a\u{202e}b", "a[U+202E]b"),
+        // Nobody should think that it's this one.
+        ("", "another device"),
+    ] {
+        let changes = follower.document.set_device(Some(name));
+        // The same command does something else there, so all of it has to be read again.
+        let changed: Vec<_> = changes.iter().map(|it| (it.old.clone(), it.new)).collect();
+        assert_eq!(changed, [(1..4, 3)], "{name:?}");
+        follower.apply(changes);
+        let mut expected = here.clone();
+        expected[1] = format!("#? The agent wants to run a command on {shown}: Why");
+        expected[3] = format!(":choice on {shown}");
+        assert_eq!(show(&follower.document), expected);
+        assert_eq!(follower.document.set_device(Some(name)), []);
+    }
+    // So does every question after that.
+    chat.answer(&id, true);
+    let next = chat.plan("ext");
+    chat.ask_extension(&next, &question(), "");
+    follower.update(&chat);
+    let rows = show(&follower.document);
+    for expected in [
+        ":? The agent wants to add the extension checks on another device: ",
+        ":choice on another device",
+    ] {
+        assert!(rows.iter().any(|row| row == expected), "{rows:?}");
+    }
+
+    let changes = follower.document.set_device(None);
+    follower.apply(changes);
+    follower.check(&chat);
+}
+
+/// Everything is there, except for what would change something.
+#[test]
+fn whoever_may_only_watch_has_nothing_to_decide() {
+    fn decisions(document: &Document) -> Vec<Spot> {
+        let rows = document.rows().iter();
+        let spots = rows.flat_map(|row| spots(&row.content));
+        let is_reading = |spot: &Spot| matches!(spot, Spot::Toggle | Spot::Link(_) | Spot::Load);
+        spots.filter(|spot| !is_reading(spot)).collect()
+    }
+    /// This can happen while something is open.
+    fn change(follower: &mut Follower, is_view_only: bool) -> Vec<Spot> {
+        let changes = follower.document.set_view_only(is_view_only);
+        assert_ne!(changes, []);
+        follower.apply(changes);
+        assert_eq!(follower.document.set_view_only(is_view_only), []);
+        decisions(&follower.document)
+    }
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let mut follower = Follower::new();
+    follower.check(&chat);
+    assert_eq!(decisions(&follower.document), [Spot::Stop]);
+    assert_eq!(change(&mut follower, true), []);
+
+    let id = chat.plan("shell");
+    chat.ask(&id, "Run x", json!({ "command": "x" }), "Why");
+    follower.update(&chat);
+    let expected = [
+        "=> Go",
+        "#? The agent wants to run a command: Why",
+        ",detail x",
+        ":choice of somebody else",
+        ":working asks somebody else",
+    ];
+    assert_eq!(show(&follower.document), expected);
+    let all = [Spot::Deny, Spot::Approve, Spot::Stop];
+    assert_eq!(change(&mut follower, false), all);
+    // It's as if it had always been like this.
+    follower.check(&chat);
+    assert_eq!(change(&mut follower, true), []);
+    assert_eq!(show(&follower.document), expected);
+
+    for (kind, all) in [
+        ("connection", &[Spot::Resume][..]),
+        ("signInNeeded", &[Spot::SignIn, Spot::Resume]),
+    ] {
+        chat.fail(kind, "It failed.");
+        follower.update(&chat);
+        let rows = show(&follower.document);
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with("failure Elsewhere It failed.")),
+            "{rows:?}"
+        );
+        assert_eq!(decisions(&follower.document), []);
+        assert_eq!(change(&mut follower, false), all);
+        follower.check(&chat);
+        assert_eq!(change(&mut follower, true), []);
+        chat.prompt("Again");
+    }
+}
 #[test]
 fn a_question_says_if_a_file_would_be_replaced() {
     let mut chat = Chat::default();
@@ -528,11 +681,14 @@ fn an_extension_says_what_it_wants() {
     follower.check(&chat);
     let asked = show(&follower.document);
     let title = format!("#? The agent wants to add the extension checks: {others}");
-    let values = ",detail tool: kedge.publish\nfile: checks.ts\nchange: a panel for the checks";
     let expected = [
         "=> Go",
         &title,
-        ",detail Its author says: “Shows the state of the GitHub checks for the current commit.”",
+        ",detail It could send every file in the folders of your sessions to api.github.com.",
+        ",detail It could use git for anything that you can do, such as sending your files to other \
+         computers.",
+        ",detail You're asked again for each new version.",
+        ":detail Its author says: “Shows the state of the GitHub checks for the current commit.”",
         ",detail It wants to",
         ",detail reach api.github.com",
         ".detail “Reads the state of the checks”",
@@ -540,20 +696,14 @@ fn an_extension_says_what_it_wants() {
         ".detail “GitHub only shows the checks with it”",
         ",detail run git",
         ".detail “Finds out which repository and commit you work on”",
-        ":detail So it could send every file in the folders of your sessions to api.github.com.",
-        ",detail What git can do with your files and the internet, the extension can do, too: it \
-         runs with all your rights.",
-        ",detail Because it uses a secret, you're asked again for each new version.",
-        ",detail This is version 1 (3f9c2a41).",
-        values,
         ":choice",
         ":working asks",
     ];
     assert_eq!(asked, expected);
     assert!(
-        follower.document.rows()[1..16]
+        follower.document.rows()[1..14]
             .iter()
-            .all(|row| row.is_asked)
+            .all(|row| row.frame == Frame::Question)
     );
 
     // Everybody can still see later what was decided.
@@ -566,9 +716,9 @@ fn an_extension_says_what_it_wants() {
     let decided = show(&follower.document);
     let title = "#v Done: Add the extension checks: a panel for the checks 200 ms";
     assert_eq!(decided[1], title);
-    assert_eq!(decided[3], ",  detail You've allowed it to");
-    for (index, row) in expected.iter().enumerate().take(15).skip(4) {
-        assert_eq!(decided[index].replace("  detail", "detail"), *row);
+    for (index, row) in expected.iter().enumerate().take(13).skip(2) {
+        let row = row.replace("It wants to", "You've allowed it to");
+        assert_eq!(decided[index].replace("  detail", "detail"), row);
     }
 }
 
@@ -899,6 +1049,7 @@ fn following_a_chat_is_the_same_as_reading_it() {
     for _ in 0..60 {
         let mut chat = Chat::default();
         let mut follower = Follower::new();
+        follower.set_painters([Some(Painters::new()), painters(1), None][random.below(3)].clone());
         let mut talk = Talk::default();
         for _ in 0..80 {
             for _ in 0..1 + random.below(4) {

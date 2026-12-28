@@ -15,9 +15,13 @@
 //!
 //! It fills the space that it gets. Don't put it into a cached view, because GPUI would draw all
 //! rows again whenever one of them changes. Each row is a cached view already.
+//!
+//! It can also show something else than a chat, such as the panel of an extension: see
+//! [`Transcript::of_rows`].
 
 use std::{
     collections::HashMap,
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -30,10 +34,12 @@ use gpui_kit::{
 };
 
 use crate::{
-    contents::Read,
-    document::{Change, Content, Document, Key, Models, Older, Position},
+    contents::{self, Read},
+    document::{Change, Content, Document, Key, Models, Older, Position, Row},
+    drawings::{self, Order, Painters, Subject},
     guard::{Guard, Presses, Ready},
     link::Link,
+    parts::{Entry, Part, Sheet, View},
     scroll::{Item, Scroll},
     select::{Selected, Selection},
     spot::{Spot, spots},
@@ -41,12 +47,13 @@ use crate::{
 };
 
 mod bar;
-mod icon;
+pub mod icon;
 mod keys;
 mod layout;
 mod list;
 mod mouse;
 mod palette;
+pub mod parts;
 mod passage;
 mod row;
 #[cfg(test)]
@@ -57,6 +64,7 @@ use layout::{estimate, widest};
 use list::List;
 use mouse::{PressedMouse, link_at};
 use palette::Class;
+use parts::Controls;
 use row::{RowView, Shared};
 
 /// How often the transcript looks at the chat while it changes. Text that comes in faster would
@@ -156,7 +164,7 @@ pub struct Transcript {
     going_to: Option<(Position, usize)>,
     /// What was at the top of the view in the last picture, and which share of it was above that.
     /// The second one is [`Self::is_going`].
-    last_place: (Option<(Key, f32)>, bool),
+    last_place: (Option<(Key, f32)>, bool, usize),
     focus: FocusHandle,
     last_look: Option<Instant>,
     pace: Duration,
@@ -171,6 +179,8 @@ pub struct Transcript {
     passed_over: Vec<Key>,
     /// The key that opens and presses things.
     enter: Presses,
+    /// The key that presses something is still down. Another view can have heard of its end.
+    is_down: bool,
     auto_scroll: Option<Task<()>>,
     _theme: Subscription,
     /// They're there as soon as there's a window.
@@ -194,6 +204,12 @@ impl Drop for Transcript {
     }
 }
 
+/// Something of an extension that the keyboard can reach. Its place in a row can change.
+enum Named {
+    Entry(Entry),
+    Control(String),
+}
+
 /// The view shows another place now, so [`Transcript::position`] can be different.
 pub struct Scrolled;
 
@@ -211,7 +227,7 @@ impl Transcript {
     /// `document` can be made on another thread, which is a good idea for a long chat. If the
     /// chat has changed in the meantime, that doesn't matter.
     pub fn new(document: Document, source: Source, cx: &mut Context<Self>) -> Self {
-        let shared = Shared::new(cx);
+        let shared = Shared::new(None, cx);
         let margin = f32::from(shared.palette.space(1.5));
         // Usually, there's enough space for that.
         let width = widest(&shared.palette);
@@ -238,7 +254,7 @@ impl Transcript {
             width,
             scale: 1.0,
             going_to: None,
-            last_place: (None, false),
+            last_place: (None, false, 0),
             focus: cx.focus_handle().tab_stop(true),
             last_look: None,
             pace: PACE,
@@ -249,6 +265,7 @@ impl Transcript {
             answers: Presses::default(),
             passed_over: Vec::new(),
             enter: Presses::default(),
+            is_down: false,
             auto_scroll: None,
             _theme: cx.observe_global::<Theme>(Self::theme_changed),
             window: None,
@@ -258,12 +275,111 @@ impl Transcript {
         transcript
     }
 
+    /// Shows rows that aren't from a chat, such as those of a [`Sheet`](crate::parts::Sheet). It
+    /// starts at the top, and never follows what's new. `controls` draws what the user can touch.
+    pub fn of_rows(controls: Rc<dyn Controls>, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new(Document::default(), Rc::new(|_, _| {}), cx);
+        this.shared = Shared::new(Some(controls), cx);
+        let palette = &this.shared.palette;
+        let margins = (palette.space(0.4).into(), palette.space(1.2).into());
+        this.scroll = Scroll::from_start(margins, this.width.into());
+        this
+    }
+
+    /// Whether it shows something else than a chat.
+    fn is_panel(&self) -> bool {
+        self.shared.controls.is_some()
+    }
+
+    /// Shows these rows from now on. What was visible stays where it is. [`Scrolled`] comes after the
+    /// next layout, because only then, it's known what's visible.
+    pub fn show(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
+        self.last_place.2 = usize::MAX;
+        let reached = self.current.and_then(|(key, spot)| {
+            let reached = self.name_of(key, spot)?;
+            Some((key, reached))
+        });
+        let changes = self.document.show(rows);
+        self.apply(&changes, cx);
+        // Something else can be at its place now, and a key would press that.
+        if let Some((key, reached)) = reached {
+            self.current = self.find_named(key, &reached).map(|spot| (key, spot));
+        }
+    }
+
+    /// The user has gone to this field with the mouse. So the keyboard goes on from there.
+    pub fn reached(&mut self, key: Key, control: &str, cx: &mut Context<Self>) {
+        let spot = self.find_named(key, &Named::Control(control.to_owned()));
+        let reached = spot.map(|spot| (key, spot));
+        if self.current != reached {
+            self.current = reached;
+            cx.notify();
+        }
+    }
+
+    fn name_of(&self, key: Key, spot: Spot) -> Option<Named> {
+        let view = self.view_at(key)?;
+        match spot {
+            Spot::Entry(entry) => Some(Named::Entry(view.entries.get(entry)?.clone())),
+            Spot::Control(control) => {
+                let id = view.controls.get(control)?.id()?;
+                Some(Named::Control(id.to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    fn find_named(&self, key: Key, name: &Named) -> Option<Spot> {
+        let view = self.view_at(key)?;
+        match name {
+            Named::Entry(entry) => {
+                let place = view.entries.iter().position(|it| it == entry)?;
+                Some(Spot::Entry(place))
+            }
+            Named::Control(id) => {
+                let is_it = |it: &Part| it.id() == Some(id);
+                Some(Spot::Control(view.controls.iter().position(is_it)?))
+            }
+        }
+    }
+
+    /// Where a text is on the screen, for tests. It's the middle of its first letter.
+    pub fn place_of(&self, text: &str) -> Option<Point<Pixels>> {
+        let place = self.shared.texts.find(text)?;
+        self.bounds.contains(&place).then_some(place)
+    }
+
+    /// How often somebody has moved the view.
+    pub fn moves(&self) -> usize {
+        self.scroll.moves()
+    }
+
+    /// The numbers of the rows that were visible the last time.
+    pub fn visible(&self) -> Range<usize> {
+        let placed = self.scroll.placed();
+        let first = placed.first().map_or(0, |row| row.index);
+        first..placed.last().map_or(0, |row| row.index + 1)
+    }
+
+    /// Something in this row looks different now, although its content is the same. It may have
+    /// another height, too.
+    pub fn draw_again(&mut self, key: Key, cx: &mut Context<Self>) {
+        let Some(index) = self.document.find(key) else {
+            return;
+        };
+        let change = Change {
+            old: index..index + 1,
+            new: 1,
+        };
+        self.apply(&[change], cx);
+    }
+
     pub fn document(&self) -> &Document {
         &self.document
     }
 
     fn theme_changed(&mut self, cx: &mut Context<Self>) {
-        let shared = Shared::new(cx);
+        let shared = Shared::new(self.shared.controls.clone(), cx);
         if shared.palette == self.shared.palette {
             return;
         }
@@ -375,7 +491,59 @@ impl Transcript {
         result: Result<ResourceReadResult, String>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(order) = self.document.order(Subject::Far(read.clone())) {
+            let text = result.and_then(|result| contents::whole_text(&result));
+            return match text {
+                Ok(json) => Self::make(order, json, cx),
+                Err(problem) => self.made(&order, Err(problem), cx),
+            };
+        }
         let changes = self.document.loaded(read, result);
+        self.apply(&changes, cx);
+    }
+
+    /// Which extensions draw blocks of code. `None` if nothing here may come from extensions,
+    /// whether that's code or what the user sees of a tool. This can change at any time.
+    pub fn set_painters(&mut self, painters: Option<Painters>, cx: &mut Context<Self>) {
+        let changes = self.document.set_painters(painters);
+        self.apply(&changes, cx);
+    }
+
+    /// The tree of parts that an extension has made of a block of code, as JSON, see
+    /// [`Want::Draw`]. `None` if it leaves that as it is.
+    pub fn drawn(&mut self, order: &Order, tree: Option<String>, cx: &mut Context<Self>) {
+        match tree {
+            Some(json) => Self::make(order.clone(), json, cx),
+            None => self.made(order, Ok(Sheet::default()), cx),
+        }
+    }
+
+    /// Somebody sees the place for something that an extension draws.
+    fn ask_for(order: Order, cx: &mut Context<Self>) {
+        match &*order.subject {
+            Subject::Code { .. } => cx.emit(Want::Draw(order)),
+            Subject::Far(read) => cx.emit(Want::Read(read.clone())),
+            Subject::Details(json) => {
+                let json = json.clone();
+                Self::make(order, json, cx);
+            }
+        }
+    }
+
+    /// Code gets its colours there, for example, and pictures are decoded. So the thread of the
+    /// window doesn't do that.
+    fn make(order: Order, json: String, cx: &mut Context<Self>) {
+        let subject = order.subject.clone();
+        let made = cx.background_spawn(async move { drawings::make(&subject, &json) });
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            let _ = this.update(cx, |this, cx| this.made(&order, made, cx));
+        })
+        .detach();
+    }
+
+    fn made(&mut self, order: &Order, sheet: Result<Sheet, String>, cx: &mut Context<Self>) {
+        let changes = self.document.drawn(order, sheet);
         self.apply(&changes, cx);
     }
 
@@ -389,7 +557,8 @@ impl Transcript {
                 }
                 self.document.older(Older::Failed(problem))
             }
-            Want::Read(read) => self.document.loaded(read, Err(problem)),
+            Want::Read(read) => return self.loaded(read, Err(problem), cx),
+            Want::Draw(order) => return self.made(order, Err(problem), cx),
             want => match want.wish() {
                 Some((id, wish)) => self.document.sent(id, wish, Some(problem)),
                 None => return,
@@ -471,13 +640,14 @@ impl Transcript {
         self.shared.palette.look(Class::Body).line
     }
 
-    /// Stops the agent, if it's working.
+    /// Stops the agent, if it's working and the user may do that.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         // It may have started since the last look.
         self.look(cx);
         let last = self.document.rows().last().map(|row| row.content.clone());
         if let Some(Content::Working(working)) = last.as_deref()
             && !working.is_stopping
+            && !working.is_view_only
         {
             let turn = working.turn.clone();
             self.decide(Want::Stop { turn }, cx);
@@ -488,6 +658,26 @@ impl Transcript {
     /// somewhere else can leave it out.
     pub fn set_shows_stop(&mut self, shows_stop: bool, cx: &mut Context<Self>) {
         let changes = self.document.set_shows_stop(shows_stop);
+        self.apply(&changes, cx);
+    }
+
+    /// The name of the device where the agent works, if that's another one. Every question says it,
+    /// at its start and on the button that allows it, so nobody allows something in the wrong
+    /// place. Call this right after [`Self::new`], and whenever the name changes. Then an open
+    /// question waits again before its buttons count.
+    pub fn set_device(&mut self, name: Option<SharedString>, cx: &mut Context<Self>) {
+        let changes = self
+            .document
+            .set_device(name.as_ref().map(|name| name.as_ref()));
+        self.apply(&changes, cx);
+    }
+
+    /// Whether the user may only watch. Then nothing here allows or denies a call, stops the agent,
+    /// goes on after a failure or signs in, whether with the mouse, with a key or through
+    /// [`Self::approve`], [`Self::deny`] and [`Self::stop`]. Everything can still be opened, loaded
+    /// and copied. This can change at any time.
+    pub fn set_view_only(&mut self, is_view_only: bool, cx: &mut Context<Self>) {
+        let changes = self.document.set_view_only(is_view_only);
         self.apply(&changes, cx);
     }
 
@@ -504,7 +694,8 @@ impl Transcript {
     }
 
     fn answer(&mut self, spot: Spot, window: &Window, cx: &mut Context<Self>) {
-        if !self.answers.is_new(cx.background_executor().now()) {
+        let is_new = self.answers.is_new(cx.background_executor().now());
+        if !is_new || self.document.is_view_only() {
             return;
         }
         // Also those that can't be answered at the moment, because the user could mean them.
@@ -534,12 +725,23 @@ impl Transcript {
     }
 
     /// Opens or presses what the keyboard has reached.
-    fn press(&mut self, _: &Press, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((key, spot)) = self.current else {
+    fn press(&mut self, _: &Press, window: &mut Window, cx: &mut Context<Self>) {
+        // In a field, these keys write something.
+        let current = self.current.filter(|_| self.focus.is_focused(window));
+        let Some((key, spot)) = current else {
             cx.propagate();
             return;
         };
-        let is_new = self.enter.is_new(cx.background_executor().now());
+        let is_late = self.enter.is_new(cx.background_executor().now());
+        // In a panel, somebody may press a key several times within a moment, for example to count.
+        let is_new = is_late || self.is_panel() && !self.is_down;
+        self.is_down = true;
+        if let Spot::Entry(_) | Spot::Control(_) = spot {
+            if is_new {
+                self.touch(key, spot, window, cx);
+            }
+            return;
+        }
         // Everything else can only happen once, or does no harm.
         if is_new || !matches!(spot, Spot::Link(_) | Spot::SignIn) {
             self.act(key, spot, cx);
@@ -547,10 +749,41 @@ impl Transcript {
     }
 
     /// The user has clicked on something in a row.
-    fn click(&mut self, key: Key, spot: Spot, cx: &mut Context<Self>) {
+    fn click(&mut self, key: Key, spot: Spot, window: &mut Window, cx: &mut Context<Self>) {
         // It may have been the end of a selection.
-        if !self.press.as_ref().is_some_and(|press| press.is_selecting) {
-            self.act(key, spot, cx);
+        if self.press.as_ref().is_some_and(|press| press.is_selecting) {
+            return;
+        }
+        match spot {
+            Spot::Entry(_) | Spot::Control(_) => self.touch(key, spot, window, cx),
+            _ => self.act(key, spot, cx),
+        }
+    }
+
+    /// The user wants something from a row of a panel. Whoever has the panel takes care of it.
+    fn touch(&self, key: Key, spot: Spot, window: &Window, cx: &mut Context<Self>) {
+        let (Some(controls), Some(view)) = (self.shared.controls.clone(), self.view_at(key)) else {
+            return;
+        };
+        match spot {
+            Spot::Entry(entry) => {
+                if let Some(entry) = view.entries.get(entry).cloned() {
+                    window.defer(cx, move |window, cx| controls.choose(&entry, window, cx));
+                }
+            }
+            Spot::Control(control) => {
+                if let Some(control) = view.controls.get(control).cloned() {
+                    window.defer(cx, move |window, cx| controls.press(&control, window, cx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn view_at(&self, key: Key) -> Option<&View> {
+        match &*self.document.rows()[self.document.find(key)?].content {
+            Content::View(view) => Some(view),
+            _ => None,
         }
     }
 
@@ -597,6 +830,8 @@ impl Transcript {
             (Spot::SignIn, _) => cx.emit(Want::SignIn),
             (Spot::LoadOlder, _) => self.load_older(cx),
             (Spot::Approve | Spot::Deny | Spot::Resume, _) => {}
+            // They need the window, see `touch`.
+            (Spot::Entry(_) | Spot::Control(_), _) => {}
         }
     }
 
@@ -625,8 +860,10 @@ impl Render for Transcript {
             let blur = cx.on_blur(&self.focus.clone(), window, |_, window, cx| {
                 // This happens at the end of a picture, so what changes now wouldn't be drawn.
                 cx.defer_in(window, |this, window, cx| {
-                    // Whoever comes back to the window goes on at the same place.
-                    if window.is_window_active() {
+                    // Whoever comes back to the window goes on at the same place, and so does
+                    // whoever writes something in a field.
+                    let is_inside = this.focus.contains_focused(window, cx);
+                    if window.is_window_active() && !is_inside {
                         this.set_current(None, cx);
                     }
                 });
@@ -648,12 +885,8 @@ impl Render for Transcript {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::leave))
-            .on_action(
-                cx.listener(|this, _: &LineUp, _, cx| this.scroll_by(this.line() * -2.0, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &LineDown, _, cx| this.scroll_by(this.line() * 2.0, cx)),
-            )
+            .on_action(cx.listener(|this, _: &LineUp, window, cx| this.step(false, window, cx)))
+            .on_action(cx.listener(|this, _: &LineDown, window, cx| this.step(true, window, cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
                 this.scroll_by(this.bounds.size.height * -0.9, cx);
             }))
@@ -674,6 +907,7 @@ impl Render for Transcript {
                 this.go_to_spot(false, window, cx);
             }))
             .on_action(cx.listener(Self::press))
+            .on_key_up(cx.listener(|this, _, _, _| this.is_down = false))
             .child(List::new(cx.entity()))
             .child(
                 div()

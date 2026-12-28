@@ -81,6 +81,13 @@ pub enum Record {
     /// From here on the model gets this stretch and what follows, but nothing older.
     StretchStarted(Box<Stretch>),
 
+    /// A request goes to another model than the one before, or with another effort. The first one of
+    /// each stretch does, too. Saved before it's sent, because its server may have it in its cache
+    /// even if there's never a reply.
+    Asked {
+        model: String,
+        effort: Option<String>,
+    },
     /// A complete reply.
     Replied {
         request: RequestId,
@@ -129,11 +136,21 @@ pub enum Record {
     /// [`Action::Consult`](super::Action::Consult). Saved before that, so that nobody is asked about
     /// the same twice.
     Consulted,
+    /// The last request was sent once more, so that the server keeps the conversation in its cache,
+    /// see [`Action::Refresh`](super::Action::Refresh). It isn't a part of any turn.
+    Refreshed {
+        request: RequestId,
+        /// `None` if it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<FailureKind>,
+    },
 }
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 18] = [
+    pub const KINDS: [&str; 20] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -144,6 +161,7 @@ impl Record {
         "turn_ended",
         "noted",
         "stretch_started",
+        "asked",
         "replied",
         "cut_short",
         "request_failed",
@@ -152,6 +170,7 @@ impl Record {
         "call_started",
         "call_ended",
         "consulted",
+        "refreshed",
     ];
 }
 
@@ -375,6 +394,10 @@ pub enum StretchReason {
     /// The model couldn't have taken it any more. Either its server has said so, or the model is a
     /// smaller one than before.
     TooLong,
+    /// After a long break, the server's cache had nothing of the conversation any more. All of it
+    /// would have cost the full price again, so it was a good moment to make it smaller. Earlier
+    /// versions read this as [`Full`](Self::Full).
+    Break,
     /// The conversation had reached its [limit](super::ModelChoice::context_limit). That's normal
     /// upkeep, and the model could have taken more.
     // Also stands for anything a newer version may add, so it has to come last.

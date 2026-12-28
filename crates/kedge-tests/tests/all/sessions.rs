@@ -1,9 +1,11 @@
 //! Everything a user does with sessions, through the real protocol and a real host.
 
+use std::fs;
+
 use ahp_types::{
     actions::{
         ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction,
-        SessionIsReadChangedAction, StateAction,
+        SessionIsArchivedChangedAction, SessionIsReadChangedAction, StateAction,
     },
     state::{PendingMessageKind, SessionStatus, ToolCallState, Turn, TurnState},
 };
@@ -11,11 +13,14 @@ use kedge_link::{
     client::Event,
     extension::{self, SessionExtra, UsageExtra},
 };
-use kedge_tests::script::{Step, call, prompt, say};
+use kedge_tests::{
+    LINGER,
+    script::{SHORT_CACHE, Step, call, prompt, say},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::rig::{Follower, Rig, calls, is_complete, text, turn_started};
+use crate::rig::{Follower, Rig, Talk, calls, eventually, is_complete, text, turn_started};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_arrives_piece_by_piece() {
@@ -101,6 +106,151 @@ async fn a_session_says_how_full_it_is_and_what_it_has_cost() {
     late.open(&talk, None).await;
     assert_eq!(cost(&late), Some(3 * nanos));
     assert_eq!(used(&late), used(&client));
+}
+
+/// It costs something if the server then has to read everything again, although it wouldn't have to
+/// otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_says_what_another_level_costs() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let large = |level: &str| {
+        let config = json!({ "thinkingLevel": level, "contextTier": "long_context" });
+        json!({ "id": "scripted-large", "config": config })
+    };
+    let of_each_token = |it: &Follower| {
+        let extra = it.extra(&talk);
+        Some(extra.cost_of_new_level?.nanos / extra.context?.used)
+    };
+    client.use_model(&talk.chat, large("low")).await.unwrap();
+    assert_eq!(of_each_token(&client), None);
+    for (tokens, price) in [(60_000, 1_000), (120_000, 2_000)] {
+        let step = Step {
+            tokens,
+            ..say("Yes.")
+        };
+        client.ask(&talk, &prompt("Is it?", &[step])).await;
+        let is_it = |it: &Follower| (of_each_token(it)? == price).then_some(());
+        client.until("the price", is_it).await;
+    }
+    for (model, price) in [
+        (large("high"), None),
+        (large("low"), Some(2_000)),
+        (json!({ "id": "scripted-small" }), None),
+    ] {
+        client.use_model(&talk.chat, model).await.unwrap();
+        let is_it = |it: &Follower| (of_each_token(it) == price).then_some(());
+        client.until("the price after a choice", is_it).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
+    let rig = Rig::new();
+    rig.set(&json!({}));
+    fs::write(rig.place.folder.join(SHORT_CACHE), "").unwrap();
+    rig.start_host_with(&[(LINGER, "100")]);
+    let mut client = rig.client().await;
+    let long = |title: &str, tokens| {
+        let step = Step {
+            tokens,
+            ..say("Yes.")
+        };
+        prompt(title, &[step])
+    };
+    let refreshed = || {
+        let requests = rig.requests().into_iter();
+        let refreshed = requests.filter(|it| it.most == Some(1));
+        refreshed.map(|it| it.title).collect::<Vec<_>>()
+    };
+
+    // Nobody comes back to the first one that soon, and the second one is small.
+    let old = client.new_session(&rig).await;
+    let archived = SessionIsArchivedChangedAction { is_archived: true };
+    let archived = StateAction::SessionIsArchivedChanged(archived);
+    let archived = client.client.dispatch(&old.session, &archived);
+    archived.await.unwrap();
+    let small = client.new_session(&rig).await;
+    for _ in 0..2 {
+        client.ask(&old, &long("Old", 60_000)).await;
+        client.ask(&small, &long("Small", 40_000)).await;
+    }
+
+    let talk = client.new_session(&rig).await;
+    client.ask(&talk, &long("Long", 60_000)).await;
+    let before = client.events.len();
+    let spent = |it: &Follower| {
+        let extra = it.extra(&talk);
+        Some((extra.cost?.nanos, extra.cost_of_keeping?.nanos))
+    };
+    client
+        .until("what it costs", |it| {
+            (spent(it)? == (100_000_000, 80_000_000)).then_some(())
+        })
+        .await;
+    assert_eq!(refreshed(), ["Long"; 4]);
+    let is_in_chat = |event: &&Event| match event {
+        Event::Changed(change) => change.channel == talk.chat,
+        _ => false,
+    };
+    let more = client.events[before..].iter().find(is_in_chat);
+    assert!(more.is_none(), "nobody has said anything: {more:?}");
+    // After the last time, the session has nothing more to do.
+    drop(client);
+    let is_closed = async || (times_closed(&rig, &talk) == 1).then_some(());
+    eventually("the end of the session", is_closed).await;
+
+    // The user doesn't want that.
+    rig.kill_host();
+    rig.set(&json!({ "keep_cache": false }));
+    rig.start_host();
+    let mut client = rig.client().await;
+    client.open(&talk, None).await;
+    for _ in 0..2 {
+        client.ask(&talk, &long("Later", 60_000)).await;
+    }
+    assert_eq!(refreshed(), ["Long"; 4]);
+    assert_eq!(spent(&client).unwrap().1, 80_000_000);
+}
+
+/// Sessions are closed when nobody looks at them any more. But then nobody would be there to keep
+/// the conversation in the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_conversation_keeps_its_session_open() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(LINGER, "100")]);
+    let mut client = rig.client().await;
+    let (long, small) = (
+        client.new_session(&rig).await,
+        client.new_session(&rig).await,
+    );
+    let step = Step {
+        tokens: 60_000,
+        ..say("Yes.")
+    };
+    client.ask(&long, &prompt("Long", &[step])).await;
+    client.ask(&small, &prompt("Small", &[say("Yes.")])).await;
+    // On a busy computer, that also happens before the client has opened a new one.
+    let [long_before, small_before] = [&long, &small].map(|it| times_closed(&rig, it));
+    drop(client);
+
+    for times in 1..=2 {
+        let is_closed = async || {
+            let closed = times_closed(&rig, &small) - small_before;
+            (closed == times).then_some(())
+        };
+        eventually("the end of the small one", is_closed).await;
+        rig.client().await.open(&small, None).await;
+    }
+    assert_eq!(times_closed(&rig, &long), long_before);
+}
+
+/// How often this session was closed because nobody needed it any more.
+fn times_closed(rig: &Rig, talk: &Talk) -> usize {
+    let (log, id) = (rig.log(), talk.session.strip_prefix("ahp-session:/"));
+    let ends = log.lines().filter(|line| line.contains("closed a session"));
+    ends.filter(|line| line.contains(id.unwrap())).count()
 }
 
 /// A script that waits for the end of a turn may ask for the list right after it.

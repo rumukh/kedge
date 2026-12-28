@@ -22,6 +22,7 @@ mod branches;
 mod catalogue;
 mod connection;
 mod content;
+mod costs;
 mod customizations;
 mod devices;
 mod extensions;

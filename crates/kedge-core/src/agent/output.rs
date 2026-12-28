@@ -45,6 +45,18 @@ pub enum Action {
         id: RequestId,
         request: ModelRequest,
     },
+    /// Send this only so that the server keeps the conversation in its cache. It's the last request
+    /// once more, and nobody wants to see the reply. Report its end with
+    /// [`Input::Refreshed`](super::Input::Refreshed). Nothing waits for that, and the next real
+    /// request may come in the meantime. Only comes if
+    /// [`Agent::keeps_cache`](super::Agent::keeps_cache) is on.
+    Refresh {
+        id: RequestId,
+        request: ModelRequest,
+        /// The server forgets the conversation at this time. After that, this would cost the full
+        /// price for nothing, so give it up.
+        until: Timestamp,
+    },
     /// Drop the reply stream of this request, or stop consulting. There's nothing to report.
     Abort { id: RequestId },
     /// Ask whoever may have something to say at this moment, such as the hooks of extensions. Report

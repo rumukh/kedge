@@ -71,7 +71,7 @@ fn of_name(name: &str) -> Option<&'static str> {
         "window" | "document" | "localStorage" | "sessionStorage" | "navigator" | "location"
         | "alert" | "confirm" | "HTMLElement" | "Element" | "Event" => {
             "Extensions don't run in a browser. Panels are made of functions from \"kedge\", such as \
-             `column` and `text`. What has to stay goes into `sessionState` or `sharedState`."
+             `column` and `text`. What has to stay goes into `sessionState` or `projectState`."
         }
         "crypto" | "Crypto" => {
             "There's no `crypto`. For an ID, count in the state: `const id = sessionState.nextId++`."
@@ -100,8 +100,8 @@ fn of_export(name: &str) -> Option<&'static str> {
              renderers, themes, tests })`. Everything else is an object in there."
         }
         "state" | "store" | "useState" | "setState" | "createState" => {
-            "State is a field of `extension({ sessionState: { ... } })`. Every handler gets it and \
-             changes it directly."
+            "State is a field of `extension({ sessionState: { ... } })`, or `projectState` if all \
+             sessions of a project have it together. Every handler gets it and changes it directly."
         }
         "h1" | "heading" | "title" | "label" => {
             "`text(value, { style: \"heading\" })` makes a heading."
@@ -113,7 +113,7 @@ fn of_export(name: &str) -> Option<&'static str> {
             "`input` is the field for text. It can have `multiline: true`."
         }
         "session" | "run" | "readFile" | "writeFile" | "findFiles" | "prompt" | "sessionState"
-        | "sharedState" | "progress" => {
+        | "projectState" | "sharedState" | "progress" => {
             "Handlers get this as a part of their last argument, for example `run(args, { session })`."
         }
         "fetch" | "console" => "It's there without an import.",
@@ -125,8 +125,8 @@ fn of_property(name: &str, message: &str) -> Option<&'static str> {
     if message.contains("Context<") {
         return Some(match name {
             "state" | "set" | "setState" | "store" => {
-                "State is called `sessionState` or `sharedState`. Change it directly, for example \
-                 `sessionState.count += 1`."
+                "State is called `sessionState`, `projectState` or `sharedState`. Change it directly, \
+                 for example `sessionState.count += 1`."
             }
             "prompt" => {
                 "Only commands and panels can send prompts, because there the user has asked for \

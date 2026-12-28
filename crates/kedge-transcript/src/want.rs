@@ -7,7 +7,7 @@ use ahp_types::{
     state::{ToolCallCancellationReason, ToolCallConfirmationReason},
 };
 
-use crate::{contents::Read, document::Wish, link::Target};
+use crate::{contents::Read, document::Wish, drawings::Order, link::Target};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -34,6 +34,9 @@ pub enum Want {
     },
     /// A large content, with AHP's `resourceRead`.
     Read(Read),
+    /// An extension should draw a block of code, with `x-kedge/render`. Its answer goes to
+    /// [`Transcript::drawn`](crate::view::Transcript::drawn).
+    Draw(Order),
     /// A link, or a file that the agent has named.
     Open(Target),
 }
@@ -67,7 +70,11 @@ impl Want {
             Self::Resume { turn } => StateAction::ChatTurnResume(ChatTurnResumeAction {
                 turn_id: turn.clone(),
             }),
-            Self::SignIn | Self::LoadOlder { .. } | Self::Read(_) | Self::Open(_) => return None,
+            Self::SignIn
+            | Self::LoadOlder { .. }
+            | Self::Read(_)
+            | Self::Draw(_)
+            | Self::Open(_) => return None,
         })
     }
 
@@ -78,7 +85,11 @@ impl Want {
             Self::Deny { call, .. } => Some((call, Wish::Deny)),
             Self::Stop { turn } => Some((turn, Wish::Stop)),
             Self::Resume { turn } => Some((turn, Wish::Resume)),
-            Self::SignIn | Self::LoadOlder { .. } | Self::Read(_) | Self::Open(_) => None,
+            Self::SignIn
+            | Self::LoadOlder { .. }
+            | Self::Read(_)
+            | Self::Draw(_)
+            | Self::Open(_) => None,
         }
     }
 }

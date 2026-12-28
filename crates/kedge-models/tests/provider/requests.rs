@@ -33,8 +33,12 @@ fn result(call: &str, parts: Vec<Part>, is_error: bool) -> Arc<Message> {
 }
 
 fn reply(parts: Vec<AssistantPart>) -> Arc<Message> {
+    reply_of("gone", parts)
+}
+
+fn reply_of(model: &str, parts: Vec<AssistantPart>) -> Arc<Message> {
     Arc::new(Message::Assistant(AssistantMessage {
-        model: "gone".into(),
+        model: model.into(),
         parts,
         native: None,
         stop: StopReason::EndTurn,
@@ -56,20 +60,89 @@ fn call(id: &str, arguments: &str) -> AssistantPart {
 fn conversation() -> Vec<Arc<Message>> {
     serde_json::from_str(include_str!("../requests/conversation.json")).unwrap()
 }
+
 /// The request that the server gets for a conversation.
 async fn sent(api: Api, history: Vec<Arc<Message>>) -> server::Request {
-    let server = Server::start([Answer::new(400, "text/plain", "enough")]).await;
-    send(&server.url, api, history).await;
+    get(request(api, history), |provider| provider).await
+}
+
+/// The request that the server gets from a provider.
+async fn get(
+    request: ModelRequest,
+    set_up: impl FnOnce(Provider<TestAccess>) -> Provider<TestAccess>,
+) -> server::Request {
+    let server = Server::start([Answer::new(500, "text/plain", "enough")]).await;
+    let provider = Provider::new(TestAccess::new(&server.url), blobs()).unwrap();
+    send(&set_up(provider), request).await;
     server.requests().remove(0)
 }
 
-async fn send(url: &str, api: Api, history: Vec<Arc<Message>>) {
-    let provider = Provider::new(TestAccess::new(url), blobs()).unwrap();
-    let refused = provider.reply(request(api, history)).await;
-    assert_eq!(
-        refused.err().unwrap().message,
-        "The model's server refused the request: enough"
-    );
+async fn send(provider: &Provider<TestAccess>, request: ModelRequest) {
+    let failed = provider.reply(request).await;
+    assert_eq!(failed.err().unwrap().kind, ModelErrorKind::Unavailable);
+}
+
+/// A conversation as the agent loop knows it.
+#[derive(Default)]
+struct Talk {
+    history: Vec<Arc<Message>>,
+    asked: Vec<Asked>,
+}
+
+impl Talk {
+    /// The next request, after `said`.
+    fn ask(
+        &mut self,
+        api: Api,
+        model: &str,
+        effort: Option<&str>,
+        said: impl IntoIterator<Item = Arc<Message>>,
+    ) -> ModelRequest {
+        let asked = Asked {
+            from: self.history.len(),
+            model: model.into(),
+            effort: effort.map(String::from),
+        };
+        let last = self.asked.last();
+        if last.is_none_or(|last| last.model != asked.model || last.effort != asked.effort) {
+            self.asked.push(asked.clone());
+        }
+        self.history.extend(said);
+        ModelRequest {
+            model: asked.model,
+            effort: asked.effort,
+            asked: self.asked.clone(),
+            ..request(api, self.history.clone())
+        }
+    }
+}
+
+/// The user changes the effort in the middle of a turn and at a prompt. In between, another model
+/// answers, with an effort that this one doesn't know. Returns the requests to this one.
+fn talk_with_new_efforts(api: Api) -> Vec<ModelRequest> {
+    let me = model_id(api);
+    let read = |id| vec![call(id, r#"{"path": "a.txt"}"#)];
+    let text = |text: &str| vec![AssistantPart::Text(text.into())];
+    let prompt = |text| says(Author::User, text);
+    let output = |id| result(id, vec![Part::Text("one".into())], false);
+    let steps = [
+        (me, Some("low"), prompt("Read a.txt."), read("1")),
+        (me, Some("high"), output("1"), read("2")),
+        (me, Some("high"), output("2"), text("Read.")),
+        ("other", Some("extreme"), prompt("Thanks."), text("Sure.")),
+        (me, Some("high"), prompt("What's in it?"), text("One.")),
+        (me, None, prompt("Really?"), text("Yes.")),
+    ];
+    let mut talk = Talk::default();
+    let mut requests = Vec::new();
+    for (model, effort, said, answer) in steps {
+        let request = talk.ask(api, model, effort, [said]);
+        talk.history.push(reply_of(model, answer));
+        if model == me {
+            requests.push(request);
+        }
+    }
+    requests
 }
 
 /// Compares requests with saved ones, byte by byte.
@@ -79,12 +152,16 @@ async fn send(url: &str, api: Api, history: Vec<Arc<Message>>) {
 /// `ACCEPT_NEW_REQUESTS=1`.
 #[tokio::test]
 async fn requests_stay_the_same_in_every_version() {
-    let history = conversation();
-    for (api, name) in APIS
-        .into_iter()
-        .zip(["messages", "responses", "chat-completions"])
-    {
-        let body = sent(api, history.clone()).await.body;
+    let everything = |api| request(api, conversation());
+    let new_efforts = |api| talk_with_new_efforts(api).pop().unwrap();
+    for (name, request) in [
+        ("messages", everything(Api::Messages)),
+        ("responses", everything(Api::Responses)),
+        ("chat-completions", everything(Api::ChatCompletions)),
+        ("messages-new-efforts", new_efforts(Api::Messages)),
+        ("responses-new-efforts", new_efforts(Api::Responses)),
+    ] {
+        let body = get(request, |provider| provider).await.body;
         let path = Path::new(env!("CARGO_MANIFEST_DIR"));
         let path = path.join(format!("tests/requests/{name}.json"));
         if env::var_os("ACCEPT_NEW_REQUESTS").is_some() {
@@ -106,6 +183,30 @@ async fn requests_stay_the_same_in_every_version() {
         }
     }
 }
+
+/// Claude's server only finds a conversation in its cache if it gets the same once more. That's how
+/// Kedge keeps it there while the user is away.
+#[tokio::test]
+async fn asking_for_a_single_token_changes_nothing_else() {
+    let refusals = [(); 2].map(|()| Answer::new(400, "text/plain", "enough"));
+    let server = Server::start(refusals).await;
+    let provider = Provider::new(TestAccess::new(&server.url), blobs()).unwrap();
+    for max_output_tokens in [None, Some(1)] {
+        let request = ModelRequest {
+            max_output_tokens,
+            ..request(Api::Messages, conversation())
+        };
+        assert!(provider.reply(request).await.is_err());
+    }
+    let bodies = server.requests().into_iter();
+    let bodies: Vec<_> = bodies
+        .map(|request| String::from_utf8(request.body).unwrap())
+        .collect();
+    let expected = bodies[0].replacen("\"max_tokens\":64000", "\"max_tokens\":1", 1);
+    assert_ne!(bodies[0], expected);
+    assert_eq!(bodies[1], expected);
+}
+
 const SAVED: &str = "KEDGE_TEST_CONVERSATION";
 const SERVER: &str = "KEDGE_TEST_SERVER";
 
@@ -129,11 +230,11 @@ async fn another_process_sends_the_same_bytes() {
     let folder = tempfile::tempdir().unwrap();
     let saved = folder.path().join("conversation.json");
     fs::write(&saved, serde_json::to_vec(&history).unwrap()).unwrap();
-    let answers = (0..6).map(|_| Answer::new(400, "text/plain", "enough"));
+    let answers = (0..6).map(|_| Answer::new(500, "text/plain", "enough"));
     let server = Server::start(answers).await;
 
     for api in APIS {
-        send(&server.url, api, history.clone()).await;
+        send(&provider(&server.url), request(api, history.clone())).await;
     }
     let mut other = Command::new(env::current_exe().unwrap());
     other
@@ -158,10 +259,12 @@ async fn another_process_sends_the_same_bytes() {
 async fn the_other_process() {
     let saved = fs::read(env::var(SAVED).unwrap()).unwrap();
     let history: Vec<Arc<Message>> = serde_json::from_slice(&saved).unwrap();
+    let provider = provider(&env::var(SERVER).unwrap());
     for api in APIS {
-        send(&env::var(SERVER).unwrap(), api, history.clone()).await;
+        send(&provider, request(api, history.clone())).await;
     }
 }
+
 fn messages(api: Api, body: &Value) -> Vec<Value> {
     let field = if api == Api::Responses {
         "input"
@@ -171,11 +274,22 @@ fn messages(api: Api, body: &Value) -> Vec<Value> {
     body[field].as_array().unwrap().clone()
 }
 
+const CACHE_MARKS: [&str; 2] = ["cache_control", "prompt_cache_breakpoint"];
+
+/// GPT needs a list for a mark. For the model, it's the same as the text in it.
 fn without_cache_marks(value: &mut Value) {
     match value {
         Value::Object(fields) => {
-            fields.remove("cache_control");
+            for mark in CACHE_MARKS {
+                fields.remove(mark);
+            }
             fields.values_mut().for_each(without_cache_marks);
+            if let Some(output) = fields.get_mut("output")
+                && let Some([part]) = output.as_array().map(Vec::as_slice)
+                && part["type"] == "input_text"
+            {
+                *output = part["text"].clone();
+            }
         }
         Value::Array(items) => items.iter_mut().for_each(without_cache_marks),
         _ => {}
@@ -229,6 +343,34 @@ async fn an_original_goes_back_to_its_own_api_only() {
     }
 }
 
+/// What there is in a request without its system prompt. A new effort is there by its name.
+fn outline(api: Api, messages: &[Value]) -> String {
+    let field = |value: &Value, name| value[name].as_str().map(str::to_owned);
+    let kind = |value: &Value| field(value, "type").unwrap();
+    let join = |parts: Vec<String>, between| parts.join(between);
+    match api {
+        Api::Messages => {
+            let kinds = |message: &Value| {
+                let blocks = message["content"].as_array().unwrap();
+                let effort = field(&message["output_config"], "effort");
+                effort.unwrap_or_else(|| join(blocks.iter().map(kind).collect(), " "))
+            };
+            join(messages.iter().map(kinds).collect(), "|")
+        }
+        Api::Responses => {
+            let kind = |item: &Value| {
+                let effort = field(&item["reasoning"], "effort");
+                effort.unwrap_or_else(|| kind(item))
+            };
+            join(messages[1..].iter().map(kind).collect(), " ")
+        }
+        Api::ChatCompletions => {
+            let role = |message: &Value| field(message, "role").unwrap();
+            join(messages[1..].iter().map(role).collect(), " ")
+        }
+    }
+}
+
 /// Claude and Gemini refuse the request otherwise.
 #[tokio::test]
 async fn results_come_directly_after_their_calls() {
@@ -256,22 +398,7 @@ async fn results_come_directly_after_their_calls() {
         ),
     ] {
         let messages = messages(api, &sent(api, history.clone()).await.json());
-        let kind = |value: &Value| value["type"].as_str().unwrap().to_owned();
-        let found = match api {
-            Api::Messages => {
-                let kinds = |message: &Value| {
-                    let blocks = message["content"].as_array().unwrap();
-                    blocks.iter().map(kind).collect::<Vec<_>>().join(" ")
-                };
-                messages.iter().map(kinds).collect::<Vec<_>>().join("|")
-            }
-            Api::Responses => messages[1..].iter().map(kind).collect::<Vec<_>>().join(" "),
-            Api::ChatCompletions => {
-                let role = |message: &Value| message["role"].as_str().unwrap().to_owned();
-                messages[1..].iter().map(role).collect::<Vec<_>>().join(" ")
-            }
-        };
-        assert_eq!(found, kinds, "{api:?}");
+        assert_eq!(outline(api, &messages), kinds, "{api:?}");
         let all = json!(messages).to_string();
         assert!(
             all.contains("The result of this call is missing."),
@@ -339,6 +466,7 @@ async fn calls_of_another_api_get_ids_and_arguments_that_fit() {
         );
     }
 }
+
 fn visit(value: &Value, look: &mut impl FnMut(&serde_json::Map<String, Value>)) {
     match value {
         Value::Object(fields) => {
@@ -420,3 +548,278 @@ async fn only_efforts_that_the_model_offers_are_sent() {
 }
 
 const EXAMPLES: [&str; 3] = ["claude-tools", "gpt-tools", "gemini-tools"];
+
+/// The server only finds in its cache what's exactly as it was, including the effort of the whole
+/// request.
+#[tokio::test]
+async fn a_new_effort_leaves_everything_before_as_it_was() {
+    for (api, place, expected) in [
+        (
+            Api::Messages,
+            "/output_config/effort",
+            // The note in the middle of a turn, because results alone aren't a new input.
+            "text|tool_use|tool_result text|high|tool_use|tool_result|text|\
+             text|text|text|text|text|medium",
+        ),
+        (
+            Api::Responses,
+            "/reasoning/effort",
+            // GPT doesn't follow it if it comes behind the results.
+            "message function_call high function_call_output function_call function_call_output \
+             message message message message message medium message",
+        ),
+    ] {
+        let mut last = Vec::new();
+        for request in talk_with_new_efforts(api) {
+            let mut body = get(request, |provider| provider).await.json();
+            without_cache_marks(&mut body);
+            let now = messages(api, &body);
+            assert_eq!(last, now[..last.len()], "{api:?}");
+            assert_eq!(body.pointer(place), Some(&json!("low")), "{api:?}");
+            last = now;
+        }
+        assert_eq!(outline(api, &last), expected, "{api:?}");
+    }
+}
+
+/// From the end of a request, the servers only look back over about 20 messages for something in
+/// their cache. If another model has worked for longer, they have to be told where to look.
+#[tokio::test]
+async fn after_another_model_the_end_of_the_last_request_is_marked() {
+    let prompt = || says(Author::User, "Go on.");
+    let text = |text: &str| Part::Text(text.into());
+    let with_picture = Arc::new(Message::User(UserMessage {
+        author: Author::User,
+        parts: vec![text("Look."), picture("picture")],
+    }));
+    let ends = [
+        prompt(),
+        with_picture,
+        result("1", vec![text("one")], false),
+        result("1", vec![text("one"), picture("picture")], false),
+        result("1", vec![], false),
+    ];
+    for (api, mark) in [
+        (Api::Messages, CACHE_MARKS[0]),
+        (Api::Responses, CACHE_MARKS[1]),
+    ] {
+        for (number, end) in ends.iter().enumerate() {
+            let answer = |model| reply_of(model, vec![AssistantPart::Text("Done.".into())]);
+            let mut history = vec![prompt(), reply_of("other", vec![call("1", "{}")])];
+            history.push(end.clone());
+            let mut known = sent(api, history.clone()).await.json();
+            without_cache_marks(&mut known);
+            let known = messages(api, &known);
+            history.extend([answer(model_id(api)), prompt()]);
+            let mut marked = Vec::new();
+            for _ in 0..2 {
+                let mut body = sent(api, history.clone()).await.json();
+                marked.push(ends_with(&messages(api, &body)[known.len() - 1], mark));
+                without_cache_marks(&mut body);
+                assert_eq!(known, messages(api, &body)[..known.len()]);
+                history.extend([answer("other"), prompt()]);
+            }
+            // GPT finds it by itself if there's nothing in between.
+            assert_eq!(marked, [api == Api::Messages, true], "{api:?} {number}");
+        }
+    }
+}
+
+/// Whether the last block of a message has this mark.
+fn ends_with(message: &Value, mark: &str) -> bool {
+    let content = message.get("content").or(message.get("output")).unwrap();
+    let last = content.as_array().and_then(|blocks| blocks.last());
+    last.is_some_and(|block| block.get(mark).is_some())
+}
+
+/// It would refuse the request. Then the conversation could never go on.
+#[tokio::test]
+async fn an_older_model_gets_nothing_that_it_does_not_know() {
+    let expected = [
+        (
+            "/output_config/effort",
+            "text|tool_use|tool_result|tool_use|tool_result|text|text|text|text",
+        ),
+        (
+            "/reasoning/effort",
+            "message function_call function_call_output function_call function_call_output message \
+             message message message",
+        ),
+        (
+            "/reasoning_effort",
+            "user assistant tool assistant tool assistant user assistant user",
+        ),
+    ];
+    for (api, (place, expected)) in APIS.into_iter().zip(expected) {
+        let server = Server::start([Answer::new(500, "text/plain", "enough")]).await;
+        let mut access = TestAccess::new(&server.url);
+        // In this format, no model knows it.
+        access.is_old = api != Api::ChatCompletions;
+        let provider = Provider::new(access, blobs()).unwrap();
+
+        // The effort is a new one, and another model has just replied.
+        send(&provider, talk_with_new_efforts(api).remove(3)).await;
+
+        let sent = server.requests().remove(0);
+        let body = sent.json();
+        assert_eq!(outline(api, &messages(api, &body)), expected);
+        assert_eq!(body.pointer(place), Some(&json!("high")), "{api:?}");
+        assert_eq!(sent.header("anthropic-beta"), None);
+        let body = body.to_string();
+        assert!(!body.contains("prompt_cache_breakpoint"), "{api:?}");
+        assert!(!body.contains("prompt_cache_options"), "{api:?}");
+    }
+}
+
+/// It leaves nothing in the history. But the server has everything in its cache, and that may be a
+/// long conversation that another model has had before.
+#[tokio::test]
+async fn a_request_that_was_stopped_counts_too() {
+    for (api, place, expected) in [
+        (
+            Api::Messages,
+            "/output_config/effort",
+            "text|text|text text|high",
+        ),
+        (
+            Api::Responses,
+            "/reasoning/effort",
+            "message message message high message",
+        ),
+    ] {
+        let say = |text| says(Author::User, text);
+        let mut talk = Talk::default();
+        talk.ask(api, "other", Some("medium"), [say("Hello")]);
+        let answer = vec![AssistantPart::Text("Hello.".into())];
+        talk.history.push(reply_of("other", answer));
+        talk.ask(api, model_id(api), Some("low"), [say("Go on.")]);
+        let think_harder = [say("Go on, but think harder.")];
+        let request = talk.ask(api, model_id(api), Some("high"), think_harder);
+
+        let body = get(request, |provider| provider).await.json();
+
+        assert_eq!(body.pointer(place), Some(&json!("low")), "{api:?}");
+        assert_eq!(outline(api, &messages(api, &body)), expected, "{api:?}");
+    }
+}
+
+/// If a request fails and the user picks another effort before the next one, Claude only gets to
+/// see the last one.
+#[tokio::test]
+async fn a_note_compares_the_new_effort_with_one_that_the_model_has_seen() {
+    let api = Api::Messages;
+    let me = model_id(api);
+    for (effort, expected) in [("medium", Some("raised")), ("low", None)] {
+        let mut talk = Talk::default();
+        talk.ask(api, me, Some("low"), [says(Author::User, "Read a.txt.")]);
+        talk.history.push(reply_of(me, vec![call("1", "{}")]));
+        talk.ask(api, me, Some("high"), [result("1", vec![], false)]);
+        let request = talk.ask(api, me, Some(effort), None);
+
+        let body = get(request, |provider| provider).await.json().to_string();
+
+        let note = expected.map(|change| format!("has {change} your effort to {effort}"));
+        assert!(note.is_none_or(|note| body.contains(&note)), "{body}");
+        assert_eq!(body.contains("your effort"), expected.is_some(), "{body}");
+        assert_eq!(body.contains(r#""role":"system""#), expected.is_some());
+    }
+}
+/// After it was told not to think at all, a GPT hardly thinks at a higher effort either.
+#[tokio::test]
+async fn that_a_model_did_not_think_is_only_said_as_long_as_it_counts() {
+    let cases: [(&[&str], &str); 7] = [
+        (&["low", "none"], "low none"),
+        (&["low", "none", "none"], "low none"),
+        (&["low", "none", "none", "high"], "low high"),
+        (&["low", "none", "none", "high", "none"], "low high none"),
+        (&["none", "none"], "none"),
+        (&["none", "low"], "low"),
+        (&["none", "low", "high"], "low high"),
+    ];
+    for (efforts, expected) in cases {
+        let api = Api::Responses;
+        let mut talk = Talk::default();
+        let mut request = None;
+        for effort in efforts {
+            let hello = says(Author::User, "Hello");
+            request = Some(talk.ask(api, model_id(api), Some(effort), [hello]));
+            let answer = vec![AssistantPart::Text("Hello.".into())];
+            talk.history.push(reply_of(model_id(api), answer));
+        }
+
+        let body = get(request.unwrap(), |provider| provider).await.json();
+
+        let changes = messages(api, &body);
+        let changes = changes.iter().map(|item| &item["reasoning"]);
+        let said: Vec<_> = [&body["reasoning"]]
+            .into_iter()
+            .chain(changes)
+            .filter_map(|reasoning| reasoning["effort"].as_str())
+            .collect();
+        assert_eq!(said.join(" "), expected, "{efforts:?}");
+    }
+}
+
+#[tokio::test]
+async fn features_that_claude_only_has_on_request_are_requested() {
+    const STRICT: &str = "thinking-binding-controls-2026-08-01";
+    const NEW_EFFORT: &str = "mid-conversation-output-config-2026-07-01";
+    for (api, is_strict, expected) in [
+        (Api::Messages, false, Some(NEW_EFFORT.to_owned())),
+        (Api::Messages, true, Some(format!("{STRICT},{NEW_EFFORT}"))),
+        (Api::Responses, true, None),
+    ] {
+        let request = talk_with_new_efforts(api).pop().unwrap();
+        let strict = |provider: Provider<TestAccess>| match is_strict {
+            true => provider.strict(),
+            false => provider,
+        };
+        let sent = get(request, strict).await;
+        assert_eq!(sent.header("anthropic-beta"), expected.as_deref());
+    }
+}
+
+/// Otherwise no conversation with this model could ever go on.
+#[tokio::test]
+async fn a_server_that_knows_less_than_expected_gets_a_plain_request() {
+    let refused = || {
+        let reason = r#"{"error":{"message":"not supported","code":"invalid_request_body"}}"#;
+        Answer::new(400, "application/json", reason)
+    };
+    let is_plain = |request: &server::Request| {
+        let body = request.json().to_string();
+        let news = [
+            r#""role":"system""#,
+            "configuration_update",
+            "prompt_cache_options",
+        ];
+        !news.iter().any(|new| body.contains(new))
+    };
+    let new_effort = |api| talk_with_new_efforts(api).remove(1);
+    for (api, request) in [
+        (Api::Messages, new_effort(Api::Messages)),
+        (Api::Responses, new_effort(Api::Responses)),
+        // Every request to a GPT says how to use the cache.
+        (Api::Responses, hello(Api::Responses)),
+    ] {
+        let reply = || Answer::stream(stream(EXAMPLES[api as usize]));
+
+        // Once it's known, nobody asks again.
+        let server = Server::start([refused(), reply(), reply()]).await;
+        let one = provider(&server.url);
+        for _ in 0..2 {
+            assert!(ask(&one, request.clone()).await.is_ok());
+        }
+        let sent: Vec<_> = server.requests().iter().map(is_plain).collect();
+        assert_eq!(sent, [false, true, true]);
+
+        // If something else was the reason, nothing is known.
+        let server = Server::start([refused(), refused(), refused(), reply()]).await;
+        let one = provider(&server.url);
+        let reason = ask(&one, request.clone()).await.unwrap_err();
+        assert_eq!(reason.kind, ModelErrorKind::Rejected);
+        assert!(ask(&one, request).await.is_ok());
+        let sent: Vec<_> = server.requests().iter().map(is_plain).collect();
+        assert_eq!(sent, [false, true, false, true]);
+    }
+}

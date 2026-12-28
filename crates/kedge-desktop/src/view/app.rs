@@ -15,23 +15,25 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, Size, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, point, px, size,
+    WindowBounds, WindowDecorations, WindowOptions, point, px, size,
 };
 use kedge_link::{
     client::{HostProgram, Options, Patience, Target},
     place::Place,
+    remote::known::Known,
 };
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
-    frame::Frame,
-    hosts::{Changed, Hosts},
+    frame::{self, Frame},
+    hosts::{Changed, Hosts, Reach},
     icon::Pictures,
     look::Fonts,
     next::{Changer, Here, Starts, tell_that_it_works},
     rest, system,
 };
 use crate::{
+    devices,
     host::{Host, News},
     key::HostId,
     link::{Engine, Link},
@@ -86,31 +88,49 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         last,
     } = start;
     let folder = folder(&place);
+    let paired = Known::new(&place.folder);
+    let memories = folder.join("devices");
     // Until then, everything belongs to the last app, and nobody should see this one.
     let is_later = last.is_some();
     let reading = {
-        let folder = folder.clone();
+        let (folder, paired) = (folder.clone(), paired.clone());
         let read = if is_later { store::look } else { store::load };
-        thread::spawn(move || (read(&folder), Fonts::find()))
+        let is_back = changer.as_ref().is_some_and(|it| it.without.is_some());
+        thread::spawn(move || {
+            if is_back {
+                // Another version has crashed, and this one isn't to blame.
+                store::forget_starts(&folder);
+            }
+            // If the list can't be read, whoever watches it says why.
+            (read(&folder), Fonts::find(), paired.list().ok())
+        })
     };
     let engine = Engine::start()?;
     let mut starts = Starts::new(engine.handle(), &place.pipe);
     if !is_later {
         starts.listen();
     }
-    let (link, updates) = engine.connect(Options {
+    let store = Store::new(folder)?;
+    store.hold(is_later);
+    let connector = engine.connector();
+    let reach = Reach {
+        connector: connector.clone(),
+        folder: place.folder.clone(),
+        memories: memories.clone(),
+        store: store.clone(),
+    };
+    let to_host = Options {
         to: Target::Here { place, host },
         name: "kedge-desktop".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         patience: Patience::HERE,
-    });
+    };
+    let (link, updates) = connector.connect(to_host, None);
     let application = gpui_kit::application()
         .with_assets(Pictures)
         .with_quit_mode(QuitMode::LastWindowClosed);
     system::mark_start("GPUI's platform");
-    let store = Store::new(folder)?;
-    store.hold(is_later);
-    let writer = store.clone();
+    let (writer, at_the_end) = (store.clone(), store.clone());
     let failed = Rc::new(RefCell::new(None));
     let problem = failed.clone();
     let here = changer.as_ref().map(|changer| Here {
@@ -119,18 +139,41 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     });
     application.run(move |cx| {
         system::mark_start("GPUI");
-        let (loaded, fonts) = reading.join().unwrap_or_else(|_| {
+        let (mut loaded, fonts, devices) = reading.join().unwrap_or_else(|_| {
             // It has already written into the log why.
-            (Loaded::default(), Fonts::find())
+            (Loaded::default(), Fonts::find(), None)
         });
+        frame::be_careful(&mut loaded, &store);
         super::init(loaded.settings.clone(), fonts, is_test, cx);
         system::mark_start("gpui-kit");
+        if cfg!(target_os = "macos") {
+            // There, the end of the app is the end of the process, so nothing comes after `run`.
+            // GPUI only gives what this returns a moment. So it waits right here.
+            cx.on_app_quit(move |_| {
+                finish(&at_the_end);
+                async {}
+            })
+            .detach();
+        }
         cx.set_global(store);
         if let Some(here) = here {
             cx.set_global(here);
         }
         let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), link)));
-        hosts.update(cx, |hosts, cx| hosts.follow(HostId::here(), updates, cx));
+        hosts.update(cx, |hosts, cx| {
+            hosts.follow(HostId::here(), updates, cx);
+            hosts.set_reach(reach);
+            hosts.set_devices(devices.as_deref().unwrap_or_default(), cx);
+        });
+        let (news, mut heard) = unbounded_channel();
+        connector.spawn(devices::watch(paired, devices, memories, news));
+        let known_hosts = hosts.downgrade();
+        cx.spawn(async move |cx| {
+            while let Some(devices) = heard.recv().await {
+                let _ = known_hosts.update(cx, |hosts, cx| hosts.set_devices(&devices, cx));
+            }
+        })
+        .detach();
         if !is_test {
             cx.set_app_identity(APP_ID, "Kedge");
         }
@@ -152,6 +195,11 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
                     return cx.update(|cx| cx.quit());
                 }
             };
+            if cfg!(target_os = "macos") && !is_test {
+                // Another program may have started it, and then macOS leaves it in the background.
+                let show = |_, window: &mut Window, cx: &mut App| super::come_to_front(window, cx);
+                let _ = running.window.update(cx, show);
+            }
             hear_of_other_starts(&running, starts.shown(), is_test, cx);
             then(running.clone(), cx);
             let own = changer.as_ref().map(|it| it.versioned.own.name.clone());
@@ -160,8 +208,11 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
                 cx.spawn(async move |cx| tell_that_it_works(own, &running, cx).await)
             };
             match changer {
-                Some(changer) => changer.follow(running, starts, works, cx).await,
-                None => works.detach(),
+                // Nobody has tried yet whether one window can take the place of another elsewhere.
+                Some(changer) if cfg!(windows) => {
+                    changer.follow(running, starts, works, cx).await;
+                }
+                _ => works.detach(),
             }
         };
         open(hosts, loaded, !is_later, then, cx);
@@ -169,17 +220,22 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     if let Some(problem) = problem.take() {
         return Err(io::Error::other(problem));
     }
-    // The window is gone, and everything is given to the store. Now it goes to the disk.
-    let written = writer.written();
+    finish(&writer);
+    engine.stop();
+    Ok(())
+}
+
+/// The window is gone, and everything is given to the store. Now it goes to the disk.
+fn finish(store: &Store) {
+    let written = store.written();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
-        .build()?;
+        .build();
+    let Ok(runtime) = runtime else { return };
     let end = runtime.block_on(async { tokio::time::timeout(LONGEST_END, written).await });
     if end.is_err() {
         tracing::error!("not everything could be saved at the end");
     }
-    engine.stop();
-    Ok(())
 }
 
 /// For whoever pins the window to the taskbar.
@@ -204,12 +260,14 @@ fn hear_of_other_starts(running: &Running, shown: &Shown, is_test: bool, cx: &As
     let _ = shown.set(starts);
     cx.spawn(async move |cx| {
         while let Some(again) = started_again.recv().await {
-            let number = window.update(cx, |_, window, _| system::number(window));
-            let Ok(number) = number else { continue };
-            if let Some(number) = number.filter(|_| !is_test) {
-                system::activate(number);
+            let show = |_, window: &mut Window, cx: &mut App| {
+                if !is_test {
+                    super::come_to_front(window, cx);
+                }
+            };
+            if window.update(cx, show).is_ok() {
+                let _ = again.send(());
             }
-            let _ = again.send(());
         }
     })
     .detach();
@@ -278,6 +336,8 @@ fn open(
             traffic_light_position: None,
         }),
         app_id: Some(APP_ID.into()),
+        // Only Linux asks for this. The title bar has everything that a frame would have.
+        window_decorations: Some(WindowDecorations::Client),
         ..WindowOptions::default()
     };
     let known = hosts.clone();

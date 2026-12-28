@@ -81,6 +81,7 @@ impl Frame {
             .justify_center()
             .items_start()
             .pt(cx.space(5.0))
+            .px(cx.space(0.6))
             .child(list);
         Some(deferred(layer).with_priority(2).into_any_element())
     }

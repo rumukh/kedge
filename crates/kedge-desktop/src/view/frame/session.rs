@@ -105,10 +105,11 @@ impl Frame {
         let is_new = pane.is_some_and(Pane::is_new);
         let title = entry.map(|entry| entry.title.clone().into());
         let title = title.or_else(|| pane?.title(cx));
+        let on = self.hosts.read(cx).get(&key.host).on();
         let question: SharedString = match title {
-            Some(title) => format!("Delete \"{title}\"?").into(),
+            Some(title) => format!("Delete \"{title}\"{on}?").into(),
             // The host hasn't said yet what it's called.
-            None => "Delete this session?".into(),
+            None => format!("Delete this session{on}?").into(),
         };
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, _, _| {

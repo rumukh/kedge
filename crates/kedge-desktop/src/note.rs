@@ -1,10 +1,8 @@
 //! What the user should know about a session before going on with it.
 
-use std::path::PathBuf;
-
 use crate::{
+    folder::Folder,
     host::{self, Host},
-    words,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,9 +18,9 @@ pub enum Note {
     /// This model doesn't exist any more.
     NoModel(String),
     /// This folder doesn't exist any more.
-    NoFolder(PathBuf),
+    NoFolder(Folder),
     /// It's from another program, and the user has never said whether the folder is trusted.
-    Untrusted(PathBuf),
+    Untrusted(Folder),
     /// The agent can't follow some of its instructions, or doesn't know some skills.
     Instructions(String),
     /// The user wanted something that didn't work.
@@ -78,7 +76,18 @@ impl Note {
         }
     }
 
-    pub fn text(&self) -> String {
+    /// Whether only somebody who goes on with the session can do something about it.
+    pub fn is_a_question(&self) -> bool {
+        matches!(
+            self,
+            Self::NoModel(_) | Self::NoFolder(_) | Self::Untrusted(_)
+        )
+    }
+
+    /// `place` is what the user calls the device that the session is on, unless it's this one.
+    pub fn text(&self, place: Option<&str>) -> String {
+        let on = place.map(|place| format!(" on {place}"));
+        let on = on.unwrap_or_default();
         match self {
             Self::Old(problem) => format!("This session isn't up to date. {problem}"),
             Self::Coming(progress) => {
@@ -104,13 +113,13 @@ impl Note {
                  go on."
             ),
             Self::NoFolder(folder) => format!(
-                "The folder {} doesn't exist any more. Choose where the agent should work now.",
-                folder.display()
+                "The folder {}{on} doesn't exist any more. Choose where the agent should work now.",
+                folder.as_str()
             ),
             Self::Untrusted(folder) => format!(
-                "Do you trust what's in \"{}\"? If you do, the agent works in it without asking, and \
-                 follows its instructions. If you don't, it asks before every change.",
-                words::folder(folder)
+                "Do you trust what's in \"{}\"{on}? If you do, the agent works in it without asking, \
+                 and follows its instructions. If you don't, it asks before every change.",
+                folder.name()
             ),
             Self::Instructions(problem) | Self::Failed(problem) => problem.clone(),
         }
@@ -181,7 +190,7 @@ mod tests {
             "trusted": false, "folderMissing": true,
             "modelMissing": true, "model": { "id": "old" },
         });
-        let folder = std::env::temp_dir();
+        let folder = Folder::from_path(&std::env::temp_dir());
         assert_eq!(
             notes(&old),
             [
@@ -192,5 +201,14 @@ mod tests {
         );
         let untrusted = json!({ "import": import(&json!({})), "trusted": false });
         assert_eq!(notes(&untrusted), [Note::Untrusted(folder)]);
+    }
+
+    #[test]
+    fn a_question_says_which_computer_it_is_about() {
+        let folder = Folder::new("/srv/site");
+        let text = Note::Untrusted(folder.clone()).text(Some("server"));
+        assert!(text.contains(r#"in "site" on server?"#), "{text}");
+        let text = Note::NoFolder(folder).text(Some("server"));
+        assert!(text.contains("/srv/site on server doesn't"), "{text}");
     }
 }

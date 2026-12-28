@@ -5,23 +5,39 @@
 //! with one colour, no pure black or white behind long texts, and colour only where it means
 //! something.
 
-use std::{path::Path, rc::Rc};
+#[cfg(windows)]
+use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::{
-    App, Hsla, Pixels, SharedString, WindowAppearance,
-    component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode, input::CursorBlink},
-    px,
+    AnyView, App, Hsla, ParentElement as _, Pixels, SharedString, Styled as _, Window,
+    WindowAppearance,
+    component::{
+        ActiveTheme as _, Theme, ThemeConfig, ThemeMode, input::CursorBlink, tooltip::Tooltip,
+    },
+    div, px,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::system;
-use crate::settings::{Appearance, Settings};
+use crate::{
+    settings::{Appearance, Settings},
+    theme::{self, Colors},
+};
+
+/// The font of the system, and the one for code that all of them have.
+#[cfg(target_os = "macos")]
+const FONTS: (&str, &str) = (".SystemUIFont", "Menlo");
+#[cfg(not(any(windows, target_os = "macos")))]
+const FONTS: (&str, &str) = (".SystemUIFont", "DejaVu Sans Mono");
 
 /// Windows 11 has the first one of each.
+#[cfg(windows)]
 const TEXT_FONTS: [(&str, &str); 2] = [
     ("SegUIVar.ttf", "Segoe UI Variable Text"),
     ("segoeui.ttf", "Segoe UI"),
 ];
+#[cfg(windows)]
 const CODE_FONTS: [(&str, &str); 2] = [
     ("CascadiaMono.ttf", "Cascadia Mono"),
     ("consola.ttf", "Consolas"),
@@ -35,8 +51,18 @@ pub struct Fonts {
 }
 
 impl Fonts {
+    #[cfg(not(windows))]
+    pub fn find() -> Self {
+        let (text, code) = FONTS;
+        Self {
+            text: text.into(),
+            code: code.into(),
+        }
+    }
+
     /// Looks at the disk. That's much faster than asking Windows for all fonts, which gpui-kit does
     /// if nobody tells it.
+    #[cfg(windows)]
     pub fn find() -> Self {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let folder = Path::new(&root).join("Fonts");
@@ -90,10 +116,14 @@ fn blink() -> CursorBlink {
 
 fn config(mode: ThemeMode, fonts: &Fonts, settings: &Settings) -> Rc<ThemeConfig> {
     let size = settings.text.pixels();
-    let (name, colors, code) = match mode {
+    let (name, mut colors, mut code) = match mode {
         ThemeMode::Light => ("Kedge light", light(), light_code()),
         ThemeMode::Dark => ("Kedge dark", dark(), dark_code()),
     };
+    let chosen = settings.theme(mode == ThemeMode::Dark);
+    if let Some(chosen) = chosen.filter(|chosen| !chosen.is_off && !settings.safe_mode) {
+        theme::apply(&chosen.theme, &mut colors, &mut code);
+    }
     let config = json!({
         "name": name,
         "mode": mode.name(),
@@ -112,7 +142,7 @@ fn config(mode: ThemeMode, fonts: &Fonts, settings: &Settings) -> Rc<ThemeConfig
     Rc::new(config.expect("the theme is complete"))
 }
 
-fn light() -> Value {
+fn light() -> Colors {
     colors(&[
         ("background", "#fdfdfd"),
         ("foreground", "#1f2327"),
@@ -175,7 +205,7 @@ fn light() -> Value {
     ])
 }
 
-fn dark() -> Value {
+fn dark() -> Colors {
     colors(&[
         ("background", "#1c1e21"),
         ("foreground", "#dcdfe3"),
@@ -238,7 +268,7 @@ fn dark() -> Value {
     ])
 }
 
-fn colors(colors: &[(&str, &str)]) -> Value {
+fn colors(colors: &[(&str, &str)]) -> Colors {
     let colors = colors.iter();
     colors
         .map(|(name, color)| ((*name).to_owned(), json!(color)))
@@ -246,13 +276,13 @@ fn colors(colors: &[(&str, &str)]) -> Value {
 }
 
 /// Only what helps to find one's way: names stay as they are.
-fn light_code() -> Value {
+fn light_code() -> Colors {
     code([
         "#70777e", "#8a3b8f", "#2f7244", "#9a5a00", "#1b5f9e", "#0f6b74", "#5f4bb0", "#1f2327",
     ])
 }
 
-fn dark_code() -> Value {
+fn dark_code() -> Colors {
     code([
         "#858c94", "#cf9fdc", "#9ccb9f", "#e0b072", "#8bbdf0", "#7fcbd2", "#b3a6ee", "#dcdfe3",
     ])
@@ -269,9 +299,9 @@ fn code(
         attribute,
         text,
     ]: [&str; 8],
-) -> Value {
+) -> Colors {
     let color = |color: &str| json!({ "color": color });
-    json!({
+    let code = json!({
         "comment": { "color": quiet, "font_style": "italic" },
         "comment.doc": { "color": quiet, "font_style": "italic" },
         "keyword": color(keyword),
@@ -297,7 +327,25 @@ fn code(
         "link_uri": color(function),
         "text.literal": color(string),
         "text.code.span": color(string),
-    })
+    });
+    serde_json::from_value(code).unwrap_or_default()
+}
+
+/// For `flex_shrink`: what gets shorter before anything else in the line does.
+pub const FIRST: f32 = 1_000.0;
+
+/// For [`tooltip`](gpui_kit::StatefulInteractiveElement::tooltip): what's shown when the mouse rests
+/// on something. If it's long, it takes several lines.
+pub fn explain(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |window, cx| {
+        let text = text.clone();
+        let words = move |_: &mut Window, cx: &mut App| {
+            let widest = cx.space(28.0);
+            div().max_w(widest).child(text.clone())
+        };
+        Tooltip::element(words).build(window, cx)
+    }
 }
 
 /// Sizes and colours that only the window itself needs.

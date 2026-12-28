@@ -15,6 +15,7 @@ use kedge_desktop::{
     store::{self, Saved, State, Store},
 };
 use kedge_editor::{Draft, Part, Prompt};
+use kedge_link::devices::Rights;
 use kedge_supervisor::{launch::Launcher, state::Version, version::program};
 use kedge_tests::{
     Flavour,
@@ -29,6 +30,7 @@ use windows_sys::Win32::UI::{
 
 use crate::{
     desktop,
+    pair::{self, Line, Weather},
     rig::{Follower, Rig, Talk, text, wait_until},
     windows::{self, Shown},
 };
@@ -49,6 +51,11 @@ struct Test {
 impl Test {
     /// With the app of the first version. It shows a session in which the user is writing something.
     async fn new() -> Self {
+        Self::with(None).await
+    }
+
+    /// The session can also be on another device, with a line that leads there.
+    async fn with(device: Option<(&Rig, &Line)>) -> Self {
         desktop::assert_hidden();
         let rig = Rig::supervised_with(Some(env!("CARGO_BIN_EXE_kedge-test-desktop")));
         // Nobody starts it here, but windows say that it's what starts them.
@@ -59,11 +66,23 @@ impl Test {
         assert!(listed.status.success(), "{listed:?}");
         let mut client = rig.client().await;
         client.settles("first").await;
-        let talk = client.new_session(&rig).await;
-        let long = "This takes some room.\n\n".repeat(60);
-        client.ask(&talk, &prompt("Look", &[say(&long)])).await;
+        let long = prompt("Look", &[say(&"This takes some room.\n\n".repeat(60))]);
+        let (host, talk) = match device {
+            None => {
+                let talk = client.new_session(&rig).await;
+                client.ask(&talk, &long).await;
+                (HostId::here(), talk)
+            }
+            Some((device, line)) => {
+                let mut owner = device.client().await;
+                let talk = owner.new_session(device).await;
+                owner.ask(&talk, &long).await;
+                let id = pair::introduce(device, &line.address, &rig, Rights::Full).await;
+                (HostId::of(&id), talk)
+            }
+        };
 
-        let session = SessionKey::new(&HostId::here(), &talk.session);
+        let session = SessionKey::new(&host, &talk.session);
         let store = Store::new(rig.place.folder.join("desktop")).unwrap();
         store.save_state(State {
             shown: Some((session.clone(), talk.chat.clone())),
@@ -75,6 +94,8 @@ impl Test {
             chat: talk.chat.clone(),
             draft: Draft::from(Prompt { parts: vec![text] }),
             later: Vec::new(),
+            outbox: Vec::new(),
+            orders: Vec::new(),
             start: None,
         });
         drop(store);
@@ -314,6 +335,50 @@ pub fn nothing_that_the_user_writes_gets_lost() {
     });
 }
 
+/// A window can also show a session on another device. It changes with the host on this computer all
+/// the same, whether the other one is there or not. What waits for that one gets there once.
+pub fn a_session_on_another_device_comes_along() {
+    run(async {
+        let (server, line) = pair::server().await;
+        server.start_host();
+        let mut test = Test::with(Some((&server, &line))).await;
+        let first = test.window_of("first");
+        windows::press(first.window, b'T');
+        let second = test.change_to("second").await;
+        test.until_draft("Half a sent");
+
+        // Without the device, the next app only knows what this one has written down.
+        let memories = test.rig.place.folder.join("desktop/devices");
+        wait_until("a memory of the device", || {
+            let mut files = fs::read_dir(&memories).into_iter().flatten().flatten();
+            files.any(|it| fs::read_to_string(it.path()).is_ok_and(|it| it.contains("Look")))
+        });
+        line.set(Weather::Gone);
+        windows::press(second.window, b'E');
+        let third = test.change_to("third").await;
+        test.until_draft("Half a sente");
+        windows::press(third.window, VK_RETURN as u8);
+        test.until_draft("");
+        let fourth = test.change_to("fourth").await;
+        assert_eq!(test.draft(), "");
+
+        line.set(Weather::Fine);
+        let mut owner = server.client().await;
+        owner.open(&test.talk, Some(20)).await;
+        let talk = Talk::named(test.talk.name());
+        let asked = |it: &Follower| {
+            let turns = &it.chat(&talk).turns;
+            turns.get(1).map(|turn| turn.message.text.clone())
+        };
+        assert_eq!(owner.until("the prompt", asked).await, "Half a sente");
+        // All windows from before have had the time to send it, too.
+        tokio::time::sleep(SAVED * 3).await;
+        assert_eq!(owner.chat(&talk).turns.len(), 2);
+        assert!(owner.chat(&talk).active_turn.is_none());
+        test.close(fourth);
+    });
+}
+
 /// While the user changes a title, the window waits. If they go back in the meantime, there's no
 /// reason to change any more.
 pub fn a_window_in_use_can_stay_after_all() {
@@ -437,6 +502,12 @@ pub fn a_window_that_doesnt_work_leads_back() {
             test.client.settles("first").await;
             test.window_of("first");
             test.until_draft(&format!("{DRAFT}{}", "t".repeat(number + 1)));
+            // Otherwise, this one would soon leave out extensions, because it seems to crash.
+            wait_until("only its own start", || {
+                let starts = test.rig.place.folder.join("desktop/starts.json");
+                let starts = fs::read_to_string(starts).unwrap_or_default();
+                !starts.contains(',')
+            });
         }
         // It may be another one than at the start.
         let window = test.window_of("first");

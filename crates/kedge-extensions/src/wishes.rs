@@ -153,7 +153,7 @@ impl Outside {
                     .await
             }
             // Whoever runs the engine takes care of these.
-            Want::Progress { .. } | Want::Prompt { .. } => Ok(json!(null)),
+            Want::Costs { .. } | Want::Progress { .. } | Want::Prompt { .. } => Ok(json!(null)),
         }
     }
 

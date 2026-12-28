@@ -10,21 +10,20 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenuItem},
-        tooltip::Tooltip,
     },
     div, px, relative,
 };
 use kedge_editor::File;
-use kedge_link::extension::DEFAULT_CONTEXT;
+use kedge_link::extension::{Cost, DEFAULT_CONTEXT};
 
 use super::{Pane, When};
 use crate::{
     host,
     view::{
-        self,
         commands::{self, tip},
+        files::choose,
         icon::Icon,
-        look::Look as _,
+        look::{FIRST, Look as _, explain},
     },
     words,
 };
@@ -36,29 +35,35 @@ impl Pane {
     /// What Enter does now. An empty editor says it.
     pub(super) fn tell_what_enter_does(&mut self, cx: &mut Context<Self>) {
         let start = self.start.as_ref();
+        let on = self.host(cx).on();
         let text = if start.is_some_and(|start| start.read(cx).is_asking(cx)) {
-            "Alt+Y trusts the folder, with Alt+N the agent asks every time"
+            format!("Alt+Y trusts the folder{on}, with Alt+N the agent asks every time")
         } else if start.is_some() {
-            "What should the agent do?"
+            format!("What should the agent do{on}?")
         } else if self.turn(cx).is_none() {
-            "What's next?"
+            format!("What's next{on}?")
         } else if self.is_asking(cx) {
-            "Alt+Y allows it, Alt+N denies it. The agent gets what you write here after that."
+            format!(
+                "Alt+Y allows it{on}, Alt+N denies it. The agent gets what you write here after \
+                 that."
+            )
         } else {
-            "Enter tells the agent now, Alt+Enter after this turn"
+            "Enter tells the agent now, Alt+Enter after this turn".into()
         };
         if self.placeholder != text {
-            self.placeholder = text;
+            self.placeholder.clone_from(&text);
             self.editor
                 .update(cx, |editor, cx| editor.set_placeholder(text, cx));
         }
     }
 
     pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        // Before the host is there, nobody knows which ones there are.
+        let has_models = !self.host(cx).models.is_empty();
         let model = div()
             .relative()
             .children(self.model_menu(cx))
-            .child(self.model_button(cx));
+            .children(has_models.then(|| self.model_button(cx)));
         let send = self.send_buttons(cx);
         let add = Button::new("add")
             .ghost()
@@ -95,6 +100,22 @@ impl Pane {
                     .child(div().flex_1())
                     .children(send),
             )
+    }
+
+    /// What there's instead of the prompt in a session that the user can only watch.
+    pub(super) fn only_watched(&self, cx: &App) -> Option<Div> {
+        let text = self.host(cx).only_watched()?;
+        let theme = cx.theme();
+        let line = div()
+            .w_full()
+            .px(cx.space(0.9))
+            .py(cx.space(0.7))
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(cx.quiet())
+            .child(text);
+        Some(line)
     }
 
     fn model_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -179,12 +200,12 @@ impl Pane {
             multiple: true,
             prompt: Some("Add".into()),
         };
-        let paths = view::choose(options, cx);
+        let paths = choose(options, cx);
         cx.spawn(async move |this, cx| {
-            let Some(paths) = paths.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| this.add_files(&paths, cx));
+            let paths = paths.await;
+            if !paths.is_empty() {
+                let _ = this.update(cx, |this, cx| this.add_files(&paths, cx));
+            }
         })
         .detach();
     }
@@ -192,14 +213,16 @@ impl Pane {
     fn add_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let files = paths.iter().map(|path| File {
             path: path.to_string_lossy().into_owned(),
-            label: words::folder(path),
+            label: words::file(path),
+            is_here: false,
         });
         let files = files.collect();
         self.editor
             .update(cx, |editor, cx| editor.add_files(files, cx));
     }
 
-    /// The user has dropped them somewhere in the session. A new one takes a folder as its place.
+    /// The user has dropped them somewhere in the session. A new one takes a folder as its place, but
+    /// not if the agent should work on another device.
     pub(super) fn take_files(
         &mut self,
         paths: &[PathBuf],
@@ -208,6 +231,7 @@ impl Pane {
     ) {
         if let Some(start) = &self.start
             && start.read(cx).folder().is_none()
+            && self.key.host.is_here()
         {
             if let Some(path) = paths.first() {
                 start.update(cx, |start, cx| start.take(path.clone(), cx));
@@ -222,33 +246,61 @@ impl Pane {
 
     /// Where the agent works, whether it's trusted there, and how much it has used.
     pub(super) fn status_line(&self, cx: &mut Context<Self>) -> Div {
+        let host = self.host(cx);
         let folder = self.folder(cx).filter(|_| self.start.is_none());
         let folder = folder.map(|folder| {
-            let whole = words::path(&folder, self.home.as_deref());
+            let whole = host.paths.show(&folder);
             let short = words::short_path(whole.clone(), LONGEST_PATH);
-            let mut button = Button::new("folder").ghost().xsmall().label(short);
-            button = button.tooltip(format!("Open {whole}"));
-            button.on_click(commands::run(commands::OpenFolder))
+            // If there's little room, the path is what people miss the least.
+            let short = div().min_w_0().truncate().child(short);
+            if let Some(place) = host.place() {
+                let line = div()
+                    .id("folder")
+                    .flex_shrink(FIRST)
+                    .min_w_0()
+                    .px(cx.space(0.4))
+                    .child(short);
+                let line = line.tooltip(explain(format!("{whole} on {place}")));
+                return line.into_any_element();
+            }
+            let button = Button::new("folder").ghost().xsmall().child(short);
+            let button = button.tooltip(format!("Open {whole}"));
+            let button = button.on_click(commands::run(commands::OpenFolder));
+            button.flex_shrink(FIRST).min_w_0().into_any_element()
         });
         let extra = self.extra(cx);
-        let trust = extra
-            .trusted
-            .map(|is_trusted| self.trust_button(is_trusted, cx));
+        let trust = extra.trusted.map(|is_trusted| match host.can_change() {
+            true => self.trust_button(is_trusted, cx).into_any_element(),
+            false => trust_line(is_trusted, cx).into_any_element(),
+        });
         let context = extra.context.map(|context| {
             let share = context.used as f32 / context.limit.max(1) as f32;
             let (used, limit) = (words::tokens(context.used), words::tokens(context.limit));
-            let explain =
-                "When it's full, Kedge clears old outputs. The agent can read them again.";
             div()
                 .id("context")
-                .tooltip(move |window, cx| Tooltip::new(explain).build(window, cx))
+                .tooltip(explain(
+                    "When it's full, Kedge clears old outputs. The agent can read them again.",
+                ))
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(cx.space(0.45))
-                .child(meter(share, cx))
-                .child(format!("{used} of {limit} tokens"))
+                .child(meter(share, cx).flex_shrink(FIRST).min_w_0())
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{used} of {limit} tokens")),
+                )
         });
-        let cost = extra.cost.as_ref().map(kedge_transcript::words::cost);
+        let cost = extra.cost.as_ref().map(|cost| {
+            div()
+                .id("cost")
+                .flex_none()
+                .pl(cx.space(0.6))
+                .tooltip(explain(explain_cost(extra.cost_of_keeping.as_ref())))
+                .child(kedge_transcript::words::cost(cost))
+        });
         div()
             .w_full()
             .h(cx.space(2.0))
@@ -263,15 +315,13 @@ impl Pane {
             .children(trust)
             .child(div().flex_1())
             .children(context)
-            .children(cost.map(|cost| div().pl(cx.space(0.6)).child(cost)))
+            .children(cost)
     }
 
     fn trust_button(&self, is_trusted: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let (icon, label) = match is_trusted {
-            true => (Icon::Shield, "Trusted"),
-            false => (Icon::ShieldOff, "Asks before changes"),
-        };
+        let (icon, label) = trust(is_trusted);
         let this = cx.entity().downgrade();
+        let on = self.host(cx).on();
         Button::new("trust")
             .ghost()
             .xsmall()
@@ -279,12 +329,12 @@ impl Pane {
             .label(label)
             .dropdown_menu(move |menu, _, _| {
                 let explain = match is_trusted {
-                    true => "The agent works in this folder without asking.",
-                    false => "The agent asks before every change and every command.",
+                    true => format!("The agent works in this folder{on} without asking."),
+                    false => format!("The agent asks before every change and every command{on}."),
                 };
                 let change = match is_trusted {
-                    true => "Ask me every time",
-                    false => "Trust this folder",
+                    true => "Ask me every time".to_owned(),
+                    false => format!("Trust this folder{on}"),
                 };
                 let this = this.clone();
                 let change = PopupMenuItem::new(change).on_click(move |_, _, cx| {
@@ -301,6 +351,39 @@ impl Pane {
         let link = self.host(cx).link.clone();
         self.try_to(async move { link.trust(&folder, is_trusted).await }, cx);
     }
+}
+
+/// `kept` is a part of what the session has cost.
+fn explain_cost(kept: Option<&Cost>) -> String {
+    let mut text = "What this session has cost so far.".to_owned();
+    if let Some(kept) = kept {
+        let kept = kedge_transcript::words::cost(kept);
+        text.push_str(&format!(
+            " {kept} of that kept the conversation in the model's cache while you were away, so that \
+             your next question costs less."
+        ));
+    }
+    text
+}
+
+fn trust(is_trusted: bool) -> (Icon, &'static str) {
+    match is_trusted {
+        true => (Icon::Shield, "Trusted"),
+        false => (Icon::ShieldOff, "Asks before changes"),
+    }
+}
+
+/// The same for whoever can't change it.
+fn trust_line(is_trusted: bool, cx: &App) -> Div {
+    let (icon, label) = trust(is_trusted);
+    div()
+        .flex_none()
+        .px(cx.space(0.4))
+        .flex()
+        .items_center()
+        .gap(cx.space(0.35))
+        .child(icon.show(cx.space(1.0), cx.quiet()))
+        .child(label)
 }
 
 /// A model, how hard it thinks, and whether it may take long conversations, in words.
@@ -335,4 +418,20 @@ fn meter(share: f32, cx: &App) -> Div {
         .overflow_hidden()
         .bg(theme.border)
         .child(full)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_cost_says_what_it_was_for() {
+        assert_eq!(explain_cost(None), "What this session has cost so far.");
+        let kept = json!({ "nanos": 4_000_000_000_u64, "unit": "copilot_ai_credit" });
+        let kept: Cost = serde_json::from_value(kept).unwrap();
+        let text = explain_cost(Some(&kept));
+        assert!(text.contains(". 4 credits of that kept"), "{text}");
+    }
 }

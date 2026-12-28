@@ -1,7 +1,7 @@
 //! Everything in a row that somebody can do something with, for the mouse and for the keyboard.
 
 use crate::{
-    call::{Detail, Known},
+    call::Detail,
     document::{Content, Older, Way},
     markdown::Kind,
     rich::Rich,
@@ -21,25 +21,35 @@ pub enum Spot {
     SignIn,
     Stop,
     LoadOlder,
+    /// A row of a list that an extension has drawn, by its number in the view.
+    Entry(usize),
+    /// The same for a button or a field.
+    Control(usize),
 }
 
 /// In the order in which the keyboard reaches them.
 pub fn spots(content: &Content) -> Vec<Spot> {
+    if let Content::View(view) = content {
+        return view.spots();
+    }
     let mut spots = links(content);
     match content {
         Content::Older(Older::Failed(_)) => spots.push(Spot::LoadOlder),
         Content::Prompt(prompt) if prompt.fold.is_some() => spots.push(Spot::Toggle),
         Content::Line(line) if line.is_open.is_some() => spots = vec![Spot::Toggle],
         Content::Detail(Detail::Fold(_) | Detail::Toggle { .. }) => spots.push(Spot::Toggle),
-        // Whoever only presses Enter hasn't allowed anything.
-        Content::Choice(choice) if choice.is_open() => {
-            spots.extend((choice.known == Known::Failed).then_some(Spot::Load));
-            spots.extend([Spot::Deny, Spot::Approve]);
+        Content::Drawn(drawn) if drawn.shows_code.is_some() => spots.push(Spot::Toggle),
+        Content::Choice(choice) => {
+            spots.extend(choice.can_load().then_some(Spot::Load));
+            if choice.is_open() {
+                // Whoever only presses Enter hasn't allowed anything.
+                spots.extend([Spot::Deny, Spot::Approve]);
+            }
         }
         Content::Failure(failure) if !failure.is_resuming => match failure.way {
             Way::Resume => spots.push(Spot::Resume),
             Way::SignIn => spots.extend([Spot::SignIn, Spot::Resume]),
-            Way::Over | Way::Prompt => {}
+            Way::Over | Way::Prompt | Way::Elsewhere => {}
         },
         Content::Working(working) if working.has_stop && !working.is_stopping => {
             spots.push(Spot::Stop);
@@ -73,6 +83,35 @@ mod tests {
 
     use super::*;
     use crate::{document::Document, sample::Chat};
+
+    /// A content that couldn't be loaded can be tried again, also if somebody else has to answer.
+    #[test]
+    fn loading_again_changes_nothing() {
+        let mut chat = Chat::default();
+        chat.prompt("Go");
+        let id = chat.plan("write");
+        chat.act(json!({
+            "type": "chat/toolCallReady",
+            "turnId": chat.turn(),
+            "toolCallId": id,
+            "invocationMessage": "Write a.md",
+            "toolInput": { "uri": "x:/1", "sizeHint": 90_000 },
+            "confirmationTitle": "Why",
+        }));
+        let mut document = Document::new(&chat.state);
+        let all = |document: &Document| -> Vec<Spot> {
+            let rows = document.rows().iter();
+            rows.flat_map(|row| spots(&row.content)).collect()
+        };
+        document.set_view_only(true);
+        assert_eq!(all(&document), []);
+        let wanted = document.take_wanted();
+        document.loaded(&wanted[0], Err("Lost".into()));
+        assert_eq!(all(&document), [Spot::Load]);
+        document.set_view_only(false);
+        let expected = [Spot::Load, Spot::Deny, Spot::Approve, Spot::Stop];
+        assert_eq!(all(&document), expected);
+    }
 
     #[test]
     fn everything_that_can_be_done_is_there() {

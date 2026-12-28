@@ -27,6 +27,7 @@ use super::{
 use crate::{
     change::{Door, Last, Legacy, Next, Trouble, Versioned, WITHOUT},
     host::News,
+    program::tell_launcher,
     single::{self, Lock, Shown},
     store::{self, Loaded, Store},
 };
@@ -296,12 +297,16 @@ impl Changer {
                 .await;
         }
         cx.update(|cx| {
-            cx.global::<Store>().hold(false);
+            let store = cx.global::<Store>().clone();
+            store.hold(false);
             save_settings(cx);
             running.frame.update(cx, |frame, cx| {
                 frame.set_leaving(false, cx);
                 frame.save_all(cx);
             });
+            // The next app may have noted down a start that nobody else is to blame for.
+            cx.background_spawn(async move { store.started_well() })
+                .detach();
         });
         starts.listen();
         true
@@ -420,7 +425,7 @@ async fn let_go(
     starts: &mut Starts,
     cx: &mut AsyncApp,
 ) -> bool {
-    let written = cx.update(|cx| {
+    let (written, folder) = cx.update(|cx| {
         running.frame.update(cx, |frame, cx| {
             frame.save_all(cx);
             frame.set_leaving(true, cx);
@@ -428,10 +433,15 @@ async fn let_go(
         let store = cx.global::<Store>();
         let written = store.written();
         store.hold(true);
-        written
+        (written, store.folder().to_owned())
     });
     let is_written = {
-        let wait = async move { timeout(LONGEST_SAVE, written).await };
+        let wait = async move {
+            let written = timeout(LONGEST_SAVE, written).await;
+            // This app works. The next one shouldn't take it for one that has crashed.
+            store::forget_starts(&folder);
+            written
+        };
         let written = starts.runtime.spawn(wait).await;
         matches!(written, Ok(Ok(Ok(()))))
     };
@@ -725,7 +735,7 @@ pub async fn tell_that_it_works(version: Option<String>, running: &Running, cx: 
     if !until_seen(running, cx).await {
         return;
     }
-    system::tell_launcher(WINDOW_IS_THERE);
+    tell_launcher(WINDOW_IS_THERE);
     let Some(version) = version else { return };
     let (sender, mut connected) = watch::channel(0_u32);
     cx.update(|cx| {

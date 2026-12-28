@@ -33,6 +33,9 @@ use crate::{
 /// Older turns are loaded when this many rows are left above the view.
 const ROWS_LEFT: usize = 12;
 
+/// The space beside the rows of a panel, as a multiple of the font's size.
+const PANEL_MARGIN: f32 = 0.9;
+
 /// Lines of text get hard to read if they're longer than this, as a multiple of the font's size.
 const WIDEST: f32 = 54.0;
 
@@ -50,7 +53,15 @@ impl Transcript {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Layout {
-        let (left, width) = column(bounds, &self.shared.palette);
+        let palette = &self.shared.palette;
+        let (left, width) = match self.is_panel() {
+            true => {
+                let margin = palette.space(PANEL_MARGIN);
+                let width = (bounds.size.width - margin * 2.0).max(px(80.0));
+                (bounds.left() + margin, width)
+            }
+            false => column(bounds, palette),
+        };
         (self.bounds, self.width) = (bounds, width);
         self.scroll.resize(width.into(), bounds.size.height.into());
         if self.scale != window.scale_factor() {
@@ -218,6 +229,7 @@ impl Transcript {
             .retain(|key, _| questions.iter().any(|(question, _)| question == key));
         let now = cx.background_executor().now();
         let below = self.shared.below_buttons();
+        let palette = &self.shared.palette;
         // If it's in the background, the first click may only be there to change that.
         let is_active = window.is_window_active();
         let mut all = HashMap::new();
@@ -232,6 +244,7 @@ impl Transcript {
                 (start < end).then_some(Visible {
                     row: row.key,
                     height: placed.height,
+                    space: palette.gap(row.gap).into(),
                     part: start..end,
                 })
             });
@@ -279,6 +292,11 @@ impl Transcript {
         for read in self.document.take_wanted() {
             cx.emit(Want::Read(read));
         }
+        if !self.is_panel() {
+            for order in self.document.see(self.visible()) {
+                Self::ask_for(order, cx);
+            }
+        }
         let has_clock = |view: &Entity<RowView>| view.read(cx).has_clock();
         let is_clock_needed = self.views.values().any(has_clock);
         if is_clock_needed && self.clock.is_none() {
@@ -296,7 +314,10 @@ impl Transcript {
 
         let place = self.scroll.place();
         let place = place.map(|(row, share)| (self.document.rows()[row].key, share));
-        let place = (place, self.is_going());
+        // Whoever shows a panel has to get the rows that are missing.
+        let last = self.scroll.placed().last().filter(|_| self.is_panel());
+        let last = last.map_or(0, |row| row.index);
+        let place = (place, self.is_going(), last);
         if place != self.last_place {
             self.last_place = place;
             cx.emit(Scrolled);
@@ -328,14 +349,17 @@ impl Transcript {
 
     /// The way back to the end, and what's waiting there.
     fn way_back(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.scroll.is_following() || self.scroll.is_end_visible() {
+        if self.is_panel() || self.scroll.is_following() || self.scroll.is_end_visible() {
             return None;
         }
         let palette = &self.shared.palette;
-        let label = match self.document.question() {
-            Some(_) => "The agent needs your answer",
-            None if self.document.live_turn().is_some() => "Follow",
-            None => "To the end",
+        let has_question = self.document.question().is_some();
+        let is_view_only = self.document.is_view_only();
+        let label = match has_question {
+            true if is_view_only => "The agent needs an answer",
+            true => "The agent needs your answer",
+            false if self.document.live_turn().is_some() => "Follow",
+            false => "To the end",
         };
         let button = Button::new("end")
             .label(label)
@@ -343,9 +367,9 @@ impl Transcript {
             .small()
             .tab_stop(false)
             .on_click(cx.listener(|this, _, _, cx| this.go_to_end(cx)));
-        let button = match self.document.question() {
-            Some(_) => button.primary(),
-            None => button.outline(),
+        let button = match has_question && !is_view_only {
+            true => button.primary(),
+            false => button.outline(),
         };
         let button = div()
             .debug_selector(|| "end".into())
@@ -413,6 +437,7 @@ pub fn estimate(row: &Row, width: Pixels, palette: &Palette) -> f32 {
     let line = f32::from(look.line);
     let columns = (f32::from(width) / (f32::from(look.size) * 0.5)).max(10.0);
     let lines = match &*row.content {
+        Content::View(view) => view.lines(),
         Content::Block { block, .. } if let Kind::Table(table) = &block.kind => {
             table.rows.len() as f32 * 1.4
         }
