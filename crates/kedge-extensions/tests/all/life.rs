@@ -259,6 +259,10 @@ export default extension({
         return sessionState.lines.join();
       },
     },
+    show: {
+      description: "Shows all lines.",
+      run: (_, { sessionState }) => sessionState.lines.join(),
+    },
     later: {
       description: "Adds one once there's a file called go.",
       async run(_, { session, sessionState }) {
@@ -277,7 +281,9 @@ export default extension({
     session.ok("log.add", add("a")).await;
     let later = session.call("log.later", json!({}));
     let swap = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        while session.ok("log.show", json!({})).await != "a,start" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         world.publish(source).await;
         assert_eq!(session.ok("log.add", add("b")).await, "a,start,b");
         session.file("go", "");

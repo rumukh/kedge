@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui_kit::{
-    App,
+    App, Focusable as _,
     component::{ActiveTheme as _, WindowExt as _},
     test::TestWindowExt as _,
 };
@@ -20,7 +20,7 @@ use serde_json::json;
 use crate::{
     driver::{Driver, Part as Process, play as play_with},
     rig::Rig,
-    tests::{project, start},
+    tests::{project, real_host, start},
 };
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
@@ -70,6 +70,30 @@ pub fn results_and_code_are_drawn() {
     rig.start_host();
     Process::start(&rig, "extensions/drawn").finish();
     Process::start(&rig, "extensions/drawn after a restart").finish();
+}
+
+/// A real model extends the app, which costs money. `KEDGE_LIVE_MODEL` says which one, and
+/// `KEDGE_LIVE_WISH` what the user wants. The folder has `costs.csv`, with a number for each day.
+pub fn a_real_model_extends_the_app() {
+    let rig = Rig::with_extensions();
+    let costs = [12, 30, 21, 44, 17, 0, 3, 25, 31, 8, 52, 19, 2, 6]
+        .iter()
+        .enumerate();
+    let lines = costs.map(|(day, cost)| format!("2026-12-{:02},{cost}\n", day + 14));
+    let table = format!("day,credits\n{}", lines.collect::<String>());
+    rig.file("costs.csv", &table);
+    let host = real_host();
+    let copilot = rig.place.folder.parent().unwrap().join("copilot");
+    let variables = [
+        ("KEDGE_HOST", host.as_os_str()),
+        ("COPILOT_HOME", copilot.as_os_str()),
+    ];
+    Process::start_with(&rig, "extensions/live", &variables).finish();
+    for arguments in [&["extension", "list"][..], &["show", "last"]] {
+        let output = rig.kedge(arguments).output().unwrap();
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    assert!(rig.kedge(&["stop-host"]).status().unwrap().success());
 }
 
 /// By prompt, by key and from the list of all commands.
@@ -129,6 +153,7 @@ pub fn play(part: &str) {
         "extensions/themes" => play_with(themes),
         "extensions/themes after a restart" => play_with(themes_again),
         "extensions/commands" => play_with(commands),
+        "extensions/live" => play_with(live),
         "extensions/drawn" => play_with(drawn),
         "extensions/drawn after a restart" => play_with(drawn_again),
         "extensions/panel" => play_with(panel),
@@ -245,6 +270,47 @@ async fn drawn(app: &mut Driver) {
     until_shown(app, &["3 days", "Mon\t12"], &["Fri,4"]).await;
     app.press("escape");
     app.until_dialog(false).await;
+}
+
+async fn live(app: &mut Driver) {
+    // The first time, Copilot's runtime has to be downloaded.
+    app.patience = Duration::from_secs(900);
+    start(app).await;
+    app.until_it("models", |frame, cx| {
+        !frame.hosts().read(cx).here().models.is_empty()
+    })
+    .await;
+    app.press("ctrl-m");
+    app.write(&std::env::var("KEDGE_LIVE_MODEL").unwrap());
+    app.press("enter");
+    app.until_editor().await;
+    app.write(&std::env::var("KEDGE_LIVE_WISH").unwrap());
+    app.press("enter");
+    app.until_chat("work", |chat| chat.active_turn.is_some())
+        .await;
+    let start = Instant::now();
+    let is_working =
+        |app: &Driver| app.look(|pane, cx| pane.state(cx).unwrap().active_turn.is_some());
+    while is_working(app) {
+        assert!(start.elapsed() < app.patience, "it's still working");
+        if app.look(|pane, cx| pane.is_asking(cx)) {
+            app.picture(&format!("asks-{}", start.elapsed().as_secs()));
+            app.answer(true).await;
+        }
+        app.wait(Duration::from_secs(1)).await;
+    }
+    println!("done after {:.0?}", start.elapsed());
+    app.wait(Duration::from_secs(1)).await;
+    app.picture("end");
+    let shown = app.look(transcript);
+    println!("{}", shown.join("\n"));
+    let transcript = app.look(|pane, _| pane.transcript().cloned().unwrap());
+    app.window(|window, cx| window.focus(&transcript.focus_handle(cx), cx));
+    for part in 1..=3 {
+        app.press("pageup");
+        app.wait(Duration::from_millis(500)).await;
+        app.picture(&format!("above-{part}"));
+    }
 }
 
 async fn drawn_again(app: &mut Driver) {

@@ -171,16 +171,10 @@ pub const ON_REQUEST: &[Test] = &[
         rig.start_host();
         Process::start(&rig, "look").finish();
     }),
+    ("live_extension", extensions::a_real_model_extends_the_app),
     ("live_task", || {
         let rig = Rig::new();
-        let host = env::current_exe().unwrap();
-        let host = host
-            .ancestors()
-            .find(|it| it.ends_with("debug") || it.ends_with("release"));
-        let host = host
-            .unwrap()
-            .join(format!("kedge-host{}", env::consts::EXE_SUFFIX));
-        assert!(host.exists(), "build kedge-host first");
+        let host = real_host();
         // Nothing of the user's own sessions should be in the pictures.
         let copilot = rig.place.folder.parent().unwrap().join("copilot");
         let variables = [
@@ -193,6 +187,17 @@ pub const ON_REQUEST: &[Test] = &[
         assert!(end.success());
     }),
 ];
+
+/// The host that people get, and not the one for tests.
+pub fn real_host() -> PathBuf {
+    let program = env::current_exe().unwrap();
+    let mut folders = program.ancestors();
+    let folder = folders.find(|it| it.ends_with("debug") || it.ends_with("release"));
+    let host = format!("kedge-host{}", env::consts::EXE_SUFFIX);
+    let host = folder.unwrap().join(host);
+    assert!(host.exists(), "build kedge-host first");
+    host
+}
 
 fn one_part(name: &str) {
     let rig = Rig::with_host();

@@ -336,7 +336,10 @@ declare module "kedge" {
     multiline?: boolean;
     disabled?: boolean;
     onChange?: (value: string) => void | Promise<void>;
-    /** The user has pressed Enter. If `onChange` doesn't know the text yet, that runs first. */
+    /**
+     * The user has pressed Enter, or Ctrl+Enter if it's `multiline`. If `onChange` doesn't know the
+     * text yet, that runs first.
+     */
     onSubmit?: (value: string) => void | Promise<void>;
   }): Node;
 

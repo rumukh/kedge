@@ -120,9 +120,14 @@ impl<'a> User<'a> {
         self.cx.run_until_parked();
     }
 
+    /// `ctrl` stands for the key that does the same on macOS.
     fn keys(&mut self, keys: &str) {
         for key in keys.split(' ') {
-            self.cx.update(|window, cx| window.press(key, cx));
+            let key = match cfg!(target_os = "macos") {
+                true => key.replace("ctrl-", "cmd-"),
+                false => key.to_owned(),
+            };
+            self.cx.update(|window, cx| window.press(&key, cx));
             self.cx.run_until_parked();
         }
     }
