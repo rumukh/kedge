@@ -285,8 +285,13 @@ impl Pane {
                 .flex()
                 .items_center()
                 .gap(cx.space(0.45))
-                .child(meter(share, cx).min_w_0())
-                .child(div().flex_none().child(format!("{used} of {limit} tokens")))
+                .child(meter(share, cx).flex_shrink(FIRST).min_w_0())
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{used} of {limit} tokens")),
+                )
         });
         let cost = extra.cost.as_ref().map(|cost| {
             div()

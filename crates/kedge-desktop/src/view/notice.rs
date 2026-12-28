@@ -190,6 +190,9 @@ impl Notice {
             .px(cx.space(1.1))
             .py(cx.space(0.65))
             .flex()
+            // In a narrow window, the buttons go below the text.
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap(cx.space(0.8))
             .border_b_1()
@@ -200,7 +203,7 @@ impl Notice {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(cx.space(14.0))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
