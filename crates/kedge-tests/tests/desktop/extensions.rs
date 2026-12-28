@@ -7,8 +7,9 @@ use std::{
 };
 
 use gpui_kit::{
-    App, Focusable as _,
+    App, Focusable as _, MouseButton,
     component::{ActiveTheme as _, WindowExt as _},
+    point, px,
     test::TestWindowExt as _,
 };
 use kedge_desktop::view::{frame::Frame, pane::Pane};
@@ -54,9 +55,21 @@ export default extension({
 });
 "#;
 
+/// The next version of the todo list, without a field.
+const SHORT: &str = r#"
+import { extension, text } from "kedge";
+
+export default extension({
+  name: "todo",
+  description: "Has nothing to do.",
+  panels: { todos: { title: "Todo", view: () => text("Nothing to do") } },
+});
+"#;
+
 pub fn a_panel_comes_and_works() {
     let rig = Rig::with_extensions();
     rig.file("todo.ts", TODO);
+    rig.file("short.ts", SHORT);
     rig.file("counter.ts", COUNTER);
     rig.start_host();
     Process::start(&rig, "extensions/panel").finish();
@@ -412,6 +425,20 @@ async fn panel(app: &mut Driver) {
     app.wait(Duration::from_millis(200)).await;
     until_in_panel(app).await;
     app.picture("5-the-first-one");
+
+    // Its field goes away while somebody writes into it. The rest isn't for the agent.
+    app.click_label("New todo");
+    app.type_in("Buy");
+    app.send(&prompt(
+        "Less, please",
+        &[publish("short.ts"), say("Done.")],
+    ))
+    .await;
+    until_panel(app, Some("Nothing to do")).await;
+    app.until_turns(3).await;
+    app.type_at_once("eggs");
+    until_in_panel(app).await;
+    assert_eq!(app.look(draft), "");
 }
 
 async fn there(app: &mut Driver) {
@@ -741,6 +768,24 @@ async fn manage(app: &mut Driver) {
     app.wait(Duration::from_millis(300)).await;
     assert!(!app.is_there("about-vault"));
     app.picture("10-gone");
+
+    // The user comes from a panel and removes it. Before the question is out of the way, they also
+    // close the page. Then there's nothing left of what had the focus before.
+    app.press("escape");
+    app.until_editor().await;
+    app.press("f9");
+    until_in_panel(app).await;
+    app.press("ctrl-shift-e");
+    app.until_dialog(true).await;
+    app.click_label("counter");
+    app.wait(Duration::from_millis(400)).await;
+    app.click_label("Remove…");
+    app.wait(Duration::from_millis(400)).await;
+    app.click_label("Remove it");
+    until_panel(app, None).await;
+    app.click_at(point(px(30.0), px(500.0)), MouseButton::Left, 1);
+    app.until_dialog(false).await;
+    app.until_editor().await;
 }
 
 async fn first(app: &mut Driver) {
@@ -946,6 +991,7 @@ async fn gallery(app: &mut Driver) {
         (&["enter"], "3 left"),
         (&["tab", "enter"], "2 left"),
     ];
+    app.press("f9");
     for (keys, left) in answers {
         app.click_label("Delete one");
         app.until_dialog(true).await;
@@ -955,6 +1001,8 @@ async fn gallery(app: &mut Driver) {
         }
         app.until_dialog(false).await;
         app.until_it(left, |frame, cx| says(frame, cx, left)).await;
+        // With one more Enter, nobody sends a prompt by mistake.
+        until_in_panel(app).await;
     }
 
     app.click_label("Takes a while");

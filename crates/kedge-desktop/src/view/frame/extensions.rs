@@ -7,8 +7,8 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Context, CursorStyle, Div, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, Styled as _, Task, Window,
+    App, AppContext as _, Context, CursorStyle, Div, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, SharedString, Styled as _, Task, Window,
     component::{
         ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -73,6 +73,8 @@ pub struct Extending {
     /// Those of each host with a session that was on the screen. The ones of this computer come first.
     known: Vec<(HostId, Entity<Extensions>)>,
     area: Entity<Area>,
+    /// Whether the keys went to a panel, the last time that they went anywhere.
+    had_focus: bool,
     has_crashed: bool,
     /// Whoever holds a key wants what it does only once.
     key: Held<Pressed>,
@@ -98,6 +100,7 @@ impl Extending {
         Self {
             known: vec![(HostId::here(), known)],
             area,
+            had_focus: false,
             has_crashed: false,
             key: Held::default(),
             colours: Task::ready(()),
@@ -501,6 +504,40 @@ impl Frame {
             false => cx.defer_in(window, move |_, window, cx| {
                 area.update(cx, |area, cx| area.focus(window, cx));
             }),
+        }
+    }
+
+    /// Without the focus, no key would do anything.
+    pub(super) fn find_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dialogs see to that themselves.
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        // Whoever was in a panel stays there. What they write isn't for the agent.
+        let area = self.extending.area.clone();
+        let has_place = self.width_of_panels(window, cx).is_some();
+        match self.extending.had_focus && has_place && area.read(cx).panel(cx).is_some() {
+            true => area.update(cx, |area, cx| area.focus(window, cx)),
+            false => self.focus_pane(window, cx),
+        }
+    }
+
+    /// Call this after every picture. `focused` had the focus when that was begun.
+    pub(super) fn look_after_focus(
+        &mut self,
+        focused: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.focused(cx) != focused {
+            // If it changes while GPUI paints, that doesn't ask for another picture. Without one,
+            // there's no cursor, and what the user writes goes nowhere.
+            window.refresh();
+        } else if self.focus.contains_focused(window, cx) {
+            self.extending.had_focus = self.extending.area.read(cx).has_focus(window, cx);
+        } else {
+            // GPUI only says once that something has lost it. What got it then may be gone, too.
+            self.find_focus(window, cx);
         }
     }
 

@@ -604,7 +604,7 @@ fn steps(dice: &mut Dice, most: usize, is_typed: bool) -> Vec<Step> {
 }
 
 impl Driver {
-    fn click_at(&mut self, position: Point<Pixels>, button: MouseButton, count: usize) {
+    pub fn click_at(&mut self, position: Point<Pixels>, button: MouseButton, count: usize) {
         let modifiers = Modifiers::default();
         let is_down = |pressed: Option<MouseButton>| MouseMoveEvent {
             position,
