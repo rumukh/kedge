@@ -314,6 +314,8 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::Pair { .. }
         | Command::Service { .. }
         | Command::Handover(_)
+        | Command::Install(_)
+        | Command::Update(_)
         | Command::Versions { .. }
         | Command::StopHost => {}
     }

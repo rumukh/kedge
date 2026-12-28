@@ -61,7 +61,12 @@ impl Arguments {
         );
         let is_only_here = matches!(
             arguments.command,
-            Some(Command::Service { .. } | Command::Handover(_))
+            Some(
+                Command::Service { .. }
+                    | Command::Handover(_)
+                    | Command::Install(_)
+                    | Command::Update(_)
+            )
         );
         let problem = if arguments.on.is_some() && is_only_here {
             "Run this on the other device itself."
@@ -325,6 +330,19 @@ pub enum Command {
     ///
     /// If an agent runs this, it only starts the change. The agent hears how it went when it goes on.
     Handover(Handover),
+    /// Change to the latest release of Kedge. No restart is needed, and every conversation goes on.
+    ///
+    /// It goes the same way as `kedge handover`. If the new version has trouble in the first
+    /// minutes, the last one comes back by itself. `kedge versions back` does the same later.
+    ///
+    /// Releases come from <https://github.com/rumukh/kedge/releases>. Kedge only looks there if you
+    /// ask for it.
+    Update(Update),
+    /// Install the release of Kedge that this program belongs to.
+    ///
+    /// That's for a folder that you've unpacked yourself. The installer for Windows and `kedge update`
+    /// do it for you.
+    Install(Install),
     /// List the versions of Kedge on this computer, or go back to an earlier one.
     #[command(visible_alias = "version")]
     Versions {
@@ -354,6 +372,35 @@ pub struct Handover {
     /// Build the desktop app, too. That's only necessary if the version that runs doesn't have it.
     #[arg(long)]
     pub desktop: bool,
+    /// Return as soon as the change is on its way.
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+#[derive(Clone, Debug, clap::Args)]
+pub struct Update {
+    /// Only say whether there's a later version.
+    #[arg(long)]
+    pub check: bool,
+    /// Also if it's not later than the one that you have, or if that one was built from code.
+    #[arg(long)]
+    pub anyway: bool,
+    /// Stop commands that are running, instead of waiting for them.
+    #[arg(long)]
+    pub now: bool,
+    /// Return as soon as the change is on its way.
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+#[derive(Clone, Debug, clap::Args)]
+pub struct Install {
+    /// Also if you have a later version, or one that was built from code.
+    #[arg(long)]
+    pub anyway: bool,
+    /// Stop commands that are running, instead of waiting for them.
+    #[arg(long)]
+    pub now: bool,
     /// Return as soon as the change is on its way.
     #[arg(long)]
     pub no_wait: bool,

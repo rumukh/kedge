@@ -27,8 +27,8 @@ unsafe_code = "deny"
 # The same as in the workspace above.
 [profile.handover]
 inherits = "release"
-debug = "line-tables-only"
 incremental = true
+codegen-units = 256
 
 # It has to be quick in debug builds, too, because all tests of extensions go through it.
 [profile.dev]

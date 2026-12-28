@@ -19,6 +19,7 @@ mod pair;
 mod programs;
 mod raw;
 mod real;
+mod releases;
 mod remote;
 mod rig;
 #[cfg(unix)]

@@ -1,0 +1,267 @@
+//! `kedge update`: from what's published to a running version.
+//!
+//! This only downloads. `kedge install` of the new version does all the rest, because that knows
+//! best what it needs.
+
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use flate2::read::GzDecoder;
+use kedge_link::place::Place;
+use kedge_supervisor::{
+    by_hand,
+    version::{Manifest, hash, program},
+};
+use reqwest::{Client, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::{process::Command, task::spawn_blocking, time::sleep};
+
+use crate::{
+    args::Update,
+    install::{allow, is_later},
+    link::Result,
+    once::{line, print_json},
+    screen::note,
+    work::only_for_users,
+};
+
+/// Where all releases are.
+const RELEASES: &str = "https://github.com/rumukh/kedge/releases";
+
+/// Another place for the files of the latest one. Tests have their own.
+const OTHER_PLACE: &str = "KEDGE_RELEASES";
+
+/// What's in the latest release. Each one has a file with this name.
+const LIST: &str = "release.json";
+
+/// So often, a download is tried.
+const TRIES: u32 = 3;
+
+/// What somebody has published. Earlier versions of Kedge read this, so it may only grow.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Release {
+    number: String,
+    about: Option<String>,
+    /// For each system, such as `linux-x86_64`.
+    archives: BTreeMap<String, Archive>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Archive {
+    name: String,
+    /// In bytes.
+    size: u64,
+    sha256: String,
+}
+
+pub async fn run(wish: Update, json: bool) -> Result<()> {
+    if wish.now {
+        // It stops what others are doing.
+        only_for_users()?;
+    }
+    let place = Place::from_env().map_err(|error| error.to_string())?;
+    let source = Source::new()?;
+    let release = source.latest().await?;
+    let number = &release.number;
+    let current = current(place).await?;
+    let has_it = |current: &Manifest| current.is_release && !is_later(number, &current.number);
+    let is_new = !current.as_ref().is_some_and(has_it);
+    if wish.check {
+        let about = release.about.as_deref();
+        let name = current.map(|current| current.name);
+        if json {
+            print_json(&json!({
+                "current": name,
+                "latest": number,
+                "about": about,
+                "isNew": is_new,
+            }));
+        } else if is_new {
+            let about = about.map(|about| format!(" {about}")).unwrap_or_default();
+            line(&format!("Kedge {number} is there.{about}"));
+            line("`kedge update` changes to it.");
+        } else {
+            line(&format!("You have the latest version, Kedge {number}."));
+        }
+        return Ok(());
+    }
+    if !wish.anyway {
+        if !is_new {
+            match json {
+                true => print_json(&json!({ "version": number, "state": "works" })),
+                false => line(&format!(
+                    "You have the latest version already, Kedge {number}."
+                )),
+            }
+            return Ok(());
+        }
+        // Nobody should wait for a download that's of no use then.
+        allow(number, &current.unwrap_or_default())?;
+    }
+
+    let system = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+    let archive = release.archives.get(&system);
+    let archive = archive
+        .ok_or_else(|| format!("There's no Kedge {number} for this computer ({system})."))?;
+    let folder = tempfile::Builder::new().prefix("kedge-").tempdir();
+    let folder = folder.map_err(|error| format!("Can't make a folder: {error}."))?;
+    note(&format!(
+        "Downloading Kedge {number} ({} MB).",
+        archive.size.div_ceil(1_000_000)
+    ));
+    let unpacked = source.get(number, archive, folder.path()).await?;
+
+    let mut install = Command::new(program::path(&unpacked, program::CLI));
+    install.arg("install");
+    for (is_wanted, argument) in [
+        (wish.anyway, "--anyway"),
+        (wish.now, "--now"),
+        (wish.no_wait, "--no-wait"),
+        (json, "--json"),
+    ] {
+        install.args(is_wanted.then_some(argument));
+    }
+    let status = install.status().await;
+    let status = status.map_err(|error| format!("Kedge {number} doesn't start: {error}."))?;
+    match status.success() {
+        true => Ok(()),
+        // It has said why.
+        false => Err(format!("Kedge {number} isn't installed.")),
+    }
+}
+
+/// What counts at the moment, whether it runs or not. `None` if there's nothing yet.
+async fn current(place: Place) -> Result<Option<Manifest>> {
+    let listed = spawn_blocking(move || by_hand::list(&place)).await;
+    let listed = listed.map_err(|error| error.to_string())?;
+    let (_, listed) = listed.map_err(|error| format!("Can't read the versions: {error}."))?;
+    let mut listed = listed.into_iter();
+    let current = listed.find(|it| it.is_current);
+    Ok(current.map(|current| Manifest {
+        name: current.version.name,
+        ..current.about
+    }))
+}
+
+/// Where releases come from.
+struct Source {
+    client: Client,
+    other: Option<String>,
+}
+
+impl Source {
+    fn new() -> Result<Self> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
+            .user_agent(concat!("kedge/", env!("CARGO_PKG_VERSION")))
+            .build();
+        Ok(Self {
+            client: client.map_err(|error| error.to_string())?,
+            other: env::var(OTHER_PLACE).ok().filter(|it| !it.is_empty()),
+        })
+    }
+
+    async fn latest(&self) -> Result<Release> {
+        let url = match &self.other {
+            Some(other) => format!("{other}/{LIST}"),
+            None => format!("{RELEASES}/latest/download/{LIST}"),
+        };
+        let problem = |problem: String| format!("Can't look for a new version: {problem}");
+        let list = async { self.ask(&url).await?.bytes().await.map_err(describe) };
+        let list = list.await.map_err(problem)?;
+        serde_json::from_slice(&list).map_err(|error| problem(format!("{url}: {error}.")))
+    }
+
+    /// Returns the folder with everything that's in the archive.
+    async fn get(&self, number: &str, archive: &Archive, to: &Path) -> Result<PathBuf> {
+        let name = &archive.name;
+        let url = match &self.other {
+            Some(other) => format!("{other}/{name}"),
+            None => format!("{RELEASES}/download/v{number}/{name}"),
+        };
+        let file = to.join("archive");
+        let mut tries = 1;
+        while let Err(problem) = self.download(&url, archive, &file).await {
+            if tries == TRIES {
+                return Err(format!("Can't download Kedge {number}: {problem}"));
+            }
+            note(&format!("That didn't work, so it's tried again: {problem}"));
+            sleep(Duration::from_secs(2 * u64::from(tries))).await;
+            tries += 1;
+        }
+        let expected = archive.sha256.clone();
+        let to = to.join("kedge");
+        let unpacked = spawn_blocking(move || {
+            if hash(&file)? != expected {
+                return Err(io::Error::other("it isn't what was published"));
+            }
+            unpack(&file, &to)
+        });
+        let unpacked = unpacked.await.map_err(|error| error.to_string())?;
+        unpacked.map_err(|error| format!("Kedge {number} can't be unpacked: {error}."))
+    }
+
+    async fn download(&self, url: &str, archive: &Archive, to: &Path) -> Result<()> {
+        let mut response = self.ask(url).await?;
+        let failed = |error: io::Error| format!("{}: {error}.", to.display());
+        let mut file = File::create(to).map_err(failed)?;
+        let mut size = 0;
+        while let Some(piece) = response.chunk().await.map_err(describe)? {
+            size += piece.len() as u64;
+            if size > archive.size {
+                return Err(format!("{url} is larger than it should be."));
+            }
+            file.write_all(&piece).map_err(failed)?;
+        }
+        match size == archive.size {
+            true => Ok(()),
+            false => Err(format!("{url} isn't complete.")),
+        }
+    }
+
+    async fn ask(&self, url: &str) -> Result<Response> {
+        let response = self.client.get(url).send().await.map_err(describe)?;
+        match response.status() {
+            StatusCode::OK => Ok(response),
+            StatusCode::NOT_FOUND => Err(format!("There's nothing at {url}.")),
+            other => Err(format!("{url} says {other}.")),
+        }
+    }
+}
+
+/// In the words of the innermost error, because the others only say that something is wrong.
+fn describe(error: reqwest::Error) -> String {
+    let mut deepest: &dyn std::error::Error = &error;
+    while let Some(source) = deepest.source() {
+        deepest = source;
+    }
+    let url = error.url().map(|url| format!("{url}: "));
+    format!("{}{deepest}.", url.unwrap_or_default())
+}
+
+/// Everything is in one folder in the archive. Returns that.
+fn unpack(archive: &Path, to: &Path) -> io::Result<PathBuf> {
+    let mut archive = tar::Archive::new(GzDecoder::new(File::open(archive)?));
+    std::fs::create_dir(to)?;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        // There are no links in there, so one could only be meant to lead somewhere else.
+        if kind.is_file() || kind.is_dir() {
+            entry.unpack_in(to)?;
+        }
+    }
+    let folder = std::fs::read_dir(to)?.next();
+    let folder = folder.ok_or_else(|| io::Error::other("there's nothing in it"))??;
+    Ok(folder.path())
+}

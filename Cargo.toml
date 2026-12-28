@@ -67,6 +67,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs
 # Without `buffer-redux`, what is typed before the next line starts gets lost on Unix.
 rustyline = { version = "19", default-features = false, features = ["buffer-redux", "with-file-history"] }
 same-file = "1"
+semver = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 # GPUI turns on `preserve_order`, which then counts for every crate that's built together with it.
 # Kedge has to do the same thing on every system, and with and without a window.

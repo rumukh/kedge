@@ -1,7 +1,4 @@
 //! `kedge handover`: from the code of Kedge to a running version.
-//!
-//! This only builds, looks and asks. The change itself is up to the host and its supervisor, so it
-//! goes on whatever happens to this program, and to the agent that has started it.
 
 use std::{
     collections::BTreeMap,
@@ -12,33 +9,23 @@ use std::{
     process::Stdio,
 };
 
-use kedge_link::{AGENT_MARK, client::HostProgram, place::Place, versions::RunningVersion};
+use kedge_link::{place::Place, versions::RunningVersion};
 use kedge_supervisor::{
-    by_hand::{self, Progress},
-    client,
-    message::{ToClient, ToSupervisor},
     platform,
-    run::own_folder,
-    start::host_program,
-    state::{self, Version, now},
-    version::{Manifest, Source, Versions, program},
+    state::now,
+    version::{Manifest, Source, Versions},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::{process::Command, task::spawn_blocking};
-use uuid::Uuid;
 
 use crate::{
     args::Handover,
-    link::{Link, Result},
-    once::{line, print_json},
+    link::Result,
     screen::note,
-    versions::{Answer, Change},
-    work::{only_for_users, own_session},
+    takeover::{How, Running, add, bring_in, running},
+    work::only_for_users,
 };
-
-/// How long the supervisor may take to answer.
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn run(wish: Handover, json: bool) -> Result<()> {
     if wish.now {
@@ -70,282 +57,6 @@ pub async fn run(wish: Handover, json: bool) -> Result<()> {
     };
     let compare = async |other: &RunningVersion| code.has_all_of(other).await;
     bring_in(place, running, &version, how, compare).await
-}
-
-/// Puts a new version into Kedge's folder.
-async fn add(
-    versions: &Versions,
-    running: &Running,
-    manifest: Manifest,
-    sources: Vec<Source>,
-) -> Result<Version> {
-    if let Some(missing) = running.missing(versions, &sources) {
-        return Err(format!(
-            "The version that runs has the program `{missing}`, and this one doesn't. Then it \
-             would be gone."
-        ));
-    }
-    let versions = versions.clone();
-    let added = spawn_blocking(move || versions.add(manifest, &sources)).await;
-    let version = added
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("The new version can't be saved: {error}."))?;
-    note(&format!("This is the version {}.", version.name));
-    Ok(version)
-}
-
-/// How a version should come in.
-struct How {
-    /// Stops commands that are running.
-    at_once: bool,
-    /// Returns when it's known how it has gone.
-    waits: bool,
-    /// Only if it has everything that the version before it has.
-    is_compared: bool,
-    json: bool,
-}
-
-/// Lets a version that's in Kedge's folder take over. `compare` fails if something of another one
-/// would be gone then.
-async fn bring_in(
-    place: Place,
-    running: Running,
-    version: &Version,
-    how: How,
-    compare: impl AsyncFn(&RunningVersion) -> Result<()>,
-) -> Result<()> {
-    let versions = Versions::of(&place.folder);
-    let running = match running {
-        // Somebody may have started it since.
-        Running::Nothing => connected(&place, None).await,
-        running => Ok(running),
-    };
-    let Ok(Running::Host(running)) = running else {
-        // There's nobody who could hand over to it.
-        by_hand::put(&place, version).await?;
-        let host = host_program(&place, &versions.folder(version));
-        Link::connect_here(place.clone(), Some(host)).await?;
-        by_hand::until_launchers(&place, version).await;
-        return say(version, "works", how.json, "Kedge runs now.");
-    };
-    if running.name == version.name {
-        let words = "This version is running already, so nothing has changed.";
-        return say(version, "works", how.json, words);
-    }
-    keep(&place, &versions, &running).await;
-
-    let session = own_session();
-    // Whatever an agent has started ends before the change, so it can't wait for that.
-    let is_agent = session.is_some() || env::var_os(AGENT_MARK).is_some();
-    let mut link = Link::connect(None).await?;
-    let mut wish = Change {
-        to: &version.name,
-        session,
-        at_once: how.at_once,
-        after: how.is_compared.then_some(running.name),
-    };
-    let id = loop {
-        match wish.ask(&mut link).await? {
-            Answer::Coming(id) => break id,
-            Answer::Overtaken(by) => {
-                let other = versions.manifest(&Version::named(&*by)).unwrap_or_default();
-                compare(&RunningVersion {
-                    name: by.clone(),
-                    about: other.about,
-                    is_release: other.is_release,
-                    source: other.source.map(|source| source.display().to_string()),
-                    branch: other.branch,
-                    commit: other.commit,
-                    has_changes: other.has_changes,
-                    ..RunningVersion::default()
-                })
-                .await?;
-                wish.after = Some(by);
-            }
-        }
-    };
-    drop(link);
-    if is_agent || !how.waits {
-        let words = match is_agent {
-            true => {
-                "Kedge changes to it now, and everything goes on in it by itself. That includes \
-                 this conversation, so just end this step. At the next one, you hear whether it has \
-                 worked."
-            }
-            false => "Kedge changes to it now.",
-        };
-        return say(version, "requested", how.json, words);
-    }
-    follow(&place, id, version, how.json).await
-}
-
-fn say(version: &Version, state: &str, json: bool, words: &str) -> Result<()> {
-    match json {
-        true => print_json(&json!({ "version": version.name, "state": state })),
-        false => line(words),
-    }
-    Ok(())
-}
-
-/// For people, who want to know how it ends.
-async fn follow(place: &Place, id: Uuid, version: &Version, json: bool) -> Result<()> {
-    let show = |progress| {
-        note(match progress {
-            Progress::Waiting => return,
-            Progress::Checking => "Looking whether it works here...",
-            Progress::Pausing => {
-                "The agents finish what they're doing. If that takes long, `kedge versions \
-                 interrupt` stops their commands."
-            }
-            Progress::Changing => "Changing...",
-        });
-    };
-    let end = by_hand::wait(place, id, show).await?;
-    if let Some(problem) = end.problem {
-        return Err(format!("It's still the version {}. {problem}", end.version));
-    }
-    let words = match end.is_on_probation {
-        true => {
-            "Kedge is the new version now. It's on probation for a moment: if it fails, the last \
-             one comes back."
-        }
-        false => "Kedge is the new version now.",
-    };
-    say(version, "works", json, words)
-}
-
-/// What runs at the moment.
-enum Running {
-    /// There's no version yet, or none that starts.
-    Nothing,
-    Host(RunningVersion),
-}
-
-async fn running(place: &Place, versions: &Versions) -> Running {
-    let state = state::read(&versions.state()).ok().flatten();
-    let is_there = state.is_some_and(|state| state.current.is_some());
-    // If it's only not running at the moment, it still has to hand over. Then nothing that this
-    // version can do gets lost, and there's one to go back to.
-    let host = match own_folder() {
-        Ok(own) if is_there => Some(host_program(place, &own)),
-        _ => None,
-    };
-    connected(place, host).await.unwrap_or_else(|problem| {
-        if is_there {
-            note(&format!(
-                "! The last version doesn't start any more. {problem}"
-            ));
-        }
-        Running::Nothing
-    })
-}
-
-async fn connected(place: &Place, host: Option<HostProgram>) -> Result<Running> {
-    let link = Link::connect_here(place.clone(), host).await?;
-    // Without a supervisor, the host itself says that it can't change.
-    let running = link.host().running.clone();
-    Ok(Running::Host(running.unwrap_or_default()))
-}
-impl Running {
-    fn folder(&self, versions: &Versions) -> Option<PathBuf> {
-        let Self::Host(running) = self else {
-            return None;
-        };
-        let folder = Path::new(&running.name);
-        // One that runs where it was built has a path for a name.
-        Some(match folder.is_absolute() {
-            true => folder.to_owned(),
-            false => versions.folder(&Version::named(&*running.name)),
-        })
-    }
-
-    /// A server has no window. Everyone else would miss it.
-    fn has_desktop(&self, versions: &Versions) -> bool {
-        let folder = self.folder(versions);
-        let has_one = |folder: PathBuf| program::path(&folder, program::DESKTOP).is_file();
-        cfg!(windows) || folder.is_some_and(has_one)
-    }
-
-    /// A program of this version that isn't among the new ones.
-    fn missing(&self, versions: &Versions, new: &[Source]) -> Option<&'static str> {
-        let folder = self.folder(versions)?;
-        let all = [
-            program::CLI,
-            program::DESKTOP,
-            program::HOST,
-            program::SUPERVISOR,
-            program::ENGINE,
-            program::BUILDER,
-        ];
-        let is_missing = |program: &&str| {
-            let name = program::file_name(program);
-            folder.join(&name).is_file() && !new.iter().any(|source| source.name == name)
-        };
-        all.into_iter().find(is_missing)
-    }
-}
-
-/// If the version that runs is just a folder with a build, the next build changes it. Then there
-/// would be nothing to go back to. So this keeps a copy, if it's still the same as when it started.
-async fn keep(place: &Place, versions: &Versions, running: &RunningVersion) {
-    let folder = PathBuf::from(&running.name);
-    if !folder.is_absolute() {
-        return;
-    }
-    let copy = {
-        let (versions, folder, since) = (versions.clone(), folder.clone(), running.since);
-        spawn_blocking(move || copy_of(&versions, &folder, since)).await
-    };
-    let kept = match copy {
-        Ok(Ok(copy)) => {
-            let version = Version {
-                name: running.name.clone(),
-                folder: Some(folder),
-            };
-            let kept = ToSupervisor::Kept { version, copy };
-            let answer = client::ask(&place.pipe, &kept, PATIENCE).await;
-            matches!(answer, Ok(ToClient::Accepted)).then_some(())
-        }
-        _ => None,
-    };
-    if kept.is_none() {
-        note("! There's no copy of the version that runs now, so don't build it again.");
-    }
-}
-
-fn copy_of(versions: &Versions, folder: &Path, since: u64) -> std::io::Result<Version> {
-    let names = [
-        program::CLI,
-        program::DESKTOP,
-        program::HOST,
-        program::SUPERVISOR,
-        program::ENGINE,
-        program::BUILDER,
-    ];
-    let names = names.map(program::file_name).into_iter();
-    let names = names.chain(["tools/ripgrep-licences.txt".into()]);
-    let names = names.chain([format!("tools/{}", program::file_name("rg"))]);
-    let sources = names.map(|name| Source {
-        path: folder.join(&name),
-        name,
-    });
-    let sources: Vec<_> = sources.filter(|source| source.path.is_file()).collect();
-    let mut built = 0;
-    for source in &sources {
-        let changed = std::fs::metadata(&source.path)?.modified()?;
-        let changed = changed.duration_since(std::time::UNIX_EPOCH);
-        let changed = changed.map_or(0, |changed| changed.as_millis() as u64);
-        if changed > since {
-            return Err(std::io::Error::other("it was built again since"));
-        }
-        built = built.max(changed);
-    }
-    let manifest = Manifest {
-        source: Some(folder.to_owned()),
-        built,
-        ..Manifest::default()
-    };
-    versions.add(manifest, &sources)
 }
 
 /// Kedge's source code in a folder.

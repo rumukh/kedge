@@ -11,11 +11,14 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::{fill_tools, this_computer};
+use crate::{Source, fill_tools, licences, this_computer};
 
 /// The profile for versions that somebody only uses on their own computer. It's fast enough for
 /// every day, and quickly built again after a change.
 pub const FOR_THIS_COMPUTER: &str = "handover";
+
+const STATIC_RUNTIME: &str =
+    "target.'cfg(target_env = \"msvc\")'.rustflags = ['-Ctarget-feature=+crt-static']";
 
 /// How to build a version.
 #[derive(Clone, Debug)]
@@ -50,20 +53,15 @@ const WINDOW_LAUNCHER: &str = "kedge-launcher-window";
 impl Build<'_> {
     /// Builds everything. What Cargo says goes to the standard error output.
     pub fn run(&self) -> Result<Files, String> {
-        let root = root();
         let target = self.target.or(this_computer());
         let target = target.ok_or("Kedge has no programs for this kind of computer.")?;
         let is_for_windows = target.contains("windows");
         let suffix = if is_for_windows { ".exe" } else { "" };
 
-        let mut packages = PROGRAMS.map(|(package, _)| package).to_vec();
-        packages.push(LAUNCHERS);
-        packages.extend(self.has_desktop.then_some(DESKTOP));
-        let kedge = root.join("Cargo.toml");
-        let builder = root.join("crates/kedge-builder/Cargo.toml");
+        let [kedge, builder] = manifests();
         self.forget_other_copies("kedge", &kedge)?;
         self.forget_other_copies("kedge-builder", &builder)?;
-        let built = self.build(&kedge, &packages)?;
+        let built = self.build(&kedge, &packages(self.has_desktop))?;
         let builder = self.build(&builder, &[BUILDER])?;
 
         let mut files = Files::new();
@@ -153,6 +151,14 @@ impl Build<'_> {
         arguments.extend(self.is_locked.then_some("--locked"));
         if let Some(target) = self.target {
             arguments.extend(["--target", target]);
+            // Otherwise it would need a library that Windows doesn't have.
+            let is_for_others = target.ends_with("windows-msvc");
+            arguments.extend(
+                is_for_others
+                    .then_some(["--config", STATIC_RUNTIME])
+                    .iter()
+                    .flatten(),
+            );
         }
         #[derive(Deserialize)]
         struct Message {
@@ -169,6 +175,33 @@ impl Build<'_> {
         let programs = messages.filter_map(|it| Some((it.target?.name, it.executable?)));
         Ok(programs.collect())
     }
+}
+
+/// The licences of everything that's built into the programs of a version for this system.
+pub fn licences_of_kedge(target: &str, has_desktop: bool) -> Result<String, String> {
+    let [kedge, builder] = manifests();
+    let packages = packages(has_desktop);
+    let targets = [target];
+    let source = |manifest, programs| Source {
+        manifest,
+        programs,
+        features: &[],
+        targets: &targets,
+    };
+    licences(&[source(&kedge, &packages), source(&builder, &[BUILDER])])
+}
+
+/// The packages of the first workspace that have programs.
+fn packages(has_desktop: bool) -> Vec<&'static str> {
+    let programs = PROGRAMS.iter().map(|(package, _)| *package);
+    let more = has_desktop.then_some(DESKTOP);
+    programs.chain([LAUNCHERS]).chain(more).collect()
+}
+
+/// Of the two workspaces.
+fn manifests() -> [PathBuf; 2] {
+    let root = root();
+    ["Cargo.toml", "crates/kedge-builder/Cargo.toml"].map(|manifest| root.join(manifest))
 }
 
 /// Returns what Cargo has printed. What it says about its work goes to the standard error output.
@@ -195,4 +228,23 @@ fn root() -> PathBuf {
     let own = own.unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
     let root = own.ancestors().nth(2);
     root.unwrap_or(Path::new(".")).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without that, there can't be a release.
+    #[test]
+    fn everything_in_kedge_has_a_licence() {
+        for (target, has_desktop) in [
+            ("x86_64-pc-windows-msvc", true),
+            ("x86_64-unknown-linux-gnu", false),
+        ] {
+            let all = licences_of_kedge(target, has_desktop).unwrap();
+            // The app is only in one of them, and an encoder for pictures only in a test.
+            assert_eq!(all.contains("- gpui-kit "), has_desktop);
+            assert!(all.contains("- tsrs_compiler ") && !all.contains("- rav1e "));
+        }
+    }
 }

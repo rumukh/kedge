@@ -12,7 +12,23 @@ use std::{
 
 use serde::Deserialize;
 
+/// We use these under Apache's licence, and it's not in their packages. Somebody has looked at each
+/// of them, and what they have from others is in the folder `licences`.
+const UNDER_APACHE: [&str; 10] = [
+    "accesskit",
+    "accesskit_consumer",
+    "accesskit_windows",
+    "anes",
+    "gpui-kit",
+    "lyon_geom",
+    "lyon_path",
+    "mac",
+    "profiling",
+    "svg_fmt",
+];
+
 /// Where programs come from, and how they're built.
+#[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
     /// The `Cargo.toml` of the programs or of their workspace.
     pub manifest: &'a Path,
@@ -29,16 +45,15 @@ pub struct Source<'a> {
 /// Fails if there's something without a single text, so that nobody overlooks it. Then the text has
 /// to be added to the folder `licences` of this crate, in a file with the name of the package. The
 /// same goes for a package that has something from others in it, but not the licence of that.
-pub fn licences(source: &Source) -> Result<String, String> {
+pub fn licences(sources: &[Source]) -> Result<String, String> {
     // Every program in Rust has this one in it. Some of its parts need the text of Apache's licence.
-    let apache = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../LICENSE-APACHE");
-    let apache = read(&apache).map_err(|problem| format!("{}: {problem}", apache.display()))?;
     let mut parts = vec![Part {
         name: "The standard library of Rust".into(),
         about: "MIT OR Apache-2.0, https://github.com/rust-lang/rust".into(),
-        texts: additions("rust")?.into_iter().chain(apache).collect(),
+        texts: additions("rust")?.into_iter().chain(apache()?).collect(),
     }];
-    if source.targets.iter().any(|target| target.contains("musl")) {
+    let mut targets = sources.iter().flat_map(|source| source.targets);
+    if targets.any(|target| target.contains("musl")) {
         parts.push(Part {
             name: "musl".into(),
             about: "MIT, https://musl.libc.org".into(),
@@ -46,10 +61,13 @@ pub fn licences(source: &Source) -> Result<String, String> {
         });
     }
     let mut packages = BTreeMap::new();
-    for target in source.targets {
+    let all = sources.iter();
+    let all = all.flat_map(|source| source.targets.iter().map(move |target| (source, target)));
+    for (source, target) in all {
         let metadata = Metadata::read(source, target)?;
-        for package in metadata.built_in(source)? {
-            let name = format!("{} {}", package.name, package.version);
+        let built = built(source, target)?;
+        for package in metadata.built_in(source, &built)? {
+            let name = package.full_name();
             if !packages.contains_key(&name) {
                 packages.insert(name.clone(), package.part(name, &metadata.workspace_root)?);
             }
@@ -70,6 +88,43 @@ pub fn licences(source: &Source) -> Result<String, String> {
         ));
     }
     Ok(show(&parts))
+}
+
+/// The names and versions of all packages that Cargo builds for these programs. `cargo metadata`
+/// also knows those that only tests and examples of the same workspace switch on.
+fn built(source: &Source, target: &str) -> Result<HashSet<String>, String> {
+    let mut arguments = vec!["tree", "--edges", "normal,build", "--prefix", "none"];
+    arguments.extend(["--format", "{p}", "--target", target]);
+    for program in source.programs {
+        arguments.extend(["--package", program]);
+    }
+    let packages = cargo(&arguments, source)?;
+    let packages = String::from_utf8_lossy(&packages);
+    let packages = packages.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        let (name, version) = (words.next()?, words.next()?);
+        Some(format!("{name} {}", version.trim_start_matches('v')))
+    });
+    Ok(packages.collect())
+}
+
+/// Returns what Cargo says about the programs.
+fn cargo(arguments: &[&str], source: &Source) -> Result<Vec<u8>, String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let mut command = Command::new(cargo);
+    command.args(arguments).arg("--locked");
+    command.arg("--manifest-path").arg(source.manifest);
+    if !source.features.is_empty() {
+        command.args(["--features", &source.features.join(",")]);
+    }
+    let output = command.output();
+    let output = output.map_err(|problem| format!("cargo wasn't started: {problem}"))?;
+    if !output.status.success() {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let name = arguments[0];
+        return Err(format!("cargo {name} has failed: {}", errors.trim()));
+    }
+    Ok(output.stdout)
 }
 
 /// Something that's built into a program.
@@ -175,27 +230,15 @@ struct DependencyKind {
 
 impl Metadata {
     fn read(source: &Source, target: &str) -> Result<Self, String> {
-        let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-        let mut command = Command::new(cargo);
-        command
-            .args(["metadata", "--format-version", "1", "--locked"])
-            .args(["--filter-platform", target])
-            .arg("--manifest-path")
-            .arg(source.manifest);
-        if !source.features.is_empty() {
-            command.args(["--features", &source.features.join(",")]);
-        }
-        let output = command.output();
-        let output = output.map_err(|problem| format!("cargo wasn't started: {problem}"))?;
-        if !output.status.success() {
-            let errors = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("cargo metadata has failed: {}", errors.trim()));
-        }
-        serde_json::from_slice(&output.stdout)
+        let arguments = ["metadata", "--format-version", "1"];
+        let platform = ["--filter-platform", target];
+        let metadata = cargo(&[&arguments[..], &platform].concat(), source)?;
+        serde_json::from_slice(&metadata)
             .map_err(|problem| format!("cargo metadata says something unexpected: {problem}"))
     }
 
-    fn built_in(&self, source: &Source) -> Result<Vec<&Package>, String> {
+    /// `built` is everything that's built at all.
+    fn built_in(&self, source: &Source, built: &HashSet<String>) -> Result<Vec<&Package>, String> {
         let packages = self.packages.iter().map(|it| (&it.id, it));
         let packages: HashMap<_, _> = packages.collect();
         let nodes = self.resolve.nodes.iter().map(|it| (&it.id, &it.deps));
@@ -218,7 +261,8 @@ impl Metadata {
             let dependencies = nodes.get(&package.id).into_iter().copied().flatten();
             for dependency in dependencies {
                 let other = packages.get(&dependency.pkg).copied();
-                waiting.extend(other.filter(|it| it.is_built_in(&dependency.dep_kinds)));
+                let other = other.filter(|it| it.is_built_in(&dependency.dep_kinds));
+                waiting.extend(other.filter(|it| built.contains(&it.full_name())));
             }
         }
         Ok(found)
@@ -226,6 +270,10 @@ impl Metadata {
 }
 
 impl Package {
+    fn full_name(&self) -> String {
+        format!("{} {}", self.name, self.version)
+    }
+
     /// Whether it becomes a part of whatever depends on it in these ways.
     fn is_built_in(&self, kinds: &[DependencyKind]) -> bool {
         let mut own = self.targets.iter().flat_map(|target| &target.kind);
@@ -241,6 +289,9 @@ impl Package {
         let failed = |problem: io::Error| format!("{name}: {problem}");
         let folder = self.manifest_path.parent().unwrap_or(Path::new(""));
         let mut texts = additions(&self.name)?;
+        if UNDER_APACHE.contains(&&*self.name) {
+            texts.extend(apache()?);
+        }
         find_texts(folder, &mut texts).map_err(failed)?;
         if let Some(file) = &self.license_file {
             texts.extend(read(&folder.join(file)).map_err(failed)?);
@@ -309,6 +360,11 @@ fn read(file: &Path) -> io::Result<Option<String>> {
     let text = lines.join("\n");
     let text = text.trim_start_matches(['\u{feff}', '\n']).trim_end();
     Ok(Some(text.to_owned()).filter(|text| !text.is_empty()))
+}
+
+fn apache() -> Result<Option<String>, String> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../LICENSE-APACHE");
+    read(&file).map_err(|problem| format!("{}: {problem}", file.display()))
 }
 
 fn folder_of_additions() -> PathBuf {
@@ -390,7 +446,7 @@ mod tests {
             targets: &["x86_64-unknown-linux-gnu"],
         };
         // Nobody has a text yet. The other packages aren't in the program, so they don't matter.
-        let problem = licences(&source).unwrap_err();
+        let problem = licences(&[source]).unwrap_err();
         let missing: Vec<_> = problem.lines().skip(1).collect();
         assert_eq!(
             missing,
@@ -415,7 +471,7 @@ mod tests {
                 ("tests/LICENSE", "only for tests"),
             ],
         );
-        let text = licences(&source).unwrap();
+        let text = licences(&[source]).unwrap();
         for (names, licence) in [
             ("app 1.2.3, c-src 1.2.3", "for the whole workspace"),
             ("deeper 1.2.3, used 1.2.3", "the same text\n\nby a"),
@@ -438,11 +494,11 @@ mod tests {
         }
         assert!(text.contains("The Rust Standard Library is licensed under"));
 
-        let problem = licences(&Source {
+        let problem = licences(&[Source {
             programs: &["nobody"],
             ..source
-        });
-        assert!(problem.unwrap_err().contains("no package nobody"));
+        }]);
+        assert!(problem.unwrap_err().contains("nobody"));
     }
 
     #[test]

@@ -302,15 +302,7 @@ impl Versions {
             let path = folder.join(MANIFEST);
             format!("Can't read {}.", path.display())
         })?;
-        for (name, expected) in &manifest.files {
-            let path = folder.join(name);
-            match hash(&path) {
-                Ok(hash) if hash == *expected => {}
-                Ok(_) => return Err(format!("{} is damaged.", path.display())),
-                Err(error) => return Err(format!("Can't read {}: {error}.", path.display())),
-            }
-        }
-        Ok(())
+        check_files(&folder, &manifest)
     }
 
     /// The most likely state if there's none, or if nobody can read it: `own` counts, and all others
@@ -374,6 +366,36 @@ impl Versions {
             }
         }
     }
+}
+
+fn check_files(folder: &Path, manifest: &Manifest) -> Result<(), String> {
+    for (name, expected) in &manifest.files {
+        let path = folder.join(name);
+        match hash(&path) {
+            Ok(hash) if hash == *expected => {}
+            Ok(_) => return Err(format!("{} is damaged.", path.display())),
+            Err(error) => return Err(format!("Can't read {}: {error}.", path.display())),
+        }
+    }
+    Ok(())
+}
+
+/// The release in a folder that somebody has unpacked: what's known about it, and all of its files.
+/// The error is for the user. Blocks.
+pub fn unpacked(folder: &Path) -> Result<(Manifest, Vec<Source>), String> {
+    let manifest = fs::read(folder.join(MANIFEST)).ok();
+    let manifest = manifest.and_then(|it| serde_json::from_slice::<Manifest>(&it).ok());
+    let manifest = manifest.filter(|manifest| manifest.is_release);
+    let manifest =
+        manifest.ok_or_else(|| format!("There's no release of Kedge in {}.", folder.display()))?;
+    let checked = check_files(folder, &manifest);
+    checked.map_err(|problem| format!("{problem} Get this release once more."))?;
+    let sources = manifest.files.keys().map(|name| Source {
+        path: folder.join(name),
+        name: name.clone(),
+    });
+    let sources = sources.collect();
+    Ok((manifest, sources))
 }
 
 /// Sorts by time, and says which code it was.

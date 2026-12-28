@@ -8,12 +8,15 @@ mod args;
 mod devices;
 mod extensions;
 mod handover;
+mod install;
 mod link;
 mod once;
 mod screen;
 mod service;
+mod takeover;
 mod talk;
 mod transcript;
+mod update;
 mod versions;
 mod work;
 
@@ -81,18 +84,12 @@ async fn run(arguments: Arguments) -> Result<u8> {
         let done = versions::run(arguments.on.as_deref(), change, arguments.json);
         return done.await.map(|()| once::DONE);
     }
-    if let Some(Command::Handover(wish)) = arguments.command {
-        return tokio::select! {
-            biased;
-            Ok(()) = tokio::signal::ctrl_c() => {
-                screen::note(
-                    "If the change has begun already, it goes on. `kedge versions` shows which \
-                     version counts.",
-                );
-                Ok(once::INTERRUPTED)
-            }
-            done = handover::run(wish, arguments.json) => done.map(|()| once::DONE),
-        };
+    let json = arguments.json;
+    match arguments.command {
+        Some(Command::Handover(wish)) => return change(handover::run(wish, json)).await,
+        Some(Command::Install(wish)) => return change(install::run(wish, json)).await,
+        Some(Command::Update(wish)) => return change(update::run(wish, json)).await,
+        _ => {}
     }
     match or_ctrl_c(start(arguments)).await? {
         None => Ok(once::INTERRUPTED),
@@ -103,6 +100,21 @@ async fn run(arguments: Arguments) -> Result<u8> {
             let code = or_ctrl_c(talk::run(*link, talk)).await?;
             Ok(code.unwrap_or(once::INTERRUPTED))
         }
+    }
+}
+
+/// For what brings in another version.
+async fn change(work: impl Future<Output = Result<()>>) -> Result<u8> {
+    tokio::select! {
+        biased;
+        Ok(()) = tokio::signal::ctrl_c() => {
+            screen::note(
+                "If the change has begun already, it goes on. `kedge versions` shows which version \
+                 counts.",
+            );
+            Ok(once::INTERRUPTED)
+        }
+        done = work => done.map(|()| once::DONE),
     }
 }
 
