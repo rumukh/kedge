@@ -66,6 +66,12 @@ pub(crate) enum Failure {
     Other(ModelError),
 }
 
+/// On Linux, this only happens without the certificates of the system, such as in a small container.
+const NO_NETWORK: &str = match cfg!(target_os = "linux") {
+    true => "Can't use the network. Maybe the package `ca-certificates` is missing",
+    false => "Can't use the network",
+};
+
 impl Http {
     pub fn new(limits: Limits) -> Result<Self, ModelError> {
         let client = Client::builder()
@@ -78,7 +84,7 @@ impl Http {
             // A credential only goes where it belongs.
             .redirect(Policy::none())
             .build()
-            .map_err(|reason| connection(&reason, "Can't use the network"))?;
+            .map_err(|reason| connection(&reason, NO_NETWORK))?;
         Ok(Self { client, limits })
     }
 
