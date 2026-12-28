@@ -60,6 +60,15 @@
 //! That somebody was asked is saved before it happens. So nobody hears about the same call twice,
 //! not even after a crash, and what they wanted to say may get lost then.
 //!
+//! # Rights that end
+//!
+//! Prompts, answers to questions and the wish to go on with a turn can come from another device, and
+//! that one may get lost. So the host says with which [right](crate::id::GrantId) each of them
+//! comes, see [`Agent::handle_for`], and it's saved with what follows. When the right is gone, the
+//! host looks which ones are still [in use](Agent::grants), also in a session that was just opened,
+//! and [takes back](Input::TakeBack) what's left of that. An older version of Kedge doesn't know
+//! about this, and just goes on.
+//!
 //! # Showing a session through AHP
 //!
 //! | Event | AHP action |
@@ -109,7 +118,7 @@ use std::{sync::Arc, time::Duration};
 pub use self::{
     adopt::Adoption,
     input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
-    machine::{Agent, MOST_REMINDERS, NoBeginning, Saved},
+    machine::{Agent, MOST_REMINDERS, NoBeginning, Saved, UnderWay},
     output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
     record::{
         CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,

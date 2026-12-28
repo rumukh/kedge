@@ -12,6 +12,7 @@ mod extension_kills;
 mod extensions;
 mod imports;
 mod kills;
+mod lockout;
 #[cfg(target_os = "linux")]
 mod network;
 mod pair;

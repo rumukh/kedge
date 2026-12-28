@@ -11,6 +11,7 @@
 //! - [`shared`]: the channels that belong to no session.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
 //! - [`devices`]: the other devices that may connect, and [`network`]: how they get in.
+//!   [`take_back`]: what ends when one of them loses its rights.
 //! - [`handover`]: how it goes on in another version of Kedge.
 //!
 //! [`show`] and [`prompts`] translate between Kedge's agent and AHP.
@@ -49,6 +50,7 @@ mod shared;
 pub mod show;
 mod sign_in;
 mod start;
+mod take_back;
 mod websocket;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -93,11 +95,14 @@ pub struct Parts {
     /// Before Kedge changes to another version, commands that are running get this long. After
     /// that, the user is asked about them.
     pub patience: Duration,
+    /// How long images and the like stay on the disk after the last session that had them.
+    pub keep_content: Duration,
 }
 
 /// What users get.
 pub const LINGER: Duration = Duration::from_secs(60);
 pub const PATIENCE: Duration = Duration::from_secs(60);
+pub const KEEP_CONTENT: Duration = Duration::from_secs(24 * 3600);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
 pub type WarmUp = Box<dyn Fn() + Send + Sync>;

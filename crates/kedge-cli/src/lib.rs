@@ -15,6 +15,7 @@ mod screen;
 mod service;
 mod takeover;
 mod talk;
+mod terminal;
 mod transcript;
 mod uninstall;
 mod update;
@@ -35,6 +36,7 @@ use self::{
 const LONGEST_SAVE: Duration = Duration::from_secs(2);
 
 pub fn main() -> ExitCode {
+    let _terminal = terminal::AsBefore;
     let arguments = Arguments::read();
     if let Some(device) = &arguments.on {
         link::work_on(device);
@@ -99,6 +101,10 @@ async fn run(arguments: Arguments) -> Result<u8> {
         Some(Command::Uninstall(wish)) => return uninstall::run(wish).await.map(|()| once::DONE),
         _ => {}
     }
+    let is_talk = matches!(arguments.command, None | Some(Command::Open { .. }));
+    if is_talk && talk::has_terminal() {
+        terminal::keep_keys();
+    }
     match or_ctrl_c(start(arguments)).await? {
         None => Ok(once::INTERRUPTED),
         Some(Next::End(code)) => Ok(code),
@@ -133,8 +139,14 @@ enum Next {
 
 async fn start(arguments: Arguments) -> Result<Next> {
     let on = arguments.on.as_deref();
-    if let (Some(Command::StopHost), None) = (&arguments.command, on) {
-        return once::stop_host_here().await.map(Next::End);
+    match (&arguments.command, on) {
+        (Some(Command::StopHost), None) => {
+            return once::stop_host_here().await.map(Next::End);
+        }
+        (Some(Command::SignOut), None) if !once::had_host_here()? => {
+            return Ok(Next::End(once::nobody_to_sign_out(arguments.json)));
+        }
+        _ => {}
     }
     let mut link = Link::connect(on).await?;
     let talk = match arguments.command {

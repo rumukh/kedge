@@ -44,21 +44,21 @@ use crate::{
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
     pair::{self, Pair, Weather},
     raw::Raw,
-    rig::{Follower, Rig, eventually, is_complete, options, text, turn_started},
+    rig::{Follower, Rig, end_of, eventually, is_complete, options, text, turn_started},
 };
 
-fn run(command: &mut Command) -> Done {
+pub fn run(command: &mut Command) -> Done {
     end(start(command))
 }
 
 /// For everything that has to work.
-fn fine(command: &mut Command) -> String {
+pub fn fine(command: &mut Command) -> String {
     let done = run(command);
     assert_eq!(done.code, 0, "{command:?}: {done:?}");
     done.out
 }
 
-fn as_json(command: &mut Command) -> Value {
+pub fn as_json(command: &mut Command) -> Value {
     serde_json::from_str(&fine(command.arg("--json"))).unwrap()
 }
 
@@ -97,7 +97,7 @@ async fn two_commands_pair_two_devices() {
         paired.out.contains(&format!("Paired with {name}.")),
         "{paired:?}"
     );
-    assert!(showing.wait().unwrap().success());
+    assert!(end_of(&mut showing).success());
     assert!(out.any(|line| line.contains("is paired now")));
 
     let other = Rig::new();
@@ -159,7 +159,7 @@ async fn even_a_short_command_remembers_new_addresses() {
     drop(end_it);
     other.join().unwrap().unwrap();
     out.for_each(drop);
-    assert!(command.wait().unwrap().success());
+    assert!(end_of(&mut command).success());
     // The one that has worked stays the first one.
     assert_eq!(known(), [old, new]);
 }

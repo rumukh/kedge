@@ -37,6 +37,7 @@ use kedge_tests::{
 use serde_json::{Value, json};
 
 use crate::{
+    cli,
     pair::{self, Line, Weather},
     rig::{Follower, HOST, PATIENCE, Proxy, Rig, Talk, options, output_within},
 };
@@ -586,11 +587,7 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
         from_afar: AtomicU64::new(0),
     });
     for number in 0..SESSIONS {
-        let created = world
-            .rig
-            .kedge(&["new", "--id", &format!("kills-{number}")])
-            .output();
-        assert!(created.unwrap().status.success());
+        cli::fine(&world.rig, &["new", "--id", &format!("kills-{number}")]);
     }
 
     let device =

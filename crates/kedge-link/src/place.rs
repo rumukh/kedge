@@ -15,11 +15,11 @@ use serde_json::Value;
 /// What the user can set, in the folder of the host.
 pub const SETTINGS: &str = "settings.json";
 
+/// A host keeps this locked for as long as it lives. The file stays when it ends.
+const LOCK: &str = "lock";
+
 /// Locked by whoever starts the hosts here.
 const SERVICE: &str = "service.lock";
-
-/// Locked by a host for as long as it lives.
-const HOST: &str = "lock";
 
 /// Has a folder for each version of Kedge.
 pub const VERSIONS: &str = "versions";
@@ -49,7 +49,7 @@ pub const PROGRAMS: [Own; 10] = [
     Own::Folder(HOST_FOLDER),
     Own::File("host.sock"),
     Own::File("host.sock-supervisor"),
-    Own::File(HOST),
+    Own::File(LOCK),
     Own::Folder("logs"),
     Own::File("room"),
     Own::File(SERVICE),
@@ -250,7 +250,7 @@ impl Place {
         let Some(service) = self.become_service()? else {
             return Ok(None);
         };
-        let host = fs::File::create(self.folder.join(HOST))?;
+        let host = fs::File::create(self.folder.join(LOCK))?;
         match host.try_lock() {
             Ok(()) => Ok(Some([service, host])),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -264,9 +264,14 @@ impl Place {
         file.is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
     }
 
+    /// Whether there has ever been a host here.
+    pub fn had_host(&self) -> bool {
+        self.folder.join(LOCK).exists()
+    }
+
     /// Waits until no host uses the folder. Returns false if that takes too long. Blocks.
     pub fn wait_until_unused(&self, patience: Duration) -> io::Result<bool> {
-        let lock = match fs::File::open(self.folder.join(HOST)) {
+        let lock = match fs::File::open(self.folder.join(LOCK)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             lock => lock?,
         };
@@ -509,7 +514,7 @@ mod tests {
         let service = place.become_service().unwrap();
         assert!(place.occupy().unwrap().is_none());
         drop(service);
-        let host = fs::File::create(base.path().join(HOST)).unwrap();
+        let host = fs::File::create(base.path().join(LOCK)).unwrap();
         host.lock().unwrap();
         assert!(place.occupy().unwrap().is_none());
         assert!(!place.has_service(), "it lets go again");

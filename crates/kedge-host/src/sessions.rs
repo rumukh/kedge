@@ -192,6 +192,11 @@ impl Sessions {
         thread.is_some_and(|thread| thread.inbox.send(job))
     }
 
+    /// All that have a thread at the moment.
+    pub fn ids(&self) -> Vec<SessionId> {
+        self.lock().threads.keys().copied().collect()
+    }
+
     pub fn tell_all(&self, job: impl Fn() -> Job) {
         for thread in self.lock().threads.values() {
             thread.inbox.send(job());

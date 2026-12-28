@@ -12,7 +12,10 @@ use kedge_desktop::{
 };
 use kedge_link::{
     client::NOT_WELCOME,
-    devices::{DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice, Rights, StartPairing},
+    devices::{
+        CHANGE_DEVICE, ChangeDevice, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice,
+        Rights, StartPairing,
+    },
     remote::{key::DeviceKey, known::Known, pairing, reach::knock},
 };
 use kedge_tests::script::{call, prompt, say};
@@ -22,7 +25,7 @@ use tokio::runtime;
 use crate::{
     driver::{Driver, Part, Test, play as play_with},
     pair::{self, Pair, Weather, introduce},
-    rig::{Follower, Rig, calls},
+    rig::{Follower, Rig, calls, eventually},
     tests::{
         asked, beside_the_text, change_first_line, data, draft, into_the_text, is_called, project,
         send, start, state_of, tell_the_rig,
@@ -117,7 +120,8 @@ pub const ALL: &[Test] = &[
         with_server(Rights::ViewOnly, async |pair| {
             let mut owner = pair.server.client().await;
             make_session(&mut owner, &pair.server, "Watch me").await;
-            Part::start(&pair.laptop, "devices/watch").finish();
+            let part = Part::start(&pair.laptop, "devices/watch");
+            pair.laptop.wait_for_file("watched");
             let [session] = &owner.list().await[..] else {
                 panic!("there's no session any more, or another one");
             };
@@ -125,6 +129,23 @@ pub const ALL: &[Test] = &[
             let status = SessionStatus(session.status);
             assert!(!status.contains(SessionStatus::IsRead), "{status:?}");
             assert!(!status.contains(SessionStatus::IsArchived), "{status:?}");
+
+            // From now on, the user may do more there, so the host hears what they've seen.
+            let params = ChangeDevice {
+                channel: DEVICES.into(),
+                device: pair.laptop_id(),
+                name: None,
+                rights: Some(Rights::Full),
+            };
+            let changed = owner.client.request::<Value>(CHANGE_DEVICE, params);
+            changed.await.unwrap();
+            eventually("a session that isn't new any more", || async {
+                let status = SessionStatus(owner.list().await[0].status);
+                status.contains(SessionStatus::IsRead).then_some(())
+            })
+            .await;
+            fs::write(pair.laptop.place.folder.join("heard"), "").unwrap();
+            part.finish();
         });
     }),
     ("devices_are_paired_in_the_window", || {
@@ -239,13 +260,17 @@ fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
 
 /// In their home folder on the server, people see `infra`, `notes` and `work/website`.
 pub async fn pair_with_home() -> Pair {
-    let (server, line) = pair::server().await;
+    pair_of(Rig::new(), Rig::new()).await
+}
+
+pub async fn pair_of(server: Rig, laptop: Rig) -> Pair {
+    let line = pair::only_way_to(&server, json!({})).await;
     let home = server.project().with_file_name("home");
     for folder in [".config", "infra", "notes", "work/website"] {
         fs::create_dir_all(home.join(folder)).unwrap();
     }
     start_server(&server);
-    let pair = Pair::between(server, line, Rights::Full).await;
+    let pair = Pair::with_laptop(laptop, server, line, Rights::Full).await;
     // If the user lets somebody in here, too, that's still only for this computer. Otherwise, Windows
     // would ask whoever works here about the network.
     pair::only_way_to(&pair.laptop, json!({})).await;
@@ -294,7 +319,7 @@ fn place(pane: &Pane, cx: &App) -> Option<String> {
 }
 
 /// Opens the first session that fits to this.
-async fn find(app: &mut Driver, words: &str, title: &str) {
+pub async fn find(app: &mut Driver, words: &str, title: &str) {
     app.press("ctrl-k");
     app.write(words);
     app.press("enter");
@@ -708,6 +733,11 @@ async fn only_watch(app: &mut Driver) {
     .await;
     assert!(app.look(|pane, cx| !pane.can_write(cx)));
     assert!(!app.is_there("send"));
+    // The code of an extension would have to run for a panel.
+    app.press("f9");
+    app.wait(Duration::from_millis(100)).await;
+    app.picture("no-panels");
+    app.press("f9");
     app.write("Nobody gets this");
     app.press("enter");
     for keys in ["ctrl-shift-a", "ctrl-shift-u", "f2"] {
@@ -725,6 +755,11 @@ async fn only_watch(app: &mut Driver) {
     app.wait(Duration::from_millis(500)).await;
     app.picture("watching");
     assert!(app.look(|pane, cx| is_called(pane, "Watch me", cx) && pane.can_close(cx)));
+    tell_the_rig("watched");
+    while !data().join("heard").exists() {
+        app.wait(Duration::from_millis(20)).await;
+    }
+    assert!(app.look(|pane, cx| pane.can_write(cx)));
 }
 
 /// Leaves the app some time to learn what there is on the other device.

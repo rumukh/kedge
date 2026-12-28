@@ -134,7 +134,7 @@ pub struct Pane {
     /// See [`Self::set_known_skills`].
     known_skills: Vec<Skill>,
     /// They have commands that the user can write into a prompt.
-    extensions: Option<Entity<Extensions>>,
+    extending: Option<(Entity<Extensions>, Subscription)>,
     /// The skills that the editor knows.
     commands: Vec<String>,
     /// The beginning of what the user is writing, as it was saved last.
@@ -272,7 +272,7 @@ impl Pane {
             placeholder: String::new(),
             looking: Task::ready(()),
             known_skills: Vec::new(),
-            extensions: None,
+            extending: None,
             commands: Vec::new(),
             line: SharedString::default(),
             saving: None,
@@ -584,6 +584,7 @@ impl Pane {
             News::Device => {
                 self.look_for_the_end(cx);
                 self.tell_device(cx);
+                self.extensions_changed(cx);
                 self.look_for_obstacles(cx);
                 cx.notify();
             }

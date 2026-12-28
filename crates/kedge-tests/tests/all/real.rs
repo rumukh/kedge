@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Output, Stdio},
     sync::{Arc, Mutex},
     thread,
 };
@@ -20,7 +20,7 @@ use kedge_tests::{
 use serde_json::{Value, json};
 
 use crate::{
-    rig::{Rig, wait_until},
+    rig::{PATIENCE, Rig, output_within, wait_until},
     versions::Code,
 };
 
@@ -181,8 +181,7 @@ impl Real {
         self.rig.project().with_file_name("copilot")
     }
 
-    /// Returns the exit code, the output and everything else that was shown.
-    fn kedge(&self, arguments: &[&str]) -> (i32, String, String) {
+    fn run(&self, arguments: &[&str]) -> Result<Output, &'static str> {
         let mut command = self.rig.kedge(arguments);
         command
             .envs(self.variables.iter().cloned())
@@ -191,7 +190,15 @@ impl Real {
             .env("COPILOT_HOME", self.user_folder())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output = command.output().unwrap();
+        output_within(PATIENCE, command.spawn().unwrap())
+    }
+
+    /// Returns the exit code, the output and everything else that was shown.
+    fn kedge(&self, arguments: &[&str]) -> (i32, String, String) {
+        let output = self.run(arguments);
+        let output = output.unwrap_or_else(|problem| {
+            panic!("{arguments:?}: {problem}\n{}", self.rig.log());
+        });
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
         let code = output.status.code().unwrap_or(-1);
         (code, text(&output.stdout), text(&output.stderr))
@@ -219,7 +226,7 @@ impl Real {
 impl Drop for Real {
     fn drop(&mut self) {
         // The rig can only end hosts that say which process they are.
-        self.kedge(&["stop-host"]);
+        let _ = self.run(&["stop-host"]);
     }
 }
 

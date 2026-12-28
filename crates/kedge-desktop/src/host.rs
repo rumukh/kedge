@@ -4,8 +4,8 @@
 //! nothing in here has to be saved.
 
 use std::{
-    collections::HashMap,
-    thread,
+    collections::{HashMap, HashSet},
+    mem, thread,
     time::{Duration, Instant},
 };
 
@@ -101,6 +101,8 @@ pub struct Host {
     /// The devices that get in there, as long as somebody wants to know that.
     pub guests: Option<DevicesState>,
     pub sessions: Sessions,
+    /// Those that the user has seen, as long as the host doesn't know that.
+    seen: HashSet<Uri>,
     /// The states of sessions that somebody looks at.
     open: HashMap<Uri, SessionState>,
     chats: HashMap<Uri, ChatState>,
@@ -150,6 +152,7 @@ impl Host {
             waiting: None,
             models: Vec::new(),
             guests: None,
+            seen: HashSet::new(),
             open: HashMap::new(),
             chats: HashMap::new(),
             documents: HashMap::new(),
@@ -364,19 +367,39 @@ impl Host {
         }
     }
 
-    /// Whoever only watches can't tell the host what they've seen. So it would all be new again after
-    /// each break of the connection.
+    /// For the host, these are still new. So they would be new here, too, after each break of the
+    /// connection.
     fn only_seen_here(&self) -> Vec<(Uri, Timestamp)> {
-        let sessions = self.sessions.iter().filter(|_| !self.can_change());
-        let seen = sessions.filter(|entry| entry.is_read);
-        seen.map(|entry| (entry.key.session.clone(), entry.changed))
+        let seen = self.seen.iter();
+        let seen = seen.filter_map(|session| self.sessions.get(session));
+        seen.filter(|entry| entry.is_read)
+            .map(|entry| (entry.key.session.clone(), entry.changed))
             .collect()
     }
 
-    /// The user has seen this session.
+    /// The user has seen this session. The host has to hear that, too, see [`Self::take_seen`].
     pub fn mark_read(&mut self, session: &str) -> Vec<News> {
+        self.keep_seen(session.to_owned());
         let moment = self.sessions.mark_read(session);
         in_the_list(session.to_owned(), moment)
+    }
+
+    /// The host doesn't know yet that the user has seen this session.
+    pub fn keep_seen(&mut self, session: Uri) {
+        self.seen.insert(session);
+    }
+
+    /// What the host has to hear about what the user has seen. As long as they may only watch there,
+    /// that has to wait.
+    pub fn take_seen(&mut self) -> Vec<Uri> {
+        if !self.can_change() {
+            return Vec::new();
+        }
+        let mut seen: Vec<Uri> = mem::take(&mut self.seen).into_iter().collect();
+        // Something may have happened in the others since then.
+        let is_seen = |session: &Uri| self.sessions.get(session).is_some_and(|it| it.is_read);
+        seen.retain(is_seen);
+        seen
     }
 
     fn change(&mut self, channel: &str, action: &StateAction) -> Vec<News> {
@@ -821,17 +844,30 @@ mod tests {
     #[test]
     fn whoever_only_watches_sees_what_is_new_once() {
         const IDLE: u32 = 1;
+        const NOTHING: [Uri; 0] = [];
         let is_read = |host: &Host| host.sessions.get(SESSION).unwrap().is_read;
-        for (rights, stays_read) in [(Rights::ViewOnly, true), (Rights::Full, false)] {
-            let mut host = there(rights);
-            host.take(Update::Sessions(vec![summary("1", IDLE, 1)]));
-            host.mark_read(SESSION);
-            assert!(is_read(&host));
-            host.take(Update::Sessions(vec![summary("1", IDLE, 1)]));
-            assert_eq!(is_read(&host), stays_read);
-            host.take(Update::Sessions(vec![summary("1", IDLE, 2)]));
-            assert!(!is_read(&host), "something has happened in it");
-        }
+        let list = |time| Update::Sessions(vec![summary("1", IDLE, time)]);
+        let mut host = there(Rights::ViewOnly);
+        host.take(list(1));
+        host.mark_read(SESSION);
+        assert_eq!(host.take_seen(), NOTHING);
+        host.take(list(1));
+        assert!(is_read(&host), "the host doesn't know it yet");
+        host.take(list(2));
+        assert!(!is_read(&host), "something has happened in it");
+
+        host.take(welcome("full"));
+        assert_eq!(host.take_seen(), NOTHING, "nobody has seen that");
+        host.mark_read(SESSION);
+        host.take(welcome("viewOnly"));
+        host.take(list(2));
+        assert_eq!((is_read(&host), host.take_seen()), (true, Vec::new()));
+        // Now the host hears it, and from then on, it has the last word.
+        host.take(welcome("full"));
+        assert_eq!(host.take_seen(), [SESSION]);
+        assert_eq!(host.take_seen(), NOTHING);
+        host.take(list(2));
+        assert!(!is_read(&host));
     }
 
     #[test]

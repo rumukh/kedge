@@ -22,7 +22,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some("sign-in") => {
             copilot.sign_in(&mut Terminal).await?;
         }
-        Some("sign-out") => copilot.sign_out().await?,
+        Some("sign-out") => {
+            if !copilot.sign_out().await? {
+                println!("Kedge has no sign-in of its own.");
+            }
+        }
         Some(other) => return Err(format!("unknown command: {other}").into()),
     }
     match copilot.account().await {

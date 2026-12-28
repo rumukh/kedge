@@ -98,6 +98,9 @@ pub const CRASH: &str = "crash-models";
 /// With this one, there's only the first model.
 pub const FEWER: &str = "fewer-models";
 
+/// Nobody gets to know which models there are until this one is gone.
+pub const LATE: &str = "late-models";
+
 /// With this one, the servers forget a conversation after three minutes. So whoever wants to keep it
 /// there has to ask again at once.
 pub const SHORT_CACHE: &str = "short-cache";
@@ -165,6 +168,9 @@ impl ModelProvider for ScriptedModel {
         // By the time the answer arrives, it may be out of date.
         if let Ok(delay) = std::env::var(DELAY) {
             sleep(Duration::from_millis(delay.parse().expect("a number"))).await;
+        }
+        while self.log.with_file_name(LATE).exists() {
+            sleep(Duration::from_millis(10)).await;
         }
         if is_refused {
             return Err(error(ModelErrorKind::SignInNeeded, "Sign in first."));

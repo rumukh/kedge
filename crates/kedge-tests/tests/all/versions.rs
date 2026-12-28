@@ -205,7 +205,7 @@ async fn ten_changes_in_a_row_disturb_nobody() {
 }
 
 /// `kedge-test-host` gives commands a second, and then asks.
-async fn start_with_a_long_command(rig: &Rig) -> (Follower, Talk) {
+pub async fn start_with_a_long_command(rig: &Rig) -> (Follower, Talk) {
     let variables = [(PATIENCE, "1000")];
     let listed = rig.kedge(&["list"]).envs(variables).output().unwrap();
     assert!(listed.status.success(), "{listed:?}");

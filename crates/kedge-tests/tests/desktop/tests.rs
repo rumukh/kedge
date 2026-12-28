@@ -163,6 +163,10 @@ pub const ALL: &[Test] = &[
         "an_app_that_crashes_shows_nothing_of_extensions",
         extensions::an_app_that_crashes_gets_safe,
     ),
+    (
+        "each_device_has_its_own_extensions",
+        extensions::each_device_has_its_own,
+    ),
     ("what_was_written_outlives_its_session", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "gone/before");

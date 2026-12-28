@@ -19,7 +19,7 @@ use gpui_kit::{
 use kedge_core::id::PromptId;
 use kedge_panels::{
     Area, Extensions, Held, News, PanelName,
-    area::{self, Event},
+    area::{self, Event, Place},
     commands::{Order, WhenOver},
     door::Door,
     keys::{self, Keyed, Pressed},
@@ -29,6 +29,8 @@ use kedge_transcript::{link::Target, view::icon::Icon};
 
 use super::{Drag, Frame, WIDEST_LIST};
 use crate::{
+    key::HostId,
+    link::Link,
     settings::Settings,
     store::{Loaded, Store},
     view::{
@@ -68,7 +70,8 @@ pub fn be_careful(loaded: &mut Loaded, store: &Store) {
 
 /// Everything that the frame has for extensions.
 pub struct Extending {
-    known: Entity<Extensions>,
+    /// Those of each host with a session that was on the screen. The ones of this computer come first.
+    known: Vec<(HostId, Entity<Extensions>)>,
     area: Entity<Area>,
     has_crashed: bool,
     /// Whoever holds a key wants what it does only once.
@@ -80,24 +83,11 @@ pub struct Extending {
 impl Extending {
     pub fn new(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut Context<Frame>) -> Self {
         area::init(cx);
-        let door = Door::new(hosts.read(cx).here().link.clone());
-        let is_safe = cx.global::<Settings>().safe_mode;
-        let known = cx.new(|cx| Extensions::new(door, is_safe, cx));
+        let link = hosts.read(cx).here().link.clone();
+        let known = follow(HostId::here(), link, window, cx);
         let area = cx.new(|cx| Area::new(known.clone(), window, cx));
         cx.subscribe_in(hosts, window, |this, _, extended, window, cx| {
             this.take_extended(extended, window, cx);
-        })
-        .detach();
-        cx.observe(&known, |this, known, cx| {
-            keys::bind(&known, WINDOW, cx);
-            let is_safe = known.read(cx).is_safe();
-            change_settings(cx, |settings| settings.safe_mode = is_safe);
-            this.follow_themes(cx);
-            cx.notify();
-        })
-        .detach();
-        cx.subscribe_in(&known, window, |this, _, news, window, cx| {
-            this.heard_of_extensions(news, window, cx);
         })
         .detach();
         cx.subscribe_in(&area, window, |this, _, event, window, cx| {
@@ -106,16 +96,53 @@ impl Extending {
         .detach();
         cx.observe(&area, |this, _, _| this.paint_soon()).detach();
         Self {
-            known,
+            known: vec![(HostId::here(), known)],
             area,
             has_crashed: false,
             key: Held::default(),
             colours: Task::ready(()),
         }
     }
+
+    fn here(&self) -> &Entity<Extensions> {
+        &self.known[0].1
+    }
+
+    fn of(&self, host: &HostId) -> Option<&Entity<Extensions>> {
+        let mut known = self.known.iter();
+        Some(&known.find(|(id, _)| id == host)?.1)
+    }
+}
+
+/// Asks a host for its extensions, and for what changes about them.
+fn follow(
+    host: HostId,
+    link: Link,
+    window: &mut Window,
+    cx: &mut Context<Frame>,
+) -> Entity<Extensions> {
+    let is_safe = cx.global::<Settings>().safe_mode;
+    let known = cx.new(|cx| Extensions::new(Door::new(link), is_safe, cx));
+    cx.observe(&known, |this, known, cx| {
+        keys::bind(&known, WINDOW, cx);
+        this.be_as_safe(&known, cx);
+        this.follow_themes(cx);
+        cx.notify();
+    })
+    .detach();
+    cx.subscribe_in(&known, window, move |this, known, news, window, cx| {
+        this.heard_of_extensions(&host, known, news, window, cx);
+    })
+    .detach();
+    known
 }
 
 impl Frame {
+    /// Those of each host that the window has asked for them.
+    pub fn known_extensions(&self) -> &[(HostId, Entity<Extensions>)] {
+        &self.extending.known
+    }
+
     /// Where the panels are.
     pub fn area(&self) -> &Entity<Area> {
         &self.extending.area
@@ -125,8 +152,9 @@ impl Frame {
     /// there are any.
     pub(super) fn restore_panels(&mut self, cx: &mut Context<Self>) {
         let is_safe = cx.global::<Settings>().safe_mode;
-        let known = &self.extending.known;
-        known.update(cx, |known, cx| known.set_safe(is_safe, cx));
+        for (_, known) in &self.extending.known {
+            known.update(cx, |known, cx| known.set_safe(is_safe, cx));
+        }
         let tabs = self.state.panels.tabs.clone();
         self.area().update(cx, |area, cx| area.restore(tabs, cx));
     }
@@ -153,21 +181,62 @@ impl Frame {
         .detach();
     }
 
+    /// Safe mode is about the whole window, wherever the user has switched it on or off.
+    fn be_as_safe(&self, changed: &Entity<Extensions>, cx: &mut Context<Self>) {
+        let is_safe = changed.read(cx).is_safe();
+        if is_safe == cx.global::<Settings>().safe_mode {
+            return;
+        }
+        change_settings(cx, |settings| settings.safe_mode = is_safe);
+        for (_, known) in &self.extending.known {
+            known.update(cx, |known, cx| known.set_safe(is_safe, cx));
+        }
+    }
+
     pub(super) fn safe_notice(&self, cx: &App) -> Option<Notice> {
-        let extensions = &self.extending.known;
+        let extensions = self.extending.here();
         extensions.read(cx).is_safe().then(|| Notice::Safe {
             extensions: extensions.clone(),
             has_crashed: self.extending.has_crashed,
         })
     }
 
-    pub(super) fn known_extensions(&self) -> &Entity<Extensions> {
-        &self.extending.known
+    /// Those of the host of the session on the screen, if the user can do something with them.
+    pub(super) fn shown_extensions(&self, cx: &App) -> Option<&Entity<Extensions>> {
+        let Some(pane) = self.pane().map(|pane| pane.read(cx)) else {
+            return Some(self.extending.here());
+        };
+        let known = self.extending.of(&pane.key.host)?;
+        pane.host(cx).can_change().then_some(known)
     }
 
-    pub(super) fn extend(&self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
-        let known = self.extending.known.clone();
-        pane.update(cx, |pane, cx| pane.extend(known, cx));
+    /// Nobody asks a host for its extensions before one of its sessions is on the screen.
+    fn extensions_of(
+        &mut self,
+        host: &HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Extensions> {
+        if let Some(known) = self.extending.of(host) {
+            return known.clone();
+        }
+        let link = self.hosts.read(cx).get(host).link.clone();
+        let known = follow(host.clone(), link, window, cx);
+        self.extending.known.push((host.clone(), known.clone()));
+        known
+    }
+
+    /// The user can still decide on which device a new session should be, so this may not be the
+    /// first time.
+    pub(super) fn extend(
+        &mut self,
+        pane: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = pane.read(cx).key.host.clone();
+        let known = self.extensions_of(&host, window, cx);
+        pane.update(cx, |pane, cx| pane.extend(&known, cx));
     }
 
     /// Runs a command of an extension. Its session is there. If it comes from a prompt, the pane
@@ -181,7 +250,8 @@ impl Frame {
         cx: &mut Context<Self>,
     ) {
         self.paint_soon();
-        let door = self.extending.known.read(cx).door.clone();
+        let host = pane.read(cx).key.host.clone();
+        let door = self.extensions_of(&host, window, cx).read(cx).door.clone();
         let when_over = prompt.map(|prompt| {
             // The pane stays as long as this does, also if the user goes somewhere else.
             let pane = pane.clone();
@@ -202,8 +272,8 @@ impl Frame {
     ) {
         let key = &mut self.extending.key;
         let is_pressed = key.is_pressed(pressed.clone(), Instant::now());
-        let known = self.extending.known.read(cx);
-        match keys::find(known, pressed, cx) {
+        let known = self.shown_extensions(cx).map(|known| known.read(cx));
+        match known.and_then(|known| keys::find(known, pressed, cx)) {
             Some(_) if !is_pressed => {}
             Some(Keyed::Command(extension, command)) => {
                 let (extension, command) = (extension.to_owned(), command.to_owned());
@@ -241,12 +311,12 @@ impl Frame {
     }
 
     fn take_extended(&mut self, extended: &Extended, window: &mut Window, cx: &mut Context<Self>) {
-        if extended.host != self.hosts.read(cx).here().id {
+        let Some(known) = self.extending.of(&extended.host).cloned() else {
             return;
-        }
+        };
         self.paint_soon();
-        let Extending { known, area, .. } = &self.extending;
         known.update(cx, |known, cx| known.take(&extended.update, cx));
+        let area = &self.extending.area;
         area.update(cx, |area, cx| area.take(&extended.update, window, cx));
     }
 
@@ -266,6 +336,10 @@ impl Frame {
 
     fn follow_link(&self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.pane().map(|pane| pane.read(cx));
+        let place = pane.and_then(|pane| pane.host(cx).place());
+        if let Some(refusal) = place.and_then(|place| files::refusal(&target, place)) {
+            return window.push_notification(Notification::error(refusal), cx);
+        }
         let folder = pane.and_then(|pane| {
             let folder = pane.folder(cx)?;
             folder.here(&pane.key.host).map(Path::to_owned)
@@ -280,16 +354,23 @@ impl Frame {
         files::open(target, folder.as_deref(), missing, cx);
     }
 
-    /// The session on the screen, if the host knows it already. Panels of sessions on other devices
-    /// would come from the extensions there.
-    pub(super) fn tell_session(&self, cx: &mut Context<Self>) {
+    /// The panels are about the session on the screen. They come from the extensions of its host.
+    pub(super) fn tell_session(&self, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.pane().map(|pane| pane.read(cx));
-        let is_elsewhere = pane.is_some_and(|pane| !pane.key.host.is_here());
-        let session = pane.filter(|pane| !pane.is_new() && !is_elsewhere);
+        // A new one isn't there yet.
+        let session = pane.filter(|pane| !pane.is_new());
         let session = session.map(|pane| pane.key.id().to_owned());
-        self.extending.area.update(cx, |area, cx| {
-            area.set_session(session.as_deref(), is_elsewhere, cx);
-        });
+        let obstacle = pane.and_then(|pane| pane.host(cx).only_watched());
+        let obstacle = obstacle.map(|why| format!("{why} So there are no panels."));
+        let extensions = pane.and_then(|pane| self.extending.of(&pane.key.host));
+        let extensions = extensions.unwrap_or(self.extending.here()).clone();
+        let place = Place {
+            session: session.as_deref(),
+            extensions: &extensions,
+            obstacle,
+        };
+        let area = &self.extending.area;
+        area.update(cx, |area, cx| area.set_place(place, window, cx));
     }
 
     /// The page with all of them. With a name, it's about this one.
@@ -299,16 +380,21 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !window.has_active_dialog(cx) {
-            manage::open(&self.extending.known, name, window, cx);
+        if window.has_active_dialog(cx) {
+            return;
         }
+        let shown = self.shown_extensions(cx).cloned();
+        let place = self.pane().and_then(|pane| pane.read(cx).host(cx).place());
+        let place = place.filter(|_| shown.is_some()).map(str::to_owned);
+        let extensions = shown.unwrap_or_else(|| self.extending.here().clone());
+        manage::open(&extensions, name, place.as_deref(), window, cx);
     }
 
     /// Something has happened to an extension that the user should know, also if they're busy with
-    /// something else.
+    /// something else. `place` is the name of its device, if that's another one.
     fn note_about(
         &self,
-        name: &str,
+        (known, name, place): (&Entity<Extensions>, &str, Option<String>),
         text: String,
         label: &'static str,
         window: &mut Window,
@@ -316,56 +402,64 @@ impl Frame {
     ) {
         struct About;
 
-        let (known, name) = (self.extending.known.clone(), name.to_owned());
-        let id = SharedString::from(name.clone());
+        let (known, name) = (known.clone(), name.to_owned());
+        let id = SharedString::from(format!("{name} {}", place.as_deref().unwrap_or_default()));
         let note = Notification::new()
             .id1::<About>(id)
             .message(text)
             .action(move |_, _, cx| {
-                let (known, name) = (known.clone(), name.clone());
+                let (known, name, place) = (known.clone(), name.clone(), place.clone());
                 Button::new("about-extension")
                     .outline()
                     .label(label)
                     .on_click(cx.listener(move |note, _, window, cx| {
                         note.dismiss(window, cx);
-                        manage::open(&known, Some(&name), window, cx);
+                        manage::open(&known, Some(&name), place.as_deref(), window, cx);
                     }))
             });
         window.push_notification(note, cx);
         self.paint_soon();
     }
 
-    pub(super) fn heard_of_extensions(
+    fn heard_of_extensions(
         &mut self,
+        host: &HostId,
+        known: &Entity<Extensions>,
         news: &News,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.hosts.read(cx).get(host);
+        // Whoever only watches can't do anything about it.
+        if !from.can_change() {
+            return;
+        }
+        let (on, place) = (from.on(), from.place().map(str::to_owned));
         match news {
-            News::Suggested(suggested) => self.suggest_theme(suggested, window, cx),
-            News::WentBack(name) if self.area().read(cx).is_waiting_for(name, cx) => {}
+            News::Suggested(suggested) => self.suggest_theme(host, suggested, window, cx),
             News::WentBack(name) => {
-                let known = self.extending.known.read(cx);
-                let setback = known.get(name).and_then(|it| it.setback.clone());
+                let is_shown = self.shown_extensions(cx) == Some(known);
+                if is_shown && self.area().read(cx).is_waiting_for(name, cx) {
+                    return;
+                }
+                let setback = known.read(cx).get(name).and_then(|it| it.setback.clone());
                 let Some(setback) = setback else { return };
                 let broken = setback.version;
                 let text = match setback.now {
                     Some(now) => format!(
-                        "Version {broken} of the extension {name} didn't work, so version {now} is \
-                         back."
+                        "Version {broken} of the extension {name}{on} didn't work, so version {now} \
+                         is back."
                     ),
-                    None => format!("The extension {name} doesn't work, so it's off."),
+                    None => format!("The extension {name}{on} doesn't work, so it's off."),
                 };
-                self.note_about(name, text, "Why?", window, cx);
+                self.note_about((known, name, place), text, "Why?", window, cx);
             }
             News::NeedsSecret(name) => {
-                let known = self.extending.known.read(cx);
-                let missing = known.get(name).map(|it| it.missing_secrets.join(" and "));
-                let text = format!(
-                    "The extension {name} needs {}.",
-                    missing.unwrap_or_default()
-                );
-                self.note_about(name, text, "Enter it", window, cx);
+                let listed = known.read(cx).get(name);
+                let missing = listed.map(|it| it.missing_secrets.join(" and "));
+                let missing = missing.unwrap_or_default();
+                let text = format!("The extension {name}{on} needs {missing}.");
+                self.note_about((known, name, place), text, "Enter it", window, cx);
             }
             News::Changed | News::Panels(_) => {}
         }
@@ -430,7 +524,7 @@ impl Frame {
         let is_there = self.state.panels.is_open
             && self.pane().is_some()
             && most >= NARROWEST
-            && !self.extending.known.read(cx).is_safe();
+            && !self.extending.here().read(cx).is_safe();
         is_there.then(|| self.state.panels.width.clamp(NARROWEST, most))
     }
 
@@ -492,7 +586,8 @@ impl Frame {
     /// Without any panel, there's no button either.
     pub(super) fn panels_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let is_open = self.width_of_panels(window, cx).is_some();
-        let has_panels = !self.extending.known.read(cx).panels().is_empty();
+        let shown = self.shown_extensions(cx).map(|known| known.read(cx));
+        let has_panels = shown.is_some_and(|known| !known.panels().is_empty());
         if !is_open && !has_panels {
             return None;
         }

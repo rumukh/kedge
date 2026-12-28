@@ -343,6 +343,9 @@ impl Recording<'_> {
         }
         match &self.unfinished {
             Some(unfinished) => {
+                if self.path.exists() {
+                    store.leave_content_behind();
+                }
                 file.complete()?;
                 self.import.publish(unfinished, &self.path)?;
             }

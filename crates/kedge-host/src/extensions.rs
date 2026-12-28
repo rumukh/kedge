@@ -18,7 +18,7 @@ use futures_util::{
 };
 use kedge_core::{
     agent::{DoneCall, Matter, Moment, NoteReason, Work},
-    id::SessionId,
+    id::{GrantId, SessionId},
     message::{Author as By, Part, UserMessage},
     time::Timestamp,
     tool::{CallCheck, Workplace},
@@ -137,6 +137,11 @@ impl Extensions {
         self.shown.attach(hub, connection)
     }
 
+    /// See [`Costs::grow`].
+    pub fn costs_grow(&self, session: SessionId) {
+        self.outlet.costs.grow(session);
+    }
+
     /// The session doesn't exist any more. Blocks for some milliseconds.
     pub fn forget_session(&self, hub: &Hub, name: &str) {
         let session = names::session_id(name);
@@ -194,12 +199,13 @@ impl kedge_extensions::Host for Outlet {
         session: SessionId,
         extension: &str,
         text: String,
+        by: Option<GrantId>,
     ) -> BoxFuture<'static, Result<(), String>> {
         let (answer, sent) = oneshot::channel();
         if let Some(host) = self.host() {
             let prompt = prompts::from_extension(extension, &text);
             let answer = Answer::Extension(answer);
-            let job = Job::Prompt { prompt, answer };
+            let job = Job::Prompt { prompt, answer }.by(by);
             host.sessions.send(&host, session, job);
         }
         let ending = || Err("The host is about to end, so the prompt may be lost.".into());
@@ -426,15 +432,22 @@ fn fault(trouble: Trouble) -> Fault {
     }
 }
 
-/// Does what a request wants, if it's about extensions. Returns false if it isn't.
+/// Does what a request wants, if it's about extensions. Returns false if it isn't. If it's from
+/// another `device`, that's the right with which it does this, and what fires when that's gone.
 pub fn pass_on(
     host: &Arc<Host>,
     connection: ConnectionId,
+    device: Option<(GrantId, CancellationToken)>,
     method: &str,
     params: &RawValue,
     reply: &mut Option<Reply>,
 ) -> Result<bool, Fault> {
-    let (here, all) = (host.clone(), host.extensions.all.clone());
+    let (here, all) = (host.clone(), &host.extensions.all);
+    let by = device.as_ref().map(|(grant, _)| *grant);
+    let all = match device {
+        Some((grant, revoked)) => all.for_device(grant, revoked),
+        None => all.clone(),
+    };
     match method {
         link::SHOW_ROWS => {
             let ShowRows { channel, rows } = rpc::params(params)?;
@@ -484,6 +497,7 @@ pub fn pass_on(
             in_session(
                 host,
                 &params.channel.clone(),
+                by,
                 reply,
                 move |place, mut reply| {
                     answer_once(&here, &mut reply, params.id, || {
@@ -510,6 +524,7 @@ pub fn pass_on(
             in_session(
                 host,
                 &params.channel.clone(),
+                by,
                 reply,
                 move |place, mut reply| {
                     answer(&here, &mut reply, async move {
@@ -522,7 +537,7 @@ pub fn pass_on(
         link::PUBLISH_EXTENSION => {
             let params: PublishExtension = rpc::params(params)?;
             answer_once(host, reply, params.id, || {
-                async move { publish(&all, params).await }.boxed()
+                async move { publish(&here, &all, params, by).await }.boxed()
             });
         }
         link::CHANGE_EXTENSION => {
@@ -583,6 +598,7 @@ fn panel_key(channel: &str) -> Result<PanelKey, Fault> {
 fn in_session(
     host: &Arc<Host>,
     channel: &str,
+    by: Option<GrantId>,
     reply: &mut Option<Reply>,
     work: impl FnOnce(Place, Option<Reply>) + Send + 'static,
 ) -> Result<(), Fault> {
@@ -595,11 +611,13 @@ fn in_session(
         }
     };
     let reply = reply.take();
-    with_place(host, session, move |place| match (place, reply) {
+    let work = move |place| match (place, reply) {
         (Ok(place), reply) => work(place, reply),
         (Err(fault), Some(reply)) => reply.send(Err::<(), _>(fault)),
         (Err(_), None) => {}
-    });
+    };
+    let job = Job::Where(Box::new(work)).by(by);
+    host.sessions.send(host, session, job);
     Ok(())
 }
 
@@ -624,7 +642,12 @@ fn answer_once<R: Serialize + 'static>(
 }
 
 /// For the user. Agents have the tool `ext`.
-async fn publish(all: &All, params: PublishExtension) -> Result<PublishResult, Fault> {
+async fn publish(
+    host: &Host,
+    all: &All,
+    params: PublishExtension,
+    by: Option<GrantId>,
+) -> Result<PublishResult, Fault> {
     let file = params.file.as_deref().unwrap_or("extension.ts");
     let prepared = match all.prepare(&params.source, file).await {
         Ok(prepared) => prepared,
@@ -643,6 +666,8 @@ async fn publish(all: &All, params: PublishExtension) -> Result<PublishResult, F
     {
         return Ok(PublishResult::Question(question));
     }
+    // Preparing it takes a while.
+    host.devices.check(by)?;
     let (author, change) = (Author::default(), &params.change);
     let published = all.publish(&prepared, &author, change, newest);
     Ok(match published.await.map_err(Fault::internal)? {

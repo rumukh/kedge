@@ -23,7 +23,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # GitHub has few machines with macOS, and when many branches wait for one, nobody gets any. So
+        # only `main`, what's about to be merged, and branches with "mac" in their name use them.
+        os: >-
+          ${{ fromJSON((github.event_name == 'pull_request'
+          || contains(fromJSON('["main", "rumukh-next"]'), github.ref_name)
+          || contains(github.ref_name, 'mac'))
+          && '["windows-latest", "ubuntu-latest", "macos-latest"]'
+          || '["windows-latest", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

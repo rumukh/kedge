@@ -144,7 +144,8 @@ pub struct StopPairing {
     pub id: String,
 }
 
-/// A request with [`ChangeDevice`].
+/// A request with [`ChangeDevice`]. If the device can do less after that, the answer is a
+/// [`TakenBack`].
 pub const CHANGE_DEVICE: &str = "x-kedge/changeDevice";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -159,7 +160,8 @@ pub struct ChangeDevice {
 }
 
 /// A request with [`RemoveDevice`]. The device is locked out at once, also if it's connected. If
-/// it's the one that asks, there may be no answer any more.
+/// it's the one that asks, there may be no answer any more. Otherwise, that's a [`TakenBack`], or
+/// nothing if the device could only watch or was gone already.
 pub const REMOVE_DEVICE: &str = "x-kedge/removeDevice";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -167,6 +169,45 @@ pub const REMOVE_DEVICE: &str = "x-kedge/removeDevice";
 pub struct RemoveDevice {
     pub channel: Uri,
     pub device: DeviceId,
+}
+
+/// What had to end because a device has lost the right to it. Whatever it has sent that isn't in
+/// here was over before, and nothing of it starts any more.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakenBack {
+    pub sessions: Vec<TakenBackIn>,
+    /// The device was about to sign the host in.
+    #[serde(default)]
+    pub sign_in: bool,
+    /// It wanted another version of Kedge, this one. The change is called off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// So many sessions can't say anything at the moment, for example because of a slow disk. If the
+    /// device has set something going there, it ends as soon as they get on.
+    #[serde(default)]
+    pub busy: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakenBackIn {
+    pub session: Uri,
+    pub title: String,
+    /// The running turn was stopped, because the device had got it going, or had said in there what
+    /// to do instead of a command.
+    #[serde(default)]
+    pub turn: bool,
+    /// How many of its prompts were still waiting. They're gone.
+    #[serde(default)]
+    pub prompts: u32,
+    /// How many commands were cancelled or didn't start, because the device had approved them.
+    #[serde(default)]
+    pub approvals: u32,
+    /// The agent had brought in another version of Kedge in that turn, this one. The change is
+    /// called off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
 }
 
 #[cfg(test)]

@@ -13,12 +13,12 @@ use kedge_link::{
         RunCommand, ShowRows, Suggested, other_reasons, parts,
     },
 };
-use kedge_tests::script::{Step, call, prompt, say};
+use kedge_tests::script::{SHORT_CACHE, Step, call, prompt, say};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::rig::{Follower, Proxy, Rig, Talk, calls, in_time, is_complete};
+use crate::rig::{Follower, Proxy, Rig, Talk, calls, eventually, in_time, is_complete};
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
 const NIGHT: &str = include_str!("../../../kedge-extensions/api/examples/night.ts");
@@ -75,7 +75,10 @@ pub fn panel(talk: &Talk, name: &str) -> String {
 /// A host that can build and run extensions, a client, and a session in a folder that the user
 /// trusts.
 pub async fn start() -> (Rig, Follower, Talk) {
-    let rig = Rig::with_extensions();
+    start_on(Rig::with_extensions()).await
+}
+
+async fn start_on(rig: Rig) -> (Rig, Follower, Talk) {
     rig.start_host();
     let mut client = rig.client().await;
     client.until("the host", |it| it.mirror.host.clone()).await;
@@ -496,9 +499,8 @@ export default extension({
     assert_eq!(listed.author, link::Author::default());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_extension_knows_what_agents_have_cost() {
-    let (rig, mut client, talk) = start().await;
+/// Publishes an extension that says what agents have cost.
+async fn publish_costs(client: &Follower) {
     let source = r#"
 import { costs, extension } from "kedge";
 export default extension({
@@ -530,21 +532,29 @@ export default extension({
         result.await.unwrap(),
         PublishResult::Published { .. }
     ));
+}
 
-    let look = async |client: &Follower| {
-        let command = RunCommand {
-            extension: "costs".into(),
-            ..command(&talk, "all", "")
-        };
-        let done = client.ask_host::<CommandDone>(link::RUN_COMMAND, command);
-        let costs = done.await.unwrap().text.unwrap();
-        serde_json::from_str::<Vec<Value>>(&costs).unwrap()
+/// What it says.
+async fn costs(client: &Follower, talk: &Talk) -> Vec<Value> {
+    let command = RunCommand {
+        extension: "costs".into(),
+        ..command(talk, "all", "")
     };
-    assert_eq!(look(&client).await, Vec::<Value>::new());
+    let done = client.ask_host::<CommandDone>(link::RUN_COMMAND, command);
+    let costs = done.await.unwrap().text.unwrap();
+    serde_json::from_str(&costs).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_knows_what_agents_have_cost() {
+    let (rig, mut client, talk) = start().await;
+    publish_costs(&client).await;
+    assert_eq!(costs(&client, &talk).await, Vec::<Value>::new());
     client.ask(&talk, &prompt("One", &[say("One.")])).await;
-    let first = look(&client).await;
+    let first = costs(&client, &talk).await;
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["credits"], 0.02);
+    assert_eq!(first[0]["cacheCredits"], 0.0);
     let project = rig.project();
     assert_eq!(first[0]["project"], json!(project.to_str().unwrap()));
     let id = talk.session.strip_prefix("ahp-session:/").unwrap();
@@ -554,13 +564,34 @@ export default extension({
     let other = client.new_session(&rig).await;
     client.ask(&other, &prompt("Two", &[say("Two.")])).await;
     client.ask(&talk, &prompt("Three", &[say("Three.")])).await;
-    let all = look(&client).await;
+    let all = costs(&client, &talk).await;
     let sessions: Vec<_> = all.iter().map(|cost| cost["session"].clone()).collect();
     let second = other.session.strip_prefix("ahp-session:/").unwrap();
     assert_eq!(sessions, [id, second, id]);
     assert_eq!(all[2], first[0]);
     let sum: f64 = all.iter().filter_map(|cost| cost["credits"].as_f64()).sum();
     assert!((sum - 0.06).abs() < 1e-9, "{sum}");
+}
+
+/// While the user is away, a conversation gets more expensive although nobody does anything in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_knows_what_keeping_the_cache_has_cost() {
+    let rig = Rig::with_extensions();
+    rig.set(&json!({}));
+    fs::write(rig.place.folder.join(SHORT_CACHE), "").unwrap();
+    let (_rig, mut client, talk) = start_on(rig).await;
+    publish_costs(&client).await;
+    let long = Step {
+        tokens: 60_000,
+        ..say("Yes.")
+    };
+    client.ask(&talk, &prompt("Long", &[long])).await;
+    let has_all = async || {
+        let all = costs(&client, &talk).await;
+        (all[0]["cacheCredits"] == 0.08).then_some(all)
+    };
+    let all = eventually("all four times", has_all).await;
+    assert_eq!((all.len(), &all[0]["credits"]), (1, &json!(0.02)));
 }
 
 const HOOKS: &str = r#"
@@ -913,7 +944,7 @@ async fn a_repeated_click_gets_its_answer_after_what_it_has_changed() {
             .request::<Value>(link::PANEL_EVENT, event_in(&count, click("more")));
         let cut = async {
             // It's done, but whoever has clicked never hears about it.
-            proxy.caught().await;
+            in_time("the answer", proxy.caught()).await;
             proxy.cut();
             tokio::time::sleep(Duration::from_millis(100)).await;
             proxy.release();

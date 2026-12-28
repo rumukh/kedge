@@ -544,6 +544,7 @@ impl Task<'_> {
             created: self.listed.created,
             changed: self.listed.changed,
             status: Status::Idle,
+            grants: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -593,6 +594,7 @@ impl Task<'_> {
                 created: about.created,
                 changed: talk.changed,
                 status: status(&ending),
+                grants: Vec::new(),
                 extra: BTreeMap::new(),
             };
             let saved = SavedBranch {

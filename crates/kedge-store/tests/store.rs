@@ -7,7 +7,7 @@ use kedge_core::{
         Action, CallEnd, CallState, Delivery, Event, Input, Item, Limits, ModelChoice, Output,
         Prompt, Refusal, Setup, Status, Taken, TurnEnd, Work,
     },
-    id::{PromptId, RequestId, SessionId},
+    id::{GrantId, PromptId, RequestId, SessionId},
     message::{
         AssistantMessage, AssistantPart, Author, Cost, CostUnit, Part, StopReason, ToolCall, Usage,
         UserMessage,
@@ -81,6 +81,7 @@ fn prompt(number: u128, text: &str) -> Input {
         delivery: Delivery::Queue,
         model: None,
         extra: json!({"client": "a"}),
+        by: None,
     })
 }
 
@@ -341,9 +342,13 @@ fn the_list_of_sessions_can_be_rebuilt() {
     session.set_title("Better".into()).unwrap();
     session.set_extra("read", Some(json!(true))).unwrap();
     let later = NOW + Duration::from_secs(9);
-    session.handle(later, prompt(1, "go")).unwrap();
+    let grant = GrantId(Uuid::from_u128(7));
+    session
+        .handle_for(Some(grant), later, prompt(1, "go"))
+        .unwrap();
     let before = store.list().unwrap();
     assert_eq!(before.len(), 3);
+    assert_eq!(before[0].info.grants, [grant]);
     assert_eq!(before[0].info.title, "Better");
     assert_eq!(before[0].info.status, Status::Working);
     assert_eq!(before[0].info.extra["read"], json!(true));
@@ -366,6 +371,31 @@ fn the_list_of_sessions_can_be_rebuilt() {
     let again = store.delete(session_id(1));
     assert!(matches!(again, Err(StoreError::NotFound)));
     assert_eq!(store.list().unwrap().len(), 1);
+}
+
+/// The host has to find them without opening every session, also if it died right after they came.
+#[test]
+fn the_list_says_who_has_sent_what_still_waits() {
+    let folder = temporary_folder();
+    let grant = GrantId(Uuid::from_u128(7));
+    let grants = |store: &Store| store.list().unwrap()[0].info.grants.clone();
+    let store = open(folder.path());
+    let mut session = create(&store, 1);
+    session.handle(NOW, prompt(1, "go")).unwrap();
+    let theirs = prompt(2, "later");
+    session.handle_for(Some(grant), NOW, theirs).unwrap();
+    let turn = prompt_id(1);
+    session.handle(NOW, Input::Stop { turn }).unwrap();
+    drop((session, store));
+
+    let store = open(folder.path());
+    assert_eq!(store.unfinished().unwrap(), [], "nothing is running");
+    assert_eq!(grants(&store), [grant]);
+    let (mut session, _) = reopen(&store, 1);
+    let lost = Input::TakeBack(vec![grant]);
+    session.handle(NOW, lost).unwrap();
+    drop((session, store));
+    assert_eq!(grants(&open(folder.path())), []);
 }
 
 #[test]

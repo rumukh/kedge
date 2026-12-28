@@ -10,6 +10,7 @@ pub mod summary;
 mod work;
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -28,17 +29,18 @@ use ahp_types::{
 };
 use kedge_core::{
     agent::{Input, NoteReason, Prompt},
-    id::{ExecutionId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, RequestId, SessionId},
     message::UserMessage,
 };
 use kedge_extensions as extensions;
 use kedge_link::{
+    devices::TakenBackIn,
     extension::{AddFile, Dispatched},
     files,
 };
 use kedge_store::{NewSession, StoreError};
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 
 pub use self::{carry_out::Part, open::now};
 use self::{
@@ -87,7 +89,12 @@ pub enum Job {
     Unsubscribe {
         connection: ConnectionId,
         part: Part,
+        /// One of those that a device can have, held until this is done.
+        _permit: Option<OwnedSemaphorePermit>,
     },
+    /// Something that another device wants. It only happens if the device may still do that when its
+    /// turn comes, and what follows from it has this grant.
+    By(GrantId, Box<Job>),
     /// An action of a client.
     Act {
         part: Part,
@@ -125,6 +132,11 @@ pub enum Job {
     },
     /// A running call has printed something.
     Output(ExecutionId),
+    /// Somebody wants to know what had this grant when it was taken away.
+    TakeBack {
+        grant: GrantId,
+        answer: UnboundedSender<TakenBack>,
+    },
     /// The user trusts other folders now.
     TrustChanged,
     /// There are other models now.
@@ -148,20 +160,32 @@ pub enum Job {
     Stop,
 }
 
+/// What a session had to end. The error means that it can't say so at the moment.
+pub type TakenBack = Result<Option<TakenBackIn>, StoreError>;
+
 impl Job {
+    /// The same job from whoever has this grant. `None` is the user of this computer.
+    pub fn by(self, grant: Option<GrantId>) -> Self {
+        match grant {
+            Some(grant) => Self::By(grant, Box::new(self)),
+            None => self,
+        }
+    }
+
     /// Whether it needs all of the session.
     fn needs_session(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::By(_, job) => job.needs_session(),
             Self::Subscribe { .. }
-                | Self::Act { .. }
-                | Self::UseModel(..)
-                | Self::MoveTo(..)
-                | Self::AddFile(..)
-                | Self::Then(_)
-                | Self::Where(_)
-                | Self::Prompt { .. }
-        )
+            | Self::Act { .. }
+            | Self::UseModel(..)
+            | Self::MoveTo(..)
+            | Self::AddFile(..)
+            | Self::Then(_)
+            | Self::Where(_)
+            | Self::Prompt { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -170,7 +194,11 @@ pub enum Subscriber {
     /// AHP's `subscribe`.
     One(Reply),
     /// AHP's `initialize` and `reconnect` collect several before they answer.
-    Several(oneshot::Sender<(Snapshot, Place)>),
+    Several {
+        collector: oneshot::Sender<(Snapshot, Place)>,
+        /// See [`Job::Unsubscribe`].
+        _permit: Option<OwnedSemaphorePermit>,
+    },
 }
 
 impl Subscriber {
@@ -186,7 +214,7 @@ impl Subscriber {
                     place.fill(answer);
                 }
             }
-            Self::Several(collector) => {
+            Self::Several { collector, .. } => {
                 let _ = collector.send((snapshot, place));
             }
         }
@@ -210,6 +238,8 @@ pub enum Answer {
         channel: Uri,
         action: Box<StateAction>,
         origin: ActionOrigin,
+        /// See [`Job::Unsubscribe`].
+        _permit: Option<OwnedSemaphorePermit>,
     },
 }
 
@@ -229,6 +259,7 @@ impl Answer {
                 channel,
                 action,
                 origin,
+                ..
             } => {
                 let problem = match done {
                     Ok(Accepted::Done) => return,
@@ -250,6 +281,8 @@ enum Ending {
     Delete {
         name: String,
         replies: Vec<Reply>,
+        /// Who wants that, see [`Job::By`].
+        by: Vec<Option<GrantId>>,
     },
 }
 
@@ -265,6 +298,10 @@ pub struct Actor {
     reports: Inbox,
     ending: Option<(Ending, Instant)>,
     last_job: Instant,
+    /// Whose job this is, if it's from another device.
+    by: Option<GrantId>,
+    /// What has ended here because its grant is gone, until somebody [asks](Job::TakeBack).
+    taken_back: HashMap<GrantId, TakenBackIn>,
 }
 
 impl Actor {
@@ -278,6 +315,8 @@ impl Actor {
             reports,
             ending: None,
             last_job: Instant::now(),
+            by: None,
+            taken_back: HashMap::new(),
         }
     }
 
@@ -299,9 +338,10 @@ impl Actor {
                 Ok(job) => {
                     pulse.start();
                     self.last_job = Instant::now();
+                    self.take_back();
                     self.do_job(job);
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => self.take_back(),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             if let Some(coming) = &mut self.coming {
@@ -364,6 +404,25 @@ impl Actor {
         }
     }
 
+    /// Ends what somebody has set going who may not do that any more. This comes before everything
+    /// else, so that nothing of it goes on.
+    fn take_back(&mut self) {
+        let Some(open) = &mut self.open else { return };
+        self.taken_back.extend(open.take_back());
+        let devices = &self.host.devices;
+        let is_lost = |(ending, _): &mut (Ending, Instant)| match ending {
+            Ending::Stop => false,
+            Ending::Delete { by, .. } => by.iter().all(|by| devices.check(*by).is_err()),
+        };
+        if let Some((Ending::Delete { replies, by, .. }, _)) = self.ending.take_if(is_lost) {
+            // It was still waiting for something that runs. The agent has stopped for that.
+            open.look_at_change();
+            for (reply, by) in replies.into_iter().zip(by) {
+                reply.send(devices.check(by));
+            }
+        }
+    }
+
     /// Keeps a job if the session has to be imported first. Returns all others.
     fn hold_back(&mut self, job: Job) -> Option<Job> {
         let is_deleting = matches!(self.ending, Some((Ending::Delete { .. }, _)));
@@ -372,7 +431,11 @@ impl Actor {
         }
         if let Some(coming) = &mut self.coming {
             match job {
-                Job::Unsubscribe { connection, part } => coming.unsubscribe(connection, part),
+                Job::Unsubscribe {
+                    connection,
+                    part,
+                    _permit: permit,
+                } => coming.unsubscribe(connection, part, permit),
                 Job::Left { .. } => coming.keep(job),
                 job if job.needs_session() => coming.take(job),
                 job => return Some(job),
@@ -433,6 +496,7 @@ impl Actor {
             }
         }
         let (view, waiting) = coming.into_parts();
+        tracing::debug!(session = %self.id, waiting = waiting.len(), "a session has arrived");
         if let Some(open) = &mut self.open {
             open.import_problem = imported.err();
             if let Some(view) = view {
@@ -445,7 +509,16 @@ impl Actor {
     }
 
     fn do_now(&mut self, job: Job) {
+        let by = self.by;
         match job {
+            Job::By(grant, job) => match self.host.devices.check(Some(grant)) {
+                Ok(()) => {
+                    self.by = Some(grant);
+                    self.do_now(*job);
+                    self.by = None;
+                }
+                Err(fault) => job.refuse(&self.host.hub, &fault),
+            },
             Job::Create {
                 name,
                 folder,
@@ -465,7 +538,9 @@ impl Actor {
                 Ok(open) => open.subscribe(connection, part, turns, to),
                 Err(fault) => to.refuse(fault),
             },
-            Job::Unsubscribe { connection, part } => {
+            Job::Unsubscribe {
+                connection, part, ..
+            } => {
                 if let Some(open) = &self.open {
                     self.host.hub.detach(connection, open.channel(part));
                 }
@@ -478,7 +553,7 @@ impl Actor {
                 answer,
             } => {
                 let done = match self.open() {
-                    Ok(open) => open.carry_out(part, *action, origin, connection),
+                    Ok(open) => open.carry_out(part, *action, origin, connection, by),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(answer, done);
@@ -507,7 +582,7 @@ impl Actor {
             }
             Job::Prompt { prompt, answer } => {
                 let done = match self.open() {
-                    Ok(open) => open.take_prompt(prompt),
+                    Ok(open) => open.take_prompt(prompt, by),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(answer, done);
@@ -566,6 +641,9 @@ impl Actor {
                     open.has_output(call);
                 }
             }
+            Job::TakeBack { grant, answer } => {
+                let _ = answer.send(self.find_taken_back(grant));
+            }
             Job::TrustChanged => {
                 if let Some(open) = &mut self.open {
                     open.has_old_instructions = true;
@@ -611,6 +689,19 @@ impl Actor {
         }
     }
 
+    fn find_taken_back(&mut self, grant: GrantId) -> TakenBack {
+        // If it's just being imported, nobody has worked with it here yet. What waits for that finds
+        // out by itself.
+        if self.coming.is_none() && !matches!(self.ending, Some((Ending::Delete { .. }, _))) {
+            match self.open_it() {
+                // The same goes for an import that nobody waits for.
+                Ok(()) | Err(StoreError::NotFound | StoreError::AlreadyOpen) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.taken_back.remove(&grant))
+    }
+
     /// Nobody would notice that an agent has stopped in the middle of its work.
     fn go_on_later(&self, failures: u32) {
         let (host, id) = (self.host.clone(), self.id);
@@ -648,6 +739,7 @@ impl Actor {
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
         // What clients see comes from the disk, so it already has the events.
         open.act(output.actions);
+        self.taken_back.extend(open.take_back());
         open.look_at_change();
         self.host.sessions.remember(self.id, open.summary.clone());
         self.open = Some(open);
@@ -741,8 +833,9 @@ impl Actor {
     // The end.
 
     fn delete(&mut self, name: String, reply: Reply) {
-        if let Some((Ending::Delete { replies, .. }, _)) = &mut self.ending {
+        if let Some((Ending::Delete { replies, by, .. }, _)) = &mut self.ending {
             replies.push(reply);
+            by.push(self.by);
             return;
         }
         if let Some(open) = &mut self.open {
@@ -752,9 +845,12 @@ impl Actor {
                 open.interrupt(Input::Stop { turn });
             }
         }
-        let until = Instant::now() + LONGEST_END;
-        let replies = vec![reply];
-        self.ending = Some((Ending::Delete { name, replies }, until));
+        let ending = Ending::Delete {
+            name,
+            replies: vec![reply],
+            by: vec![self.by],
+        };
+        self.ending = Some((ending, Instant::now() + LONGEST_END));
     }
 
     fn go_on_ending(&mut self) {
@@ -771,7 +867,7 @@ impl Actor {
             tracing::warn!(session = %self.id, "closed a session although something is running");
         }
         self.open = None;
-        let Ending::Delete { name, replies } = ending else {
+        let Ending::Delete { name, replies, .. } = ending else {
             return;
         };
         let deleted = self.delete_now();

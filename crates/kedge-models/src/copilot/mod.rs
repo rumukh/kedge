@@ -158,7 +158,10 @@ impl Copilot {
     ///
     /// GitHub goes on accepting the removed token until the user revokes it in the settings of
     /// their account, or until nobody has used it for a year.
-    pub async fn sign_out(&self) -> Result<(), ModelError> {
+    ///
+    /// Returns false at once if there's nothing to remove. Everything else needs the runtime, and
+    /// the first time, that would be a large download.
+    pub async fn sign_out(&self) -> Result<bool, ModelError> {
         self.shared.sign_out().await
     }
 

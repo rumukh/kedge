@@ -461,6 +461,16 @@ pub struct StopHost {
     pub instance: Option<Uuid>,
 }
 
+/// Under [`META`] in the answer to AHP's `listSessions`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListExtra {
+    /// The host is still looking for the sessions of other programs, so some are missing. They come
+    /// with `root/sessionAdded`, and are in later answers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_looking: bool,
+}
+
 /// Under [`META`] in the state of a session and in lists of sessions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

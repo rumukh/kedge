@@ -4167,6 +4167,7 @@ dependencies = [
  "kedge-link",
  "kedge-supervisor",
  "reqwest",
+ "rustix",
  "rustyline",
  "semver",
  "serde",

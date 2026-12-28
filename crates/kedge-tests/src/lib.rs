@@ -101,11 +101,17 @@ impl Flavour {
 /// that isn't long, because some tests have nothing that could prove it.
 pub const PROOF: &str = "KEDGE_TEST_PROOF";
 
+/// How many milliseconds images stay on the disk after the last session that had them.
+pub const KEEP_CONTENT: &str = "KEDGE_TEST_KEEP_CONTENT";
+
 /// A folder in which every client writes down what it does, for tests that wait for it in vain.
 pub const CLIENT_LOGS: &str = "KEDGE_TEST_CLIENT_LOGS";
 
 /// With this variable, there are no models before somebody has signed in.
 pub const SIGN_IN_FIRST: &str = "KEDGE_TEST_SIGN_IN_FIRST";
+
+/// Nobody enters the code that signs the host in as long as the file with this name exists.
+pub const CODE_WAITS: &str = "KEDGE_TEST_CODE_WAITS";
 
 static IS_SIGNED_IN: AtomicBool = AtomicBool::new(false);
 
@@ -163,6 +169,9 @@ impl Account for FakeAccount {
         let _busy = Busy::start(&self.is_busy)?;
         let address = "https://example.com/device".into();
         user.show(address, "ABCD-1234".into()).await;
+        while env::var_os(CODE_WAITS).is_some_and(|file| Path::new(&file).exists()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
         if env::var_os(NO_KEYRING).is_some() && !user.allow_plain_text().await {
             return Err("There's no safe place for the token.".into());
@@ -171,9 +180,8 @@ impl Account for FakeAccount {
         Ok(Self::own())
     }
 
-    async fn sign_out(&self) -> Result<(), String> {
+    async fn sign_out(&self) -> Result<bool, String> {
         let _busy = Busy::start(&self.is_busy)?;
-        IS_SIGNED_IN.store(false, Ordering::Relaxed);
-        Ok(())
+        Ok(IS_SIGNED_IN.swap(false, Ordering::Relaxed))
     }
 }

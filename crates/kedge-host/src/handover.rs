@@ -21,7 +21,7 @@ use std::{
 
 use kedge_core::{
     agent::{Delivery, Failure, FailureKind, Prompt, TurnEnd},
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Author, Part, UserMessage},
 };
 use kedge_link::versions::{
@@ -73,6 +73,9 @@ pub struct Wish {
     /// The session whose agent wants it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
+    /// The right of the device that wants it, if it's another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<GrantId>,
     /// The user had a window, so the new version has to show one, too.
     #[serde(default)]
     pub had_window: bool,
@@ -248,6 +251,7 @@ impl Handover {
             },
             delivery: Delivery::Note,
             model: None,
+            by: None,
             extra: Value::Null,
         });
         notes.collect()
@@ -365,8 +369,13 @@ impl Handover {
 
     // What agents and users want.
 
-    /// Blocks until it's saved.
-    pub fn want(&self, host: &Host, params: &ChangeVersion) -> Result<ChangeWanted, Fault> {
+    /// `by` is the right of the device that wants it, if it's another one. Blocks until it's saved.
+    pub fn want(
+        &self,
+        host: &Host,
+        params: &ChangeVersion,
+        by: Option<GrantId>,
+    ) -> Result<ChangeWanted, Fault> {
         let Some(link) = &self.link else {
             return Err(Fault::invalid(
                 "Nobody looks after this host, so it can't change to another version by itself. End \
@@ -406,6 +415,7 @@ impl Handover {
             memory.wishes.push(Wish {
                 request: request.clone(),
                 session,
+                by,
                 had_window,
                 failed_turn: None,
                 end: None,
@@ -418,6 +428,11 @@ impl Handover {
             .map_err(|error| Fault::internal(format!("The change couldn't be saved: {error}.")))?;
         if overtaken_by.is_some() {
             return Ok(ChangeWanted { overtaken_by });
+        }
+        // Whoever takes the right away finds the wish if that comes later.
+        if let Err(fault) = host.devices.check(by) {
+            link.call_off(request.id);
+            return Err(fault);
         }
         tracing::info!(
             version = request.to.name,
@@ -451,6 +466,28 @@ impl Handover {
         }
         self.news.notify_waiters();
         Ok(())
+    }
+
+    /// Calls off what a device wants that may not do that any more. Returns the name of the version.
+    pub fn take_back(&self, host: &Host, grant: GrantId) -> Option<String> {
+        self.call_off(host, |wish| wish.by == Some(grant))
+    }
+
+    /// The same for what the agent of this session has brought in for it.
+    pub fn take_back_from(&self, host: &Host, session: SessionId) -> Option<String> {
+        self.call_off(host, |wish| wish.session == Some(session))
+    }
+
+    fn call_off(&self, host: &Host, is_it: impl Fn(&Wish) -> bool) -> Option<String> {
+        let link = self.link.as_ref()?;
+        let wishes = host.remembered.get().wishes.into_iter();
+        let lost = wishes.filter(|wish| is_it(wish) && self.is_open(wish));
+        let called_off = lost.map(|wish| {
+            tracing::info!(version = wish.request.to.name, "a lost device wants this");
+            link.call_off(wish.request.id);
+            wish.request.to.name
+        });
+        called_off.last()
     }
 
     /// The user wants this host to end, and no other one to start.
@@ -580,7 +617,11 @@ pub fn go_on(host: &Host) {
     let Some(link) = &handover.link else { return };
     let wishes = host.remembered.get().wishes.into_iter();
     for wish in wishes.filter(|wish| handover.is_open(wish)) {
-        link.want(wish.request);
+        match host.devices.check(wish.by) {
+            Ok(()) => link.want(wish.request),
+            // The last host has ended before it could say so.
+            Err(_) => link.call_off(wish.request.id),
+        }
     }
     handover.show(host, None);
 }

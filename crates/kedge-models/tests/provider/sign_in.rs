@@ -413,7 +413,7 @@ async fn the_others_go_on_while_somebody_signs_in() {
         assert_eq!(copilot.account().await.unwrap().login, "octo-user");
         for refused in [
             copilot.sign_in(&mut User::default()).await.map(drop),
-            copilot.sign_out().await,
+            copilot.sign_out().await.map(drop),
         ] {
             let reason = refused.unwrap_err();
             assert_eq!(reason.message, "Somebody is already signing in or out.");
@@ -429,6 +429,27 @@ async fn the_others_go_on_while_somebody_signs_in() {
     assert_eq!(computer.kept(), ["home-new"]);
     copilot.sign_out().await.unwrap();
     assert!(computer.kept().is_empty());
+}
+
+/// The others may be waiting for the runtime itself, which is a large download.
+#[tokio::test]
+async fn nobody_waits_if_there_is_nothing_to_sign_out() {
+    let computer = Computer::new(Scenario {
+        hangs_at: Some("auth.getStatus".into()),
+        ..signed_in()
+    });
+    let copilot = computer.copilot();
+    let sign_out = async {
+        while computer.calls("auth.getStatus").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!copilot.sign_out().await.unwrap());
+    };
+    tokio::select! {
+        end = copilot.models() => panic!("{end:?}"),
+        end = timeout(Duration::from_secs(120), sign_out) => end.expect("it waits for the others"),
+    }
+    assert_eq!(computer.starts().len(), 1);
 }
 
 const FOLDER: &str = "KEDGE_TEST_FOLDER";

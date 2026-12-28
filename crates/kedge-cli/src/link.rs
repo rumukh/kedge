@@ -19,7 +19,7 @@ use ahp_types::{
 use kedge_link::{
     client::{Client, Event, Failure, HostProgram, NOT_WELCOME, Options, Patience, Target},
     devices::{DEVICES, DevicesState},
-    extension::{Dispatched, HOST, HostState, STOP_HOST, StopHost, Welcome},
+    extension::{self, Dispatched, HOST, HostState, ListExtra, STOP_HOST, StopHost, Welcome},
     extensions::{Confirmation, confirmation},
     files,
     mirror::Mirror,
@@ -30,7 +30,7 @@ use kedge_link::{
     },
 };
 use kedge_supervisor::{run::own_folder, start::host_program};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     sync::mpsc::UnboundedReceiver,
@@ -47,12 +47,21 @@ pub const IMPORTING: &str = "Importing this session from Copilot.";
 
 const DELETED: &str = "The session was deleted.";
 
+pub const LOOKING: &str = "Kedge is still looking for sessions of Copilot.";
+
+/// After a list.
+pub const NOT_ALL: &str = "That's not all. Kedge is still looking for sessions of Copilot.";
+
 /// If the host can't open a session for this long, a script gives up.
 const LONGEST_TROUBLE: Duration = Duration::from_secs(30);
 
 /// The same if another device can't be reached any more. The agent there goes on, and most networks
 /// come back.
 const LONGEST_OUTAGE: Duration = Duration::from_secs(300);
+
+/// How long to wait until the host has found all sessions. It usually takes less than a second, but
+/// that depends on the disk.
+const LONGEST_LOOK: Duration = Duration::from_secs(30);
 
 /// Why something didn't work, for the user.
 pub type Result<T> = std::result::Result<T, String>;
@@ -89,6 +98,13 @@ struct Loading {
     chat: String,
     uri: String,
     answer: JoinHandle<std::result::Result<Value, Failure>>,
+}
+
+/// All sessions that the host knows, the latest first.
+pub struct Sessions {
+    pub items: Vec<SessionSummary>,
+    /// There may be more, because the host is still looking for those of Copilot.
+    pub is_looking: bool,
 }
 
 /// A session and one of its chats, usually the one with its agent.
@@ -764,10 +780,33 @@ impl Link {
         agent.map_or(&[], |agent| &agent.models)
     }
 
-    pub async fn list(&mut self) -> Result<Vec<SessionSummary>> {
+    pub async fn list(&mut self) -> Result<Sessions> {
         let params = json!({ "channel": ROOT_RESOURCE_URI });
-        let list: ListSessionsResult = self.request("listSessions", params).await?;
-        Ok(list.items)
+        let answer: Value = self.request("listSessions", params).await?;
+        let extra: Option<ListExtra> = extension::from_meta(answer["_meta"].as_object());
+        let list = ListSessionsResult::deserialize(answer);
+        Ok(Sessions {
+            items: list.map_err(|error| error.to_string())?.items,
+            is_looking: extra.unwrap_or_default().is_looking,
+        })
+    }
+
+    /// The same, but waits until the host has found all of them. If that takes too long, some are
+    /// still missing.
+    pub async fn complete_list(&mut self) -> Result<Sessions> {
+        const PAUSE: Duration = Duration::from_millis(300);
+        let start = Instant::now();
+        let mut has_said = false;
+        loop {
+            let sessions = self.list().await?;
+            if !sessions.is_looking || start.elapsed() > LONGEST_LOOK {
+                return Ok(sessions);
+            }
+            if !mem::replace(&mut has_said, true) {
+                screen::note(LOOKING);
+            }
+            sleep(PAUSE).await;
+        }
     }
 }
 

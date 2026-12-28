@@ -36,7 +36,7 @@ use kedge_core::{
         Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal,
         Status, Taken, TurnEnd,
     },
-    id::{ExecutionId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, RequestId, SessionId},
     message::{self, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
@@ -45,6 +45,7 @@ use kedge_core::{
 use kedge_extensions::{self as extensions, News};
 use kedge_import::Source;
 use kedge_link::{
+    devices::TakenBackIn,
     extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra},
     files,
 };
@@ -114,6 +115,8 @@ pub struct Open {
     pub echo: Option<Asked>,
     /// The same for a wish to stop, which takes longer.
     pub stopping: Option<Asked>,
+    /// With which right that client does this, if it's on another device.
+    pub by: Option<GrantId>,
     /// What clients want and the agent has taken, although it isn't saved yet.
     late: Vec<Late>,
     unsaved: Option<Unsaved>,
@@ -257,6 +260,7 @@ impl Open {
             import_problem: None,
             echo: None,
             stopping: None,
+            by: None,
             late: Vec::new(),
             unsaved: None,
             clients: HashMap::new(),
@@ -301,7 +305,7 @@ impl Open {
         self.agent
             .consults(self.host.extensions.all.may_have_news());
         self.agent.keeps_cache(self.keeps_cache());
-        let output = self.agent.handle(now(), input);
+        let output = self.agent.handle_for(self.by, now(), input);
         let took = start.elapsed();
         if took > SLOW_STEP {
             tracing::warn!(session = %self.id, ?took, "a step took long, maybe because of the disk");
@@ -378,6 +382,51 @@ impl Open {
         if self.unsaved.is_some() {
             self.stop_work();
         }
+    }
+
+    /// Ends everything that was set going with a right that's gone by now. Returns what that was.
+    pub fn take_back(&mut self) -> Vec<(GrantId, TakenBackIn)> {
+        let agent = self.agent.agent();
+        let devices = &self.host.devices;
+        let mut grants = agent.grants();
+        grants.retain(|grant| devices.check(Some(*grant)).is_err());
+        if grants.is_empty() {
+            return Vec::new();
+        }
+        let under_way: Vec<_> = grants.iter().map(|it| agent.under_way(*it)).collect();
+        let stops = under_way.iter().any(|it| it.turn.is_some());
+        // Its agent may just have built another version of Kedge. With that, whoever wanted it would
+        // stay for good.
+        let change = match stops {
+            true => self.host.handover.take_back_from(&self.host, self.id),
+            false => None,
+        };
+        let count = |list: usize| u32::try_from(list).unwrap_or(u32::MAX);
+        let lost = grants.iter().zip(&under_way).map(|(grant, it)| {
+            let lost = TakenBackIn {
+                session: self.session_uri.clone(),
+                title: self.summary.title.clone(),
+                turn: it.turn.is_some(),
+                prompts: count(it.prompts.len()),
+                approvals: count(it.calls.len()),
+                change: it.turn.and(change.clone()),
+            };
+            (*grant, lost)
+        });
+        let lost: Vec<_> = lost.collect();
+        tracing::info!(session = %self.id, ?under_way, "a device may not do this any more");
+        let input = Input::TakeBack(grants);
+        match stops {
+            true => self.interrupt(input),
+            false => self.report(input),
+        }
+        if self.unsaved.is_some() {
+            // This doesn't wait for the disk either.
+            let calls = under_way.iter().flat_map(|it| &it.calls);
+            let runs = calls.filter_map(|call| self.runs.get(call));
+            runs.for_each(|run| run.cancel.cancel());
+        }
+        lost
     }
 
     /// Also stops what the agent wanted to start before it can be saved.
@@ -989,6 +1038,7 @@ impl Open {
                     delivery: prompts::delivery(asked.kind),
                     model,
                     extra: extra.clone(),
+                    by: None,
                 };
                 events.insert(index, Event::PromptWaiting(waiting));
             }
@@ -1250,8 +1300,11 @@ impl Open {
         {
             Ok(spent) => {
                 self.gauges.cost = spent.map(|spent| show::cost(spent.all));
-                let kept = spent.and_then(|spent| spent.kept);
-                self.gauges.cost_of_keeping = kept.map(show::cost);
+                let kept = spent.and_then(|spent| spent.kept).map(show::cost);
+                if self.gauges.cost_of_keeping != kept {
+                    self.host.extensions.costs_grow(self.id);
+                }
+                self.gauges.cost_of_keeping = kept;
             }
             Err(error) => {
                 tracing::warn!(session = %self.id, %error, "couldn't find out what a session costs");

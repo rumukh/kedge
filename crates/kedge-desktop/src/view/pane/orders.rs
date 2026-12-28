@@ -1,7 +1,5 @@
 //! Commands of extensions, which the user writes into the prompt, such as `/todo.add Buy tea`.
 
-use std::path::Path;
-
 use gpui_kit::{App, AppContext, Context, Entity};
 use kedge_core::id::PromptId;
 use kedge_editor::{Outgoing, Part, Prompt};
@@ -16,34 +14,37 @@ use kedge_transcript::{
 };
 
 use super::{Event, Pane};
-use crate::host::Skill;
+use crate::{folder::Folder, host::Skill};
 
 /// The prompt went back into the editor.
 pub(super) struct GivenBack;
 
 impl Pane {
-    /// Commands come and go with their extensions, and so does what they draw.
-    pub fn extend(&mut self, extensions: Entity<Extensions>, cx: &mut Context<Self>) {
-        let changes = cx.observe(&extensions, |this, _, cx| {
-            this.tell_skills(cx);
-            this.tell_painters(cx);
-        });
-        self._subscriptions.push(changes);
-        self.extensions = Some(extensions);
+    /// Takes the extensions of its host. Commands come and go with them, and so does what they draw.
+    pub fn extend(&mut self, extensions: &Entity<Extensions>, cx: &mut Context<Self>) {
+        let known = self.extending.as_ref().map(|(known, _)| known);
+        if known == Some(extensions) {
+            return;
+        }
+        let changes = cx.observe(extensions, |this, _, cx| this.extensions_changed(cx));
+        self.extending = Some((extensions.clone(), changes));
+        self.extensions_changed(cx);
+    }
+
+    pub(super) fn extensions_changed(&mut self, cx: &mut Context<Self>) {
         self.tell_skills(cx);
         self.tell_painters(cx);
     }
 
-    /// The extensions that work with this session. They run in its host, and this app only knows
-    /// those of the one on this device.
+    /// Those that work with this session. For somebody who only watches, that's none, because their
+    /// code would have to run.
     fn extensions<'a>(&self, cx: &'a App) -> Option<&'a Extensions> {
-        let extensions = self.extensions.as_ref();
-        let extensions = extensions.filter(|_| self.key.host.is_here());
-        Some(extensions?.read(cx))
+        let (extensions, _) = self.extending.as_ref()?;
+        self.host(cx).can_change().then(|| extensions.read(cx))
     }
 
     pub(super) fn tell_painters(&self, cx: &mut Context<Self>) {
-        let (Some(transcript), Some(all)) = (&self.transcript, &self.extensions) else {
+        let (Some(transcript), Some((all, _))) = (&self.transcript, &self.extending) else {
             return;
         };
         // What tools have for the user is there anyway, unless the user wants nothing of extensions.
@@ -78,13 +79,9 @@ impl Pane {
     /// Runs a command that the user has chosen somewhere else. A new session has to come into being
     /// first, as with a prompt.
     pub fn run(&mut self, extension: &str, command: &str, cx: &mut Context<Self>) {
-        if !self.key.host.is_here() {
-            let problem = "So far, commands of extensions only work in sessions on this computer.";
-            self.problem = Some(problem.into());
-            return cx.notify();
-        }
         let start = self.start.as_ref();
-        if let Some(obstacle) = start.and_then(|start| start.read(cx).obstacle(cx)) {
+        let obstacle = start.and_then(|start| start.read(cx).obstacle(cx));
+        if let Some(obstacle) = obstacle.or_else(|| self.host(cx).only_watched()) {
             self.problem = Some(obstacle.into());
             return cx.notify();
         }
@@ -144,6 +141,11 @@ impl Pane {
         if outgoing.prompt.images().next().is_some() {
             return give_back(self, "Extensions can't take images.", cx);
         }
+        let is_only_here = |part: &Part| matches!(part, Part::File(file) if file.is_here);
+        if outgoing.prompt.parts.iter().any(is_only_here) {
+            let reason = "Extensions on another device can't take files of this one.";
+            return give_back(self, reason, cx);
+        }
         self.orders.push(id);
         Ok(Some(order))
     }
@@ -154,9 +156,7 @@ impl Pane {
         if replaces.is_some_and(|name| !self.outbox.is_only_here(name)) {
             return None;
         }
-        let folder = self.folder(cx);
-        let folder = folder.as_ref().and_then(|it| it.here(&self.key.host));
-        let text = text(&outgoing.prompt, folder);
+        let text = text(&outgoing.prompt, self.folder(cx).as_ref());
         let text = text.strip_prefix('/')?;
         let (name, text) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let (extension, name) = name.split_once('.')?;
@@ -185,20 +185,53 @@ impl Pane {
 
 /// The prompt as an extension gets it. Files are paths, from the folder of the session if they're
 /// in there.
-fn text(prompt: &Prompt, folder: Option<&Path>) -> String {
+fn text(prompt: &Prompt, folder: Option<&Folder>) -> String {
+    let start = folder.map(|folder| folder.join(""));
+    let path = |path: &str| {
+        let inside = start.as_ref().and_then(|start| path.strip_prefix(start));
+        inside.map(|inside| match path.starts_with('/') {
+            true => inside.to_owned(),
+            false => inside.replace('\\', "/"),
+        })
+    };
     let parts = prompt.parts.iter().map(|part| match part {
         Part::Text(text) => text.clone(),
         Part::Pasted(text) => text.to_string(),
         Part::Session(session) => session.title.clone(),
-        Part::File(file) => {
-            let path = Path::new(&file.path);
-            let inside = folder.and_then(|folder| path.strip_prefix(folder).ok());
-            match inside {
-                Some(inside) => inside.to_string_lossy().replace('\\', "/"),
-                None => file.path.clone(),
-            }
-        }
+        Part::File(file) => path(&file.path).unwrap_or_else(|| file.path.clone()),
         Part::Image(_) => String::new(),
     });
     parts.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use kedge_editor::File;
+
+    use super::*;
+
+    #[test]
+    fn extensions_get_paths_from_the_folder_of_the_session() {
+        let text = |path: &str, folder: &str| {
+            let file = File {
+                path: path.into(),
+                label: "a file".into(),
+                is_here: false,
+            };
+            let parts = vec![Part::Text("/todo.add ".into()), Part::File(file)];
+            text(&Prompt { parts }, Some(&Folder::new(folder)))
+        };
+        assert_eq!(
+            text(r"C:\project\src\a.rs", r"C:\project"),
+            "/todo.add src/a.rs"
+        );
+        assert_eq!(
+            text("/home/project/a\\b.rs", "/home/project"),
+            "/todo.add a\\b.rs"
+        );
+        assert_eq!(
+            text("/home/projects/a.rs", "/home/project"),
+            "/todo.add /home/projects/a.rs"
+        );
+    }
 }

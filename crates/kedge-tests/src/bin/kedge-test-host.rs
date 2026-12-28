@@ -13,7 +13,8 @@ use kedge_instructions::UserFolders;
 use kedge_link::place::Place;
 use kedge_supervisor::run::own_folder;
 use kedge_tests::{
-    COPILOT, FakeAccount, Flavour, LINGER, PATIENCE, hosts, script::ScriptedModel, tools,
+    COPILOT, FakeAccount, Flavour, KEEP_CONTENT, LINGER, PATIENCE, hosts, script::ScriptedModel,
+    tools,
 };
 use kedge_tools::Tools;
 
@@ -86,6 +87,7 @@ fn main() -> ExitCode {
             }),
             linger: duration(LINGER).unwrap_or(kedge_host::LINGER),
             patience: duration(PATIENCE).unwrap_or(kedge_host::PATIENCE),
+            keep_content: duration(KEEP_CONTENT).unwrap_or(kedge_host::KEEP_CONTENT),
         })
     })
 }

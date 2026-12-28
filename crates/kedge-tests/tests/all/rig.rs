@@ -7,7 +7,7 @@ use std::{
     fs,
     future::Future,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -381,8 +381,10 @@ impl Rig {
 
     /// Waits until the host has ended by itself. Returns its exit code.
     pub fn wait_for_end(&self) -> Option<i32> {
-        let mut host = self.host().take().expect("a host");
-        host.wait().unwrap().code()
+        let mut host = self.host();
+        let status = end_of(host.as_mut().expect("a host"));
+        *host = None;
+        status.code()
     }
 
     /// The folder in which the agents work.
@@ -425,10 +427,13 @@ impl Rig {
 
     /// What the model was asked.
     pub fn requests(&self) -> Vec<Request> {
-        let log = fs::read_to_string(self.place.folder.join("requests.jsonl"));
-        let log = log.unwrap_or_default();
-        let lines = log.lines().map(|line| serde_json::from_str(line).unwrap());
-        lines.collect()
+        let log = fs::read(self.place.folder.join("requests.jsonl")).unwrap_or_default();
+        // The host may be in the middle of the last one.
+        let lines = log.split_inclusive(|byte| *byte == b'\n');
+        let whole = lines.filter(|line| line.ends_with(b"\n"));
+        whole
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect()
     }
 
     /// The file in which this session is saved.
@@ -828,6 +833,16 @@ pub fn wait_until(what: &str, mut look: impl FnMut() -> bool) {
         assert!(start.elapsed() < PATIENCE, "waited too long for {what}");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Waits until a process has ended by itself.
+pub fn end_of(process: &mut Child) -> ExitStatus {
+    let mut status = None;
+    wait_until("the end of a process", || {
+        status = process.try_wait().unwrap();
+        status.is_some()
+    });
+    status.unwrap()
 }
 
 /// Sits between clients and the host. It can cut their connections, or let nothing through any
