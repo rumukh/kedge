@@ -1206,9 +1206,15 @@ impl Open {
             import.problem = problem.or(import.problem);
             import
         });
+        let model = self.current_model();
+        // If the server has forgotten the conversation, another level costs nothing on top.
+        let is_cached = self.agent.agent().is_cached(now());
+        let context = self.gauges.context.filter(|_| is_cached);
+        let known = &self.host.remembered;
+        let of_new_level = context.and_then(|it| known.cost_of_new_effort(&model.model, it.used));
         extension::to_meta(&SessionExtra {
             trusted: Some(self.is_trusted()),
-            model: Some(models::selection(&self.current_model())),
+            model: Some(models::selection(&model)),
             damaged: None,
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
@@ -1216,6 +1222,7 @@ impl Open {
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
+            cost_of_new_level: of_new_level.map(show::cost),
         })
     }
 

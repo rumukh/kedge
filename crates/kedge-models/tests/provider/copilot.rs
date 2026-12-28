@@ -146,6 +146,7 @@ async fn models_that_cannot_be_called_are_left_out() {
             cache_minutes: Some(60),
             cache_minutes_from_start: None,
             cache_renews: true,
+            new_effort_price: None,
         }
     );
     // Haiku 4.5 has no price for an hour, and nobody knows it for Gemini.

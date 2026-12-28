@@ -15,7 +15,7 @@ use gpui_kit::{
 use kedge_link::{client::NOT_WELCOME, extension::SignIn};
 use kedge_panels::Extensions;
 
-use super::{commands, icon::Icon, look::Look as _};
+use super::{commands, files::open_address, icon::Icon, look::Look as _};
 use crate::{
     host::{Host, PATIENCE},
     link::Connection,
@@ -215,6 +215,9 @@ impl Notice {
             .px(cx.space(1.1))
             .py(cx.space(0.65))
             .flex()
+            // In a narrow window, the buttons go below the text.
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap(cx.space(0.8))
             .border_b_1()
@@ -225,7 +228,7 @@ impl Notice {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(cx.space(14.0))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
@@ -291,7 +294,7 @@ impl Notice {
                         .primary()
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                            cx.open_url(&address);
+                            open_address(&address, cx);
                         }),
                 ]
             }

@@ -13,6 +13,7 @@ use kedge_link::client::Failure;
 use super::{
     commands,
     devices::DevicesPage,
+    files::show_in_folder,
     hosts::{Changed, Hosts},
     list::{List, Unsent, Wanted},
     look::apply,
@@ -989,7 +990,7 @@ impl Frame {
         };
         let folder = pane.folder(cx);
         if let Some(path) = folder.as_ref().and_then(|it| it.here(&pane.key.host)) {
-            cx.reveal_path(path);
+            show_in_folder(path, cx);
         }
     }
 

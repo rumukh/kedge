@@ -10,9 +10,12 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Hsla, Pixels, SharedString, WindowAppearance,
-    component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode, input::CursorBlink},
-    px,
+    AnyView, App, Hsla, ParentElement as _, Pixels, SharedString, Styled as _, Window,
+    WindowAppearance,
+    component::{
+        ActiveTheme as _, Theme, ThemeConfig, ThemeMode, input::CursorBlink, tooltip::Tooltip,
+    },
+    div, px,
 };
 use serde_json::json;
 
@@ -326,6 +329,23 @@ fn code(
         "text.code.span": color(string),
     });
     serde_json::from_value(code).unwrap_or_default()
+}
+
+/// For `flex_shrink`: what gets shorter before anything else in the line does.
+pub const FIRST: f32 = 1_000.0;
+
+/// For [`tooltip`](gpui_kit::StatefulInteractiveElement::tooltip): what's shown when the mouse rests
+/// on something. If it's long, it takes several lines.
+pub fn explain(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |window, cx| {
+        let text = text.clone();
+        let words = move |_: &mut Window, cx: &mut App| {
+            let widest = cx.space(28.0);
+            div().max_w(widest).child(text.clone())
+        };
+        Tooltip::element(words).build(window, cx)
+    }
 }
 
 /// Sizes and colours that only the window itself needs.

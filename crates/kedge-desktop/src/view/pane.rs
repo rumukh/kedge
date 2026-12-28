@@ -17,10 +17,10 @@ use ahp_types::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, HitboxBehavior, InteractiveElement as _,
-    IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas,
+    IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Task, Window, canvas,
     component::{Sizable as _, button::Button},
-    div, relative,
+    div,
 };
 use kedge_core::id::PromptId;
 use kedge_editor::{Draft, Editor};
@@ -71,7 +71,7 @@ const SAVE_AFTER: Duration = Duration::from_millis(300);
 
 /// Lines of text get hard to read if they're longer, as a multiple of the font's size. It's the
 /// same in the transcript.
-const WIDEST: f32 = 54.0;
+pub const WIDEST: f32 = 54.0;
 
 pub enum Event {
     /// The list may have to show it in another way.
@@ -1125,25 +1125,7 @@ impl Pane {
 
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(start) = &self.start {
-            let start = div()
-                .flex_none()
-                .w_full()
-                .max_w(cx.space(WIDEST))
-                .child(start.clone());
-            // It gets longer and shorter while the user types, so it isn't in the middle.
-            let above = div().flex_none().h(relative(0.14));
-            return div()
-                .id("start")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .items_center()
-                .px(cx.space(1.5))
-                .pb(cx.space(1.0))
-                .child(above)
-                .child(start)
-                .into_any_element();
+            return start.clone().into_any_element();
         }
         match &self.transcript {
             Some(transcript) if self.trouble.is_none() => transcript.clone().into_any_element(),

@@ -311,6 +311,13 @@ impl Agent {
         context::context_use(&self.state, &self.setup)
     }
 
+    /// Whether the chosen model has replied with the chosen effort, and its server should still have
+    /// the conversation in its cache. If not, the next request costs the full price anyway, except
+    /// with models that don't mind another effort.
+    pub fn is_cached(&self, now: Timestamp) -> bool {
+        context::is_cached(&self.state, now)
+    }
+
     /// Everything that follows from the records, so that tests can compare two agents.
     #[doc(hidden)]
     pub fn saved_state(&self) -> Value {

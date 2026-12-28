@@ -7,6 +7,7 @@ use gpui_kit::{
     FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     UniformListScrollHandle, Window,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _,
         input::{Input, InputEvent, InputState},
@@ -194,6 +195,7 @@ impl Choices {
             ..
         } = self.all[choice].clone();
         line.id(("choice", choice))
+            .test_support()
             .rounded(theme.radius)
             .text_size(cx.small())
             .map(|row| match index == self.selected {

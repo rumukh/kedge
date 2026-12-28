@@ -150,3 +150,28 @@ fn a_request_counts_although_it_has_failed() {
     assert_eq!(whom(&sent), entries([(0, "a low"), (1, "a high")]));
     assert_eq!(sent.history.len(), 1);
 }
+
+/// If it doesn't, the next request reads everything anyway, whatever else changes.
+#[test]
+fn a_server_has_what_it_has_answered_until_it_forgets_it() {
+    let mut rig = Rig::new();
+    let has = |rig: &Rig| rig.agent.is_cached(rig.now);
+    rig.send(choose("a", "low")).unwrap();
+    ask(&mut rig, 1, "Find the bug.");
+    let (request, _) = rig.ask();
+    assert!(!has(&rig), "it may still fail");
+    rig.answer(request, vec![text("Found.")], StopReason::EndTurn);
+    assert!(has(&rig));
+    for (model, effort) in [("a", "high"), ("b", "low")] {
+        rig.send(choose(model, effort)).unwrap();
+        assert!(!has(&rig), "{model} {effort}");
+    }
+    rig.send(choose("a", "low")).unwrap();
+    rig.crash();
+    assert!(has(&rig));
+
+    rig.wait(Duration::from_secs(59 * 60));
+    assert!(has(&rig));
+    rig.wait(Duration::from_secs(60));
+    assert!(!has(&rig));
+}

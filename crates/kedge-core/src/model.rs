@@ -7,7 +7,7 @@ use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    message::{AssistantMessage, Message},
+    message::{AssistantMessage, Cost, Message},
     tool::ToolSpec,
 };
 
@@ -89,6 +89,24 @@ pub struct ModelInfo {
     /// Whether it pays off to send the last request once more before that, because then the server
     /// keeps the conversation for as long again.
     pub cache_renews: bool,
+    /// How much more each token of a conversation costs in the first request with another effort,
+    /// because the server then finds nothing in its cache. `None` if it still does, or if nobody
+    /// knows the price.
+    pub new_effort_price: Option<Cost>,
+}
+
+impl ModelInfo {
+    /// What it costs to change the effort in a conversation with this many tokens. See
+    /// [`new_effort_price`](Self::new_effort_price).
+    pub fn cost_of_new_effort(&self, tokens: u64) -> Option<Cost> {
+        let price = self.new_effort_price?;
+        let step = self.price_step.filter(|step| tokens > step.tokens);
+        let times = step.map_or(1.0, |step| step.input);
+        Some(Cost {
+            nanos: (tokens as f64 * price.nanos as f64 * times) as u64,
+            ..price
+        })
+    }
 }
 
 /// With more input than this, every token of a request costs more, not only those above it.

@@ -1,12 +1,40 @@
-//! Opening files, folders and pages outside of Kedge.
+//! Files, folders and pages in other programs. In [tests](IsTest), nothing in here does anything.
 
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
 };
 
-use gpui_kit::{App, AppContext as _};
+use gpui_kit::{App, AppContext as _, PathPromptOptions, Task};
 use kedge_transcript::link::Target;
+
+use super::IsTest;
+
+/// In the browser, or in another program for this kind of address.
+pub fn open_address(address: &str, cx: &App) {
+    if !cx.global::<IsTest>().0 {
+        cx.open_url(address);
+    }
+}
+
+/// In the Explorer, or what's in its place elsewhere.
+pub fn show_in_folder(path: &Path, cx: &App) {
+    if !cx.global::<IsTest>().0 {
+        cx.reveal_path(path);
+    }
+}
+
+/// Asks with the dialog of the system. Without an answer, it's none.
+pub fn choose(options: PathPromptOptions, cx: &mut App) -> Task<Vec<PathBuf>> {
+    if cx.global::<IsTest>().0 {
+        return Task::ready(Vec::new());
+    }
+    let paths = cx.prompt_for_paths(options);
+    cx.spawn(async move |_| {
+        let paths = paths.await.ok().and_then(Result::ok);
+        paths.flatten().unwrap_or_default()
+    })
+}
 
 /// Follows a link that the user has clicked. `folder` is where the agent works, on this computer.
 ///
@@ -19,7 +47,7 @@ pub fn open(
     cx: &mut App,
 ) {
     match target {
-        Target::Address(address) => cx.open_url(&address),
+        Target::Address(address) => open_address(&address, cx),
         Target::File { path, line } => {
             let path = PathBuf::from(path);
             let path = match folder {
@@ -34,8 +62,8 @@ pub fn open(
                 let (exists, is_for_editor, path) = find.await;
                 cx.update(|cx| match (exists, is_for_editor) {
                     (false, _) => missing(&path, cx),
-                    (true, true) => cx.open_url(&editor_link(&path, line)),
-                    (true, false) => cx.reveal_path(&path),
+                    (true, true) => open_address(&editor_link(&path, line), cx),
+                    (true, false) => show_in_folder(&path, cx),
                 })
             })
             .detach();

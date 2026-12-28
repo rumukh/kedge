@@ -27,7 +27,7 @@ use crate::{
         commands::{self, Quit, tip},
         icon::Icon,
         list,
-        look::Look as _,
+        look::{FIRST, Look as _},
         notice::Notice,
         rest,
     },
@@ -275,7 +275,9 @@ impl Frame {
                 )
                 .children(project.map(|project| {
                     div()
-                        .flex_none()
+                        .flex_shrink(FIRST)
+                        .min_w_0()
+                        .truncate()
                         .text_size(cx.small())
                         .text_color(cx.quiet())
                         .child(project)
