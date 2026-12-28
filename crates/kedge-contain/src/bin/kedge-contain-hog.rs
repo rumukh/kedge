@@ -5,10 +5,11 @@ use std::{
     hint::{black_box, spin_loop},
     io::{BufRead, Write, stdin, stdout},
     process::Command,
+    thread,
     time::{Duration, Instant},
 };
 
-use kedge_contain::{Contained, Limits, inside};
+use kedge_contain::{Contained, Limits, be_silent_if_ending, inside};
 
 const GIVE_UP_BYTES: usize = 2 << 30;
 const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
@@ -47,6 +48,20 @@ fn main() {
                 Ok(_) => "started a process",
                 Err(_) => "refused",
             });
+        }
+        "threads" => {
+            for _ in 0..8 {
+                thread::spawn(move || {
+                    while start.elapsed() < GIVE_UP_AFTER {
+                        if let Err(error) = thread::Builder::new().spawn(|| {}) {
+                            be_silent_if_ending();
+                            say(&error.to_string());
+                        }
+                    }
+                });
+            }
+            say("busy");
+            thread::sleep(GIVE_UP_AFTER);
         }
         "panic" => panic!("asked to"),
         "overflow" => println!("{}", overflow()),
