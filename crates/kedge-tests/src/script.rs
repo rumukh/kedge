@@ -50,6 +50,8 @@ pub struct Step {
     pub crash: bool,
     /// Say what the last tool has returned.
     pub repeat_result: bool,
+    /// How long the conversation is by the server's count. Zero means a thousand.
+    pub tokens: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +98,10 @@ pub const CRASH: &str = "crash-models";
 /// With this one, there's only the first model.
 pub const FEWER: &str = "fewer-models";
 
+/// With this one, the servers forget a conversation after three minutes. So whoever wants to keep it
+/// there has to ask again at once.
+pub const SHORT_CACHE: &str = "short-cache";
+
 const START: &str = "```script\n";
 const END: &str = "\n```";
 
@@ -120,6 +126,8 @@ pub struct Request {
     /// The first line of the prompt.
     pub title: String,
     pub step: usize,
+    /// How long the reply may be, in tokens.
+    pub most: Option<u32>,
 }
 
 pub fn micros_now() -> u64 {
@@ -166,6 +174,7 @@ impl ModelProvider for ScriptedModel {
             input: 2.0,
             output: 2.0,
         };
+        let forgets = self.log.with_file_name(SHORT_CACHE).exists();
         let model = |id: &str, name: &str, efforts: &[&str], price_step| ModelInfo {
             id: id.into(),
             name: name.into(),
@@ -175,6 +184,9 @@ impl ModelProvider for ScriptedModel {
             efforts: efforts.iter().map(ToString::to_string).collect(),
             accepts_images: true,
             price_step,
+            cache_minutes: Some(if forgets { 3 } else { 60 }),
+            cache_minutes_from_start: None,
+            cache_renews: true,
         };
         let mut models = vec![
             model(
@@ -200,6 +212,7 @@ impl ModelProvider for ScriptedModel {
             effort: request.effort.clone(),
             title: title.clone(),
             step,
+            most: request.max_output_tokens,
         });
         let log = OpenOptions::new().create(true).append(true).open(&self.log);
         let written = log.and_then(|mut log| log.write_all(format!("{line}\n").as_bytes()));
@@ -278,14 +291,18 @@ fn write(model: String, step: Step, number: u64, breaks_off: bool) -> ReplyStrea
             false => StopReason::ToolCalls,
         };
         parts.extend(calls.into_iter().map(AssistantPart::ToolCall));
+        let input = match step.tokens {
+            0 => 1_000,
+            tokens => tokens,
+        };
         end.push(Ok(ReplyEvent::Finished(Box::new(AssistantMessage {
             model,
             parts,
             native: None,
             stop,
             usage: Some(Usage {
-                input: 1_000,
-                cache_read: 900,
+                input,
+                cache_read: input - 100,
                 output: 10,
                 cost: Some(Cost {
                     nanos: 20_000_000,

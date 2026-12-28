@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use async_trait::async_trait;
 use kedge_core::{
@@ -9,7 +12,7 @@ use tokio::task::spawn_blocking;
 
 use crate::{
     access::{Access, Model},
-    api::{Images, Input, body, reader},
+    api::{Images, Input, Prepared, prepare, reader},
     error::error,
     http::{Failure, Http, Limits},
 };
@@ -20,6 +23,8 @@ pub struct Provider<A> {
     blobs: Arc<dyn Blobs>,
     http: Http,
     strict: bool,
+    /// Models that turned out to know less than expected, see [`Input::plain`].
+    plain: Mutex<HashSet<String>>,
 }
 
 impl<A: Access> Provider<A> {
@@ -38,6 +43,7 @@ impl<A: Access> Provider<A> {
             blobs,
             http: Http::new(limits)?,
             strict: false,
+            plain: Mutex::default(),
         })
     }
 
@@ -57,7 +63,34 @@ impl<A: Access> Provider<A> {
         model: &Arc<Model>,
         request: &Arc<ModelRequest>,
     ) -> Result<ReplyStream, Failure> {
-        let body = spawn_blocking({
+        let id = &model.info.id;
+        let plain = self.plain().contains(id);
+        let prepared = self.prepare(model, request, plain).await?;
+        let is_plain = prepared.plain;
+        let refused = match self.send(model, request, prepared).await {
+            Err(Failure::Format(reason)) if !is_plain => reason,
+            result => return result,
+        };
+        // Maybe this server doesn't know everything we have used. Then no conversation could ever
+        // go on. This isn't a second attempt at the same request, and one that's refused costs
+        // nothing.
+        let prepared = self.prepare(model, request, true).await?;
+        let reply = self.send(model, request, prepared).await?;
+        tracing::warn!(model = id, reason = %refused, "the model knows less than expected");
+        self.plain().insert(id.clone());
+        Ok(reply)
+    }
+    fn plain(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.plain.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn prepare(
+        &self,
+        model: &Arc<Model>,
+        request: &Arc<ModelRequest>,
+        plain: bool,
+    ) -> Result<Prepared, Failure> {
+        let prepared = spawn_blocking({
             let (model, request) = (model.clone(), request.clone());
             let (blobs, strict) = (self.blobs.clone(), self.strict);
             move || {
@@ -67,24 +100,31 @@ impl<A: Access> Provider<A> {
                         format!("Can't read an image of this conversation: {reason}"),
                     )
                 })?;
-                body(&Input {
+                prepare(&Input {
                     model: &model,
                     request: &request,
                     images: &images,
                     strict,
+                    plain,
                 })
             }
         });
-        let body = body
+        prepared
             .await
             .map_err(|_| error(ModelErrorKind::Rejected, "The request couldn't be built."))
             .flatten()
-            .map_err(Failure::Other)?;
+            .map_err(Failure::Other)
+    }
+
+    async fn send(
+        &self,
+        model: &Model,
+        request: &ModelRequest,
+        prepared: Prepared,
+    ) -> Result<ReplyStream, Failure> {
         let endpoint = &model.endpoint;
         let reader = reader(endpoint.api, request.model.clone(), self.strict);
-        self.http
-            .ask(endpoint, self.strict, body.into(), reader)
-            .await
+        self.http.ask(endpoint, prepared, reader).await
     }
 }
 
@@ -100,13 +140,14 @@ impl<A: Access> ModelProvider for Provider<A> {
         let request = Arc::new(request);
         match self.ask(&model, &request).await {
             Ok(stream) => return Ok(stream),
-            Err(Failure::Other(reason)) => return Err(reason),
+            Err(Failure::Format(reason) | Failure::Other(reason)) => return Err(reason),
             Err(Failure::Credential(_)) => {}
         }
         tracing::info!("the credential was refused, asking for a new one");
         let model = self.access.renew(&model).await?;
         self.ask(&model, &request).await.map_err(|failure| {
-            let (Failure::Credential(reason) | Failure::Other(reason)) = failure;
+            let (Failure::Credential(reason) | Failure::Format(reason) | Failure::Other(reason)) =
+                failure;
             reason
         })
     }

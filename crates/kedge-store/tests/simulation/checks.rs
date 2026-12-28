@@ -9,18 +9,22 @@ use std::{
 use kedge_core::{
     agent::{
         Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, MOST_REMINDERS,
-        Matter, Moment, NoteReason, Prompt, Record, Turn, TurnEnd, TurnHead, Work,
+        Matter, Moment, NoteReason, Prompt, Record, StretchReason, Turn, TurnEnd, TurnHead, Work,
     },
-    id::{ExecutionId, PromptId},
-    message::{AssistantPart, Message, Part, StopReason, Usage},
-    model::ModelRequest,
+    id::{ExecutionId, PromptId, RequestId},
+    message::{AssistantMessage, AssistantPart, Message, Part, StopReason, Usage},
+    model::{Asked, ModelRequest},
 };
 use serde_json::Value;
 
 use crate::{
     disk::text_of,
     fakes::{HALF_A_SUMMARY, flag, is_summary, words_of},
+    world::Time,
 };
+
+/// How long a server has a conversation in its cache.
+const HOUR: Time = 60 * 60_000;
 
 #[derive(Default)]
 pub struct Checks {
@@ -29,6 +33,14 @@ pub struct Checks {
     /// Questions that a client has answered with yes. Maybe the answer never arrived.
     pub approved_by_clients: HashSet<ExecutionId>,
     pub parallel_calls: usize,
+    /// `None` if the host doesn't know its models. Then nobody can say how large a request is.
+    pub after_break: Option<u64>,
+    /// Then the host can't know how long a break was.
+    pub clock_was_set: bool,
+    /// How long the servers of some models keep a conversation, from its first request on.
+    pub promises: HashMap<String, Time>,
+    /// The user's choice.
+    pub model: String,
 
     accepted: HashMap<PromptId, Prompt>,
     removed: HashSet<PromptId>,
@@ -44,7 +56,24 @@ pub struct Checks {
     running: HashMap<ExecutionId, bool>,
     tool_states: HashMap<String, Value>,
     stretches: usize,
+    /// When the current one has begun.
+    began: Time,
     last_request: Option<(usize, Vec<String>)>,
+    sent: HashMap<RequestId, Sent>,
+    /// Who was asked in this stretch, whatever has become of the request.
+    whom: Vec<Whom>,
+    /// Who has written the replies in this stretch, and where they are in the history.
+    replies: Vec<(usize, Whom)>,
+    /// What the last request has said about that.
+    last_asked: Vec<Asked>,
+    /// The last one with an answer. The server has it in its cache.
+    answered: Option<Sent>,
+    /// How often it came once more, only to stay there.
+    kept: usize,
+    /// That has failed or found nothing. It doesn't come again before the next answer.
+    has_failed: bool,
+    /// The user has reached a limit, so it never comes again.
+    is_refused: bool,
     /// What the next request has to contain.
     expected: Vec<String>,
     /// Others were asked about these.
@@ -74,6 +103,12 @@ pub struct Counts {
     /// had happened.
     pub told: usize,
     pub stretches: usize,
+    /// Conversations that got smaller because of a long break.
+    pub breaks: usize,
+    /// Requests that only kept a conversation in the cache.
+    pub kept: usize,
+    /// Requests in conversations where the model or the effort has changed.
+    pub changed: usize,
     pub failed_requests: usize,
     pub stopped: usize,
     pub failed_turns: usize,
@@ -86,6 +121,19 @@ pub struct Counts {
     pub advised: usize,
     pub reminded: usize,
 }
+
+#[derive(Clone)]
+struct Sent {
+    /// In the server's cache, its time starts over whenever it comes again.
+    at: Time,
+    stretch: usize,
+    whom: Whom,
+    asked: Vec<Asked>,
+    lines: Vec<String>,
+}
+
+/// A model and an effort.
+type Whom = (String, Option<String>);
 
 struct Planned {
     tool: String,
@@ -105,6 +153,9 @@ impl Counts {
         self.summaries += more.summaries;
         self.told += more.told;
         self.stretches += more.stretches;
+        self.breaks += more.breaks;
+        self.kept += more.kept;
+        self.changed += more.changed;
         self.failed_requests += more.failed_requests;
         self.stopped += more.stopped;
         self.failed_turns += more.failed_turns;
@@ -121,9 +172,9 @@ impl Counts {
 
 impl Checks {
     /// Everything that was saved since the last time.
-    pub fn saved(&mut self, entries: &[Entry]) {
+    pub fn saved(&mut self, entries: &[Entry], now: Time) {
         for entry in entries {
-            self.record(&entry.record);
+            self.record(&entry.record, now);
         }
         for prompt in &self.acknowledged {
             assert!(
@@ -133,7 +184,7 @@ impl Checks {
         }
     }
 
-    fn record(&mut self, record: &Record) {
+    fn record(&mut self, record: &Record, now: Time) {
         match record {
             Record::PromptAccepted(prompt) => {
                 assert!(
@@ -199,7 +250,16 @@ impl Checks {
             }
             Record::StretchStarted(stretch) => {
                 self.all_calls_have_ended();
+                if stretch.why == StretchReason::Break {
+                    let is_real = self.clock_was_set || self.is_after_break(&self.model, now);
+                    assert!(is_real, "there was no long break");
+                    self.counts.breaks += 1;
+                }
                 self.stretches += 1;
+                self.began = now;
+                self.whom.clear();
+                self.replies.clear();
+                self.last_asked.clear();
                 self.counts.stretches += 1;
                 self.counts.summaries += usize::from(stretch.summary.is_some());
                 if self.turn.is_none() {
@@ -212,7 +272,13 @@ impl Checks {
                 self.all_calls_have_ended();
                 self.asked += 1;
             }
-            Record::Replied { reply, calls, .. } => {
+            Record::Replied {
+                request,
+                reply,
+                calls,
+                ..
+            } => {
+                self.has_answered(*request, reply);
                 self.all_calls_have_ended();
                 self.is_ending = calls.is_empty();
                 self.refused = reply.stop == StopReason::Refusal;
@@ -278,11 +344,67 @@ impl Checks {
                     self.expected.push(text.chars().take(60).collect());
                 }
             }
-            Record::ModelChosen(_)
-            | Record::PromptsOrdered { .. }
-            | Record::StopWanted { .. }
-            | Record::CutShort { .. } => {}
+            Record::CutShort { request, reply, .. } => self.has_answered(*request, reply),
+            Record::Refreshed {
+                request,
+                usage,
+                failure,
+            } => {
+                self.kept += 1;
+                self.counts.kept += 1;
+                self.has_failed |= usage.is_none_or(|usage| usage.cache_read == 0);
+                self.is_refused |= *failure == Some(FailureKind::RateLimited);
+                if let (Some(answered), Some(_)) = (&mut self.answered, usage) {
+                    answered.at = answered.at.max(self.sent[request].at);
+                }
+            }
+            Record::ModelChosen(choice) => self.model.clone_from(&choice.model),
+            Record::Asked { .. } => assert!(self.turn.is_some()),
+            Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
         }
+    }
+
+    fn has_answered(&mut self, request: RequestId, reply: &AssistantMessage) {
+        self.answered = self.sent.get(&request).cloned();
+        (self.kept, self.has_failed) = (0, false);
+        // Only then it gets the reply back.
+        let says_something = reply.parts.iter().any(|part| match part {
+            AssistantPart::Text(text) => !text.trim().is_empty(),
+            AssistantPart::ToolCall(_) => true,
+            AssistantPart::Thinking(_) => false,
+        });
+        if let Some(last) = self.answered.as_ref().filter(|_| says_something) {
+            // Two of the lines aren't messages.
+            self.replies.push((last.lines.len() - 2, last.whom.clone()));
+        }
+    }
+
+    /// Whether the server of this model has forgotten everything.
+    fn is_after_break(&self, model: &str, now: Time) -> bool {
+        let Some(last) = &self.answered else {
+            return false;
+        };
+        let has_it =
+            last.stretch == self.stretches && self.replies.iter().any(|(_, whom)| whom.0 == model);
+        let promise = self.promises.get(model).filter(|_| has_it);
+        let is_promised = promise.is_some_and(|time| now - self.began < *time);
+        now - last.at >= HOUR && !is_promised
+    }
+
+    /// The last request comes once more, only to stay in the server's cache.
+    pub fn keeps(&mut self, id: RequestId, request: &ModelRequest, now: Time) {
+        assert_eq!(request.max_output_tokens, Some(1));
+        let last = self.answered.clone().expect("nobody has answered yet");
+        let is_same = last.stretch == self.stretches
+            && last.whom == whom_of(request)
+            && last.asked == request.asked
+            && last.lines == lines_of(request);
+        assert!(is_same, "the server doesn't know this one");
+        let is_late = !self.clock_was_set && self.is_after_break(&request.model, now);
+        assert!(!is_late, "the server has forgotten it");
+        assert!(self.kept < 4, "the user doesn't come back that soon");
+        assert!(!self.has_failed && !self.is_refused, "it didn't work");
+        self.sent.insert(id, Sent { at: now, ..last });
     }
 
     pub fn has_moved(&self, folder: &Path) -> bool {
@@ -309,19 +431,41 @@ impl Checks {
         assert!(open.is_none(), "{open:?} hasn't ended");
     }
 
-    pub fn request(&mut self, request: &ModelRequest) {
+    /// `tokens` is how large it is.
+    pub fn request(&mut self, id: RequestId, request: &ModelRequest, now: Time, tokens: u64) {
         assert!(self.turn.is_some(), "a request without a turn");
         self.all_calls_have_ended();
         accepted_by_server(request);
+        let lines = lines_of(request);
+        let sent = Sent {
+            at: now,
+            stretch: self.stretches,
+            whom: whom_of(request),
+            asked: request.asked.clone(),
+            lines: lines.clone(),
+        };
+        self.sent.insert(id, sent);
+        let is_expensive = !self.clock_was_set && self.is_after_break(&request.model, now);
         if is_summary(request) {
+            if request.history.len() > 1 {
+                assert!(!is_expensive, "everything again for a summary");
+                self.tells_whom(request);
+            } else {
+                assert_eq!(request.asked, [], "it knows nothing of this conversation");
+            }
             return;
         }
-        let mut lines = vec![
-            request.system.to_string(),
-            serde_json::to_string(&*request.tools).unwrap(),
-        ];
-        let history = request.history.iter();
-        lines.extend(history.map(|message| serde_json::to_string(message).unwrap()));
+        self.tells_whom(request);
+        assert!(request.asked.starts_with(&self.last_asked));
+        self.last_asked.clone_from(&request.asked);
+        if let (Some(answered), Some(after_break)) = (&self.answered, self.after_break)
+            && answered.stretch == self.stretches
+            && is_expensive
+        {
+            // The newest part is only an estimate.
+            let most = after_break * 3 / 2;
+            assert!(tokens <= most, "{tokens} tokens at the full price");
+        }
         if let Some((stretch, before)) = &self.last_request
             && *stretch == self.stretches
         {
@@ -345,6 +489,31 @@ impl Checks {
             );
         }
         self.last_request = Some((self.stretches, lines));
+    }
+
+    /// A provider finds out from this what the server has in its cache, and with which effort.
+    fn tells_whom(&mut self, request: &ModelRequest) {
+        self.whom.push(whom_of(request));
+        let asked = &request.asked;
+        let Some(last) = asked.last() else {
+            let is_same = |whom: &Whom| *whom == self.whom[0];
+            assert!(self.whom.iter().all(is_same), "nobody says so");
+            return;
+        };
+        // There may also be one that never went out, because the host has died just before.
+        self.counts.changed += 1;
+        let whom = |asked: &Asked| (asked.model.clone(), asked.effort.clone());
+        assert_eq!((asked[0].from, whom(last)), (0, whom_of(request)));
+        assert!(last.from <= request.history.len());
+        let mut pairs = asked.windows(2);
+        assert!(pairs.all(|it| it[0].from <= it[1].from && whom(&it[0]) != whom(&it[1])));
+        for (index, by) in &self.replies {
+            // A summary is written without the last reply.
+            if let Some(Message::Assistant(_)) = request.history.get(*index).map(|it| &**it) {
+                let before = asked.iter().rfind(|it| it.from <= *index);
+                assert_eq!(whom(before.unwrap()), *by, "reply {index} in {asked:?}");
+            }
+        }
     }
 
     pub fn consults(&mut self, moment: &Moment) {
@@ -421,6 +590,21 @@ impl Checks {
             assert!(self.calls[id].started);
         }
     }
+}
+
+fn whom_of(request: &ModelRequest) -> Whom {
+    (request.model.clone(), request.effort.clone())
+}
+
+/// What the server compares, one line after the other.
+fn lines_of(request: &ModelRequest) -> Vec<String> {
+    let mut lines = vec![
+        request.system.to_string(),
+        serde_json::to_string(&*request.tools).unwrap(),
+    ];
+    let history = request.history.iter();
+    lines.extend(history.map(|message| serde_json::to_string(message).unwrap()));
+    lines
 }
 
 /// Real servers answer 400 to anything else.

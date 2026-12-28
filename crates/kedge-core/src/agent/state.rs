@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::{
     context,
+    ids::time_of,
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
     record::{
@@ -23,11 +24,12 @@ use super::{
     turn::asked,
 };
 use crate::{
-    id::{ExecutionId, PromptId},
+    id::{ExecutionId, PromptId, RequestId},
     message::{
         AssistantMessage, AssistantPart, Message, StopReason, ToolCall, ToolResult, Usage,
         UserMessage,
     },
+    model::Asked,
     time::Timestamp,
     tool::ToolSpec,
 };
@@ -73,6 +75,32 @@ pub struct Carried {
     /// The last request to each [family](context::family) of models.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) counted: BTreeMap<String, Counted>,
+    /// When the last request was sent that a model has answered. From then on, its server had the
+    /// conversation in its cache. `None` if there was none yet, if a stretch has made it small since
+    /// then, or if an earlier version has saved this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) asked: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Keeping::is_new")]
+    pub(super) keeping: Keeping,
+}
+
+/// How often the conversation was [kept](super::keep) in the server's cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Keeping {
+    /// Since the last reply. It doesn't go on after one that has failed or found nothing, so that
+    /// counts like all of them.
+    #[serde(default)]
+    pub times: u32,
+    /// The server has refused it, for example because the user has reached a limit. So this session
+    /// doesn't try it again.
+    #[serde(default)]
+    pub is_over: bool,
+}
+
+impl Keeping {
+    fn is_new(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The size of a request in tokens: as its server has counted it, and as we have estimated it.
@@ -169,6 +197,14 @@ pub(super) struct State {
     /// What the model gets, apart from the system prompt and the tools.
     pub history: Vec<Arc<Message>>,
     pub measured: Option<Measured>,
+    /// Who was asked in this stretch, see [`ModelRequest::asked`]. There's also an entry if nothing
+    /// has changed, but not in stretches of earlier versions before their next request.
+    ///
+    /// [`ModelRequest::asked`]: crate::model::ModelRequest::asked
+    pub whom: Vec<Asked>,
+    /// How many messages of the history were in a request that `whom` knows about, or are the reply.
+    pub seen: usize,
+    pub answered: Option<Answered>,
     /// What a model has refused and still gets.
     pub refused: Option<Refused>,
     /// The calls of the last reply, until all of them have ended.
@@ -191,7 +227,11 @@ pub(super) struct Fresh {
 /// The fixed part of the current stretch.
 #[derive(Clone, Debug)]
 pub(super) struct Head {
+    /// When the model's memory began. That may have been in an earlier one, see
+    /// [`State::unseen_since`].
     pub since: Timestamp,
+    /// When this one has started.
+    pub began: Timestamp,
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     /// How many messages it started with.
@@ -216,6 +256,15 @@ pub(super) struct Measured {
     pub sent: usize,
     /// The same, including the reply.
     pub messages: usize,
+}
+
+/// The last request that a model has answered. Its server has all of it in its cache.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Answered {
+    /// How many messages of the history it had.
+    pub messages: usize,
+    /// How many entries of [`State::whom`] there were. The last one is this request.
+    pub asked: usize,
 }
 
 /// Some models go on refusing everything as long as they get something that they have refused.
@@ -280,6 +329,8 @@ impl Carried {
             reminders: 0,
             since: None,
             counted: BTreeMap::new(),
+            asked: None,
+            keeping: Keeping::default(),
         }
     }
 }
@@ -291,6 +342,9 @@ impl State {
             stretch: None,
             history: Vec::new(),
             measured: None,
+            whom: Vec::new(),
+            seen: 0,
+            answered: None,
             refused: None,
             calls: Vec::new(),
             fresh: Fresh::default(),
@@ -377,12 +431,36 @@ impl State {
             }
             Record::StretchStarted(stretch) => self.start_stretch(at, stretch),
 
-            Record::Replied { reply, calls, .. } => self.take_reply(reply, calls),
-            Record::CutShort { reply, .. } => {
+            Record::Asked { model, effort } => {
+                self.whom.push(Asked {
+                    from: if self.whom.is_empty() { 0 } else { self.seen },
+                    model: model.clone(),
+                    effort: effort.clone(),
+                });
+                self.seen = self.history.len();
+            }
+            Record::Replied {
+                request,
+                reply,
+                calls,
+                ..
+            } => {
+                self.take_answer(sent_at(*request, at));
+                self.take_reply(reply, calls);
+                self.seen = self.history.len();
+            }
+            Record::CutShort { request, reply, .. } => {
+                self.take_answer(sent_at(*request, at));
                 if has_content(reply) {
                     self.tell(Message::Assistant(reply.clone()));
                 }
+                self.seen = self.history.len();
             }
+            Record::Refreshed {
+                request,
+                usage,
+                failure,
+            } => self.take_refresh(sent_at(*request, at), usage.as_ref(), *failure),
             Record::RequestFailed {
                 failure,
                 retry_at,
@@ -560,6 +638,7 @@ impl State {
         };
         self.stretch = Some(Head {
             since: since.unwrap_or(at),
+            began: at,
             system: stretch.system.clone(),
             tools: stretch.tools.clone(),
             messages: stretch.history.len(),
@@ -571,12 +650,47 @@ impl State {
             },
         });
         self.history = stretch.history.clone();
+        self.whom.clear();
+        self.seen = 0;
+        self.answered = None;
         self.measured = None;
         self.refused = None;
         self.calls.clear();
         if let Some(usage) = &stretch.summary {
             self.carried.usage += *usage;
         }
+    }
+
+    /// A model has said something to the request that was sent at this time.
+    fn take_answer(&mut self, sent: Timestamp) {
+        self.carried.asked = Some(sent);
+        self.carried.keeping.times = 0;
+        self.answered = Some(Answered {
+            messages: self.history.len(),
+            asked: self.whom.len(),
+        });
+    }
+
+    fn take_refresh(
+        &mut self,
+        sent: Timestamp,
+        usage: Option<&Usage>,
+        failure: Option<FailureKind>,
+    ) {
+        // Without it, a fresh stretch has started since then, and no server knows that one.
+        if let (Some(asked), Some(_)) = (&mut self.carried.asked, usage) {
+            *asked = sent.max(*asked);
+        }
+        let keeping = &mut self.carried.keeping;
+        keeping.times = match usage {
+            Some(usage) if usage.cache_read >= usage.input / 10 * 9 => keeping.times + 1,
+            // Something is different from what we think. Better not pay for that again.
+            _ => u32::MAX,
+        };
+        keeping.is_over |= matches!(
+            failure,
+            Some(FailureKind::RateLimited | FailureKind::Rejected)
+        );
     }
 
     fn take_reply(&mut self, reply: &AssistantMessage, calls: &[ExecutionId]) {
@@ -732,12 +846,21 @@ impl State {
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
             "measured": self.measured.as_ref().map(|measured| format!("{measured:?}")),
+            "whom": self.whom.iter().map(|asked| format!("{asked:?}")).collect::<Vec<_>>(),
+            "seen": self.seen,
+            "answered": self.answered.as_ref().map(|answered| format!("{answered:?}")),
             "refused": self.refused.as_ref().map(|refused| format!("{refused:?}")),
             "calls": self.calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
             "fresh": format!("{:?}", self.fresh),
             "known": known.iter().map(|known| format!("{known:?}")).collect::<Vec<_>>(),
         })
     }
+}
+
+/// When a request was sent that was over at `end`. If somebody has set the clock back since then,
+/// that's all we know.
+fn sent_at(request: RequestId, end: Timestamp) -> Timestamp {
+    time_of(request).map_or(end, |sent| sent.min(end))
 }
 
 impl Streak {

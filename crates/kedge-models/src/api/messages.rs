@@ -14,7 +14,8 @@ use serde_json::{
 
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
-    history::{Entry, Image, Piece, entries},
+    effort::{Change, Efforts},
+    history::{Entry, Image, Piece, entries, note},
     lenient, object, parse,
     parts::Parts,
 };
@@ -66,13 +67,25 @@ struct Tool<'a> {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "role", content = "content", rename_all = "snake_case")]
+#[serde(tag = "role", rename_all = "snake_case")]
 enum Turn<'a> {
-    User(Vec<Block<'a>>),
+    User {
+        content: Vec<Block<'a>>,
+    },
     #[serde(rename = "assistant")]
-    Original(&'a RawValue),
+    Original {
+        content: &'a RawValue,
+    },
     #[serde(rename = "assistant")]
-    Rebuilt(Vec<Block<'a>>),
+    Rebuilt {
+        content: Vec<Block<'a>>,
+    },
+    #[serde(rename = "system")]
+    NewEffort {
+        /// Has to be there, and has to be empty.
+        content: [Block<'a>; 0],
+        output_config: OutputConfig<'a>,
+    },
 }
 
 #[derive(Serialize)]
@@ -156,11 +169,14 @@ impl<'a> From<Piece<'a>> for Block<'a> {
     }
 }
 
-pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
+pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8>> {
     let request = input.request;
     let mut messages = Vec::new();
-    for entry in entries(&request.history, Api::Messages, input.images) {
+    let mut new_effort = None;
+    for entry in entries(input, &efforts) {
         match entry {
+            Entry::NewEffort(change) => new_effort = Some(change),
+            Entry::EarlierRequest { .. } => mark_end(&mut messages),
             Entry::User(pieces) => say(&mut messages, pieces.into_iter().map(Block::from)),
             Entry::Result {
                 id,
@@ -175,30 +191,28 @@ pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
                 };
                 say(&mut messages, [result]);
             }
-            Entry::Original(content) if content.get() == "[]" => {}
-            Entry::Original(content) => messages.push(Turn::Original(content)),
+            Entry::Original(content) => {
+                change_effort(&mut messages, new_effort.take());
+                if content.get() != "[]" {
+                    messages.push(Turn::Original { content });
+                }
+            }
             Entry::Rebuilt { text, calls } => {
+                change_effort(&mut messages, new_effort.take());
                 let text = (!text.is_empty()).then(|| Block::text(text));
                 let calls = calls.into_iter().map(|call| Block::ToolUse {
                     id: call.id,
                     name: call.name,
                     input: object(call.arguments),
                 });
-                messages.push(Turn::Rebuilt(text.into_iter().chain(calls).collect()));
+                messages.push(Turn::Rebuilt {
+                    content: text.into_iter().chain(calls).collect(),
+                });
             }
         }
     }
-    // This request ends with the last user message, and the one before ended with the last but
-    // one. Marking both finds the cache again, no matter how much came in between.
-    messages
-        .iter_mut()
-        .rev()
-        .filter_map(|turn| match turn {
-            Turn::User(blocks) => blocks.last_mut(),
-            _ => None,
-        })
-        .take(2)
-        .for_each(Block::mark);
+    mark_end(&mut messages);
+    change_effort(&mut messages, new_effort);
 
     let mut system = Vec::new();
     if !request.system.trim().is_empty() {
@@ -223,7 +237,7 @@ pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
                 prefix_mismatch_behavior: "error",
             }),
         }),
-        output_config: input.effort().map(|effort| OutputConfig { effort }),
+        output_config: efforts.whole.map(|effort| OutputConfig { effort }),
         tools: tools.collect(),
         system,
         messages,
@@ -237,11 +251,52 @@ fn say<'a>(messages: &mut Vec<Turn<'a>>, blocks: impl IntoIterator<Item = Block<
     if blocks.peek().is_none() {
         return;
     }
-    if let Some(Turn::User(last)) = messages.last_mut() {
-        last.extend(blocks);
+    if let Some(Turn::User { content }) = messages.last_mut() {
+        content.extend(blocks);
     } else {
-        messages.push(Turn::User(blocks.collect()));
+        messages.push(Turn::User {
+            content: blocks.collect(),
+        });
     }
+}
+
+/// Marks the end of this request, or of an earlier one that had the same up to there. From each
+/// mark, the server looks back over about 20 blocks for something in its cache. So it finds the
+/// earlier one no matter how much came in between, also from other models. There may be four
+/// marks, and one is for the system prompt.
+fn mark_end(messages: &mut [Turn]) {
+    let end = messages.iter_mut().rev().find_map(|turn| match turn {
+        Turn::User { content } => content.last_mut(),
+        _ => None,
+    });
+    if let Some(end) = end {
+        end.mark();
+    }
+}
+
+/// Goes behind what the user has said, because Haiku 5.5 makes more of a higher effort there than
+/// if it comes before it.
+///
+/// The server ignores it until there's new input, and results of tools don't count as that. So in
+/// the middle of a turn, a note comes with it.
+fn change_effort<'a>(messages: &mut Vec<Turn<'a>>, change: Option<Change<'a>>) {
+    let Some(change) = change else {
+        return;
+    };
+    let is_input = |block: &Block| !matches!(block, Block::ToolResult { .. });
+    let has_input = match messages.last() {
+        Some(Turn::User { content }) => content.iter().any(is_input),
+        _ => false,
+    };
+    if !has_input {
+        say(messages, [Block::text(note(&change.explain()))]);
+    }
+    messages.push(Turn::NewEffort {
+        content: [],
+        output_config: OutputConfig {
+            effort: change.effort,
+        },
+    });
 }
 
 /// All events of this API in one.

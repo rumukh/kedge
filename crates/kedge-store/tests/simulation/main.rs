@@ -1,6 +1,6 @@
 //! Random runs of a session with everything around it going wrong: hosts that die before and after
 //! each save, failed and slow replies, lost acknowledgements, prompts that are sent twice, clocks
-//! that jump, handovers in the middle of a step.
+//! that jump, breaks of hours, handovers in the middle of a step.
 //!
 //! Each run follows from its number alone. To see what happens in one of them:
 //!
@@ -121,6 +121,9 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             summaries,
             told,
             stretches,
+            breaks,
+            kept,
+            changed,
             failed_requests,
             stopped,
             failed_turns,
@@ -142,6 +145,9 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             summaries,
             told,
             stretches,
+            breaks,
+            kept,
+            changed,
             failed_requests,
             stopped,
             failed_turns,

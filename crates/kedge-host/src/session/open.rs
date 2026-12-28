@@ -147,6 +147,7 @@ pub type Asked = (StateAction, ActionOrigin);
 struct Gauges {
     context: Option<Context>,
     cost: Option<Cost>,
+    cost_of_keeping: Option<Cost>,
     is_old: bool,
 }
 
@@ -297,6 +298,7 @@ impl Open {
         let start = Instant::now();
         self.agent
             .consults(self.host.extensions.all.may_have_news());
+        self.agent.keeps_cache(self.keeps_cache());
         let output = self.agent.handle(now(), input);
         let took = start.elapsed();
         if took > SLOW_STEP {
@@ -305,9 +307,20 @@ impl Open {
         self.start(output)
     }
 
+    /// Whether the user may come back to this conversation soon.
+    fn keeps_cache(&self) -> bool {
+        let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
+        self.host.settings.keep_cache && !is_archived && !self.marks.chat_archived
+    }
+
     /// The same for something that nobody waits for.
     pub fn report(&mut self, input: Input) {
         match &input {
+            Input::Refreshed { request, .. } => {
+                self.asks.remove(request);
+                // Clients see what it has cost, and nothing else.
+                self.gauges.is_old = true;
+            }
             Input::ReplyFailed { request, .. }
             | Input::Reply {
                 request,
@@ -425,6 +438,11 @@ impl Open {
                 let asking = work::ask(&self.host, id, request, cancel, reports);
                 self.asks.insert(id, asking);
             }
+            Action::Refresh { id, request, until } => {
+                let left = until.since(now());
+                let asking = work::refresh(&self.host, id, request, left, reports);
+                self.asks.insert(id, asking);
+            }
             Action::Abort { id } => {
                 self.asks.remove(&id);
                 self.end_consulting();
@@ -528,7 +546,10 @@ impl Open {
     /// Whether nothing would be lost or late if the session was closed.
     pub fn is_idle(&self) -> bool {
         let is_saved = self.unsaved.is_none() && self.marks_due.is_none();
-        is_saved && self.is_at_rest() && !self.agent.agent().is_unfinished()
+        let is_done = self.is_at_rest() && !self.agent.agent().is_unfinished();
+        // The agent may still want to keep the conversation in the server's cache.
+        let has_plans = self.wake.is_some() || !self.asks.is_empty();
+        is_saved && is_done && !has_plans
     }
 
     pub fn is_watched(&self) -> bool {
@@ -1160,7 +1181,11 @@ impl Open {
             .read(self.id)
             .and_then(|reader| reader.cost())
         {
-            Ok(cost) => self.gauges.cost = cost.map(show::cost),
+            Ok(spent) => {
+                self.gauges.cost = spent.map(|spent| show::cost(spent.all));
+                let kept = spent.and_then(|spent| spent.kept);
+                self.gauges.cost_of_keeping = kept.map(show::cost);
+            }
             Err(error) => {
                 tracing::warn!(session = %self.id, %error, "couldn't find out what a session costs");
             }
@@ -1187,6 +1212,7 @@ impl Open {
             import,
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
+            cost_of_keeping: self.gauges.cost_of_keeping.clone(),
         })
     }
 
