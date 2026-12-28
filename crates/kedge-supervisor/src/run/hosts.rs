@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::{self, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -189,22 +189,33 @@ impl Start {
             let problem = format!("there's no {}", self.program.display());
             return Err(io::Error::new(io::ErrorKind::NotFound, problem));
         }
-        let mut command = self.groups.command(&self.program, self.instance);
+        let prepare = |command: &mut process::Command| {
+            command
+                .env_clear()
+                .envs(self.groups.variables().iter().cloned())
+                .envs(self.variables.iter().map(|(name, value)| (name, value)))
+                // An agent may have started everything.
+                .env_remove(AGENT_MARK)
+                .env_remove(SESSION_MARK)
+                .current_dir(&self.place.folder)
+                .stdin(Stdio::null());
+        };
+        let mut command = match self.groups.try_out(prepare) {
+            Ok(()) => self.groups.command(&self.program, self.instance),
+            Err(problem) => {
+                // It works all the same.
+                tracing::warn!("this host gets no group of its own. {problem}");
+                process::Command::new(&self.program)
+            }
+        };
+        prepare(&mut command);
         if self.is_new {
             command.arg(NEW);
         }
         command
-            .env_clear()
-            .envs(self.groups.variables().iter().cloned())
-            .envs(self.variables.iter().map(|(name, value)| (name, value)))
-            // An agent may have started everything.
-            .env_remove(AGENT_MARK)
-            .env_remove(SESSION_MARK)
             .env("KEDGE_FOLDER", &self.place.folder)
             .env("KEDGE_PIPE", &self.place.pipe)
             .env(INSTANCE, self.instance.to_string())
-            .current_dir(&self.place.folder)
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]

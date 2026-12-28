@@ -318,6 +318,10 @@ impl Groups {
         Command::new(program)
     }
 
+    pub fn try_out(&self, _prepare: impl Fn(&mut Command)) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn variables(&self) -> &[(&'static str, OsString)] {
         &[]
     }
