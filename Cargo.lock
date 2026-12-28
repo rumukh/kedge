@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahp-types",
  "anstream",
@@ -4188,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-contain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rustix",
@@ -4197,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4211,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahp",
  "ahp-types",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-editor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -4269,7 +4269,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "kedge-contain",
@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-extension-messages"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kedge-text",
  "serde",
@@ -4290,7 +4290,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-extensions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -4317,11 +4317,11 @@ dependencies = [
 
 [[package]]
 name = "kedge-highlight"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kedge-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahp",
  "ahp-types",
@@ -4361,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-import"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "kedge-core",
@@ -4380,14 +4380,14 @@ dependencies = [
 
 [[package]]
 name = "kedge-instructions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "kedge-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "kedge-link",
@@ -4397,7 +4397,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahp",
  "ahp-types",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-models"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -4442,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-package"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "flate2",
@@ -4458,7 +4458,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-panels"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahp-types",
  "futures-util",
@@ -4475,7 +4475,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "kedge-core",
@@ -4491,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-supervisor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff 0.2.46",
  "kedge-link",
@@ -4511,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahp-types",
  "async-trait",
@@ -4552,11 +4552,11 @@ dependencies = [
 
 [[package]]
 name = "kedge-text"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kedge-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4577,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-transcript"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahp",
  "ahp-types",
