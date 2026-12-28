@@ -229,6 +229,9 @@ pub enum Align {
     Right,
 }
 
+/// The size of a text in a drawing if its author doesn't say one.
+pub const TEXT_SIZE: f64 = 12.0;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shape {
@@ -289,6 +292,25 @@ impl Part {
         let mut check = Check::default();
         check.part(&part, 0, &mut { limits::DRAWING })?;
         Ok(part)
+    }
+
+    /// Shows all parts in here to a function, this one first.
+    pub fn each<'a>(&'a self, see: &mut impl FnMut(&'a Self)) {
+        see(self);
+        match self {
+            Self::Column { children, .. } | Self::Row { children, .. } => {
+                children.iter().for_each(|child| child.each(see));
+            }
+            Self::List { rows, .. } => {
+                let rows = rows.iter().filter_map(|row| row.content.as_ref());
+                rows.for_each(|row| row.each(see));
+            }
+            Self::Table { rows, .. } => {
+                let cells = rows.iter().flat_map(|row| row.cells.iter().flatten());
+                cells.for_each(|cell| cell.each(see));
+            }
+            _ => {}
+        }
     }
 
     /// What drawing it for the first time costs the thread of the window, in microseconds and

@@ -51,8 +51,8 @@ const SECONDS: &str = "KEDGE_WANDER";
 const WALK: &str = "KEDGE_WALK";
 
 /// A step takes a few frames at most, or one for each letter. This leaves room for a debug build on
-/// a busy computer.
-const LONGEST_STEP: Duration = Duration::from_secs(30);
+/// a busy computer, also if its processor draws everything, and four times as many pixels as usual.
+const LONGEST_STEP: Duration = Duration::from_secs(90);
 /// While agents work, the hosts may already know more than the window. But not for so long.
 const LONGEST_DOUBT: Duration = Duration::from_secs(40);
 /// So long, no key may go to nobody.

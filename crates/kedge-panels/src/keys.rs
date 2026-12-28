@@ -107,7 +107,14 @@ fn read(key: &str, os: OperatingSystem) -> Option<Keystroke> {
             return None;
         }
         swap(&mut modifiers.control, &mut modifiers.platform);
-        return Some(key);
+        // For windows and pictures of the screen.
+        let shift = modifiers.shift;
+        let is_of_system = match &*key.key {
+            "tab" | "space" | "`" | "h" | "m" | "w" => modifiers.platform,
+            "3" | "4" | "5" => modifiers.platform && shift,
+            _ => false,
+        };
+        return (!is_of_system).then_some(key);
     }
     // They're for windows, and work in every program.
     let is_of_system = modifiers.alt && ["space", "f4", "tab", "escape"].contains(&&*key.key);
@@ -129,6 +136,9 @@ mod tests {
             ("alt-left", Some("alt-left"), Some("alt-left")),
             ("f12", Some("f12"), Some("f12")),
             ("alt-f4", None, Some("alt-f4")),
+            ("ctrl-h", Some("ctrl-h"), None),
+            ("ctrl-4", Some("ctrl-4"), Some("cmd-4")),
+            ("ctrl-shift-4", Some("ctrl-shift-4"), None),
             ("alt-space", None, None),
             ("ctrl-t x", None, None),
             ("", None, None),

@@ -106,10 +106,13 @@ impl From<&TakenBack> for Ended {
             what: what_has_ended(it),
         });
         let sessions: Vec<_> = sessions.collect();
-        let change = taken.change.as_ref();
-        let has_ended = !sessions.is_empty() || taken.sign_in || change.is_some();
-        let nothing = !has_ended && taken.busy == 0;
+        let has_others = taken.sign_in || taken.change.is_some() || taken.busy > 0;
+        let nothing = sessions.is_empty() && !has_others;
         let sign_in = "Its attempt to sign in to GitHub is over.";
+        let change = taken.change.as_deref().map(|version| {
+            let version = safe::line(version);
+            format!("Kedge doesn't change to the version {version} any more.")
+        });
         let late = match taken.busy {
             0 => None,
             1 => Some(
@@ -125,8 +128,7 @@ impl From<&TakenBack> for Ended {
         let others = [
             nothing.then(|| "Nothing of it was running or waiting.".to_owned()),
             taken.sign_in.then(|| sign_in.to_owned()),
-            change
-                .map(|version| format!("Kedge doesn't change to the version {version} any more.")),
+            change,
             late,
         ];
         Self {
@@ -154,8 +156,10 @@ fn what_has_ended(it: &TakenBackIn) -> String {
             "a command that it had approved was stopped",
             "commands that it had approved were stopped",
         ),
-        (it.change.as_ref())
-            .map(|version| format!("Kedge doesn't change to its version {version}")),
+        it.change.as_deref().map(|version| {
+            let version = safe::line(version);
+            format!("Kedge doesn't change to its version {version}")
+        }),
     ];
     let what: Vec<String> = what.into_iter().flatten().collect();
     what.join(", ")
@@ -211,13 +215,19 @@ mod tests {
         taken.busy = 2;
         assert!(others(&taken).starts_with("2 sessions are busy at the moment. If the device"));
         taken.busy = 0;
+        taken.change = Some("0.2.0".into());
+        assert_eq!(
+            others(&taken),
+            "Kedge doesn't change to the version 0.2.0 any more."
+        );
+        taken.change = None;
         let session = |title: &str, turn, prompts, approvals| TakenBackIn {
             session: "ahp-session:/a".into(),
             title: title.into(),
             turn,
             prompts,
             approvals,
-            change: None,
+            change: turn.then(|| "0.2.0".into()),
         };
         taken.sessions = vec![
             session("Fix it", true, 2, 0),
@@ -232,22 +242,13 @@ mod tests {
             [
                 (
                     "Fix it",
-                    "the agent was stopped, 2 waiting prompts were removed"
+                    "the agent was stopped, 2 waiting prompts were removed, \
+                     Kedge doesn't change to its version 0.2.0"
                 ),
                 ("Two ⏎ lines", second),
             ]
         );
         assert!(ended.others.is_empty());
-
-        // An agent of the device has wanted another version of Kedge, or its user has.
-        taken.sessions.truncate(1);
-        taken.sessions[0].change = Some("new".into());
-        let what = &Ended::from(&taken).sessions[0].what;
-        assert!(what.ends_with(", Kedge doesn't change to its version new"));
-        taken.sessions.clear();
-        taken.change = Some("new".into());
-        let change = "Kedge doesn't change to the version new any more.";
-        assert_eq!(others(&taken), change);
     }
 
     #[tokio::test]

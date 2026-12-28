@@ -23,6 +23,7 @@ use ahp_types::{
         ChatTurnStartedAction, StateAction,
     },
     commands::ListSessionsResult,
+    common::Uri,
     state::{
         ChatState, Message, PendingMessageKind, ResponsePart, SessionState, SessionSummary,
         ToolCallState, Turn, TurnState,
@@ -48,6 +49,7 @@ use kedge_tests::{
     ledger,
     script::Request,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -482,6 +484,8 @@ pub fn output_within(time: Duration, client: Child) -> Result<Output, &'static s
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        // If the test has failed, some clients may still run. Without a host, they would start one.
+        let clients = Hosts::default().kill_all(&self.client_logs, Path::new(CLI));
         if let Some(mut host) = self.host().take() {
             let _ = host.kill();
             let _ = host.wait();
@@ -490,6 +494,11 @@ impl Drop for Rig {
             self.end_supervised();
         }
         self.kill_started_hosts();
+        if clients > 0 {
+            // One of them may have done that a moment ago.
+            thread::sleep(Duration::from_millis(300));
+            self.kill_started_hosts();
+        }
         // For whoever wants to know what a test has done.
         if let Some(folder) = env::var_os("KEDGE_KEEP_LOGS") {
             let test = thread::current()
@@ -566,12 +575,48 @@ impl Talk {
 
 /// A client with a copy of everything it has subscribed to.
 pub struct Follower {
-    pub client: Client,
+    pub client: Asking,
     pub mirror: Mirror,
     /// Everything that has happened, in order.
     pub events: Vec<Event>,
     pub is_connected: bool,
     incoming: UnboundedReceiver<Event>,
+}
+
+/// The real client waits for the next host if this one dies, and here, there may never be another.
+#[derive(Clone)]
+pub struct Asking(Client);
+
+impl Asking {
+    pub async fn request<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, Failure> {
+        let answer = self.0.request(method, params);
+        in_time(&format!("an answer to {method}"), answer).await
+    }
+
+    pub async fn subscribe(&self, channel: &str, turns: Option<u32>) -> Result<(), Failure> {
+        in_time(channel, self.0.subscribe(channel, turns)).await
+    }
+
+    pub fn unsubscribe(&self, channel: &str) {
+        self.0.unsubscribe(channel);
+    }
+
+    pub async fn dispatch(
+        &self,
+        channel: &str,
+        action: &StateAction,
+    ) -> Result<Dispatched, Failure> {
+        let answer = self.0.dispatch(channel, action);
+        in_time(&format!("an answer about {channel}"), answer).await
+    }
+
+    pub async fn add_file(&self, session: &str, file: &Path) -> Result<Uri, String> {
+        in_time("the file", self.0.add_file(session, file)).await
+    }
 }
 
 impl Follower {
@@ -582,7 +627,7 @@ impl Follower {
         });
         let (client, incoming) = connected.await;
         Self {
-            client,
+            client: Asking(client),
             mirror: Mirror::default(),
             events: Vec::new(),
             is_connected: true,
