@@ -175,8 +175,8 @@ pub struct Saved {
     /// All prompts on their way to the host, in this order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<OnItsWay>,
-    /// Commands of extensions that aren't over yet. Nobody knows whether they have run, so they don't
-    /// go out again by themselves.
+    /// Those of the sent prompts in the draft that are commands of extensions. Nobody knows whether
+    /// they have run, so they don't go out again by themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orders: Vec<PromptId>,
     /// The session doesn't exist before its first prompt.

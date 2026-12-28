@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, try_join};
 use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
@@ -398,11 +398,12 @@ impl Manage {
                 })
             }
             What::Changes(before, after) => {
-                let (before, after) = (code(before), code(after));
+                let both = try_join(code(before), code(after));
                 Box::pin(async move {
+                    let (before, after) = both.await?;
                     Ok(Part::Diff {
-                        before: before.await?.source,
-                        after: after.await?.source,
+                        before: before.source,
+                        after: after.source,
                         path: Some(file),
                     })
                 })

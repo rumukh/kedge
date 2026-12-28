@@ -12,7 +12,10 @@ use std::{
 };
 
 use ahp_types::common::Uri;
-use futures_util::future::{Either, select};
+use futures_util::{
+    FutureExt as _,
+    future::{Either, Shared, select},
+};
 use gpui_kit::{
     component::{
         ActiveTheme as _, Sizable as _,
@@ -41,6 +44,7 @@ use kedge_transcript::{
     want::Want,
 };
 use serde::de::IgnoredAny;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
@@ -87,6 +91,8 @@ pub struct Panel {
     door: Door,
     /// As long as somebody looks at it, the extension keeps it up to date.
     following: Option<Task<()>>,
+    /// The host has answered whether it's open now. Before that, it takes no events for it.
+    opened: Option<Opened>,
     /// Nobody looks at it any more, but the extension doesn't have everything yet that the user has
     /// done here. It can only take that while the panel is open.
     is_leaving: bool,
@@ -113,11 +119,16 @@ pub struct Panel {
     _heard: [Subscription; 2],
 }
 
+type Opened = Shared<oneshot::Receiver<()>>;
+
 /// Why the last thing that the user wanted didn't work.
 struct Failed {
     why: SharedString,
     /// They have done more after that, and nothing has come of it.
     had_more: bool,
+    /// The field with the text that the extension couldn't take. As long as it's still there, so is
+    /// this.
+    field: Option<String>,
 }
 
 /// Somebody who scrolls gets the rows at once. If that isn't the reason, more and more time passes
@@ -167,6 +178,7 @@ impl Panel {
             extension: extension.to_owned(),
             door,
             following: None,
+            opened: None,
             is_leaving: false,
             shown: Arc::default(),
             sheet: None,
@@ -247,8 +259,11 @@ impl Panel {
             return;
         }
         let answer = self.door.subscribe(self.channel.clone());
+        let (open, opened) = oneshot::channel::<()>();
+        self.opened = Some(opened.shared());
         self.following = Some(cx.spawn(async move |this, cx| {
             let answer = answer.await;
+            drop(open);
             let told = this.update(cx, |this, cx| {
                 this.set_trouble(answer.err().map(|problem| problem.to_string()), cx);
             });
@@ -269,8 +284,9 @@ impl Panel {
         self.close_if_done();
     }
 
+    /// Only the answers say that everything has arrived.
     fn close_if_done(&mut self) {
-        if self.is_leaving && !self.outgoing.has_waiting() {
+        if self.is_leaving && self.outgoing.is_empty() {
             self.unsubscribe();
         }
     }
@@ -402,9 +418,7 @@ impl Panel {
     }
 
     fn act(&mut self, sending: Sending, window: &mut Window, cx: &mut Context<Self>) {
-        if self.failed.take().is_some() {
-            cx.notify();
-        }
+        self.forget_failure(cx);
         if !matches!(sending.event, Did::Change { .. } | Did::Refresh) {
             self.tell_refused_texts(cx);
         }
@@ -412,15 +426,31 @@ impl Panel {
         self.send(window, cx);
     }
 
+    /// Unless it's about a text that's still there.
+    fn forget_failure(&mut self, cx: &mut Context<Self>) {
+        let fields = &self.fields;
+        let is_over = |failed: &mut Failed| {
+            let field = failed.field.as_ref().and_then(|id| fields.get(id));
+            !field.is_some_and(|field| field.given.is_refused())
+        };
+        if self.failed.take_if(is_over).is_some() {
+            cx.notify();
+        }
+    }
+
     /// Whatever the user does now is about what they see. So the extension has to know that, although
-    /// it couldn't take it before.
+    /// it couldn't take it before. If it still can't, the user sees that nothing has come of it, and
+    /// the next time, it happens all the same.
     fn tell_refused_texts(&mut self, cx: &App) {
-        let refused = self.fields.iter().filter(|(id, field)| {
-            let is_known = field.given.is_refused && self.outgoing.is_settled(id);
-            is_known && self.control(id).is_some()
-        });
-        let refused = refused.map(|(id, field)| (id.clone(), field.text(cx)));
-        for (id, text) in refused.collect::<BTreeMap<_, _>>() {
+        let sheet = self.sheet.as_ref();
+        let mut texts = BTreeMap::new();
+        for (id, field) in &mut self.fields {
+            let is_there = sheet.is_some_and(|sheet| sheet.control(id).is_some());
+            if is_there && self.outgoing.is_settled(id) && field.given.tell_again() {
+                texts.insert(id.clone(), field.text(cx));
+            }
+        }
+        for (id, text) in texts {
             let value = Changed::Text(text);
             self.outgoing.add(Did::Change { id, value }.into());
         }
@@ -440,6 +470,13 @@ impl Panel {
                 confirmed: sending.confirmed,
             };
             let answer = self.door.ask::<IgnoredAny>(PANEL_EVENT, &request);
+            let opened = self.opened.clone();
+            let answer = Box::pin(async move {
+                if let Some(opened) = opened {
+                    let _ = opened.await;
+                }
+                answer.await
+            });
             let event = request.event;
             cx.spawn_in(window, async move |this, cx| {
                 let pause = cx.background_executor().timer(PATIENCE);
@@ -494,26 +531,19 @@ impl Panel {
         match answer {
             Ok(()) => match &event {
                 Did::Submit { id, value } => self.submitted(id, value, window, cx),
-                Did::Change { id, .. } => self.was_refused(id, false),
+                Did::Change { id, .. } => {
+                    self.judged(id, number, false);
+                    self.forget_failure(cx);
+                }
                 _ => {}
             },
             // The host was restarted. The extension can hear the same text twice.
             Err(Failure::Unclear) if matches!(event, Did::Change { .. }) => {
-                self.outgoing.again(event);
+                self.outgoing.again(number, event);
             }
             Err(problem) => match confirmation(&problem) {
                 Some(confirmation) => self.ask(event, confirmation, window, cx),
-                None => {
-                    let had_more = match &event {
-                        Did::Change { id, .. } => {
-                            self.was_refused(id, true);
-                            self.outgoing.was_refused(id)
-                        }
-                        _ => Some(false),
-                    };
-                    let why = problem.to_string().into();
-                    self.failed = had_more.map(|had_more| Failed { why, had_more });
-                }
+                None => self.could_not(&event, number, &problem),
             },
         }
         self.sync(window, cx);
@@ -521,10 +551,34 @@ impl Panel {
         cx.notify();
     }
 
-    /// Whether the extension couldn't take what the user has written there.
-    fn was_refused(&mut self, id: &str, is_refused: bool) {
+    fn could_not(&mut self, event: &Did, number: u64, problem: &Failure) {
+        let (field, had_more) = match event {
+            Did::Change { id, .. } => {
+                self.judged(id, number, true);
+                let Some(had_more) = self.outgoing.was_refused(id, number) else {
+                    return;
+                };
+                (Some(id.clone()), had_more)
+            }
+            _ => (None, false),
+        };
+        self.failed = Some(Failed {
+            why: problem.to_string().into(),
+            had_more,
+            field,
+        });
+    }
+
+    /// The extension could take what the user has written there, or it couldn't.
+    fn judged(&mut self, id: &str, number: u64, is_refused: bool) {
+        let is_newest = self.outgoing.is_newest(id, number);
+        let given = match self.control(id) {
+            Some(Part::Input { value, .. }) => value.clone(),
+            _ => None,
+        };
         if let Some(field) = self.fields.get_mut(id) {
-            field.given.is_refused = is_refused;
+            let given = given.map(|given| field.fitting(given));
+            field.given.judged(is_refused, is_newest, given.as_deref());
         }
     }
 
@@ -706,6 +760,7 @@ impl Panel {
             };
             let is_settled = self.outgoing.is_settled(id) && !field.is_composing(cx);
             let text = field.text(cx);
+            let value = value.clone().map(|value| field.fitting(value));
             let given = &mut field.given;
             if let Some(text) = given.arrive(value.as_deref(), &text, *listens, is_settled) {
                 field.set(&text, window, cx);

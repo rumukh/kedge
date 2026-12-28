@@ -103,7 +103,7 @@ pub struct Pane {
     when: Option<When>,
     /// Prompts that the host doesn't have yet.
     outbox: outbox::Outbox,
-    /// Commands of extensions that the user has written, and that aren't over yet.
+    /// Those of the prompts that the draft still has that are commands of extensions.
     orders: Vec<PromptId>,
     waiting: waiting::Waiting,
     models: models::Models,
@@ -980,6 +980,9 @@ impl Pane {
             return;
         }
         let draft = self.editor.read(cx).draft();
+        let sent = draft.sent();
+        self.orders
+            .retain(|order| sent.iter().any(|outgoing| outgoing.id == *order));
         let line = message::line(draft.prompt());
         if *self.line != *line {
             self.line = line.into();
@@ -1045,10 +1048,6 @@ impl Pane {
         outbox: Vec<OnItsWay>,
         cx: &mut Context<Self>,
     ) {
-        // Only commands that the user has written come back, and not those from a key or a list.
-        let sent = draft.sent();
-        self.orders
-            .retain(|order| sent.iter().any(|outgoing| outgoing.id == *order));
         self.outbox.restore(&draft, later, outbox, &self.orders);
         // It sends the same prompts once more.
         self.editor

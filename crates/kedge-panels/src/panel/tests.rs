@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::Panel;
 use crate::{
     door::Door,
-    fake::{Answer, Fake},
+    fake::{Answer, CLOSE, Fake, OPEN},
     reader::Shown,
 };
 
@@ -253,10 +253,51 @@ fn a_text_that_was_refused_stays_and_nothing_is_done_without_it(cx: &mut TestApp
     assert_eq!(user.asked(), [change("draft", "milk")]);
     user.show(form("milk"));
     user.answer(Ok(Value::Null));
+    assert_eq!(failed(&mut user), None);
     assert_eq!(user.asked(), [click("add")]);
     user.show(form(""));
     user.answer(Ok(Value::Null));
     assert_eq!(user.field("Draft"), "");
+
+    // If it never takes this one, whoever insists can still use the rest of the panel.
+    user.write("x");
+    user.answer(refused("No x"));
+    user.click("Add");
+    assert_eq!(user.answer(refused("No x")), change("draft", "x"));
+    assert_eq!(user.asked(), []);
+    user.click("Add");
+    assert_eq!(user.asked(), [click("add")]);
+    user.answer(Ok(Value::Null));
+    assert_eq!(user.field("Draft"), "x");
+    assert_eq!(failed(&mut user).as_deref(), Some("No x"));
+}
+
+/// The extension keeps what it can take, so it has the beginning of a text that's too long.
+#[gpui_kit::test]
+fn a_text_that_was_refused_is_not_replaced_by_the_one_before(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, form(""));
+    user.click("Draft");
+    user.write("milk");
+    user.show(form("m"));
+    assert_eq!(user.answer(Ok(Value::Null)), change("draft", "m"));
+    assert_eq!(user.answer(refused("Too long")), change("draft", "milk"));
+    assert_eq!(user.field("Draft"), "milk");
+
+    // It takes a while for the first letter of the next one, and refuses the rest at once.
+    user.show(form(""));
+    assert_eq!(user.field("Draft"), "");
+    user.write("e");
+    user.wait(400);
+    user.write("ggs");
+    let rest = user.host.answer_nth(PANEL_EVENT, 1, refused("Too long"));
+    user.cx.run_until_parked();
+    assert_eq!(rest["event"]["change"]["value"], "eg");
+    let rest = user.host.answer_nth(PANEL_EVENT, 1, refused("Too long"));
+    user.cx.run_until_parked();
+    assert_eq!(rest["event"]["change"]["value"], "eggs");
+    user.show(form("e"));
+    assert_eq!(user.answer(Ok(Value::Null)), change("draft", "e"));
+    assert_eq!(user.field("Draft"), "eggs");
 }
 
 #[gpui_kit::test]
@@ -276,7 +317,7 @@ fn a_restart_of_the_host_loses_no_text(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_panel_stays_open_until_everything_has_gone_out(cx: &mut TestAppContext) {
+fn a_panel_stays_open_until_everything_has_arrived(cx: &mut TestAppContext) {
     let mut user = User::new(cx, form(""));
     let panel = user.panel.clone();
     panel.update(user.cx, |panel, cx| panel.follow(cx));
@@ -285,11 +326,13 @@ fn a_panel_stays_open_until_everything_has_gone_out(cx: &mut TestAppContext) {
     user.click("Add");
     panel.update(user.cx, |panel, _| panel.leave());
     let order = |user: &User| user.host.happened();
-    assert_eq!(order(&user), ["open", PANEL_EVENT]);
+    assert_eq!(order(&user), [OPEN, PANEL_EVENT]);
     user.answer(Ok(Value::Null));
     user.answer(Ok(Value::Null));
     let [change, click] = [PANEL_EVENT; 2];
-    assert_eq!(order(&user), ["open", change, change, click, "close"]);
+    assert_eq!(order(&user), [OPEN, change, change, click]);
+    user.answer(Ok(Value::Null));
+    assert_eq!(order(&user)[4..], [CLOSE]);
 
     // Whoever comes back in the meantime finds it open.
     panel.update(user.cx, |panel, cx| panel.follow(cx));
@@ -302,7 +345,32 @@ fn a_panel_stays_open_until_everything_has_gone_out(cx: &mut TestAppContext) {
         user.answer(Ok(Value::Null));
     }
     let after = &order(&user)[5..];
-    assert_eq!(after, ["open", change, change]);
+    assert_eq!(after, [OPEN, change, change]);
+}
+
+#[gpui_kit::test]
+fn whoever_says_yes_after_leaving_still_gets_it(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, form(""));
+    let panel = user.panel.clone();
+    panel.update(user.cx, |panel, cx| panel.follow(cx));
+    user.click("Add");
+    panel.update(user.cx, |panel, _| panel.leave());
+    let question = json!({ "version": 3, "question": "Really?" });
+    let error = json!({ "code": -32000, "message": "Ask first.", "data": question });
+    let error = serde_json::from_value(error).unwrap();
+    user.answer(Err(Failure::Refused(error)));
+    assert_eq!(user.host.happened(), [OPEN, PANEL_EVENT, CLOSE]);
+
+    // The host only takes something for a panel once it's open.
+    user.host.open_slowly();
+    user.wait(500);
+    user.keys("tab enter");
+    user.wait(1_000);
+    assert_eq!(user.asked(), []);
+    user.host.answer(OPEN, Ok(Value::Null));
+    user.cx.run_until_parked();
+    assert_eq!(user.answer(Ok(Value::Null)), click("add"));
+    assert_eq!(user.host.happened()[3..], [OPEN, PANEL_EVENT, CLOSE]);
 }
 
 #[gpui_kit::test]
@@ -320,9 +388,10 @@ fn a_panel_that_is_gone_is_not_open_any_more(cx: &mut TestAppContext) {
         });
         other
     });
+    user.cx.run_until_parked();
     user.cx.update(|_, _| drop(other));
     user.cx.run_until_parked();
-    assert_eq!(user.host.happened(), ["open", PANEL_EVENT, "close"]);
+    assert_eq!(user.host.happened(), [OPEN, PANEL_EVENT, CLOSE]);
 }
 
 #[gpui_kit::test]
@@ -363,6 +432,13 @@ fn a_field_with_more_lines_keeps_what_was_written(cx: &mut TestAppContext) {
     user.show(field(false));
     user.write("l");
     assert_eq!(user.field("Note"), "Buy millk");
+
+    user.show(field(true));
+    user.keys("end enter");
+    user.write("eggs");
+    assert_eq!(user.field("Note"), "Buy millk\neggs");
+    user.show(field(false));
+    assert_eq!(user.field("Note"), "Buy millk eggs");
 }
 
 #[gpui_kit::test]

@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, PoisonError},
 };
 
@@ -28,7 +28,16 @@ struct Known {
     changed: Timestamp,
     /// Nobody has looked for older ones.
     since: Timestamp,
+    /// The last turn wasn't over yet. The list of sessions doesn't always tell when it is, because
+    /// the next one can start at once.
+    is_running: bool,
     costs: Vec<Cost>,
+}
+
+impl Known {
+    fn is_enough(&self, changed: Timestamp, since: Timestamp) -> bool {
+        self.changed == changed && self.since <= since && !self.is_running
+    }
 }
 
 impl Costs {
@@ -36,14 +45,17 @@ impl Costs {
     pub fn since(&self, store: &Store, since: Timestamp) -> Result<Vec<Cost>, StoreError> {
         let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut sessions = store.list()?;
+        // One panel may ask for a day and another one for a month, so whatever still exists stays.
+        let exist: HashSet<SessionId> = sessions.iter().map(|it| it.info.id).collect();
+        known.retain(|id, _| exist.contains(id));
         sessions.retain(|it| it.damaged.is_none() && it.info.changed >= since);
         let mut all = Vec::new();
-        let mut still_known = HashMap::new();
         for session in &sessions {
             let (id, changed) = (session.info.id, session.info.changed);
             let before = known.remove(&id);
-            let before = before.filter(|it| it.changed == changed && it.since <= since);
-            let now = match before.map_or_else(|| read(store, session, since), Ok) {
+            let oldest = before.as_ref().map_or(since, |it| it.since.min(since));
+            let before = before.filter(|it| it.is_enough(changed, since));
+            let now = match before.map_or_else(|| read(store, session, oldest), Ok) {
                 Ok(now) => now,
                 Err(error) => {
                     // The others are still worth knowing.
@@ -53,9 +65,8 @@ impl Costs {
             };
             let costs = now.costs.iter().filter(|cost| cost.time >= since.0);
             all.extend(costs.cloned());
-            still_known.insert(id, now);
+            known.insert(id, now);
         }
-        *known = still_known;
         all.sort_by_key(|cost| Reverse(cost.time));
         all.truncate(MOST);
         Ok(all)
@@ -70,9 +81,13 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
     let id = session.info.id.to_string();
     let mut costs = Vec::new();
     let mut before = None;
+    let mut is_running = false;
     loop {
         let heads = reader.heads(before, PAGE)?;
         let Some(oldest) = heads.first() else { break };
+        if before.is_none() {
+            is_running = heads.last().is_some_and(|newest| newest.ended.is_none());
+        }
         before = Some(oldest.id);
         costs.extend(heads.iter().filter_map(|head| {
             let credits = credits(head).filter(|_| head.started >= since)?;
@@ -91,6 +106,7 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
     Ok(Known {
         changed: session.info.changed,
         since,
+        is_running,
         costs,
     })
 }

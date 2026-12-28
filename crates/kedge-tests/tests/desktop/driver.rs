@@ -456,8 +456,10 @@ impl Driver {
 
     /// The same by what it's called for people who can't see it.
     pub fn click_label(&mut self, label: &str) {
+        // Nobody can click on something before it's there. What has just been drawn for the first
+        // time only starts to listen after that.
+        self.window(Window::render_frame);
         self.window(|window, cx| {
-            window.render_frame(cx);
             let place = window.find_by_label(label).bounds().center();
             window.drag(place, place, cx);
         });

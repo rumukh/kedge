@@ -355,7 +355,6 @@ impl Pane {
     /// The draft forgets it, too.
     fn withdraw(&mut self, index: usize, cx: &mut Context<Self>) -> Sending {
         let old = self.outbox.withdraw(index);
-        self.orders.retain(|order| *order != old.id);
         self.editor
             .update(cx, |editor, cx| editor.arrived(old.id, cx));
         old
@@ -527,7 +526,6 @@ impl Pane {
             cx.emit(Event::Run(order, Some(id)));
             return self.outbox_changed(cx);
         }
-        self.orders.retain(|order| *order != id);
         self.editor.update(cx, |editor, cx| match &done {
             // Without the session, there's nothing to take back.
             Err(NotSent::NoSession(_)) if sending.is_removal() => editor.arrived(id, cx),
@@ -557,7 +555,6 @@ impl Pane {
         while !self.outbox.is_empty() {
             let last = self.outbox.prompts.len() - 1;
             let old = self.outbox.withdraw(last);
-            self.orders.retain(|order| *order != old.id);
             self.editor.update(cx, |editor, cx| match old.is_removal() {
                 true => editor.arrived(old.id, cx),
                 false => editor.failed(old.id, reason, cx),

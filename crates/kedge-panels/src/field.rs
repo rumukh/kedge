@@ -74,6 +74,7 @@ impl Field {
             ),
         };
         let mut given = Given::default();
+        let text = text.map(|text| fitting(text, has_lines));
         let start = given.arrive(text.as_deref(), "", true, true);
         if let Some(start) = start {
             with!(&editor, |state| state
@@ -115,6 +116,7 @@ impl Field {
             let state = state.read(cx);
             (state.value().to_string(), state.cursor())
         });
+        let text = self.fitting(text);
         with!(&self.editor, |state| state.update(cx, |state, cx| {
             state.set_value(text, window, cx);
             state.set_selected_range(cursor..cursor, cx);
@@ -127,6 +129,11 @@ impl Field {
 
     pub fn has_lines(&self) -> bool {
         matches!(self.editor, Editor::Lines(_))
+    }
+
+    /// What this field can show of a text.
+    pub fn fitting(&self, text: String) -> String {
+        fitting(text, self.has_lines())
     }
 
     pub fn text(&self, cx: &App) -> String {
@@ -204,5 +211,14 @@ impl Field {
                     .into_any_element()
             }
         }
+    }
+}
+
+/// Without lines, there are spaces instead of line breaks. The editor would leave those out, and the
+/// words on both sides would become one.
+fn fitting(text: String, has_lines: bool) -> String {
+    match has_lines {
+        true => text,
+        false => text.replace("\r\n", "\n").replace(['\n', '\r'], " "),
     }
 }

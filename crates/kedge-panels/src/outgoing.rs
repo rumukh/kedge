@@ -5,7 +5,7 @@
 //! newest text of that field waits. So there's never a queue of letters, however long the extension
 //! takes.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use kedge_link::extensions::{Confirmation, Event};
 
@@ -33,6 +33,10 @@ pub struct Outgoing {
     /// Nothing else goes out before this one has arrived.
     first: Option<u64>,
     count: u64,
+    /// The number of the last change of each control that has gone out. If the extension takes long,
+    /// several can be on their way at once, and an answer to an older one says nothing about what the
+    /// user sees.
+    newest: HashMap<String, u64>,
 }
 
 impl Outgoing {
@@ -57,8 +61,9 @@ impl Outgoing {
         }
         let sending = self.waiting.pop_front()?;
         self.count += 1;
-        if matches!(sending.event, Event::Change { .. }) {
+        if let Event::Change { id, .. } = &sending.event {
             self.first = Some(self.count);
+            self.newest.insert(id.clone(), self.count);
         }
         self.going.push((self.count, sending.event.clone()));
         Some((self.count, sending))
@@ -71,32 +76,44 @@ impl Outgoing {
         }
     }
 
-    /// Nobody knows whether this has arrived, so it goes out again before everything else. Only for
-    /// what can happen twice, such as another text in a field.
-    pub fn again(&mut self, event: Event) {
+    /// Whether this was the last change of a control that has gone out.
+    pub fn is_newest(&self, id: &str, number: u64) -> bool {
+        self.newest.get(id) == Some(&number)
+    }
+
+    /// Whether the extension gets a newer change of this control before anything else.
+    fn is_old(&self, id: &str, number: u64) -> bool {
         let next = self.waiting.front().map(|next| &next.event);
-        // A newer text is on its way already.
-        let is_old = matches!((&event, next), (
-            Event::Change { id, .. },
-            Some(Event::Change { id: next, .. }),
-        ) if id == next);
+        !self.is_newest(id, number)
+            || matches!(next, Some(Event::Change { id: next, .. }) if next == id)
+    }
+
+    /// Nobody knows whether this change has arrived, so it goes out again before everything else.
+    /// The same value can come twice without doing any harm.
+    pub fn again(&mut self, number: u64, event: Event) {
+        let is_old = matches!(&event, Event::Change { id, .. } if self.is_old(id, number));
         if !is_old {
             self.waiting.push_front(event.into());
         }
     }
 
-    /// The extension couldn't take the last text of this field. If a newer one is next, that's all
-    /// right. If not, a click that comes after it would work with something else than the user sees,
-    /// so nothing comes of it. `None` in the first case, and otherwise whether there was a click.
-    pub fn was_refused(&mut self, field: &str) -> Option<bool> {
-        let is_change = |sending: &Sending| matches!(sending.event, Event::Change { .. });
-        let is_newer =
-            |next: &Sending| matches!(&next.event, Event::Change { id, .. } if id == field);
-        if self.waiting.front().is_some_and(is_newer) {
+    /// The extension couldn't take this change. If a newer one comes next, that's all right. If not,
+    /// a click after it would work with something else than the user sees, so nothing comes of it.
+    /// `None` in the first case, and otherwise whether there was a click.
+    pub fn was_refused(&mut self, id: &str, number: u64) -> Option<bool> {
+        if self.is_old(id, number) {
             return None;
         }
         let before = self.waiting.len();
-        self.waiting.retain(is_change);
+        let mut has_newer = false;
+        self.waiting.retain(|sending| {
+            let change = match &sending.event {
+                Event::Change { id, .. } => Some(id.as_str()),
+                _ => None,
+            };
+            has_newer |= change == Some(id);
+            has_newer || change.is_some()
+        });
         Some(self.waiting.len() < before)
     }
 
@@ -200,7 +217,7 @@ mod tests {
         let (number, event) = next(&mut outgoing).unwrap();
         outgoing.add(click("add").into());
         outgoing.arrived(number);
-        outgoing.again(event.clone());
+        outgoing.again(number, event.clone());
         assert_eq!(next(&mut outgoing), Some((2, event.clone())));
         assert_eq!(next(&mut outgoing), None);
 
@@ -209,8 +226,47 @@ mod tests {
         let (number, event) = next(&mut outgoing).unwrap();
         outgoing.add(change("draft", "milk and").into());
         outgoing.arrived(number);
-        outgoing.again(event);
+        outgoing.again(number, event);
         assert_eq!(next(&mut outgoing), Some((2, change("draft", "milk and"))));
+    }
+
+    /// An extension that takes long can have several changes of the same field.
+    #[test]
+    fn only_the_newest_of_several_changes_counts() {
+        let two = || {
+            let mut outgoing = Outgoing::default();
+            outgoing.add(change("draft", "m").into());
+            let (first, m) = next(&mut outgoing).unwrap();
+            outgoing.is_slow(first);
+            outgoing.add(change("draft", "milk").into());
+            let (second, milk) = next(&mut outgoing).unwrap();
+            outgoing.add(click("add").into());
+            (outgoing, (first, m), (second, milk))
+        };
+        // The host was restarted, and nobody knows what has arrived.
+        let (mut outgoing, (first, m), (second, milk)) = two();
+        outgoing.arrived(first);
+        outgoing.again(first, m.clone());
+        outgoing.arrived(second);
+        outgoing.again(second, milk.clone());
+        assert_eq!(next(&mut outgoing), Some((3, milk)));
+
+        // The other way round, the first one is just as old.
+        let (mut outgoing, (first, m), (second, _)) = two();
+        outgoing.arrived(second);
+        assert_eq!(next(&mut outgoing), Some((3, click("add"))));
+        outgoing.arrived(first);
+        outgoing.again(first, m);
+        assert_eq!(next(&mut outgoing), None);
+
+        // The click is about the second one, and that's still on its way.
+        let (mut outgoing, (first, _), (second, _)) = two();
+        outgoing.arrived(first);
+        assert_eq!(outgoing.was_refused("draft", first), None);
+        assert!(outgoing.has(&click("add")));
+        outgoing.arrived(second);
+        assert_eq!(outgoing.was_refused("draft", second), Some(true));
+        assert!(outgoing.is_empty());
     }
 
     #[test]
@@ -229,17 +285,24 @@ mod tests {
         }
         outgoing.arrived(number);
         // Maybe the extension takes the whole word.
-        assert_eq!(outgoing.was_refused("draft"), None);
+        assert_eq!(outgoing.was_refused("draft", number), None);
         let (number, event) = next(&mut outgoing).unwrap();
         assert_eq!(event, change("draft", "milk"));
         outgoing.arrived(number);
-        assert_eq!(outgoing.was_refused("draft"), Some(true));
+        // What the user has done after they've repaired it isn't about this text any more.
+        outgoing.add(change("draft", "mil").into());
+        outgoing.add(click("add").into());
+        assert_eq!(outgoing.was_refused("draft", number), Some(true));
         // It still has to know the rest that the user sees.
-        let (number, event) = next(&mut outgoing).unwrap();
-        assert_eq!(event, change("other", "x"));
-        outgoing.arrived(number);
-        assert_eq!(outgoing.was_refused("other"), Some(false));
-        assert!(outgoing.is_empty());
+        let mut rest = Vec::new();
+        while let Some((number, event)) = next(&mut outgoing) {
+            outgoing.arrived(number);
+            rest.push(event);
+        }
+        assert_eq!(
+            rest,
+            [change("other", "x"), change("draft", "mil"), click("add")]
+        );
     }
 
     #[test]

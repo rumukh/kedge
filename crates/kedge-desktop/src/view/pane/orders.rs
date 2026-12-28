@@ -106,7 +106,6 @@ impl Pane {
 
     /// A command from this prompt is over.
     pub fn command_ended(&mut self, id: PromptId, end: End, cx: &mut Context<Self>) {
-        self.orders.retain(|order| *order != id);
         self.editor.update(cx, |editor, cx| match end {
             End::Done => editor.arrived(id, cx),
             End::Failed => editor.put_back(id, cx),
@@ -123,7 +122,6 @@ impl Pane {
     ) -> Result<Option<Order>, GivenBack> {
         let id = outgoing.id;
         let give_back = |this: &mut Self, reason: &str, cx: &mut Context<Self>| {
-            this.orders.retain(|order| *order != id);
             this.editor
                 .update(cx, |editor, cx| editor.failed(id, reason, cx));
             this.save_soon(cx);
