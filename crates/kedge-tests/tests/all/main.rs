@@ -11,11 +11,17 @@ mod extension_kills;
 mod extensions;
 mod imports;
 mod kills;
+#[cfg(target_os = "linux")]
+mod network;
+mod pair;
 #[path = "../../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
 mod raw;
 mod real;
+mod remote;
 mod rig;
+#[cfg(unix)]
+mod service;
 mod sessions;
 mod speed;
 mod terminal;

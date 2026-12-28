@@ -54,6 +54,11 @@ rustix = { workspace = true, features = ["process"] }
 kedge-desktop.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["process", "thread"] }
+socket2.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 kedge-editor.workspace = true

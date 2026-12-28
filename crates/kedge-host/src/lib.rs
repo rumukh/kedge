@@ -10,6 +10,7 @@
 //! - [`extensions`]: programs in TypeScript that change Kedge while it runs.
 //! - [`shared`]: the channels that belong to no session.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
+//! - [`devices`]: the other devices that may connect, and [`network`]: how they get in.
 //!
 //! [`show`] and [`prompts`] translate between Kedge's agent and AHP.
 //!
@@ -21,7 +22,10 @@ mod catalogue;
 mod connection;
 mod content;
 mod customizations;
+mod devices;
 mod extensions;
+mod files;
+mod finder;
 mod history;
 mod host;
 mod hub;
@@ -29,9 +33,13 @@ mod imports;
 mod log;
 mod models;
 mod names;
+mod network;
+mod once;
 mod program;
 mod prompts;
 mod rpc;
+#[cfg(unix)]
+mod service;
 mod session;
 mod sessions;
 mod settings;

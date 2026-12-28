@@ -6,7 +6,7 @@ use kedge_core::{
     time::Timestamp,
 };
 use kedge_link::{
-    extension,
+    devices, extension,
     extensions::{EXTENSIONS, Panel},
 };
 use uuid::Uuid;
@@ -30,6 +30,7 @@ const LONGEST_NAME: usize = 256;
 pub enum Channel<'a> {
     Root,
     Host,
+    Devices,
     /// A session with this name.
     Session(&'a str),
     /// The chat with the agent of the session with this name. Every session has exactly one.
@@ -49,6 +50,8 @@ impl<'a> Channel<'a> {
             Some(Self::Root)
         } else if uri == extension::HOST {
             Some(Self::Host)
+        } else if uri == devices::DEVICES {
+            Some(Self::Devices)
         } else if uri == EXTENSIONS {
             Some(Self::Extensions)
         } else if let Some(panel) = Panel::parse(uri) {
@@ -79,6 +82,7 @@ pub fn talk(chat: &str) -> Option<Talk> {
         }),
         Channel::Root
         | Channel::Host
+        | Channel::Devices
         | Channel::Session(_)
         | Channel::Extensions
         | Channel::Panel(_) => None,

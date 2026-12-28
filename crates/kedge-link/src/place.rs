@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsString,
     fs::{self, TryLockError},
     io,
     path::{Path, PathBuf},
@@ -13,6 +14,9 @@ use serde_json::Value;
 
 /// What the user can set, in the folder of the host.
 pub const SETTINGS: &str = "settings.json";
+
+/// Locked by whoever starts the hosts here.
+const SERVICE: &str = "service.lock";
 
 /// The folder decides the name of the pipe. So hosts with different folders, such as the ones that
 /// tests start, never meet.
@@ -26,10 +30,15 @@ pub struct Place {
 impl Place {
     /// The usual folder of the current user, unless `KEDGE_FOLDER` or `KEDGE_PIPE` say otherwise.
     pub fn from_env() -> io::Result<Place> {
-        let set = |name| env::var_os(name).filter(|value| !value.is_empty());
+        Self::from_variables(|name| env::var_os(name))
+    }
+
+    /// Where a program looks that gets these variables.
+    pub fn from_variables(get: impl Fn(&str) -> Option<OsString>) -> io::Result<Place> {
+        let set = |name: &str| get(name).filter(|value| !value.is_empty());
         let folder = match set("KEDGE_FOLDER") {
             Some(folder) => folder.into(),
-            None => usual_folder().ok_or_else(|| {
+            None => usual_folder(set).ok_or_else(|| {
                 io::Error::other(
                     "There's no home folder for Kedge's data. Set KEDGE_FOLDER to a folder.",
                 )
@@ -103,6 +112,23 @@ impl Place {
         settings["administrator"] == true
     }
 
+    /// For the program that starts hosts whenever there's none. It holds on to the result for as
+    /// long as it does that. `None` if there's one already.
+    pub fn become_service(&self) -> io::Result<Option<fs::File>> {
+        let file = fs::File::create(self.folder.join(SERVICE))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    /// Whether somebody starts hosts whenever there's none.
+    pub fn has_service(&self) -> bool {
+        let file = fs::File::open(self.folder.join(SERVICE));
+        file.is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+    }
+
     /// Waits until no host uses the folder. Returns false if that takes too long. Blocks.
     pub fn wait_until_unused(&self, patience: Duration) -> io::Result<bool> {
         // A host keeps this file locked for as long as it lives.
@@ -131,16 +157,17 @@ fn is_administrator() -> bool {
     false
 }
 
-fn usual_folder() -> Option<PathBuf> {
+fn usual_folder(set: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = || set("HOME").map(PathBuf::from).or_else(env::home_dir);
     if cfg!(windows) {
-        Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Kedge"))
+        Some(PathBuf::from(set("LOCALAPPDATA")?).join("Kedge"))
     } else if cfg!(target_os = "macos") {
-        Some(env::home_dir()?.join("Library/Application Support/Kedge"))
+        Some(home()?.join("Library/Application Support/Kedge"))
     } else {
-        let data = match env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        let data = match set("XDG_DATA_HOME").map(PathBuf::from) {
             // The specification says to ignore relative paths.
             Some(data) if data.is_absolute() => data,
-            _ => env::home_dir()?.join(".local/share"),
+            _ => home()?.join(".local/share"),
         };
         Some(data.join("kedge"))
     }
@@ -264,6 +291,18 @@ mod tests {
             fs::set_permissions(&place.folder, fs::Permissions::from_mode(mode)).unwrap();
             assert!(place.check().is_err());
         }
+    }
+
+    #[test]
+    fn everybody_sees_whether_there_is_a_service() {
+        let base = tempfile::tempdir().unwrap();
+        let place = Place::new(base.path()).unwrap();
+        assert!(!place.has_service());
+        let service = place.become_service().unwrap();
+        assert!(service.is_some() && place.has_service());
+        assert!(place.become_service().unwrap().is_none(), "one is enough");
+        drop(service);
+        assert!(!place.has_service());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use ahp_types::{
     state::{ChatState, PendingMessageKind},
 };
 use kedge_link::{
-    client::{Client, Event, LONGEST_SILENCE, Options},
+    client::{Client, Event, Options, Patience, Target},
     mirror::Mirror,
     place::Place,
 };
@@ -87,11 +87,13 @@ struct Reader {
 
 async fn watch(place: &Place, project: &Path) -> Result<()> {
     let options = Options {
-        place: place.clone(),
+        to: Target::Here {
+            place: place.clone(),
+            host: None,
+        },
         name: "an example".into(),
         version: "1".into(),
-        host: None,
-        longest_silence: LONGEST_SILENCE,
+        patience: Patience::HERE,
     };
     let start = Instant::now();
     let (client, events) = loop {
