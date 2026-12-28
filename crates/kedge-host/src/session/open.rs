@@ -1073,16 +1073,6 @@ impl Open {
             self.marks.chat_read = is_read;
             self.marks_have_changed();
         }
-        // As long as there's something to do, the session is open, or will be soon.
-        let agent = self.agent.agent();
-        let grants = match agent.is_unfinished() {
-            true => Vec::new(),
-            false => agent.grants(),
-        };
-        if grants != self.marks.grants {
-            self.marks.grants = grants;
-            self.marks_have_changed();
-        }
         let summary = self.update_list();
         let activity = self.chat.activity.clone();
 

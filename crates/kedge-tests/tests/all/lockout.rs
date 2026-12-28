@@ -28,7 +28,7 @@ use crate::{
     cli::{end, start},
     copilot::Copilot,
     extensions::publish,
-    imports::{ONLY_WHEN_OPENED, new_log, talk_of, until_closed, write_a_lot},
+    imports::{ONLY_WHEN_OPENED, new_log, talk_of, write_a_lot},
     pair::{self, Pair},
     raw::Raw,
     remote::{as_json, fine},
@@ -100,6 +100,18 @@ impl Scene {
         self.pair.server.start_host();
     }
 
+    /// Waits until the agent runs a command.
+    async fn until_running(&mut self) {
+        let talk = &self.talk;
+        let is_running = |it: &Follower| {
+            let turn = it.chat(talk).active_turn.as_ref()?;
+            let mut calls = tool_calls(&turn.response_parts);
+            let is_running = calls.any(|call| matches!(call, ToolCallState::Running(_)));
+            is_running.then_some(())
+        };
+        self.owner.until("the command", is_running).await;
+    }
+
     /// How often these commands have started and ended.
     fn ran<const N: usize>(&self, commands: [&str; N]) -> [(u32, u32); N] {
         let ledger = self.pair.server.ledger();
@@ -152,10 +164,23 @@ async fn what_a_lost_device_has_started_ends_and_the_rest_goes_on() {
     ] {
         println!("{loss:?}, and the host dies right after that: {dies}");
         let mut scene = Scene::new().await;
-        let (laptop, talk) = (&scene.from_laptop, &scene.talk);
         scene.pair.server.hold("a");
-        laptop.prompt(talk, "a", &runs("a")).await.unwrap();
-        scene.pair.server.command("a").await;
+        let first = match dies {
+            // This one doesn't listen when it should stop. Otherwise, the host could get to the next
+            // prompt before it dies.
+            true => prompt(
+                "a",
+                &[call("block", json!({ "ms": 60_000 })), say("Never.")],
+            ),
+            false => runs("a"),
+        };
+        let sent = scene.from_laptop.prompt(&scene.talk, "a", &first);
+        sent.await.unwrap();
+        scene.until_running().await;
+        if !dies {
+            scene.pair.server.command("a").await;
+        }
+        let (laptop, talk) = (&scene.from_laptop, &scene.talk);
         for (client, kind, id) in [
             (laptop, QUEUED, "b"),
             (&scene.owner, QUEUED, "c"),
@@ -186,7 +211,8 @@ async fn what_a_lost_device_has_started_ends_and_the_rest_goes_on() {
         assert_eq!(turns, expected);
         assert_eq!(chat.queued_messages.iter().flatten().count(), 0);
         let ran = scene.ran(["a", "b", "c", "d", "e"]);
-        assert_eq!(ran, [(1, 0), (0, 0), (1, 1), (1, 1), (0, 0)]);
+        let first = (u32::from(!dies), 0);
+        assert_eq!(ran, [first, (0, 0), (1, 1), (1, 1), (0, 0)]);
         // Not even the next host has gone on with it.
         assert_eq!(asked(&scene.pair.server), ["a", "c", "c", "d", "d"]);
     }
@@ -335,13 +361,7 @@ async fn a_lost_device_doesnt_delete_a_session_that_still_works() {
     let step = call("block", json!({ "ms": 5_000 }));
     let own = prompt("Work", &[step, say("Never.")]);
     scene.owner.prompt(&talk, "a", &own).await.unwrap();
-    let is_running = |it: &Follower| {
-        let turn = it.chat(&talk).active_turn.as_ref()?;
-        let mut calls = tool_calls(&turn.response_parts);
-        let is_running = calls.any(|call| matches!(call, ToolCallState::Running(_)));
-        is_running.then_some(())
-    };
-    scene.owner.until("the call", is_running).await;
+    scene.until_running().await;
     let ask = |method: &'static str| {
         let laptop = scene.from_laptop.client.clone();
         let about = json!({ "channel": talk.session });
@@ -393,8 +413,7 @@ async fn a_lost_device_doesnt_sign_the_host_in() {
 /// They'd start when the owner goes on with the session some day.
 #[tokio::test(flavor = "multi_thread")]
 async fn prompts_in_a_closed_session_are_found_as_well() {
-    let linger = [(LINGER, "200")];
-    let mut scene = Scene::with(&linger).await;
+    let mut scene = Scene::new().await;
     let (laptop, talk) = (&scene.from_laptop, scene.talk.clone());
     scene.pair.server.hold("a");
     laptop.prompt(&talk, "a", &runs("a")).await.unwrap();
@@ -414,9 +433,9 @@ async fn prompts_in_a_closed_session_are_found_as_well() {
         ..
     } = scene;
     drop((owner, from_laptop, from_phone));
-    until_closed(&pair.server).await;
+    // Nothing is running there, so the next host doesn't open it.
     pair.server.kill_host();
-    pair.server.start_host_with(&linger);
+    pair.server.start_host();
 
     let told = fine(&mut pair.server.kedge(&["devices", "revoke", "laptop"]));
     let ending = &talk.session[talk.session.len() - 8..];

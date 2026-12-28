@@ -101,5 +101,5 @@ INSERT INTO info VALUES ('created', '1800000000000');
 INSERT INTO info VALUES ('extra:read', 'false');
 INSERT INTO info VALUES ('folder', '"somewhere"');
 INSERT INTO info VALUES ('id', '"00000000-0000-0000-0000-000000005e55"');
-INSERT INTO info VALUES ('now', '{"changed":1800010723750,"status":"working","unfinished":true}');
+INSERT INTO info VALUES ('now', '{"changed":1800010723750,"status":"working","unfinished":true,"grants":["00000000-0000-0000-0000-000000000de1"]}');
 INSERT INTO info VALUES ('title', '"Everything"');

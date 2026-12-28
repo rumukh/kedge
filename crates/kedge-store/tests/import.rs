@@ -45,6 +45,7 @@ fn info(id: SessionId, title: &str) -> SessionInfo {
         created: NOW,
         changed: NOW,
         status: Status::Idle,
+        grants: Vec::new(),
         extra: BTreeMap::from([("import".to_owned(), json!({"from": "test"}))]),
     }
 }

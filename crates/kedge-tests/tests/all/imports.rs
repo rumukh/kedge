@@ -441,7 +441,7 @@ async fn a_client_that_was_away_learns_what_an_import_has_changed() {
     away.assert_up_to_date(&rig, &talk).await;
 }
 
-pub async fn until_closed(rig: &Rig) {
+async fn until_closed(rig: &Rig) {
     let is_closed = async || rig.log().contains("closed a session").then_some(());
     eventually("the end of the session", is_closed).await;
 }

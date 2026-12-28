@@ -13,7 +13,7 @@ use kedge_core::{
         CallEnded, Ended, Entry, KnownPrompt, Record, Saved, Status, Stretch, Turn, TurnEnd,
         TurnHead,
     },
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Part, Usage},
     time::Timestamp,
 };
@@ -112,6 +112,8 @@ struct Now {
     changed: Timestamp,
     status: Status,
     unfinished: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grants: Vec<GrantId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -457,6 +459,7 @@ fn set_now(db: &Connection, info: &SessionInfo, unfinished: bool) -> Result<(), 
         changed: info.changed,
         status: info.status,
         unfinished,
+        grants: info.grants.clone(),
     };
     set(db, "now", &now)
 }
@@ -629,6 +632,7 @@ pub(crate) fn read_info(db: &Connection) -> Result<Option<(SessionInfo, bool)>, 
         created: take(&mut values, "created")?,
         changed: now.changed,
         status: now.status,
+        grants: now.grants,
         extra: values
             .into_iter()
             .filter_map(|(key, value)| Some((key.strip_prefix(EXTRA)?.to_owned(), value)))

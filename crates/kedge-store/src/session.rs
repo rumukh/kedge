@@ -129,6 +129,7 @@ impl Session {
             let mut changes = self.held_back.records.iter().filter(is_change);
             info.changed = changes.next_back().map_or(info.changed, |last| last.at);
             info.status = self.agent.status();
+            info.grants = self.agent.grants();
             // In this order: a crash in between may leave a mark without a reason, but no reason
             // without a mark.
             self.mark()?;

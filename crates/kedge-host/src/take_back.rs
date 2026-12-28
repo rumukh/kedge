@@ -18,10 +18,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{
-    host::Host,
-    session::{Job, summary::Marks},
-};
+use crate::{host::Host, session::Job};
 
 /// How long the user waits for sessions that are busy with something else.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -79,7 +76,7 @@ fn find_others(host: &Host, grant: GrantId) -> Result<Vec<SessionId>, StoreError
     // Right after the start, not all of these are open yet.
     let mut found = host.store.unfinished()?;
     for listed in host.store.list()? {
-        if Marks::of(&listed.info).grants.contains(&grant) {
+        if listed.info.grants.contains(&grant) {
             found.push(listed.info.id);
         }
     }
