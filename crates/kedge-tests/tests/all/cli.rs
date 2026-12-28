@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::{
     copilot::Copilot,
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
-    rig::{PATIENCE, Rig, output_within, wait_until},
+    rig::{PATIENCE, Rig, end_of, output_within, wait_until},
 };
 
 /// What a run of `kedge` has left behind.
@@ -1169,7 +1169,7 @@ fn older_turns_go_on_where_they_were_after_a_restart() {
     // The client has only three turns now, but the screen has more.
     assert_eq!(more(&mut live), (18..=37).collect::<Vec<_>>());
     live.write("/quit");
-    assert!(live.child.wait().unwrap().success());
+    assert!(end_of(&mut live.child).success());
 }
 
 #[test]

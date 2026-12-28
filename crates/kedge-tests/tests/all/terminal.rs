@@ -1,10 +1,13 @@
 //! `kedge` in a real terminal, with someone typing.
 
 use std::{
-    io::{Read, Write},
+    io::Read,
     num::NonZero,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Sender, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -12,13 +15,14 @@ use std::{
 use kedge_tests::script::{Step, call, prompt, say};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::json;
+use tokio::time::timeout;
 use vt100::Parser;
 
 use crate::{
     cli,
     copilot::Copilot,
     imports::{ONLY_WHEN_OPENED, new_log, write_a_lot},
-    rig::{CLI, PATIENCE, Proxy, Rig, wait_until},
+    rig::{CLI, PATIENCE, Proxy, Rig},
 };
 
 const UP: &str = "\x1b[A";
@@ -32,10 +36,13 @@ struct Terminal {
     screen: Arc<Mutex<Parser>>,
     /// Everything that has arrived, for when a test fails.
     raw: Arc<Mutex<String>>,
-    keys: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Pressing one never waits, but it only reaches the program when that reads the ones before.
+    keys: Sender<String>,
     child: Box<dyn Child + Send + Sync>,
     /// The program loses its terminal with this.
-    _master: Box<dyn MasterPty + Send>,
+    master: Box<dyn MasterPty + Send>,
+    /// What it did with keys before the program was there.
+    before: String,
 }
 
 impl Terminal {
@@ -50,6 +57,7 @@ impl Terminal {
             ..PtySize::default()
         };
         let pair = native_pty_system().openpty(size).unwrap();
+        let before = mode(&*pair.master);
         let mut command = CommandBuilder::new(CLI);
         command.args(arguments);
         command.cwd(rig.project());
@@ -63,7 +71,16 @@ impl Terminal {
         drop(pair.slave);
 
         let screen = Arc::new(Mutex::new(Parser::new(ROWS, COLUMNS, 1000)));
-        let keys = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let (keys, pressed) = channel::<String>();
+        let mut input = pair.master.take_writer().unwrap();
+        thread::spawn(move || {
+            for keys in pressed {
+                // The program may have ended.
+                let _ = input
+                    .write_all(keys.as_bytes())
+                    .and_then(|()| input.flush());
+            }
+        });
         let raw = Arc::new(Mutex::new(String::new()));
         let mut output = pair.master.try_clone_reader().unwrap();
         thread::spawn({
@@ -79,8 +96,7 @@ impl Terminal {
                     // Windows wants to know where the cursor is before it starts.
                     if bytes.windows(4).any(|it| it == b"\x1b[6n") {
                         let (row, column) = screen.screen().cursor_position();
-                        let answer = format!("\x1b[{};{}R", row + 1, column + 1);
-                        keys.lock().unwrap().write_all(answer.as_bytes()).unwrap();
+                        let _ = keys.send(format!("\x1b[{};{}R", row + 1, column + 1));
                     }
                 }
             }
@@ -90,14 +106,13 @@ impl Terminal {
             raw,
             keys,
             child,
-            _master: pair.master,
+            master: pair.master,
+            before,
         }
     }
 
     fn press(&self, keys: &str) {
-        let mut writer = self.keys.lock().unwrap();
-        writer.write_all(keys.as_bytes()).unwrap();
-        writer.flush().unwrap();
+        self.keys.send(keys.into()).unwrap();
     }
 
     /// The lines that aren't empty.
@@ -137,19 +152,69 @@ impl Terminal {
             if last.len() == expected.len() && pairs.all(|(line, start)| line.starts_with(start)) {
                 return;
             }
-            assert!(
-                start.elapsed() < PATIENCE,
-                "expected {expected:#?} at the end of\n{}\n\n{}",
-                lines.join("\n"),
-                self.raw.lock().unwrap()
-            );
+            if start.elapsed() > PATIENCE {
+                self.give_up(&format!("{expected:#?} at the end"));
+            }
             thread::sleep(Duration::from_millis(20));
         }
     }
 
-    fn wait_for_end(&mut self) -> u32 {
-        self.child.wait().unwrap().exit_code()
+    /// Waits for something that isn't on the screen.
+    fn until(&self, what: &str, mut look: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !look() {
+            if start.elapsed() > PATIENCE {
+                self.give_up(what);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
+
+    /// Waits until the proxy has the message that it should hold back.
+    async fn until_caught(&self, proxy: &Proxy) {
+        if timeout(PATIENCE, proxy.caught()).await.is_err() {
+            self.give_up("a message from the host");
+        }
+    }
+
+    fn wait_for_end(&mut self) -> u32 {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                // The next program expects it as it was.
+                let mode = mode(&*self.master);
+                assert!(mode == self.before || mode == NO_MODE, "{mode}");
+                return status.exit_code();
+            }
+            if start.elapsed() > PATIENCE {
+                self.give_up("the end of the program");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Says what somebody has waited for in vain, and what's on the screen instead.
+    fn give_up(&self, what: &str) -> ! {
+        /// In bytes. More than that is only what was on the screen long ago.
+        const RAW: usize = 20_000;
+        let raw = self.raw.lock().unwrap();
+        let end = &raw[raw.ceil_char_boundary(raw.len().saturating_sub(RAW))..];
+        let screen = self.lines().join("\n");
+        panic!("waited too long for {what}. The screen:\n{screen}\n\nAnd how it came:\n{end}")
+    }
+}
+
+/// Windows has no such thing, and some systems don't say it any more after the end of the program.
+const NO_MODE: &str = "None";
+
+#[cfg(unix)]
+fn mode(terminal: &dyn MasterPty) -> String {
+    format!("{:?}", terminal.get_termios())
+}
+
+#[cfg(windows)]
+fn mode(_: &dyn MasterPty) -> String {
+    NO_MODE.into()
 }
 
 impl Drop for Terminal {
@@ -201,7 +266,7 @@ fn the_agent_speaks_while_the_user_writes() {
         ">",
     ]);
     // The first Ctrl+C is for the agent, and the others for this program.
-    wait_until("the command", || rig.ledger().contains_key("b"));
+    terminal.until("the command", || rig.ledger().contains_key("b"));
     terminal.press(CTRL_C);
     terminal.ends_with(&["- Run b was ended.", "Stopped.", ">"]);
     terminal.press("/waiting\r");
@@ -251,8 +316,7 @@ export default extension({
         .replace("TEXT", text)
     };
     rig.file("key.ts", &source("one"));
-    let mut add = rig.kedge(&["extension", "add", "key.ts", "--yes"]);
-    assert!(add.output().unwrap().status.success());
+    cli::fine(&rig, &["extension", "add", "key.ts", "--yes"]);
     rig.file("key.ts", &source("two"));
     let mut terminal = Terminal::start(&rig, &["extension", "add", "key.ts"]);
     terminal.ends_with(&["There's already an extension key.", "Go on? y or n:"]);
@@ -308,8 +372,7 @@ fn a_single_command_asks_the_user_in_a_terminal() {
         "  Allow it? y, or n and why:",
     ]);
     // Somebody else may answer first.
-    let mut other = rig.kedge(&["deny", "last"]);
-    assert!(other.output().unwrap().status.success());
+    cli::fine(&rig, &["deny", "last"]);
     terminal.ends_with(&[
         "Somebody else has answered.",
         "- Write b.txt wasn't",
@@ -357,7 +420,7 @@ fn enter_never_stops_what_the_agent_says() {
     let prompt = prompt("Speak", &[chatty]).replace('\n', "\\\r");
     terminal.press(&format!("{prompt}\r"));
     let is_speaking = || terminal.lines().iter().any(|it| it.starts_with("Line "));
-    wait_until("the first words", is_speaking);
+    terminal.until("the first words", is_speaking);
     for _ in 0..80 {
         terminal.press("\r");
         thread::sleep(Duration::from_millis(7));
@@ -439,7 +502,7 @@ async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     let write = json!({ "path": "long.txt", "content": content.join("\n") });
     let prompt = prompt("Write", &[call("write", write)]).replace('\n', "\\\r");
     terminal.press(&format!("{prompt}\r"));
-    proxy.caught().await;
+    terminal.until_caught(&proxy).await;
     terminal.press("y\r");
     terminal.ends_with(&["! The agent has only just asked this", ">"]);
 
@@ -450,7 +513,7 @@ async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     // Nobody can read as fast as this test, so it has to wait a moment.
     thread::sleep(Duration::from_secs(1));
     terminal.press("y\r");
-    wait_until("the file", is_written);
+    terminal.until("the file", is_written);
     terminal.press("/quit\r");
     assert_eq!(terminal.wait_for_end(), 0);
 }

@@ -7,7 +7,7 @@ use std::{
     fs,
     future::Future,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -225,8 +225,10 @@ impl Rig {
 
     /// Waits until the host has ended by itself. Returns its exit code.
     pub fn wait_for_end(&self) -> Option<i32> {
-        let mut host = self.host().take().expect("a host");
-        host.wait().unwrap().code()
+        let mut host = self.host();
+        let status = end_of(host.as_mut().expect("a host"));
+        *host = None;
+        status.code()
     }
 
     /// The folder in which the agents work.
@@ -657,6 +659,16 @@ pub fn wait_until(what: &str, mut look: impl FnMut() -> bool) {
         assert!(start.elapsed() < PATIENCE, "waited too long for {what}");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Waits until a process has ended by itself.
+pub fn end_of(process: &mut Child) -> ExitStatus {
+    let mut status = None;
+    wait_until("the end of a process", || {
+        status = process.try_wait().unwrap();
+        status.is_some()
+    });
+    status.unwrap()
 }
 
 /// Sits between clients and the host. It can cut their connections, or let nothing through any
