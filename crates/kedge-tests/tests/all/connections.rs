@@ -7,7 +7,12 @@ use kedge_link::client::{Event, Options};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
 
-use crate::rig::{Follower, Proxy, Rig, Talk, calls, is_complete, text, turn_started};
+use crate::{
+    cli,
+    rig::{
+        Follower, Proxy, Rig, Talk, calls, eventually, in_time, is_complete, text, turn_started,
+    },
+};
 
 const LONG: &str = "The quick brown fox jumps over the lazy dog, again and again and again.";
 
@@ -157,6 +162,43 @@ async fn a_prompt_sent_while_the_connection_is_down_arrives_once() {
     turns.sort_by_key(|text| text[1..].parse::<u32>().unwrap());
     let expected: Vec<_> = (0..20).map(|number| format!("p{number}")).collect();
     assert_eq!(turns, expected);
+}
+
+/// When a prompt gets its turn, that's two messages. If the host dies before both are out, a client
+/// thinks that nothing is going on until it has found the next host, and that may take a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_draws_a_conclusion_from_half_the_truth() {
+    for held_back in ["chat/pendingMessageRemoved", "chat/turnStarted"] {
+        let rig = Rig::with_host();
+        let mut client = rig.client().await;
+        let talk = client.new_session(&rig).await;
+        rig.hold("first");
+        let first = prompt("First", &[call("run", json!({ "id": "first", "ms": 0 }))]);
+        client.prompt(&talk, "first", &first).await.unwrap();
+        rig.command("first").await;
+
+        let proxy = Proxy::holding(&rig, held_back).await;
+        let mut next = rig.kedge(&["prompt", talk.name(), "--id", "next", "Next"]);
+        let next = cli::start(next.env("KEDGE_PIPE", &proxy.place.pipe));
+        let is_sent = || async {
+            let log = rig.log_of(next.id());
+            let sent = log.split_once("dispatchAction")?;
+            sent.1.contains("answered").then_some(())
+        };
+        eventually("the prompt in the queue", is_sent).await;
+        rig.release("first");
+        in_time("the turn", proxy.caught()).await;
+        proxy.close();
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        // The next connection gets it at once.
+        proxy.release();
+        proxy.open();
+
+        let next = tokio::task::spawn_blocking(|| cli::end(next));
+        let next = next.await.unwrap();
+        assert_eq!(next.code, 0, "without {held_back}: {next:?}");
+        assert_eq!(next.out, "Deterministic echo: Next\n\n");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -33,6 +33,8 @@ const MOMENT: Duration = Duration::from_millis(700);
 
 pub const IMPORTING: &str = "Importing this session from Copilot.";
 
+const DELETED: &str = "The session was deleted.";
+
 /// If the host can't open a session for this long, a script gives up.
 const LONGEST_TROUBLE: Duration = Duration::from_secs(30);
 
@@ -48,6 +50,8 @@ pub struct Link {
     events: UnboundedReceiver<Event>,
     /// What happened while we were waiting for an answer.
     missed: VecDeque<Event>,
+    /// How many of the newest turns of a chat we want at first.
+    turns: u32,
     /// If no host can be reached, a script wants to know at once. A person can do something about
     /// it, and then it goes on.
     pub is_patient: bool,
@@ -112,6 +116,7 @@ impl Link {
             mirror: Mirror::default(),
             events,
             missed: VecDeque::new(),
+            turns: 1,
             is_patient: false,
             no_host: None,
             trouble: None,
@@ -350,8 +355,20 @@ impl Link {
 
     /// Follows another chat of an open session.
     pub async fn open_chat(&mut self, talk: &Talk, turns: u32) -> Result<()> {
+        self.turns = turns;
         self.subscribe(&talk.chat, Some(turns)).await?;
         self.chat(talk).map(drop)
+    }
+
+    /// Asks the host how an open chat looks now.
+    pub async fn look_again(&mut self, talk: &Talk) -> Result<()> {
+        let client = self.client.clone();
+        let look = client.subscribe(&talk.chat, Some(self.turns));
+        match self.hear(look).await? {
+            Err(failure) if failure.code() == Some(SESSION_NOT_FOUND) => Err(DELETED.into()),
+            Err(failure) => Err(failure.to_string()),
+            Ok(()) => self.chat(talk).map(drop),
+        }
     }
 
     async fn subscribe(&mut self, channel: &str, turns: Option<u32>) -> Result<()> {
@@ -487,12 +504,12 @@ impl Link {
 
     pub fn chat(&self, talk: &Talk) -> Result<&ChatState> {
         let chat = self.mirror.chats.get(&talk.chat);
-        chat.ok_or_else(|| "The session was deleted.".into())
+        chat.ok_or_else(|| DELETED.into())
     }
 
     pub fn session(&self, talk: &Talk) -> Result<&SessionState> {
         let session = self.mirror.sessions.get(&talk.session);
-        session.ok_or_else(|| "The session was deleted.".into())
+        session.ok_or_else(|| DELETED.into())
     }
 
     pub fn host(&self) -> &HostState {

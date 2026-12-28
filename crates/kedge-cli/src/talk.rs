@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::state::{SessionStatus, Turn};
+use ahp_types::state::{ChatState, SessionStatus, Turn};
 use kedge_link::{
     client::Event,
     extensions::{Changed, Confirmation, Event as InPanel, ExtensionChange, ExtensionsState},
@@ -255,8 +255,7 @@ impl Chatting {
         chat.turns
             .iter()
             .for_each(|turn| show_turn(turn, &mut self.console));
-        let active = chat.active_turn.as_ref().map(|turn| &turn.id);
-        self.oldest = chat.turns.first().map(|turn| &turn.id).or(active).cloned();
+        self.oldest = first_turn(chat);
         self.progress = Progress::default();
         if chat.active_turn.is_none() {
             self.progress.skip(chat);
@@ -309,6 +308,10 @@ impl Chatting {
             return;
         };
         self.progress.follow(chat, &mut self.console);
+        // The session was empty when it was opened.
+        if self.oldest.is_none() {
+            self.oldest = first_turn(chat);
+        }
         let question = question(chat);
         let is_same = |(call, _): &(String, Instant)| {
             let question = question.as_ref();
@@ -720,6 +723,11 @@ impl Chatting {
             End::Turn(_) | End::Idle => u8::from(self.has_failed),
         })
     }
+}
+
+fn first_turn(chat: &ChatState) -> Option<String> {
+    let active = chat.active_turn.as_ref().map(|turn| &turn.id);
+    chat.turns.first().map(|turn| &turn.id).or(active).cloned()
 }
 
 /// What comes after the name of a panel, such as `click tidy`.
