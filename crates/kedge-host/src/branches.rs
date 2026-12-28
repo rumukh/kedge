@@ -77,7 +77,7 @@ pub fn subscribe(
                 to.send(snapshot, place);
             }
             Err(fault) => {
-                host.hub.detach(connection, &uri);
+                host.hub.withdraw(connection, &uri);
                 drop(place);
                 to.refuse(fault);
             }

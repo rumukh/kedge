@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     io::{self, BufRead, IsTerminal},
-    path::{Path, PathBuf},
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -14,6 +14,7 @@ use std::{
 use ahp_types::state::{SessionStatus, Turn};
 use kedge_link::{
     client::Event,
+    devices::Rights,
     extensions::{Changed, Confirmation, Event as InPanel, ExtensionChange, ExtensionsState},
     place::Place,
 };
@@ -44,7 +45,7 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /waiting        list the waiting prompts
   /start N        start one of them now
   /remove N       take one of them back
-  /model [NAME]   show the models, or choose one: name or name:level
+  /model [NAME]   show the models, or choose one: name, name:high or name:high:long
   /output         show everything that the last call has printed
   /more           show older turns
   /sessions       list the latest sessions
@@ -128,15 +129,17 @@ enum Flow {
     Quit,
 }
 
-/// Opens the session that the user has used last in this folder, or creates one.
-pub async fn latest_here(link: &mut Link) -> Result<Talk> {
-    let here = kedge_link::files::real_path(Path::new("."));
-    let here = here.map_err(|error| format!("Can't find the current folder: {error}."))?;
-    let uri = kedge_link::files::uri(&here);
+/// Opens the session that the user has used last in this folder, or creates one. On another device,
+/// there's no such folder, so it's the last one of all.
+pub async fn latest(link: &mut Link) -> Result<Talk> {
+    if link.there().is_some() {
+        return work::find_session(link, "last").await;
+    }
+    let here = work::folder(link, None).await?;
     let mut list = link.list().await?;
     list.retain(|it| {
         let folder = it.working_directories.iter().flatten().next();
-        folder == Some(&uri) && !work::is_archived(it)
+        folder == Some(&here) && !work::is_archived(it)
     });
     if let Some(session) = list.iter().find(|it| work::was_used_here(it)) {
         return Ok(Talk::new(&session.resource));
@@ -158,8 +161,12 @@ pub fn has_terminal() -> bool {
 pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
     let is_terminal = has_terminal();
     link.is_patient = is_terminal;
+    let ask = match link.there() {
+        Some(name) => format!("{name}> "),
+        None => "> ".into(),
+    };
     let (mut input, above) = match is_terminal {
-        true => read_terminal().await?,
+        true => read_terminal(ask).await?,
         false => (read_pipe(), None),
     };
     let mut chatting = Chatting {
@@ -235,13 +242,15 @@ impl Chatting {
         }
         let session = self.link.session(&self.talk)?;
         let folder = session.working_directories.iter().flatten().next();
-        let folder = folder.and_then(|uri| kedge_link::files::path(uri));
-        let folder = folder.map(|it| format!(" in {}", it.display()));
+        let folder = folder.map(|uri| format!(" in {}", self.link.path(uri)));
+        let device = self.link.there().map(|name| format!(" on {name}"));
         let model = work::current_model(&self.link, Some(&self.talk));
-        let model = model.map(|it| format!(", with {it}"));
-        let (folder, model) = (folder.unwrap_or_default(), model.unwrap_or_default());
-        self.console
-            .note(&format!("{}{folder}{model}", session.title));
+        let model = model.map(|it| format!(", with {}", it.id));
+        let about: String = [folder, device, model].into_iter().flatten().collect();
+        self.console.note(&format!("{}{about}", session.title));
+        if self.link.welcome().rights == Rights::ViewOnly {
+            self.console.note("You can only watch.");
+        }
         if let Some(import) = work::describe_import(&self.link, &self.talk) {
             self.console.note(&import);
         }
@@ -328,6 +337,9 @@ impl Chatting {
     }
 
     fn notice(&mut self, event: &Event) {
+        if let Some(text) = self.link.describe_connection(event) {
+            self.note(&text);
+        }
         for line in extensions::news(&self.extensions, event, &self.talk) {
             self.note(&line);
         }
@@ -335,12 +347,6 @@ impl Chatting {
             self.extensions.clone_from(all);
         }
         match event {
-            Event::Lost => self.note("The connection to the host is lost."),
-            Event::NoHost(problem) => self.note(&format!("! {problem}")),
-            Event::Connected { restarted, .. } => self.note(match restarted {
-                true => "The host was restarted.",
-                false => "Connected again.",
-            }),
             Event::Gone(it) | Event::SessionRemoved(it)
                 if [&self.talk.chat, &self.talk.session].contains(&it) =>
             {
@@ -450,7 +456,7 @@ impl Chatting {
                     work::use_model(link, Some(talk), rest).await?;
                 }
                 let current = work::current_model(link, Some(talk));
-                let models = work::describe_models(link, current.as_deref());
+                let models = work::describe_models(link, current.as_ref());
                 let is_shown = |it: &&String| rest.is_empty() || it.starts_with('*');
                 self.note_all(models.iter().filter(is_shown).map(String::as_str));
             }
@@ -491,11 +497,12 @@ impl Chatting {
                 let mut list = link.list().await?;
                 list.retain(|it| !work::is_archived(it));
                 let latest = list.iter().take(LATEST_SESSIONS);
-                let lines: Vec<String> = latest.map(work::describe_session).collect();
-                self.note_all(lines.iter().map(String::as_str));
+                let lines = latest.map(|it| work::describe_session(link, it));
+                let mut lines: Vec<String> = lines.collect();
                 if list.len() > lines.len() {
-                    self.console.note("`kedge list` shows all of them.");
+                    lines.push(format!("`{} list` shows all of them.", link.program()));
                 }
+                self.note_all(lines.iter().map(String::as_str));
             }
             "agents" => {
                 link.wait_for_import(talk).await?;
@@ -516,8 +523,10 @@ impl Chatting {
                 self.console
                     .note(&format!("Up to here, that was \"{}\".", chat.title));
                 if chat.turns_next_cursor.is_some() {
-                    let hint = "There's more. `kedge show --agent N --all` shows all of it.";
-                    self.console.note(hint);
+                    self.console.note(&format!(
+                        "There's more. `{} show --agent N --all` shows all of it.",
+                        link.program()
+                    ));
                 }
                 link.close_chat(&agent);
             }
@@ -527,14 +536,8 @@ impl Chatting {
             }
             "new" => {
                 let folder = match rest {
-                    "" => {
-                        let session = link.session(talk)?;
-                        let folder = session.working_directories.iter().flatten().next();
-                        folder
-                            .and_then(|uri| kedge_link::files::path(uri))
-                            .unwrap_or_default()
-                    }
-                    folder => PathBuf::from(folder),
+                    "" => session_folder(link, talk)?,
+                    folder => work::folder(link, Some(Path::new(folder))).await?,
                 };
                 let talk = work::create(link, &folder, None).await?;
                 self.open(talk).await?;
@@ -542,21 +545,18 @@ impl Chatting {
             "rename" if !rest.is_empty() => work::rename(link, talk, rest).await?,
             "move" if !rest.is_empty() => {
                 let folder = work::move_to(link, talk, Path::new(rest)).await?;
-                let now = format!("The agent works in {} now.", folder.display());
-                self.console.note(&now);
+                self.console
+                    .note(&format!("The agent works in {folder} now."));
                 self.describe_folder();
             }
             "delete" => {
                 link.delete(talk).await?;
-                let talk = latest_here(link).await?;
+                let talk = latest(link).await?;
                 self.open(talk).await?;
             }
             "trust" | "untrust" => {
-                let session = link.session(talk)?;
-                let folder = session.working_directories.iter().flatten().next();
-                let folder = folder.and_then(|uri| kedge_link::files::path(uri));
-                let folder = folder.ok_or("This session has no folder.")?;
-                let folder = work::trust(link, &folder, command == "trust").await?;
+                let folder = link.path(&session_folder(link, talk)?);
+                work::trust(link, &folder, command == "trust").await?;
                 self.console.note(&format!("Done: {folder}"));
             }
             "sign-in" => {
@@ -571,9 +571,12 @@ impl Chatting {
                 self.console.note(&state);
             }
             "extensions" | "extension" => {
+                let program = link.program();
                 let lines = match rest {
-                    "" => extensions::describe_all(extensions::follow(link).await?),
-                    name => extensions::describe_one(&extensions::find(link, name).await?),
+                    "" => extensions::describe_all(extensions::follow(link).await?, &program),
+                    name => {
+                        extensions::describe_one(&extensions::find(link, name).await?, &program)
+                    }
                 };
                 self.note_all(lines.iter().map(String::as_str));
             }
@@ -722,6 +725,13 @@ impl Chatting {
     }
 }
 
+/// Its URI.
+fn session_folder(link: &Link, talk: &Talk) -> Result<String> {
+    let folders = link.session(talk)?.working_directories.iter().flatten();
+    let folder = folders.into_iter().next();
+    folder.cloned().ok_or("This session has no folder.".into())
+}
+
 /// What comes after the name of a panel, such as `click tidy`.
 fn read_action(text: &str) -> Result<Option<InPanel>> {
     let text = text.trim();
@@ -804,7 +814,8 @@ fn read_whole(mut read: impl FnMut(bool) -> Option<String>) -> Option<String> {
     }
 }
 
-async fn read_terminal() -> Result<(Input, Option<Above>)> {
+/// `ask` is what's in front of the text that the user writes.
+async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
     let (lines, received) = unbounded_channel();
     let (next, wait) = std::sync::mpsc::channel();
     let (ready, above) = oneshot::channel();
@@ -837,7 +848,7 @@ async fn read_terminal() -> Result<(Input, Option<Above>)> {
             let _ = editor.load_history(history);
         }
         while wait.recv().is_ok() {
-            if !read_line(&mut editor, &lines) {
+            if !read_line(&mut editor, &ask, &lines) {
                 return;
             }
             if let Some(history) = &history {
@@ -856,11 +867,15 @@ async fn read_terminal() -> Result<(Input, Option<Above>)> {
 /// Returns false when there won't be another line.
 fn read_line(
     editor: &mut Editor<Above, DefaultHistory>,
+    ask: &str,
     lines: &UnboundedSender<(Line, Instant)>,
 ) -> bool {
     let mut end = Line::End;
     let text = read_whole(|is_first| {
-        let line = editor.readline(if is_first { "> " } else { "  " });
+        let line = match is_first {
+            true => editor.readline(ask),
+            false => editor.readline(&" ".repeat(ask.chars().count())),
+        };
         if let Some(above) = editor.helper() {
             above.end_line();
         }

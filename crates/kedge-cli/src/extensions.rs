@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     args::PanelAction,
-    link::{Link, OrAsk, Result, Talk},
+    link::{Link, OrAsk, Result, Talk, is_word},
     work::{ago_since, only_for_users},
 };
 
@@ -50,7 +50,8 @@ pub async fn find(link: &mut Link, name: &str) -> Result<Listed> {
     })
 }
 
-pub fn describe_all(state: &ExtensionsState) -> Vec<String> {
+/// `program` is what the user has to write to do something with the same host.
+pub fn describe_all(state: &ExtensionsState, program: &str) -> Vec<String> {
     let mut lines: Vec<String> = state.problem.iter().map(|it| format!("! {it}")).collect();
     if state.extensions.is_empty() && lines.is_empty() {
         lines.push(
@@ -67,7 +68,7 @@ pub fn describe_all(state: &ExtensionsState) -> Vec<String> {
             status(listed),
             listed.manifest.description
         ));
-        lines.extend(troubles(listed));
+        lines.extend(troubles(listed, program));
     }
     lines
 }
@@ -82,7 +83,7 @@ fn status(listed: &Listed) -> &'static str {
 }
 
 /// What the user should know or do about it.
-fn troubles(listed: &Listed) -> Vec<String> {
+fn troubles(listed: &Listed, program: &str) -> Vec<String> {
     let name = &listed.manifest.name;
     let setback = listed.setback.as_ref().map(|setback| {
         let what = describe_setback(listed).unwrap_or_default();
@@ -90,7 +91,11 @@ fn troubles(listed: &Listed) -> Vec<String> {
         format!("  ! {what} {why}")
     });
     let secrets = listed.missing_secrets.iter().map(|secret| {
-        format!("  ! It needs {secret}. Enter it with `kedge extension secret {name} {secret}`.")
+        let names = match is_word(name) && is_word(secret) {
+            true => format!(" {name} {secret}"),
+            false => String::new(),
+        };
+        format!("  ! It needs {secret}. Enter it with `{program} extension secret{names}`.")
     });
     setback.into_iter().chain(secrets).collect()
 }
@@ -112,8 +117,9 @@ fn author(author: &extensions::Author) -> String {
     }
 }
 
-/// Everything that the user may want to know about one.
-pub fn describe_one(listed: &Listed) -> Vec<String> {
+/// Everything that the user may want to know about one. `program` is the same as in
+/// [`describe_all`].
+pub fn describe_one(listed: &Listed, program: &str) -> Vec<String> {
     let manifest = &listed.manifest;
     let name = &manifest.name;
     let mut lines = vec![
@@ -126,7 +132,7 @@ pub fn describe_one(listed: &Listed) -> Vec<String> {
         ),
         format!("  {}", manifest.description),
     ];
-    lines.extend(troubles(listed));
+    lines.extend(troubles(listed, program));
     let mut section = |title: &str, entries: Vec<String>| {
         if !entries.is_empty() {
             lines.push(title.to_owned());
@@ -328,9 +334,11 @@ pub async fn describe_conflict(link: &mut Link, name: &str, newest: u32) -> Resu
     let versions = versions(link, name).await?;
     let theirs = versions.iter().find(|it| it.number == newest);
     let theirs = theirs.map(|it| author(&it.author)).unwrap_or_default();
+    let program = link.program();
+    let shown = if is_word(name) { name } else { "" };
     Ok(format!(
-        "There's already an extension {name}. Version {newest} is from {theirs}. `kedge extension \
-         back {name}` would bring it back."
+        "There's already an extension {name}. Version {newest} is from {theirs}. `{program} \
+         extension back {shown}` would bring it back."
     ))
 }
 

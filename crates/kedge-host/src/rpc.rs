@@ -18,6 +18,9 @@ pub type Frame = Arc<str>;
 /// The ID of a request, exactly as the client wrote it.
 pub type RequestId = Box<RawValue>;
 
+/// In bytes.
+const LONGEST_ID: usize = 256;
+
 #[derive(Debug)]
 pub enum Incoming<'a> {
     Request {
@@ -124,8 +127,11 @@ pub fn parse(text: &[u8]) -> Result<Incoming<'_>, Frame> {
             _ => broken(None, rpc::PARSE_ERROR, "This isn't JSON."),
         })?;
 
-    // Only numbers and texts can be IDs.
-    let is_id = |id: &&RawValue| matches!(id.get().as_bytes()[0], b'-' | b'"' | b'0'..=b'9');
+    // Only numbers and texts can be IDs, and only short ones, because some are remembered.
+    let is_id = |id: &&RawValue| {
+        let id = id.get().as_bytes();
+        id.len() <= LONGEST_ID && matches!(id[0], b'-' | b'"' | b'0'..=b'9')
+    };
     let id = message.id.filter(is_id);
     if message.method.is_none() && (message.result.is_some() || message.error.is_some()) {
         return Ok(Incoming::Answer);

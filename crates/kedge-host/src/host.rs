@@ -19,8 +19,9 @@ use kedge_core::{
 use kedge_extensions::Ext;
 use kedge_instructions::{Situation, SystemPrompt, UserFolders};
 use kedge_link::{
-    extension::{HostState, Identity, SignIn},
+    extension::{AboutDevice, HostState, Identity, SignIn, Welcome},
     files,
+    remote::{address::PORT, pairing::own_name},
 };
 use kedge_store::Store;
 use tokio::{
@@ -32,10 +33,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Parts, Protect, WarmUp,
+    connection::Who,
+    devices::Devices,
     extensions::{self, Extensions},
+    finder::Finder,
     hub::Hub,
     imports::Imports,
-    models,
+    models, network,
+    once::Once,
     rpc::Fault,
     session::Job,
     sessions::Sessions,
@@ -56,9 +61,14 @@ pub struct Host {
     pub identity: Identity,
     pub hub: Arc<Hub>,
     pub store: Store,
+    pub settings: Settings,
     pub imports: Imports,
     pub extensions: Extensions,
     pub remembered: Remembered,
+    /// The other devices that may connect.
+    pub devices: Arc<Devices>,
+    pub once: Arc<Once>,
+    pub finder: Finder,
     pub root: Root,
     pub about: About,
     pub models: Arc<dyn ModelProvider>,
@@ -103,9 +113,10 @@ impl Host {
     /// `folder` is where Kedge keeps everything.
     pub fn new(
         folder: &Path,
-        settings: &Settings,
+        settings: Settings,
         store: Store,
         remembered: Remembered,
+        devices: Devices,
         parts: Parts,
         (work, stop): (Handle, CancellationToken),
     ) -> Result<Self, kedge_store::StoreError> {
@@ -137,21 +148,28 @@ impl Host {
         let mut tools = parts.tools;
         tools.push(Arc::new(Ext::new(extensions.all.clone())));
         Ok(Self {
-            root: Root::new(&memory.models, sessions),
+            root: Root::new(
+                models::agent(&memory.models, memory.long_context()),
+                sessions,
+            ),
             about: About::new(HostState {
                 identity: identity.clone(),
                 sign_in: SignIn::Unknown,
                 trusted_folders: show_folders(&memory.trusted_folders),
-                model: next_model(&memory).as_ref().map(models::selection),
+                model: memory.next_model().as_ref().map(models::selection),
                 preparing: preparing(&memory, parts.first_use),
                 importing: None,
             }),
             identity,
             hub,
             store,
+            settings,
             imports,
             extensions,
             remembered,
+            devices: devices.into(),
+            once: Arc::default(),
+            finder: Finder::default(),
             models: parts.models,
             tools: Tools::new(tools),
             warm_up: parts.warm_up,
@@ -170,6 +188,28 @@ impl Host {
             ask_for_models: Notify::new(),
             models_wanted: Mutex::default(),
         })
+    }
+
+    /// What a client should know before everything else.
+    pub async fn welcome(self: &Arc<Self>, who: &Who) -> Welcome {
+        let device = match who {
+            Who::Here => None,
+            Who::Device(_) => {
+                let port = self.devices.shown.get().network.port;
+                Some(AboutDevice {
+                    name: own_name(),
+                    addresses: network::addresses_of(self, port.unwrap_or(PORT)).await,
+                })
+            }
+        };
+        let home = std::env::home_dir();
+        Welcome {
+            identity: self.identity.clone(),
+            rights: who.rights(),
+            home: home.map(|home| files::uri(&home)),
+            path_style: Some(files::STYLE),
+            device,
+        }
     }
 
     /// What an agent works with.
@@ -207,7 +247,7 @@ impl Host {
     /// The model for a new session. If nobody knows any, for example right after the first start,
     /// this blocks until there's a list.
     pub fn default_model(&self) -> Result<ModelChoice, Fault> {
-        if let Some(model) = next_model(&self.remembered.get()) {
+        if let Some(model) = self.remembered.get().next_model() {
             return Ok(model);
         }
         let start = Instant::now();
@@ -223,7 +263,7 @@ impl Host {
                 let wanted = self.models_wanted();
                 (wanted.answered >= turn).then(|| wanted.problem.clone())
             };
-            if let Some(model) = next_model(&self.remembered.get()) {
+            if let Some(model) = self.remembered.get().next_model() {
                 return Ok(model);
             }
             let problem = match problem {
@@ -249,10 +289,32 @@ impl Host {
 
     /// The model for the next new session. Blocks if it's another one.
     pub fn prefer(&self, model: ModelChoice) -> Result<(), Fault> {
-        let changed = self.remembered.change(|memory| memory.model = Some(model));
+        let changed = self.remembered.change(|memory| {
+            // With other models, the user didn't see what this is.
+            if model.has_long_context() {
+                memory.long_context = model.long_context.or(memory.long_context);
+            }
+            memory.model = Some(model);
+        });
         changed.map_err(not_saved)?;
         self.show_memory();
         Ok(())
+    }
+
+    /// What the user has chosen in Copilot, see [`Memory::copilot_long_context`]. Blocks if that's
+    /// something else than before.
+    pub fn follow_copilot(&self, long_context: bool) {
+        let before = self.remembered.get().long_context();
+        let change = |memory: &mut Memory| memory.copilot_long_context = Some(long_context);
+        if let Err(error) = self.remembered.change(change) {
+            // The next look finds it out again.
+            tracing::warn!(%error, "couldn't remember what was chosen in Copilot");
+        }
+        if self.remembered.get().long_context() != before {
+            self.show_memory();
+            // It counts for those where nobody has chosen, too.
+            self.sessions.tell_all(|| Job::ModelsChanged);
+        }
     }
 
     /// Tells clients what the host remembers. Several things may change at once, so everyone looks
@@ -260,8 +322,12 @@ impl Host {
     fn show_memory(&self) {
         self.about.change(&self.hub, |state| {
             let memory = self.remembered.get();
-            state.model = next_model(&memory).as_ref().map(models::selection);
+            state.model = memory.next_model().as_ref().map(models::selection);
             state.trusted_folders = show_folders(&memory.trusted_folders);
+        });
+        self.root.set_agent(&self.hub, || {
+            let memory = self.remembered.get();
+            models::agent(&memory.models, memory.long_context())
         });
     }
 
@@ -295,7 +361,9 @@ impl Host {
                     let saved = tokio::task::spawn_blocking(move || {
                         let change = |memory: &mut Memory| memory.models.clone_from(&models);
                         let saved = host.remembered.change(change);
-                        host.root.set_models(&host.hub, &models);
+                        let long_context = host.remembered.get().long_context();
+                        let agent = || models::agent(&models, long_context);
+                        host.root.set_agent(&host.hub, agent);
                         host.imports.set_models(&models);
                         saved?;
                         host.show_memory();
@@ -557,20 +625,6 @@ fn signed_in(who: SignedIn) -> SignIn {
         account: who.account,
         through: who.through,
     }
-}
-
-fn next_model(memory: &Memory) -> Option<ModelChoice> {
-    let is_known = |choice: &&ModelChoice| {
-        let mut models = memory.models.iter();
-        memory.models.is_empty() || models.any(|info| info.id == choice.model)
-    };
-    let first = || Some(ModelChoice::new(memory.models.first()?, None));
-    memory
-        .model
-        .as_ref()
-        .filter(is_known)
-        .cloned()
-        .or_else(first)
 }
 
 fn show_folders(folders: &[std::path::PathBuf]) -> Vec<String> {

@@ -45,7 +45,7 @@ use kedge_core::{
 use kedge_extensions::{self as extensions, News};
 use kedge_import::Source;
 use kedge_link::{
-    extension::{self, Context, Cost, SessionExtra},
+    extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra},
     files,
 };
 use kedge_store::{Session, StoreError};
@@ -511,6 +511,11 @@ impl Open {
         Ok(self.scratch.insert(scratch).clone())
     }
 
+    pub fn add_file(&mut self, piece: &AddFile) -> Result<AddedFile, Fault> {
+        let folder = self.scratch()?;
+        crate::files::add(&folder, piece)
+    }
+
     pub fn is_at_rest(&self) -> bool {
         self.agent.agent().is_at_rest()
     }
@@ -602,14 +607,20 @@ impl Open {
         Ok(answer?.into())
     }
 
-    /// Tells the agent what its model can do now. If the session was imported before anyone knew
-    /// the models, it can't know that.
-    pub fn refresh_model(&mut self) {
+    /// The model of this session, with what's known about it now. The next prompt is for this one.
+    fn current_model(&self) -> ModelChoice {
         let choice = self.agent.agent().model();
         let current = self.host.remembered.choose_again(choice);
-        let Some(current) = current.filter(|current| current != choice) else {
+        current.unwrap_or_else(|| choice.clone())
+    }
+
+    /// Tells the agent what its model can do now. If the session was imported before anyone knew
+    /// the models, or if an earlier version has saved it, it can't know that.
+    pub fn refresh_model(&mut self) {
+        let current = self.current_model();
+        if current == *self.agent.agent().model() {
             return;
-        };
+        }
         if let Ok((_, mut events)) = self.give(Input::UseModel(current)) {
             // It's still the same model, so this doesn't say anything about new sessions.
             events.retain(|event| !matches!(event, Event::ModelChosen(_)));
@@ -1140,7 +1151,8 @@ impl Open {
         let context = self.agent.agent().context();
         self.gauges.context = Some(Context {
             used: context.used,
-            limit: context.limit,
+            // The agent may only learn it with the next prompt.
+            limit: context.limit.min(self.current_model().context_limit()),
         });
         match self
             .host
@@ -1156,7 +1168,6 @@ impl Open {
     }
 
     fn meta(&self) -> Option<ahp_types::common::JsonObject> {
-        let model = self.agent.agent().model();
         let import = self.source.as_ref().map(|source| {
             let mut import = summary::import(self.agent.info(), source);
             let problem = self.import_problem.as_ref().map(|problem| {
@@ -1169,7 +1180,7 @@ impl Open {
         });
         extension::to_meta(&SessionExtra {
             trusted: Some(self.is_trusted()),
-            model: Some(models::selection(model)),
+            model: Some(models::selection(&self.current_model())),
             damaged: None,
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
