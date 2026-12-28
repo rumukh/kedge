@@ -189,11 +189,6 @@ impl Notice {
         };
         let button = |id: &'static str, label: &'static str| Button::new(id).small().label(label);
         match self {
-            Self::NoHost(_) => vec![
-                button("try", "Try again")
-                    .outline()
-                    .on_click(move |_, _, _| link.try_again()),
-            ],
             Self::SignedOut(_) => vec![
                 button("sign-in", "Sign in with GitHub")
                     .primary()
@@ -226,7 +221,10 @@ impl Notice {
                     .outline()
                     .on_click(sign_in(Some(true))),
             ],
-            Self::Connecting { .. } | Self::Preparing(_) | Self::NotSaved(_) => Vec::new(),
+            // Everything else gets better by itself.
+            Self::Connecting { .. } | Self::NoHost(_) | Self::Preparing(_) | Self::NotSaved(_) => {
+                Vec::new()
+            }
         }
     }
 }

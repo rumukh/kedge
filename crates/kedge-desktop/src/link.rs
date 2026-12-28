@@ -8,7 +8,6 @@ use std::{
     future::{Future, pending},
     io,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -33,18 +32,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tokio::{
     runtime::{self, Runtime},
-    sync::{
-        Notify,
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        watch,
-    },
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     time::sleep,
 };
 
-/// How long to wait before trying to reach a host again.
-const RETRY: Duration = Duration::from_secs(1);
-
-/// The same for a list that the host couldn't give.
+/// How long to wait before asking again for a list that the host couldn't give.
 const RETRY_LIST: Duration = Duration::from_secs(3);
 
 const LONGEST_STOP: Duration = Duration::from_millis(200);
@@ -126,16 +118,15 @@ impl Engine {
     /// Goes on trying for as long as somebody takes the updates.
     pub fn connect(&self, options: Options) -> (Link, UnboundedReceiver<Update>) {
         let (updates, received) = unbounded_channel();
-        let (sender, client) = watch::channel(None);
-        let again = Arc::new(Notify::new());
+        let _here = self.runtime.enter();
+        let (client, events) = Client::start(options);
         let follower = Follower {
             updates,
             root: None,
             models: Vec::new(),
         };
-        let connect = follower.follow(options, sender, again.clone());
-        self.runtime.spawn(connect);
-        (Link { client, again }, received)
+        self.runtime.spawn(follower.follow(client.clone(), events));
+        (Link(Some(client)), received)
     }
 }
 
@@ -145,28 +136,19 @@ impl Engine {
 /// be awaited anywhere, but better not on the UI thread: a prompt with images takes a while to
 /// write.
 #[derive(Clone)]
-pub struct Link {
-    client: watch::Receiver<Option<Client>>,
-    again: Arc<Notify>,
-}
+pub struct Link(Option<Client>);
 
 impl Link {
     /// Leads to no host at all, for tests and for pictures of the window.
     pub fn to_nowhere() -> Self {
-        let (sender, client) = watch::channel(None);
-        // Without it, everybody would hear that the connection was closed.
-        std::mem::forget(sender);
-        Self {
-            client,
-            again: Arc::default(),
-        }
+        Self(None)
     }
 
-    async fn client(&self) -> Result<Client, Failure> {
-        let mut client = self.client.clone();
-        let there = client.wait_for(Option::is_some).await;
-        let client = there.map_err(|_| Failure::Closed)?.clone();
-        client.ok_or(Failure::Closed)
+    async fn client(&self) -> &Client {
+        match &self.0 {
+            Some(client) => client,
+            None => pending().await,
+        }
     }
 
     /// Sends a request until it has an answer, so it has to be one that can be repeated.
@@ -175,7 +157,7 @@ impl Link {
         method: &str,
         params: impl Serialize,
     ) -> Result<R, Failure> {
-        self.client().await?.request(method, params).await
+        self.client().await.request(method, params).await
     }
 
     /// Changes something in a session or a chat. Returns once the host has saved it.
@@ -184,24 +166,19 @@ impl Link {
         channel: &str,
         action: &StateAction,
     ) -> Result<Dispatched, Failure> {
-        self.client().await?.dispatch(channel, action).await
+        self.client().await.dispatch(channel, action).await
     }
 
     /// Follows a session or a chat. For a chat, `turns` limits how many of its newest turns come
     /// at first.
     pub async fn subscribe(&self, channel: &str, turns: Option<u32>) -> Result<(), Failure> {
-        self.client().await?.subscribe(channel, turns).await
+        self.client().await.subscribe(channel, turns).await
     }
 
     pub fn unsubscribe(&self, channel: &str) {
-        if let Some(client) = &*self.client.borrow() {
+        if let Some(client) = &self.0 {
             client.unsubscribe(channel);
         }
-    }
-
-    /// Doesn't wait any longer before trying again to reach a host.
-    pub fn try_again(&self) {
-        self.again.notify_waiters();
     }
 }
 
@@ -252,26 +229,7 @@ struct Follower {
 }
 
 impl Follower {
-    async fn follow(
-        mut self,
-        options: Options,
-        there: watch::Sender<Option<Client>>,
-        again: Arc<Notify>,
-    ) {
-        let (client, mut events) = loop {
-            match Client::connect(options.clone()).await {
-                Ok(connected) => break connected,
-                Err(problem) => self.tell(Update::Connection(Connection::NoHost(problem))),
-            }
-            if self.updates.is_closed() {
-                return;
-            }
-            tokio::select! {
-                () = sleep(RETRY) => {}
-                () = again.notified() => {}
-            }
-        };
-        there.send_replace(Some(client.clone()));
+    async fn follow(mut self, client: Client, mut events: UnboundedReceiver<Event>) {
         let mut listing = Listing::default();
         while !self.updates.is_closed() {
             let event = tokio::select! {
