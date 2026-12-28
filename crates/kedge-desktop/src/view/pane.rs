@@ -210,7 +210,11 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editor = cx.new(|cx| Editor::new(window, cx));
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::new(window, cx);
+            editor.set_is_elsewhere(!key.host.is_here());
+            editor
+        });
         let subscriptions = vec![
             cx.subscribe(&hosts, Self::host_changed),
             cx.subscribe(&editor, Self::editor_changed),
@@ -360,6 +364,12 @@ impl Pane {
     pub fn extra(&self, cx: &App) -> SessionExtra {
         let session = self.host(cx).session(&self.key.session);
         session.map(host::extra).unwrap_or_default()
+    }
+
+    /// Why a prompt that the user has sent takes so long to get to the host.
+    pub fn trouble(&self) -> Option<&str> {
+        let mut problems = self.outbox.iter().filter_map(|it| it.problem.as_deref());
+        problems.next()
     }
 
     /// Whether the agent waits for an answer.

@@ -13,7 +13,7 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
-use gpui_kit::{App, Window, point, px, test::TestWindowExt as _};
+use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     folder::Folder,
     sessions::State,
@@ -231,7 +231,7 @@ fn data() -> PathBuf {
 }
 
 /// Where the rig wants the agent to work.
-fn project() -> String {
+pub fn project() -> String {
     let project = data().parent().unwrap().join("project");
     project.to_str().unwrap().to_owned()
 }
@@ -519,8 +519,11 @@ async fn waiting(app: &mut Driver) {
     app.until_pane("prompt in the editor", is_changing).await;
     app.write("!");
     app.press("enter");
-    app.wait(Duration::from_secs(8)).await;
+    app.until_pane("a word about the disk", |pane, _| pane.trouble().is_some())
+        .await;
     app.picture("not-saved");
+    // By then, it has come once more.
+    app.wait(Duration::from_secs(1)).await;
     drop(file);
     app.until_pane("same order", is(&["One", "Three", "Two and a half!!!"]))
         .await;
@@ -816,20 +819,23 @@ fn bitmap(width: u32, height: u32) -> Vec<u8> {
     file
 }
 
+/// Places where people drop files.
+pub fn beside_the_text(window: &Window) -> Point<Pixels> {
+    let size = window.viewport_size();
+    point(size.width * 0.6, size.height * 0.2)
+}
+
+pub fn into_the_text(window: &Window) -> Point<Pixels> {
+    let button = window.find("send").bounds();
+    point(window.viewport_size().width * 0.6, button.top() - px(20.0))
+}
+
 async fn drops(app: &mut Driver) {
     let project = PathBuf::from(project());
     let files = ["one.rs", "two.rs", "three.rs", "four.rs"].map(|name| project.join(name));
     for file in &files {
         std::fs::write(file, "").unwrap();
     }
-    let beside_the_text = |window: &Window| {
-        let size = window.viewport_size();
-        point(size.width * 0.6, size.height * 0.2)
-    };
-    let into_the_text = |window: &Window| {
-        let button = window.find("send").bounds();
-        point(window.viewport_size().width * 0.6, button.top() - px(20.0))
-    };
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
     app.drop_files(std::slice::from_ref(&project), beside_the_text);

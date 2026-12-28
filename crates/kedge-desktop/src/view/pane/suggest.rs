@@ -212,6 +212,7 @@ fn suggest_file(root: &Folder, found: &Found) -> Suggestion {
         choice: Choice::File(File {
             path: root.join(&found.path),
             label,
+            is_here: false,
         }),
     }
 }

@@ -31,7 +31,7 @@ use super::{Event, PATIENCE, Pane, TURNS};
 use crate::{
     message,
     store::{OnItsWay, Store, What},
-    work::{When, insist},
+    work::{When, insist, obstacle_in},
 };
 
 /// A prompt goes out after this, even if it isn't on the disk yet.
@@ -100,6 +100,35 @@ impl Sending {
 
     pub fn is_removal(&self) -> bool {
         self.what == What::Remove
+    }
+}
+
+/// Why the host doesn't have a prompt.
+enum NotSent {
+    /// Nobody knows whether it has it.
+    Unknown(String),
+    NoSession(String),
+    Refused(String),
+}
+
+impl NotSent {
+    /// For the user.
+    fn text(&self) -> &str {
+        let (Self::Unknown(text) | Self::NoSession(text) | Self::Refused(text)) = self;
+        text
+    }
+}
+
+impl From<Failure> for NotSent {
+    fn from(failure: Failure) -> Self {
+        let text = failure.to_string();
+        match failure {
+            Failure::Closed | Failure::Strange(_) => Self::Unknown(text),
+            _ if matches!(failure.code(), Some(NOT_FOUND | SESSION_NOT_FOUND)) => {
+                Self::NoSession(text)
+            }
+            _ => Self::Refused(text),
+        }
     }
 }
 
@@ -365,11 +394,13 @@ impl Pane {
             let uri = self.host(cx).paths.uri(&folder)?;
             Some((folder, uri, start.has_trusted()))
         });
-        let link = self.host(cx).link.clone();
+        let host = self.host(cx);
+        let (link, paths) = (host.link.clone(), host.paths.clone());
+        let place = host.place().map(str::to_owned);
         let (session, chat) = (self.key.session.clone(), self.chat.clone());
         let written = cx.try_global::<Store>().map(Store::written);
         let patience = cx.background_executor().timer(LONGEST_SAVE);
-        let trouble = self.listen_to_trouble(id, cx);
+        let mut trouble = self.listen_to_trouble(id, cx);
         let before = self.outbox.before.take();
         let (running, end) = oneshot::channel::<()>();
         let work = cx.background_spawn(async move {
@@ -381,6 +412,10 @@ impl Pane {
             if let Some(written) = written {
                 select(written, patience).await;
             }
+            // The device may be away for hours, and the user is still here.
+            if let Some(obstacle) = obstacle_in(&prompt) {
+                return Err(NotSent::Refused(obstacle));
+            }
             if let Some((folder, uri, is_trusted)) = start {
                 if is_trusted {
                     link.trust(&folder, true).await?;
@@ -389,15 +424,21 @@ impl Pane {
                 link.subscribe(&session, None).await?;
                 link.subscribe(&chat, Some(TURNS)).await?;
             }
+            let mut prompt = Arc::unwrap_or_clone(prompt);
+            let tell = |file: &str| {
+                let place = place.as_deref().unwrap_or("the host");
+                trouble(format!("Copying {file} to {place}…"));
+            };
+            let brought = link.bring_files(&session, &mut prompt, &paths, tell).await;
+            brought.map_err(NotSent::Refused)?;
             let (name, when) = (about.name, about.when);
             let prompt = message::message(&prompt, about.model, about.kept);
-            match about.what {
-                What::New => insist(|| link.prompt(&chat, &name, &prompt, when), trouble).await,
-                What::Change => {
-                    insist(|| link.change_waiting(&chat, &name, &prompt, when), trouble).await
-                }
-                What::Remove => insist(|| link.remove_waiting(&chat, &name, when), trouble).await,
-            }
+            let send = async || match about.what {
+                What::New => link.prompt(&chat, &name, &prompt, when).await,
+                What::Change => link.change_waiting(&chat, &name, &prompt, when).await,
+                What::Remove => link.remove_waiting(&chat, &name, when).await,
+            };
+            Ok(link.with_tokio(insist(send, trouble)).await?)
         });
         let task = cx.spawn(async move |this, cx| {
             let done = work.await;
@@ -431,15 +472,14 @@ impl Pane {
         move |problem| drop(trouble.send(problem))
     }
 
-    fn sent(&mut self, id: PromptId, done: Result<(), Failure>, cx: &mut Context<Self>) {
+    fn sent(&mut self, id: PromptId, done: Result<(), NotSent>, cx: &mut Context<Self>) {
         self.outbox.delivery = None;
         let mut prompts = self.outbox.prompts.iter();
         let Some(index) = prompts.position(|sending| sending.id == id) else {
             return;
         };
-        // Nobody knows whether the host has it. So it stays in the draft, and the app sends it again
-        // after a restart. The host counts it once.
-        if let Err(problem @ (Failure::Closed | Failure::Strange(_))) = done {
+        // It stays in the draft, and the app sends it again after a restart. The host counts it once.
+        if let Err(NotSent::Unknown(problem)) = done {
             let text = format!("{problem} Kedge sends it again when it's started again.");
             let sending = &mut self.outbox.prompts[index];
             sending.problem = Some(text.into());
@@ -447,14 +487,11 @@ impl Pane {
             return self.outbox_changed(cx);
         }
         let sending = self.outbox.withdraw(index);
-        // Without the session, there's nothing to take back.
-        let is_over = sending.is_removal()
-            && done.as_ref().is_err_and(|problem| {
-                matches!(problem.code(), Some(NOT_FOUND | SESSION_NOT_FOUND))
-            });
         self.editor.update(cx, |editor, cx| match &done {
-            Err(problem) if !is_over => editor.failed(id, problem.to_string(), cx),
-            _ => editor.arrived(id, cx),
+            // Without the session, there's nothing to take back.
+            Err(NotSent::NoSession(_)) if sending.is_removal() => editor.arrived(id, cx),
+            Err(problem) => editor.failed(id, problem.text(), cx),
+            Ok(()) => editor.arrived(id, cx),
         });
         if done.is_ok() && !sending.is_removal() {
             self.outbox.arrived.push(sending.name.clone());

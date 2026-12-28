@@ -311,6 +311,7 @@ mod tests {
                 Part::File(File {
                     path: "src/é main.rs".into(),
                     label: "main.rs".into(),
+                    is_here: false,
                 }),
                 text(" and "),
                 Part::Image(image("aa", Some("shot.png"))),

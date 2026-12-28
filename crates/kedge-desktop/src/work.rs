@@ -3,7 +3,7 @@
 //! All of this can be repeated if nobody knows whether it has worked: names and IDs come from
 //! here, and the host counts each of them once.
 
-use std::time::Duration;
+use std::{fs, path::Path, time::Duration};
 
 use ahp_types::{
     actions::StateAction,
@@ -16,6 +16,7 @@ use ahp_types::{
     state::{Message, ModelSelection, PendingMessageKind},
 };
 use jiff::Timestamp;
+use kedge_editor::{Part, Prompt};
 use kedge_link::{
     client::Failure,
     extension::{
@@ -27,7 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::{folder::Folder, link::Link};
+use crate::{
+    folder::{Folder, Paths},
+    link::Link,
+};
 
 /// How long to wait before something is sent again that the host couldn't save.
 const PAUSES: [Duration; 4] = [
@@ -187,6 +191,31 @@ impl Link {
         self.dispatch(chat, &action(change)).await.map(drop)
     }
 
+    /// Copies the files of a prompt that are only [on this device](kedge_editor::File::is_here), and
+    /// tells the agent where they are now. `tell` gets the name of each one.
+    ///
+    /// The error is for the user.
+    pub async fn bring_files(
+        &self,
+        session: &str,
+        prompt: &mut Prompt,
+        paths: &Paths,
+        mut tell: impl FnMut(&str),
+    ) -> Result<(), String> {
+        let files = prompt.parts.iter_mut().filter_map(|part| match part {
+            Part::File(file) if file.is_here => Some(file),
+            _ => None,
+        });
+        for file in files {
+            tell(&file.label);
+            let there = self.add_file(session, Path::new(&file.path)).await?;
+            let path = paths.path(&there);
+            file.path = path.ok_or("The host has the file, but says strange things about it.")?;
+            file.is_here = false;
+        }
+        Ok(())
+    }
+
     pub async fn remove_waiting(&self, chat: &str, id: &str, when: When) -> Done {
         let change = json!({
             "type": "chat/pendingMessageRemoved",
@@ -303,9 +332,26 @@ impl Link {
     }
 }
 
+/// Why one of the files of a prompt can't go to another device, if that's clear already. Blocks.
+pub fn obstacle_in(prompt: &Prompt) -> Option<String> {
+    prompt.parts.iter().find_map(|part| {
+        let Part::File(file) = part else { return None };
+        let info = file.is_here.then(|| fs::metadata(&file.path))?;
+        match info {
+            Ok(info) if info.is_file() => None,
+            Ok(_) => Some(format!(
+                "{} is a folder. Only files can go to another device.",
+                file.path
+            )),
+            Err(_) => Some(format!("{} isn't there any more.", file.path)),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use ahp_types::messages::JsonRpcError;
+    use kedge_editor::File;
 
     use super::*;
 
@@ -342,6 +388,28 @@ mod tests {
         let failure = done.await.unwrap_err();
         assert_eq!(failure.code(), Some(CONFLICT));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn only_files_can_go_to_another_device() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.txt");
+        fs::write(&path, "a").unwrap();
+        let prompt = |path: &Path, is_here: bool| Prompt {
+            parts: vec![Part::File(File {
+                path: path.to_string_lossy().into_owned(),
+                label: "a".into(),
+                is_here,
+            })],
+        };
+        assert_eq!(obstacle_in(&prompt(&path, true)), None);
+        let problem = obstacle_in(&prompt(folder.path(), true)).unwrap();
+        assert!(problem.contains("is a folder"), "{problem}");
+        fs::remove_file(&path).unwrap();
+        let problem = obstacle_in(&prompt(&path, true)).unwrap();
+        assert!(problem.ends_with("isn't there any more."), "{problem}");
+        // Those on the other device are none of our business.
+        assert_eq!(obstacle_in(&prompt(&path, false)), None);
     }
 
     #[test]

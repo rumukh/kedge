@@ -5,9 +5,10 @@
 //! done before they reach the window, such as laying out a long chat.
 
 use std::{
-    future::{Future, pending},
+    future::{Future, pending, poll_fn},
     io,
-    pin::Pin,
+    path::Path,
+    pin::{Pin, pin},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -156,7 +157,8 @@ impl Connector {
             notebook,
         };
         self.0.spawn(follower.follow(client.clone(), events));
-        (Link(Some(client)), received)
+        let link = Link(Some((client, self.0.clone())));
+        (link, received)
     }
 }
 
@@ -166,7 +168,7 @@ impl Connector {
 /// be awaited anywhere, but better not on the UI thread: a prompt with images takes a while to
 /// write.
 #[derive(Clone)]
-pub struct Link(Option<Client>);
+pub struct Link(Option<(Client, Handle)>);
 
 impl Link {
     /// Leads to no host at all, for tests and for pictures of the window.
@@ -176,9 +178,21 @@ impl Link {
 
     async fn client(&self) -> &Client {
         match &self.0 {
-            Some(client) => client,
+            Some((client, _)) => client,
             None => pending().await,
         }
+    }
+
+    /// Runs something that needs Tokio, for example because it waits for a while. The threads of the
+    /// window don't have that.
+    pub async fn with_tokio<T>(&self, work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        let handle = self.0.as_ref().map(|(_, handle)| handle);
+        poll_fn(|context| {
+            let _here = handle.map(Handle::enter);
+            work.as_mut().poll(context)
+        })
+        .await
     }
 
     /// Sends a request until it has an answer, so it has to be one that can be repeated.
@@ -199,6 +213,13 @@ impl Link {
         self.client().await.dispatch(channel, action).await
     }
 
+    /// Copies a file from this device for the agent of a session. Returns its URI there, or an error
+    /// for the user.
+    pub async fn add_file(&self, session: &str, path: &Path) -> Result<Uri, String> {
+        let adding = self.client().await.add_file(session, path);
+        self.with_tokio(adding).await
+    }
+
     /// Follows a session or a chat. For a chat, `turns` limits how many of its newest turns come
     /// at first.
     pub async fn subscribe(&self, channel: &str, turns: Option<u32>) -> Result<(), Failure> {
@@ -206,7 +227,7 @@ impl Link {
     }
 
     pub fn unsubscribe(&self, channel: &str) {
-        if let Some(client) = &self.0 {
+        if let Some((client, _)) = &self.0 {
             client.unsubscribe(channel);
         }
     }
@@ -401,6 +422,12 @@ async fn at(time: Option<Instant>) {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+    use kedge_link::{
+        client::{Patience, Target},
+        place::Place,
+    };
+
     use super::*;
 
     /// Otherwise, they couldn't be made on another thread than the one of the window.
@@ -409,5 +436,24 @@ mod tests {
         fn can_go<T: Send>() {}
         can_go::<Update>();
         can_go::<Link>();
+    }
+
+    #[test]
+    fn the_threads_of_the_window_can_wait_too() {
+        let engine = Engine::start().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let options = Options {
+            to: Target::Here {
+                place: Place::new(folder.path()).unwrap(),
+                host: None,
+            },
+            name: "a test".into(),
+            version: "1".into(),
+            patience: Patience::HERE,
+        };
+        let (link, _updates) = engine.connector().connect(options, None);
+        // Without Tokio, this would panic.
+        let wait = link.with_tokio(async { sleep(RETRY_LIST).await });
+        assert_eq!(wait.now_or_never(), None);
     }
 }

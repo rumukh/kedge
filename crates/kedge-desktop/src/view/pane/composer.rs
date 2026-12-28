@@ -210,17 +210,10 @@ impl Pane {
     }
 
     fn add_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if let Some(place) = self.host(cx).place() {
-            let problem = format!(
-                "Files on this computer can't go to {place} yet. Copy the file there first. \
-                 Pictures that you paste here work."
-            );
-            self.problem = Some(problem.into());
-            return cx.notify();
-        }
         let files = paths.iter().map(|path| File {
             path: path.to_string_lossy().into_owned(),
             label: words::file(path),
+            is_here: false,
         });
         let files = files.collect();
         self.editor

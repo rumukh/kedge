@@ -96,7 +96,12 @@ impl Paths {
 
     /// `None` if it's not the URI of a folder there.
     pub fn folder(&self, uri: &str) -> Option<Folder> {
-        files::path_there(uri, self.style).map(Folder)
+        self.path(uri).map(Folder)
+    }
+
+    /// The same for a file.
+    pub fn path(&self, uri: &str) -> Option<String> {
+        files::path_there(uri, self.style)
     }
 
     /// `None` if it can't be a path there.

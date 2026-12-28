@@ -1,6 +1,6 @@
 //! The window of a laptop, with the sessions of a server in it.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use ahp_types::state::{SessionStatus, SessionSummary};
 use gpui_kit::App;
@@ -18,7 +18,10 @@ use crate::{
     driver::{Driver, Part, Test, play as play_with},
     pair::{self, Pair, Weather, introduce},
     rig::{Follower, Rig, calls},
-    tests::{asked, change_first_line, draft, is_called, send, start, state_of, tell_the_rig},
+    tests::{
+        asked, beside_the_text, change_first_line, draft, into_the_text, is_called, project, send,
+        start, state_of, tell_the_rig,
+    },
 };
 
 pub const ALL: &[Test] = &[
@@ -105,6 +108,7 @@ pub fn play(part: &str) {
         "devices/arrive" => play_with(see_them_arrive),
         "devices/watch" => play_with(only_watch),
         "devices/new" => play_with(pair_and_forget),
+        "devices/remember" => play_with(remember),
         _ => panic!("nobody knows the part {part}"),
     }
 }
@@ -205,6 +209,30 @@ async fn work_there(app: &mut Driver) {
     app.until_pane("empty prompt", |pane, cx| draft(pane, cx).is_empty())
         .await;
 
+    // A file from here goes along. Both devices are on this computer, so the test can look at it.
+    let project = PathBuf::from(project());
+    std::fs::write(project.join("note.txt"), "From the laptop").unwrap();
+    app.drop_files(std::slice::from_ref(&project), beside_the_text);
+    app.press("enter");
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("a-folder");
+    assert_eq!(app.look(draft).trim(), "project");
+    app.press("backspace");
+    app.press("backspace");
+    app.until_pane("empty prompt", |pane, cx| draft(pane, cx).is_empty())
+        .await;
+    app.drop_files(&[project.join("note.txt")], into_the_text);
+    app.picture("a-file");
+    app.press("enter");
+    app.until_turns(3).await;
+    let text = app.look(|pane, cx| {
+        let chat = pane.state(cx).unwrap();
+        chat.turns.last().unwrap().message.text.clone()
+    });
+    let there = text.trim().trim_matches('`');
+    assert!(!there.starts_with(&*project.to_string_lossy()), "{text}");
+    assert_eq!(std::fs::read_to_string(there).unwrap(), "From the laptop");
+
     tell_the_rig("works");
     app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
         .await;
@@ -237,7 +265,7 @@ async fn work_there(app: &mut Driver) {
     })
     .await;
     tell_the_rig("waits");
-    app.until_turns(3).await;
+    app.until_turns(4).await;
     app.until_it("a quiet list", |frame, cx| {
         state_of(frame, "Made there", cx) == Some(State::Quiet)
     })
@@ -259,7 +287,7 @@ async fn start_without_it(app: &mut Driver) {
     app.wait(Duration::from_millis(600)).await;
     app.picture("empty");
     tell_the_rig("alone");
-    app.until_turns(3).await;
+    app.until_turns(4).await;
     assert_eq!(app.look(draft), "Half a sen");
     app.picture("back");
 }
@@ -341,6 +369,15 @@ async fn only_watch(app: &mut Driver) {
     app.wait(Duration::from_millis(500)).await;
     app.picture("watching");
     assert!(app.look(|pane, cx| is_called(pane, "Watch me", cx) && pane.can_close(cx)));
+}
+
+/// Leaves the app some time to learn what there is on the other device.
+async fn remember(app: &mut Driver) {
+    app.until_it("the sessions of the server", |frame, cx| {
+        server(frame, cx).is_some_and(|host| host.sessions.is_complete)
+    })
+    .await;
+    app.wait(Duration::from_secs(5)).await;
 }
 
 async fn pair_and_forget(app: &mut Driver) {
