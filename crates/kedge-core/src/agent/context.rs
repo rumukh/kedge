@@ -470,7 +470,7 @@ fn is_forgotten(state: &State, now: Timestamp, minutes: u32) -> bool {
         _ => false,
     };
     let is_promised = match (&state.stretch, model.cache_minutes_from_start) {
-        (Some(head), Some(minutes)) if !is_over(head.since, minutes) => {
+        (Some(head), Some(minutes)) if !is_over(head.began, minutes) => {
             // If it has never answered in this stretch, its server doesn't know it.
             state.history[head.messages..].iter().rev().any(is_own)
         }

@@ -227,7 +227,11 @@ pub(super) struct Fresh {
 /// The fixed part of the current stretch.
 #[derive(Clone, Debug)]
 pub(super) struct Head {
+    /// When the model's memory began. That may have been in an earlier one, see
+    /// [`State::unseen_since`].
     pub since: Timestamp,
+    /// When this one has started.
+    pub began: Timestamp,
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     /// How many messages it started with.
@@ -634,6 +638,7 @@ impl State {
         };
         self.stretch = Some(Head {
             since: since.unwrap_or(at),
+            began: at,
             system: stretch.system.clone(),
             tools: stretch.tools.clone(),
             messages: stretch.history.len(),

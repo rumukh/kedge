@@ -658,6 +658,38 @@ fn some_servers_count_from_the_start_of_a_conversation() {
     assert!(is_smaller(&mut rig, 2, 70));
 }
 
+/// What others have said before the model could see it goes into the next stretch, however old it is.
+/// But no server has had that one for as long.
+#[test]
+fn a_promise_begins_with_the_stretch() {
+    let mut rig = Rig::new();
+    rig.compares = false;
+    rig.agent.consults(true);
+    let choice = ModelChoice {
+        cache_minutes_from_start: Some(12 * 60),
+        ..claude()
+    };
+    rig.send(Input::UseModel(choice)).unwrap();
+    rig.send(say(1, "Find the bug.", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    rig.advise(&["There's news."]);
+    let asked = rig.asked();
+    fail(&mut rig, &asked, ModelErrorKind::SignInNeeded);
+
+    rig.wait(Duration::from_secs(13 * 60 * 60));
+    rig.setup.tools = rig.setup.tools[..2].iter().cloned().collect();
+    rig.agent.set_setup(rig.setup.clone());
+    rig.send(say(2, "Try again.", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    rig.agent.consults(false);
+    rig.fill(300_000, &"x".repeat(23_000));
+    let asked = rig.asked();
+    rig.reply_to(&asked, vec![text("Done.")]);
+    rig.wait(Duration::from_secs(70 * 60));
+    rig.send(say(3, "Go on, please.", Delivery::Queue)).unwrap();
+    assert!(rig.asked().size > 300_000);
+}
+
 /// It isn't always the user who is away.
 #[test]
 fn a_command_that_takes_hours_is_a_long_break_too() {
