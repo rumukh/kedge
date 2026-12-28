@@ -27,6 +27,7 @@ const DATABASE: &str = "deletes everything in the database";
 const RIGHTS: &str = "lets agents do more without asking";
 const ACCOUNT: &str = "changes the account that all agents use";
 const SESSIONS: &str = "deletes sessions with everything in them";
+const DEVICES: &str = "changes which other devices can use the agents";
 
 const GROUPS: &[Group] = &[
     Group {
@@ -359,6 +360,15 @@ const GROUPS: &[Group] = &[
         rules: &[("kedge", "sign-in | sign-out")],
     },
     Group {
+        does: DEVICES,
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            ("kedge", "pair | devices revoke | devices rights"),
+            ("kedge", "devices rename | devices forget"),
+        ],
+    },
+    Group {
         does: SESSIONS,
         is_remote: false,
         is_guess: false,
@@ -377,7 +387,7 @@ const GROUPS: &[Group] = &[
         does: "stops what all agents are doing",
         is_remote: false,
         is_guess: false,
-        rules: &[("kedge", "stop-host")],
+        rules: &[("kedge", "stop-host | service remove")],
     },
     Group {
         does: "sends mail",
@@ -395,6 +405,7 @@ const VALUES: &[(&str, &str)] = &[
         "-C -c --git-dir --work-tree --namespace --exec-path --config-env",
     ),
     ("gh glab", "-R --repo --hostname"),
+    ("kedge", "--on"),
     (
         "npm",
         "--prefix -C -w --workspace --registry --tag --userconfig --otp",

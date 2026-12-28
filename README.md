@@ -2,7 +2,7 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
-> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. There is no installer yet. Extensions and remote control are being built.
+> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. There is no installer yet.
 
 A kedge is a small anchor a boat uses to pull itself forward.
 
@@ -50,19 +50,22 @@ Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and pu
 
 ## The command line
 
-`kedge` can do everything with sessions that the app can. Put it into the same folder as `kedge-host`.
+`kedge` can do everything with sessions that the app can. Put it into the same folder as the others.
 
 ```sh
 kedge                          # talk to an agent in this folder
 kedge new "Fix the tests"      # start a session, print the answer
 kedge prompt last "And now?"   # go on with it
 kedge list                     # also has the sessions of GitHub Copilot
+kedge pair                     # let another device work with the sessions here
+kedge --on server list         # do the same with the sessions on another device
 kedge --help
 ```
 
 - **The agents run in the background,** in `kedge-host`. They go on when `kedge` ends, and also when the host was restarted.
 - **Scripts** get JSON with `--json` and can tell from the exit code how it ended. With `--id`, a command can be repeated and the prompt still runs only once.
 - **Sessions of the Copilot app and CLI** are there, too, and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files. If you don't want a copy of everything, `kedge import --help` says how to turn that off.
+- **On other devices:** `kedge pair` shows a command to run on your PC or laptop, and a code to enter there. From then on, each command there also works with `--on NAME`. Everything is encrypted. If the network is down, what you've asked for waits, and then happens once. [docs/server.md](docs/server.md) explains how to have your agents on a server.
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `kedge sign-in` shows a code to enter on any device.
 - **Trust:** an agent asks before it changes anything, until you say `kedge trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md`. Best do that before the first prompt.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `kedge extension --help` has everything else.
