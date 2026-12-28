@@ -32,7 +32,7 @@ use crate::{
     message::{
         AssistantMessage, AssistantPart, Message, Part, StopReason, ToolCall, Usage, UserMessage,
     },
-    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    model::{Asked, ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
     tool::{CallCheck, ToolOutcome},
 };
@@ -1188,11 +1188,12 @@ impl Agent {
         if due.at > fx.now {
             return Some(due.at);
         }
-        let messages = self.state.answered.as_ref()?.messages;
+        let last = self.state.answered.as_ref()?;
+        let history = &self.state.history[..last.messages];
         let request = ModelRequest {
             // Without any, some servers refuse it.
             max_output_tokens: Some(1),
-            ..self.request(&self.state.history[..messages])?
+            ..self.request(history, &self.state.whom[..last.asked])?
         };
         let id = self.ids.request(fx.now);
         self.live.refreshing = Some(id);
@@ -1213,7 +1214,8 @@ impl Agent {
                 return Next::Again;
             }
         };
-        let Some(request) = self.request(&history) else {
+        let whom = self.whom(fx, purpose, &history);
+        let Some(request) = self.request(&history, &whom) else {
             return Next::Wait(None);
         };
         let id = self.ids.request(fx.now);
@@ -1223,17 +1225,48 @@ impl Agent {
         Next::Wait(None)
     }
 
-    /// A request with this history, which is that of the current stretch or a part of it.
-    fn request(&self, history: &[Arc<Message>]) -> Option<ModelRequest> {
-        let head = self.state.stretch.as_ref()?;
+    /// Who was asked in this stretch, and at the end who gets this request.
+    fn whom(&mut self, fx: &mut Effects, purpose: Purpose, history: &[Arc<Message>]) -> Vec<Asked> {
         let model = &self.state.carried.model;
-        Some(ModelRequest {
+        let now = Asked {
+            from: 0,
             model: model.model.clone(),
             effort: model.effort.clone(),
-            asked: Vec::new(),
+        };
+        if purpose == Purpose::Summary && history.len() == 1 {
+            // The model is only told what has happened, so that's a conversation of its own.
+            return vec![now];
+        }
+        let is_same = |last: &Asked| last.model == now.model && last.effort == now.effort;
+        if !self.state.whom.last().is_some_and(is_same) {
+            let Asked { model, effort, .. } = now;
+            self.save(fx, Record::Asked { model, effort });
+        }
+        let mut whom = self.state.whom.clone();
+        if purpose == Purpose::Summary {
+            // It has what the last request had, but not the reply, and then the instruction.
+            let instruction = history.len() - 1;
+            for asked in &mut whom {
+                asked.from = asked.from.min(instruction);
+            }
+        }
+        whom
+    }
+
+    /// A request to the last one of these, with the start of this stretch.
+    fn request(&self, history: &[Arc<Message>], whom: &[Asked]) -> Option<ModelRequest> {
+        let head = self.state.stretch.as_ref()?;
+        let now = whom.last()?;
+        Some(ModelRequest {
+            model: now.model.clone(),
+            effort: now.effort.clone(),
+            asked: match whom {
+                [_] => Vec::new(),
+                _ => whom.to_vec(),
+            },
             system: head.system.clone(),
             tools: head.tools.clone(),
-            history: context::readable(history, model.accepts_images),
+            history: context::readable(history, self.state.carried.model.accepts_images),
             cache_key: self.session.to_string(),
             max_output_tokens: None,
         })

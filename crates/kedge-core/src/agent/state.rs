@@ -29,6 +29,7 @@ use crate::{
         AssistantMessage, AssistantPart, Message, StopReason, ToolCall, ToolResult, Usage,
         UserMessage,
     },
+    model::Asked,
     time::Timestamp,
     tool::ToolSpec,
 };
@@ -196,10 +197,14 @@ pub(super) struct State {
     /// What the model gets, apart from the system prompt and the tools.
     pub history: Vec<Arc<Message>>,
     pub measured: Option<Measured>,
+    /// Who was asked in this stretch, see [`ModelRequest::asked`]. There's also an entry if nothing
+    /// has changed, but not in stretches of earlier versions before their next request.
+    ///
+    /// [`ModelRequest::asked`]: crate::model::ModelRequest::asked
+    pub whom: Vec<Asked>,
+    /// How many messages of the history were in a request that `whom` knows about, or are the reply.
+    pub seen: usize,
     pub answered: Option<Answered>,
-    /// The effort for new requests, and since when. All of them since the last answer, the current
-    /// one last.
-    pub efforts: Vec<(Timestamp, Option<String>)>,
     /// What a model has refused and still gets.
     pub refused: Option<Refused>,
     /// The calls of the last reply, until all of them have ended.
@@ -252,10 +257,10 @@ pub(super) struct Measured {
 /// The last request that a model has answered. Its server has all of it in its cache.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Answered {
-    pub model: String,
-    pub effort: Option<String>,
     /// How many messages of the history it had.
     pub messages: usize,
+    /// How many entries of [`State::whom`] there were. The last one is this request.
+    pub asked: usize,
 }
 
 /// Some models go on refusing everything as long as they get something that they have refused.
@@ -329,11 +334,12 @@ impl Carried {
 impl State {
     pub fn new(model: ModelChoice, known: impl IntoIterator<Item = KnownPrompt>) -> Self {
         Self {
-            efforts: vec![(Timestamp::default(), model.effort.clone())],
             carried: Carried::new(model),
             stretch: None,
             history: Vec::new(),
             measured: None,
+            whom: Vec::new(),
+            seen: 0,
             answered: None,
             refused: None,
             calls: Vec::new(),
@@ -349,7 +355,6 @@ impl State {
                     // What was wrong with the old one says nothing about the new one.
                     self.carried.trouble = Trouble::default();
                 }
-                self.efforts.push((at, model.effort.clone()));
                 self.carried.model = model.clone();
             }
 
@@ -422,20 +427,30 @@ impl State {
             }
             Record::StretchStarted(stretch) => self.start_stretch(at, stretch),
 
+            Record::Asked { model, effort } => {
+                self.whom.push(Asked {
+                    from: if self.whom.is_empty() { 0 } else { self.seen },
+                    model: model.clone(),
+                    effort: effort.clone(),
+                });
+                self.seen = self.history.len();
+            }
             Record::Replied {
                 request,
                 reply,
                 calls,
                 ..
             } => {
-                self.take_answer(sent_at(*request, at), &reply.model);
+                self.take_answer(sent_at(*request, at));
                 self.take_reply(reply, calls);
+                self.seen = self.history.len();
             }
             Record::CutShort { request, reply, .. } => {
-                self.take_answer(sent_at(*request, at), &reply.model);
+                self.take_answer(sent_at(*request, at));
                 if has_content(reply) {
                     self.tell(Message::Assistant(reply.clone()));
                 }
+                self.seen = self.history.len();
             }
             Record::Refreshed {
                 request,
@@ -630,7 +645,8 @@ impl State {
             },
         });
         self.history = stretch.history.clone();
-        self.efforts = vec![(at, self.carried.model.effort.clone())];
+        self.whom.clear();
+        self.seen = 0;
         self.answered = None;
         self.measured = None;
         self.refused = None;
@@ -641,16 +657,12 @@ impl State {
     }
 
     /// A model has said something to the request that was sent at this time.
-    fn take_answer(&mut self, sent: Timestamp, model: &str) {
+    fn take_answer(&mut self, sent: Timestamp) {
         self.carried.asked = Some(sent);
         self.carried.keeping.times = 0;
-        // The user may have chosen another one while the model was writing.
-        let before = self.efforts.iter().rposition(|(since, _)| *since <= sent);
-        self.efforts.drain(..before.unwrap_or(0));
         self.answered = Some(Answered {
-            model: model.to_owned(),
-            effort: self.efforts[0].1.clone(),
             messages: self.history.len(),
+            asked: self.whom.len(),
         });
     }
 
@@ -829,8 +841,9 @@ impl State {
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
             "measured": self.measured.as_ref().map(|measured| format!("{measured:?}")),
+            "whom": self.whom.iter().map(|asked| format!("{asked:?}")).collect::<Vec<_>>(),
+            "seen": self.seen,
             "answered": self.answered.as_ref().map(|answered| format!("{answered:?}")),
-            "efforts": self.efforts,
             "refused": self.refused.as_ref().map(|refused| format!("{refused:?}")),
             "calls": self.calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
             "fresh": format!("{:?}", self.fresh),

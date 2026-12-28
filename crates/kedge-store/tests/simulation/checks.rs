@@ -12,8 +12,8 @@ use kedge_core::{
         Matter, Moment, NoteReason, Prompt, Record, StretchReason, Turn, TurnEnd, TurnHead, Work,
     },
     id::{ExecutionId, PromptId, RequestId},
-    message::{AssistantPart, Message, Part, StopReason, Usage},
-    model::ModelRequest,
+    message::{AssistantMessage, AssistantPart, Message, Part, StopReason, Usage},
+    model::{Asked, ModelRequest},
 };
 use serde_json::Value;
 
@@ -60,6 +60,12 @@ pub struct Checks {
     began: Time,
     last_request: Option<(usize, Vec<String>)>,
     sent: HashMap<RequestId, Sent>,
+    /// Who was asked in this stretch, whatever has become of the request.
+    whom: Vec<Whom>,
+    /// Who has written the replies in this stretch, and where they are in the history.
+    replies: Vec<(usize, Whom)>,
+    /// What the last request has said about that.
+    last_asked: Vec<Asked>,
     /// The last one with an answer. The server has it in its cache.
     answered: Option<Sent>,
     /// How often it came once more, only to stay there.
@@ -101,6 +107,8 @@ pub struct Counts {
     pub breaks: usize,
     /// Requests that only kept a conversation in the cache.
     pub kept: usize,
+    /// Requests in conversations where the model or the effort has changed.
+    pub changed: usize,
     pub failed_requests: usize,
     pub stopped: usize,
     pub failed_turns: usize,
@@ -119,10 +127,13 @@ struct Sent {
     /// In the server's cache, its time starts over whenever it comes again.
     at: Time,
     stretch: usize,
-    model: String,
-    effort: Option<String>,
+    whom: Whom,
+    asked: Vec<Asked>,
     lines: Vec<String>,
 }
+
+/// A model and an effort.
+type Whom = (String, Option<String>);
 
 struct Planned {
     tool: String,
@@ -144,6 +155,7 @@ impl Counts {
         self.stretches += more.stretches;
         self.breaks += more.breaks;
         self.kept += more.kept;
+        self.changed += more.changed;
         self.failed_requests += more.failed_requests;
         self.stopped += more.stopped;
         self.failed_turns += more.failed_turns;
@@ -245,6 +257,9 @@ impl Checks {
                 }
                 self.stretches += 1;
                 self.began = now;
+                self.whom.clear();
+                self.replies.clear();
+                self.last_asked.clear();
                 self.counts.stretches += 1;
                 self.counts.summaries += usize::from(stretch.summary.is_some());
                 if self.turn.is_none() {
@@ -263,7 +278,7 @@ impl Checks {
                 calls,
                 ..
             } => {
-                self.has_answered(*request);
+                self.has_answered(*request, reply);
                 self.all_calls_have_ended();
                 self.is_ending = calls.is_empty();
                 self.refused = reply.stop == StopReason::Refusal;
@@ -329,7 +344,7 @@ impl Checks {
                     self.expected.push(text.chars().take(60).collect());
                 }
             }
-            Record::CutShort { request, .. } => self.has_answered(*request),
+            Record::CutShort { request, reply, .. } => self.has_answered(*request, reply),
             Record::Refreshed {
                 request,
                 usage,
@@ -344,13 +359,24 @@ impl Checks {
                 }
             }
             Record::ModelChosen(choice) => self.model.clone_from(&choice.model),
+            Record::Asked { .. } => assert!(self.turn.is_some()),
             Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
         }
     }
 
-    fn has_answered(&mut self, request: RequestId) {
+    fn has_answered(&mut self, request: RequestId, reply: &AssistantMessage) {
         self.answered = self.sent.get(&request).cloned();
         (self.kept, self.has_failed) = (0, false);
+        // Only then it gets the reply back.
+        let says_something = reply.parts.iter().any(|part| match part {
+            AssistantPart::Text(text) => !text.trim().is_empty(),
+            AssistantPart::ToolCall(_) => true,
+            AssistantPart::Thinking(_) => false,
+        });
+        if let Some(last) = self.answered.as_ref().filter(|_| says_something) {
+            // Two of the lines aren't messages.
+            self.replies.push((last.lines.len() - 2, last.whom.clone()));
+        }
     }
 
     /// Whether the server of this model has forgotten everything.
@@ -358,7 +384,8 @@ impl Checks {
         let Some(last) = &self.answered else {
             return false;
         };
-        let has_it = last.model == model && last.stretch == self.stretches;
+        let has_it =
+            last.stretch == self.stretches && self.replies.iter().any(|(_, whom)| whom.0 == model);
         let promise = self.promises.get(model).filter(|_| has_it);
         let is_promised = promise.is_some_and(|time| now - self.began < *time);
         now - last.at >= HOUR && !is_promised
@@ -369,8 +396,8 @@ impl Checks {
         assert_eq!(request.max_output_tokens, Some(1));
         let last = self.answered.clone().expect("nobody has answered yet");
         let is_same = last.stretch == self.stretches
-            && last.model == request.model
-            && last.effort == request.effort
+            && last.whom == whom_of(request)
+            && last.asked == request.asked
             && last.lines == lines_of(request);
         assert!(is_same, "the server doesn't know this one");
         let is_late = !self.clock_was_set && self.is_after_break(&request.model, now);
@@ -413,17 +440,24 @@ impl Checks {
         let sent = Sent {
             at: now,
             stretch: self.stretches,
-            model: request.model.clone(),
-            effort: request.effort.clone(),
+            whom: whom_of(request),
+            asked: request.asked.clone(),
             lines: lines.clone(),
         };
         self.sent.insert(id, sent);
         let is_expensive = !self.clock_was_set && self.is_after_break(&request.model, now);
         if is_summary(request) {
-            let is_told = request.history.len() == 1;
-            assert!(is_told || !is_expensive, "everything again for a summary");
+            if request.history.len() > 1 {
+                assert!(!is_expensive, "everything again for a summary");
+                self.tells_whom(request);
+            } else {
+                assert_eq!(request.asked, [], "it knows nothing of this conversation");
+            }
             return;
         }
+        self.tells_whom(request);
+        assert!(request.asked.starts_with(&self.last_asked));
+        self.last_asked.clone_from(&request.asked);
         if let (Some(answered), Some(after_break)) = (&self.answered, self.after_break)
             && answered.stretch == self.stretches
             && is_expensive
@@ -455,6 +489,31 @@ impl Checks {
             );
         }
         self.last_request = Some((self.stretches, lines));
+    }
+
+    /// A provider finds out from this what the server has in its cache, and with which effort.
+    fn tells_whom(&mut self, request: &ModelRequest) {
+        self.whom.push(whom_of(request));
+        let asked = &request.asked;
+        let Some(last) = asked.last() else {
+            let is_same = |whom: &Whom| *whom == self.whom[0];
+            assert!(self.whom.iter().all(is_same), "nobody says so");
+            return;
+        };
+        // There may also be one that never went out, because the host has died just before.
+        self.counts.changed += 1;
+        let whom = |asked: &Asked| (asked.model.clone(), asked.effort.clone());
+        assert_eq!((asked[0].from, whom(last)), (0, whom_of(request)));
+        assert!(last.from <= request.history.len());
+        let mut pairs = asked.windows(2);
+        assert!(pairs.all(|it| it[0].from <= it[1].from && whom(&it[0]) != whom(&it[1])));
+        for (index, by) in &self.replies {
+            // A summary is written without the last reply.
+            if let Some(Message::Assistant(_)) = request.history.get(*index).map(|it| &**it) {
+                let before = asked.iter().rfind(|it| it.from <= *index);
+                assert_eq!(whom(before.unwrap()), *by, "reply {index} in {asked:?}");
+            }
+        }
     }
 
     pub fn consults(&mut self, moment: &Moment) {
@@ -531,6 +590,10 @@ impl Checks {
             assert!(self.calls[id].started);
         }
     }
+}
+
+fn whom_of(request: &ModelRequest) -> Whom {
+    (request.model.clone(), request.effort.clone())
 }
 
 /// What the server compares, one line after the other.

@@ -165,6 +165,7 @@ impl Rig {
             is_summarised = true;
             let messages = asked.request.history.len();
             assert_eq!(messages, 1, "it doesn't get everything again");
+            assert_eq!(asked.request.asked, [], "that's another conversation");
             self.reply_to(&asked, vec![text("Nearly done.")]);
         }
     }
@@ -759,21 +760,28 @@ fn a_repaired_conversation_has_to_be_small_enough_too() {
     assert_eq!(reasons.collect::<Vec<_>>(), expected);
 }
 
-/// The server still has the last request in its cache, so the same model gets that.
+/// The server still has the last request in its cache, so the same model gets that. A new effort
+/// only counts for what comes after it.
 #[test]
 fn whoever_knows_the_conversation_gets_it_again_for_the_summary() {
     let mut rig = Rig::at_work(claude());
     let long = "y".repeat(40_000);
-    let mut before = Vec::new();
+    let (mut before, mut asked_before) = (Vec::new(), Vec::new());
     for number in 0.. {
         let asked = rig.asked();
         let sent = readable(&asked.request);
         if wants_summary(&asked.request) {
             assert_eq!(sent[..sent.len() - 1], before);
             assert!(asked.size > 780_000);
+            let (now, earlier) = asked.request.asked.split_last().unwrap();
+            assert_eq!(earlier, asked_before);
+            assert_eq!(now.from, sent.len() - 1);
             break;
         }
-        before = sent;
+        (before, asked_before) = (sent, asked.request.asked.clone());
+        let effort = Some(format!("{}", number % 2));
+        let next = ModelChoice { effort, ..claude() };
+        rig.send(Input::UseModel(next)).unwrap();
         let arguments = format!("{{\"n\":{number}}}");
         rig.reply_to(&asked, vec![text(&long), call("shell", &arguments)]);
         rig.runs_with(outcome("ok", false));

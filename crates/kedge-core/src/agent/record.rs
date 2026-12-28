@@ -81,6 +81,13 @@ pub enum Record {
     /// From here on the model gets this stretch and what follows, but nothing older.
     StretchStarted(Box<Stretch>),
 
+    /// A request goes to another model than the one before, or with another effort. The first one of
+    /// each stretch does, too. Saved before it's sent, because its server may have it in its cache
+    /// even if there's never a reply.
+    Asked {
+        model: String,
+        effort: Option<String>,
+    },
     /// A complete reply.
     Replied {
         request: RequestId,
@@ -143,7 +150,7 @@ pub enum Record {
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 19] = [
+    pub const KINDS: [&str; 20] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -154,6 +161,7 @@ impl Record {
         "turn_ended",
         "noted",
         "stretch_started",
+        "asked",
         "replied",
         "cut_short",
         "request_failed",

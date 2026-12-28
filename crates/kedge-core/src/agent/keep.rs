@@ -6,9 +6,12 @@
 //! back in time.
 //!
 //! It's the same request to the last byte, except that it asks for only one token. So it finds
-//! everything in the cache and writes nothing. Whether it's time for that follows from the records
-//! and from the clock. An agent that was restored, or a computer that has slept, comes to the same
-//! conclusion: if it's too late, it isn't sent, because then it would pay for everything itself.
+//! everything in the cache and writes nothing. If the user has chosen another effort since then, it
+//! still has the old one, and the next real request begins with it, too.
+//!
+//! Whether it's time for that follows from the records and from the clock. An agent that was
+//! restored, or a computer that has slept, comes to the same conclusion: if it's too late, it isn't
+//! sent, because then it would pay for everything itself.
 
 use std::time::Duration;
 
@@ -40,10 +43,11 @@ pub(super) fn due(state: &State, setup: &Setup, now: Timestamp) -> Option<Due> {
     let minutes = model.cache_minutes.filter(|_| model.cache_renews)?;
     let (asked, answered) = (carried.asked?, state.answered.as_ref()?);
     let after = |minutes: u32| asked + Duration::from_secs(60 * u64::from(minutes));
-    let is_same = answered.model == model.model && answered.effort == model.effort;
+    let last = state.whom[..answered.asked].last()?;
     let is_too_late = now > after(minutes.saturating_sub(RESERVE));
     let has_trouble = carried.trouble.failures > 0;
-    if !is_same || is_too_late || has_trouble || keeping.is_over || keeping.times >= MOST {
+    let is_over = keeping.is_over || keeping.times >= MOST;
+    if last.model != model.model || is_too_late || has_trouble || is_over {
         return None;
     }
     let is_long = context::size(state) >= setup.limits.kept_from;

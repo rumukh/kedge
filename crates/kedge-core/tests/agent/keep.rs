@@ -323,7 +323,7 @@ fn it_only_comes_where_it_pays_off() {
             0,
         ),
         (
-            "the next one begins in another way",
+            "the next one has another effort, but begins with the same",
             claude(),
             60_000,
             |rig| {
@@ -331,7 +331,7 @@ fn it_only_comes_where_it_pays_off() {
                 rig.send(Input::UseModel(ModelChoice { effort, ..claude() }))
                     .unwrap();
             },
-            0,
+            1,
         ),
         (
             "there are other tools",
@@ -372,25 +372,63 @@ fn it_only_comes_where_it_pays_off() {
     }
 }
 
-/// While the model was writing, the user has chosen another effort for the next request.
+/// The user has chosen another effort since then, before or after the model has answered. The server
+/// doesn't know that one yet.
 #[test]
 fn it_is_what_the_last_request_was() {
     let choose = |effort: &str| {
         let effort = Some(effort.to_owned());
         Input::UseModel(ModelChoice { effort, ..claude() })
     };
-    let mut rig = Rig::at_leisure(claude(), 60_000);
-    rig.send(choose("high")).unwrap();
+    for is_early in [true, false] {
+        let mut rig = Rig::at_leisure(claude(), 60_000);
+        rig.send(choose("high")).unwrap();
+        rig.send(say(2, "And the tests?", Delivery::Queue)).unwrap();
+        if is_early {
+            rig.send(choose("low")).unwrap();
+        }
+        let last = rig.reply_with(vec![text("They pass.")], 61_000);
+        rig.send(choose("low")).unwrap();
+        rig.now = rig.now + 58 * MINUTE;
+        rig.send(Input::Wake).unwrap();
+        let refresh = rig.refresh().unwrap();
+        assert_eq!(refresh.request.effort.as_deref(), Some("high"));
+        assert_eq!(last.asked.len(), 2);
+        assert_eq!(refresh.request.asked, last.asked);
+    }
+}
+
+/// The user has stopped a request before there was a reply. Whether the server has that one, nobody
+/// knows. But it has the one before.
+#[test]
+fn it_is_what_the_last_request_with_an_answer_was() {
+    let mut rig = Rig::kept(claude());
+    let last = rig.reply_with(vec![text("Fixed.")], 60_000);
+    let effort = Some("low".into());
+    rig.send(Input::UseModel(ModelChoice { effort, ..claude() }))
+        .unwrap();
     rig.send(say(2, "And the tests?", Delivery::Queue)).unwrap();
-    rig.send(choose("low")).unwrap();
-    rig.reply_with(vec![text("They pass.")], 61_000);
-    rig.now = rig.now + 58 * MINUTE;
+    rig.ask();
+    rig.send(Input::Stop { turn: id(2) }).unwrap();
+    rig.now = rig.now + 57 * MINUTE;
     rig.send(Input::Wake).unwrap();
-    assert!(rig.refresh().is_none());
-    // Now the next one begins like the last one again.
-    rig.send(choose("high")).unwrap();
     let refresh = rig.refresh().unwrap();
-    assert_eq!(refresh.request.effort.as_deref(), Some("high"));
+    assert_eq!(refresh.request.effort, None);
+    assert_eq!(refresh.request.asked, []);
+    assert_eq!(readable(&refresh.request), readable(&last));
+}
+
+/// An earlier version hasn't noted which effort the last request had.
+#[test]
+fn it_only_comes_if_the_effort_is_known() {
+    let mut rig = Rig::at_leisure(claude(), 60_000);
+    rig.forget_whom();
+    rig.crash();
+    rig.agent.keeps_cache(true);
+    assert_eq!(rig.sit_through(HOUR), 0);
+    rig.send(say(2, "And the tests?", Delivery::Queue)).unwrap();
+    rig.work_and_rest(61_000);
+    assert_eq!(rig.sit_through(HOUR), 1);
 }
 
 #[test]

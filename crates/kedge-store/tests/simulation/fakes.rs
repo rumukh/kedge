@@ -122,7 +122,7 @@ impl Kinds {
         let number = rng.below(self.kinds.len() as u64) as usize;
         let kind = &self.kinds[number];
         ModelChoice {
-            effort: (number % 2 == 1).then(|| "high".into()),
+            effort: rng.pick(&[None, Some("low"), Some("high")]).map(Into::into),
             max_input_tokens: if self.are_known { kind.limit } else { 0 },
             price_step: kind.price_step,
             long_context: kind

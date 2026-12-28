@@ -23,7 +23,7 @@ use super::{
     input::ModelChoice,
     record::{Stretch, StretchReason},
     retell::retell,
-    state::{Answered, Counted, Measured, State},
+    state::{Counted, Measured, State},
     words,
 };
 use crate::{
@@ -465,10 +465,14 @@ fn is_forgotten(state: &State, now: Timestamp, minutes: u32) -> bool {
         now.since(start) >= Duration::from_secs(60 * u64::from(minutes))
     };
     let (carried, model) = (&state.carried, &state.carried.model);
-    let is_known = |last: &Answered| last.model == model.model;
+    let is_own = |message: &Arc<Message>| match &**message {
+        Message::Assistant(reply) => reply.model == model.model,
+        _ => false,
+    };
     let is_promised = match (&state.stretch, model.cache_minutes_from_start) {
-        (Some(head), Some(minutes)) => {
-            state.answered.as_ref().is_some_and(is_known) && !is_over(head.since, minutes)
+        (Some(head), Some(minutes)) if !is_over(head.since, minutes) => {
+            // If it has never answered in this stretch, its server doesn't know it.
+            state.history[head.messages..].iter().rev().any(is_own)
         }
         _ => false,
     };
