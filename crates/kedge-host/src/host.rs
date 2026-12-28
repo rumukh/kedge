@@ -37,6 +37,7 @@ use crate::{
     devices::Devices,
     extensions::{self, Extensions},
     finder::Finder,
+    handover::Handover,
     hub::Hub,
     imports::Imports,
     models, network,
@@ -65,6 +66,7 @@ pub struct Host {
     pub imports: Imports,
     pub extensions: Extensions,
     pub remembered: Remembered,
+    pub handover: Handover,
     /// The other devices that may connect.
     pub devices: Arc<Devices>,
     pub once: Arc<Once>,
@@ -109,17 +111,30 @@ struct ModelsWanted {
     problem: String,
 }
 
+/// What a host has found in its folder.
+pub struct Found {
+    pub settings: Settings,
+    pub store: Store,
+    pub remembered: Remembered,
+    pub devices: Devices,
+    pub handover: Handover,
+}
+
 impl Host {
     /// `folder` is where Kedge keeps everything.
     pub fn new(
         folder: &Path,
-        settings: Settings,
-        store: Store,
-        remembered: Remembered,
-        devices: Devices,
+        found: Found,
         parts: Parts,
         (work, stop): (Handle, CancellationToken),
     ) -> Result<Self, kedge_store::StoreError> {
+        let Found {
+            settings,
+            store,
+            remembered,
+            devices,
+            handover,
+        } = found;
         let sessions = store.list()?.len();
         let memory = remembered.get();
         let imports = Imports::new(
@@ -156,6 +171,9 @@ impl Host {
                 model: next_model(&memory).as_ref().map(models::selection),
                 preparing: preparing(&memory, parts.first_use),
                 importing: None,
+                running: handover.about(),
+                change: None,
+                last_change: None,
             }),
             identity,
             hub,
@@ -164,6 +182,7 @@ impl Host {
             imports,
             extensions,
             remembered,
+            handover,
             devices: devices.into(),
             once: Arc::default(),
             finder: Finder::default(),

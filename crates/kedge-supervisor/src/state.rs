@@ -30,6 +30,15 @@ const MARK: &str = "kedge-state";
 /// So many outcomes are kept.
 pub const MOST_ENDED: usize = 10;
 
+/// So many earlier versions are remembered. Fewer are kept on the disk.
+const MOST_BEFORE: usize = 10;
+
+/// The problem of a change that somebody has undone.
+pub const WANTED_BACK: &str = "Somebody wanted the old version back.";
+
+/// The same for one that never got its turn.
+pub const TOO_LATE: &str = "Somebody went back to an earlier version before it was its turn.";
+
 /// Everything that's remembered. It's stored, so it may only grow. An older version keeps what it
 /// doesn't know.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -97,9 +106,12 @@ pub struct Change {
     /// Why it goes back. Only at the last stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
-    /// How often the new version was started to take over.
+    /// How often the new version was gone without anyone seeing why.
     #[serde(default)]
     pub tries: u32,
+    /// The new version has worked for a moment at least.
+    #[serde(default)]
+    pub has_worked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +149,9 @@ pub struct Outcome {
     /// The new version was fine at first. Its trouble only came later.
     #[serde(default)]
     pub was_fine: bool,
+    /// The new version has worked for a moment at least, so agents may have done something in it.
+    #[serde(default)]
+    pub has_worked: bool,
     /// In milliseconds since 1970.
     pub at: u64,
 }
@@ -161,6 +176,80 @@ pub struct Process {
     pub number: u32,
     /// In whatever unit the system has for it.
     pub started: u64,
+}
+
+impl State {
+    /// From now on, this version counts. If it has counted before, those that came after it go to
+    /// the end. So whoever goes back again and again gets to all of them.
+    pub fn count(&mut self, version: &Version, at: u64) {
+        self.since = at;
+        let last = self.current.replace(version.clone());
+        match self.before.iter().position(|it| it == version) {
+            Some(place) => {
+                let later = self.before.drain(..=place).filter(|it| it != version);
+                let later: Vec<_> = later.collect();
+                self.before.extend(later);
+                self.before.extend(last);
+            }
+            None => self.before.splice(..0, last).for_each(drop),
+        }
+        self.before.truncate(MOST_BEFORE);
+    }
+
+    /// The earlier version with this name, or the last one. The error is for the user.
+    pub fn find_before(&self, name: Option<&str>) -> Result<Version, String> {
+        let is_it = |version: &&Version| name.is_none_or(|name| version.name == name);
+        let version = self.before.iter().find(is_it).cloned();
+        version.ok_or_else(|| match name {
+            Some(name) => format!("There's no earlier version with the name \"{name}\"."),
+            None => "There's no version before this one.".into(),
+        })
+    }
+
+    /// Goes back to an earlier version while nothing is running at all. Returns the version that
+    /// counts now. The error is for the user.
+    pub fn go_back(&mut self, to: Option<&str>, at: u64) -> Result<Version, String> {
+        let change = self.change.take();
+        if let Some(change) = &change {
+            self.remember(Outcome {
+                id: change.request.id,
+                from: change.from.clone(),
+                to: change.request.to.clone(),
+                problem: Some(WANTED_BACK.into()),
+                was_fine: false,
+                has_worked: change.has_worked,
+                at,
+            });
+        }
+        let is_undone = |from: &Version| to.is_none_or(|to| from.name == to);
+        match change.filter(|change| is_undone(&change.from)) {
+            Some(_) => {}
+            None => {
+                let version = self.find_before(to)?;
+                self.count(&version, at);
+            }
+        }
+        let current = self.current.clone().ok_or("There's no version at all.")?;
+        for request in std::mem::take(&mut self.waiting) {
+            self.remember(Outcome {
+                id: request.id,
+                from: current.clone(),
+                to: request.to,
+                problem: Some(TOO_LATE.into()),
+                was_fine: false,
+                has_worked: false,
+                at,
+            });
+        }
+        (self.active, self.candidate) = (None, None);
+        Ok(current)
+    }
+
+    pub fn remember(&mut self, outcome: Outcome) {
+        self.ended.push(outcome);
+        let surplus = self.ended.len().saturating_sub(MOST_ENDED);
+        self.ended.drain(..surplus);
+    }
 }
 
 impl Version {
@@ -307,8 +396,30 @@ mod tests {
             to: Version::named("b"),
             problem: Some(problem.into()),
             was_fine: false,
+            has_worked: false,
             at: 1,
         }
+    }
+
+    #[test]
+    fn going_back_again_and_again_leads_to_every_version() {
+        let mut state = state("a");
+        for name in ["b", "c", "d"] {
+            state.count(&Version::named(name), 0);
+        }
+        let mut names = Vec::new();
+        for _ in 0..4 {
+            names.push(state.go_back(None, 0).unwrap().name);
+        }
+        assert_eq!(names, ["c", "b", "a", "d"]);
+        let before: Vec<_> = state.before.iter().map(|it| &*it.name).collect();
+        assert_eq!(before, ["c", "b", "a"]);
+        assert!(state.go_back(Some("e"), 0).is_err());
+        // A new one after going back comes first, whatever was in between.
+        state.go_back(Some("b"), 0).unwrap();
+        state.count(&Version::named("e"), 0);
+        let before: Vec<_> = state.before.iter().map(|it| &*it.name).collect();
+        assert_eq!(before, ["b", "a", "c", "d"]);
     }
 
     #[test]

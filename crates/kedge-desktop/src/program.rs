@@ -1,12 +1,9 @@
 //! The program around the app: where everything is, and a log for whoever looks for a mistake.
 
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::{fs, path::Path, process::ExitCode};
 
-use kedge_link::{client::HostProgram, place::Place};
+use kedge_link::place::Place;
+use kedge_supervisor::{run::own_folder, start::host_program};
 use tracing_subscriber::EnvFilter;
 
 use crate::{
@@ -42,9 +39,9 @@ pub fn run(is_test: bool) -> ExitCode {
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) => return fail(error.to_string()),
     };
-    let host = HostProgram {
-        path: host_program(),
-        arguments: Vec::new(),
+    let host = match own_folder() {
+        Ok(own) => host_program(&place, &own),
+        Err(error) => return fail(format!("Kedge can't start: {error}")),
     };
     let start = Start {
         place,
@@ -54,18 +51,6 @@ pub fn run(is_test: bool) -> ExitCode {
     match app::run(start, |_, _| {}) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(format!("Kedge can't start: {error}")),
-    }
-}
-
-/// It's next to this program, unless `KEDGE_HOST` says otherwise.
-fn host_program() -> PathBuf {
-    if let Some(path) = env::var_os("KEDGE_HOST").filter(|path| !path.is_empty()) {
-        return path.into();
-    }
-    let name = format!("kedge-host{}", env::consts::EXE_SUFFIX);
-    match env::current_exe() {
-        Ok(program) => program.with_file_name(name),
-        Err(_) => name.into(),
     }
 }
 

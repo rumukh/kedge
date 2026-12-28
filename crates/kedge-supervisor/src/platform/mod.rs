@@ -1,6 +1,11 @@
 //! What only the system can do: processes, groups of them, and the room on a disk.
 
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::Path,
+    process::{Command, ExitCode},
+    time::Duration,
+};
 
 use crate::state::Process;
 
@@ -56,6 +61,34 @@ pub fn no_error_dialogs() {
     windows::no_error_dialogs();
 }
 
+/// Runs a program in the place of this one: it has the same terminal and the same arguments, and
+/// its exit code counts. Only fails if it doesn't start.
+pub fn become_program(command: &mut Command) -> io::Result<ExitCode> {
+    #[cfg(unix)]
+    return Err(std::os::unix::process::CommandExt::exec(command));
+    #[cfg(windows)]
+    {
+        // The program decides what Ctrl+C means.
+        windows::ignore_ctrl_c();
+        let status = command.status()?;
+        // Windows has larger numbers, for crashes. The program that asks should see that it's one.
+        let code = status.code().unwrap_or(1);
+        Ok(u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from))
+    }
+}
+
+/// Keeps Windows from opening a terminal for a program that only works in the background.
+pub fn hide_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    let _ = command;
+}
+
 /// How many bytes this user can still write there.
 pub fn free_space(folder: &Path) -> io::Result<u64> {
     system::free_space(folder)
@@ -63,7 +96,7 @@ pub fn free_space(folder: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     use super::*;
 

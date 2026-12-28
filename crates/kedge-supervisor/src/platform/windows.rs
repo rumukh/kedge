@@ -20,6 +20,7 @@ use windows_sys::Win32::{
     Foundation::{FILETIME, WAIT_TIMEOUT},
     Storage::FileSystem::GetDiskFreeSpaceExW,
     System::{
+        Console::SetConsoleCtrlHandler,
         Diagnostics::Debug::{
             SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
         },
@@ -78,6 +79,16 @@ fn started(process: &OwnedHandle) -> io::Result<u64> {
     Ok(u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime))
 }
 
+/// Programs that are started afterwards still get it. That's different from the setting without a
+/// function, which they would inherit.
+pub fn ignore_ctrl_c() {
+    unsafe extern "system" fn nothing(_: u32) -> i32 {
+        1
+    }
+    // SAFETY: The function has the right signature, and it exists for as long as the process.
+    unsafe { SetConsoleCtrlHandler(Some(nothing), 1) };
+}
+
 pub fn no_error_dialogs() {
     let mode = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
     // SAFETY: Only sets a flag of this process.
@@ -114,5 +125,5 @@ impl Groups {
 
     pub fn tidy_up(&self, _instance: Uuid, _was_in_order: bool) {}
 
-    pub fn end_all(&self) {}
+    pub fn end_all(&self, _unit: Option<&str>) {}
 }

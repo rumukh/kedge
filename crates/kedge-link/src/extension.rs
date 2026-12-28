@@ -22,6 +22,7 @@
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Kedge runs |
+//! | Everything in [`versions`](crate::versions) | Changing Kedge itself while it runs |
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,7 +36,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::{devices::Rights, extensions::Question, remote::address::Address};
+use crate::{
+    devices::Rights,
+    extensions::Question,
+    remote::address::Address,
+    versions::{ChangeEnd, RunningVersion, VersionChange},
+};
 
 /// The key in `_meta` objects.
 pub const META: &str = "kedge";
@@ -287,6 +293,15 @@ pub struct HostState {
     /// imported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub importing: Option<u32>,
+    /// More about the version. Missing if Kedge can't change it by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<RunningVersion>,
+    /// Kedge is about to change to another version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<VersionChange>,
+    /// How the last change has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_change: Option<ChangeEnd>,
 }
 
 impl HostState {
@@ -629,6 +644,9 @@ mod tests {
             model: None,
             preparing: None,
             importing: Some(3),
+            running: None,
+            change: None,
+            last_change: None,
         };
 
         let sent = serde_json::to_string(&state.changed()).unwrap();

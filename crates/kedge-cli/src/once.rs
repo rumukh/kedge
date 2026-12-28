@@ -14,11 +14,12 @@ use kedge_link::{
     extensions::{ExtensionChange, PublishResult},
     place::Place,
 };
+use kedge_supervisor::{client, message::ToSupervisor};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
     task::{JoinHandle, spawn_blocking},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -44,6 +45,9 @@ pub const INTERRUPTED: u8 = 130;
 
 /// Commands that are running have some time to stop.
 const LONGEST_END: Duration = Duration::from_secs(60);
+
+/// How long the supervisor may take to answer, and to end after its host.
+const LONGEST_ANSWER: Duration = Duration::from_secs(5);
 
 /// Whoever answers this soon after a question has appeared can't have read it. Maybe they were
 /// just writing something else.
@@ -557,8 +561,8 @@ pub async fn stop_host_there(link: &mut Link) -> Result<u8> {
     }
 }
 
-/// Returns when the host on this device has really ended, so that its program can be replaced, for
-/// example.
+/// Returns when the host on this device has really ended, and whoever looks after it, so that their
+/// programs can be replaced, for example.
 pub async fn stop_host_here() -> Result<u8> {
     let place = Place::from_env().map_err(|error| error.to_string())?;
     let is_unused = |patience| {
@@ -573,10 +577,20 @@ pub async fn stop_host_here() -> Result<u8> {
     let mut has_seen_one = false;
     let mut link = loop {
         if is_unused(Duration::from_millis(100)).await? {
-            if !has_seen_one {
-                screen::note("No host is running.");
+            if !place.has_service() {
+                if !has_seen_one {
+                    screen::note("No host is running.");
+                }
+                return Ok(DONE);
             }
-            return Ok(DONE);
+            // The supervisor is about to start one, or about to end.
+            has_seen_one = true;
+            let stop = client::ask(&place.pipe, &ToSupervisor::Stop, LONGEST_ANSWER);
+            if stop.await.is_err() && start.elapsed() > LONGEST_END {
+                return Err("The supervisor is still running.".into());
+            }
+            sleep(Duration::from_millis(50)).await;
+            continue;
         }
         has_seen_one = true;
         let ask = async {
@@ -592,8 +606,17 @@ pub async fn stop_host_here() -> Result<u8> {
         }
     };
     link.is_patient = true;
+    let has_ended = async {
+        let has_ended = is_unused(LONGEST_END).await?;
+        let end = Instant::now();
+        // On a server, the next one can already be there.
+        while place.has_service() && end.elapsed() < LONGEST_ANSWER {
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, String>(has_ended)
+    };
     tokio::select! {
-        is_unused = is_unused(LONGEST_END) => match is_unused? {
+        has_ended = has_ended => match has_ended? {
             true => Ok(DONE),
             false => Err("The host is still running.".into()),
         },

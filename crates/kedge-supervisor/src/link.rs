@@ -44,6 +44,7 @@ struct Said {
     is_proven: bool,
     is_leaving: bool,
     requests: Vec<Request>,
+    called_off: Vec<Uuid>,
 }
 
 #[derive(Debug)]
@@ -56,6 +57,8 @@ struct Work {
 #[derive(Clone, Debug)]
 pub struct Link {
     said: Arc<watch::Sender<Said>>,
+    /// What the supervisor knows of that.
+    told: Arc<watch::Sender<Option<Said>>>,
     work: Arc<Mutex<Work>>,
 }
 
@@ -87,9 +90,11 @@ impl Link {
             is_proven: false,
             is_leaving: false,
             requests: Vec::new(),
+            called_off: Vec::new(),
         };
         let link = Self {
             said: Arc::new(watch::channel(said).0),
+            told: Arc::new(watch::channel(None).0),
             work: Arc::new(Mutex::new(Work {
                 free: Instant::now(),
                 doing: None,
@@ -139,8 +144,29 @@ impl Link {
         });
     }
 
+    /// Doesn't want it after all.
+    pub fn call_off(&self, request: Uuid) {
+        self.say(|said| {
+            if !said.called_off.contains(&request) {
+                said.called_off.push(request);
+            }
+        });
+    }
+
     pub fn forget(&self, request: Uuid) {
-        self.say(|said| said.requests.retain(|known| known.id != request));
+        self.say(|said| {
+            said.requests.retain(|known| known.id != request);
+            said.called_off.retain(|id| *id != request);
+        });
+    }
+
+    /// Blocks until the supervisor knows everything. For a host that's about to end.
+    pub fn flush(&self, patience: Duration) {
+        let start = Instant::now();
+        let is_told = || self.told.borrow().as_ref() == Some(&*self.said.borrow());
+        while !is_told() && start.elapsed() < patience {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn say(&self, change: impl FnOnce(&mut Said)) {
@@ -244,13 +270,16 @@ impl End {
             is_proven: told.is_proven,
         };
         client::write(&mut write, &hello).await?;
-        (told.is_leaving, told.requests) = (false, Vec::new());
+        told.is_leaving = false;
+        told.requests.clear();
+        told.called_off.clear();
         loop {
             let now = said.borrow_and_update().clone();
             for message in news(&told, &now) {
                 client::write(&mut write, &message).await?;
             }
             told = now;
+            self.link.told.send_replace(Some(told.clone()));
             let message = tokio::select! {
                 message = timeout(SILENCE, client::read(&mut lines)) => message,
                 _ = said.changed() => continue,
@@ -294,6 +323,9 @@ fn news(told: &Said, now: &Said) -> Vec<ToSupervisor> {
             news.push(ToSupervisor::Change { request });
         }
     }
+    let called_off = now.called_off.iter();
+    let called_off = called_off.filter(|id| !told.called_off.contains(id));
+    news.extend(called_off.map(|id| ToSupervisor::CallOff { id: *id }));
     if now.phase != told.phase {
         let phase = now.phase.clone();
         news.push(ToSupervisor::Now { phase });

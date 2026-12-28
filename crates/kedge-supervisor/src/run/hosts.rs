@@ -4,17 +4,13 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::Arc,
     time::Duration,
 };
 
-use kedge_link::{
-    AGENT_MARK,
-    client::{IN_USE, START_PROBLEM},
-    place::Place,
-};
+use kedge_link::{AGENT_MARK, SESSION_MARK, client::IN_USE, place::Place};
 use tokio::{
     process::{Child, Command},
     sync::{Notify, mpsc::UnboundedSender},
@@ -26,7 +22,7 @@ use uuid::Uuid;
 use super::Event;
 use crate::{
     machine::{End, Input},
-    message::{CANT_RUN_HERE, INSTANCE, NEW},
+    message::{CANT_RUN_HERE, INSTANCE, NEW, start_problem},
     platform::{self, Groups},
     state::{Process, Version},
     version::{Versions, program},
@@ -52,14 +48,14 @@ impl Hosts {
     pub fn new(
         place: Place,
         versions: Versions,
-        variables: Variables,
+        variables: Arc<Variables>,
         inbox: UnboundedSender<Event>,
     ) -> Self {
         Self {
             place,
             versions,
             groups: Groups::prepare(),
-            variables: Arc::new(variables),
+            variables,
             inbox,
             watched: HashMap::new(),
         }
@@ -78,7 +74,7 @@ impl Hosts {
         };
         let inbox = self.inbox.clone();
         tokio::spawn(async move {
-            let problem = start.place.logs().join(START_PROBLEM);
+            let problem = start_problem(&start.place.logs(), instance);
             let groups = start.groups.clone();
             // A virus scanner may want to look at the program first.
             let started = spawn_blocking(move || start.run()).await;
@@ -161,9 +157,8 @@ struct Start {
 
 impl Start {
     fn run(self) -> io::Result<(Child, Process)> {
-        let _ = fs::remove_file(self.place.logs().join(START_PROBLEM));
         if !self.program.is_file() {
-            let problem = format!("There's no {}.", self.program.display());
+            let problem = format!("there's no {}", self.program.display());
             return Err(io::Error::new(io::ErrorKind::NotFound, problem));
         }
         let mut command = self.groups.command(&self.program, self.instance)?;
@@ -175,6 +170,7 @@ impl Start {
             .envs(self.variables.iter().map(|(name, value)| (name, value)))
             // An agent may have started everything.
             .env_remove(AGENT_MARK)
+            .env_remove(SESSION_MARK)
             .env("KEDGE_FOLDER", &self.place.folder)
             .env("KEDGE_PIPE", &self.place.pipe)
             .env(INSTANCE, self.instance.to_string())
@@ -197,11 +193,10 @@ impl Start {
 }
 
 /// `problem` is where a host writes why it can't start.
-fn meaning(status: ExitStatus, problem: &PathBuf) -> End {
-    let words = || {
-        let words = fs::read_to_string(problem).ok()?;
-        Some(words.trim().to_owned()).filter(|words| !words.is_empty())
-    };
+fn meaning(status: ExitStatus, problem: &Path) -> End {
+    let words = fs::read_to_string(problem).unwrap_or_default();
+    let _ = fs::remove_file(problem);
+    let words = || Some(words.trim().to_owned()).filter(|words| !words.is_empty());
     match status.code() {
         Some(0) => End::Fine,
         Some(IN_USE) => End::InUse,

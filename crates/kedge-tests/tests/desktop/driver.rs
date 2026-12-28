@@ -135,10 +135,7 @@ fn play_with(
         }
         std::process::exit(101);
     }));
-    let host = HostProgram {
-        path: env::var_os("KEDGE_HOST").unwrap().into(),
-        arguments: Vec::new(),
-    };
+    let host = HostProgram::Host(env::var_os("KEDGE_HOST").unwrap().into());
     let start = Start {
         place,
         host: Some(host),

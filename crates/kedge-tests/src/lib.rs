@@ -29,6 +29,9 @@ pub const COPILOT: &str = "KEDGE_TEST_COPILOT";
 /// After how many milliseconds the host closes a session that nobody needs.
 pub const LINGER: &str = "KEDGE_TEST_LINGER";
 
+/// How many milliseconds commands get before Kedge changes to another version.
+pub const PATIENCE: &str = "KEDGE_TEST_PATIENCE";
+
 /// With this variable, there are no models before somebody has signed in.
 pub const SIGN_IN_FIRST: &str = "KEDGE_TEST_SIGN_IN_FIRST";
 

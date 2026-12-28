@@ -25,6 +25,9 @@ use crate::state::Process;
 const OWN_GROUP: &str = "supervisor";
 const HOST_GROUP: &str = "host-";
 
+/// How long processes may take to end that can't do anything against it.
+const LONGEST_END: Duration = Duration::from_secs(10);
+
 pub fn identify(number: u32) -> io::Result<Process> {
     let started = started(number)?;
     Ok(Process { number, started })
@@ -144,8 +147,10 @@ impl Groups {
         }
     }
 
-    /// Ends everything that any host has left behind. Blocks.
-    pub fn end_all(&self) {
+    /// Ends everything that any host has left behind. If systemd has started this supervisor, `unit`
+    /// is the name of the service. Then that's possible without groups for hosts, too, because
+    /// nobody else is in the group of the service. Blocks.
+    pub fn end_all(&self, unit: Option<&str>) {
         let groups = self.folder.iter().flat_map(|folder| inner_groups(folder));
         for group in groups {
             let name = group.file_name().unwrap_or_default().to_string_lossy();
@@ -153,8 +158,14 @@ impl Groups {
                 end(&group);
             }
         }
+        if let (None, Some(unit), Some(group)) = (&self.folder, unit, own_group())
+            && group.ends_with(unit)
+        {
+            end_others(&group);
+        }
     }
 }
+
 fn own_group() -> Option<PathBuf> {
     let line = fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = line.trim().strip_prefix("0::/")?;
@@ -176,13 +187,40 @@ fn end(group: &Path) {
     if is_populated() {
         let _ = fs::write(group.join("cgroup.kill"), "1");
         while is_populated() {
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > LONGEST_END {
                 return tracing::error!("processes in {} don't end", group.display());
             }
             thread::sleep(Duration::from_millis(2));
         }
     }
     remove(group);
+}
+
+/// Ends all other processes in our own group, and in the ones inside it.
+fn end_others(group: &Path) {
+    let own = std::process::id();
+    let start = Instant::now();
+    loop {
+        let mut others: Vec<u32> = Vec::new();
+        let mut groups = vec![group.to_owned()];
+        while let Some(group) = groups.pop() {
+            let processes = fs::read_to_string(group.join("cgroup.procs")).unwrap_or_default();
+            others.extend(processes.lines().filter_map(|it| it.parse::<u32>().ok()));
+            groups.extend(inner_groups(&group));
+        }
+        others.retain(|process| *process != own);
+        if others.is_empty() {
+            return;
+        }
+        if start.elapsed() > LONGEST_END {
+            return tracing::error!(?others, "some processes don't end");
+        }
+        let others = others.iter().filter_map(|it| i32::try_from(*it).ok());
+        for process in others.filter_map(Pid::from_raw) {
+            let _ = kill_process(process, Signal::KILL);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Only empty groups can be removed, so from the inside out.

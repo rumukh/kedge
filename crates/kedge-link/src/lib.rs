@@ -11,6 +11,7 @@
 //! - [`remote`]: hosts on other devices.
 //! - [`save`]: small files that several programs change.
 //! - [`text`]: text that comes from somewhere else.
+//! - [`versions`]: what a host says about its version, and how it changes to another one.
 //!
 //! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
 
@@ -25,6 +26,7 @@ pub mod place;
 pub mod remote;
 pub mod save;
 pub mod text;
+pub mod versions;
 #[cfg(windows)]
 mod windows;
 
@@ -34,3 +36,6 @@ mod windows;
 /// This is only against accidents and against agents that somebody has misled. A program that
 /// removes the variable gets around it.
 pub const AGENT_MARK: &str = "KEDGE_AGENT";
+
+/// The ID of the session whose agent runs this command. The same in `kedge-tools`.
+pub const SESSION_MARK: &str = "KEDGE_SESSION";

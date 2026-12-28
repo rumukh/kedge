@@ -29,11 +29,10 @@ use uuid::Uuid;
 
 use crate::{
     message::{Order, Phase},
-    state::{Change, Known, MOST_ENDED, Outcome, Process, Request, Stage, State, Version},
+    state::{
+        Change, Known, Outcome, Process, Request, Stage, State, TOO_LATE, Version, WANTED_BACK,
+    },
 };
-
-/// How many versions to remember. There are only folders for the newest ones of them.
-const MOST_BEFORE: usize = 10;
 
 /// During a change. Otherwise, a computer that runs on battery should be left alone.
 const PING_EVERY: Duration = Duration::from_millis(500);
@@ -135,6 +134,8 @@ pub enum Input {
     FolderIsFree,
     /// Somebody wants another version. Asking again with the same ID does no harm.
     Wanted(Request),
+    /// Nobody wants that any more. It doesn't count if the old host is about to end already.
+    CalledOff(Uuid),
     /// The window of this version doesn't work. Saying it again with the same ID does no harm.
     WindowFailed {
         id: Uuid,
@@ -387,9 +388,9 @@ impl Machine {
         candidate.or(self.active.as_ref()).map(|host| &host.phase)
     }
 
-    /// Why there's no host.
+    /// Why the last host had to end. `None` as soon as the next one works.
     pub fn problem(&self) -> Option<&str> {
-        self.problem.as_deref().filter(|_| self.active.is_none())
+        self.problem.as_deref()
     }
 
     pub fn is_ending(&self) -> bool {
@@ -444,32 +445,15 @@ impl Machine {
             return Ok(());
         }
         let is_it = |version: &Version| to.is_none_or(|to| version.name == to);
-        let is_undone = self.state.change.as_ref().filter(|it| is_it(&it.from));
+        let is_undone = self.state.change.as_ref().is_some_and(|it| is_it(&it.from));
         let version = match is_undone {
-            Some(_) => None,
-            None => {
-                let version = self.state.before.iter().find(|version| is_it(version));
-                Some(version.cloned().ok_or_else(|| match to {
-                    Some(to) => format!("There's no earlier version with the name \"{to}\"."),
-                    None => "There's no version before this one.".to_owned(),
-                })?)
-            }
+            true => None,
+            false => Some(self.state.find_before(to)?),
         };
         // Whoever wants this doesn't want a surprise a moment later.
-        for request in std::mem::take(&mut self.state.waiting) {
-            let problem = "Somebody went back to an earlier version before it was its turn.";
-            let from = self.state.current.clone();
-            self.remember(Outcome {
-                id: request.id,
-                from: from.unwrap_or_else(|| request.to.clone()),
-                to: request.to,
-                problem: Some(problem.into()),
-                was_fine: false,
-                at: self.wall,
-            });
-        }
+        self.drop_waiting(|_| true, TOO_LATE);
         match version {
-            None => self.turn_back("Somebody wanted the old version back.".into()),
+            None => self.turn_back(WANTED_BACK.into()),
             Some(to) => self.state.waiting.push(Request { id, to, at_once }),
         }
         Ok(())
@@ -549,6 +533,7 @@ impl Machine {
             }
             Input::FolderIsFree => self.is_folder_taken = false,
             Input::Wanted(request) => self.wanted(request),
+            Input::CalledOff(id) => self.call_off(id),
             Input::WindowFailed {
                 id,
                 version,
@@ -694,6 +679,36 @@ impl Machine {
         }
     }
 
+    fn call_off(&mut self, id: Uuid) {
+        let problem = "The user has called it off.";
+        self.drop_waiting(|request| request.id == id, problem);
+        let change = self.state.change.as_ref();
+        let is_early = change.is_some_and(|change| {
+            let is_early = matches!(change.stage, Stage::Checking | Stage::Pausing);
+            is_early && change.request.id == id
+        });
+        if is_early {
+            self.turn_back(problem.into());
+        }
+    }
+
+    fn drop_waiting(&mut self, which: impl Fn(&Request) -> bool, problem: &str) {
+        let waiting = &mut self.state.waiting;
+        let dropped = waiting.extract_if(.., |request| which(request));
+        for request in dropped.collect::<Vec<_>>() {
+            let from = self.state.current.clone();
+            self.state.remember(Outcome {
+                id: request.id,
+                from: from.unwrap_or_else(|| request.to.clone()),
+                to: request.to,
+                problem: Some(problem.into()),
+                was_fine: false,
+                has_worked: false,
+                at: self.wall,
+            });
+        }
+    }
+
     fn window_failed(&mut self, id: Uuid, version: &Version, problem: String) {
         if let Some(change) = &self.state.change {
             if change.request.to == *version {
@@ -808,15 +823,10 @@ impl Machine {
             to: bad,
             problem: Some(problem),
             was_fine: true,
+            has_worked: true,
             at: self.wall,
         };
-        self.remember(outcome);
-    }
-
-    fn remember(&mut self, outcome: Outcome) {
-        self.state.ended.push(outcome);
-        let surplus = self.state.ended.len().saturating_sub(MOST_ENDED);
-        self.state.ended.drain(..surplus);
+        self.state.remember(outcome);
     }
 
     fn new_id(&mut self) -> Uuid {
@@ -1079,12 +1089,13 @@ impl Machine {
         };
         let request = self.state.waiting.remove(0);
         if request.to == from {
-            self.remember(Outcome {
+            self.state.remember(Outcome {
                 id: request.id,
                 from: from.clone(),
                 to: from,
                 problem: None,
                 was_fine: false,
+                has_worked: true,
                 at: self.wall,
             });
             return true;
@@ -1095,6 +1106,7 @@ impl Machine {
             stage: Stage::Checking,
             problem: None,
             tries: 0,
+            has_worked: false,
         });
         self.enter(Stage::Checking)
     }
@@ -1172,6 +1184,7 @@ impl Machine {
     fn enter(&mut self, stage: Stage) -> bool {
         if let Some(change) = &mut self.state.change {
             change.stage = stage;
+            change.has_worked |= stage == Stage::Probation;
         }
         self.since = self.now;
         self.check = Check::NotYet;
@@ -1315,20 +1328,17 @@ impl Machine {
             return false;
         };
         let (from, to) = (change.from, change.request.to);
-        self.remember(Outcome {
+        self.state.remember(Outcome {
             id: change.request.id,
             from: from.clone(),
             to: to.clone(),
             problem: change.problem.clone(),
             was_fine: false,
+            has_worked: change.has_worked,
             at: self.wall,
         });
         if change.problem.is_none() {
-            self.state.before.retain(|version| *version != to);
-            self.state.before.insert(0, from);
-            self.state.before.truncate(MOST_BEFORE);
-            self.state.current = Some(to);
-            self.state.since = self.wall;
+            self.state.count(&to, self.wall);
             self.active = self.candidate.take();
             self.note(Role::Active);
             self.note(Role::Candidate);

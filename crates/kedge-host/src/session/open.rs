@@ -22,7 +22,7 @@ use ahp_types::{
         SessionTitleChangedAction, SessionWorkingDirectoryReplacedAction,
         SessionWorkingDirectorySetAction, StateAction,
     },
-    common::{ROOT_RESOURCE_URI, Uri},
+    common::{ROOT_RESOURCE_URI, StringOrMarkdown, Uri},
     notifications::SessionSummaryChangedParams,
     state::{
         ChatState, Customization, PendingMessageKind, ResponsePart, SessionInputRequest,
@@ -33,8 +33,8 @@ use ahp_types::{
 };
 use kedge_core::{
     agent::{
-        Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal, Taken,
-        TurnEnd,
+        Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal,
+        Status, Taken, TurnEnd,
     },
     id::{ExecutionId, RequestId, SessionId},
     message::{self, UserMessage},
@@ -58,7 +58,9 @@ use super::{
     work::{self, Asking, Running},
 };
 use crate::{
-    branches, customizations, history,
+    branches, customizations,
+    handover::Business,
+    history,
     host::Host,
     hub::ConnectionId,
     models, names, prompts,
@@ -308,11 +310,14 @@ impl Open {
     /// The same for something that nobody waits for.
     pub fn report(&mut self, input: Input) {
         match &input {
-            Input::ReplyFailed { request, .. }
-            | Input::Reply {
+            Input::ReplyFailed { request, .. } => drop(self.asks.remove(request)),
+            Input::Reply {
                 request,
                 event: ReplyEvent::Finished(_),
-            } => drop(self.asks.remove(request)),
+            } => {
+                self.asks.remove(request);
+                self.host.handover.has_answer(&self.host, self.id);
+            }
             Input::Ran { call, .. } => drop(self.runs.remove(call)),
             // The user has to approve it anyway.
             Input::Checked { call, check } if !matches!(check, Ok(it) if it.needs_approval.is_none()) =>
@@ -517,6 +522,67 @@ impl Open {
 
     pub fn is_at_rest(&self) -> bool {
         self.agent.agent().is_at_rest()
+    }
+
+    // Another version of Kedge.
+
+    /// Whether the agent may go on depends on that, and maybe it has to know something about it.
+    pub fn look_at_change(&mut self) {
+        let host = self.host.clone();
+        let (handover, memory) = (&host.handover, host.remembered.get());
+        for note in handover.notes(&memory, self.id) {
+            self.report(Input::Prompt(note));
+        }
+        let is_held = self.agent.agent().is_on_hold();
+        match handover.holds(&memory, self.id) {
+            true if !is_held => self.report(Input::Hold),
+            false if is_held => self.report(Input::Release),
+            _ => {}
+        }
+        if self.agent.agent().status() == Status::Failed
+            && let Some(turn) = handover.turn_to_resume(&host, self.id)
+        {
+            self.report(Input::Resume { turn });
+        }
+    }
+
+    pub fn business(&self) -> Business {
+        let calls = self.runs.keys();
+        let calls = calls.map(|call| (*call, self.title_of(*call)));
+        let calls: Vec<_> = calls.collect();
+        Business {
+            round: 0,
+            session: self.session_uri.clone(),
+            is_waiting: calls.is_empty() && !self.is_at_rest(),
+            calls,
+            unsaved: self.unsaved.as_ref().map(|it| it.problem.clone()),
+        }
+    }
+
+    fn title_of(&self, call: ExecutionId) -> String {
+        let id = call.to_string();
+        let turn = self.chat.active_turn.iter();
+        let mut parts = turn.flat_map(|turn| &turn.response_parts);
+        let title = parts.find_map(|part| match part {
+            ResponsePart::ToolCall(call) => match &call.tool_call {
+                ToolCallState::Running(call) if call.tool_call_id == id => {
+                    match &call.invocation_message {
+                        StringOrMarkdown::Plain(title) => Some(title.clone()),
+                        StringOrMarkdown::Markdown { .. } => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        title.unwrap_or_else(|| "A call".into())
+    }
+
+    /// Stops waiting for the model. Commands go on.
+    pub fn stop_asking(&mut self) {
+        if self.runs.is_empty() && !self.is_at_rest() {
+            self.interrupt(Input::Interrupt);
+        }
     }
 
     /// Whether it makes sense to wait until more is saved.
@@ -839,13 +905,14 @@ impl Open {
                 }
                 _ => None,
             };
-            if let Event::TurnEnded {
-                end: TurnEnd::Failed(failure),
-                ..
-            } = &event
-                && failure.kind == FailureKind::SignInNeeded
-            {
-                self.host.sign_in_has_ended(self.sign_in, &failure.message);
+            if let Event::TurnEnded { turn, end, .. } = &event {
+                let host = &self.host;
+                host.handover.turn_ended(host, self.id, *turn, end);
+                if let TurnEnd::Failed(failure) = end
+                    && failure.kind == FailureKind::SignInNeeded
+                {
+                    host.sign_in_has_ended(self.sign_in, &failure.message);
+                }
             }
             let show = Show {
                 talk: self.id.into(),

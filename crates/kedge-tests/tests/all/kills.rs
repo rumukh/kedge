@@ -458,10 +458,7 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
     // one is on the other device.
     let direct = options(Target::Here {
         place: world.rig.place.clone(),
-        host: Some(HostProgram {
-            path: HOST.into(),
-            arguments: Vec::new(),
-        }),
+        host: Some(HostProgram::Host(HOST.into())),
     });
     let proxy = Proxy::new(&world.rig).await;
     let witnesses_are_done = Arc::new(AtomicBool::new(false));

@@ -1,10 +1,10 @@
 //! The host on this computer.
 
 use std::{
-    ffi::OsString,
-    fs, io,
-    path::PathBuf,
+    fmt, fs, io,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -26,10 +26,43 @@ const LONGEST_SERVICE: Duration = Duration::from_secs(30);
 /// end, or somebody has killed it.
 const LONGEST_ENTRY: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Debug)]
-pub struct HostProgram {
-    pub path: PathBuf,
-    pub arguments: Vec<OsString>,
+/// If a host doesn't work, its supervisor starts another one, or one of an older version. So a
+/// problem only counts if it's still there after this time.
+const LONGEST_REPAIR: Duration = Duration::from_secs(5);
+
+/// How many supervisors to try before the user hears about it.
+const MOST_SUPERVISORS: usize = 3;
+
+/// What to start if there's no host.
+#[derive(Clone)]
+pub enum HostProgram {
+    /// A host that nobody looks after.
+    Host(PathBuf),
+    /// A supervisor, which starts hosts and looks after them. Called with the number of those that
+    /// didn't work before, so that the next one can be another one.
+    Supervisor(Arc<dyn Fn(usize) -> PathBuf + Send + Sync>),
+}
+
+impl fmt::Debug for HostProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host(path) => f.debug_tuple("Host").field(path).finish(),
+            Self::Supervisor(find) => f.debug_tuple("Supervisor").field(&find(0)).finish(),
+        }
+    }
+}
+
+impl HostProgram {
+    fn find(&self, failures: usize) -> PathBuf {
+        match self {
+            Self::Host(path) => path.clone(),
+            Self::Supervisor(find) => find(failures),
+        }
+    }
+
+    pub fn is_supervisor(&self) -> bool {
+        matches!(self, Self::Supervisor(_))
+    }
 }
 
 /// Connects to the host, and starts one if necessary. Then its process is returned as well, unless
@@ -44,6 +77,7 @@ pub async fn reach(
     let mut starting: Option<Child> = None;
     // Since when the folder belongs to a host that somebody else has started.
     let mut taken: Option<Instant> = None;
+    let mut failures = 0;
     loop {
         match pipe::connect(pipe).await {
             Ok(stream) => return Ok((stream, starting)),
@@ -60,34 +94,45 @@ pub async fn reach(
             (None, Some(program)) if taken.is_none_or(|since| since.elapsed() > LONGEST_ENTRY) => {
                 place.check().map_err(Problem::clear)?;
                 let (program, place) = (program.clone(), place.clone());
-                let path = program.path.clone();
                 // A virus scanner may want to look at it first.
-                let started = spawn_blocking(move || start_host(&program, &place)).await;
-                let started = started.unwrap_or_else(|error| Err(io::Error::other(error)));
-                starting = Some(started.map_err(|error| {
-                    let path = path.display();
-                    Problem::clear(format!("Can't start the Kedge host, {path}: {error}."))
-                })?);
+                let start = move || {
+                    let path = program.find(failures);
+                    start_host(&path, &place).map_err(|error| {
+                        let path = path.display();
+                        format!("Can't start the Kedge host, {path}: {error}.")
+                    })
+                };
+                let started = spawn_blocking(start).await;
+                starting = match started.unwrap_or_else(|error| Err(error.to_string())) {
+                    Ok(started) => Some(started),
+                    Err(_) if may_try_again(host, &mut failures) => None,
+                    Err(problem) => return Err(Problem::clear(problem)),
+                };
             }
-            (Some(host), _) => match host.try_wait() {
+            (Some(child), _) => match child.try_wait() {
                 Ok(Some(status)) if status.code() == Some(IN_USE) => {
                     // Another client was faster. Its host will answer soon.
                     starting = None;
                     taken = Some(Instant::now());
                 }
+                Ok(Some(_)) if may_try_again(host, &mut failures) => starting = None,
                 Ok(Some(status)) => {
-                    let reason = place.logs().join(START_PROBLEM);
-                    let problem =
-                        |reason: &str| format!("The Kedge host didn't start: {}", reason.trim());
-                    return Err(match fs::read_to_string(reason) {
-                        Ok(reason) => Problem::clear(problem(&reason)),
+                    return Err(match start_problem(place) {
+                        Some(problem) => problem,
                         // It didn't get as far as saying why. Maybe it was killed.
-                        Err(_) => Problem::unclear(problem(&status.to_string())),
+                        None => Problem::unclear(did_not_start(&status.to_string())),
                     });
                 }
                 _ => {}
             },
             _ => {}
+        }
+        let is_looked_after = host.is_some_and(HostProgram::is_supervisor);
+        if is_looked_after
+            && start.elapsed() > LONGEST_REPAIR
+            && let Some(problem) = start_problem(place)
+        {
+            return Err(problem);
         }
         if start.elapsed() > LONGEST_START {
             let problem = "The Kedge host was started, but it doesn't answer.";
@@ -105,14 +150,32 @@ fn is_nobody_there(error: &io::Error) -> bool {
     )
 }
 
-/// Starts a host that outlives this program. It opens no window, and it keeps nothing of this
-/// program open: a script that reads our output would otherwise wait until the host ends.
-fn start_host(program: &HostProgram, place: &Place) -> io::Result<Child> {
+fn may_try_again(host: Option<&HostProgram>, failures: &mut usize) -> bool {
+    *failures += 1;
+    host.is_some_and(HostProgram::is_supervisor) && *failures < MOST_SUPERVISORS
+}
+
+/// Why the last host didn't start, if it could say so.
+fn start_problem(place: &Place) -> Option<Problem> {
+    let reason = fs::read_to_string(place.logs().join(START_PROBLEM)).ok()?;
+    Some(Problem::clear(did_not_start(&reason)))
+}
+
+fn did_not_start(reason: &str) -> String {
+    format!("The Kedge host didn't start: {}", reason.trim())
+}
+
+/// Starts a host or its supervisor so that it outlives this program. It opens no window, and it
+/// keeps nothing of this program open: a script that reads our output would otherwise wait until the
+/// host ends.
+///
+/// Better keep the result for as long as it's running. On Unix, a program that nobody waits for
+/// stays in the list of processes when it has ended.
+pub fn start_host(program: &Path, place: &Place) -> io::Result<Child> {
     let _ = fs::remove_file(place.logs().join(START_PROBLEM));
     let command = || {
-        let mut command = Command::new(&program.path);
+        let mut command = Command::new(program);
         command
-            .args(&program.arguments)
             .env("KEDGE_FOLDER", &place.folder)
             .env("KEDGE_PIPE", &place.pipe)
             .current_dir(&place.folder)

@@ -55,6 +55,21 @@ pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
     retry(|| fs::rename(&new, path))
 }
 
+/// Puts a new program where an old one is, unless that one is running. There's no moment without
+/// any.
+pub fn replace_program(new: &Path, old: &Path) -> io::Result<()> {
+    const MOMENT: Duration = Duration::from_millis(500);
+    let start = Instant::now();
+    loop {
+        match fs::rename(new, old) {
+            Err(error) if is_in_use(&error) && start.elapsed() < MOMENT => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            renamed => return renamed.and_then(|()| sync_folder(old.parent().unwrap_or(old))),
+        }
+    }
+}
+
 /// Unlike an extension, this doesn't replace the last part of a name such as `0.2.1`.
 pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();

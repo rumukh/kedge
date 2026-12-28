@@ -5,9 +5,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    env, fs, io,
+    env,
+    ffi::OsStr,
+    fs, io,
     path::PathBuf,
     process::ExitCode,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -27,8 +30,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use self::hosts::Hosts;
+use self::hosts::{Hosts, Variables};
 use crate::{
+    launch,
     machine::{Action, Found, Input, Limits, Machine},
     message::{self, ToClient, ToHost, ToSupervisor},
     platform,
@@ -40,9 +44,12 @@ mod check;
 mod hosts;
 mod log;
 mod server;
+#[cfg(unix)]
+pub mod service;
 mod succession;
 
 pub use check::CHECK;
+pub(crate) use succession::end_stuck;
 
 /// How long to wait until something happens. During a change, that's not long.
 const SHORT: Duration = Duration::from_millis(50);
@@ -59,7 +66,8 @@ Usage: kedge-supervisor [OPTION]
 
 Options:
   --check     only finds out whether this program can start
-  --service   for systemd: takes over if there's a supervisor already
+  --service   for systemd, see `kedge service`: hosts get the environment of the user's shell. It
+              takes over if there's a supervisor already
 
 Environment:
   KEDGE_FOLDER  where everything is kept, instead of the usual folder
@@ -146,7 +154,14 @@ pub fn main_with(options: Options) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             CHECK => return check::own(),
-            succession::SERVICE => reason.is_service = true,
+            #[cfg(unix)]
+            service::PRINT_ENVIRONMENT => {
+                let mark = env::args().next_back().unwrap_or_default();
+                let printed = service::print_environment(&mark);
+                return printed.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+            }
+            #[cfg(unix)]
+            service::SERVICE => reason.is_service = true,
             succession::SUCCESSOR => reason.is_successor = true,
             other => {
                 eprintln!("kedge-supervisor doesn't know \"{other}\".\n\n{HELP}");
@@ -160,7 +175,23 @@ pub fn main_with(options: Options) -> ExitCode {
     #[cfg(unix)]
     let _ = rustix::process::setsid();
 
-    let place = Place::from_env().map_err(|error| error.to_string());
+    let mut runtime = Builder::new_multi_thread();
+    let runtime = match runtime.worker_threads(2).enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Can't start threads: {error}.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (variables, about_them) = runtime.block_on(variables(reason));
+    // The shell may say something else about where the user keeps their data. Then that's where
+    // clients look for the host.
+    let get = |wanted: &str| {
+        let mut variables = variables.iter();
+        let found = variables.find(|(name, _)| is_same_name(name, wanted));
+        found.map(|(_, value)| value.clone())
+    };
+    let place = Place::from_variables(get).map_err(|error| error.to_string());
     let place = match place.and_then(|place| place.check().map(|()| place)) {
         Ok(place) => place,
         Err(problem) => {
@@ -171,16 +202,13 @@ pub fn main_with(options: Options) -> ExitCode {
     if let Err(error) = log::start(&place.logs(), reason.is_service) {
         eprintln!("Can't write a log: {error}");
     }
-    let run = || {
-        let mut runtime = Builder::new_multi_thread();
-        let runtime = runtime.worker_threads(2).enable_all().build();
-        let runtime = runtime.map_err(|error| Problem::Other(error.to_string()))?;
-        let result = runtime.block_on(run(&place, &options, reason));
-        // Whatever is still running doesn't matter any more.
-        runtime.shutdown_timeout(Duration::from_millis(500));
-        result
-    };
-    match run() {
+    if let Some(about_them) = about_them {
+        tracing::info!("{about_them}");
+    }
+    let result = runtime.block_on(run(&place, &options, reason, variables));
+    // Whatever is still running doesn't matter any more.
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Problem::InUse) => {
             tracing::info!("there's another supervisor already");
@@ -195,7 +223,34 @@ pub fn main_with(options: Options) -> ExitCode {
     }
 }
 
-async fn run(place: &Place, options: &Options, reason: Reason) -> Result<(), Problem> {
+/// The environment for hosts, and maybe something about it for the log.
+async fn variables(reason: Reason) -> (Variables, Option<String>) {
+    #[cfg(unix)]
+    if reason.is_service {
+        // Otherwise systemd would think that it takes too long, because of a slow shell.
+        service::tell("READY=1");
+        let (variables, about_them) = service::variables(reason.is_successor).await;
+        return (variables, Some(about_them));
+    }
+    let _ = reason;
+    (env::vars_os().collect(), None)
+}
+
+/// Of a variable.
+fn is_same_name(name: &OsStr, wanted: &str) -> bool {
+    match cfg!(windows) {
+        true => name.eq_ignore_ascii_case(wanted),
+        false => name == wanted,
+    }
+}
+
+async fn run(
+    place: &Place,
+    options: &Options,
+    reason: Reason,
+    variables: Variables,
+) -> Result<(), Problem> {
+    let variables = Arc::new(variables);
     let own = own_folder().map_err(|error| Problem::Other(error.to_string()))?;
     let own = Versions::of(&place.folder).at(&own);
     let process = std::process::id();
@@ -204,7 +259,8 @@ async fn run(place: &Place, options: &Options, reason: Reason) -> Result<(), Pro
     let mut must_ask = reason.is_service || reason.is_successor;
     loop {
         let lock = succession::enter(place, &own, must_ask).await?;
-        let mut supervisor = Supervisor::new(place, options, &own, &unfit, reason).await?;
+        let why = (reason, variables.clone());
+        let mut supervisor = Supervisor::new(place, options, &own, &unfit, why).await?;
         let next = supervisor.run().await;
         unfit.extend(supervisor.unfit.drain());
         // Closes the pipe and the file.
@@ -217,8 +273,24 @@ async fn run(place: &Place, options: &Options, reason: Reason) -> Result<(), Pro
             }
             Next::Successor { process, answer } => {
                 let _ = answer.send(ToClient::Accepted);
-                if succession::watch(place, &process, options.guard).await {
+                let watch = succession::watch(place, &process, options.guard);
+                let is_fine = tokio::select! {
+                    is_fine = watch => is_fine,
+                    // It means everything, whoever has it now.
+                    () = wanted_by_system() => {
+                        tracing::info!("the system wants everything to end");
+                        succession::stop(place, &process).await;
+                        return Ok(());
+                    }
+                };
+                if is_fine {
                     tracing::info!("this supervisor isn't needed any more");
+                    #[cfg(unix)]
+                    if reason.is_service {
+                        service::tell(&format!("MAINPID={}", process.number));
+                        // systemd has to know before it notices that this process is gone.
+                        sleep(LONG).await;
+                    }
                     return Ok(());
                 }
                 tracing::error!("the other supervisor doesn't work, so this one goes on");
@@ -290,6 +362,7 @@ struct Supervisor {
     unfit: HashSet<Version>,
     has_to_tidy_up: bool,
     has_ended: bool,
+    shown_problem: Option<String>,
 }
 
 impl Drop for Supervisor {
@@ -304,7 +377,7 @@ impl Supervisor {
         options: &Options,
         own: &Version,
         unfit: &HashSet<Version>,
-        reason: Reason,
+        (reason, variables): (Reason, Arc<Variables>),
     ) -> Result<Self, Problem> {
         let versions = Versions::of(&place.folder);
         let path = versions.state();
@@ -341,7 +414,6 @@ impl Supervisor {
         machine.state_mut().supervisor = Some(own.clone());
 
         let (post, inbox) = unbounded_channel();
-        let variables = env::vars_os().collect();
         let mut hosts = Hosts::new(place.clone(), versions.clone(), variables, post.clone());
         let known = machine
             .state()
@@ -378,6 +450,7 @@ impl Supervisor {
             unfit: unfit.clone(),
             has_to_tidy_up: true,
             has_ended: false,
+            shown_problem: None,
         })
     }
 
@@ -442,6 +515,7 @@ impl Supervisor {
         for (answer, words) in self.answers.drain(..) {
             let _ = answer.send(words);
         }
+        self.show_problem();
         let status = status(&self.machine, self.process);
         self.status.send_if_modified(|before| {
             let is_new = *before != status;
@@ -452,6 +526,20 @@ impl Supervisor {
             self.tidy_up();
             self.succeed();
         }
+    }
+
+    /// For clients that wait for a host. They look for it here.
+    fn show_problem(&mut self) {
+        let problem = self.machine.problem();
+        if problem == self.shown_problem.as_deref() {
+            return;
+        }
+        let path = self.hosts.place.logs().join(START_PROBLEM);
+        let _ = match problem {
+            Some(problem) => fs::write(path, problem),
+            None => fs::remove_file(path),
+        };
+        self.shown_problem = problem.map(Into::into);
     }
 
     fn tidy_up(&mut self) {
@@ -465,7 +553,13 @@ impl Supervisor {
         }
         self.has_to_tidy_up = false;
         let (versions, state) = (self.versions.clone(), self.machine.state().clone());
-        spawn_blocking(move || versions.tidy_up(&state));
+        let kedge = self.hosts.place.folder.clone();
+        spawn_blocking(move || {
+            if let Some(current) = &state.current {
+                launch::update(&kedge, &versions, current);
+            }
+            versions.tidy_up(&state);
+        });
     }
 
     /// The supervisor should be from the version that counts.
@@ -479,10 +573,15 @@ impl Supervisor {
         tracing::info!(version = version.name, "starting the next supervisor");
         self.is_succeeding = true;
         let program = self.versions.program(&version, program::SUPERVISOR);
-        let place = self.hosts.place.clone();
-        let (post, is_service) = (self.post.clone(), self.reason.is_service);
+        let (place, post) = (self.hosts.place.clone(), self.post.clone());
+        let is_service = self.reason.is_service;
+        let command = match is_service {
+            #[cfg(unix)]
+            true => service::successor(&program, &self.hosts.variables),
+            _ => std::process::Command::new(program),
+        };
         tokio::spawn(async move {
-            if let Err(problem) = succession::start(place, program, is_service).await {
+            if let Err(problem) = succession::start(place, command, is_service).await {
                 tracing::error!("the next supervisor doesn't start: {problem}");
                 let _ = post.send(Event::Unfit(version));
             }
@@ -590,6 +689,7 @@ impl Supervisor {
                 Input::Leaving(instance)
             }
             ToSupervisor::Change { request } => Input::Wanted(request),
+            ToSupervisor::CallOff { id } => Input::CalledOff(id),
             other => {
                 tracing::debug!(
                     ?other,
@@ -624,6 +724,10 @@ impl Supervisor {
                     version,
                     problem,
                 });
+                ToClient::Accepted
+            }
+            ToSupervisor::CallOff { id } => {
+                self.machine.handle(Input::CalledOff(id));
                 ToClient::Accepted
             }
             ToSupervisor::Kept { version, copy } => {
@@ -685,7 +789,12 @@ impl Supervisor {
             }
             Action::TidyUp => self.has_to_tidy_up = true,
             Action::Exit => {
-                self.hosts.groups.end_all();
+                #[cfg(unix)]
+                let unit =
+                    Some(service::UNIT).filter(|_| self.reason.is_service && service::is_real());
+                #[cfg(windows)]
+                let unit = None;
+                self.hosts.groups.end_all(unit);
                 self.has_ended = true;
             }
         }

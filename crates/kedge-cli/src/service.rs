@@ -3,6 +3,8 @@
 //! It's a service of the user, not of the system: it has the same rights as the user's shell, and
 //! nobody needs to be root for it. systemd only keeps the services of users who aren't logged in if
 //! they're allowed to linger.
+//!
+//! What the service does is in `kedge_supervisor::run::service`.
 
 use std::{
     env, fs,
@@ -12,17 +14,19 @@ use std::{
 };
 
 use kedge_link::place::Place;
+use kedge_supervisor::{run::own_folder, start::lasting, version::program};
 use serde_json::json;
 use tokio::{process::Command, time::sleep};
 
 use crate::{
     args::ServiceChange,
-    link::{Link, Result, host_program},
+    link::{Link, Result},
     once::{line, print_json},
     screen::note,
     work::only_for_users,
 };
 
+/// The same in `kedge_supervisor::run::service`, which isn't there on Windows.
 const UNIT: &str = "kedge-host.service";
 
 /// The first time, it has to wait for the user's shell.
@@ -41,8 +45,9 @@ pub async fn run(change: Option<ServiceChange>, json: bool) -> Result<()> {
 
 async fn install(json: bool) -> Result<()> {
     only_for_users()?;
-    let program = host_program()?;
-    if !program.is_absolute() || !program.is_file() {
+    let own = own_folder().map_err(|error| error.to_string())?;
+    let program = lasting(&place()?, &own, program::SUPERVISOR);
+    if !program.is_file() {
         return Err(format!("There's no {}.", program.display()));
     }
     // With another folder, the service needs to know it. The usual one can move with the user.
@@ -91,8 +96,8 @@ async fn install(json: bool) -> Result<()> {
     }
     if was_running {
         note(
-            "A host was running already. The service takes over when that one ends, and \
-             `kedge stop-host` ends it.",
+            "A host was running already, and it goes on. `kedge stop-host` starts a new one, which \
+             then knows what your shell knows.",
         );
     }
     note("`kedge pair` lets another device work with the sessions here.");
@@ -168,9 +173,12 @@ fn unit_file() -> Result<PathBuf> {
 
 /// The description of the service for systemd.
 ///
-/// - It starts again whatever happens, and as often as necessary. The host has its own way to wait
-///   longer if it always crashes.
-/// - `mixed` asks only the host to end. It stops the commands of its agents by itself.
+/// - It starts again whatever happens, and as often as necessary. The supervisor has its own way to
+///   wait longer if a host always crashes.
+/// - If the supervisor crashes, the host and the commands of its agents go on, and the next one
+///   finds them. So systemd only ends the supervisor, which ends all others by itself.
+/// - Supervisor and hosts have control groups of their own, so that hosts can limit what they
+///   start. Older versions than 254 don't know `DelegateSubgroup`, and then it's one for all.
 /// - If the computer runs out of memory because of a command, that one has to go and not the host.
 fn unit(program: &Path, variables: &[(&str, String)]) -> String {
     let quoted = |text: &str| {
@@ -190,12 +198,15 @@ fn unit(program: &Path, variables: &[(&str, String)]) -> String {
          StartLimitIntervalSec=0\n\
          \n\
          [Service]\n\
+         Type=notify\n\
          ExecStart={program} --service\n\
          {}\
          Restart=always\n\
          RestartSec=1\n\
-         KillMode=mixed\n\
+         KillMode=process\n\
          TimeoutStopSec=60\n\
+         Delegate=yes\n\
+         DelegateSubgroup=supervisor\n\
          OOMPolicy=continue\n\
          \n\
          [Install]\n\
@@ -270,9 +281,9 @@ mod tests {
     #[test]
     fn systemd_reads_every_path_as_it_is() {
         let folder = ("KEDGE_FOLDER", "/data/50% \"x\"".to_owned());
-        let unit = unit(Path::new("/home/a b/$x/kedge-host"), &[folder]);
+        let unit = unit(Path::new("/home/a b/$x/kedge-supervisor"), &[folder]);
         let has = |line: &str| assert!(unit.lines().any(|it| it == line), "{line} in {unit}");
-        has(r#"ExecStart="/home/a b/$$x/kedge-host" --service"#);
+        has(r#"ExecStart="/home/a b/$$x/kedge-supervisor" --service"#);
         has(r#"Environment="KEDGE_FOLDER=/data/50%% \"x\"""#);
         has("Restart=always");
     }

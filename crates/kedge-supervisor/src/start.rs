@@ -1,18 +1,21 @@
 //! Starts the supervisor, for clients and hosts that find none.
 
 use std::{
-    io,
+    env,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use kedge_link::{client::IN_USE, place::Place};
+use kedge_link::{
+    client::{HostProgram, IN_USE, start_host},
+    place::Place,
+};
 use tokio::process::Child;
 
 use crate::{
     state::{self, Version},
-    version::{Versions, program},
+    version::{LAUNCHERS, Versions, program},
 };
 
 /// A supervisor that holds the lock but doesn't open its pipe for this long is stuck. The next one
@@ -50,38 +53,27 @@ pub fn supervisor(place: &Place, own: &Path, failures: usize) -> PathBuf {
     }
 }
 
-/// Starts a supervisor that outlives this program. It opens no window, and it keeps nothing of this
-/// program open: a script that reads our output would otherwise wait until it ends.
-///
-/// Whoever calls this should keep the result. On Unix, a program that nobody waits for stays in the
-/// list of processes when it has ended.
-pub fn start(place: &Place, program: &Path) -> io::Result<Child> {
-    let command = || {
-        let mut command = Command::new(program);
-        command
-            .env("KEDGE_FOLDER", &place.folder)
-            .env("KEDGE_PIPE", &place.pipe)
-            .current_dir(&place.folder)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        let start = |flags| {
-            let mut command = command();
-            command.creation_flags(flags).inherit_handles(false);
-            tokio::process::Command::from(command).spawn()
-        };
-        // Some terminals end everything in their job when they close. Not all of them let go.
-        start(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(CREATE_NO_WINDOW))
+/// For clients: what to start if there's no host. `own` is the folder of the program that asks.
+/// `KEDGE_HOST` names a host that nobody looks after, for tests.
+pub fn host_program(place: &Place, own: &Path) -> HostProgram {
+    if let Some(host) = env::var_os("KEDGE_HOST").filter(|path| !path.is_empty()) {
+        return HostProgram::Host(host.into());
     }
-    #[cfg(not(windows))]
-    tokio::process::Command::from(command()).spawn()
+    if !supervisor(place, own, 0).is_file() {
+        return HostProgram::Host(program::path(own, program::HOST));
+    }
+    let (place, own) = (place.clone(), own.to_owned());
+    HostProgram::Supervisor(Arc::new(move |failures| supervisor(&place, &own, failures)))
+}
+
+/// Where a program can always be found, for whoever remembers that for longer: the launcher in
+/// Kedge's folder, if there's one. Otherwise the program itself, in `own`.
+pub fn lasting(place: &Place, own: &Path, name: &str) -> PathBuf {
+    let launcher = program::path(&place.folder.join(LAUNCHERS), name);
+    match launcher.is_file() {
+        true => launcher,
+        false => program::path(own, name),
+    }
 }
 
 /// Starts the next supervisor whenever there's none.
@@ -134,7 +126,7 @@ impl Caretaker {
         }
         let program = supervisor(&self.place, &self.own, self.failures);
         tracing::info!(program = %program.display(), "starting the next supervisor");
-        match start(&self.place, &program) {
+        match start_host(&program, &self.place) {
             Ok(child) => self.started = Some((child, Some(Instant::now()))),
             Err(error) => {
                 tracing::error!(%error, "can't start the supervisor");

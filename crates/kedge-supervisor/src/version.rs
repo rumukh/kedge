@@ -36,6 +36,9 @@ use crate::{
 /// The folder for all of them, in Kedge's folder.
 pub const FOLDER: &str = "versions";
 
+/// The folder for the programs that start the version that counts. Its path never changes.
+pub const LAUNCHERS: &str = "bin";
+
 const MANIFEST: &str = "version.json";
 const NEW: &str = ".new";
 const OLD: &str = ".old";
@@ -422,9 +425,9 @@ fn copy_all(sources: &[Source], to: &Path) -> io::Result<BTreeMap<String, String
 }
 
 /// The copy is on the disk when this returns. Returns the hash of what was copied.
-fn copy(from: &Path, to: &Path) -> io::Result<String> {
+pub(crate) fn copy(from: &Path, to: &Path) -> io::Result<String> {
     let mut from = retry(|| File::open(from))?;
-    let mut new = File::create_new(to)?;
+    let mut new = File::create(to)?;
     let hash = hash_all(&mut from, &mut new)?;
     let old = from.metadata()?;
     // Whoever looks at the file later wants to know when it was built.
@@ -436,7 +439,7 @@ fn copy(from: &Path, to: &Path) -> io::Result<String> {
     Ok(hash)
 }
 
-fn hash(path: &Path) -> io::Result<String> {
+pub(crate) fn hash(path: &Path) -> io::Result<String> {
     hash_all(&mut retry(|| File::open(path))?, &mut io::sink())
 }
 
@@ -622,6 +625,7 @@ mod tests {
                 stage: Stage::Checking,
                 problem: None,
                 tries: 0,
+                has_worked: false,
             }),
             ..State::default()
         };

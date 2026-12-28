@@ -10,9 +10,13 @@
 //! - [`message`]: what supervisor, hosts and clients tell each other.
 //! - [`link`]: the host's side of that, and [`client`] the one of everybody else.
 //! - [`start`]: starts a supervisor if there's none.
+//! - [`launch`]: the programs with a path that never changes.
+//! - [`by_hand`]: the way back that always works.
 
+pub mod by_hand;
 pub mod client;
 pub mod files;
+pub mod launch;
 pub mod link;
 pub mod machine;
 pub mod message;

@@ -6,7 +6,6 @@
 use std::{
     fs::File,
     io,
-    path::PathBuf,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -30,14 +29,15 @@ use crate::{
 /// Tells a supervisor to take over from the one that's running.
 pub const SUCCESSOR: &str = "--successor";
 
-/// Tells it that systemd has started it, or the one before it.
-pub const SERVICE: &str = "--service";
-
 /// How long a supervisor may take to answer. If it takes longer, it's stuck.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long the last one may take to let go.
 const LONGEST_EXIT: Duration = Duration::from_secs(20);
+
+/// How long everything may take to end. Hosts are killed before that, and systemd waits a little
+/// longer.
+const LONGEST_END: Duration = Duration::from_secs(45);
 
 /// How long a new one may take until it answers.
 const LONGEST_START: Duration = Duration::from_secs(30);
@@ -83,7 +83,7 @@ async fn ask_to_leave(place: &Place, own: &Version) -> bool {
 }
 
 /// Nobody can do anything while a stuck supervisor has the lock.
-async fn end_stuck(place: &Place) {
+pub(crate) async fn end_stuck(place: &Place) {
     if let Some(process) = last_process(place).await {
         tracing::warn!(?process, "a stuck supervisor has to go");
         platform::kill(&process);
@@ -99,11 +99,13 @@ async fn last_process(place: &Place) -> Option<Process> {
 
 /// Starts the supervisor of another version. When that one is ready, it ends this one. So this only
 /// returns if something has gone wrong.
-pub async fn start(place: Place, program: PathBuf, is_service: bool) -> Result<(), String> {
-    let mut command = std::process::Command::new(&program);
+pub async fn start(
+    place: Place,
+    mut command: std::process::Command,
+    is_service: bool,
+) -> Result<(), String> {
     command
         .arg(SUCCESSOR)
-        .args(is_service.then_some(SERVICE))
         .env("KEDGE_FOLDER", &place.folder)
         .env("KEDGE_PIPE", &place.pipe)
         .current_dir(&place.folder)
@@ -164,6 +166,17 @@ pub async fn watch(place: &Place, process: &Process, guard: Duration) -> bool {
             return false;
         }
     }
+}
+
+/// Ends everything that another supervisor does, and that one, too.
+pub async fn stop(place: &Place, process: &Process) {
+    let start = Instant::now();
+    while platform::lives(process) && start.elapsed() < LONGEST_END {
+        // It may just be about to take over, so maybe it doesn't hear the first one.
+        let _ = client::ask(&place.pipe, &ToSupervisor::Stop, PATIENCE).await;
+        sleep(Duration::from_millis(200)).await;
+    }
+    platform::kill(process);
 }
 
 /// Whether no host uses the folder.

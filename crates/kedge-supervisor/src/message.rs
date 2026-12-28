@@ -26,6 +26,12 @@ pub const NEW: &str = "--new";
 /// disk is full or the folder belongs to another user.
 pub const CANT_RUN_HERE: i32 = 4;
 
+/// Where a host with this [`INSTANCE`] writes why it can't do its work. Whoever has started it
+/// deletes that.
+pub fn start_problem(logs: &Path, instance: Uuid) -> PathBuf {
+    logs.join(format!("host-{instance}.txt"))
+}
+
 /// Where the supervisor of a folder listens. `pipe` is the one of the host.
 pub fn pipe(pipe: &Path) -> PathBuf {
     let mut name = pipe.as_os_str().to_owned();
@@ -90,6 +96,10 @@ pub enum ToSupervisor {
     /// [outcome](ToHost::Ended) is known. The ID makes sure that it counts once.
     Change {
         request: Request,
+    },
+    /// The user doesn't want this change after all. Only counts before the old host had to end.
+    CallOff {
+        id: Uuid,
     },
     /// Everything that a new version has to prove works: the agent goes on, and so does the window.
     Proven,

@@ -25,6 +25,7 @@ kedge-instructions.workspace = true
 kedge-link.workspace = true
 kedge-models.workspace = true
 kedge-store.workspace = true
+kedge-supervisor.workspace = true
 kedge-tools.workspace = true
 same-file.workspace = true
 serde.workspace = true

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kedge_link::place::Place;
+use kedge_link::{client::start_host, place::Place};
 use kedge_supervisor::{
     client,
     message::{Phase, ToClient, ToSupervisor},
@@ -92,7 +92,7 @@ impl Rig {
         let own = self.versions.folder(&self.first);
         let program = start::supervisor(&self.place, &own, 0);
         let _runtime = self.runtime.enter();
-        start::start(&self.place, &program).unwrap()
+        start_host(&program, &self.place).unwrap()
     }
 
     fn ended(&self, mut child: Child) -> ExitStatus {
@@ -456,7 +456,7 @@ fn a_stuck_supervisor_has_to_go() {
     let stuck = rig.version("stuck", "stuck supervisor");
     let program = rig.versions.program(&stuck, program::SUPERVISOR);
     let runtime = rig.runtime.enter();
-    let child = start::start(&rig.place, &program).unwrap();
+    let child = start_host(&program, &rig.place).unwrap();
     drop(runtime);
     until("it has written who it is", || {
         let state = state::read(&rig.versions.state()).unwrap();
@@ -464,7 +464,7 @@ fn a_stuck_supervisor_has_to_go() {
     });
     let first = rig.versions.program(&rig.first, program::SUPERVISOR);
     let runtime = rig.runtime.enter();
-    let _supervisor = start::start(&rig.place, &first).unwrap();
+    let _supervisor = start_host(&first, &rig.place).unwrap();
     drop(runtime);
     assert!(!rig.ended(child).success());
     rig.settle(&rig.first);
@@ -633,7 +633,7 @@ fn a_build_that_runs_where_it_was_built_can_be_kept() {
     fs::remove_file(build.join("version.json")).unwrap();
     let program = start::supervisor(&rig.place, &build, 0);
     let runtime = rig.runtime.enter();
-    let _supervisor = start::start(&rig.place, &program).unwrap();
+    let _supervisor = start_host(&program, &rig.place).unwrap();
     drop(runtime);
     let version = rig.versions.at(&kedge_link::place::without_prefix(
         fs::canonicalize(&build).unwrap(),

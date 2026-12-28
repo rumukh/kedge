@@ -19,7 +19,7 @@ use kedge_models::{
 use kedge_store::Store;
 use kedge_tools::Tools;
 
-use crate::{Account, LINGER, Parts, Programs, SignedIn, User, start};
+use crate::{Account, LINGER, PATIENCE, Parts, Programs, SignedIn, User, start};
 
 pub fn main() -> ExitCode {
     start::main_with(parts)
@@ -51,6 +51,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         }),
         warm_up: Box::new(move || tools.warm_up()),
         linger: LINGER,
+        patience: PATIENCE,
     })
 }
 
