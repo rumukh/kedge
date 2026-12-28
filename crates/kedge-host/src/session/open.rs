@@ -484,6 +484,7 @@ impl Open {
         Workplace {
             session: self.id,
             folder: self.agent.info().folder.clone(),
+            scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
             state,
         }

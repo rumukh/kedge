@@ -32,6 +32,9 @@ mod rules;
 mod tests;
 mod walk;
 
+pub use programs::{find_option, shown};
+pub use rules::words;
+
 /// `Err` is the reason to ask the user.
 type Asks<T = ()> = Result<T, String>;
 
@@ -49,6 +52,8 @@ pub struct Situation<'a> {
     pub language: Language,
     /// The trusted folder, by its real name.
     pub project: &'a Path,
+    /// The one for files that only this session needs, if there's a session. Also by its real name.
+    pub scratch: Option<&'a Path>,
     /// The current folder of the shell.
     pub folder: &'a Path,
     /// The environment variables of the shell.
