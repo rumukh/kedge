@@ -65,29 +65,30 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Whatever fails, all that follows runs as well. Otherwise, each run would only show one problem.
       # With KEDGE_WINDOWS, the desktop app may open its window, see crates/kedge-tests/tests/desktop.rs.
-      - run: cargo test --workspace --locked
-        if: runner.os != 'Linux'
+      - run: cargo test --workspace --locked --no-fail-fast
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
         env:
           KEDGE_WINDOWS: 1
       # The runner has no screen, and without a window manager, no window would ever get the focus.
-      - name: cargo test --workspace --locked, with a screen
-        if: runner.os == 'Linux'
+      - name: cargo test --workspace --locked --no-fail-fast, with a screen
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           KEDGE_WINDOWS: 1
         run: |
           xvfb-run --auto-servernum --server-args='-screen 0 1600x1200x24' \
-            bash -c 'openbox & cargo test --workspace --locked'
+            bash -c 'openbox & cargo test --workspace --locked --no-fail-fast'
       # The last line of the speed budgets in docs/design.md. One system is enough.
       - name: 10,000 sessions with injected failures
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           KEDGE_RUNS: 10000
         run: cargo test -p kedge-store --test simulation --locked nothing_is_lost
       # It installs a service for the user and changes its version. Nobody wants that on their own
       # computer.
       - name: The service with a real systemd
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           sudo loginctl enable-linger "$USER"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
