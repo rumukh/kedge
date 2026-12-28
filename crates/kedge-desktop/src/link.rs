@@ -5,12 +5,12 @@
 //! done before they reach the window, such as laying out a long chat.
 
 use std::{
-    future::{Future, pending},
+    future::{Future, pending, poll_fn},
     io,
-    pin::Pin,
-    sync::Arc,
+    path::Path,
+    pin::{Pin, pin},
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ahp::reducers::apply_action_to_root;
@@ -24,27 +24,24 @@ use ahp_types::{
         SnapshotState,
     },
 };
+use jiff::Timestamp;
 use kedge_link::{
     client::{Client, Event, Failure, Options},
-    extension::{self, Dispatched, HostState},
+    devices::{DEVICES, DevicesState},
+    extension::{self, Dispatched, HostState, Welcome},
 };
 use kedge_transcript::document::Document;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tokio::{
-    runtime::{self, Runtime},
-    sync::{
-        Notify,
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        watch,
-    },
-    time::sleep,
+    runtime::{self, Handle, Runtime},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    time::{sleep, sleep_until},
 };
 
-/// How long to wait before trying to reach a host again.
-const RETRY: Duration = Duration::from_secs(1);
+use crate::{folder::Paths, memory::Notebook};
 
-/// The same for a list that the host couldn't give.
+/// How long to wait before asking again for a list that the host couldn't give.
 const RETRY_LIST: Duration = Duration::from_secs(3);
 
 const LONGEST_STOP: Duration = Duration::from_millis(200);
@@ -57,17 +54,27 @@ pub enum Connection {
         /// It's another host than before, so replies that were being written are gone.
         restarted: bool,
     },
-    /// It was there a moment ago.
-    Lost,
+    /// It was there a moment ago. This is when something has arrived for the last time.
+    Lost { since: Timestamp },
     /// No host can be reached, for this reason.
     NoHost(String),
 }
 
 /// Something about a host has changed.
 pub enum Update {
+    /// What was known about another device when the app was open the last time.
+    Remembered {
+        paths: Option<Paths>,
+        sessions: Vec<SessionSummary>,
+        trusted: Vec<String>,
+    },
+    /// Who has answered. [`Connection::Connected`] follows.
+    Welcome(Box<Welcome>),
     Connection(Connection),
     Models(Vec<SessionModelInfo>),
     About(Box<HostState>),
+    /// Which devices get in there. Only comes if somebody has asked for it.
+    Guests(Box<DevicesState>),
     /// All sessions there are.
     Sessions(Vec<SessionSummary>),
     SessionAdded(Box<SessionSummary>),
@@ -117,25 +124,45 @@ impl Engine {
         self.runtime.spawn(work);
     }
 
+    pub fn connector(&self) -> Connector {
+        Connector(self.runtime.handle().clone())
+    }
+
     /// Ends all connections. Only waits for a moment, so that nobody talks to an app that's gone:
     /// Windows may take long to clean up after a program.
     pub fn stop(self) {
         self.runtime.shutdown_timeout(LONGEST_STOP);
     }
+}
 
-    /// Goes on trying for as long as somebody takes the updates.
-    pub fn connect(&self, options: Options) -> (Link, UnboundedReceiver<Update>) {
+/// Makes connections. They end with the [`Engine`]. It's cheap to clone.
+#[derive(Clone)]
+pub struct Connector(Handle);
+
+impl Connector {
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.0.spawn(work);
+    }
+
+    /// Goes on trying for as long as somebody takes the updates. With a `notebook`, the app
+    /// remembers what's there.
+    pub fn connect(
+        &self,
+        options: Options,
+        notebook: Option<Notebook>,
+    ) -> (Link, UnboundedReceiver<Update>) {
         let (updates, received) = unbounded_channel();
-        let (sender, client) = watch::channel(None);
-        let again = Arc::new(Notify::new());
+        let _here = self.0.enter();
+        let (client, events) = Client::start(options);
         let follower = Follower {
             updates,
             root: None,
             models: Vec::new(),
+            notebook,
         };
-        let connect = follower.follow(options, sender, again.clone());
-        self.runtime.spawn(connect);
-        (Link { client, again }, received)
+        self.0.spawn(follower.follow(client.clone(), events));
+        let link = Link(Some((client, self.0.clone())));
+        (link, received)
     }
 }
 
@@ -145,28 +172,31 @@ impl Engine {
 /// be awaited anywhere, but better not on the UI thread: a prompt with images takes a while to
 /// write.
 #[derive(Clone)]
-pub struct Link {
-    client: watch::Receiver<Option<Client>>,
-    again: Arc<Notify>,
-}
+pub struct Link(Option<(Client, Handle)>);
 
 impl Link {
     /// Leads to no host at all, for tests and for pictures of the window.
     pub fn to_nowhere() -> Self {
-        let (sender, client) = watch::channel(None);
-        // Without it, everybody would hear that the connection was closed.
-        std::mem::forget(sender);
-        Self {
-            client,
-            again: Arc::default(),
+        Self(None)
+    }
+
+    async fn client(&self) -> &Client {
+        match &self.0 {
+            Some((client, _)) => client,
+            None => pending().await,
         }
     }
 
-    async fn client(&self) -> Result<Client, Failure> {
-        let mut client = self.client.clone();
-        let there = client.wait_for(Option::is_some).await;
-        let client = there.map_err(|_| Failure::Closed)?.clone();
-        client.ok_or(Failure::Closed)
+    /// Runs something that needs Tokio, for example because it waits for a while. The threads of the
+    /// window don't have that.
+    pub async fn with_tokio<T>(&self, work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        let handle = self.0.as_ref().map(|(_, handle)| handle);
+        poll_fn(|context| {
+            let _here = handle.map(Handle::enter);
+            work.as_mut().poll(context)
+        })
+        .await
     }
 
     /// Sends a request until it has an answer, so it has to be one that can be repeated.
@@ -175,7 +205,7 @@ impl Link {
         method: &str,
         params: impl Serialize,
     ) -> Result<R, Failure> {
-        self.client().await?.request(method, params).await
+        self.client().await.request(method, params).await
     }
 
     /// Changes something in a session or a chat. Returns once the host has saved it.
@@ -184,24 +214,26 @@ impl Link {
         channel: &str,
         action: &StateAction,
     ) -> Result<Dispatched, Failure> {
-        self.client().await?.dispatch(channel, action).await
+        self.client().await.dispatch(channel, action).await
+    }
+
+    /// Copies a file from this device for the agent of a session. Returns its URI there, or an error
+    /// for the user.
+    pub async fn add_file(&self, session: &str, path: &Path) -> Result<Uri, String> {
+        let adding = self.client().await.add_file(session, path);
+        self.with_tokio(adding).await
     }
 
     /// Follows a session or a chat. For a chat, `turns` limits how many of its newest turns come
     /// at first.
     pub async fn subscribe(&self, channel: &str, turns: Option<u32>) -> Result<(), Failure> {
-        self.client().await?.subscribe(channel, turns).await
+        self.client().await.subscribe(channel, turns).await
     }
 
     pub fn unsubscribe(&self, channel: &str) {
-        if let Some(client) = &*self.client.borrow() {
+        if let Some((client, _)) = &self.0 {
             client.unsubscribe(channel);
         }
-    }
-
-    /// Doesn't wait any longer before trying again to reach a host.
-    pub fn try_again(&self) {
-        self.again.notify_waiters();
     }
 }
 
@@ -249,31 +281,23 @@ struct Follower {
     updates: UnboundedSender<Update>,
     root: Option<RootState>,
     models: Vec<SessionModelInfo>,
+    notebook: Option<Notebook>,
 }
 
 impl Follower {
-    async fn follow(
-        mut self,
-        options: Options,
-        there: watch::Sender<Option<Client>>,
-        again: Arc<Notify>,
-    ) {
-        let (client, mut events) = loop {
-            match Client::connect(options.clone()).await {
-                Ok(connected) => break connected,
-                Err(problem) => self.tell(Update::Connection(Connection::NoHost(problem))),
-            }
-            if self.updates.is_closed() {
-                return;
-            }
-            tokio::select! {
-                () = sleep(RETRY) => {}
-                () = again.notified() => {}
-            }
-        };
-        there.send_replace(Some(client.clone()));
+    async fn follow(mut self, client: Client, mut events: UnboundedReceiver<Event>) {
+        if let Some(notebook) = &mut self.notebook
+            && let Some(memory) = notebook.open().await
+        {
+            let _ = self.updates.send(Update::Remembered {
+                sessions: memory.sessions(),
+                paths: memory.paths,
+                trusted: memory.trusted,
+            });
+        }
         let mut listing = Listing::default();
         while !self.updates.is_closed() {
+            let due = self.notebook.as_ref().and_then(Notebook::due);
             let event = tokio::select! {
                 biased;
                 list = listing.arrives() => {
@@ -281,6 +305,12 @@ impl Follower {
                     continue;
                 }
                 event = events.recv() => event,
+                () = at(due) => {
+                    if let Some(notebook) = &mut self.notebook {
+                        notebook.save().await;
+                    }
+                    continue;
+                }
             };
             let Some(event) = event else { return };
             // If both are there now, the event is newer: the host has said it after the list.
@@ -295,11 +325,14 @@ impl Follower {
         }
     }
 
-    fn tell(&self, update: Update) {
+    fn tell(&mut self, update: Update) {
+        if let Some(notebook) = &mut self.notebook {
+            notebook.note(&update);
+        }
         let _ = self.updates.send(update);
     }
 
-    fn take_list(&self, list: List, listing: &mut Listing, client: &Client) {
+    fn take_list(&mut self, list: List, listing: &mut Listing, client: &Client) {
         match list {
             Ok(list) => self.tell(Update::Sessions(list.items)),
             Err(problem) => {
@@ -311,10 +344,13 @@ impl Follower {
 
     fn take(&mut self, event: Event) {
         let update = match event {
-            Event::Connected { restarted, .. } => {
+            Event::Connected { host, restarted } => {
+                self.tell(Update::Welcome(host));
                 Update::Connection(Connection::Connected { restarted })
             }
-            Event::Lost { .. } => Update::Connection(Connection::Lost),
+            Event::Lost { since } => Update::Connection(Connection::Lost {
+                since: since.try_into().unwrap_or_else(|_| Timestamp::now()),
+            }),
             Event::NoHost(problem) => Update::Connection(Connection::NoHost(problem)),
             Event::State(snapshot) => return self.take_state(snapshot),
             // The one who has sent it hears about it.
@@ -329,6 +365,12 @@ impl Follower {
                     return;
                 };
                 Update::About(about.into())
+            }
+            Event::Changed(change) if change.channel == DEVICES => {
+                let Some(guests) = DevicesState::from_action(&change.action) else {
+                    return;
+                };
+                Update::Guests(guests.into())
             }
             Event::Changed(change) => Update::Changed(change),
             Event::Gone(channel) => Update::Gone(channel),
@@ -368,6 +410,12 @@ impl Follower {
                     Err(error) => tracing::warn!("the host says strange things: {error}"),
                 }
             }
+            SnapshotState::Unknown(state) if channel == DEVICES => {
+                match serde_json::from_value::<DevicesState>(state) {
+                    Ok(guests) => self.tell(Update::Guests(guests.into())),
+                    Err(error) => tracing::warn!("the host says strange things: {error}"),
+                }
+            }
             _ => {}
         }
     }
@@ -382,8 +430,21 @@ impl Follower {
     }
 }
 
+async fn at(time: Option<Instant>) {
+    match time {
+        Some(time) => sleep_until(time.into()).await,
+        None => pending().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+    use kedge_link::{
+        client::{Patience, Target},
+        place::Place,
+    };
+
     use super::*;
 
     /// Otherwise, they couldn't be made on another thread than the one of the window.
@@ -392,5 +453,24 @@ mod tests {
         fn can_go<T: Send>() {}
         can_go::<Update>();
         can_go::<Link>();
+    }
+
+    #[test]
+    fn the_threads_of_the_window_can_wait_too() {
+        let engine = Engine::start().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let options = Options {
+            to: Target::Here {
+                place: Place::new(folder.path()).unwrap(),
+                host: None,
+            },
+            name: "a test".into(),
+            version: "1".into(),
+            patience: Patience::HERE,
+        };
+        let (link, _updates) = engine.connector().connect(options, None);
+        // Without Tokio, this would panic.
+        let wait = link.with_tokio(async { sleep(RETRY_LIST).await });
+        assert_eq!(wait.now_or_never(), None);
     }
 }

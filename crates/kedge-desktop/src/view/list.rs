@@ -1,6 +1,9 @@
 //! The list of sessions, on the left.
 
-use std::{ops::Range, path::PathBuf, time::Duration};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DismissEvent, Div, Entity, EventEmitter,
@@ -29,8 +32,10 @@ use super::{
     look::Look as _,
 };
 use crate::{
-    host::News,
-    key::SessionKey,
+    folder::Folder,
+    host::{Host, News, PATIENCE},
+    key::{HostId, SessionKey},
+    link::Connection,
     sessions::{By, Counts, Entry, Row, State, Wish, arrange},
     words,
 };
@@ -41,8 +46,8 @@ const ROW: f32 = 2.15;
 #[derive(Clone)]
 pub enum Wanted {
     Open(SessionKey),
-    /// A new session, maybe in this folder.
-    Start(Option<PathBuf>),
+    /// A new session on this host, maybe in this folder.
+    Start(HostId, Option<Folder>),
     /// The user is done with the search.
     Leave,
     Rename(SessionKey),
@@ -104,9 +109,12 @@ impl List {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a session"));
         let subscriptions = [
             cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
-                if let News::List = changed.news {
+                if let News::List | News::Device | News::Connection = changed.news {
                     this.is_old = true;
                     cx.notify();
+                }
+                if let News::Connection = changed.news {
+                    Self::look_again_later(cx);
                 }
             }),
             cx.subscribe_in(
@@ -133,6 +141,7 @@ impl List {
                 }
             }
         });
+        Self::look_again_later(cx);
         Self {
             hosts,
             wish: Wish::default(),
@@ -149,6 +158,18 @@ impl List {
             _clock: clock,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Whether a device is there depends on how long nobody has heard from it.
+    fn look_again_later(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_old = true;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_current(&mut self, current: Option<SessionKey>, cx: &mut Context<Self>) {
@@ -263,7 +284,7 @@ impl List {
             _ => None,
         };
         let is_other = |entry: &&Entry| Some(&entry.key) != self.current.as_ref();
-        let urgent = hosts.entries().filter(is_other);
+        let urgent = hosts.current_entries().filter(is_other);
         let urgent = urgent.filter_map(|entry| Some((rank(entry)?, entry)));
         // Whoever has waited longest comes first.
         let first = urgent.min_by_key(|(rank, entry)| (*rank, entry.changed));
@@ -278,7 +299,8 @@ impl List {
         let hosts = self.hosts.read(cx);
         self.rows = arrange(hosts.entries(), &self.wish, &Zoned::now());
         self.counts = Counts::default();
-        for host in hosts.iter() {
+        let now = Instant::now();
+        for host in hosts.iter().filter(|host| host.is_there(now)) {
             self.counts.add(host.sessions.counts());
         }
     }
@@ -341,8 +363,13 @@ fn opens_menu(
 impl List {
     /// What can be done with a session without opening it.
     fn menu_items(&self, key: &SessionKey, cx: &App) -> Vec<(&'static str, Wanted)> {
+        let open = ("Open", Wanted::Open(key.clone()));
         let delete = ("Delete…", Wanted::Delete(key.clone()));
-        let Some(entry) = self.hosts.read(cx).entry(key) else {
+        let host = self.hosts.read(cx).get(&key.host);
+        if host.refusal(Instant::now()).is_some() {
+            return vec![open];
+        }
+        let Some(entry) = host.sessions.get(&key.session) else {
             return vec![delete];
         };
         let archive = match entry.is_archived {
@@ -354,7 +381,7 @@ impl List {
             false => "Mark as read",
         };
         vec![
-            ("Open", Wanted::Open(key.clone())),
+            open,
             ("Rename", Wanted::Rename(key.clone())),
             (mark, Wanted::MarkRead(key.clone(), !entry.is_read)),
             (archive, Wanted::Archive(key.clone(), !entry.is_archived)),
@@ -429,16 +456,7 @@ impl List {
         }
         let hosts = self.hosts.read(cx);
         match &self.rows[index - self.unsent.len()] {
-            Row::Head {
-                key,
-                name,
-                is_open,
-                folder,
-                ..
-            } => {
-                let head = self.head(index, key, name, *is_open, folder.clone(), cx);
-                head.into_any_element()
-            }
+            Row::Head { .. } => div().children(self.head(index, cx)).into_any_element(),
             Row::Session(key) => match hosts.entry(key).cloned() {
                 Some(entry) => self.session(index, &entry, now, cx).into_any_element(),
                 None => div().into_any_element(),
@@ -470,21 +488,34 @@ impl List {
             .text_size(cx.small())
     }
 
-    fn head(
-        &self,
-        index: usize,
-        key: &str,
-        name: &str,
-        is_open: bool,
-        folder: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn head(&self, index: usize, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let row = &self.rows[index - self.unsent.len()];
+        let Row::Head {
+            key,
+            name,
+            is_open,
+            folder,
+            host,
+            ..
+        } = row
+        else {
+            return None;
+        };
+        let is_open = *is_open;
         let theme = cx.theme();
         let quiet = cx.quiet();
         let arrow = if is_open { Icon::Down } else { Icon::Right };
-        let toggled = key.to_owned();
-        let new = folder.map(|folder| {
-            let tooltip = format!("New session in {name}");
+        let toggled = key.clone();
+        let place = host.as_ref().and_then(|host| {
+            let host = self.hosts.read(cx).get(host);
+            Some(place(host.place()?, cx).font_weight(FontWeight::NORMAL))
+        });
+        let hosts = self.hosts.read(cx);
+        let new = folder
+            .clone()
+            .filter(|(host, _)| hosts.get(host).can_change());
+        let new = new.map(|(host, folder)| {
+            let tooltip = format!("New session in {name}{}", hosts.get(&host).on());
             Button::new(("new-in", index))
                 .icon(Icon::New.in_button())
                 .xsmall()
@@ -493,11 +524,13 @@ impl List {
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
-                    cx.emit(Wanted::Start(Some(folder.clone())));
+                    cx.emit(Wanted::Start(host.clone(), Some(folder.clone())));
                 }))
         });
-        self.line(cx)
+        let head = self
+            .line(cx)
             .id(("head", index))
+            .test_support()
             .group("head")
             .text_size(cx.smaller())
             .font_weight(FontWeight::SEMIBOLD)
@@ -510,7 +543,8 @@ impl List {
                     .flex()
                     .items_center()
                     .gap(cx.space(0.2))
-                    .child(div().truncate().child(name.to_owned()))
+                    .child(div().truncate().child(name.clone()))
+                    .children(place.map(|place| place.ml(cx.space(0.4))))
                     .child(
                         div()
                             .invisible()
@@ -526,7 +560,8 @@ impl List {
                     .children(new),
             )
             .hover(|row| row.text_color(theme.sidebar_foreground))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggled, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggled, cx)));
+        Some(head)
     }
 
     fn session(
@@ -540,9 +575,15 @@ impl List {
         let is_current = self.current.as_ref() == Some(&entry.key);
         let is_chosen = self.is_searching() && self.sessions().nth(self.chosen) == Some(&entry.key);
         let has_menu = self.menu.as_ref().is_some_and(|menu| menu.key == entry.key);
+        let host = self.hosts.read(cx).get(&entry.key.host);
+        // If not, it's only what was so when somebody heard from the device for the last time.
+        let is_there = host.is_there(Instant::now());
+        let place = host.place().map(|name| place(name, cx));
         let is_news = entry.state == State::New || entry.state == State::Failed && !entry.is_read;
-        let is_quiet = entry.is_archived || entry.state == State::Damaged;
+        let is_news = is_news && is_there;
+        let is_quiet = entry.is_archived || entry.state == State::Damaged || !is_there;
         let note: Option<(SharedString, _)> = match entry.state {
+            _ if !is_there => None,
             State::Asks => Some(("needs you".into(), theme.warning)),
             State::Failed if !entry.is_read => Some(("failed".into(), theme.danger)),
             State::Damaged => Some(("damaged".into(), theme.danger)),
@@ -570,7 +611,7 @@ impl List {
                 false if has_menu => row.bg(theme.list_hover),
                 false => row.hover(|row| row.bg(theme.list_hover)),
             })
-            .child(mark(entry, cx))
+            .child(mark(entry, cx).when(!is_there, |mark| mark.opacity(0.4)))
             .child(
                 div()
                     .flex_1()
@@ -588,6 +629,12 @@ impl List {
                             .child(project)
                     })),
             )
+            .children(place.map(|place| {
+                place
+                    .max_w(cx.space(6.5))
+                    .text_size(cx.smaller())
+                    .font_weight(FontWeight::NORMAL)
+            }))
             .child(
                 div()
                     .flex_none()
@@ -608,6 +655,8 @@ impl List {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let is_current = self.current.as_ref() == Some(&unsent.key);
+        let host = self.hosts.read(cx).get(&unsent.key.host);
+        let place = host.place().map(|name| place(name, cx));
         let key = unsent.key.clone();
         self.line(cx)
             .id(("unsent", index))
@@ -625,6 +674,7 @@ impl List {
                     .truncate()
                     .child(unsent.title.clone()),
             )
+            .children(place.map(|place| place.max_w(cx.space(6.5)).text_size(cx.smaller())))
             .child(
                 div()
                     .flex_none()
@@ -682,6 +732,31 @@ impl List {
         })
     }
 
+    /// Which devices aren't there.
+    fn missing(&self, cx: &App) -> Vec<impl IntoElement + use<>> {
+        let (instant, now) = (Instant::now(), Zoned::now());
+        let hosts = self.hosts.read(cx).iter();
+        let missing = hosts.filter(|host| !host.is_there(instant));
+        let lines = missing.filter_map(|host| missing_line(host, &now));
+        let lines = lines.enumerate().map(|(index, line)| {
+            div()
+                .id(("missing", index))
+                .on_click(commands::run(commands::ShowDevices))
+                .hover(|line| line.text_color(cx.theme().sidebar_foreground))
+                .flex_none()
+                .px(cx.space(1.1))
+                .py(cx.space(0.4))
+                .flex()
+                .items_center()
+                .gap(cx.space(0.4))
+                .text_size(cx.smaller())
+                .text_color(cx.quiet())
+                .child(Icon::Device.show(cx.space(0.95), cx.quiet()))
+                .child(div().min_w_0().truncate().child(line))
+        });
+        lines.collect()
+    }
+
     fn empty(&self, cx: &App) -> Option<Div> {
         if !self.rows.is_empty() || !self.unsent.is_empty() {
             return None;
@@ -707,6 +782,35 @@ impl List {
                 .child(text),
         )
     }
+}
+
+/// `None` for this computer.
+fn missing_line(host: &Host, now: &Zoned) -> Option<String> {
+    let device = host.device.as_ref()?;
+    let name = &device.name;
+    if !matches!(host.connection, Connection::NoHost(_)) {
+        return Some(format!("Connecting to {name}…"));
+    }
+    if host.is_locked_out() {
+        return Some(format!("{name} doesn't let you in"));
+    }
+    let seen = device.seen.map(|seen| words::since(seen, now));
+    Some(match seen {
+        Some(seen) => format!("{name} isn't there, last seen {seen}"),
+        None => format!("{name} isn't there"),
+    })
+}
+
+/// What the user calls another device. It's wherever something could happen there.
+pub fn place(name: &str, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(cx.space(0.25))
+        .text_color(cx.quiet())
+        .child(Icon::Device.show(cx.space(0.95), cx.quiet()))
+        .child(div().min_w_0().truncate().child(name.to_owned()))
 }
 
 /// The colour of a state, everywhere in the window.
@@ -807,7 +911,9 @@ impl Render for List {
                             .outline()
                             .tab_stop(false)
                             .tooltip(tip("New session", &commands::NewSession))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Wanted::Start(None)))),
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(Wanted::Start(HostId::here(), None));
+                            })),
                     ),
             )
             .children(self.summary(cx))
@@ -827,6 +933,39 @@ impl Render for List {
                             .child(Scrollbar::vertical(&self.scroll)),
                     ),
             )
+            .children(self.missing(cx))
             .children(self.menu(window))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kedge_link::devices::Rights;
+
+    use super::*;
+    use crate::{
+        host::Device,
+        link::{Link, Update},
+    };
+
+    #[test]
+    fn a_device_that_is_away_says_since_when() {
+        let now: Zoned = "2026-06-10T15:00:00+00:00[UTC]".parse().unwrap();
+        let device = Device {
+            name: "server".into(),
+            rights: Rights::Full,
+            seen: Some("2026-06-10T14:05:00Z".parse().unwrap()),
+            is_paired: true,
+            address: None,
+        };
+        let mut host = Host::there(HostId::nobody(), Link::to_nowhere(), device);
+        assert_eq!(missing_line(&host, &now).unwrap(), "Connecting to server…");
+        host.take(Update::Connection(Connection::NoHost("It's off.".into())));
+        assert_eq!(
+            missing_line(&host, &now).unwrap(),
+            "server isn't there, last seen 14:05"
+        );
+        let here = Host::new(HostId::here(), Link::to_nowhere());
+        assert_eq!(missing_line(&here, &now), None);
     }
 }

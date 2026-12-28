@@ -22,6 +22,7 @@ struct Entry {
     capabilities: Capabilities,
     policy: Option<Policy>,
     supported_reasoning_efforts: Option<Vec<String>>,
+    default_reasoning_effort: Option<String>,
     /// Read later, because a model is useful without it, too.
     #[serde(default)]
     billing: Value,
@@ -100,18 +101,43 @@ impl Prices {
     }
 }
 
-fn price_step(model: &str, billing: Value) -> Option<PriceStep> {
+fn prices(model: &str, billing: Value) -> Option<Prices> {
     let billing = Option::<Billing>::deserialize(billing)
         .inspect_err(|reason| tracing::warn!(model, %reason, "a model has unreadable prices"));
-    billing.ok()??.token_prices?.step()
+    billing.ok()??.token_prices
 }
 
 /// A model that may be usable, if there's an endpoint for it.
 pub(super) struct Candidate {
     pub info: ModelInfo,
-    adaptive_thinking: bool,
+    adaptive_thinking: Option<String>,
+    default_effort: Option<String>,
+    /// Whether Claude's cache can last for an hour. Without a price for that, it can't.
+    has_hour: bool,
 }
 
+/// The list doesn't say it, so this is what Anthropic and OpenAI promise. If a model refuses it
+/// after all, [`Provider`](crate::Provider) does without it.
+fn can_change_effort(id: &str) -> bool {
+    match id.split_once('-') {
+        Some(("claude", _)) => version(id) >= Some((5, 5)),
+        Some(("gpt", _)) => version(id) >= Some((6, 0)),
+        _ => false,
+    }
+}
+
+/// The list doesn't say this either.
+fn has_cache_options(id: &str) -> bool {
+    id.starts_with("gpt-") && version(id) >= Some((5, 6))
+}
+
+/// The first number in an ID such as `gpt-6-luna` or `claude-opus-5.6`.
+fn version(id: &str) -> Option<(u32, u32)> {
+    id.split('-').find_map(|part| {
+        let (major, minor) = part.split_once('.').unwrap_or((part, "0"));
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    })
+}
 /// Reads the list and leaves out what an agent can't use: models that are turned off, that can't
 /// call tools, and `auto`, which only stands for other models.
 pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> {
@@ -139,9 +165,17 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             let window = limits.max_context_window_tokens?;
             Some(window.saturating_sub(max_output_tokens))
         })?;
+        let prices = prices(&entry.id, entry.billing).unwrap_or_default();
         Some(Candidate {
+            adaptive_thinking: supports.adaptive_thinking,
+            default_effort: entry.default_reasoning_effort,
+            has_hour: prices.cache_write_1h_price.is_some(),
             info: ModelInfo {
-                price_step: price_step(&entry.id, entry.billing),
+                price_step: prices.step(),
+                // That depends on the API.
+                cache_minutes: None,
+                cache_minutes_from_start: None,
+                cache_renews: false,
                 id: entry.id,
                 name: entry.name,
                 vendor: entry.vendor.unwrap_or_default(),
@@ -150,9 +184,6 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 efforts: entry.supported_reasoning_efforts.unwrap_or_default(),
                 accepts_images: supports.vision.unwrap_or(false),
             },
-            adaptive_thinking: supports
-                .adaptive_thinking
-                .is_some_and(|support| support != "unsupported"),
         })
     };
     Ok(entries.into_iter().filter_map(candidate).collect())
@@ -190,10 +221,53 @@ impl Candidate {
             headers.push((token.header, token.token.clone()));
             secrets.push(token.token);
         }
+        let adaptive_thinking = self.adaptive_thinking.as_deref();
+        let cache_minutes = match api {
+            Api::Messages if !self.has_hour => Some(5),
+            _ => api.cache_minutes(),
+        };
+        let has_cache_options = has_cache_options(&self.info.id);
         Ok(Model {
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
-            info: self.info,
-            adaptive_thinking: self.adaptive_thinking,
+            adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
+            can_change_effort: can_change_effort(&self.info.id),
+            has_cache_options,
+            default_effort: self.default_effort,
+            info: ModelInfo {
+                cache_minutes,
+                // That's what our requests ask for. It's a promise from the moment something is
+                // written. Reading it only prolongs it by the half an hour from above.
+                cache_minutes_from_start: has_cache_options.then_some(12 * 60),
+                // Reading costs a fortieth of writing. More often than once an hour, it wouldn't
+                // pay off any more.
+                cache_renews: api == Api::Messages && self.has_hour,
+                ..self.info
+            },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_models_can_do_more() {
+        for (id, effort, cache) in [
+            ("claude-opus-5.6", true, false),
+            ("claude-haiku-5.5", true, false),
+            ("claude-sonnet-5", false, false),
+            ("claude-haiku-4.5", false, false),
+            ("claude-opus-6-fast", true, false),
+            ("gpt-6-luna", true, true),
+            ("gpt-10.1-sol", true, true),
+            ("gpt-5.6-sol-fast", false, true),
+            ("gpt-5.3-codex", false, false),
+            ("gpt-next", false, false),
+            ("grok-6.1", false, false),
+        ] {
+            let can = (can_change_effort(id), has_cache_options(id));
+            assert_eq!(can, (effort, cache), "{id}");
+        }
     }
 }

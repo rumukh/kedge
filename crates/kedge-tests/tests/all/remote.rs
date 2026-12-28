@@ -33,7 +33,10 @@ use kedge_link::{
 };
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
-use tokio::{task::JoinSet, time::sleep};
+use tokio::{
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 use crate::{
     cli::{Done, end, start},
@@ -844,6 +847,37 @@ async fn a_prompt_on_a_terrible_line_arrives_once() {
     let chat = other.chat(&talk);
     assert!((1..=20).contains(&chat.turns.len()));
     assert!(chat.turns_next_cursor.is_some());
+}
+
+/// The user takes back a prompt while the other device isn't there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_nobody_waits_for_isnt_sent() {
+    let pair = Pair::new().await;
+    let mut client = pair.client().await;
+    let talk = client.new_session(&pair.server).await;
+    let moment = Duration::from_millis(200);
+
+    // Nobody knows yet that this connection is dead, so it's sent, but doesn't arrive.
+    pair.line.forget();
+    let never = client.prompt(&talk, "never-1", "Never mind");
+    assert!(timeout(moment, never).await.is_err());
+    client.ask(&talk, "One").await;
+
+    // This one waits for the connection.
+    pair.line.set(Weather::Gone);
+    let is_away = |client: &Follower| {
+        let last = client.events.last();
+        matches!(last, Some(Event::Lost { .. } | Event::NoHost(_))).then_some(())
+    };
+    client.until("no connection", is_away).await;
+    let never = client.prompt(&talk, "never-2", "Never mind that either");
+    assert!(timeout(moment, never).await.is_err());
+    pair.line.set(Weather::Fine);
+    client.ask(&talk, "Two").await;
+
+    let turns = client.chat(&talk).turns.iter();
+    let asked: Vec<&str> = turns.map(|turn| &*turn.message.text).collect();
+    assert_eq!(asked, ["One", "Two"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

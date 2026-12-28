@@ -33,6 +33,10 @@ pub trait Screen {
     fn say(&mut self, piece: &str);
     /// A line about what's going on.
     fn note(&mut self, line: &str);
+    /// The same, if it only matters to somebody who's watching.
+    fn aside(&mut self, line: &str) {
+        self.note(line);
+    }
     /// The user's own words, which have started this turn.
     fn prompt(&mut self, turn: &str, text: &str);
     /// The command that shows everything about the open question.
@@ -275,7 +279,7 @@ impl Progress {
                 Some(time) if time >= QUICK => {
                     self.end_text(screen);
                     self.last_call = None;
-                    screen.note(&format!("Thought for {}.", duration(time)));
+                    screen.aside(&format!("Thought for {}.", duration(time)));
                     1
                 }
                 _ => 0,

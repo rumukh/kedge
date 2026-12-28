@@ -93,7 +93,8 @@ pub enum Order {
     /// Gives it a state. It needs those that a [`Task`] is about before the task.
     Open(Saved),
     /// Another version was still busy when this one took over, and has changed states since. This
-    /// one takes over whatever is different.
+    /// one takes over whatever is different, unless the reply says that it has [refused](Reply::refused)
+    /// that.
     Merge {
         late: Vec<Late>,
         is_foreign: bool,
@@ -275,6 +276,10 @@ pub struct Reply {
     /// What the extension has written into its log.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<String>,
+    /// Only after [`Order::Merge`]: what both versions have changed, such as `sessionState.count`. So
+    /// nothing was taken over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
     /// The version can't go on. The process is about to end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,

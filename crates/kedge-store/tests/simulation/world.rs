@@ -3,6 +3,7 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
+    time::Duration,
 };
 
 use kedge_core::{
@@ -24,7 +25,7 @@ use crate::{
 };
 
 /// In milliseconds since the start.
-type Time = u64;
+pub type Time = u64;
 
 const START: u64 = 1_800_000_000_000;
 /// Another device, which may get lost one day.
@@ -38,6 +39,9 @@ const MOST_HAPPENINGS: u64 = 50_000;
 pub struct World<D: Disk> {
     rng: Rng,
     now: Time,
+    /// How long the breaks have been. They aren't in `now`, so everything that had to happen then
+    /// comes late, as if the PC had slept.
+    slept: Time,
     /// How far the wall clock is off.
     clock: i64,
     clock_was_set: bool,
@@ -74,21 +78,21 @@ pub struct World<D: Disk> {
 struct Host<S> {
     session: S,
     held: bool,
-    /// Requests that failed: when the next one may leave at the earliest.
+    /// Requests that failed: when the next one may leave at the earliest, in [real
+    /// time](World::real_time).
     not_before: Option<Time>,
     aborted: HashSet<RequestId>,
     works: HashMap<ExecutionId, fakes::Pending>,
 }
 
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant, reason = "there are only a few of them")]
 enum Happening {
     HostStarts,
     HostDies,
     /// Something that this host has started comes to its end.
     Report {
         life: u32,
-        input: Input,
+        input: Box<Input>,
     },
     Wish(usize),
     Handover {
@@ -98,6 +102,8 @@ enum Happening {
     ClockIsSet,
     /// Nobody may do anything any more from [`DEVICE`].
     DeviceIsLost,
+    /// Nobody does anything for a long time.
+    Break,
     /// No more trouble from here on.
     CalmsDown,
     /// Someone looks after the session until everything is done.
@@ -151,8 +157,15 @@ impl<D: Disk> World<D> {
             }
         };
         let first_model = kinds.choose(&mut rng);
+        // Long conversations are shorter here, too.
+        let after_break = match kinds.are_known {
+            true => rng.pick(&[3_000, 6_000]),
+            false => context / 2,
+        };
         let limits = Limits {
             context,
+            after_break,
+            kept_from: rng.pick(&[500, 3_000]),
             retries: rng.pick(&[1, 3, 8]),
             parallel_calls: rng.pick(&[1, 2, 8]),
             ..Limits::default()
@@ -160,9 +173,13 @@ impl<D: Disk> World<D> {
         let model = Model::new(Rng(rng.next()), kinds);
         let mut checks = Checks::default();
         checks.parallel_calls = limits.parallel_calls;
+        checks.after_break = model.kinds.are_known.then_some(after_break);
+        checks.promises = model.kinds.promises();
+        checks.model.clone_from(&first_model.model);
         let mut world = Self {
             rng,
             now: 0,
+            slept: 0,
             clock: 0,
             clock_was_set: false,
             future: BinaryHeap::new(),
@@ -237,6 +254,10 @@ impl<D: Disk> World<D> {
             let time = self.rng.below(end);
             self.schedule(time, Happening::DeviceIsLost);
         }
+        for _ in 0..self.rng.below(4) {
+            let time = self.rng.below(end);
+            self.schedule(time, Happening::Break);
+        }
         self.schedule(end + 30_000, Happening::CalmsDown);
     }
 
@@ -257,6 +278,12 @@ impl<D: Disk> World<D> {
             .pick(&[None, None, Some(DEVICE), Some(DEVICE), Some(OTHER_DEVICE)])
     }
 
+    /// Something that a host has started comes to its end.
+    fn report(&mut self, after: Time, life: u32, input: Input) {
+        let input = Box::new(input);
+        self.schedule(after, Happening::Report { life, input });
+    }
+
     fn schedule(&mut self, after: Time, happening: Happening) {
         self.count += 1;
         self.happenings.insert(self.count, happening);
@@ -269,9 +296,13 @@ impl<D: Disk> World<D> {
         }
     }
 
+    fn real_time(&self) -> Time {
+        self.now + self.slept
+    }
+
     /// What the host reads from its clock.
     fn wall_clock(&self) -> Timestamp {
-        Timestamp((START + self.now).saturating_add_signed(self.clock))
+        Timestamp((START + self.real_time()).saturating_add_signed(self.clock))
     }
 
     fn setup(&self) -> Setup {
@@ -322,7 +353,7 @@ impl<D: Disk> World<D> {
             }
             Happening::Report { life, input } => {
                 if life == self.life && self.host.is_some() {
-                    self.deliver(input);
+                    self.deliver(*input);
                 }
             }
             Happening::Wish(number) => self.grant(number),
@@ -334,12 +365,18 @@ impl<D: Disk> World<D> {
             Happening::ClockIsSet => {
                 self.clock += self.rng.pick(&[-86_400_000, -5_000, 5_000, 86_400_000]);
                 self.clock_was_set = true;
+                self.checks.clock_was_set = true;
                 self.note(|| "the clock is set".into());
             }
             Happening::DeviceIsLost => {
                 self.note(|| "a device is lost".into());
                 self.checks.lost = Some(DEVICE);
                 self.take_back();
+            }
+            Happening::Break => {
+                let minutes = self.rng.pick(&[50, 61, 300]);
+                self.slept += minutes * 60_000;
+                self.note(|| format!("nothing happens for {minutes} minutes"));
             }
             Happening::CalmsDown => {
                 self.note(|| "it calms down".into());
@@ -377,6 +414,7 @@ impl<D: Disk> World<D> {
         }
         let mut session = session;
         session.consults(self.rng.percent(50));
+        session.keeps_cache(self.rng.percent(80));
         self.host = Some(Host {
             session,
             held: true,
@@ -507,7 +545,7 @@ impl<D: Disk> World<D> {
                 self.model.refusal_arrived(&reply.model);
             }
         }
-        self.checks.saved(&entries);
+        self.checks.saved(&entries, self.real_time());
     }
 
     fn carry_out(&mut self, output: Output) -> Result<Taken, Refusal> {
@@ -535,13 +573,13 @@ impl<D: Disk> World<D> {
     }
 
     fn after(&mut self, event: &Event) {
-        let clock = self.wall_clock();
+        let (clock, now) = (self.wall_clock(), self.real_time());
         match event {
             Event::Retrying { at, .. } => {
                 let wait = at.since(clock).as_millis() as u64;
                 assert!(wait > 0);
                 if let Some(host) = &mut self.host {
-                    host.not_before = Some(self.now + wait);
+                    host.not_before = Some(now + wait);
                 }
             }
             Event::ModelChosen(_) | Event::TurnResumed { .. } => {
@@ -576,11 +614,15 @@ impl<D: Disk> World<D> {
     }
 
     fn act(&mut self, action: Action) {
-        let life = self.life;
+        let (life, now) = (self.life, self.real_time());
         let Some(host) = &mut self.host else { return };
         let starts_something = matches!(
             action,
-            Action::Ask { .. } | Action::Check(_) | Action::Run(_) | Action::Consult { .. }
+            Action::Ask { .. }
+                | Action::Check(_)
+                | Action::Run(_)
+                | Action::Consult { .. }
+                | Action::Refresh { .. }
         );
         assert!(
             !host.held || !starts_something,
@@ -591,9 +633,10 @@ impl<D: Disk> World<D> {
                 if let Some(time) = host.not_before.take()
                     && !self.clock_was_set
                 {
-                    assert!(self.now >= time, "it doesn't wait long enough");
+                    assert!(now >= time, "it doesn't wait long enough");
                 }
-                self.checks.request(&request);
+                let tokens = self.model.tokens(&request);
+                self.checks.request(id, &request, now, tokens);
                 let is_told = request.history.len() == 1 && fakes::is_summary(&request);
                 if is_told && self.model.kinds.are_known {
                     self.checks.counts.told += 1;
@@ -604,26 +647,39 @@ impl<D: Disk> World<D> {
                     time += after;
                     let request = id;
                     let input = Input::Reply { request, event };
-                    self.schedule(time, Happening::Report { life, input });
+                    self.report(time, life, input);
                 }
                 if let Some((after, error)) = stream.failure {
                     let request = id;
                     let input = Input::ReplyFailed { request, error };
-                    self.schedule(time + after, Happening::Report { life, input });
+                    self.report(time + after, life, input);
                 }
+            }
+            Action::Refresh { id, request, until } => {
+                self.checks.keeps(id, &request, now);
+                let left = until.since(self.wall_clock());
+                assert!(left >= Duration::from_secs(60), "only {left:?} left");
+                let result = self.model.keep(&request);
+                let longest = self.rng.pick(&[100, 10_000]);
+                let time = self.rng.below(longest);
+                let input = Input::Refreshed {
+                    request: id,
+                    result,
+                };
+                self.report(time, life, input);
             }
             // The rest of the stream still arrives now and then. Nobody may care.
             Action::Abort { id } => {
                 host.aborted.insert(id);
                 let is_late = self.rng.percent(50);
                 self.happenings.retain(|_, happening| match happening {
-                    Happening::Report {
-                        input:
-                            Input::Reply { request, .. }
-                            | Input::ReplyFailed { request, .. }
-                            | Input::Advised { request, .. },
-                        ..
-                    } => *request != id || is_late,
+                    Happening::Report { input, .. } => match **input {
+                        Input::Reply { request, .. }
+                        | Input::ReplyFailed { request, .. }
+                        | Input::Refreshed { request, .. }
+                        | Input::Advised { request, .. } => request != id || is_late,
+                        _ => true,
+                    },
                     _ => true,
                 });
                 let left: HashSet<u64> = self.happenings.keys().copied().collect();
@@ -650,14 +706,14 @@ impl<D: Disk> World<D> {
                 };
                 let longest = self.rng.pick(&[1, 50, 10_000]);
                 let time = self.rng.below(longest);
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
             Action::Check(work) => {
                 self.checks.wants_check(&work);
                 let (call, check) = (work.call, fakes::check(&work));
                 let input = Input::Checked { call, check };
                 let time = self.rng.below(5);
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
             Action::Run(work) => {
                 self.checks.runs(&work);
@@ -665,7 +721,7 @@ impl<D: Disk> World<D> {
                 let (call, outcome) = (work.call, fakes::outcome(&work, false));
                 host.works.insert(call, work);
                 let input = Input::Ran { call, outcome };
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
             Action::Cancel { call } => {
                 let work = &host.works[&call];
@@ -673,13 +729,13 @@ impl<D: Disk> World<D> {
                     let outcome = fakes::outcome(work, true);
                     let input = Input::Ran { call, outcome };
                     let time = self.rng.below(500);
-                    self.schedule(time, Happening::Report { life, input });
+                    self.report(time, life, input);
                 }
             }
             Action::Wake { at } => {
                 let time = at.since(self.wall_clock()).as_millis() as u64;
                 let input = Input::Wake;
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
         }
     }
@@ -901,6 +957,7 @@ fn brief(input: &Input) -> String {
 fn brief_action(action: &Action) -> String {
     match action {
         Action::Ask { request, .. } => format!("Ask({})", request.history.len()),
+        Action::Refresh { request, .. } => format!("Refresh({})", request.history.len()),
         Action::Abort { .. } => "Abort".into(),
         Action::Consult { moment, .. } => format!("Consult({:?})", moment.about),
         Action::Check(work) => format!("Check({})", work.tool),

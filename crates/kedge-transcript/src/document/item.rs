@@ -38,6 +38,8 @@ pub struct Context<'a> {
     pub contents: &'a mut Contents,
     /// The part whose failure has ended the turn, if nothing has come after that.
     pub failure: Option<u32>,
+    pub device: Option<&'a str>,
+    pub is_view_only: bool,
 }
 
 /// How a part is found again.
@@ -279,6 +281,11 @@ impl Item {
         matches!(self.kind, Kind::Failure { .. })
     }
 
+    /// Whether the user can decide something about it, now or as soon as they may.
+    pub fn needs_decision(&self) -> bool {
+        self.is_failure() || matches!(&self.kind, Kind::Call(call) if call.asks())
+    }
+
     /// Whether there's nothing of it to see.
     pub fn is_invisible(&self) -> bool {
         match &self.kind {
@@ -349,8 +356,10 @@ impl Item {
                 let id = call.id().to_owned();
                 let approve = Sent::progress(&self.sent, Wish::Approve);
                 let deny = Sent::progress(&self.sent, Wish::Deny);
+                let device = context.device.map(str::to_owned);
                 let head = Content::Question(Question {
                     title: call.wish(),
+                    device: device.clone(),
                     reason: Rich::sentence(&call.reason()),
                 });
                 let mut rows = vec![row(Place::Question, Gap::Medium, 0, head)];
@@ -360,6 +369,8 @@ impl Item {
                 let choice = Content::Choice(Choice {
                     turn: context.turn_id.to_owned(),
                     call: id,
+                    device,
+                    is_view_only: context.is_view_only,
                     known,
                     answer: (approve.0 || deny.0).then_some(approve.0),
                     problem: approve.1.or(deny.1),
@@ -405,6 +416,8 @@ impl Item {
             } => {
                 let way = if context.failure != Some(self.part) {
                     Way::Over
+                } else if context.is_view_only {
+                    Way::Elsewhere
                 } else if *needs_sign_in {
                     Way::SignIn
                 } else if *can_resume {

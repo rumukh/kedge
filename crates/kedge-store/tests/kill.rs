@@ -201,7 +201,10 @@ fn step(
                 let notes = Vec::new();
                 inputs.push_back(Input::Advised { request, notes });
             }
-            Action::Abort { .. } | Action::Cancel { .. } | Action::Wake { .. } => {}
+            Action::Abort { .. }
+            | Action::Cancel { .. }
+            | Action::Refresh { .. }
+            | Action::Wake { .. } => {}
         }
     }
 }

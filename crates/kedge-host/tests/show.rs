@@ -151,7 +151,7 @@ impl Conversation {
                 Action::Consult { id, .. } => self.consulting = Some(id),
                 Action::Check(work) => self.checking.push(work.call),
                 Action::Run(work) => self.running.push(work.call),
-                Action::Cancel { .. } | Action::Wake { .. } => {}
+                Action::Cancel { .. } | Action::Wake { .. } | Action::Refresh { .. } => {}
             }
         }
         for event in step.output.events {

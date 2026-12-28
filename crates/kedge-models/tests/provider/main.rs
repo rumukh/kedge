@@ -27,8 +27,8 @@ use kedge_core::{
     blob::{BlobId, Blobs},
     message::{AssistantMessage, Author, Message, Part, UserMessage},
     model::{
-        ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, PriceStep, ReplyEvent,
-        ReplyStream,
+        Asked, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, PriceStep,
+        ReplyEvent, ReplyStream,
     },
     tool::ToolSpec,
 };
@@ -43,6 +43,8 @@ struct TestAccess {
     /// The current token, and what the next renewals bring.
     tokens: Mutex<VecDeque<Result<&'static str, ModelErrorKind>>>,
     renewals: AtomicUsize,
+    /// Whether the models know nothing of what came with the newer ones.
+    is_old: bool,
 }
 
 impl TestAccess {
@@ -58,6 +60,7 @@ impl TestAccess {
             url: url.to_owned(),
             tokens: Mutex::new(tokens.into_iter().collect()),
             renewals: AtomicUsize::new(0),
+            is_old: false,
         }
     }
 }
@@ -91,12 +94,18 @@ impl Access for TestAccess {
                     vendor: "Test".into(),
                     max_input_tokens: 100_000,
                     max_output_tokens: 64_000,
-                    efforts: vec!["low".into(), "high".into()],
+                    efforts: ["none", "low", "medium", "high"].map(String::from).into(),
                     accepts_images: true,
                     price_step: None,
+                    cache_minutes: None,
+                    cache_minutes_from_start: None,
+                    cache_renews: false,
                 },
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
                 adaptive_thinking: true,
+                default_effort: Some("medium".into()),
+                can_change_effort: !self.is_old,
+                has_cache_options: api == Api::Responses && !self.is_old,
             })
         };
         Ok(APIS.map(model).to_vec())
@@ -153,6 +162,7 @@ fn request(api: Api, history: Vec<Arc<Message>>) -> ModelRequest {
     ModelRequest {
         model: model_id(api).into(),
         effort: Some("low".into()),
+        asked: Vec::new(),
         system: "You are a test agent.".into(),
         tools: Arc::new([ToolSpec {
             name: "read".into(),

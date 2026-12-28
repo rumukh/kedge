@@ -38,6 +38,7 @@ async-trait.workspace = true
 futures-util.workspace = true
 kedge-cli.workspace = true
 kedge-core.workspace = true
+kedge-desktop.workspace = true
 kedge-extensions.workspace = true
 kedge-host.workspace = true
 kedge-instructions.workspace = true
@@ -46,12 +47,13 @@ kedge-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
-kedge-desktop.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -60,8 +62,6 @@ socket2.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
-kedge-editor.workspace = true
 raw-window-handle = "0.6.2"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
@@ -72,6 +72,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -79,6 +80,8 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 ahp-types.workspace = true
 base64.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }
+kedge-editor.workspace = true
 kedge-package.workspace = true
 portable-pty.workspace = true
 rusqlite.workspace = true

@@ -62,6 +62,7 @@ fn file(name: &str) -> Suggestion {
         choice: Choice::File(File {
             path: name.into(),
             label: name.into(),
+            is_here: false,
         }),
     }
 }
@@ -753,6 +754,94 @@ fn a_prompt_that_comes_back_isnt_replaced_by_the_next_letter() {
     field.failed(id, "No connection.".into());
     field.type_text("n");
     assert_eq!(text(&field), "firstn‸");
+}
+
+/// Moves the prompt from the user's device to another one.
+fn move_away(field: &mut Field<Font>) {
+    let here = Device::new();
+    field.move_to(here, here.next(true));
+}
+
+#[test]
+fn a_prompt_can_move_to_another_device() {
+    let mut late = field("‸");
+    late.insert_chips(vec![Chip::file("a/b")]);
+    let mut field = field("a «b» c");
+    move_away(&mut field);
+    assert_eq!(text(&field), "a «b» c");
+    // It belongs to that device now, so the app has to save it there.
+    assert_eq!(field.take_events(), [Event::Changed]);
+
+    // What was waiting for an input method comes along.
+    field.compose("ni", None);
+    field.restore(late.draft());
+    move_away(&mut field);
+    assert!(has_marked_file(&field));
+}
+
+/// Whether the prompt starts with a file, and that's known to be on the user's device.
+fn has_marked_file(field: &Field<Font>) -> bool {
+    let draft = field.draft();
+    let first = draft.prompt().parts.first();
+    matches!(first, Some(Part::File(file)) if file.is_here)
+}
+
+/// The user chooses another device because this one can't do it.
+#[test]
+fn a_refused_prompt_can_move_to_another_device() {
+    let mut field = field("‸");
+    field.insert_chips(vec![Chip::file("a/b")]);
+    field.run(Command::Enter);
+    let id = sent(&mut field)[0].id;
+    field.failed(id, "There's no such folder.".into());
+    assert!(!has_marked_file(&field));
+    move_away(&mut field);
+    assert!(has_marked_file(&field));
+
+    field.run(Command::SelectAll);
+    field.run(Command::DeleteBack);
+    field.run(go(To::Up));
+    assert!(has_marked_file(&field), "it's also an earlier prompt");
+    field.run(Command::SelectAll);
+    field.run(Command::DeleteBack);
+    let undone = [(); 3].map(|()| {
+        field.run(Command::Undo);
+        has_marked_file(&field)
+    });
+    assert_eq!(undone, [true, false, true], "it was empty in between");
+}
+
+#[test]
+fn what_was_sent_for_the_old_device_doesnt_go_to_the_new_one() {
+    for moves in [false, true] {
+        let mut field = field("a‸");
+        let mark = field.start_paste();
+        field.run(Command::Enter);
+        if moves {
+            move_away(&mut field);
+        }
+        field.paste(mark, plain("X"), false);
+        assert_eq!(sent(&mut field).is_empty(), moves);
+    }
+}
+
+#[test]
+fn an_open_list_is_asked_for_again_on_another_device() {
+    // Here, the user isn't looking for anything.
+    let mut quiet = field("@a‸");
+    move_away(&mut quiet);
+    assert_eq!(quiet.take_events(), [Event::Changed]);
+
+    let mut field = field("‸");
+    field.type_text("@a");
+    let old = query(&mut field);
+    field.answer(old.id, vec![file("a/b")], true);
+    move_away(&mut field);
+    let new = query(&mut field);
+    assert_eq!((new.text.as_str(), new.id == old.id), ("a", false));
+    field.answer(old.id, vec![file("a/b")], true);
+    let list = field.suggestions().list().unwrap();
+    assert!(list.items().is_empty() && list.is_waiting());
 }
 
 #[test]

@@ -44,6 +44,12 @@
 //! A reply without calls isn't always the end of a turn. If the output limit cut it off, if the
 //! model announced a call but made none, or if it's empty, the model is asked to go on.
 //!
+//! # While nobody asks anything
+//!
+//! Some servers forget a conversation after an hour, and then all of it costs the full price again.
+//! If the host has switched [`Agent::keeps_cache`] on, the agent sends the last request once more
+//! before that, see [`Action::Refresh`]. That's no turn and changes nothing in the conversation.
+//!
 //! # Others who have a say
 //!
 //! Extensions can follow what an agent does. If the host has some, it switches
@@ -97,6 +103,7 @@ mod adopt;
 mod context;
 mod ids;
 mod input;
+mod keep;
 mod machine;
 mod output;
 mod record;
@@ -138,6 +145,12 @@ pub struct Limits {
     /// The most tokens a request may have, if the model's own
     /// [limit](ModelChoice::context_limit) isn't lower.
     pub context: u64,
+    /// The same after a break of at least an hour, if the server doesn't have the conversation in
+    /// its [cache](ModelChoice::cache_minutes) any more.
+    pub after_break: u64,
+    /// The least tokens of a conversation that stays in the server's cache while nobody asks
+    /// anything, see [`Action::Refresh`]. With less, too little would be lost.
+    pub kept_from: u64,
     /// How many read-only calls may run side by side.
     pub parallel_calls: usize,
     /// How often a failed request is sent again before the turn fails.
@@ -158,6 +171,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             context: u64::MAX,
+            after_break: 200_000,
+            kept_from: 50_000,
             parallel_calls: 8,
             retries: 8,
             first_wait: Duration::from_secs(1),

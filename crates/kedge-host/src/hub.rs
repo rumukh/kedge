@@ -23,6 +23,7 @@ use ahp_types::{
     actions::{ActionOrigin, StateAction},
     common::Uri,
 };
+use kedge_contain::be_silent_if_ending;
 use kedge_link::devices::Rights;
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
@@ -899,6 +900,9 @@ impl Reply {
     /// the next one can. So it doesn't refuse anything then, and the client asks the next one.
     pub fn into_frame(mut self, result: Result<impl Serialize, Fault>) -> Option<Frame> {
         let id = self.id.take()?;
+        if result.is_err() {
+            be_silent_if_ending();
+        }
         let is_final = result.is_ok() || !self.hub.stop.is_cancelled();
         let Some((once, key)) = self.once.take() else {
             return match result {
@@ -937,6 +941,7 @@ impl Drop for Reply {
             }
             false => "The host couldn't do this. Its log says more.",
         };
+        be_silent_if_ending();
         let fault = Fault::internal(problem);
         self.hub.send(self.connection, rpc::refusal(&id, &fault));
     }

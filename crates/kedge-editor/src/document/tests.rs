@@ -474,6 +474,41 @@ fn undo_doesnt_touch_what_came_by_itself() {
     assert_eq!(marked(&document), "z\n\nx\n\ny\n\nthe tset‸");
 }
 
+/// The path of a file on a device where the agent isn't any more would be wrong wherever it is.
+#[test]
+fn undo_and_redo_bring_back_what_the_chips_are_now() {
+    let check = |document: &Document| {
+        check_consistency(document);
+        for placed in document.chips() {
+            let is_old = matches!(&placed.chip, Chip::File(file) if file.path.starts_with("old"));
+            assert!(!is_old, "{:?}", placed.chip);
+        }
+    };
+    for (are_there, expected) in [(true, "see  \u{fffc} ‸"), (false, "see  old/a.rs ‸")] {
+        let mut document = document("see ‸");
+        for name in ["gone.rs", "a.rs", "b.rs"] {
+            document.insert(Fragment::from_chip(Chip::file(&format!("old/{name}"))));
+            if name == "gone.rs" {
+                document.delete_back();
+            }
+            document.type_text(" ");
+        }
+        document.undo();
+        document.undo();
+        document.change_chips(|chip| {
+            let new = format!("new/{}", chip.label());
+            are_there.then(|| Chip::file(&new))
+        });
+        assert_eq!(marked(&document), expected);
+        while document.undo() {
+            check(&document);
+        }
+        assert_eq!(marked(&document), "see ‸");
+        while document.redo() {
+            check(&document);
+        }
+    }
+}
 #[test]
 fn a_document_brings_along_what_still_has_to_be_pasted_into_it() {
     let mut document = document("a‸b");
@@ -660,7 +695,7 @@ fn random_chip(random: &mut Random) -> Fragment {
 /// Does something that could happen at any moment. Returns how much was put above the rest.
 fn act(document: &mut Document, random: &mut Random) -> usize {
     let text = document.text().as_str().to_owned();
-    match random.below(26) {
+    match random.below(27) {
         0..=5 => document.type_text(&random.text(2)),
         6 => document.insert(random_chip(random)),
         7 | 8 => document.new_line(),
@@ -688,6 +723,14 @@ fn act(document: &mut Document, random: &mut Random) -> usize {
             document.redo();
         }
         21 => return document.put_on_top(0, random_chip(random)),
+        22 => {
+            let kind = random.below(3);
+            document.change_chips(|chip| match (chip.label().len() + kind) % 3 {
+                0 => None,
+                1 => Some(Chip::file("new")),
+                _ => Some(chip.clone()),
+            });
+        }
         _ => {
             let anchor = random.position_in(&text);
             let head = random.below(text.len() + 9);

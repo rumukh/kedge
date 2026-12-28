@@ -334,6 +334,9 @@ impl Client {
     /// Sends a request until it has an answer, also across lost connections and restarts of the
     /// host. So it has to be one that can be repeated. Those that must happen [only
     /// once](ONLY_ONCE) fail with [`Failure::Unclear`] when the host was restarted.
+    ///
+    /// If this is dropped, it isn't sent any more. The host may have it by then, but only if there
+    /// was a connection in the meantime, see [`Event`].
     pub async fn request<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -685,6 +688,7 @@ impl Driver {
             return;
         }
         self.is_lost = true;
+        tracing::debug!("the connection is lost");
         self.tell(Event::Lost {
             since: self.last_word.1,
         });
@@ -737,6 +741,7 @@ impl Driver {
                 }
             };
             let is_lost = self.is_lost;
+            let interest = self.interest.clone();
             let is_far = matches!(self.options.to, Target::There(_));
             let silent_until = connection.silent_until(listening);
             let (is_searching, rescue) = (self.rescue.is_some(), &mut self.rescue);
@@ -749,12 +754,15 @@ impl Driver {
             tokio::select! {
                 // What has already arrived shows that the host is still there.
                 biased;
-                order = self.queue.recv() => {
+                // Whoever asks for something without a connection can still take it back. So nothing
+                // goes into one that's probably dead.
+                order = self.queue.recv(), if !is_lost => {
                     let Some(order) = order else {
                         return Served::Done;
                     };
                     self.obey(connection, order);
                 }
+                () = interest.closed(), if is_lost => return Served::Done,
                 () = look_again => self.ask_for_missing(connection),
                 line = connection.lines.next() => match line {
                     Ok(Some(line)) => {
@@ -868,6 +876,9 @@ impl Driver {
                 mut params,
                 answer,
             } => {
+                if answer.is_closed() {
+                    return;
+                }
                 if method == extension::DISPATCH {
                     self.last_dispatch += 1;
                     params["clientSeq"] = self.last_dispatch.into();
@@ -911,6 +922,7 @@ impl Driver {
 
     fn ask(&mut self, connection: &Connection, open: Open) {
         self.last_request += 1;
+        tracing::debug!(request = self.last_request, open.method, "asking");
         let message = open.message(self.last_request);
         if message.len() > LONGEST_REQUEST {
             if let Some(answer) = open.answer {
@@ -1005,6 +1017,7 @@ impl Driver {
         let Some(open) = message.id.and_then(|id| self.open.remove(&id)) else {
             return Ok(());
         };
+        tracing::debug!(request = message.id, "answered");
         self.has_answers = true;
         self.long_message
             .take_if(|long| message.id.is_some_and(|id| id >= *long));
@@ -1096,7 +1109,9 @@ impl Driver {
         let Target::Here { place, host } = &self.options.to else {
             return Err(Problem::clear("The host isn't on this computer."));
         };
+        tracing::debug!("connecting");
         let (stream, started) = here::reach(place, host.as_ref()).await?;
+        tracing::debug!("waiting for the first word of the host");
         let found = greet(stream, self.greeting(), LONGEST_HELLO, true).await?;
         let connection = self.go_on_with(found);
         let host = self.host.as_ref().map(|host| host.identity.process);
@@ -1147,7 +1162,8 @@ impl Driver {
         let over = channels.iter().filter(is_over);
         over.for_each(|channel| connection.unsubscribe(channel));
         self.welcome(hello);
-        self.open.retain(|_, open| !open.is_ping());
+        self.open
+            .retain(|_, open| !open.is_ping() && !open.is_abandoned());
         self.long_message = None;
         let again = self.open.iter().map(|(id, open)| (*id, open.message(*id)));
         for (id, message) in again.collect::<Vec<_>>() {
@@ -1215,6 +1231,7 @@ impl Driver {
         let before = self.host.replace(host.clone());
         let is_other = |before: Welcome| before.identity.instance != host.identity.instance;
         let restarted = before.is_some_and(is_other);
+        tracing::debug!(host = host.identity.process, restarted, "connected");
         self.tell_connected(restarted);
         self.remember(host);
         if restarted {
@@ -1419,6 +1436,12 @@ impl Open {
 
     fn is_ping(&self) -> bool {
         self.answer.is_none() && self.subscribes.is_none()
+    }
+
+    /// Whether nobody waits for this any more. Maybe the user has taken it back.
+    fn is_abandoned(&self) -> bool {
+        let answer = self.answer.as_ref();
+        self.subscribes.is_none() && answer.is_some_and(oneshot::Sender::is_closed)
     }
 
     /// Whether another host mustn't do this once more. It can't know whether the last one has done it.

@@ -57,6 +57,17 @@ pub struct Usage {
     pub resident: u64,
 }
 
+/// Call this before anybody hears of a failure or finds it on the disk. If somebody is ending this
+/// process right now, it doesn't return.
+///
+/// Windows lets a process go on for some milliseconds then, but gives it no new threads and doesn't
+/// let it start programs. What fails because of that says nothing about what was asked for, and the
+/// next process can do it.
+pub fn be_silent_if_ending() {
+    #[cfg(windows)]
+    platform::be_silent_if_ending();
+}
+
 impl Contained {
     pub fn spawn(program: &Path, limits: Limits) -> io::Result<Self> {
         let mut command = Command::new(program);
@@ -69,18 +80,24 @@ impl Contained {
         platform::hide(&mut command);
         prepare();
         let mut child = command.spawn()?;
-        match platform::Applied::new(&child, limits) {
-            Ok(applied) => Ok(Self {
-                child,
-                applied,
-                limits,
-            }),
-            Err(error) => {
-                child.kill()?;
-                child.wait()?;
-                Err(error)
+        let error = match platform::Applied::new(&child, limits) {
+            Ok(applied) => {
+                return Ok(Self {
+                    child,
+                    applied,
+                    limits,
+                });
             }
-        }
+            Err(error) => error,
+        };
+        let ended = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(match ended {
+            // Nobody can limit it any more, but that isn't the problem.
+            Ok(Some(status)) => io::Error::other(format!("it ended at once with {status}")),
+            _ => io::Error::new(error.kind(), format!("it can't be limited: {error}")),
+        })
     }
 
     /// The pipes to talk to it. Can be taken once.

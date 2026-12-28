@@ -90,6 +90,16 @@ impl Complaint {
         }
     }
 
+    /// Whether the server may not know something that's in the request. Every name has to say so,
+    /// because a policy or a model that's gone also comes with a general one.
+    pub fn is_about_format(&self) -> bool {
+        const NAMES: [&str; 4] = ["invalid_request", "invalid_value", "unsupported", "unknown"];
+        let is_general = |name: &String| NAMES.iter().any(|part| name.contains(part));
+        self.status == Some(400)
+            && self.kind() == ModelErrorKind::Rejected
+            && self.names.iter().all(is_general)
+    }
+
     fn is_about_quota(&self) -> bool {
         const NAMES: [&str; 6] = [
             "quota",
@@ -314,6 +324,45 @@ mod tests {
                 expected,
                 "{status} {body}"
             );
+        }
+    }
+
+    /// Such a request may work without everything that only newer models know.
+    #[test]
+    fn only_a_doubtful_format_is_worth_another_one() {
+        for (status, body, expected) in [
+            // What Copilot said to GPT-5.3 and to Sonnet 5.
+            (
+                400,
+                r#"{"error":{"message":"prompt_cache_options is not supported on this model","code":"invalid_request_body"}}"#,
+                true,
+            ),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"output_config.effort requires a model that supports per-turn effort; this model does not"}}"#,
+                true,
+            ),
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","code":"unknown_parameter"}}"#,
+                true,
+            ),
+            (400, "bad request", true),
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","code":"cyber_policy"}}"#,
+                false,
+            ),
+            (400, r#"{"error":{"code":"model_not_supported"}}"#, false),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 9 tokens > 8 maximum"}}"#,
+                false,
+            ),
+            (404, "not found", false),
+        ] {
+            let complaint = Complaint::from_answer(status, body);
+            assert_eq!(complaint.is_about_format(), expected, "{status} {body}");
         }
     }
 

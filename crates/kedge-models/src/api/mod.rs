@@ -2,10 +2,13 @@
 //! of a stream into a reply.
 
 mod chat;
+mod effort;
 mod history;
 mod messages;
 mod parts;
 mod responses;
+#[cfg(test)]
+mod simulation;
 
 pub(crate) use history::Images;
 use kedge_core::{
@@ -40,6 +43,16 @@ impl Api {
         }
     }
 
+    /// See [`ModelInfo::cache_minutes`](kedge_core::model::ModelInfo::cache_minutes).
+    pub(crate) fn cache_minutes(self) -> Option<u32> {
+        match self {
+            // That's what our requests ask for.
+            Self::Messages => Some(60),
+            Self::Responses => Some(30),
+            Self::ChatCompletions => None,
+        }
+    }
+
     pub(crate) fn path(self) -> &'static str {
         match self {
             Self::Messages => "/v1/messages",
@@ -56,21 +69,20 @@ pub(crate) struct Input<'a> {
     pub images: &'a Images,
     /// Ask for an error if something before an earlier thought has changed.
     pub strict: bool,
+    /// Leave out everything that only newer models know: that the effort changes within the
+    /// conversation, and how to use the cache.
+    pub plain: bool,
 }
 
 impl Input<'_> {
-    /// The effort, if the model still offers it.
-    fn effort(&self) -> Option<&str> {
-        let effort = self.request.effort.as_deref()?;
-        let offered = self.model.info.efforts.iter().any(|offer| offer == effort);
-        if !offered {
-            tracing::warn!(
-                model = self.model.info.id,
-                effort,
-                "unknown effort left out"
-            );
-        }
-        offered.then_some(effort)
+    fn can_change_effort(&self) -> bool {
+        // Chat Completions has no way to say it.
+        let api = self.model.endpoint.api;
+        self.model.can_change_effort && !self.plain && api != Api::ChatCompletions
+    }
+
+    fn has_cache_options(&self) -> bool {
+        self.model.has_cache_options && !self.plain
     }
 
     fn max_output(&self) -> u64 {
@@ -80,22 +92,40 @@ impl Input<'_> {
     }
 }
 
-/// The body of a request.
+/// A request that only needs an address.
+pub(crate) struct Prepared {
+    pub body: Vec<u8>,
+    pub strict: bool,
+    /// Whether it says somewhere in the conversation that the effort has changed.
+    pub changes_effort: bool,
+    /// Whether every model knows everything that's in it.
+    pub plain: bool,
+}
+
+/// Writes a request.
 ///
 /// **The same input has to give the same bytes in every process and every version of Kedge.**
 /// Otherwise all running sessions lose their prompt cache, and the newest models their earlier
 /// thinking.
-pub(crate) fn body(input: &Input) -> Result<Vec<u8>, ModelError> {
-    match input.model.endpoint.api {
-        Api::Messages => messages::body(input),
-        Api::Responses => responses::body(input),
-        Api::ChatCompletions => chat::body(input),
-    }
-    .map_err(|_| {
+pub(crate) fn prepare(input: &Input) -> Result<Prepared, ModelError> {
+    let efforts = input.efforts();
+    let changes_effort = !efforts.changes.is_empty();
+    let body = match input.model.endpoint.api {
+        Api::Messages => messages::body(input, efforts),
+        Api::Responses => responses::body(input, efforts),
+        Api::ChatCompletions => chat::body(input, efforts),
+    };
+    let body = body.map_err(|_| {
         error(
             ModelErrorKind::Rejected,
             "The conversation can't be turned into a request.",
         )
+    })?;
+    Ok(Prepared {
+        body,
+        strict: input.strict,
+        changes_effort,
+        plain: !changes_effort && !input.has_cache_options(),
     })
 }
 

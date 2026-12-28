@@ -566,6 +566,147 @@ fn buttons_wait_again_after_anything_unexpected(cx: &mut TestAppContext) {
     assert!(user.can_approve());
 }
 
+/// A name can be long and the window narrow, but nothing of it may be missing.
+#[gpui::test]
+fn the_button_shows_the_whole_name_of_the_device(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    let words = "The old computer below the desk in the kitchen";
+    let word = "x".repeat(60);
+    for name in ["server", words, &word] {
+        let name = name.to_owned();
+        user.update(|transcript, cx| transcript.set_device(Some(name.into()), cx));
+        user.cx.simulate_resize(size(px(1_000.0), px(900.0)));
+        let line = user.button("name").unwrap().size;
+        for width in [800.0, 420.0, 240.0] {
+            user.cx.simulate_resize(size(px(width), px(900.0)));
+            user.wait(1000);
+            let (label, button) = (
+                user.button("name").unwrap(),
+                user.button("Approve").unwrap(),
+            );
+            let lines = label.size.height / line.height;
+            let is_there = label.size.width * lines >= line.width && lines.fract() == 0.0;
+            assert!(is_there, "{line:?} {label:?}");
+            assert!(button.contains(&label.origin) && button.contains(&label.bottom_right()));
+            assert!(
+                button.left() > px(0.0) && button.right() < px(width),
+                "{button:?}"
+            );
+            assert!(user.can_approve());
+        }
+    }
+}
+
+/// Its title isn't visible any more, and what comes and goes beside the buttons moves nothing.
+#[gpui::test]
+fn the_end_of_a_long_question_says_where_it_is(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        let id = chat.plan("shell");
+        let lines: Vec<String> = (0..100).map(|index| format!("echo {index}")).collect();
+        let arguments = json!({ "command": lines.join("\n") });
+        chat.ask(&id, "Run echo 0 ...", arguments, "Why not");
+    });
+    user.update(|transcript, cx| {
+        transcript.set_device(Some("The old computer below the desk".into()), cx);
+    });
+    // Beside the name, there's space for everything, for "Deny", and for nothing.
+    for width in [800.0, 560.0, 420.0] {
+        user.cx.simulate_resize(size(px(width), px(600.0)));
+        user.keys("end");
+        user.wait(1000);
+        assert_eq!(user.find("Why not"), None);
+        assert!(user.button("hint").unwrap().size.width > px(200.0));
+        assert!(!user.can_approve());
+        let before = user.button("name").unwrap();
+        for _ in 0..20 {
+            user.scroll(-200.0);
+        }
+        user.keys("end");
+        user.wait(1000);
+        assert_eq!(user.button("hint"), None);
+        assert_eq!(user.button("name"), Some(before));
+        assert!(user.can_approve());
+        // It starts again for the next width.
+        user.update(|transcript, cx| transcript.set_device(Some("laptop".into()), cx));
+        user.update(|transcript, cx| {
+            transcript.set_device(Some("The old computer below the desk".into()), cx);
+        });
+    }
+}
+
+/// Otherwise, somebody could allow it in the wrong place.
+#[gpui::test]
+fn another_device_has_to_be_noticed_first(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    user.wait(1000);
+    for device in [Some("server"), Some("laptop"), None] {
+        assert!(user.can_approve());
+        user.wait(1000);
+        user.update(|transcript, cx| transcript.set_device(device.map(Into::into), cx));
+        assert!(!user.can_approve());
+        // Nothing has changed.
+        user.wait(500);
+        user.update(|transcript, cx| transcript.set_device(device.map(Into::into), cx));
+        user.wait(500);
+    }
+    assert!(user.can_approve());
+}
+
+/// Whoever may only watch can't change anything, whatever they try, and can read everything.
+#[gpui::test]
+fn rights_can_change_at_any_moment(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        chat.command("cargo test", "all fine", 0, 5);
+        ask(chat);
+    });
+    user.wait(1000);
+    user.keys("tab tab");
+    let approve = user.middle("Approve");
+    let key = user.key_of_question(0);
+    assert_eq!(user.current(), Some((key, Spot::Approve)));
+    user.update(|transcript, cx| transcript.set_view_only(true, cx));
+    user.wait(1000);
+    user.keys("enter");
+    user.click(approve);
+    for approves in [true, false] {
+        user.wait(3000);
+        assert_eq!(user.answer(approves), []);
+    }
+    user.update(|transcript, cx| transcript.stop(cx));
+    assert_eq!(user.wants(), []);
+    for name in ["Approve", "Deny", "Stop"] {
+        assert_eq!(user.button(name), None, "{name}");
+    }
+    let line = user.place("cargo test");
+    user.click(line);
+    assert!(user.find("all fine").is_some());
+    user.keys("ctrl-a");
+    assert!(user.copied().contains(COMMAND));
+
+    user.update(|transcript, cx| transcript.set_view_only(false, cx));
+    assert!(!user.can_approve());
+    user.wait(1000);
+    assert!(user.can_approve());
+    user.press("Stop");
+    assert!(matches!(&user.wants()[..], [Want::Stop { .. }]));
+
+    // Usually, a key marks the first one of several questions.
+    user.change(ask);
+    user.keys("escape");
+    user.wait(3000);
+    user.update(|transcript, cx| transcript.set_view_only(true, cx));
+    assert_eq!(user.answer(true), []);
+    assert_eq!(user.current(), None);
+}
+
 /// An app can have keys for the answers. They work while the focus is somewhere else.
 #[gpui::test]
 fn the_app_can_answer_for_the_user(cx: &mut TestAppContext) {

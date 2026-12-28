@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use kedge_contain::be_silent_if_ending;
 use kedge_core::{
     agent::{Limits, ModelChoice, Setup},
     id::GrantId,
@@ -379,6 +380,7 @@ impl Host {
                     (String::new(), MODELS_EVERY)
                 }
                 Err(error) => {
+                    be_silent_if_ending();
                     tracing::warn!(%error, "couldn't get the list of models");
                     if error.kind == ModelErrorKind::SignInNeeded {
                         if self.about.get().sign_in != SignIn::Unknown {
@@ -468,9 +470,11 @@ impl Host {
         match self.account.find().await {
             Ok(Some(who)) => signed_in(who),
             Ok(None) => SignIn::SignedOut { problem: None },
-            Err(problem) => SignIn::SignedOut {
-                problem: Some(problem),
-            },
+            Err(problem) => {
+                be_silent_if_ending();
+                let problem = Some(problem);
+                SignIn::SignedOut { problem }
+            }
         }
     }
 
@@ -509,6 +513,7 @@ impl Host {
             match host.account.sign_in(&mut client).await {
                 Ok(who) => host.set_new_sign_in(signed_in(who)),
                 Err(problem) => {
+                    be_silent_if_ending();
                     let problem = Some(problem);
                     let failed = SignIn::SignedOut { problem };
                     host.about.set_sign_in(&host.hub, failed);

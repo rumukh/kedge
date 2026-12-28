@@ -13,7 +13,7 @@ use std::{
 };
 
 use kedge_contain::{
-    Contained, Limits,
+    Contained, Limits, be_silent_if_ending,
     inside::{OUT_OF_MEMORY, PANICKED},
 };
 use kedge_extension_messages::{Failure, FailureKind, read_json, write_json};
@@ -41,6 +41,10 @@ pub struct Process {
 impl Process {
     /// Takes as long as the system needs to start a program, so don't call it on an async thread.
     pub fn start(program: &Path, memory: u64) -> io::Result<Self> {
+        Self::try_start(program, memory).inspect_err(|_| be_silent_if_ending())
+    }
+
+    fn try_start(program: &Path, memory: u64) -> io::Result<Self> {
         let mut contained = Contained::spawn(program, Limits { memory })?;
         let pipes = contained.pipes();
         let (mut input, mut output) = pipes.ok_or_else(|| io::Error::other("it has no pipes"))?;

@@ -228,8 +228,11 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     assert_eq!(import_of(first), expected(ImportClient::Cli));
     assert_eq!(import_of(third), expected(ImportClient::Desktop));
     assert_eq!(extra(find(&own).meta.as_ref()).import, None);
-    let root = client.mirror.root.as_ref().unwrap();
-    assert_eq!(root.active_sessions, Some(5));
+    let has_all = |it: &Follower| {
+        let count = it.mirror.root.as_ref()?.active_sessions;
+        (count == Some(5)).then_some(())
+    };
+    client.until("the number of sessions", has_all).await;
 
     // Only the one that somebody opens gets into Kedge.
     client.open_all(&talk_of(&logs[0])).await;

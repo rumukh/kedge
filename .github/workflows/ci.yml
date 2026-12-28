@@ -37,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update --quiet
           sudo apt-get install --quiet --yes --no-install-recommends \
-            libfontconfig-dev libxkbcommon-x11-dev
+            libfontconfig-dev libxkbcommon-x11-dev mesa-vulkan-drivers openbox xvfb
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
@@ -58,7 +58,19 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # With KEDGE_WINDOWS, the desktop app may open its window, see crates/kedge-tests/tests/desktop.rs.
       - run: cargo test --workspace --locked
+        if: runner.os != 'Linux'
+        env:
+          KEDGE_WINDOWS: 1
+      # The runner has no screen, and without a window manager, no window would ever get the focus.
+      - name: cargo test --workspace --locked, with a screen
+        if: runner.os == 'Linux'
+        env:
+          KEDGE_WINDOWS: 1
+        run: |
+          xvfb-run --auto-servernum --server-args='-screen 0 1600x1200x24' \
+            bash -c 'openbox & cargo test --workspace --locked'
       # The last line of the speed budgets in docs/design.md. One system is enough.
       - name: 10,000 sessions with injected failures
         if: runner.os == 'Linux'

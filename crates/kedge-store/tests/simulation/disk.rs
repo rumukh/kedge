@@ -45,6 +45,7 @@ pub trait SavedSession {
     fn handle(&mut self, by: Option<GrantId>, now: Timestamp, input: Input) -> Output;
     fn agent(&self) -> &Agent;
     fn consults(&mut self, consults: bool);
+    fn keeps_cache(&mut self, keeps: bool);
 }
 
 /// Ways to break a host. The checks have to notice every one of them.
@@ -220,6 +221,10 @@ impl SavedSession for MemorySession {
     fn consults(&mut self, consults: bool) {
         self.agent.consults(consults);
     }
+
+    fn keeps_cache(&mut self, keeps: bool) {
+        self.agent.keeps_cache(keeps);
+    }
 }
 
 /// The real store in a temporary folder.
@@ -318,6 +323,10 @@ impl SavedSession for FileSession {
 
     fn consults(&mut self, consults: bool) {
         self.session.as_mut().unwrap().consults(consults);
+    }
+
+    fn keeps_cache(&mut self, keeps: bool) {
+        self.session.as_mut().unwrap().keeps_cache(keeps);
     }
 }
 

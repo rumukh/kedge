@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use super::Editor;
-use crate::fragment::Chip;
+use crate::{content::File, fragment::Chip};
 
 /// So many lines of a long text are shown.
 const LINES: usize = 12;
@@ -96,6 +96,10 @@ impl Editor {
 
 fn describe(chip: &Chip, image: Option<Arc<RenderImage>>) -> Details {
     let mut code = None;
+    let place = |file: &File| match file.is_here {
+        true => format!("{}, on this computer", file.path),
+        false => file.path.clone(),
+    };
     let text = match chip {
         Chip::Image(picture) => match (picture.image(), picture.file()) {
             (Some(image), _) => {
@@ -103,10 +107,10 @@ fn describe(chip: &Chip, image: Option<Arc<RenderImage>>) -> Details {
                 let name = image.name.as_ref().map(|name| format!("{name}, {size}"));
                 name.unwrap_or(size)
             }
-            (None, Some(file)) => file.path.clone(),
+            (None, Some(file)) => place(file),
             (None, None) => "Loading…".into(),
         },
-        Chip::File(file) => file.path.clone(),
+        Chip::File(file) => place(file),
         Chip::Session(session) => format!("Session: {}", session.title),
         Chip::Pasted(pasted) => {
             let lines = pasted.text.lines().take(LINES);
@@ -119,5 +123,29 @@ fn describe(chip: &Chip, image: Option<Arc<RenderImage>>) -> Details {
         image,
         code,
         text: text.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fragment::Picture;
+
+    #[test]
+    fn a_chip_says_if_its_file_is_not_where_the_agent_is() {
+        for (is_here, expected) in [
+            (false, "C:\\a\\b.png"),
+            (true, "C:\\a\\b.png, on this computer"),
+        ] {
+            let file = File {
+                path: "C:\\a\\b.png".into(),
+                label: "b.png".into(),
+                is_here,
+            };
+            let picture = Picture::loading(Some(file.clone()));
+            for chip in [Chip::File(file.into()), Chip::Image(picture.into())] {
+                assert_eq!(describe(&chip, None).text, expected);
+            }
+        }
     }
 }

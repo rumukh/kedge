@@ -5,7 +5,8 @@ use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 use kedge_core::{
     agent::{
         Action, Adoption, Agent, CallEnd, CallEnded, Delivery, Entry, Failure, FailureKind, Input,
-        LeftOut, Limits, ModelChoice, NoteReason, Prompt, Record, Saved, Setup, Stretch, TurnEnd,
+        LeftOut, Limits, ModelChoice, NoteReason, Prompt, Record, Saved, Setup, Stretch,
+        StretchReason, TurnEnd,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
@@ -263,12 +264,20 @@ fn the_model_knows_what_is_unfinished() {
     assert_eq!(sent[1..], expected);
 }
 
-/// The first request of an agent that has adopted this.
+/// The first request of an agent that has adopted this, a day later.
 fn go_on(stretch: Stretch, setup: &Setup) -> ModelRequest {
-    go_on_with(stretch, setup, None)
+    let (reasons, request) = go_on_with(stretch, setup, None);
+    // It gets the instructions and tools of the agent, and nothing else changes.
+    assert_eq!(reasons, [StretchReason::NewTools]);
+    request
 }
 
-fn go_on_with(stretch: Stretch, setup: &Setup, model: Option<ModelChoice>) -> ModelRequest {
+/// The same with another model, and why there were fresh stretches.
+fn go_on_with(
+    stretch: Stretch,
+    setup: &Setup,
+    model: Option<ModelChoice>,
+) -> (Vec<StretchReason>, ModelRequest) {
     let saved = Saved {
         prompts: Vec::new(),
         entries: vec![Entry {
@@ -277,8 +286,9 @@ fn go_on_with(stretch: Stretch, setup: &Setup, model: Option<ModelChoice>) -> Mo
         }],
     };
     let session = SessionId(Uuid::from_u128(1));
-    let (mut agent, _) = Agent::restore(session, saved, setup.clone(), 7, NOW).unwrap();
-    let _ = agent.handle(NOW, Input::Release);
+    let now = Timestamp(NOW.0 + 24 * 60 * 60 * 1_000);
+    let (mut agent, _) = Agent::restore(session, saved, setup.clone(), 7, now).unwrap();
+    let _ = agent.handle(now, Input::Release);
     let prompt = Prompt {
         id: PromptId(Uuid::from_u128(100)),
         message: user("Go on."),
@@ -287,7 +297,7 @@ fn go_on_with(stretch: Stretch, setup: &Setup, model: Option<ModelChoice>) -> Mo
         extra: Value::Null,
         by: None,
     };
-    let step = agent.handle(NOW, Input::Prompt(prompt));
+    let step = agent.handle(now, Input::Prompt(prompt));
     let requests = step
         .output
         .actions
@@ -298,7 +308,11 @@ fn go_on_with(stretch: Stretch, setup: &Setup, model: Option<ModelChoice>) -> Mo
         });
     let requests: Vec<ModelRequest> = requests.collect();
     assert_eq!(requests.len(), 1);
-    requests[0].clone()
+    let reasons = step.records.iter().filter_map(|entry| match &entry.record {
+        Record::StretchStarted(stretch) => Some(stretch.why),
+        _ => None,
+    });
+    (reasons.collect(), requests[0].clone())
 }
 
 #[test]
@@ -364,11 +378,34 @@ fn a_smaller_model_can_go_on_with_it() {
         tools: Arc::from([]),
         limits,
     };
-    let request = go_on_with(stretch, &setup, Some(model(136_000)));
+    let (_, request) = go_on_with(stretch, &setup, Some(model(136_000)));
     let bytes: usize = readable(&request.history).iter().map(String::len).sum();
     // Claude has a token for every 2.3 bytes.
     assert!(bytes * 10 / 23 < 136_000, "{bytes} bytes");
     assert!(bytes > 100_000, "{bytes} bytes");
+}
+
+/// It has just been made small, so it doesn't matter how old it is.
+#[test]
+fn it_stays_as_it_is_after_a_long_break() {
+    let mut recording = Recording::default();
+    for number in 0..100 {
+        let turn = recording.turn(user(&format!("Prompt {number}")));
+        recording.reply(&"words ".repeat(1_500), vec![output("ok")]);
+        recording.end(turn, TurnEnd::Completed);
+    }
+    let limits = Limits::default();
+    let adoption = Adoption::new("Theirs", model(1_000_000), &limits, &small_images);
+    let stretch = recording.adopt(adoption);
+    assert!(stretch.size() > limits.after_break);
+    let sent = readable(&stretch.history);
+    let setup = Setup {
+        system: "You are Kedge.".into(),
+        tools: Arc::from([]),
+        limits,
+    };
+    let request = go_on(stretch, &setup);
+    assert_eq!(readable(&request.history)[..sent.len()], sent);
 }
 
 #[test]

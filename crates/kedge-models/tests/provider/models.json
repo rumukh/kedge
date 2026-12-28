@@ -34,7 +34,7 @@
     },
     "object": "model_capabilities",
     "supports": {
-     "adaptive_thinking": "adaptive_only",
+     "adaptive_thinking": "required",
      "parallel_tool_calls": true,
      "reasoning_effort": [
       "low",
@@ -77,6 +77,7 @@
      "outputPrice": 2000,
      "cacheReadPrice": 20,
      "cacheWritePrice": 500,
+     "cacheWrite1hPrice": 800,
      "batchSize": 1000000,
      "maxPromptTokens": 200000,
      "longContext": {
@@ -84,6 +85,7 @@
       "outputPrice": 2000,
       "cacheReadPrice": 20,
       "cacheWritePrice": 500,
+      "cacheWrite1hPrice": 800,
       "maxPromptTokens": 1000000
      }
     }

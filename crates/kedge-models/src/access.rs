@@ -32,6 +32,13 @@ pub struct Model {
     pub endpoint: Endpoint,
     /// A Claude model that decides by itself how much to think. The effort only guides it.
     pub adaptive_thinking: bool,
+    /// What counts if a request says no effort.
+    pub default_effort: Option<String>,
+    /// Whether the model understands that the effort changes within a conversation. If it doesn't,
+    /// a new effort counts for the whole request, and the server's cache is of no use for it.
+    pub can_change_effort: bool,
+    /// Whether a GPT can be told how to use its cache. Others refuse a request that tries to.
+    pub has_cache_options: bool,
 }
 
 /// Where a model is and what has to be sent with every request, including the credential.

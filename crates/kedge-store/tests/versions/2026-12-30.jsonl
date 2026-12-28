@@ -13,3 +13,4 @@
 {"user":{"author":"user","parts":[{"text":"Prompt 5"}]}}
 {"user":{"author":"kedge","parts":[{"text":"There are new tools."}]}}
 {"user":{"author":"kedge","parts":[{"text":"An extension says: Hello."}]}}
+{"user":{"author":"kedge","parts":[{"text":"The user has moved this session from somewhere to elsewhere. Your commands and relative paths start there now. What you know about files in the old folder may be different in the new one."}]}}

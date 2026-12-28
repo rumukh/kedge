@@ -1,6 +1,6 @@
 //! A model, its server and some tools. None of them is reliable.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use kedge_core::{
     agent::{Limits, ModelChoice, Setup, Work},
@@ -13,6 +13,8 @@ use kedge_core::{
     tool::{CallCheck, ToolOutcome, ToolSpec},
 };
 use serde_json::{json, value::RawValue};
+
+use crate::world::Time;
 
 /// SplitMix64. The same seed always gives the same run.
 #[derive(Clone)]
@@ -50,6 +52,8 @@ pub struct Kind {
     bytes_for_ten_tokens: u64,
     /// With more tokens than this, they cost more.
     price_step: Option<u64>,
+    /// Its server keeps a conversation for this many minutes, from the first request on.
+    promise: Option<u32>,
 }
 
 /// The models that the user can choose.
@@ -64,12 +68,16 @@ pub struct Kinds {
 impl Kinds {
     /// The host's own limit is `context`.
     pub fn unknown(rng: &mut Rng, context: u64) -> Self {
+        // Often a bit less than the host thinks it is.
+        let limit = context * rng.pick(&[70, 100, 150, 1_000]) / 100;
+        let bytes_for_ten_tokens = rng.pick(&[12, 30, 30, 50]);
         let kind = Kind {
             name: String::new(),
-            // Often a bit less than the host thinks it is.
-            limit: context * rng.pick(&[70, 100, 150, 1_000]) / 100,
-            bytes_for_ten_tokens: rng.pick(&[12, 30, 30, 50]),
+            // What the model hasn't seen yet never goes out, so some messages have to fit.
+            limit: limit.max(25_000 / bytes_for_ten_tokens),
+            bytes_for_ten_tokens,
             price_step: None,
+            promise: None,
         };
         let kind = |number| Kind {
             name: format!("model-{number}"),
@@ -83,33 +91,49 @@ impl Kinds {
 
     /// As different as real ones, only smaller.
     pub fn known(rng: &mut Rng) -> Self {
-        let kind = |name: &str, limit, bytes_for_ten_tokens, price_step| Kind {
+        let kind = |name: &str, limit, bytes_for_ten_tokens, price_step, promise| Kind {
             name: name.into(),
             limit,
             bytes_for_ten_tokens,
             price_step,
+            promise,
         };
         let bytes = rng.pick(&[24, 30, 36]);
         Self {
             kinds: vec![
-                kind("first-large", 30_000, 36, Some(12_000)),
-                kind("second-large", 25_000, 24, None),
-                kind("third-small", 12_000, bytes, None),
+                kind("first-large", 30_000, 36, Some(12_000), Some(240)),
+                kind("second-large", 25_000, 24, None, None),
+                kind("third-small", 12_000, bytes, None, None),
             ],
             are_known: true,
         }
+    }
+
+    /// Those that keep a conversation for so long, whenever the last request was.
+    pub fn promises(&self) -> HashMap<String, Time> {
+        let promises = self.kinds.iter().filter_map(|kind| {
+            let minutes = Time::from(kind.promise?);
+            Some((kind.name.clone(), minutes * 60_000))
+        });
+        promises.collect()
     }
 
     pub fn choose(&self, rng: &mut Rng) -> ModelChoice {
         let number = rng.below(self.kinds.len() as u64) as usize;
         let kind = &self.kinds[number];
         ModelChoice {
-            effort: (number % 2 == 1).then(|| "high".into()),
+            effort: rng.pick(&[None, Some("low"), Some("high")]).map(Into::into),
             max_input_tokens: if self.are_known { kind.limit } else { 0 },
             price_step: kind.price_step,
             long_context: kind
                 .price_step
                 .and_then(|_| rng.pick(&[None, Some(false), Some(true), Some(true)])),
+            cache_minutes: match kind.promise {
+                Some(_) => Some(30),
+                None => self.are_known.then_some(60),
+            },
+            cache_minutes_from_start: kind.promise,
+            cache_renews: self.are_known && kind.promise.is_none() && rng.percent(80),
             ..ModelChoice::unknown(&kind.name)
         }
     }
@@ -196,13 +220,22 @@ impl Model {
         }
     }
 
-    /// `choice` is the one that the request is for.
-    pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
+    fn kind_of(&self, request: &ModelRequest) -> &Kind {
         let mut kinds = self.kinds.kinds.iter();
         let kind = kinds.find(|kind| kind.name == request.model);
-        self.kind = kind.expect("a model that doesn't exist").clone();
+        kind.expect("a model that doesn't exist")
+    }
+
+    /// As its server counts them.
+    pub fn tokens(&self, request: &ModelRequest) -> u64 {
+        size(request) * 10 / self.kind_of(request).bytes_for_ten_tokens
+    }
+
+    /// `choice` is the one that the request is for.
+    pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
+        self.kind = self.kind_of(request).clone();
         self.refuses_again = false;
-        let size = size(request) * 10 / self.kind.bytes_for_ten_tokens;
+        let size = self.tokens(request);
         if size > self.kind.limit {
             let about = format!("{size} of {} tokens", self.kind.limit);
             assert!(!self.kinds.are_known, "the host sends too much: {about}");
@@ -255,6 +288,28 @@ impl Model {
             return self.refuse(size);
         }
         self.reply(size, request)
+    }
+
+    /// What comes of a request that only keeps the conversation in the cache.
+    pub fn keep(&mut self, request: &ModelRequest) -> Result<Usage, ModelErrorKind> {
+        let input = self.tokens(request);
+        let found = Usage {
+            input,
+            cache_read: input,
+            output: 1,
+            ..Usage::default()
+        };
+        match self.rng.below(12) {
+            _ if self.calm => Ok(found),
+            0 => Err(ModelErrorKind::Connection),
+            1 => Err(ModelErrorKind::RateLimited),
+            2 => Ok(Usage {
+                cache_read: 0,
+                cache_write: input,
+                ..found
+            }),
+            _ => Ok(found),
+        }
     }
 
     fn refuse(&mut self, size: u64) -> Stream {

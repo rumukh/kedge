@@ -11,7 +11,10 @@ use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use super::Api;
+use super::{
+    Api, Input,
+    effort::{Change, Efforts, is_reply},
+};
 
 /// An entry of the history as one API gets to see it.
 pub(super) enum Entry<'a> {
@@ -28,6 +31,13 @@ pub(super) enum Entry<'a> {
         id: Cow<'a, str>,
         pieces: Vec<Piece<'a>>,
         is_error: bool,
+    },
+    /// Directly before the first message that it counts for.
+    NewEffort(Change<'a>),
+    /// Everything before it was in an earlier request to this model, and nothing else.
+    EarlierRequest {
+        /// Whether much has come since then, or another reply.
+        is_far: bool,
     },
 }
 
@@ -47,14 +57,25 @@ pub(super) enum Piece<'a> {
 ///
 /// All APIs want the results of a reply's calls directly after it. So messages that arrived
 /// between two results go behind them, and a result that's missing is replaced by a note.
-pub(super) fn entries<'a>(
-    history: &'a [Arc<Message>],
-    api: Api,
-    images: &'a Images,
-) -> Vec<Entry<'a>> {
+pub(super) fn entries<'a>(input: &Input<'a>, efforts: &Efforts<'a>) -> Vec<Entry<'a>> {
+    let (history, images) = (&input.request.history, input.images);
     let mut entries = Vec::with_capacity(history.len());
     let mut open = Open::default();
-    for message in history {
+    let mut changes = efforts.changes.iter().copied().peekable();
+    for (index, message) in history.iter().enumerate() {
+        let is_reply_here = is_reply(message);
+        if is_reply_here {
+            open.close(&mut entries);
+        }
+        if efforts.ends.contains(&index) && open.calls.is_empty() {
+            let since = &history[index..];
+            let replies = since.iter().filter(|message| is_reply(message)).count();
+            let is_far = since.len() > 10 || replies > usize::from(is_reply_here);
+            entries.push(Entry::EarlierRequest { is_far });
+        }
+        while let Some(change) = changes.next_if(|change| change.from <= index) {
+            entries.push(Entry::NewEffort(change));
+        }
         match &**message {
             Message::User(message) => {
                 open.waiting.push(Entry::User(said(message, images)));
@@ -63,13 +84,13 @@ pub(super) fn entries<'a>(
                 }
             }
             Message::Assistant(reply) => {
-                open.close(&mut entries);
-                entries.extend(open.reply(reply, api));
+                entries.extend(open.reply(reply, input.model.endpoint.api));
             }
             Message::ToolResult(result) => open.result(result, images, &mut entries),
         }
     }
     open.close(&mut entries);
+    entries.extend(changes.map(Entry::NewEffort));
     entries
 }
 
@@ -164,7 +185,7 @@ fn said<'a>(message: &'a UserMessage, images: &'a Images) -> Vec<Piece<'a>> {
 }
 
 /// Models only know user messages, so a note from Kedge has to say what it is.
-fn note(text: &str) -> String {
+pub(super) fn note(text: &str) -> String {
     format!(
         "<note from=\"Kedge\">\n\
          This is an automatic note from Kedge, the program you run in. The user didn't write it.\n\
@@ -214,6 +235,7 @@ impl<'a> Ids<'a> {
         format!("call_{}", hash.collect::<String>()).into()
     }
 }
+
 /// The images of a conversation, ready to be sent.
 #[derive(Default)]
 pub(crate) struct Images(HashMap<BlobId, Option<String>>);

@@ -67,10 +67,20 @@ impl fmt::Debug for Image {
 /// A file or a folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File {
-    /// As the agent needs it. That may be on another machine with another system.
+    /// As the agent needs it, unless it [is here](Self::is_here). That may be on another machine with
+    /// another system.
     pub path: String,
     /// What the chip says, usually the file's name.
     pub label: String,
+    /// It's on the user's device, but the agent is on another one, where this path means nothing. So
+    /// the app has to bring the file there before it sends the prompt, see
+    /// `Editor::set_is_elsewhere`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_here: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Another session with an agent.
@@ -287,6 +297,12 @@ mod tests {
                     Part::File(File {
                         path: "src/main.rs".into(),
                         label: "main.rs".into(),
+                        is_here: false,
+                    }),
+                    Part::File(File {
+                        path: "/a/b.txt".into(),
+                        label: "b.txt".into(),
+                        is_here: true,
                     }),
                     Part::Image(image()),
                     Part::Session(Session {
@@ -319,6 +335,7 @@ mod tests {
         let saved = serde_json::to_string(&draft).unwrap();
         let expected = concat!(
             r#"{"prompt":[{"text":"See "},{"file":{"path":"src/main.rs","label":"main.rs"}},"#,
+            r#"{"file":{"path":"/a/b.txt","label":"b.txt","is_here":true}},"#,
             r#"{"image":{"blob":"ab12","media_type":"image/png","width":640,"height":480,"name":"shot.png"}},"#,
             r#"{"session":{"id":"7","title":"Fix it"}},{"pasted":"log"}],"#,
             r#""selection":{"anchor":0,"head":4},"#,

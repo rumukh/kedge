@@ -623,6 +623,8 @@ pub async fn wait(
 ) -> Result<End> {
     let prompted = turn;
     let mut followed = turn.map(str::to_owned);
+    // Since when nothing goes on. That's only certain if the host has just said so. What we know
+    // may be from one that has died in the middle of a sentence, and the next one needs a while.
     let mut calm_since: Option<Instant> = None;
     loop {
         link.load_question(talk);
@@ -657,15 +659,21 @@ pub async fn wait(
         let news = if goes_on {
             calm_since = None;
             Some(link.next().await?)
-        } else {
-            let calm = calm_since.get_or_insert_with(Instant::now).elapsed();
-            let rest = MOMENT.checked_sub(calm);
+        } else if let Some(since) = calm_since {
+            let rest = MOMENT.checked_sub(since.elapsed());
             match rest.map(|rest| timeout(rest, link.next())) {
                 Some(next) => next.await.ok().transpose()?,
                 None => None,
             }
+        } else {
+            link.look_again(talk).await?;
+            calm_since = Some(Instant::now());
+            continue;
         };
         if let Some(event) = news {
+            if matches!(event, Some(Event::Lost { .. })) {
+                calm_since = None;
+            }
             let note = match event {
                 Some(Event::Unavailable { channel, problem }) if channel == talk.chat => {
                     Some(format!("! {problem}"))
