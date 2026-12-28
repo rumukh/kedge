@@ -794,8 +794,9 @@ impl Supervisor {
             Action::Trust(instance) => self.tell(instance, ToHost::Trusted),
             Action::Check(version) => {
                 let (versions, post) = (self.versions.clone(), self.post.clone());
+                let current = self.machine.state().current.clone();
                 tokio::spawn(async move {
-                    let result = check::version(&versions, &version).await;
+                    let result = check::version(&versions, &version, current.as_ref()).await;
                     let _ = post.send(Event::Input(Input::Checked(version, result)));
                 });
             }

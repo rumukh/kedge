@@ -9,13 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{AppContext as _, AsyncApp, QuitMode, Task, Window, WindowBounds};
-use kedge_link::{
-    extension::HOST,
-    versions::{WINDOW_WORKS, WindowWorks},
-};
+use gpui_kit::{AppContext as _, AsyncApp, Global, QuitMode, Task, Window, WindowBounds};
 use kedge_supervisor::launch::{LAUNCHED, WINDOW_IS_THERE};
-use serde_json::Value;
 use tokio::{
     runtime::Handle,
     sync::{oneshot, watch},
@@ -65,6 +60,15 @@ pub struct Changer {
     /// The version whose window doesn't work.
     pub without: Option<String>,
 }
+
+/// What this app is among all versions of Kedge on this computer.
+pub struct Here {
+    pub versioned: Versioned,
+    /// For whatever has to wait for something.
+    pub runtime: Handle,
+}
+
+impl Global for Here {}
 
 /// Waits for other starts of the app, as long as this one has the folder.
 pub struct Starts {
@@ -621,11 +625,7 @@ pub async fn tell_that_it_works(version: Option<String>, running: &Running, cx: 
         }
         if is_minimized(running, cx) || until_painted(running, cx).await {
             let link = cx.update(|cx| running.hosts.read(cx).here().link.clone());
-            let works = WindowWorks {
-                channel: HOST.into(),
-                version: version.clone(),
-            };
-            if let Err(problem) = link.request::<Value>(WINDOW_WORKS, works).await {
+            if let Err(problem) = link.window_works(&version).await {
                 tracing::warn!("can't tell the host that the window works: {problem}");
             }
         }

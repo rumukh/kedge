@@ -23,6 +23,7 @@ use kedge_editor::{Draft, Image};
 use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
+use uuid::Uuid;
 
 use crate::{host::Skill, key::SessionKey, sessions::By, settings::Settings, words};
 
@@ -53,6 +54,18 @@ pub struct State {
     pub skills: Vec<(PathBuf, Vec<Skill>)>,
     /// Where the user was in a chat, unless that was the end. The latest come last.
     pub places: Vec<(SessionKey, Uri, Position)>,
+    /// What the user has heard about versions of Kedge.
+    pub heard: Heard,
+}
+
+/// What the user has heard about versions of Kedge.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Heard {
+    /// The version that was running.
+    pub version: Option<String>,
+    /// The last change that has ended.
+    pub change: Option<Uuid>,
 }
 
 /// Where the window was, as GPUI measures it.

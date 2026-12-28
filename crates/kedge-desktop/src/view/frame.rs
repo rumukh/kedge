@@ -16,8 +16,10 @@ use kedge_link::client::Failure;
 use super::{
     change_settings, commands,
     hosts::{Changed, Hosts},
+    icon::Icon,
     list::{List, Unsent, Wanted},
     look::apply,
+    next::Here,
     notice,
     pane::{self, Pane},
     preferences::Preferences,
@@ -25,6 +27,7 @@ use super::{
     system::Painter,
 };
 use crate::{
+    change::{self, Notable},
     host::{self, News},
     key::{HostId, SessionKey},
     link::Link,
@@ -78,6 +81,8 @@ pub struct Frame {
     renaming: Option<session::Renaming>,
     /// Why nothing gets to the disk.
     not_saved: Option<String>,
+    /// It's taking the place of another window, and nobody sees it yet.
+    is_coming: bool,
     /// The window of the next version is just taking the place of this one.
     is_leaving: bool,
     /// What Windows calls this window.
@@ -136,6 +141,7 @@ impl Frame {
             picker: None,
             renaming: None,
             not_saved: None,
+            is_coming: false,
             is_leaving: false,
             title: "Kedge".into(),
             overlay: None,
@@ -172,7 +178,11 @@ impl Frame {
     }
 
     fn watch_the_disk(cx: &mut Context<Self>) {
-        let mut problem = cx.global::<Store>().problem();
+        // Pictures have none.
+        let Some(store) = cx.try_global::<Store>() else {
+            return;
+        };
+        let mut problem = store.problem();
         cx.spawn(async move |this, cx| {
             while problem.changed().await.is_ok() {
                 let now = problem.borrow_and_update().clone();
@@ -224,7 +234,13 @@ impl Frame {
                 self.look_again_later(cx);
                 cx.notify();
             }
-            News::About => cx.notify(),
+            News::About => {
+                self.tell_versions(window, cx);
+                if self.hosts.read(cx).here().waiting.is_some() {
+                    self.look_again_later(cx);
+                }
+                cx.notify();
+            }
             News::List => {
                 self.mark_seen(window, cx);
                 self.start_first(window, cx);
@@ -556,6 +572,7 @@ impl Frame {
     /// Shows everything as it was before, but not yet what the user was writing. This can happen
     /// again when there's something newer.
     pub fn prepare(&mut self, loaded: &Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_coming = true;
         self.take_state(loaded.state.clone(), cx);
         if let Some((key, chat)) = loaded.shown() {
             let place = self.state.place_in(&key, &chat);
@@ -602,6 +619,8 @@ impl Frame {
             }
         }
         self.tell_unsent(cx);
+        self.is_coming = false;
+        self.tell_versions(window, cx);
     }
 
     fn save_soon(&mut self, cx: &mut Context<Self>) {
@@ -696,6 +715,36 @@ impl Frame {
         Late {
             drafts: panes.filter_map(|pane| pane.read(cx).saved(cx)).collect(),
             shown: shown.map(|pane| (pane.key.clone(), pane.chat.clone())),
+        }
+    }
+
+    /// A new version is there, or it hasn't worked.
+    fn tell_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_coming || self.is_leaving {
+            return;
+        }
+        let hosts = self.hosts.clone();
+        let Some(about) = &hosts.read(cx).here().about else {
+            return;
+        };
+        let own = cx.try_global::<Here>();
+        let own = own.map(|here| here.versioned.own.name.clone());
+        let before = self.state.heard.clone();
+        let news = change::news(about, own.as_deref(), &mut self.state.heard);
+        if self.state.heard != before {
+            self.save_soon(cx);
+        }
+        for notable in news {
+            let notification = match notable {
+                Notable::New(about) => Notification::new()
+                    .icon(Icon::Anchor.in_button())
+                    .title("Kedge has changed")
+                    .message(about),
+                Notable::Failed(problem) => Notification::error(problem)
+                    .title("The other version doesn't work")
+                    .autohide(false),
+            };
+            window.push_notification(notification, cx);
         }
     }
 

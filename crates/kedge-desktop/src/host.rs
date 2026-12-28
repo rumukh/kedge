@@ -36,6 +36,8 @@ pub struct Host {
     /// Since when it's like that.
     pub since: Instant,
     pub about: Option<HostState>,
+    /// Since when it has been waiting for its agents, to change to another version of Kedge.
+    pub waiting: Option<Instant>,
     pub models: Vec<SessionModelInfo>,
     pub sessions: Sessions,
     /// The states of sessions that somebody looks at.
@@ -77,6 +79,7 @@ impl Host {
             connection: Connection::Starting,
             since: Instant::now(),
             about: None,
+            waiting: None,
             models: Vec::new(),
             open: HashMap::new(),
             chats: HashMap::new(),
@@ -100,6 +103,12 @@ impl Host {
                 vec![News::Models]
             }
             Update::About(about) => {
+                let change = about.change.as_ref();
+                let is_waiting = change.is_some_and(|change| change.waiting.is_some());
+                self.waiting = match self.waiting {
+                    None => is_waiting.then(Instant::now),
+                    since => since.filter(|_| is_waiting),
+                };
                 self.about = Some(*about);
                 vec![News::About]
             }

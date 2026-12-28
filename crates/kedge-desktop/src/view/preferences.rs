@@ -4,21 +4,24 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::{
         ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonGroup, ButtonVariants as _},
+        notification::Notification,
     },
     div,
 };
 use kedge_link::{client::Failure, extension::SignIn};
+use kedge_supervisor::by_hand::{self, Listed};
 
 use super::{
     change_settings,
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
+    next::Here,
 };
 use crate::{
     host::News,
@@ -29,6 +32,8 @@ use crate::{
 pub struct Preferences {
     hosts: Entity<Hosts>,
     home: Option<PathBuf>,
+    /// The versions on this computer: the one that counts, and the ones before it.
+    versions: Vec<Listed>,
     /// Something that the user wanted here didn't work.
     problem: Option<SharedString>,
     _subscriptions: [Subscription; 2],
@@ -36,23 +41,46 @@ pub struct Preferences {
 
 impl Preferences {
     pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
-        let page = cx.new(|cx| Self {
-            hosts: hosts.clone(),
-            home: std::env::home_dir(),
-            problem: None,
-            _subscriptions: [
-                cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
-                    if matches!(changed.news, News::About | News::Connection) {
-                        cx.notify();
-                    }
-                }),
-                cx.observe_global::<Settings>(|_, cx| cx.notify()),
-            ],
+        let page = cx.new(|cx| {
+            Self::list_versions(cx);
+            Self {
+                hosts: hosts.clone(),
+                home: std::env::home_dir(),
+                versions: Vec::new(),
+                problem: None,
+                _subscriptions: [
+                    cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
+                        if matches!(changed.news, News::About | News::Connection) {
+                            Self::list_versions(cx);
+                            cx.notify();
+                        }
+                    }),
+                    cx.observe_global::<Settings>(|_, cx| cx.notify()),
+                ],
+            }
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let width = cx.space(44.0);
             dialog.title("Settings").width(width).child(page.clone())
         });
+    }
+
+    fn list_versions(cx: &mut Context<Self>) {
+        let Some(here) = cx.try_global::<Here>() else {
+            return;
+        };
+        let place = here.versioned.place.clone();
+        let list = cx.background_spawn(async move { by_hand::list(&place) });
+        cx.spawn(async move |this, cx| match list.await {
+            Ok((_, versions)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.versions = versions;
+                    cx.notify();
+                });
+            }
+            Err(error) => tracing::warn!("can't list the versions: {error}"),
+        })
+        .detach();
     }
 
     fn try_to<F>(&mut self, work: F, cx: &mut Context<Self>)
@@ -123,6 +151,67 @@ fn row(
 }
 
 impl Preferences {
+    /// What Kedge is at the moment, in words.
+    fn about_version(&self, cx: &App) -> String {
+        let about = self.hosts.read(cx).here().about.as_ref();
+        let Some(running) = about.and_then(|about| about.running.as_ref()) else {
+            return format!("Version {}.", env!("CARGO_PKG_VERSION"));
+        };
+        let mut words = vec![format!("Version {}.", running.name)];
+        words.extend(running.about.as_deref().map(words::sentence));
+        let current = self.versions.iter().find(|it| it.is_current);
+        let current = current.map(|current| &current.about);
+        words.extend(current.and_then(|about| {
+            let origin = by_hand::origin(about)?;
+            Some(match about.is_release {
+                true => format!("It's {origin}."),
+                false => format!("It was built {origin}."),
+            })
+        }));
+        let since = by_hand::time(running.since);
+        words.push(format!("Kedge is this version since {since}."));
+        if running.is_on_probation {
+            let probation =
+                "It hasn't proven itself yet. If it fails now, the last one comes back.";
+            words.push(probation.into());
+        }
+        words.join(" ")
+    }
+
+    /// With the way back to the last version, if there's one.
+    fn version(&self, cx: &mut Context<Self>) -> Div {
+        let here = cx.try_global::<Here>();
+        let place = here.map(|here| (here.versioned.place.clone(), here.runtime.clone()));
+        let before = self.versions.iter().find(|it| it.is_before);
+        let back = before.zip(place).map(|(before, (place, runtime))| {
+            let name = before.version.name.clone();
+            let about = before.about.about.as_ref();
+            let tip = match about {
+                Some(about) => format!("To {name}: {about}"),
+                None => format!("To {name}"),
+            };
+            let back = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let (place, name) = (place.clone(), name.clone());
+                let back = async move { by_hand::go_back(&place, Some(&name), false).await };
+                let back = runtime.spawn(back);
+                // The window changes as soon as nobody uses it any more.
+                window.close_dialog(cx);
+                let failed = window.spawn(cx, async move |cx| {
+                    let back = back.await.unwrap_or_else(|error| Err(error.to_string()));
+                    let Err(problem) = back else { return };
+                    let _ = cx.update(|window, cx| {
+                        window.push_notification(Notification::error(problem), cx);
+                    });
+                });
+                failed.detach();
+            };
+            let button = Button::new("go-back").label("Go back").outline().small();
+            button.tooltip(tip).on_click(back)
+        });
+        let text = self.about_version(cx);
+        row("Kedge", Some(text.into()), div().children(back), cx)
+    }
+
     fn trusted_folder(&self, index: usize, folder: &str, cx: &mut Context<Self>) -> Div {
         let path = PathBuf::from(folder);
         let shown = words::path(&path, self.home.as_deref());
@@ -234,12 +323,9 @@ impl Preferences {
 
     fn host(&self, cx: &mut Context<Self>) -> Div {
         let link = self.hosts.read(cx).here().link.clone();
-        let text = format!(
-            "Version {}. Agents work in a program of its own, so they go on without this window. If \
-             something is wrong with it, start it again: commands that are running are stopped, and \
-             the agents go on.",
-            env!("CARGO_PKG_VERSION")
-        );
+        let text = "Agents work in a program of its own, so they go on without this window. If \
+                    something is wrong with it, start it again: commands that are running are \
+                    stopped, and the agents go on.";
         let restart = Button::new("restart")
             .label("Restart the host")
             .outline()
@@ -248,7 +334,7 @@ impl Preferences {
                 let link = link.clone();
                 this.try_to(async move { link.stop_host().await }, cx);
             }));
-        row("Kedge", Some(text.into()), restart, cx)
+        row("The host", Some(text.into()), restart, cx)
     }
 }
 
@@ -301,6 +387,7 @@ impl Render for Preferences {
             .child(line())
             .child(self.account(cx))
             .child(line())
+            .child(self.version(cx))
             .child(self.host(cx))
             .children(problem)
     }

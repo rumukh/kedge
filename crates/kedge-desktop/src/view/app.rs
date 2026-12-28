@@ -28,7 +28,7 @@ use super::{
     hosts::{Changed, Hosts},
     icon::Pictures,
     look::Fonts,
-    next::{Changer, Starts, tell_that_it_works},
+    next::{Changer, Here, Starts, tell_that_it_works},
     rest, system,
 };
 use crate::{
@@ -110,6 +110,10 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     let writer = store.clone();
     let failed = Rc::new(RefCell::new(None));
     let problem = failed.clone();
+    let here = changer.as_ref().map(|changer| Here {
+        versioned: changer.versioned.clone(),
+        runtime: engine.handle(),
+    });
     application.run(move |cx| {
         system::mark_start("GPUI");
         let (loaded, fonts) = reading.join().unwrap_or_else(|_| {
@@ -119,6 +123,9 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         super::init(loaded.settings.clone(), fonts, is_test, cx);
         system::mark_start("gpui-kit");
         cx.set_global(store);
+        if let Some(here) = here {
+            cx.set_global(here);
+        }
         let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), link)));
         hosts.update(cx, |hosts, cx| hosts.follow(HostId::here(), updates, cx));
         if !is_test {

@@ -3,6 +3,7 @@
 //! Its host is tried separately, because it stays when it works.
 
 use std::{
+    path::Path,
     process::{ExitCode, Stdio},
     time::Duration,
 };
@@ -24,7 +25,12 @@ const LONGEST_CHECK: Duration = Duration::from_secs(60);
 /// How much of what a program says is shown to the user, in bytes.
 const LONGEST_WORDS: usize = 1000;
 
-pub async fn version(versions: &Versions, version: &Version) -> Result<(), String> {
+/// `current` is the version that counts, and it works.
+pub async fn version(
+    versions: &Versions,
+    version: &Version,
+    current: Option<&Version>,
+) -> Result<(), String> {
     let whole = {
         let (versions, version) = (versions.clone(), version.clone());
         spawn_blocking(move || versions.check(&version)).await
@@ -41,30 +47,48 @@ pub async fn version(versions: &Versions, version: &Version) -> Result<(), Strin
         if !path.is_file() {
             continue;
         }
-        let mut command = Command::new(&path);
-        command
-            .arg(argument)
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
+        let Err(problem) = try_to_start(&path, argument).await else {
+            continue;
+        };
+        let current = current.map(|current| versions.program(current, program));
+        if let Some(current) = current.filter(|it| program == program::DESKTOP && it.is_file())
+            && try_to_start(&current, argument).await.is_err()
         {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            // Nobody can open a window here at the moment, so that says nothing about the version.
+            tracing::warn!("the window can't be tried: {problem}");
+            continue;
         }
-        let output = timeout(LONGEST_CHECK, command.output()).await;
-        let output = output.map_err(|_| format!("`{program} {argument}` takes too long."))?;
-        let output = output.map_err(|error| format!("`{program}` doesn't start: {error}."))?;
-        if !output.status.success() {
-            let words = [output.stderr, output.stdout].concat();
-            let words = String::from_utf8_lossy(&words[..words.len().min(LONGEST_WORDS)]);
-            let status = output.status;
-            return Err(format!(
-                "`{program} {argument}` ended with {status}. {}",
-                words.trim()
-            ));
-        }
+        return Err(problem);
     }
     Ok(())
+}
+
+/// The error is for the user.
+async fn try_to_start(path: &Path, argument: &str) -> Result<(), String> {
+    let program = path.file_stem().unwrap_or_default().display();
+    let mut command = Command::new(path);
+    command
+        .arg(argument)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = timeout(LONGEST_CHECK, command.output()).await;
+    let output = output.map_err(|_| format!("`{program} {argument}` takes too long."))?;
+    let output = output.map_err(|error| format!("`{program}` doesn't start: {error}."))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let words = [output.stderr, output.stdout].concat();
+    let words = String::from_utf8_lossy(&words[..words.len().min(LONGEST_WORDS)]);
+    let status = output.status;
+    Err(format!(
+        "`{program} {argument}` ended with {status}. {}",
+        words.trim()
+    ))
 }
 
 /// For [`CHECK`]: tries what a supervisor needs from the system.

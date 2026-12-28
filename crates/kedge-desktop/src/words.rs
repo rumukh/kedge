@@ -122,6 +122,15 @@ pub fn first_line(text: &str, most: usize) -> String {
     }
 }
 
+/// Ends it like a sentence, if it doesn't already.
+pub fn sentence(text: &str) -> String {
+    let text = text.trim_end();
+    match text.ends_with(['.', '!', '?', '…']) {
+        true => text.to_owned(),
+        false => format!("{text}."),
+    }
+}
+
 /// What the system says about a problem, as a sentence and without its number.
 pub fn problem(error: &io::Error) -> String {
     let text = error.to_string();

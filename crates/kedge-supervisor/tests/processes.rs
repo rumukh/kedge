@@ -78,7 +78,10 @@ impl Rig {
             program::HOST,
             program::SUPERVISOR,
         ] {
-            fs::hard_link(actor, program::path(&folder, program)).unwrap();
+            let path = program::path(&folder, program);
+            if !path.exists() {
+                fs::hard_link(actor, path).unwrap();
+            }
             let name = program::file_name(program);
             manifest.files.insert(name, hash(actor).to_owned());
         }
@@ -359,6 +362,18 @@ fn a_bad_version_never_gets_far() {
         assert_eq!(is_same, is_early, "{flavour}");
     }
     assert_eq!(rig.status().unwrap().0.before, []);
+}
+
+/// A server has no screen, for example. Then no version can show a window.
+#[test]
+fn a_window_only_has_to_work_where_there_can_be_one() {
+    let rig = Rig::new();
+    rig.version("first", "no window");
+    let _supervisor = rig.start();
+    rig.settle(&rig.first);
+    let version = rig.version("second", "no window");
+    assert_eq!(rig.outcome(rig.want(&version)).problem, None);
+    rig.settle(&version);
 }
 
 #[test]

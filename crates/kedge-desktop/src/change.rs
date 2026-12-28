@@ -19,6 +19,7 @@ use std::{
 };
 
 use kedge_link::{
+    extension::HostState,
     pipe::{self, Lines, Listener, Stream},
     place::Place,
 };
@@ -38,7 +39,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::store::Late;
+use crate::store::{Heard, Late};
 
 /// Tells an app that it takes over from another one, which listens at the pipe with the name after
 /// this.
@@ -148,6 +149,59 @@ impl Versioned {
         }
         tracing::error!("no supervisor wants to hear that the window doesn't work");
     }
+}
+
+/// What the user should know about versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notable {
+    /// Kedge is another version than before. This is what's new, if anybody has said that.
+    New(String),
+    /// It's still the version that it was, or it is again, for this reason.
+    Failed(String),
+}
+
+/// What's new since the user has heard of something for the last time. Remembers that they hear it
+/// now. `own` is the version of the app: if the host has another one, a window of that one comes in
+/// a moment and says it.
+pub fn news(host: &HostState, own: Option<&str>, heard: &mut Heard) -> Vec<Notable> {
+    let mut news = Vec::new();
+    let known = heard.clone();
+    if let Some(running) = &host.running {
+        if own.is_some_and(|own| *own != running.name) {
+            return news;
+        }
+        heard.version = Some(running.name.clone());
+    }
+    // Whoever hasn't had a window yet doesn't have to know what was before.
+    let is_first = known.version.is_none();
+    let mut is_back = false;
+    if let Some(last) = &host.last_change {
+        heard.change = Some(last.id);
+        if let Some(problem) = &last.problem
+            && known.change != Some(last.id)
+            && !is_first
+        {
+            is_back = true;
+            let (from, to) = (&last.from, &last.to);
+            news.push(Notable::Failed(match last.was_fine {
+                true => {
+                    format!("The version {to} had trouble, so Kedge is {from} again. {problem}")
+                }
+                false => format!("Kedge is still the version {from}, and not {to}. {problem}"),
+            }));
+        }
+    }
+    if let Some(running) = &host.running
+        && known.version.as_ref() != Some(&running.name)
+        && !is_first
+        && !is_back
+    {
+        let about = running.about.clone();
+        news.push(Notable::New(about.unwrap_or_else(|| {
+            format!("It's the version {} now.", running.name)
+        })));
+    }
+    news
 }
 
 /// The connection between the two. Each message is a line.
@@ -410,7 +464,43 @@ impl Last {
 mod tests {
     use std::fs;
 
+    use serde_json::{Value, json};
+
     use super::*;
+
+    #[test]
+    fn the_user_hears_about_each_version_once() {
+        let mut heard = Heard::default();
+        let mut hear = |running: &str, about: Option<&str>, last: Value| {
+            let host = json!({
+                "instance": Uuid::nil(), "version": "1", "process": 1, "trustedFolders": [],
+                "signIn": { "state": "unknown" },
+                "running": { "name": running, "about": about },
+                "lastChange": last,
+            });
+            let host = serde_json::from_value(host).unwrap();
+            // The window of the last version leaves it to the next one.
+            let before = heard.clone();
+            assert_eq!(news(&host, Some("last"), &mut heard), []);
+            assert_eq!(heard, before);
+            news(&host, Some(running), &mut heard)
+        };
+        let end = |id: u128, to: &str, problem: Option<&str>| {
+            let id = Uuid::from_u128(id);
+            json!({ "id": id, "from": "a", "to": to, "problem": problem, "at": 0 })
+        };
+        // It's the first window.
+        assert_eq!(hear("a", None, end(1, "x", Some("It crashed."))), []);
+        let new = [Notable::New("A clock".into())];
+        assert_eq!(hear("b", Some("A clock"), json!(null)), new);
+        assert_eq!(hear("b", Some("A clock"), end(2, "b", None)), []);
+        let back = end(3, "c", Some("It crashed."));
+        let failed = "Kedge is still the version a, and not c. It crashed.".to_owned();
+        assert_eq!(hear("a", None, back.clone()), [Notable::Failed(failed)]);
+        assert_eq!(hear("a", None, back), []);
+        let new = [Notable::New("It's the version d now.".into())];
+        assert_eq!(hear("d", None, end(4, "d", None)), new);
+    }
 
     #[tokio::test]
     async fn the_two_apps_understand_each_other() {

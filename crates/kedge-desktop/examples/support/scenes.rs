@@ -9,13 +9,21 @@ use gpui_kit::{
 };
 use image::RgbaImage;
 use kedge_desktop::{
+    change::Versioned,
     host::Host,
     key::{HostId, SessionKey},
     link::{Connection, Link, Update},
     settings::{Appearance, Settings},
-    view::{self, frame::Frame, hosts::Hosts, look::Fonts},
+    view::{self, frame::Frame, hosts::Hosts, look::Fonts, next::Here},
+};
+use kedge_link::place::Place;
+use kedge_supervisor::{
+    state::{self, StateFile, Version},
+    version::{Manifest, Versions},
 };
 use serde_json::json;
+use tempfile::TempDir;
+use tokio::runtime::Runtime;
 
 use crate::{desktop, world};
 
@@ -74,6 +82,46 @@ fn finished() -> Vec<Update> {
 fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     let key = SessionKey::new(&HostId::here(), world::SESSION);
     frame.open(key, window, cx);
+}
+
+/// Two versions for the page with the settings. The folder goes with the result.
+fn versions(runtime: &Runtime) -> (TempDir, Here) {
+    let folder = tempfile::tempdir().expect("there's a folder for temporary files");
+    let place = Place::new(folder.path()).expect("the folder has a name");
+    let versions = Versions::of(folder.path());
+    let known = [
+        (world::VERSION, world::NEWS),
+        ("20261227-1930-77ab01c", "Drafts survive a crash."),
+    ];
+    let known = known.map(|(name, about)| {
+        let version = Version::named(name);
+        let manifest = Manifest {
+            name: name.into(),
+            about: Some(about.into()),
+            source: Some(r"C:\work\kedge".into()),
+            branch: Some("main".into()),
+            commit: Some(name[name.len() - 7..].into()),
+            ..Manifest::default()
+        };
+        let folder = versions.folder(&version);
+        fs::create_dir_all(&folder).expect("the folder can be made");
+        let manifest = serde_json::to_vec(&manifest).expect("it's only text");
+        fs::write(folder.join("version.json"), manifest).expect("it can be written");
+        version
+    });
+    let [current, before] = known;
+    let state = state::State {
+        current: Some(current.clone()),
+        before: vec![before],
+        ..state::State::default()
+    };
+    let (mut file, _) = StateFile::open(&versions.state()).expect("it can be opened");
+    file.save(&state).expect("it can be written");
+    let here = Here {
+        versioned: Versioned::new(place, &versions.folder(&current)),
+        runtime: runtime.handle().clone(),
+    };
+    (folder, here)
 }
 
 const SCENES: &[Scene] = &[
@@ -201,6 +249,16 @@ const SCENES: &[Scene] = &[
         keys: &["ctrl-,"],
     },
     Scene {
+        name: "version",
+        updates: || {
+            let waits = world::about_with(world::signed_in(), world::waiting());
+            with(finished(), [waits])
+        },
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
         name: "imported",
         updates: || {
             let import = json!({ "from": "copilot", "client": "desktop" });
@@ -254,8 +312,11 @@ pub fn draw(folder: PathBuf, only: Option<String>) {
     let application = gpui_kit::application()
         .with_assets(view::icon::Pictures)
         .with_quit_mode(QuitMode::Explicit);
+    let runtime = Runtime::new().expect("there can be threads");
+    let (_versions, here) = versions(&runtime);
     application.run(move |cx| {
         view::init(Settings::default(), Fonts::find(), true, cx);
+        cx.set_global(here);
         cx.spawn(async move |cx| {
             for (appearance, suffix) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {
                 for scene in SCENES {

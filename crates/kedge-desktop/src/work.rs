@@ -20,10 +20,12 @@ use kedge_link::{
     client::Failure,
     extension::{self, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder, UseModel},
     files,
+    versions::{DECIDE_CHANGE, DecideChange, Decision, WINDOW_WORKS, WindowWorks},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
+use uuid::Uuid;
 
 use crate::link::Link;
 
@@ -276,6 +278,25 @@ impl Link {
     /// Agents go on when a host starts again.
     pub async fn stop_host(&self) -> Done {
         self.ask_host(extension::STOP_HOST).await
+    }
+
+    /// Says how it should go on with another version of Kedge that waits.
+    pub async fn decide_change(&self, id: Uuid, decision: Decision) -> Done {
+        let params = DecideChange {
+            channel: HOST.into(),
+            id,
+            decision,
+        };
+        self.request::<Value>(DECIDE_CHANGE, params).await.map(drop)
+    }
+
+    /// The window of this version shows a chat.
+    pub async fn window_works(&self, version: &str) -> Done {
+        let params = WindowWorks {
+            channel: HOST.into(),
+            version: version.to_owned(),
+        };
+        self.request::<Value>(WINDOW_WORKS, params).await.map(drop)
     }
 
     async fn ask_host(&self, method: &str) -> Done {
