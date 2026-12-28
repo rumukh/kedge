@@ -212,7 +212,7 @@ async fn nothing_else_is_tried_again() {
     let named = |code: &str| format!(r#"{{"error":{{"code":"{code}"}}}}"#);
     for (status, code, kind) in [
         (400, "model_not_supported", ModelErrorKind::Rejected),
-        (403, "cyber_policy", ModelErrorKind::Rejected),
+        (403, "cyber_policy", ModelErrorKind::NotAllowed),
         (413, "", ModelErrorKind::InputTooLong),
         (429, "", ModelErrorKind::RateLimited),
         (500, "", ModelErrorKind::Unavailable),

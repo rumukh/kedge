@@ -353,6 +353,28 @@ try {
     $traces = @(Compare-Object $before $after | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
     $traces | ForEach-Object { Say "trace: $_" }
     Assert ($traces.Count -eq 0) 'nothing of it is left'
+
+    Say '== Somebody has only tried it so far, in a folder of their own, and takes everything along'
+    $try = "$env:USERPROFILE\Kedge-try"
+    $data = "$try\data"
+    New-Item -ItemType Directory $try | Out-Null
+    tar -xzf "$Folder\first\kedge-windows-x86_64.tar.gz" -C $try
+    Use-Copilot
+    $env:KEDGE_FOLDER = $data
+    $env:KEDGE_PIPE = '\\.\pipe\kedge-try'
+    foreach ($command in @('import'), @('rename', $session, 'From the try'), @('trust', $env:USERPROFILE), @('stop-host')) {
+        & "$try\kedge-windows-x86_64\kedge.exe" @command 2>&1 | Out-String | Write-Host
+        Assert ($LASTEXITCODE -eq 0) "kedge $($command[0]) works there"
+    }
+    Remove-Item Env:KEDGE_FOLDER, Env:KEDGE_PIPE
+    Assert (-not (Test-Path $kedgeFolder)) 'there is nothing where Kedge usually is'
+    robocopy $data $kedgeFolder /E /XD "$data\logs" "$data\versions" "$data\bin" /XF "$data\lock" /NFL /NDL /NP | Out-String | Write-Host
+    Assert ($LASTEXITCODE -lt 8) 'the data is copied'
+    Assert ((Invoke-Setup (Setup 'first')) -eq 0) 'it installs'
+    Assert ((Invoke-Kedge @('list', '--json')) -match 'From the try') 'the session is there, with its new name'
+    Assert ((Invoke-Kedge @('show', $session)) -match 'Hello!') 'and with everything in it'
+    Assert ((Invoke-Kedge @('versions')) -notmatch 'Kedge-try') 'the programs from the try are out of it'
+    Assert ((Invoke-Setup "$setupFolder\unins000.exe" @('/WITHDATA')) -eq 0) "it's removed"
     Say 'All is well.'
 } catch {
     Say "FAILED: $_"
