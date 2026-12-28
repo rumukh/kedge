@@ -146,7 +146,7 @@ impl Previews {
 impl Editor {
     /// For a file on the user's device. Images become images, everything else stays a file.
     pub(super) fn chip_for(&mut self, mut file: File, cx: &mut Context<Self>) -> Chip {
-        file.is_here = self.is_elsewhere;
+        file.is_here = self.device.is_elsewhere;
         let ending = file.path.rsplit('.').next().unwrap_or_default();
         let is_image = [
             "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "tif", "tiff",

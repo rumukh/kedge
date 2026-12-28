@@ -142,15 +142,27 @@ impl Chip {
         }
     }
 
-    /// The same for another file.
-    fn with_file(&self, file: File) -> Self {
-        match self {
+    /// The same for another file, if it stands for one. `None` if `change` gives none.
+    pub fn with_file(&self, change: impl FnOnce(&File) -> Option<File>) -> Option<Self> {
+        let Some(file) = self.as_file() else {
+            return Some(self.clone());
+        };
+        let file = change(file)?;
+        Some(match self {
             Self::Image(picture) => Self::Image(Arc::new(Picture {
                 file: Some(file),
                 image: picture.image.clone(),
             })),
             _ => Self::File(Arc::new(file)),
-        }
+        })
+    }
+
+    /// A chip that looks the same, but only stands for the text.
+    pub fn as_pasted(&self) -> Self {
+        Self::Pasted(Arc::new(Pasted {
+            text: self.as_text().into(),
+            label: self.label().into(),
+        }))
     }
 
     /// What the chip says.
@@ -164,7 +176,7 @@ impl Chip {
     }
 
     /// What other programs get when it's copied.
-    fn as_text(&self) -> &str {
+    pub fn as_text(&self) -> &str {
         match self {
             Self::Image(picture) => match picture.file() {
                 Some(file) => &file.path,
@@ -317,8 +329,8 @@ impl Fragment {
         true
     }
 
-    /// The same with other files. Where `change` gives none, the path becomes a text.
-    pub fn with_files(&self, change: impl Fn(&File) -> Option<File>) -> Self {
+    /// The same with other chips. Where `change` gives none, only the text of the chip is left.
+    pub fn with_chips(&self, change: impl Fn(&Chip) -> Option<Chip>) -> Self {
         let mut changed = Self::default();
         let mut chips = self.chips.iter();
         for piece in self.text.split_inclusive(CHIP) {
@@ -326,16 +338,19 @@ impl Fragment {
             if piece.ends_with(CHIP)
                 && let Some(chip) = chips.next()
             {
-                changed.push(match chip.as_file() {
-                    None => Self::from_chip(chip.clone()),
-                    Some(file) => match change(file) {
-                        Some(file) => Self::from_chip(chip.with_file(file)),
-                        None => Self::from_text(&file.path),
-                    },
+                changed.push(match change(chip) {
+                    Some(chip) => Self::from_chip(chip),
+                    None => Self::from_text(chip.as_text()),
                 });
             }
         }
         changed
+    }
+
+    pub fn change_chips(&mut self, change: impl Fn(&Chip) -> Chip) {
+        for chip in &mut self.chips {
+            *chip = change(chip);
+        }
     }
 
     pub fn push(&mut self, mut more: Self) {
