@@ -114,7 +114,9 @@ impl Frame {
         };
         let folder = store.folder().to_owned();
         let ends = folder.clone();
-        cx.on_app_quit(move |_, _| {
+        // Not of this frame: it's gone by then.
+        let app: &App = cx;
+        app.on_app_quit(move |_| {
             store::started_well(&ends);
             async {}
         })
