@@ -57,6 +57,12 @@ impl HostId {
     }
 }
 
+impl Default for HostId {
+    fn default() -> Self {
+        Self::here()
+    }
+}
+
 /// A session belongs to a host, and two hosts could use the same name for one.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SessionKey {

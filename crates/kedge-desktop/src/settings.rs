@@ -6,6 +6,8 @@
 use kedge_link::extensions::Theme;
 use serde::{Deserialize, Serialize};
 
+use crate::key::HostId;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -27,11 +29,22 @@ pub struct Settings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChosenTheme {
+    /// Where its extension is.
+    #[serde(skip_serializing_if = "HostId::is_here")]
+    pub host: HostId,
     pub extension: String,
     pub theme: Theme,
     /// The extension is switched off at the moment.
     #[serde(skip_serializing_if = "is_false")]
     pub is_off: bool,
+}
+
+impl ChosenTheme {
+    /// It stays the same in other versions of its extension.
+    pub fn name(&self) -> (&HostId, &str, &str, bool) {
+        let Theme { name, dark, .. } = &self.theme;
+        (&self.host, &self.extension, name, *dark)
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -46,6 +59,12 @@ impl Settings {
             &self.light_theme
         };
         theme.as_ref()
+    }
+
+    /// Whether this theme is on where it can be.
+    pub fn has_theme(&self, theme: &ChosenTheme) -> bool {
+        let chosen = self.theme(theme.theme.dark);
+        chosen.is_some_and(|chosen| chosen.name() == theme.name())
     }
 
     pub fn theme_mut(&mut self, is_dark: bool) -> &mut Option<ChosenTheme> {

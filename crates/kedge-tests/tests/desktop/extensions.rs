@@ -148,6 +148,7 @@ pub fn each_device_has_its_own() {
         let line = pair::only_way_to(&server, json!({})).await;
         server.file("kitchen.ts", KITCHEN);
         server.file("counter.ts", COUNTER);
+        server.file("colours.ts", COLOURS);
         server.start_host();
         let mut owner = server.client().await;
         let trust = json!({ "channel": HOST, "folder": server.project(), "trusted": true });
@@ -486,6 +487,24 @@ async fn there(app: &mut Driver) {
     app.press("ctrl-shift-e");
     app.until_dialog(true).await;
     assert!(app.is_there("about-counter") && !app.is_there("about-kitchen"));
+    app.press("escape");
+    app.until_dialog(false).await;
+
+    // Whoever asks for other colours wants them here, wherever the agent is.
+    find(app, "server", "Made there").await;
+    app.until_editor().await;
+    app.press("ctrl-a");
+    let script = [publish("colours.ts"), show_ink(), say("Like this?")];
+    app.write(&prompt("Make the window dark blue", &script));
+    app.press("enter");
+    until_background(app, INK).await;
+    app.until_turns(4).await;
+    find(app, "Count", "Count").await;
+    app.press("ctrl-,");
+    app.until_dialog(true).await;
+    app.picture("6-colours");
+    app.click(("dark-theme", 0_usize));
+    until_background(app, DARK).await;
 }
 
 async fn until_note(app: &mut Driver) {
@@ -788,6 +807,12 @@ async fn commands_again(app: &mut Driver) {
         .await;
 }
 
+/// The agent switches to one of the themes in `colours.ts`.
+fn show_ink() -> Step {
+    let ink = json!({ "extension": "colours", "theme": "ink" }).to_string();
+    call("ext", json!({ "tool": "kedge.show", "arguments": ink }))
+}
+
 fn background(app: &mut Driver) -> String {
     let color = app.window(|_, cx| cx.theme().background.to_rgb());
     let byte = |part: f32| (part * 255.0).round() as u8;
@@ -824,9 +849,11 @@ const DARK: &str = "#1c1e21";
 async fn themes(app: &mut Driver) {
     start(app).await;
     assert_eq!(background(app), OWN);
-    let show = json!({ "extension": "colours", "theme": "ink" }).to_string();
-    let show = call("ext", json!({ "tool": "kedge.show", "arguments": show }));
-    let script = [publish("colours.ts"), show, say("How do you like it?")];
+    let script = [
+        publish("colours.ts"),
+        show_ink(),
+        say("How do you like it?"),
+    ];
     app.write(&prompt("Make the window dark blue", &script));
     app.press("enter");
     until_background(app, INK).await;

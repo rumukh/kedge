@@ -3,7 +3,7 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
-    App, Context, SharedString, Window,
+    App, Context, Entity, SharedString, Window,
     component::{ActiveTheme as _, WindowExt as _, button::Button, notification::Notification},
 };
 use kedge_link::extensions::{ListedStatus, Suggested, Theme, quoted};
@@ -12,6 +12,7 @@ use kedge_transcript::safe;
 
 use super::Frame;
 use crate::{
+    key::HostId,
     settings::{Appearance, ChosenTheme, Settings},
     view::change_settings,
 };
@@ -22,19 +23,30 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// There's only one note about colours at a time.
 struct Note;
 
-/// Shows a theme, also if the window was light before and this one is dark.
-fn choose(settings: &mut Settings, extension: &str, theme: &Theme, is_dark: bool) {
-    *settings.theme_mut(theme.dark) = Some(ChosenTheme {
-        extension: extension.to_owned(),
-        theme: theme.clone(),
-        is_off: false,
+/// All themes that the user can choose.
+pub fn offered(known: &[(HostId, Entity<Extensions>)], cx: &App) -> Vec<ChosenTheme> {
+    let themes = known.iter().flat_map(|(host, known)| {
+        let themes = known.read(cx).themes();
+        themes.map(move |(extension, theme)| ChosenTheme {
+            host: host.clone(),
+            extension: extension.to_owned(),
+            theme: theme.clone(),
+            is_off: false,
+        })
     });
-    if theme.dark != is_dark {
-        settings.appearance = match theme.dark {
+    themes.collect()
+}
+
+/// Shows a theme, also if the window was light before and this one is dark.
+fn choose(settings: &mut Settings, theme: ChosenTheme, is_dark: bool) {
+    let is_for_dark = theme.theme.dark;
+    if is_for_dark != is_dark {
+        settings.appearance = match is_for_dark {
             true => Appearance::Dark,
             false => Appearance::Light,
         };
     }
+    *settings.theme_mut(is_for_dark) = Some(theme);
 }
 
 /// Undoes what [`choose`] has done. `before` and `after` are the settings from back then. Whatever
@@ -43,25 +55,24 @@ fn take_back(settings: &mut Settings, before: &Settings, after: &Settings) {
     if settings.appearance == after.appearance {
         settings.appearance = before.appearance;
     }
-    let name = |settings: &Settings, is_dark: bool| {
-        let chosen = settings.theme(is_dark)?;
-        Some((chosen.extension.clone(), chosen.theme.name.clone()))
-    };
     for is_dark in [false, true] {
-        if name(settings, is_dark) == name(after, is_dark)
-            && name(before, is_dark) != name(after, is_dark)
-        {
+        let all = [&*settings, before, after];
+        let [now, old, new] = all.map(|it| it.theme(is_dark).map(ChosenTheme::name));
+        if now == new && old != new {
             let theme = before.theme(is_dark).cloned();
             *settings.theme_mut(is_dark) = theme;
         }
     }
 }
 
-/// A theme changes with its extension, and it's off as long as that is.
-fn follow(settings: &mut Settings, extensions: &Extensions) {
+/// A theme changes with its extension, and it's off as long as that is. These are the ones of a
+/// `host`.
+fn follow(settings: &mut Settings, host: &HostId, extensions: &Extensions) {
     for is_dark in [false, true] {
         let slot = settings.theme_mut(is_dark);
-        let Some(chosen) = slot else { continue };
+        let Some(chosen) = slot.as_mut().filter(|chosen| chosen.host == *host) else {
+            continue;
+        };
         let Some(extension) = extensions.get(&chosen.extension) else {
             // It was removed. But maybe there's no list yet, or it can't be read right now.
             if extensions.is_known() {
@@ -80,59 +91,53 @@ fn follow(settings: &mut Settings, extensions: &Extensions) {
     }
 }
 
-impl Settings {
-    /// Whether this theme is on where it can be.
-    pub fn has_theme(&self, extension: &str, theme: &Theme) -> bool {
-        let chosen = self.theme(theme.dark);
-        chosen.is_some_and(|it| it.extension == extension && it.theme.name == theme.name)
-    }
-}
-
 impl Frame {
     pub(super) fn follow_themes(&self, cx: &mut Context<Self>) {
         let mut settings = cx.global::<Settings>().clone();
-        follow(&mut settings, self.own_extensions().read(cx));
+        for (host, known) in self.known_extensions() {
+            follow(&mut settings, host, known.read(cx));
+        }
         change_settings(cx, |old| *old = settings);
     }
 
     /// `None` stands for Kedge's own colours.
-    pub(super) fn choose_theme(&self, theme: Option<(&str, &str)>, cx: &mut Context<Self>) {
+    pub(super) fn choose_theme(&self, theme: Option<ChosenTheme>, cx: &mut Context<Self>) {
         let is_dark = cx.theme().mode.is_dark();
-        let Some((extension, name)) = theme else {
-            return change_settings(cx, |settings| *settings.theme_mut(is_dark) = None);
-        };
-        let known = self.own_extensions().read(cx);
-        if let Some(theme) = known.theme(extension, name).cloned() {
-            change_settings(cx, |settings| choose(settings, extension, &theme, is_dark));
-        }
+        change_settings(cx, |settings| match theme {
+            Some(theme) => choose(settings, theme, is_dark),
+            None => *settings.theme_mut(is_dark) = None,
+        });
+        // It could be different by now, or gone.
+        self.follow_themes(cx);
     }
 
     /// An agent wants to show a theme. If that's the one that the user is working with, they see it
     /// at once and can take it back. Another one only offers it.
     pub(super) fn suggest_theme(
         &mut self,
+        host: &HostId,
         suggested: &Suggested,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let known = self.own_extensions().read(cx);
-        let extension = suggested.extension.clone();
-        let name = suggested.theme.as_deref().unwrap_or_default();
-        let Some(theme) = known.theme(&extension, name).cloned() else {
-            return;
-        };
+        let mut offered = offered(self.known_extensions(), cx).into_iter();
+        let theme = offered.find(|it| {
+            let is_from_there = it.host == *host && it.extension == suggested.extension;
+            is_from_there && Some(&it.theme.name) == suggested.theme.as_ref()
+        });
+        let Some(theme) = theme else { return };
         let is_dark = cx.theme().mode.is_dark();
         let before = cx.global::<Settings>().clone();
-        if before.has_theme(&extension, &theme) && theme.dark == is_dark {
+        if before.has_theme(&theme) && theme.theme.dark == is_dark {
             return;
         }
         let pane = self.pane().map(|pane| pane.read(cx));
         let is_here = pane.is_some_and(|pane| pane.key.session == suggested.session);
         if is_here {
-            change_settings(cx, |settings| choose(settings, &extension, &theme, is_dark));
+            change_settings(cx, |settings| choose(settings, theme.clone(), is_dark));
         }
         let after = cx.global::<Settings>().clone();
-        let title = quoted(&safe::line(&theme.title));
+        let title = quoted(&safe::line(&theme.theme.title));
         let text: SharedString = match is_here {
             true => format!("The agent has switched to the theme {title}.").into(),
             false => format!("An agent has made the theme {title}.").into(),
@@ -145,7 +150,7 @@ impl Frame {
                     change_settings(cx, |settings| take_back(settings, &before, &after));
                     this.follow_themes(cx);
                 }
-                false => this.choose_theme(Some((&extension, &theme.name)), cx),
+                false => this.choose_theme(Some(theme.clone()), cx),
             });
         });
         let note = Notification::new()
@@ -171,38 +176,48 @@ impl Frame {
         });
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn theme(name: &str, dark: bool) -> Theme {
-        Theme {
-            name: name.into(),
-            dark,
-            ..Theme::default()
+    fn theme(extension: &str, name: &str, dark: bool) -> ChosenTheme {
+        ChosenTheme {
+            extension: extension.into(),
+            theme: Theme {
+                name: name.into(),
+                dark,
+                ..Theme::default()
+            },
+            ..ChosenTheme::default()
         }
     }
 
     #[test]
     fn a_theme_is_on_at_once_and_leaves_the_other_kind_alone() {
         let mut settings = Settings::default();
-        choose(&mut settings, "day", &theme("paper", false), false);
+        choose(&mut settings, theme("day", "paper", false), false);
         assert_eq!(settings.appearance, Appearance::System);
-        choose(&mut settings, "night", &theme("ink", true), false);
+        choose(&mut settings, theme("night", "ink", true), false);
         assert_eq!(settings.appearance, Appearance::Dark);
-        assert!(settings.has_theme("day", &theme("paper", false)));
-        assert!(settings.has_theme("night", &theme("ink", true)));
-        assert!(!settings.has_theme("night", &theme("paper", true)));
-        assert!(!settings.has_theme("day", &theme("ink", true)));
+        assert!(settings.has_theme(&theme("day", "paper", false)));
+        assert!(settings.has_theme(&theme("night", "ink", true)));
+        assert!(!settings.has_theme(&theme("night", "paper", true)));
+        assert!(!settings.has_theme(&theme("day", "ink", true)));
+        let elsewhere = ChosenTheme {
+            host: HostId::nobody(),
+            ..theme("night", "ink", true)
+        };
+        assert!(!settings.has_theme(&elsewhere));
     }
 
     #[test]
     fn undo_only_takes_back_what_the_agent_has_changed() {
         let mut before = Settings::default();
-        choose(&mut before, "old", &theme("paper", false), false);
+        choose(&mut before, theme("old", "paper", false), false);
         let mut after = before.clone();
-        choose(&mut after, "new", &theme("sand", false), false);
-        choose(&mut after, "new", &theme("ink", true), false);
+        choose(&mut after, theme("new", "sand", false), false);
+        choose(&mut after, theme("new", "ink", true), false);
 
         let mut settings = after.clone();
         take_back(&mut settings, &before, &after);
@@ -210,11 +225,11 @@ mod tests {
 
         // In the meantime, the user has chosen other dark colours and a larger text.
         let mut settings = after.clone();
-        choose(&mut settings, "mine", &theme("night", true), true);
+        choose(&mut settings, theme("mine", "night", true), true);
         settings.text = crate::settings::TextSize::Large;
         take_back(&mut settings, &before, &after);
-        assert!(settings.has_theme("old", &theme("paper", false)));
-        assert!(settings.has_theme("mine", &theme("night", true)));
+        assert!(settings.has_theme(&theme("old", "paper", false)));
+        assert!(settings.has_theme(&theme("mine", "night", true)));
         assert_eq!(settings.text, crate::settings::TextSize::Large);
     }
 }

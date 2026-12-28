@@ -42,6 +42,7 @@ mod session;
 mod themes;
 
 pub use extensions::be_careful;
+pub use themes::offered;
 
 const NARROWEST_LIST: f32 = 200.0;
 const WIDEST_LIST: f32 = 520.0;
@@ -888,8 +889,7 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::CopyId, _, cx| this.copy_id(cx)))
             .on_action(cx.listener(|this, _: &commands::OpenSettings, window, cx| {
                 if !window.has_active_dialog(cx) {
-                    let extensions = this.own_extensions().clone();
-                    Preferences::open(&this.hosts, &extensions, window, cx);
+                    Preferences::open(&this.hosts, this.known_extensions(), window, cx);
                 }
             }))
             .on_action(

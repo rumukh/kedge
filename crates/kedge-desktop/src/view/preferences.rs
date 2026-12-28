@@ -17,6 +17,7 @@ use kedge_transcript::safe;
 use super::{
     change_settings,
     commands::ShowDevices,
+    frame::offered,
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
@@ -25,37 +26,42 @@ use crate::{
     folder::Folder,
     host::{Host, News},
     key::HostId,
-    settings::{Appearance, ChosenTheme, Settings, TextSize},
+    settings::{Appearance, Settings, TextSize},
 };
 
 pub struct Preferences {
     hosts: Entity<Hosts>,
-    extensions: Entity<Extensions>,
+    /// Those of each host. The ones of this computer come first.
+    extensions: Vec<(HostId, Entity<Extensions>)>,
     /// Something that the user wanted here didn't work.
     problem: Option<SharedString>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Preferences {
     pub fn open(
         hosts: &Entity<Hosts>,
-        extensions: &Entity<Extensions>,
+        extensions: &[(HostId, Entity<Extensions>)],
         window: &mut Window,
         cx: &mut App,
     ) {
-        let page = cx.new(|cx| Self {
-            hosts: hosts.clone(),
-            extensions: extensions.clone(),
-            problem: None,
-            _subscriptions: [
+        let page = cx.new(|cx| {
+            let mut subscriptions = vec![
                 cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
                     if matches!(changed.news, News::About | News::Connection) {
                         cx.notify();
                     }
                 }),
                 cx.observe_global::<Settings>(|_, cx| cx.notify()),
-                cx.observe(extensions, |_, _, cx| cx.notify()),
-            ],
+            ];
+            let each = extensions.iter();
+            subscriptions.extend(each.map(|(_, it)| cx.observe(it, |_, _, cx| cx.notify())));
+            Self {
+                hosts: hosts.clone(),
+                extensions: extensions.to_vec(),
+                problem: None,
+                _subscriptions: subscriptions,
+            }
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let width = cx.space(44.0);
@@ -135,21 +141,22 @@ impl Preferences {
     /// there's nothing to choose.
     fn themes(&self, is_dark: bool, cx: &mut Context<Self>) -> Option<Div> {
         let settings = cx.global::<Settings>();
-        let themes = self.extensions.read(cx).themes();
-        let themes = themes.filter(|(_, theme)| theme.dark == is_dark);
-        let themes = themes.map(|(extension, theme)| {
-            let is_on = settings.has_theme(extension, theme);
-            let chosen = ChosenTheme {
-                extension: extension.to_owned(),
-                theme: theme.clone(),
-                is_off: false,
-            };
-            (safe::line(&theme.title), is_on, Some(chosen))
-        });
-        let mut themes: Vec<_> = themes.collect();
+        let mut themes = offered(&self.extensions, cx);
+        themes.retain(|it| it.theme.dark == is_dark);
+        // Maybe nobody has asked its device for its extensions yet.
+        let current = settings.theme(is_dark).filter(|it| !it.is_off);
+        let current =
+            current.filter(|current| !themes.iter().any(|it| it.name() == current.name()));
+        themes.extend(current.cloned());
         if themes.is_empty() {
             return None;
         }
+        let themes = themes.into_iter().map(|it| {
+            let on = self.hosts.read(cx).get(&it.host).on();
+            let name = format!("{}{on}", safe::line(&it.theme.title));
+            (name, settings.has_theme(&it), Some(it))
+        });
+        let mut themes: Vec<_> = themes.collect();
         let is_own = themes.iter().all(|(_, is_on, _)| !is_on);
         themes.insert(0, ("Kedge".to_owned(), is_own, None));
         let (title, id) = match is_dark {
@@ -250,14 +257,14 @@ impl Preferences {
     }
 
     fn extensions(&self, cx: &mut Context<Self>) -> Div {
-        let extensions = self.extensions.read(cx);
-        let count = extensions.all().len();
+        let (_, extensions) = &self.extensions[0];
+        let count = extensions.read(cx).all().len();
         let text = match count {
             0 => "Agents can write some for you, for example with a panel or other colours.".into(),
             1 => "There's one.".to_owned(),
             count => format!("There are {count}."),
         };
-        let extensions = self.extensions.clone();
+        let extensions = extensions.clone();
         let show = Button::new("show-extensions")
             .label("Show them")
             .outline()

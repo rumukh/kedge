@@ -123,14 +123,10 @@ fn follow(
 ) -> Entity<Extensions> {
     let is_safe = cx.global::<Settings>().safe_mode;
     let known = cx.new(|cx| Extensions::new(Door::new(link), is_safe, cx));
-    let is_here = host.is_here();
-    cx.observe(&known, move |this, known, cx| {
+    cx.observe(&known, |this, known, cx| {
         keys::bind(&known, WINDOW, cx);
         this.be_as_safe(&known, cx);
-        // Those of another device don't change what this window looks like.
-        if is_here {
-            this.follow_themes(cx);
-        }
+        this.follow_themes(cx);
         cx.notify();
     })
     .detach();
@@ -193,11 +189,6 @@ impl Frame {
             extensions: extensions.clone(),
             has_crashed: self.extending.has_crashed,
         })
-    }
-
-    /// Those of this computer. Only these have a say in how the window looks.
-    pub(super) fn own_extensions(&self) -> &Entity<Extensions> {
-        self.extending.here()
     }
 
     /// Those of the host of the session on the screen, if the user can do something with them.
@@ -435,9 +426,7 @@ impl Frame {
         }
         let (on, place) = (from.on(), from.place().map(str::to_owned));
         match news {
-            News::Suggested(suggested) if host.is_here() => {
-                self.suggest_theme(suggested, window, cx);
-            }
+            News::Suggested(suggested) => self.suggest_theme(host, suggested, window, cx),
             News::WentBack(name) => {
                 let is_shown = self.shown_extensions(cx) == Some(known);
                 if is_shown && self.area().read(cx).is_waiting_for(name, cx) {
@@ -462,7 +451,7 @@ impl Frame {
                 let text = format!("The extension {name}{on} needs {missing}.");
                 self.note_about((known, name, place), text, "Enter it", window, cx);
             }
-            News::Suggested(_) | News::Changed | News::Panels(_) => {}
+            News::Changed | News::Panels(_) => {}
         }
     }
 

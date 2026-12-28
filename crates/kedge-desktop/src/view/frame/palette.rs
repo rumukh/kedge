@@ -8,9 +8,9 @@ use kedge_panels::{
 };
 use kedge_transcript::safe;
 
-use super::Frame;
+use super::{Frame, themes::offered};
 use crate::{
-    settings::Settings,
+    settings::{ChosenTheme, Settings},
     view::{
         choices::Choice,
         commands::{COMMANDS, HINTS, describe, describe_hint},
@@ -24,8 +24,8 @@ enum Added {
         command: String,
     },
     Panel(PanelName),
-    /// By its extension and its own name. `None` stands for Kedge's own colours.
-    Theme(Option<(String, String)>),
+    /// `None` stands for Kedge's own colours.
+    Theme(Option<ChosenTheme>),
 }
 
 impl Frame {
@@ -44,7 +44,7 @@ impl Frame {
         });
         let shown = self.shown_extensions(cx).map(|known| known.read(cx));
         let theirs = shown.map_or_else(Vec::new, |known| added(known, cx));
-        let themes = themes(self.own_extensions().read(cx), cx);
+        let themes = self.themes(cx);
         let (added, theirs): (Vec<Added>, Vec<Choice>) = theirs.into_iter().chain(themes).unzip();
         let all = commands.chain(theirs).chain(hints).collect();
         let run =
@@ -57,15 +57,40 @@ impl Frame {
                         this.run_command(extension, command, window, cx);
                     }
                     Some(Added::Panel(name)) => this.open_panel(name.clone(), window, cx),
-                    Some(Added::Theme(theme)) => {
-                        let theme = theme.as_ref();
-                        let theme = theme.map(|(extension, name)| (&**extension, &**name));
-                        this.choose_theme(theme, cx);
-                    }
+                    Some(Added::Theme(theme)) => this.choose_theme(theme.clone(), cx),
                     None => {}
                 }
             };
         self.pick("Find a command or a key", all, run, window, cx);
+    }
+
+    /// Nothing if there's no choice.
+    fn themes(&self, cx: &App) -> Vec<(Added, Choice)> {
+        let settings = cx.global::<Settings>();
+        let is_dark = cx.theme().mode.is_dark();
+        let mut is_any_on = false;
+        let choice = |label: String, detail: String, is_on: bool| Choice {
+            label: label.into(),
+            detail: detail.into(),
+            note: if is_on { "On" } else { "" }.into(),
+            group: "Colours".into(),
+            ..Choice::default()
+        };
+        let mut all = Vec::new();
+        for theme in offered(self.known_extensions(), cx) {
+            let kind = if theme.theme.dark { "Dark" } else { "Light" };
+            let on = self.hosts.read(cx).get(&theme.host).on();
+            let detail = format!("{kind} theme of the extension {}{on}", theme.extension);
+            let is_on = theme.theme.dark == is_dark && settings.has_theme(&theme);
+            is_any_on |= is_on;
+            let choice = choice(safe::line(&theme.theme.title), detail, is_on);
+            all.push((Added::Theme(Some(theme)), choice));
+        }
+        if !all.is_empty() {
+            let own = choice("Kedge".into(), "The usual theme".into(), !is_any_on);
+            all.insert(0, (Added::Theme(None), own));
+        }
+        all
     }
 }
 
@@ -102,35 +127,6 @@ fn added(extensions: &Extensions, cx: &App) -> Vec<(Added, Choice)> {
     }
     // Those of one extension belong together, but nothing else changes its place.
     all.sort_by(|(_, one), (_, other)| one.group.cmp(&other.group));
-    all
-}
-
-/// Nothing if there's no choice.
-fn themes(extensions: &Extensions, cx: &App) -> Vec<(Added, Choice)> {
-    let settings = cx.global::<Settings>();
-    let is_dark = cx.theme().mode.is_dark();
-    let mut is_any_on = false;
-    let choice = |label: String, detail: String, is_on: bool| Choice {
-        label: label.into(),
-        detail: detail.into(),
-        note: if is_on { "On" } else { "" }.into(),
-        group: "Colours".into(),
-        ..Choice::default()
-    };
-    let mut all = Vec::new();
-    for (extension, theme) in extensions.themes() {
-        let kind = if theme.dark { "Dark" } else { "Light" };
-        let detail = format!("{kind} theme of the extension {extension}");
-        let is_on = theme.dark == is_dark && settings.has_theme(extension, theme);
-        is_any_on |= is_on;
-        let name = (extension.to_owned(), theme.name.clone());
-        let choice = choice(safe::line(&theme.title), detail, is_on);
-        all.push((Added::Theme(Some(name)), choice));
-    }
-    if !all.is_empty() {
-        let own = choice("Kedge".into(), "The usual theme".into(), !is_any_on);
-        all.insert(0, (Added::Theme(None), own));
-    }
     all
 }
 
