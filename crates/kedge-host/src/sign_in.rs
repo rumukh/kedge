@@ -14,8 +14,8 @@ pub trait Account: Send + Sync {
     /// If the future is dropped, nothing has changed.
     async fn sign_in(&self, user: &mut dyn User) -> Result<SignedIn, String>;
 
-    /// Forgets the sign-in that was made for Kedge.
-    async fn sign_out(&self) -> Result<(), String>;
+    /// Forgets the sign-in that was made for Kedge. Returns whether there was one.
+    async fn sign_out(&self) -> Result<bool, String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

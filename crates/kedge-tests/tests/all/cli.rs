@@ -961,6 +961,20 @@ fn signing_in_shows_a_code() {
     assert_eq!(state()["state"], "signedOut");
 }
 
+/// The first host downloads a lot before it can say who's signed in.
+#[test]
+fn signing_out_is_quick_if_nobody_has_signed_in() {
+    let rig = Rig::new();
+    let nobody = "Kedge has no sign-in of its own.\n";
+    assert_eq!(fine(&rig, &["sign-out"]), nobody);
+    assert!(!rig.place.had_host(), "nobody needs a host for that");
+
+    fs::write(rig.place.folder.join(script::LATE), "").unwrap();
+    rig.start_host();
+    wait_until("the host", || rig.place.had_host());
+    assert_eq!(fine(&rig, &["sign-out"]), nobody);
+}
+
 #[test]
 fn a_token_is_only_plain_text_if_the_user_agrees() {
     let rig = Rig::new();

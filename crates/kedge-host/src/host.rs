@@ -521,16 +521,21 @@ impl Host {
     pub async fn sign_out(&self) -> Result<(), Fault> {
         // This also ends an attempt to sign in. Until all of it is gone, it's in the way.
         let signing_in = self.signing_in().take();
+        let had_begun = signing_in.as_ref().is_some_and(|it| !it.task.is_finished());
         if let Some(signing_in) = signing_in {
             signing_in.task.abort();
             let _ = signing_in.task.await;
         }
         let signed_out = self.account.sign_out().await;
+        if signed_out == Ok(false) && !had_begun {
+            // Nothing has changed. Asking again could take long, see `Parts::first_use`.
+            return Ok(());
+        }
         // Also after a failure, because the attempt has ended.
         let sign_in = self.ask_who_is_signed_in().await;
         self.set_new_sign_in(sign_in);
         self.ask_for_models.notify_one();
-        signed_out.map_err(Fault::internal)
+        signed_out.map(drop).map_err(Fault::internal)
     }
 
     fn set_new_sign_in(&self, sign_in: SignIn) {

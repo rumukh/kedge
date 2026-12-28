@@ -573,6 +573,21 @@ pub async fn stop_host_there(link: &mut Link) -> Result<u8> {
     }
 }
 
+pub fn had_host_here() -> Result<bool> {
+    let place = Place::from_env().map_err(|error| error.to_string())?;
+    Ok(place.had_host())
+}
+
+/// For a device that never had a host. The first one gets GitHub's runtime right away, and that
+/// would be a large download only to find nobody.
+pub fn nobody_to_sign_out(json: bool) -> u8 {
+    match json {
+        true => print_json(&json!({ "signIn": extension::SignIn::Unknown })),
+        false => line(work::NO_SIGN_IN),
+    }
+    DONE
+}
+
 /// Returns when the host on this device has really ended, so that its program can be replaced, for
 /// example.
 pub async fn stop_host_here() -> Result<u8> {

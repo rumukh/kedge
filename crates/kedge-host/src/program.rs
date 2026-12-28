@@ -135,7 +135,7 @@ impl Account for CopilotAccount {
         account.map(signed_in).map_err(|error| error.message)
     }
 
-    async fn sign_out(&self) -> Result<(), String> {
+    async fn sign_out(&self) -> Result<bool, String> {
         self.0.sign_out().await.map_err(|error| error.message)
     }
 }

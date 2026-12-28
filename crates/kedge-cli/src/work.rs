@@ -1041,11 +1041,17 @@ pub async fn sign_in(
     }
 }
 
+pub const NO_SIGN_IN: &str = "Kedge has no sign-in of its own.";
+
 /// Returns who's signed in now. It may be somebody whom another program has signed in.
 pub async fn sign_out(link: &mut Link) -> Result<String> {
     only_for_users()?;
     link.ask_host(extension::SIGN_OUT).await?;
-    Ok(describe_sign_in(link))
+    Ok(match link.host().sign_in {
+        // That's certain, and the rest doesn't matter here.
+        SignIn::Unknown => NO_SIGN_IN.into(),
+        _ => describe_sign_in(link),
+    })
 }
 
 pub fn describe_sign_in(link: &Link) -> String {

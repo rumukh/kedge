@@ -155,8 +155,12 @@ impl Shared {
         Ok(())
     }
 
-    pub async fn sign_out(&self) -> Result<(), ModelError> {
+    pub async fn sign_out(&self) -> Result<bool, ModelError> {
         let _signing = self.begin()?;
+        // In this order, because an old sign-in may be on its way back.
+        if self.leftovers().await?.is_empty() && !exists(&self.own_home()).await {
+            return Ok(false);
+        }
         let _busy = self.busy.lock().await;
         self.recover_home().await?;
         self.keep(None);
@@ -173,7 +177,7 @@ impl Shared {
             }
             change(move || remove(&former)).await?;
         }
-        left.map_or(Ok(()), Err)
+        left.map_or(Ok(true), Err)
     }
 
     /// Removes what earlier attempts have left behind. If a token can't be removed yet, its
