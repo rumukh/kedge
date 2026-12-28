@@ -78,6 +78,7 @@ fn supervisor(flavour: &str) -> ExitCode {
             failures: 3,
             failing: Duration::from_secs(60),
             trouble: Duration::from_millis(100),
+            repair: Duration::from_secs(1),
             pause: Duration::from_millis(50),
             longest_pause: Duration::from_millis(500),
             tries: 5,

@@ -1141,6 +1141,34 @@ fn a_problem_of_the_system_doesnt_cost_the_user_all_versions() {
 }
 
 #[test]
+fn whoever_waits_for_a_host_only_hears_about_a_lasting_problem() {
+    play(1, Chaos::default(), |world| {
+        let problem = |world: &World| {
+            let supervisor = world.supervisor.as_ref().unwrap();
+            supervisor.machine.lasting_problem().map(str::to_owned)
+        };
+        world.settle();
+        // Somebody kills it twice, and the next one is always on its way.
+        for _ in 0..2 {
+            world.exit(0, End::Crashed("It was killed.".into()));
+            while !world.is_settled() {
+                world.tick();
+                assert_eq!(problem(world), None);
+            }
+        }
+        world.nothing_starts = true;
+        world.exit(0, End::Crashed("It was killed.".into()));
+        wait(world, 9);
+        assert_eq!(problem(world), None);
+        wait(world, 2);
+        assert!(problem(world).unwrap().contains("no such program"));
+        world.nothing_starts = false;
+        world.settle();
+        assert_eq!(problem(world), None);
+    });
+}
+
+#[test]
 fn a_change_waits_for_commands_and_can_be_hurried() {
     let end = |at_once: bool| {
         let world = play(1, Chaos::default(), |world| {

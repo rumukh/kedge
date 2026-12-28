@@ -487,6 +487,8 @@ impl Supervisor {
         let limits = options.limits.clone();
         let mut machine = Machine::new(limits, found, seed, platform::lives);
         let process = platform::this().map_err(|error| Problem::Other(error.to_string()))?;
+        // From the last supervisor. Whatever it was, this one starts afresh.
+        let shown_problem = fs::read_to_string(place.logs().join(START_PROBLEM)).ok();
         machine.state_mut().process = Some(process);
         machine.state_mut().supervisor = Some(own.clone());
 
@@ -539,7 +541,7 @@ impl Supervisor {
             has_to_tidy_up: true,
             launchers: Launchers::default(),
             has_ended: false,
-            shown_problem: None,
+            shown_problem,
         })
     }
 
@@ -620,9 +622,9 @@ impl Supervisor {
         }
     }
 
-    /// For clients that wait for a host. They look for it here.
+    /// For clients that wait for a host. They look for it here, and give up if there's one.
     fn show_problem(&mut self) {
-        let problem = self.machine.problem();
+        let problem = self.machine.lasting_problem();
         if problem == self.shown_problem.as_deref() {
             return;
         }

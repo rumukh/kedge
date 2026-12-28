@@ -76,6 +76,9 @@ pub struct Limits {
     pub failing: Duration,
     /// But not before it has failed for this long. Something else may be wrong for a moment.
     pub trouble: Duration,
+    /// Whoever waits for a host hears about a problem if none has worked for this long. Until then,
+    /// it may well be over in a moment: another host starts, or the version before comes back.
+    pub repair: Duration,
     /// The pause before the third start in a row. The second one comes at once, and later ones take
     /// longer and longer.
     pub pause: Duration,
@@ -99,6 +102,7 @@ impl Default for Limits {
             failures: 3,
             failing: Duration::from_secs(600),
             trouble: Duration::from_secs(5),
+            repair: Duration::from_secs(10),
             pause: Duration::from_millis(200),
             longest_pause: Duration::from_secs(10),
             tries: 3,
@@ -314,8 +318,8 @@ pub struct Machine {
     all_failures: VecDeque<Duration>,
     /// How often in a row a host has said that the folder is in use.
     refusals: u32,
-    /// Why, the last time.
-    problem: Option<String>,
+    /// Why there's no host that works, and since when.
+    problem: Option<(String, Duration)>,
     /// The current version may start again then.
     not_before: Duration,
     is_folder_taken: bool,
@@ -404,7 +408,19 @@ impl Machine {
 
     /// Why the last host had to end. `None` as soon as the next one works.
     pub fn problem(&self) -> Option<&str> {
-        self.problem.as_deref()
+        self.problem.as_ref().map(|(problem, _)| &**problem)
+    }
+
+    /// The same, but only if it has gone on for a while, see [`Limits::repair`].
+    pub fn lasting_problem(&self) -> Option<&str> {
+        let (_, since) = self.problem.as_ref()?;
+        self.problem()
+            .filter(|_| self.now >= *since + self.limits.repair)
+    }
+
+    fn note_problem(&mut self, problem: String) {
+        let since = self.problem.take().map_or(self.now, |(_, since)| since);
+        self.problem = Some((problem, since));
     }
 
     pub fn is_ending(&self) -> bool {
@@ -795,7 +811,7 @@ impl Machine {
             (Role::Active, End::Fine) => self.is_ending = true,
             // Another version would have the same trouble.
             (Role::Active, End::CantRunHere(problem)) => {
-                self.problem = Some(problem);
+                self.note_problem(problem);
                 self.not_before = self.now + self.limits.longest_pause / 4;
             }
             (Role::Active, End::Crashed(problem)) => self.failed(problem),
@@ -818,7 +834,7 @@ impl Machine {
             _ => self.limits.pause * 2_u32.pow(doublings),
         };
         self.not_before = now + pause.min(self.limits.longest_pause);
-        self.problem = Some(problem.clone());
+        self.note_problem(problem.clone());
         let first = self.failures.front().copied().unwrap_or(now);
         let is_over = count >= self.limits.failures && now >= first + self.limits.trouble;
         // During a change, another version is on its way.

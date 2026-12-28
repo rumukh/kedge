@@ -28,8 +28,9 @@ const LONGEST_SERVICE: Duration = Duration::from_secs(30);
 /// end, or somebody has killed it.
 const LONGEST_ENTRY: Duration = Duration::from_secs(2);
 
-/// If a host doesn't work, its supervisor starts another one, or one of an older version. So a
-/// problem only counts if it's still there after this time.
+/// If a host doesn't work, its supervisor starts another one, or one of an older version. It only
+/// writes a problem down that goes on for a while. But even then, the next host may be about to work,
+/// so whoever has only just come waits this long.
 const LONGEST_REPAIR: Duration = Duration::from_secs(5);
 
 /// How many supervisors to try before the user hears about it.
