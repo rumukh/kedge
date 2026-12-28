@@ -4,11 +4,12 @@ use std::time::{Duration, Instant};
 
 use ahp_types::state::SessionModelInfo;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement, Styled as _, Subscription, Window, base::TestSupportExt as _,
     component::ActiveTheme as _, deferred, div, prelude::FluentBuilder as _, relative,
 };
-use kedge_link::extension::select_model;
+use kedge_link::extension::{select_model, with_context};
 
 use super::Pane;
 use crate::{
@@ -34,6 +35,10 @@ struct Menu {
     choices: Entity<Choices>,
     /// `None` leaves it to the model.
     level: Option<String>,
+    /// How long the conversation can get, if the user or the session has already said that.
+    context: Option<String>,
+    /// The mouse is over this one, so the menu says what it costs.
+    explained: Option<String>,
     _heard: Subscription,
 }
 
@@ -51,6 +56,10 @@ impl Pane {
         }
         let current = self.model(cx);
         let level = current.as_ref().and_then(host::level).map(str::to_owned);
+        let context = current.as_ref().and_then(|current| {
+            let contexts = host::contexts(self.host(cx).model(&current.id)?);
+            Some(host::context(current, &contexts)?.tier.clone())
+        });
         let models = self.host(cx).models.iter().map(|model| Choice {
             label: model.name.clone().into(),
             note: size(model).into(),
@@ -68,6 +77,8 @@ impl Pane {
         self.models.menu = Some(Menu {
             choices,
             level,
+            context,
+            explained: None,
             _heard: heard,
         });
         cx.notify();
@@ -90,7 +101,11 @@ impl Pane {
         let Some(model) = model else { return };
         let level = menu.level.as_deref();
         let level = level.filter(|level| host::levels(model).contains(level));
-        let model = select_model(&model.id, level);
+        let contexts = host::contexts(model);
+        let mut model = select_model(&model.id, level);
+        if let Some(context) = context(menu, &contexts) {
+            model = with_context(model, &context.tier);
+        }
         if self.model(cx).as_ref() != Some(&model) {
             self.choose_model(model, cx);
         }
@@ -98,10 +113,15 @@ impl Pane {
         self.models.closed = None;
     }
 
-    /// The levels of the model that the user is looking at. The first one leaves it to the model.
+    /// The model that the user is looking at.
+    fn looks_at<'a>(&self, menu: &Menu, cx: &'a App) -> Option<&'a SessionModelInfo> {
+        let selected = menu.choices.read(cx).selected()?;
+        self.host(cx).models.get(selected)
+    }
+
+    /// Its levels. The first one leaves it to the model.
     fn levels(&self, menu: &Menu, cx: &App) -> Vec<Option<String>> {
-        let selected = menu.choices.read(cx).selected();
-        let model = selected.and_then(|index| self.host(cx).models.get(index));
+        let model = self.looks_at(menu, cx);
         let levels = model.map(host::levels).unwrap_or_default();
         if levels.is_empty() {
             return Vec::new();
@@ -127,79 +147,111 @@ impl Pane {
         }
     }
 
+    fn step_context(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = &self.models.menu else {
+            return;
+        };
+        let contexts = self.looks_at(menu, cx).map(host::contexts);
+        let contexts = contexts.unwrap_or_default();
+        let here = context(menu, &contexts);
+        let here = contexts.iter().position(|context| Some(context) == here);
+        let there = here.map_or(0, |here| (here + 1) % contexts.len());
+        let there = contexts.into_iter().nth(there);
+        if let (Some(there), Some(menu)) = (there, &mut self.models.menu) {
+            menu.context = Some(there.tier);
+            menu.explained = None;
+            cx.notify();
+        }
+    }
+
+    fn thinking_line(&self, menu: &Menu, cx: &mut Context<Self>) -> Div {
+        let levels = self.levels(menu, cx);
+        if levels.is_empty() {
+            return line("This model has no thinking levels.", Vec::new(), "", cx);
+        }
+        let level = Some(&menu.level).filter(|level| levels.contains(level));
+        let level = level.cloned().unwrap_or_default();
+        let buttons = levels.into_iter().enumerate().map(|(index, it)| {
+            let label = it.clone().unwrap_or_else(|| "default".into());
+            let is_on = level == it;
+            let take = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if let Some(menu) = &mut this.models.menu {
+                    menu.level.clone_from(&it);
+                }
+                this.take_model(None, window, cx);
+            });
+            option(("level", index), label, is_on, cx).on_click(take)
+        });
+        let buttons = buttons.map(IntoElement::into_any_element).collect();
+        line("Thinking", buttons, "tab", cx)
+    }
+
+    /// How long the conversation can get. With some models, a long one costs more, and the user
+    /// sees how much before choosing it. The others have the same lines, so that the list above
+    /// stays where it is.
+    fn context_lines(&self, menu: &Menu, cx: &mut Context<Self>) -> Option<Div> {
+        let mut models = self.host(cx).models.iter();
+        if models.all(|model| host::contexts(model).is_empty()) {
+            return None;
+        }
+        let model = self.looks_at(menu, cx);
+        let contexts = model.map(host::contexts).unwrap_or_default();
+        let chosen = context(menu, &contexts).cloned();
+        let is_explained = |it: &&host::Context| Some(&it.tier) == menu.explained.as_ref();
+        let explained = contexts.iter().find(is_explained).or(chosen.as_ref());
+        let about: SharedString = match explained {
+            Some(context) => context.about.clone().into(),
+            None => "As long as this model allows. Every token costs the same.".into(),
+        };
+        let buttons = contexts.into_iter().enumerate().map(|(index, it)| {
+            let is_on = Some(&it) == chosen.as_ref();
+            let (label, tier) = (it.label, it.tier);
+            let explain = {
+                let tier = tier.clone();
+                cx.listener(move |this, is_over: &bool, _, cx| {
+                    let Some(menu) = &mut this.models.menu else {
+                        return;
+                    };
+                    match is_over {
+                        true => menu.explained = Some(tier.clone()),
+                        // The mouse may already be over the next one.
+                        false => {
+                            menu.explained.take_if(|it| *it == tier);
+                        }
+                    }
+                    cx.notify();
+                })
+            };
+            let take = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if let Some(menu) = &mut this.models.menu {
+                    menu.context = Some(tier.clone());
+                }
+                this.take_model(None, window, cx);
+            });
+            let button = option(("context", index), label, is_on, cx);
+            button.on_hover(explain).on_click(take).into_any_element()
+        });
+        let line = line("Context", buttons.collect(), "alt-c", cx);
+        let about = div()
+            .h(cx.space(3.0))
+            .px(cx.space(0.7))
+            .text_size(cx.smaller())
+            .text_color(cx.quiet())
+            .child(about);
+        Some(div().child(line).child(about))
+    }
+
     /// Above the button.
     pub(super) fn model_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.models.menu.as_ref()?;
-        let levels = self.levels(menu, cx);
-        let level = Some(&menu.level).filter(|level| levels.contains(level));
-        let buttons: Vec<_> = levels
-            .iter()
-            .enumerate()
-            .map(|(index, it)| {
-                let theme = cx.theme();
-                let is_on = level.unwrap_or(&None) == it;
-                let chosen = it.clone();
-                div()
-                    .id(("level", index))
-                    .px(cx.space(0.5))
-                    .h(cx.space(1.8))
-                    .flex()
-                    .items_center()
-                    .rounded(theme.radius)
-                    .map(|button| match is_on {
-                        true => button.bg(theme.list_active),
-                        false => button
-                            .text_color(cx.quiet())
-                            .hover(|button| button.bg(theme.list_hover)),
-                    })
-                    .child(it.clone().unwrap_or_else(|| "default".into()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(menu) = &mut this.models.menu {
-                            menu.level.clone_from(&chosen);
-                        }
-                        this.take_model(None, window, cx);
-                    }))
-            })
-            .collect();
+        let thinking = self.thinking_line(menu, cx);
+        let context = self.context_lines(menu, cx);
         let theme = cx.theme();
-        let has_levels = !buttons.is_empty();
         let foot = div()
             .border_t_1()
             .border_color(theme.border)
-            .px(cx.space(0.7))
-            .py(cx.space(0.4))
-            .flex()
-            .items_center()
-            .gap(cx.space(0.1))
-            .text_size(cx.small())
-            .child(
-                div()
-                    .flex_none()
-                    .pr(cx.space(0.5))
-                    .text_color(cx.quiet())
-                    .child(match has_levels {
-                        true => "Thinking",
-                        false => "This model has no thinking levels.",
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap(cx.space(0.1))
-                    .children(buttons),
-            )
-            .when(has_levels, |foot| {
-                foot.child(
-                    div()
-                        .flex_none()
-                        .text_size(cx.smaller())
-                        .text_color(cx.quiet())
-                        .child("Tab"),
-                )
-            });
+            .child(thinking)
+            .children(context);
         let menu = div()
             .absolute()
             .bottom(relative(1.0))
@@ -219,11 +271,88 @@ impl Pane {
             .on_action(cx.listener(|this, _: &commands::PreviousLevel, _, cx| {
                 this.step_level(false, cx);
             }))
+            .on_action(cx.listener(|this, _: &commands::NextContext, _, cx| {
+                this.step_context(cx);
+            }))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_models(window, cx)))
             .child(menu.choices.clone())
             .child(foot);
         Some(deferred(menu).with_priority(1).into_any_element())
     }
+}
+
+/// What the user has chosen, or what a new session gets. `None` if there's nothing to choose.
+fn context<'a>(menu: &Menu, contexts: &'a [host::Context]) -> Option<&'a host::Context> {
+    let is_chosen = |it: &&host::Context| Some(&it.tier) == menu.context.as_ref();
+    let mut all = contexts.iter();
+    let chosen = all.clone().find(is_chosen);
+    let default = || all.find(|it| it.is_default).or_else(|| contexts.first());
+    chosen.or_else(default)
+}
+
+/// A line below the models, with the keys that step through its buttons. It's as high without
+/// buttons.
+fn line(name: &'static str, buttons: Vec<AnyElement>, keys: &'static str, cx: &App) -> Div {
+    let keys = match buttons.is_empty() {
+        true => String::new(),
+        false => commands::describe(keys),
+    };
+    div()
+        .px(cx.space(0.7))
+        .py(cx.space(0.4))
+        .min_h(cx.space(2.6))
+        .flex()
+        .items_center()
+        .gap(cx.space(0.1))
+        .text_size(cx.small())
+        .child(
+            div()
+                .flex_none()
+                .min_w(cx.space(4.2))
+                .text_color(cx.quiet())
+                .child(name),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .gap(cx.space(0.1))
+                .children(buttons),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(cx.smaller())
+                .text_color(cx.quiet())
+                .child(keys),
+        )
+}
+
+/// One of several buttons, of which one is always on.
+fn option<I: Into<ElementId>, L: Into<SharedString>>(
+    id: I,
+    label: L,
+    is_on: bool,
+    cx: &App,
+) -> impl StatefulInteractiveElement + IntoElement + use<I, L> {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .test_support()
+        .px(cx.space(0.5))
+        .h(cx.space(1.8))
+        .flex()
+        .items_center()
+        .rounded(theme.radius)
+        .map(|button| match is_on {
+            true => button.bg(theme.list_active),
+            false => button
+                .text_color(cx.quiet())
+                .hover(|button| button.bg(theme.list_hover)),
+        })
+        .child(label.into())
 }
 
 /// How much fits into it.

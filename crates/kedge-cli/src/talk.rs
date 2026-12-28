@@ -45,7 +45,7 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /waiting        list the waiting prompts
   /start N        start one of them now
   /remove N       take one of them back
-  /model [NAME]   show the models, or choose one: name or name:level
+  /model [NAME]   show the models, or choose one: name, name:high or name:high:long
   /output         show everything that the last call has printed
   /more           show older turns
   /sessions       list the latest sessions
@@ -245,12 +245,13 @@ impl Chatting {
         let folder = folder.map(|uri| format!(" in {}", self.link.path(uri)));
         let device = self.link.there().map(|name| format!(" on {name}"));
         let model = work::current_model(&self.link, Some(&self.talk));
-        let model = model.map(|it| format!(", with {it}"));
+        let model = model.map(|it| format!(", with {}", it.id));
         let about: String = [folder, device, model].into_iter().flatten().collect();
         self.console.note(&format!("{}{about}", session.title));
         if self.link.welcome().rights == Rights::ViewOnly {
             self.console.note("You can only watch.");
         }
+
         if let Some(import) = work::describe_import(&self.link, &self.talk) {
             self.console.note(&import);
         }
@@ -456,7 +457,7 @@ impl Chatting {
                     work::use_model(link, Some(talk), rest).await?;
                 }
                 let current = work::current_model(link, Some(talk));
-                let models = work::describe_models(link, current.as_deref());
+                let models = work::describe_models(link, current.as_ref());
                 let is_shown = |it: &&String| rest.is_empty() || it.starts_with('*');
                 self.note_all(models.iter().filter(is_shown).map(String::as_str));
             }

@@ -108,7 +108,7 @@ fn import_all(importer: &Importer, times: &mut Times) {
                 last = at;
                 continue;
             }
-            News::Progress { .. } => continue,
+            News::Progress { .. } | News::LongContext(_) => continue,
             News::Imported {
                 session,
                 imported: it,

@@ -242,9 +242,13 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             }
             let current = work::current_model(link, talk.as_ref());
             match json {
-                true => print_json(&json!({ "current": current, "models": link.models() })),
+                true => print_json(&json!({
+                    "current": current.as_ref().map(|current| &current.id),
+                    "config": current.as_ref().and_then(|current| current.config.as_ref()),
+                    "models": link.models(),
+                })),
                 false => {
-                    let models = work::describe_models(link, current.as_deref());
+                    let models = work::describe_models(link, current.as_ref());
                     models.iter().for_each(|it| line(it));
                 }
             }

@@ -14,8 +14,9 @@ use ahp_types::state::{
 use kedge_link::{
     client::{Event, Failure},
     extension::{
-        self, CallEnding, CallExtra, ImportClient, ImportExtra, ImportReport, MessageExtra,
-        NoteExtra, SessionExtra, select_model,
+        self, CallEnding, CallExtra, DEFAULT_CONTEXT, HOST, ImportClient, ImportExtra,
+        ImportReport, LONG_CONTEXT, MessageExtra, NoteExtra, SessionExtra, context_of,
+        select_model, with_context,
     },
     files,
 };
@@ -637,6 +638,59 @@ async fn a_deleted_session_never_comes_back() {
 }
 
 /// Both are normal for old sessions: models come and go, and worktrees get deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_choice_of_a_long_context_comes_from_copilot() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    // In the newest one, nobody has chosen anything.
+    let tiers = [json!("default"), json!("long_context"), Value::Null];
+    let logs: Vec<Log> = (1..)
+        .zip(tiers)
+        .map(|(number, tier)| {
+            let mut log = new_log(&copilot, &rig, number);
+            let choice = json!({ "newModel": "scripted-large", "contextTier": tier });
+            log.add("session.model_change", choice);
+            log.prompt("Hi");
+            log.reply("Hello.");
+            log
+        })
+        .collect();
+    rig.start_host();
+    let mut client = rig.client().await;
+    let next = |it: &Follower| {
+        let model = it.mirror.host.as_ref()?.model.as_ref()?;
+        context_of(model).map(str::to_owned)
+    };
+    let is_long = |it: &Follower| (next(it)? == LONG_CONTEXT).then_some(());
+    client.until("the choice from Copilot", is_long).await;
+    let new = client.new_session(&rig).await;
+    assert_eq!(client.context(&new).as_deref(), Some(LONG_CONTEXT));
+
+    // Sessions keep theirs. If there's none, it's the same as for new ones.
+    let expected = [DEFAULT_CONTEXT, LONG_CONTEXT, LONG_CONTEXT];
+    for (log, expected) in logs.iter().zip(expected) {
+        let talk = talk_of(log);
+        client.open_all(&talk).await;
+        assert_eq!(client.context(&talk).as_deref(), Some(expected));
+        client.ask(&talk, &prompt("Go on", &[say("Yes.")])).await;
+        assert_eq!(client.context(&talk).as_deref(), Some(expected));
+    }
+
+    // Once the user has chosen in Kedge, Copilot doesn't count any more.
+    let choice = with_context(select_model("scripted-large", None), DEFAULT_CONTEXT);
+    client.use_model(HOST, json!(choice)).await.unwrap();
+    assert_eq!(client.context(&new).as_deref(), Some(LONG_CONTEXT));
+    rig.kill_host();
+    rig.start_host();
+    let mut client = rig.client().await;
+    // After this, the host has looked at Copilot's sessions again.
+    client.import(true).await;
+    let choice = client.until("the choice for new sessions", next).await;
+    assert_eq!(choice, DEFAULT_CONTEXT);
+    let new = client.new_session(&rig).await;
+    assert_eq!(client.context(&new).as_deref(), Some(DEFAULT_CONTEXT));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_without_its_model_and_its_folder_can_go_on() {
     let copilot = Copilot::new();

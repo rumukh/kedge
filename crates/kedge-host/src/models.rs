@@ -5,8 +5,13 @@ use std::collections::HashMap;
 use ahp_types::state::{
     AgentInfo, ConfigPropertySchema, ConfigSchema, ModelSelection, SessionModelInfo,
 };
-use kedge_core::{agent::ModelChoice, model::ModelInfo};
-use kedge_link::extension::{THINKING_LEVEL, select_model};
+use kedge_core::{
+    agent::ModelChoice,
+    model::{ModelInfo, PriceStep},
+};
+use kedge_link::extension::{
+    CONTEXT_TIER, DEFAULT_CONTEXT, LONG_CONTEXT, THINKING_LEVEL, select_model, with_context,
+};
 use serde_json::Value;
 
 use crate::rpc::Fault;
@@ -14,15 +19,21 @@ use crate::rpc::Fault;
 /// The only agent there is.
 pub const PROVIDER: &str = "kedge";
 
-pub fn choose(selection: &ModelSelection, known: &[ModelInfo]) -> Result<ModelChoice, Fault> {
+/// `long_context` counts if the client doesn't say anything about it.
+pub fn choose(
+    selection: &ModelSelection,
+    known: &[ModelInfo],
+    long_context: Option<bool>,
+) -> Result<ModelChoice, Fault> {
     let info = known.iter().find(|info| info.id == selection.id);
     let info = info.ok_or_else(|| {
         let message = format!("There's no model called \"{}\".", selection.id);
         Fault::invalid(message)
     })?;
     let config = selection.config.as_ref();
-    let effort = match config.and_then(|config| config.get(THINKING_LEVEL)) {
-        None | Some(Value::Null) => None,
+    let setting = |name: &str| config?.get(name).filter(|value| !value.is_null());
+    let effort = match setting(THINKING_LEVEL) {
+        None => None,
         Some(Value::String(effort)) if info.efforts.contains(effort) => Some(effort.clone()),
         Some(other) => {
             let message = match info.efforts[..] {
@@ -36,46 +47,62 @@ pub fn choose(selection: &ModelSelection, known: &[ModelInfo]) -> Result<ModelCh
             return Err(Fault::invalid(message));
         }
     };
-    Ok(ModelChoice::new(info, effort))
+    let long_context = match setting(CONTEXT_TIER) {
+        None => long_context,
+        Some(tier) if tier == DEFAULT_CONTEXT => Some(false),
+        Some(tier) if tier == LONG_CONTEXT => Some(true),
+        Some(other) => {
+            return Err(Fault::invalid(format!(
+                "There's no context {other}, only \"{DEFAULT_CONTEXT}\" and \"{LONG_CONTEXT}\"."
+            )));
+        }
+    };
+    Ok(ModelChoice::new(info, effort, long_context))
 }
 
 pub fn selection(choice: &ModelChoice) -> ModelSelection {
-    select_model(&choice.model, choice.effort.as_deref())
+    let selection = select_model(&choice.model, choice.effort.as_deref());
+    match choice.has_long_context() {
+        true => with_context(selection, tier(choice.long_context)),
+        false => selection,
+    }
 }
-pub fn agent(models: &[ModelInfo]) -> AgentInfo {
+
+fn tier(long_context: Option<bool>) -> &'static str {
+    match long_context {
+        Some(true) => LONG_CONTEXT,
+        _ => DEFAULT_CONTEXT,
+    }
+}
+
+/// `long_context` is what new sessions get.
+pub fn agent(models: &[ModelInfo], long_context: Option<bool>) -> AgentInfo {
     AgentInfo {
         provider: PROVIDER.into(),
         display_name: "Kedge".into(),
         description: "Works on this computer with a shell and the files.".into(),
-        models: models.iter().map(show).collect(),
+        models: models.iter().map(|info| show(info, long_context)).collect(),
         protected_resources: None,
         customizations: None,
         capabilities: None,
     }
 }
 
-fn show(info: &ModelInfo) -> SessionModelInfo {
-    let thinking = || ConfigPropertySchema {
-        r#type: "string".into(),
-        title: "Thinking".into(),
-        description: Some("How hard the model thinks before it answers.".into()),
-        default: None,
-        r#enum: Some(info.efforts.iter().cloned().map(Value::from).collect()),
-        enum_labels: None,
-        enum_descriptions: None,
-        read_only: None,
-        items: None,
-        min_items: None,
-        max_items: None,
-        properties: None,
-        required: None,
-        additional_properties: None,
-    };
-    let schema = || ConfigSchema {
-        r#type: "object".into(),
-        properties: HashMap::from([(THINKING_LEVEL.to_owned(), thinking())]),
-        required: None,
-    };
+fn show(info: &ModelInfo, long_context: Option<bool>) -> SessionModelInfo {
+    let mut settings = HashMap::new();
+    if !info.efforts.is_empty() {
+        let about = "How hard the model thinks before it answers.";
+        let levels = info.efforts.iter().map(String::as_str);
+        settings.insert(
+            THINKING_LEVEL.to_owned(),
+            setting("Thinking", about, levels),
+        );
+    }
+    if let Some(context) = context_setting(info) {
+        let default = Some(tier(long_context).into());
+        let context = ConfigPropertySchema { default, ..context };
+        settings.insert(CONTEXT_TIER.to_owned(), context);
+    }
     let count = |tokens: u64| i64::try_from(tokens).ok();
     SessionModelInfo {
         id: info.id.clone(),
@@ -86,9 +113,86 @@ fn show(info: &ModelInfo) -> SessionModelInfo {
         max_prompt_tokens: count(info.max_input_tokens),
         supports_vision: Some(info.accepts_images),
         policy_state: None,
-        config_schema: (!info.efforts.is_empty()).then(schema),
+        config_schema: (!settings.is_empty()).then(|| ConfigSchema {
+            r#type: "object".into(),
+            properties: settings,
+            required: None,
+        }),
         meta: None,
         vendor: Some(info.vendor.clone()),
+    }
+}
+
+/// `None` if there's nothing to choose, because long requests don't cost more.
+fn context_setting(info: &ModelInfo) -> Option<ConfigPropertySchema> {
+    let step = info.price_step?;
+    let choice = |is_long| ModelChoice::new(info, None, Some(is_long));
+    let (normal, long) = (choice(false), choice(true));
+    if !long.has_long_context() {
+        return None;
+    }
+    let about = "How long a conversation may get before old outputs are cleared.";
+    let descriptions = vec![
+        format!(
+            "Up to {} tokens, all at the normal price.",
+            thousands(normal.context_limit())
+        ),
+        format!(
+            "Up to {} tokens. {}",
+            thousands(long.context_limit()),
+            price_of(&step)
+        ),
+    ];
+    Some(ConfigPropertySchema {
+        enum_labels: Some(vec!["Normal".into(), "Long".into()]),
+        enum_descriptions: Some(descriptions),
+        ..setting("Context", about, [DEFAULT_CONTEXT, LONG_CONTEXT])
+    })
+}
+
+fn price_of(step: &PriceStep) -> String {
+    let times = |factor: f64| (factor * 100.0).round() / 100.0;
+    let (above, input, output) = (
+        thousands(step.tokens),
+        times(step.input),
+        times(step.output),
+    );
+    match input == output {
+        true => format!("Above {above}, every token costs {input} times as much."),
+        false => format!(
+            "Above {above}, input costs {input} times as much and output {output} times as much."
+        ),
+    }
+}
+
+/// Rounded, because nobody needs to know it exactly.
+fn thousands(tokens: u64) -> String {
+    match (tokens + 500) / 1_000 {
+        small @ 0..1_000 => format!("{small},000"),
+        large => format!("{},{:03},000", large / 1_000, large % 1_000),
+    }
+}
+
+fn setting<'a>(
+    title: &str,
+    about: &str,
+    values: impl IntoIterator<Item = &'a str>,
+) -> ConfigPropertySchema {
+    ConfigPropertySchema {
+        r#type: "string".into(),
+        title: title.into(),
+        description: Some(about.into()),
+        default: None,
+        r#enum: Some(values.into_iter().map(Value::from).collect()),
+        enum_labels: None,
+        enum_descriptions: None,
+        read_only: None,
+        items: None,
+        min_items: None,
+        max_items: None,
+        properties: None,
+        required: None,
+        additional_properties: None,
     }
 }
 
@@ -96,24 +200,99 @@ fn show(info: &ModelInfo) -> SessionModelInfo {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_choice_has_to_exist() {
-        let info = ModelInfo {
+    fn info() -> ModelInfo {
+        ModelInfo {
             id: "m".into(),
             name: "M".into(),
             vendor: "v".into(),
-            max_input_tokens: 10,
-            max_output_tokens: 2,
+            max_input_tokens: 872_000,
+            max_output_tokens: 128_000,
             efforts: vec!["low".into(), "high".into()],
             accepts_images: true,
-        };
-        let known = [info.clone()];
+            price_step: Some(PriceStep {
+                tokens: 272_000,
+                input: 2.0,
+                output: 1.5,
+            }),
+        }
+    }
 
-        let choice = choose(&select_model("m", Some("high")), &known).unwrap();
-        assert_eq!(choice, ModelChoice::new(&info, Some("high".into())));
-        let choice = choose(&select_model("m", None), &known).unwrap();
+    #[test]
+    fn a_choice_has_to_exist() {
+        let info = info();
+        let known = [info.clone()];
+        let choose = |selection: ModelSelection| choose(&selection, &known, None);
+
+        let choice = choose(select_model("m", Some("high"))).unwrap();
+        assert_eq!(choice, ModelChoice::new(&info, Some("high".into()), None));
+        let choice = choose(select_model("m", None)).unwrap();
         assert_eq!(choice.effort, None);
-        assert!(choose(&select_model("m", Some("max")), &known).is_err());
-        assert!(choose(&select_model("other", None), &known).is_err());
+        assert!(choose(select_model("m", Some("max"))).is_err());
+        assert!(choose(select_model("other", None)).is_err());
+        assert!(choose(with_context(select_model("m", None), "endless")).is_err());
+    }
+
+    #[test]
+    fn whoever_says_nothing_about_the_context_changes_nothing() {
+        let known = [info()];
+        for before in [None, Some(false), Some(true)] {
+            let choose = |selection| choose(&selection, &known, before).unwrap().long_context;
+            assert_eq!(choose(select_model("m", Some("low"))), before);
+            for (tier, is_long) in [(DEFAULT_CONTEXT, false), (LONG_CONTEXT, true)] {
+                let selection = with_context(select_model("m", None), tier);
+                assert_eq!(choose(selection), Some(is_long));
+            }
+        }
+    }
+
+    #[test]
+    fn only_models_that_cost_more_have_a_choice() {
+        let context = |info: &ModelInfo, long_context| {
+            let shown = show(info, long_context).config_schema.unwrap();
+            shown.properties.get(CONTEXT_TIER).cloned()
+        };
+        let context_of = |info: &ModelInfo| {
+            let choice = ModelChoice::new(info, None, Some(true));
+            kedge_link::extension::context_of(&selection(&choice)).map(str::to_owned)
+        };
+        let gpt = info();
+        let shown = context(&gpt, Some(true)).unwrap();
+        assert_eq!(shown.default, Some(LONG_CONTEXT.into()));
+        assert_eq!(
+            shown.enum_descriptions.unwrap(),
+            [
+                "Up to 245,000 tokens, all at the normal price.",
+                "Up to 698,000 tokens. Above 272,000, input costs 2 times as much and output 1.5 \
+                 times as much."
+            ]
+        );
+        assert_eq!(context_of(&gpt), Some(LONG_CONTEXT.into()));
+
+        let claude = ModelInfo {
+            price_step: None,
+            ..info()
+        };
+        assert_eq!(context(&claude, None), None);
+        assert_eq!(context_of(&claude), None);
+        // The normal price is enough for all that it takes.
+        let small = ModelInfo {
+            max_input_tokens: 290_000,
+            ..info()
+        };
+        assert_eq!(context(&small, None), None);
+        assert_eq!(context_of(&small), None);
+    }
+
+    #[test]
+    fn numbers_are_easy_to_read() {
+        assert_eq!(thousands(244_800), "245,000");
+        assert_eq!(thousands(1_048_000), "1,048,000");
+        let step = PriceStep {
+            tokens: 100_000,
+            input: 5.0,
+            output: 5.0,
+        };
+        let expected = "Above 100,000, every token costs 5 times as much.";
+        assert_eq!(price_of(&step), expected);
     }
 }

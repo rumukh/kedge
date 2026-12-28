@@ -700,8 +700,10 @@ impl Client {
                         }
                     }
                     Some(Channel::Host) => answer_later(&self.host, reply, move || {
-                        let known = host.remembered.get().models;
-                        host.prefer(models::choose(&params.model, &known)?)?;
+                        let memory = host.remembered.get();
+                        let long_context = memory.long_context();
+                        let choice = models::choose(&params.model, &memory.models, long_context)?;
+                        host.prefer(choice)?;
                         Ok(Dispatched { already: false })
                     }),
                     _ => return Err(no_channel()),

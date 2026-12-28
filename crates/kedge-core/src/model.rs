@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     message::{AssistantMessage, Message},
@@ -59,6 +60,19 @@ pub struct ModelInfo {
     /// From lowest to highest. Empty if the model has no such setting.
     pub efforts: Vec<String>,
     pub accepts_images: bool,
+    /// `None` if a token costs the same in a long request.
+    pub price_step: Option<PriceStep>,
+}
+
+/// With more input than this, every token of a request costs more, not only those above it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PriceStep {
+    /// The most input tokens at the normal price.
+    pub tokens: u64,
+    /// How many times as much an input token costs above that.
+    pub input: f64,
+    /// The same for an output token.
+    pub output: f64,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
