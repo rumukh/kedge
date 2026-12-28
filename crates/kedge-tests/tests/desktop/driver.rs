@@ -1,11 +1,13 @@
 //! Hands and eyes for the desktop app.
 
 use std::{
+    cell::Cell,
     env,
     ffi::OsStr,
     panic,
     path::PathBuf,
     process::{Child, Command},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -113,8 +115,13 @@ impl Part {
         assert!(end.success(), "a part of the test has failed: {end}");
     }
 
+    #[cfg(not(target_os = "macos"))]
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+
     /// Whether it has gone well, once it has come to its end.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     pub fn end(&mut self) -> Option<bool> {
         let end = self.0.try_wait().unwrap();
         end.map(|end| end.success())
@@ -173,6 +180,8 @@ fn play_with(
         host: Some(host),
         is_test: true,
     };
+    let may_end = Rc::new(Cell::new(false));
+    let driver_may = may_end.clone();
     let end = app::run(start, |running, cx| {
         cx.spawn(async move |cx| {
             let mut driver = Driver {
@@ -180,14 +189,17 @@ fn play_with(
                 running,
                 cx: cx.clone(),
                 patience: PATIENCE,
+                may_end: driver_may,
             };
             driver.window(activate);
             part(&mut driver).await;
+            driver.may_end.set(true);
             driver.press("ctrl-q");
         })
         .detach();
     });
     end.unwrap();
+    assert!(may_end.get(), "the app has ended before its part was over");
 }
 
 /// With `KEDGE_TEST_TRACE`, a test says what it's doing.
@@ -211,6 +223,8 @@ pub struct Driver {
     running: Running,
     cx: AsyncApp,
     pub patience: Duration,
+    /// Otherwise, it's a failure if the app ends.
+    pub may_end: Rc<Cell<bool>>,
 }
 
 impl Driver {
@@ -220,7 +234,7 @@ impl Driver {
         done.expect("the window is open")
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     pub fn is_open(&mut self) -> bool {
         let window = self.running.window;
         window.update(&mut self.cx, |_, _, _| ()).is_ok()

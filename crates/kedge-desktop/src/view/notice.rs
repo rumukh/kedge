@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use kedge_link::{client::NOT_WELCOME, extension::SignIn};
 
-use super::{commands, icon::Icon, look::Look as _};
+use super::{commands, files::open_address, icon::Icon, look::Look as _};
 use crate::{
     host::{Host, PATIENCE},
     link::Connection,
@@ -266,7 +266,7 @@ impl Notice {
                         .primary()
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                            cx.open_url(&address);
+                            open_address(&address, cx);
                         }),
                 ]
             }

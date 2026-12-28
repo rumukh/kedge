@@ -25,7 +25,7 @@ use kedge_link::extension;
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 use crate::wander;
 use crate::{
     copilot::Copilot,
@@ -150,7 +150,8 @@ pub const ON_REQUEST: &[Test] = &[
     ("measure", speed::measure),
     #[cfg(windows)]
     ("on_screen", screen::on_screen),
-    #[cfg(target_os = "linux")]
+    // On macOS, the window would be on the screen, and nobody can say who sees it.
+    #[cfg(not(target_os = "macos"))]
     ("wander", wander::wander),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
@@ -237,7 +238,7 @@ pub fn play(part: &str) {
         "measure" => speed::play_measure(),
         #[cfg(windows)]
         "on_screen" => screen::play(),
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         "wander" => play_with(wander::walk),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),

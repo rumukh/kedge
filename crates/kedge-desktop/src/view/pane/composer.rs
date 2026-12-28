@@ -22,6 +22,7 @@ use crate::{
     host,
     view::{
         commands::{self, tip},
+        files::choose,
         icon::Icon,
         look::Look as _,
     },
@@ -194,17 +195,18 @@ impl Pane {
     }
 
     pub fn browse_files(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Add".into()),
-        });
+        };
+        let paths = choose(options, cx);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| this.add_files(&paths, cx));
+            let paths = paths.await;
+            if !paths.is_empty() {
+                let _ = this.update(cx, |this, cx| this.add_files(&paths, cx));
+            }
         })
         .detach();
     }

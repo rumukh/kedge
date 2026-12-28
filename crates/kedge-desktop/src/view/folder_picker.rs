@@ -27,6 +27,7 @@ use kedge_link::files;
 
 use super::{
     commands,
+    files::choose,
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
@@ -395,20 +396,17 @@ impl FolderPicker {
             let home = self.host(cx).paths.enter("", "~");
             return self.go_to(&home, window, cx);
         }
-        let paths = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Work in this folder".into()),
-        });
+        };
+        let folders = choose(options, cx);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(folder) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| this.take(folder, cx));
+            if let Some(folder) = folders.await.into_iter().next() {
+                let _ = this.update(cx, |this, cx| this.take(folder, cx));
+            }
         })
         .detach();
     }
