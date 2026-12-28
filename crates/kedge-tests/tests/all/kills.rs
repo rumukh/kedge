@@ -69,12 +69,15 @@ struct Task {
     text: String,
     /// The names of its commands in the ledger, in order.
     commands: Vec<String>,
+    /// The model refuses one of its steps.
+    may_fail: bool,
 }
 
 impl Task {
     fn random(dice: &mut Dice, number: u64) -> Self {
         let mut commands = Vec::new();
         let mut steps = Vec::new();
+        let mut may_fail = false;
         for step in 0..1 + dice.below(4) {
             let read_only = dice.percent(40);
             let mut wanted = Vec::new();
@@ -105,6 +108,7 @@ impl Task {
             } else if dice.percent(3) {
                 step.fail = 1;
                 step.error = Some(Failure::Rejected("The test wants it.".into()));
+                may_fail = true;
             }
             // A reply without calls is the last one.
             let is_last = step.calls.is_empty();
@@ -119,6 +123,7 @@ impl Task {
             steers: dice.percent(15),
             text: prompt(&format!("Task {number}"), &steps),
             commands,
+            may_fail,
         }
     }
 }
@@ -460,16 +465,19 @@ fn claims(call: &ToolCallState) -> (String, [(u32, u32); 3]) {
     let never = (0, 0);
     let half = (1, 0);
     let once = (1, 1);
+    // The next host could have run it.
+    let didnt_start = call["content"].to_string().contains("It didn't start");
+    if didnt_start || extra.end == Some(CallEnding::NotRun) {
+        panic!("{input} couldn't run: {call}");
+    }
     let possible = match (call["status"].as_str().unwrap(), extra.end) {
         ("completed", None) if call["success"] == true => [once; 3],
+        ("completed", None) if input["killed_after"].is_null() => panic!("{call} has failed"),
         // Somebody has killed it, or it's not known what became of it.
         ("completed", _) => [never, half, once],
         ("cancelled", _) => [never; 3],
         (other, _) => panic!("a call is still {other}"),
     };
-    if extra.end == Some(CallEnding::NotRun) {
-        panic!("{input} couldn't run: {call}");
-    }
     (input["id"].as_str().unwrap().to_owned(), possible)
 }
 
@@ -632,6 +640,8 @@ fn check(world: World, seen: &[Witness]) {
         let turn = turns.get(&*task.prompt);
         let turn = turn.unwrap_or_else(|| panic!("prompt {} is lost", task.prompt));
         assert_eq!(turn.message.text, task.text);
+        let has_failed = turn.state == TurnState::Error;
+        assert!(task.may_fail || !has_failed, "{turn:?} has failed");
         let claims: Vec<_> = calls_of(&turn.response_parts).map(claims).collect();
         let commands: Vec<&String> = claims.iter().map(|(id, _)| id).collect();
         let is_whole = turn.state == TurnState::Complete && !steered.contains(&*turn.id);

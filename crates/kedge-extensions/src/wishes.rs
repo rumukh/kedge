@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use kedge_contain::be_silent_if_ending;
 use kedge_extension_messages::{Answer, FolderAccess, Needs, Want};
 use kedge_tools::{Access, Program, Reach};
 use reqwest::Client;
@@ -83,7 +84,10 @@ impl Outside {
     pub async fn fulfil(&self, want: Want, asking: &Asking, cancel: &CancellationToken) -> Answer {
         match self.try_to(want, asking, cancel).await {
             Ok(done) => Answer::Done(done),
-            Err(problem) => Answer::Failed(problem),
+            Err(problem) => {
+                be_silent_if_ending();
+                Answer::Failed(problem)
+            }
         }
     }
 
