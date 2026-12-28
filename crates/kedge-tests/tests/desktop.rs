@@ -16,7 +16,6 @@
 #[allow(dead_code)]
 #[path = "all/changes.rs"]
 mod changes;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../kedge-import/tests/import/copilot.rs"]
 mod copilot;
