@@ -255,6 +255,7 @@ async fn a_prompt_that_waits_for_a_busy_session_never_starts() {
     assert!(is_complete(&next));
     assert_eq!(asked(&scene.pair.server), ["Next"]);
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_runs_any_more_because_a_lost_device_has_approved_it() {
     for dies in [false, true] {
@@ -291,6 +292,38 @@ async fn nothing_runs_any_more_because_a_lost_device_has_approved_it() {
     }
 }
 
+/// That waits until nothing runs in it any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_device_doesnt_delete_a_session_that_still_works() {
+    let mut scene = Scene::new().await;
+    let talk = scene.talk.clone();
+    // This one doesn't listen when somebody wants it to stop.
+    let step = call("block", json!({ "ms": 5_000 }));
+    let own = prompt("Work", &[step, say("Never.")]);
+    scene.owner.prompt(&talk, "a", &own).await.unwrap();
+    let is_running = |it: &Follower| {
+        let turn = it.chat(&talk).active_turn.as_ref()?;
+        let mut calls = tool_calls(&turn.response_parts);
+        let is_running = calls.any(|call| matches!(call, ToolCallState::Running(_)));
+        is_running.then_some(())
+    };
+    scene.owner.until("the call", is_running).await;
+    let ask = |method: &'static str| {
+        let laptop = scene.from_laptop.client.clone();
+        let about = json!({ "channel": talk.session });
+        async move { laptop.request::<Value>(method, about).await }
+    };
+    tokio::spawn(ask("disposeSession"));
+    // As soon as that has begun, nobody can open it any more.
+    let has_begun = async || ask("subscribe").await.is_err().then_some(());
+    eventually("the deletion", has_begun).await;
+    scene.lose(Loss::LockedOut);
+
+    let turn = scene.owner.end_of(&talk, "a").await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert!(is_complete(&scene.owner.ask(&talk, "Next").await));
+    assert_eq!(scene.owner.list().await.len(), 1);
+}
 /// Whoever has the code could sign the host in to their own account later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_device_doesnt_sign_the_host_in() {

@@ -275,6 +275,8 @@ enum Ending {
     Delete {
         name: String,
         replies: Vec<Reply>,
+        /// Who wants that, see [`Job::By`].
+        by: Vec<Option<GrantId>>,
     },
 }
 
@@ -394,8 +396,19 @@ impl Actor {
     /// Ends what somebody has set going who may not do that any more. This comes before everything
     /// else, so that nothing of it goes on.
     fn take_back(&mut self) {
-        if let Some(open) = &mut self.open {
-            self.taken_back.extend(open.take_back());
+        let Some(open) = &mut self.open else { return };
+        self.taken_back.extend(open.take_back());
+        let devices = &self.host.devices;
+        let is_lost = |(ending, _): &mut (Ending, Instant)| match ending {
+            Ending::Stop => false,
+            Ending::Delete { by, .. } => by.iter().all(|by| devices.check(*by).is_err()),
+        };
+        if let Some((Ending::Delete { replies, by, .. }, _)) = self.ending.take_if(is_lost) {
+            // It was still waiting for something that runs. The agent has stopped for that.
+            open.report(Input::Release);
+            for (reply, by) in replies.into_iter().zip(by) {
+                reply.send(devices.check(by));
+            }
         }
     }
 
@@ -785,8 +798,9 @@ impl Actor {
     // The end.
 
     fn delete(&mut self, name: String, reply: Reply) {
-        if let Some((Ending::Delete { replies, .. }, _)) = &mut self.ending {
+        if let Some((Ending::Delete { replies, by, .. }, _)) = &mut self.ending {
             replies.push(reply);
+            by.push(self.by);
             return;
         }
         if let Some(open) = &mut self.open {
@@ -796,9 +810,12 @@ impl Actor {
                 open.interrupt(Input::Stop { turn });
             }
         }
-        let until = Instant::now() + LONGEST_END;
-        let replies = vec![reply];
-        self.ending = Some((Ending::Delete { name, replies }, until));
+        let ending = Ending::Delete {
+            name,
+            replies: vec![reply],
+            by: vec![self.by],
+        };
+        self.ending = Some((ending, Instant::now() + LONGEST_END));
     }
 
     fn go_on_ending(&mut self) {
@@ -815,7 +832,7 @@ impl Actor {
             tracing::warn!(session = %self.id, "closed a session although something is running");
         }
         self.open = None;
-        let Ending::Delete { name, replies } = ending else {
+        let Ending::Delete { name, replies, .. } = ending else {
             return;
         };
         let deleted = self.delete_now();

@@ -1196,9 +1196,12 @@ impl Client {
 
     // Everything else.
 
-    /// Somebody has to have looked before whether the client [may](Client::want) follow this.
+    /// The client has to [want](Client::want) this.
     fn subscribe(&self, channel: &str, turns: Option<usize>, to: Subscriber) {
         let host = &self.host;
+        if !self.may_follow(channel) {
+            return to.refuse(only_for_watching());
+        }
         let mut turns = turns;
         if self.who.share().is_some() {
             // Otherwise, it would be everything.
