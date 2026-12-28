@@ -74,12 +74,12 @@ Paths start in your home folder on the server. The agents go on when you close t
 
 ## A lost device
 
-1. **Lock it out** with `kedge devices revoke NAME` on the server, or with `kedge --on server devices revoke NAME` on another paired device. That counts at once, and codes from `kedge pair` that nobody has used yet aren't good any more.
+1. **Lock it out** with `kedge devices revoke NAME` on the server, or with `kedge --on server devices revoke NAME` on another paired device. That counts at once, and codes from `kedge pair` that nobody has used yet aren't good any more. Whatever the device had going on the server ends, too: its waiting prompts, the turn that the agent is working on for it, commands that it has approved, and a sign-in. `kedge` says what that was. If some of it was yours, send it again.
 2. **See who else is in.** `kedge` then lists all devices that still get in, and since when. Lock out those that aren't yours.
 
 That's all if the device could only watch, or if nobody else can have used it, for example because it was locked and its disk is encrypted.
 
-**Otherwise, somebody has had full control.** They could do everything on the server that your user can do, and a lockout doesn't undo that. They may have read files, left programs behind, or copied the key with which the server proves who it is. So treat it like any computer that somebody has broken into, and change the passwords and keys that were on it. For a new key of Kedge:
+**Otherwise, somebody has had full control.** They could do everything on the server that your user can do, and a lockout doesn't undo that. They may have read files, left programs behind, or copied the key with which the server proves who it is. So treat it like any computer that somebody has broken into, and change the passwords and keys that were on it. What they've written in a session stays in its conversation, and the agent takes it for your words, so rather start new ones. For a new key of Kedge:
 
 1. On the server: `rm ~/.local/share/kedge/device-key && kedge stop-host`. Then the host starts again and makes one.
 2. On each device that works with the server: `kedge devices forget server`, and then pair it again.
