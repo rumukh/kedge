@@ -3774,6 +3774,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ignore"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4302,6 +4312,8 @@ dependencies = [
  "base64",
  "bytes",
  "futures-util",
+ "if-addrs",
+ "ignore",
  "jiff 0.2.46",
  "kedge-contain",
  "kedge-core",
@@ -4313,8 +4325,10 @@ dependencies = [
  "kedge-store",
  "kedge-tools",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -4358,13 +4372,18 @@ version = "0.0.0"
 dependencies = [
  "ahp",
  "ahp-types",
+ "aws-lc-rs",
+ "base64",
  "kedge-extension-messages",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tracing",
  "uuid",
  "windows-sys 0.101.0",
@@ -4449,6 +4468,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
  "tokio",
  "tracing",

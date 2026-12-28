@@ -19,8 +19,9 @@ use kedge_core::{
 use kedge_extensions::Ext;
 use kedge_instructions::{Situation, SystemPrompt, UserFolders};
 use kedge_link::{
-    extension::{HostState, Identity, SignIn},
+    extension::{AboutDevice, HostState, Identity, SignIn, Welcome},
     files,
+    remote::{address::PORT, pairing::own_name},
 };
 use kedge_store::Store;
 use tokio::{
@@ -32,10 +33,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Parts, Protect, WarmUp,
+    connection::Who,
+    devices::Devices,
     extensions::{self, Extensions},
+    finder::Finder,
     hub::Hub,
     imports::Imports,
-    models,
+    models, network,
+    once::Once,
     rpc::Fault,
     session::Job,
     sessions::Sessions,
@@ -56,9 +61,14 @@ pub struct Host {
     pub identity: Identity,
     pub hub: Arc<Hub>,
     pub store: Store,
+    pub settings: Settings,
     pub imports: Imports,
     pub extensions: Extensions,
     pub remembered: Remembered,
+    /// The other devices that may connect.
+    pub devices: Arc<Devices>,
+    pub once: Arc<Once>,
+    pub finder: Finder,
     pub root: Root,
     pub about: About,
     pub models: Arc<dyn ModelProvider>,
@@ -103,9 +113,10 @@ impl Host {
     /// `folder` is where Kedge keeps everything.
     pub fn new(
         folder: &Path,
-        settings: &Settings,
+        settings: Settings,
         store: Store,
         remembered: Remembered,
+        devices: Devices,
         parts: Parts,
         (work, stop): (Handle, CancellationToken),
     ) -> Result<Self, kedge_store::StoreError> {
@@ -152,9 +163,13 @@ impl Host {
             identity,
             hub,
             store,
+            settings,
             imports,
             extensions,
             remembered,
+            devices: devices.into(),
+            once: Arc::default(),
+            finder: Finder::default(),
             models: parts.models,
             tools: Tools::new(tools),
             warm_up: parts.warm_up,
@@ -173,6 +188,28 @@ impl Host {
             ask_for_models: Notify::new(),
             models_wanted: Mutex::default(),
         })
+    }
+
+    /// What a client should know before everything else.
+    pub async fn welcome(self: &Arc<Self>, who: &Who) -> Welcome {
+        let device = match who {
+            Who::Here => None,
+            Who::Device(_) => {
+                let port = self.devices.shown.get().network.port;
+                Some(AboutDevice {
+                    name: own_name(),
+                    addresses: network::addresses_of(self, port.unwrap_or(PORT)).await,
+                })
+            }
+        };
+        let home = std::env::home_dir();
+        Welcome {
+            identity: self.identity.clone(),
+            rights: who.rights(),
+            home: home.map(|home| files::uri(&home)),
+            path_style: Some(files::STYLE),
+            device,
+        }
     }
 
     /// What an agent works with.

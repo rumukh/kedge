@@ -735,7 +735,7 @@ async fn panels_follow_every_client_that_shows_them() {
 
     // Another device, behind a bad connection.
     let proxy = Proxy::new(&rig).await;
-    let mut other = Follower::connect(proxy.options(&rig)).await;
+    let mut other = Follower::connect(proxy.options()).await;
     other.open_panel(&main).await;
     other.sees(&main, "0 clicks").await;
     client.does(&main, click("more")).await.unwrap();
@@ -782,7 +782,7 @@ async fn panels_follow_every_client_that_shows_them() {
         other
             .events
             .iter()
-            .any(|event| matches!(event, Event::Lost))
+            .any(|event| matches!(event, Event::Lost { .. }))
     );
 
     // In another folder, the extension works there.
@@ -819,7 +819,7 @@ async fn a_repeated_click_gets_its_answer_after_what_it_has_changed() {
     client.open_panel(&count).await;
     client.sees(&count, "v1: 0").await;
     let proxy = Proxy::holding(&rig, link::PANEL_CHANGED).await;
-    let mut other = Follower::connect(proxy.options(&rig)).await;
+    let mut other = Follower::connect(proxy.options()).await;
     other.open_panel(&count).await;
     other.sees(&count, "v1: 0").await;
 

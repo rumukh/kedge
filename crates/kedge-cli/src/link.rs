@@ -3,6 +3,8 @@
 use std::{
     collections::VecDeque,
     env,
+    future::pending,
+    mem,
     path::PathBuf,
     pin::pin,
     time::{Duration, Instant},
@@ -12,19 +14,29 @@ use ahp_types::{
     actions::StateAction,
     commands::ListSessionsResult,
     common::ROOT_RESOURCE_URI,
-    errors::ahp_error_codes::{CONFLICT, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
+    errors::ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
     state::{ChatState, SessionModelInfo, SessionState, SessionSummary, ToolInput, Turn},
 };
 use kedge_link::{
-    client::{Client, Event, Failure, HostProgram, LONGEST_SILENCE, Options},
-    extension::{Dispatched, HOST, HostState},
+    client::{Client, Event, Failure, HostProgram, NOT_WELCOME, Options, Patience, Target},
+    devices::{DEVICES, DevicesState},
+    extension::{Dispatched, HOST, HostState, STOP_HOST, StopHost, Welcome},
     extensions::{Confirmation, confirmation},
+    files,
     mirror::Mirror,
     place::Place,
+    remote::{
+        known::{Device, Known},
+        reach::Way,
+    },
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{sync::mpsc::UnboundedReceiver, task::JoinHandle, time::sleep};
+use tokio::{
+    sync::mpsc::UnboundedReceiver,
+    task::JoinHandle,
+    time::{sleep, sleep_until},
+};
 
 use crate::{screen, transcript, work};
 
@@ -37,6 +49,10 @@ const DELETED: &str = "The session was deleted.";
 
 /// If the host can't open a session for this long, a script gives up.
 const LONGEST_TROUBLE: Duration = Duration::from_secs(30);
+
+/// The same if another device can't be reached any more. The agent there goes on, and most networks
+/// come back.
+const LONGEST_OUTAGE: Duration = Duration::from_secs(300);
 
 /// Why something didn't work, for the user.
 pub type Result<T> = std::result::Result<T, String>;
@@ -52,11 +68,17 @@ pub struct Link {
     missed: VecDeque<Event>,
     /// How many of the newest turns of a chat we want at first.
     turns: u32,
-    /// If no host can be reached, a script wants to know at once. A person can do something about
-    /// it, and then it goes on.
+    /// What the host has said about itself.
+    welcome: Box<Welcome>,
+    /// The other device, if the host isn't on this one.
+    there: Option<Device>,
+    /// If no host can be reached, a script gives up. A person can do something about it, and then it
+    /// goes on.
     pub is_patient: bool,
-    /// Why there's no host at the moment.
-    no_host: Option<String>,
+    /// Why there's no host at the moment, and since when.
+    no_host: Option<(Instant, String)>,
+    /// The user knows that there's no connection.
+    is_lost: bool,
     /// Since when the host can't show something that we follow, and why.
     trouble: Option<(Instant, String)>,
     loading: Option<Loading>,
@@ -91,34 +113,73 @@ impl Talk {
     }
 }
 
+/// Whether every shell takes this for one word and nothing else. Users copy the commands that this
+/// program suggests, and a part of them can come from another device, which may be in the wrong hands
+/// by now.
+pub fn is_word(text: &str) -> bool {
+    let is_fine = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    !text.is_empty() && !text.starts_with('-') && text.chars().all(is_fine)
+}
+
+/// The same for a path in double quotes.
+pub fn is_quotable(path: &str) -> bool {
+    let is_fine = |c: char| c.is_alphanumeric() || r" -_.,+=@()/\:~".contains(c);
+    path.chars().all(is_fine) && !path.ends_with('\\')
+}
+
+/// How this program introduces itself.
+pub fn options(to: Target) -> Options {
+    let patience = match &to {
+        Target::Here { .. } => Patience::HERE,
+        Target::There(_) => Patience::THERE,
+    };
+    Options {
+        to,
+        name: "kedge-cli".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        patience,
+    }
+}
+
 impl Link {
-    /// If there's no host, this starts one.
-    pub async fn connect() -> Result<Self> {
+    /// Without the name of a device, it's this one. If there's no host here, this starts one.
+    pub async fn connect(on: Option<&str>) -> Result<Self> {
         let place = Place::from_env().map_err(|error| error.to_string())?;
+        if let Some(name) = on {
+            let device = Known::new(&place.folder).find(name)?;
+            let way = Way {
+                folder: place.folder,
+                device: device.id(),
+            };
+            return Self::connect_to(Target::There(way), Some(device)).await;
+        }
         let host = HostProgram {
             path: host_program()?,
             arguments: Vec::new(),
         };
-        Self::connect_to(place, Some(host)).await
+        Self::connect_here(place, Some(host)).await
     }
 
-    pub async fn connect_to(place: Place, host: Option<HostProgram>) -> Result<Self> {
-        let options = Options {
-            place,
-            name: "kedge-cli".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            host,
-            longest_silence: LONGEST_SILENCE,
+    pub async fn connect_here(place: Place, host: Option<HostProgram>) -> Result<Self> {
+        Self::connect_to(Target::Here { place, host }, None).await
+    }
+
+    async fn connect_to(to: Target, there: Option<Device>) -> Result<Self> {
+        let (client, mut events) = Client::connect(options(to)).await?;
+        let Some(Event::Connected { host: welcome, .. }) = events.recv().await else {
+            return Err(CLOSED.into());
         };
-        let (client, events) = Client::connect(options).await?;
         let mut link = Self {
             client,
             mirror: Mirror::default(),
             events,
             missed: VecDeque::new(),
             turns: 1,
+            welcome,
+            there,
             is_patient: false,
             no_host: None,
+            is_lost: false,
             trouble: None,
             loading: None,
         };
@@ -149,10 +210,40 @@ impl Link {
         &self.mirror
     }
 
+    // Which host it is.
+
+    /// The name of the device, if it's another one.
+    pub fn there(&self) -> Option<&str> {
+        self.there.as_ref().map(|device| &*device.name)
+    }
+
+    /// How the user can do something with the same host, for hints.
+    pub fn program(&self) -> String {
+        let Some(device) = &self.there else {
+            return "kedge".into();
+        };
+        match is_word(&device.name) {
+            true => format!("kedge --on {}", device.name),
+            false => format!("kedge --on {}", device.id()),
+        }
+    }
+
+    pub fn welcome(&self) -> &Welcome {
+        &self.welcome
+    }
+
     /// For requests that take long, so that something else can happen in the meantime.
     pub fn client(&self) -> Client {
         self.client.clone()
     }
+
+    /// A file or folder, the way it's written where the host is.
+    pub fn path(&self, uri: &str) -> String {
+        let style = self.welcome.path_style.unwrap_or(files::STYLE);
+        files::path_there(uri, style).unwrap_or_else(|| uri.to_owned())
+    }
+
+    // What happens.
 
     /// The next thing that happens. It's already in the mirror. `None` if it's something that
     /// [`Link::load_question`] has loaded.
@@ -161,11 +252,12 @@ impl Link {
             return Ok(Some(event));
         }
         self.check()?;
+        let end = self.end_of_patience();
         let loading = &mut self.loading;
         let loaded = async {
             match loading {
                 Some(loading) => (&mut loading.answer).await,
-                None => std::future::pending().await,
+                None => pending().await,
             }
         };
         let event = tokio::select! {
@@ -174,6 +266,7 @@ impl Link {
                 self.take_in_question(answer.ok().and_then(std::result::Result::ok));
                 return Ok(None);
             }
+            problem = give_up(end) => return Err(problem),
         };
         let event = self.take_in(event)?;
         self.take_in_the_rest();
@@ -192,22 +285,42 @@ impl Link {
         }
     }
 
+    /// When it makes no sense any more to wait for the host, and why.
+    fn end_of_patience(&self) -> Option<(Instant, String)> {
+        if self.is_patient {
+            return None;
+        }
+        let outage = match self.there {
+            Some(_) => LONGEST_OUTAGE,
+            // It couldn't be started.
+            None => Duration::ZERO,
+        };
+        let end = |problem: &Option<(Instant, String)>, patience| {
+            let (since, problem) = problem.as_ref()?;
+            Some((*since + patience, problem.clone()))
+        };
+        let ends = [
+            end(&self.no_host, outage),
+            end(&self.trouble, LONGEST_TROUBLE),
+        ];
+        ends.into_iter().flatten().min_by_key(|(at, _)| *at)
+    }
+
     /// Fails if it makes no sense to wait for the host.
     fn check(&self) -> Result<()> {
-        let is_long = |(since, _): &&(Instant, String)| since.elapsed() > LONGEST_TROUBLE;
-        let trouble = self.trouble.as_ref().filter(is_long);
-        match self
-            .no_host
-            .as_ref()
-            .or(trouble.map(|(_, problem)| problem))
-        {
-            Some(problem) if !self.is_patient => Err(problem.clone()),
+        match self.end_of_patience() {
+            Some((at, problem)) if at <= Instant::now() => Err(problem),
             _ => Ok(()),
         }
     }
 
+    /// Whether there's no host at the moment, so nobody knows what has become of a request.
+    pub fn has_no_host(&self) -> bool {
+        self.no_host.is_some()
+    }
+
     fn take_in(&mut self, event: Option<Event>) -> Result<Event> {
-        let event = event.ok_or("The connection to the host was closed.")?;
+        let event = event.ok_or(CLOSED)?;
         self.mirror_event(&event);
         Ok(event)
     }
@@ -215,14 +328,67 @@ impl Link {
     fn mirror_event(&mut self, event: &Event) {
         self.mirror.apply(event);
         match event {
-            Event::NoHost(problem) => self.no_host = Some(problem.clone()),
-            Event::Connected { .. } => self.no_host = None,
+            // The reason comes a moment later.
+            Event::Lost { .. } => {
+                if let (Some(name), None) = (self.there(), &self.no_host) {
+                    let problem = format!("There's no connection to {name}.");
+                    self.no_host = Some((Instant::now(), problem));
+                }
+            }
+            Event::NoHost(problem) => {
+                let since = self.no_host.take().map(|(since, _)| since);
+                self.no_host = Some((since.unwrap_or_else(Instant::now), problem.clone()));
+            }
+            Event::Connected { host, .. } => {
+                self.welcome.clone_from(host);
+                self.no_host = None;
+            }
             Event::Unavailable { problem, .. } => {
                 let since = self.trouble.take().map(|(since, _)| since);
                 self.trouble = Some((since.unwrap_or_else(Instant::now), problem.clone()));
             }
             Event::State(_) | Event::Gone(_) => self.trouble = None,
             _ => {}
+        }
+    }
+
+    /// What the user should know about the connection after this.
+    pub fn describe_connection(&mut self, event: &Event) -> Option<String> {
+        let text = match event {
+            Event::Lost { since } => match self.there() {
+                None => "The connection to the host is lost.".into(),
+                Some(name) => format!("No connection to {name} since {}.", work::clock(*since)),
+            },
+            Event::NoHost(problem) => format!("! {problem}"),
+            Event::Connected {
+                restarted: true, ..
+            } => "The host was restarted.".into(),
+            Event::Connected { .. } if self.is_lost => "Connected again.".into(),
+            _ => return None,
+        };
+        self.is_lost = !matches!(event, Event::Connected { .. });
+        Some(text)
+    }
+
+    /// Somebody is waiting for an answer, and should know at once why there's none.
+    fn tell_connection(&mut self) {
+        for event in mem::take(&mut self.missed) {
+            let is_new_host = matches!(
+                event,
+                Event::Connected {
+                    restarted: true,
+                    ..
+                }
+            );
+            // Others need to know this, too, and then they tell the user.
+            let text = match is_new_host {
+                true => None,
+                false => self.describe_connection(&event),
+            };
+            match text {
+                Some(text) => screen::note(&text),
+                None => self.missed.push_back(event),
+            }
         }
     }
 
@@ -257,6 +423,7 @@ impl Link {
         let mut answer = pin!(answer);
         let mut patience = pin!(sleep(MOMENT));
         let answer = loop {
+            let end = self.end_of_patience();
             tokio::select! {
                 // If the host ends right after it, the answer still counts.
                 biased;
@@ -269,14 +436,14 @@ impl Link {
                     // Once is enough.
                     patience.set(sleep(Duration::from_secs(3600)));
                 }
-                event = self.events.recv() => match self.take_in(event)? {
-                    // The user is waiting for the answer, too, and should know why there's none.
-                    Event::NoHost(problem) if self.is_patient => {
-                        screen::note(&format!("! {problem}"));
+                event = self.events.recv() => {
+                    let event = self.take_in(event)?;
+                    self.missed.push_back(event);
+                    if self.is_patient || self.there.is_some() {
+                        self.tell_connection();
                     }
-                    Event::NoHost(problem) => return Err(problem),
-                    event => self.missed.push_back(event),
                 }
+                problem = give_up(end) => return Err(problem),
             }
         };
         self.take_in_the_rest();
@@ -291,6 +458,53 @@ impl Link {
         let client = self.client.clone();
         let answer = self.hear(client.request(method, params)).await?;
         answer.map_err(|failure| failure.to_string())
+    }
+
+    /// The same for something that may not exist.
+    pub async fn find<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<Option<R>> {
+        let client = self.client.clone();
+        match self.hear(client.request(method, params)).await? {
+            Err(failure) if failure.code() == Some(NOT_FOUND) => Ok(None),
+            done => done.map(Some).map_err(|failure| failure.to_string()),
+        }
+    }
+
+    /// The same for the last thing that this device may do there. Then there may be no answer, but
+    /// if the other one doesn't let it in any more, it has worked.
+    pub async fn request_last(&mut self, method: &str, params: impl Serialize) -> Result<()> {
+        let client = self.client.clone();
+        let mut answer = pin!(client.request::<Value>(method, params));
+        loop {
+            let end = self.end_of_patience();
+            tokio::select! {
+                biased;
+                answer = &mut answer => {
+                    return answer.map(drop).map_err(|failure| failure.to_string());
+                }
+                event = self.events.recv() => match self.take_in(event)? {
+                    Event::NoHost(problem) if problem == NOT_WELCOME => return Ok(()),
+                    event => {
+                        self.missed.push_back(event);
+                        self.tell_connection();
+                    }
+                },
+                problem = give_up(end) => return Err(problem),
+            }
+        }
+    }
+
+    /// Returns when the host is about to end. The next one can stay.
+    pub async fn stop_host(&mut self) -> Result<()> {
+        let params = StopHost {
+            channel: HOST.into(),
+            instance: Some(self.host().identity.instance),
+        };
+        let stopped = self.request::<Value>(STOP_HOST, params);
+        stopped.await.map(drop)
     }
 
     /// The same for something in an extension that the user may have to say yes to first.
@@ -519,6 +733,17 @@ impl Link {
             .expect("it came with the connection")
     }
 
+    /// The devices that may connect to the host.
+    pub async fn devices(&mut self) -> Result<DevicesState> {
+        if self.mirror.devices.is_none() {
+            let client = self.client.clone();
+            let open = self.hear(client.subscribe(DEVICES, None)).await?;
+            open.map_err(|failure| failure.to_string())?;
+        }
+        let devices = self.mirror.devices.clone();
+        devices.ok_or_else(|| "This host doesn't know any other devices.".into())
+    }
+
     pub fn models(&self) -> &[SessionModelInfo] {
         let root = self.mirror.root.as_ref();
         let agent = root.and_then(|root| root.agents.first());
@@ -532,11 +757,58 @@ impl Link {
     }
 }
 
+const CLOSED: &str = "The connection to the host was closed.";
+
+/// Returns why it makes no sense to go on, but not before the time has come.
+async fn give_up(end: Option<(Instant, String)>) -> String {
+    match end {
+        Some((at, problem)) => {
+            sleep_until(at.into()).await;
+            problem
+        }
+        None => pending().await,
+    }
+}
+
 /// The host is installed next to this program.
-fn host_program() -> Result<PathBuf> {
+pub fn host_program() -> Result<PathBuf> {
     if let Some(path) = env::var_os("KEDGE_HOST").filter(|path| !path.is_empty()) {
         return Ok(path.into());
     }
     let program = env::current_exe().map_err(|error| error.to_string())?;
     Ok(program.with_file_name(format!("kedge-host{}", env::consts::EXE_SUFFIX)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_users_copy_into_a_shell_does_nothing_else() {
+        for fine in ["server", "mein-süßer_server.2", "7F3A"] {
+            assert!(is_word(fine), "{fine}");
+        }
+        for (path, is_fine) in [
+            ("/home/me/My project (2)", true),
+            (r"C:\Users\me\kedge", true),
+            (r"C:\Users\me\", false),
+        ] {
+            assert_eq!(is_quotable(path), is_fine, "{path}");
+        }
+        // PowerShell takes the curly quotes for straight ones.
+        for evil in [
+            "a\"; rm -rf ~; \"",
+            "a”; calc; “",
+            "$(id)",
+            "`id`",
+            "%PATH%",
+            "a\nid",
+            "a & calc",
+            "a | sh",
+            "a\u{202e}b",
+        ] {
+            assert!(!is_word(evil) && !is_quotable(evil), "{evil:?}");
+        }
+        assert!(!is_word("--on") && !is_word("two words") && !is_word(""));
+    }
 }

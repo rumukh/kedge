@@ -228,8 +228,11 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     assert_eq!(import_of(first), expected(ImportClient::Cli));
     assert_eq!(import_of(third), expected(ImportClient::Desktop));
     assert_eq!(extra(find(&own).meta.as_ref()).import, None);
-    let root = client.mirror.root.as_ref().unwrap();
-    assert_eq!(root.active_sessions, Some(5));
+    let has_all = |it: &Follower| {
+        let count = it.mirror.root.as_ref()?.active_sessions;
+        (count == Some(5)).then_some(())
+    };
+    client.until("the number of sessions", has_all).await;
 
     // Only the one that somebody opens gets into Kedge.
     client.open_all(&talk_of(&logs[0])).await;
@@ -422,7 +425,7 @@ async fn a_client_that_was_away_learns_what_an_import_has_changed() {
     rig.start_host_with(&[(LINGER, "100")]);
     let client = rig.client().await;
     let proxy = Proxy::new(&rig).await;
-    let mut away = Follower::connect(proxy.options(&rig)).await;
+    let mut away = Follower::connect(proxy.options()).await;
     let talk = talk_of(&log);
     away.open_all(&talk).await;
     proxy.close();
@@ -456,7 +459,7 @@ async fn a_failed_import_can_work_later() {
     rig.start_host();
     let mut client = rig.client().await;
     let proxy = Proxy::new(&rig).await;
-    let mut away = Follower::connect(proxy.options(&rig)).await;
+    let mut away = Follower::connect(proxy.options()).await;
     let talk = talk_of(&log);
     // Nothing can be saved there.
     let obstacle = rig.file_of(&talk);
