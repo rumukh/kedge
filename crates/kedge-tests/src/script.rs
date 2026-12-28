@@ -185,6 +185,7 @@ impl ModelProvider for ScriptedModel {
             accepts_images: true,
             price_step,
             cache_minutes: Some(if forgets { 3 } else { 60 }),
+            cache_minutes_from_start: None,
             cache_renews: true,
         };
         let mut models = vec![

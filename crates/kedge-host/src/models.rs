@@ -215,6 +215,7 @@ mod tests {
                 output: 1.5,
             }),
             cache_minutes: None,
+            cache_minutes_from_start: None,
             cache_renews: false,
         }
     }

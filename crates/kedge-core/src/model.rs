@@ -65,6 +65,9 @@ pub struct ModelInfo {
     /// How long the server keeps a conversation in its cache, from the start of the last request
     /// that had it. What's in there costs a fraction of the normal price. `None` if nobody knows.
     pub cache_minutes: Option<u32>,
+    /// Some servers promise to keep it for longer than that, but only from its first request on,
+    /// however many come after that one. It's in the cache until both times are over.
+    pub cache_minutes_from_start: Option<u32>,
     /// Whether it pays off to send the last request once more before that, because then the server
     /// keeps the conversation for as long again.
     pub cache_renews: bool,

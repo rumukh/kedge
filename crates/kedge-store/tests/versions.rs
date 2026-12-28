@@ -510,6 +510,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
     let mut sql = dump(&written);
     // More fields, in the middle of everything.
     for start in [
+        "{\"model_chosen\":{",
         "{\"prompt_accepted\":{",
         "{\"replied\":{",
         "{\"stretch_started\":{",

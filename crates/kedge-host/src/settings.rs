@@ -282,6 +282,8 @@ mod models {
         price_step: Option<PriceStep>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_minutes_from_start: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cache_renews: bool,
     }
@@ -322,6 +324,7 @@ mod tests {
                 output: 1.5,
             }),
             cache_minutes: Some(60),
+            cache_minutes_from_start: None,
             cache_renews: true,
         };
         let remembered = Remembered::open(folder.path()).unwrap();
@@ -359,6 +362,7 @@ mod tests {
             accepts_images: true,
             price_step,
             cache_minutes: Some(30),
+            cache_minutes_from_start: Some(12 * 60),
             cache_renews: false,
         };
         let step = PriceStep {

@@ -148,6 +148,7 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 price_step: prices.step(),
                 // That depends on the API.
                 cache_minutes: None,
+                cache_minutes_from_start: None,
                 cache_renews: false,
                 id: entry.id,
                 name: entry.name,

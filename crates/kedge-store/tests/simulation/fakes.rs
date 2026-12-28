@@ -1,6 +1,6 @@
 //! A model, its server and some tools. None of them is reliable.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use kedge_core::{
     agent::{Limits, ModelChoice, Setup, Work},
@@ -13,6 +13,8 @@ use kedge_core::{
     tool::{CallCheck, ToolOutcome, ToolSpec},
 };
 use serde_json::{json, value::RawValue};
+
+use crate::world::Time;
 
 /// SplitMix64. The same seed always gives the same run.
 #[derive(Clone)]
@@ -50,6 +52,8 @@ pub struct Kind {
     bytes_for_ten_tokens: u64,
     /// With more tokens than this, they cost more.
     price_step: Option<u64>,
+    /// Its server keeps a conversation for this many minutes, from the first request on.
+    promise: Option<u32>,
 }
 
 /// The models that the user can choose.
@@ -73,6 +77,7 @@ impl Kinds {
             limit: limit.max(25_000 / bytes_for_ten_tokens),
             bytes_for_ten_tokens,
             price_step: None,
+            promise: None,
         };
         let kind = |number| Kind {
             name: format!("model-{number}"),
@@ -86,21 +91,31 @@ impl Kinds {
 
     /// As different as real ones, only smaller.
     pub fn known(rng: &mut Rng) -> Self {
-        let kind = |name: &str, limit, bytes_for_ten_tokens, price_step| Kind {
+        let kind = |name: &str, limit, bytes_for_ten_tokens, price_step, promise| Kind {
             name: name.into(),
             limit,
             bytes_for_ten_tokens,
             price_step,
+            promise,
         };
         let bytes = rng.pick(&[24, 30, 36]);
         Self {
             kinds: vec![
-                kind("first-large", 30_000, 36, Some(12_000)),
-                kind("second-large", 25_000, 24, None),
-                kind("third-small", 12_000, bytes, None),
+                kind("first-large", 30_000, 36, Some(12_000), Some(240)),
+                kind("second-large", 25_000, 24, None, None),
+                kind("third-small", 12_000, bytes, None, None),
             ],
             are_known: true,
         }
+    }
+
+    /// Those that keep a conversation for so long, whenever the last request was.
+    pub fn promises(&self) -> HashMap<String, Time> {
+        let promises = self.kinds.iter().filter_map(|kind| {
+            let minutes = Time::from(kind.promise?);
+            Some((kind.name.clone(), minutes * 60_000))
+        });
+        promises.collect()
     }
 
     pub fn choose(&self, rng: &mut Rng) -> ModelChoice {
@@ -113,8 +128,12 @@ impl Kinds {
             long_context: kind
                 .price_step
                 .and_then(|_| rng.pick(&[None, Some(false), Some(true), Some(true)])),
-            cache_minutes: self.are_known.then_some(60),
-            cache_renews: self.are_known && rng.percent(80),
+            cache_minutes: match kind.promise {
+                Some(_) => Some(30),
+                None => self.are_known.then_some(60),
+            },
+            cache_minutes_from_start: kind.promise,
+            cache_renews: self.are_known && kind.promise.is_none() && rng.percent(80),
             ..ModelChoice::unknown(&kind.name)
         }
     }

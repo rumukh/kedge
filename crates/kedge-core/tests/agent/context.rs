@@ -595,6 +595,48 @@ fn a_long_break_is_longer_than_the_cache_lasts() {
     }
 }
 
+/// GPT's servers promise 12 hours, but those begin with the first request. So whoever goes on in the
+/// next morning may find nothing in the cache any more, although the last request was only a few
+/// hours ago.
+#[test]
+fn some_servers_count_from_the_start_of_a_conversation() {
+    let choice = ModelChoice {
+        cache_minutes: Some(30),
+        cache_minutes_from_start: Some(12 * 60),
+        ..claude()
+    };
+    let other = ModelChoice {
+        model: "claude-sonnet-5.6".into(),
+        ..choice.clone()
+    };
+    let at_leisure = || {
+        let mut rig = Rig::at_work(choice.clone());
+        rig.fill(300_000, &"x".repeat(23_000));
+        let asked = rig.asked();
+        rig.reply_to(&asked, vec![text("Done.")]);
+        rig
+    };
+    let is_smaller = |rig: &mut Rig, prompt: u128, pause: u64| {
+        rig.wait(Duration::from_secs(pause * 60));
+        let next = say(prompt, "Go on, please.", Delivery::Queue);
+        rig.send(next).unwrap();
+        let asked = rig.asked();
+        rig.reply_to(&asked, vec![text("Done.")]);
+        asked.size < 200_000
+    };
+    let mut rig = at_leisure();
+    assert!(!is_smaller(&mut rig, 2, 8 * 60));
+    assert!(!is_smaller(&mut rig, 3, 3 * 60 + 30));
+    // The 12 hours are over, but the last request is still there.
+    assert!(!is_smaller(&mut rig, 4, 50));
+    assert!(is_smaller(&mut rig, 5, 70));
+
+    // Another model's server has never seen it.
+    let mut rig = at_leisure();
+    rig.send(Input::UseModel(other)).unwrap();
+    assert!(is_smaller(&mut rig, 2, 70));
+}
+
 /// It isn't always the user who is away.
 #[test]
 fn a_command_that_takes_hours_is_a_long_break_too() {

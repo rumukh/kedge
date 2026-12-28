@@ -87,7 +87,7 @@ enum Happening {
     /// Something that this host has started comes to its end.
     Report {
         life: u32,
-        input: Input,
+        input: Box<Input>,
     },
     Wish(usize),
     Handover {
@@ -165,6 +165,8 @@ impl<D: Disk> World<D> {
         let mut checks = Checks::default();
         checks.parallel_calls = limits.parallel_calls;
         checks.after_break = model.kinds.are_known.then_some(after_break);
+        checks.promises = model.kinds.promises();
+        checks.model.clone_from(&first_model.model);
         let mut world = Self {
             rng,
             now: 0,
@@ -255,6 +257,12 @@ impl<D: Disk> World<D> {
         self.schedule(time, Happening::Wish(self.wishes.len() - 1));
     }
 
+    /// Something that a host has started comes to its end.
+    fn report(&mut self, after: Time, life: u32, input: Input) {
+        let input = Box::new(input);
+        self.schedule(after, Happening::Report { life, input });
+    }
+
     fn schedule(&mut self, after: Time, happening: Happening) {
         self.count += 1;
         self.happenings.insert(self.count, happening);
@@ -324,7 +332,7 @@ impl<D: Disk> World<D> {
             }
             Happening::Report { life, input } => {
                 if life == self.life && self.host.is_some() {
-                    self.deliver(input);
+                    self.deliver(*input);
                 }
             }
             Happening::Wish(number) => self.grant(number),
@@ -593,12 +601,12 @@ impl<D: Disk> World<D> {
                     time += after;
                     let request = id;
                     let input = Input::Reply { request, event };
-                    self.schedule(time, Happening::Report { life, input });
+                    self.report(time, life, input);
                 }
                 if let Some((after, error)) = stream.failure {
                     let request = id;
                     let input = Input::ReplyFailed { request, error };
-                    self.schedule(time + after, Happening::Report { life, input });
+                    self.report(time + after, life, input);
                 }
             }
             Action::Refresh { id, request, until } => {
@@ -612,21 +620,20 @@ impl<D: Disk> World<D> {
                     request: id,
                     result,
                 };
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
             // The rest of the stream still arrives now and then. Nobody may care.
             Action::Abort { id } => {
                 host.aborted.insert(id);
                 let is_late = self.rng.percent(50);
                 self.happenings.retain(|_, happening| match happening {
-                    Happening::Report {
-                        input:
-                            Input::Reply { request, .. }
-                            | Input::ReplyFailed { request, .. }
-                            | Input::Refreshed { request, .. }
-                            | Input::Advised { request, .. },
-                        ..
-                    } => *request != id || is_late,
+                    Happening::Report { input, .. } => match **input {
+                        Input::Reply { request, .. }
+                        | Input::ReplyFailed { request, .. }
+                        | Input::Refreshed { request, .. }
+                        | Input::Advised { request, .. } => request != id || is_late,
+                        _ => true,
+                    },
                     _ => true,
                 });
                 let left: HashSet<u64> = self.happenings.keys().copied().collect();
@@ -653,14 +660,14 @@ impl<D: Disk> World<D> {
                 };
                 let longest = self.rng.pick(&[1, 50, 10_000]);
                 let time = self.rng.below(longest);
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
             Action::Check(work) => {
                 self.checks.wants_check(&work);
                 let (call, check) = (work.call, fakes::check(&work));
                 let input = Input::Checked { call, check };
                 let time = self.rng.below(5);
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
             Action::Run(work) => {
                 self.checks.runs(&work);
@@ -668,7 +675,7 @@ impl<D: Disk> World<D> {
                 let (call, outcome) = (work.call, fakes::outcome(&work, false));
                 host.works.insert(call, work);
                 let input = Input::Ran { call, outcome };
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
             Action::Cancel { call } => {
                 let work = &host.works[&call];
@@ -676,13 +683,13 @@ impl<D: Disk> World<D> {
                     let outcome = fakes::outcome(work, true);
                     let input = Input::Ran { call, outcome };
                     let time = self.rng.below(500);
-                    self.schedule(time, Happening::Report { life, input });
+                    self.report(time, life, input);
                 }
             }
             Action::Wake { at } => {
                 let time = at.since(self.wall_clock()).as_millis() as u64;
                 let input = Input::Wake;
-                self.schedule(time, Happening::Report { life, input });
+                self.report(time, life, input);
             }
         }
     }

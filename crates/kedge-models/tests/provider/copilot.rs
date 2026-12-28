@@ -143,6 +143,7 @@ async fn models_that_cannot_be_called_are_left_out() {
             // Long requests cost the same.
             price_step: None,
             cache_minutes: Some(60),
+            cache_minutes_from_start: None,
             cache_renews: true,
         }
     );

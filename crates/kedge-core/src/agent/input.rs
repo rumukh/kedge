@@ -165,6 +165,9 @@ pub struct ModelChoice {
     /// See [`ModelInfo::cache_minutes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_minutes: Option<u32>,
+    /// See [`ModelInfo::cache_minutes_from_start`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_minutes_from_start: Option<u32>,
     /// See [`ModelInfo::cache_renews`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_renews: bool,
@@ -180,6 +183,7 @@ impl ModelChoice {
             price_step: info.price_step.map(|step| step.tokens),
             long_context,
             cache_minutes: info.cache_minutes,
+            cache_minutes_from_start: info.cache_minutes_from_start,
             cache_renews: info.cache_renews,
         }
     }
@@ -194,6 +198,7 @@ impl ModelChoice {
             price_step: None,
             long_context: None,
             cache_minutes: None,
+            cache_minutes_from_start: None,
             cache_renews: false,
         }
     }

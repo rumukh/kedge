@@ -37,6 +37,10 @@ pub struct Checks {
     pub after_break: Option<u64>,
     /// Then the host can't know how long a break was.
     pub clock_was_set: bool,
+    /// How long the servers of some models keep a conversation, from its first request on.
+    pub promises: HashMap<String, Time>,
+    /// The user's choice.
+    pub model: String,
 
     accepted: HashMap<PromptId, Prompt>,
     removed: HashSet<PromptId>,
@@ -52,6 +56,8 @@ pub struct Checks {
     running: HashMap<ExecutionId, bool>,
     tool_states: HashMap<String, Value>,
     stretches: usize,
+    /// When the current one has begun.
+    began: Time,
     last_request: Option<(usize, Vec<String>)>,
     sent: HashMap<RequestId, Sent>,
     /// The last one with an answer. The server has it in its cache.
@@ -232,14 +238,15 @@ impl Checks {
             }
             Record::StretchStarted(stretch) => {
                 self.all_calls_have_ended();
-                self.stretches += 1;
-                self.counts.stretches += 1;
-                self.counts.summaries += usize::from(stretch.summary.is_some());
                 if stretch.why == StretchReason::Break {
-                    let is_real = self.clock_was_set || self.is_after_break(now);
+                    let is_real = self.clock_was_set || self.is_after_break(&self.model, now);
                     assert!(is_real, "there was no long break");
                     self.counts.breaks += 1;
                 }
+                self.stretches += 1;
+                self.began = now;
+                self.counts.stretches += 1;
+                self.counts.summaries += usize::from(stretch.summary.is_some());
                 if self.turn.is_none() {
                     // The session has moved, so the tools start over.
                     self.tool_states.clear();
@@ -336,7 +343,8 @@ impl Checks {
                     answered.at = answered.at.max(self.sent[request].at);
                 }
             }
-            Record::ModelChosen(_) | Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
+            Record::ModelChosen(choice) => self.model.clone_from(&choice.model),
+            Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
         }
     }
 
@@ -345,10 +353,15 @@ impl Checks {
         (self.kept, self.has_failed) = (0, false);
     }
 
-    /// Whether the server has forgotten everything.
-    fn is_after_break(&self, now: Time) -> bool {
-        let answered = self.answered.as_ref();
-        answered.is_some_and(|sent| now - sent.at >= HOUR)
+    /// Whether the server of this model has forgotten everything.
+    fn is_after_break(&self, model: &str, now: Time) -> bool {
+        let Some(last) = &self.answered else {
+            return false;
+        };
+        let has_it = last.model == model && last.stretch == self.stretches;
+        let promise = self.promises.get(model).filter(|_| has_it);
+        let is_promised = promise.is_some_and(|time| now - self.began < *time);
+        now - last.at >= HOUR && !is_promised
     }
 
     /// The last request comes once more, only to stay in the server's cache.
@@ -360,7 +373,7 @@ impl Checks {
             && last.effort == request.effort
             && last.lines == lines_of(request);
         assert!(is_same, "the server doesn't know this one");
-        let is_late = !self.clock_was_set && self.is_after_break(now);
+        let is_late = !self.clock_was_set && self.is_after_break(&request.model, now);
         assert!(!is_late, "the server has forgotten it");
         assert!(self.kept < 4, "the user doesn't come back that soon");
         assert!(!self.has_failed && !self.is_refused, "it didn't work");
@@ -405,7 +418,7 @@ impl Checks {
             lines: lines.clone(),
         };
         self.sent.insert(id, sent);
-        let is_expensive = self.is_after_break(now) && !self.clock_was_set;
+        let is_expensive = !self.clock_was_set && self.is_after_break(&request.model, now);
         if is_summary(request) {
             let is_told = request.history.len() == 1;
             assert!(is_told || !is_expensive, "everything again for a summary");

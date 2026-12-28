@@ -23,7 +23,7 @@ use super::{
     input::ModelChoice,
     record::{Stretch, StretchReason},
     retell::retell,
-    state::{Counted, Measured, State},
+    state::{Answered, Counted, Measured, State},
     words,
 };
 use crate::{
@@ -451,13 +451,24 @@ fn limit_at(state: &State, setup: &Setup, now: Timestamp) -> u64 {
 /// which is small from the start.
 fn is_after_break(state: &State, now: Timestamp) -> bool {
     let minutes = state.carried.model.cache_minutes.unwrap_or(HOUR);
-    is_older(state, now, minutes.max(HOUR))
+    is_forgotten(state, now, minutes.max(HOUR))
 }
 
-/// Whether the last request was sent this many minutes ago, or earlier.
-fn is_older(state: &State, now: Timestamp, minutes: u32) -> bool {
-    let age = state.carried.asked.map(|asked| now.since(asked));
-    age.is_some_and(|age| age >= Duration::from_secs(60 * u64::from(minutes)))
+/// Whether the last request was sent this many minutes ago, or earlier, and the server hasn't
+/// promised to keep the conversation for longer.
+fn is_forgotten(state: &State, now: Timestamp, minutes: u32) -> bool {
+    let is_over = |start: Timestamp, minutes: u32| {
+        now.since(start) >= Duration::from_secs(60 * u64::from(minutes))
+    };
+    let (carried, model) = (&state.carried, &state.carried.model);
+    let is_known = |last: &Answered| last.model == model.model;
+    let is_promised = match (&state.stretch, model.cache_minutes_from_start) {
+        (Some(head), Some(minutes)) => {
+            state.answered.as_ref().is_some_and(is_known) && !is_over(head.since, minutes)
+        }
+        _ => false,
+    };
+    !is_promised && carried.asked.is_some_and(|asked| is_over(asked, minutes))
 }
 
 /// The most tokens a request to this model may have if nothing goes wrong.
@@ -601,7 +612,7 @@ fn to_summarise(
 ) -> Vec<Arc<Message>> {
     let model = &state.carried.model;
     let is_accepted = state.carried.trouble.too_long == 0 && state.refused.is_none();
-    let is_cached = !is_older(state, now, model.cache_minutes.unwrap_or(HOUR));
+    let is_cached = !is_forgotten(state, now, model.cache_minutes.unwrap_or(HOUR));
     let last = state.measured.as_ref();
     let last = last.filter(|_| is_accepted && is_cached);
     if let Some(last) = last.filter(|last| model.can_repeat(last)) {
