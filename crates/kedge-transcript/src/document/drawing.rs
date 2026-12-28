@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::row::{Content, Drawn, Frame, Gap, Key, Place, Row};
 use crate::{
     call::problem,
-    drawings::{Draw, Drawings, Painter, Shown, Subject},
+    drawings::{Drawings, Painter, Shown, Subject},
     markdown::{Block, Kind, Markdown, Nest},
     parts::MISSING,
 };
@@ -26,7 +26,8 @@ pub fn rows(block: Key, head: Drawn, shown: &Shown) -> Vec<Row> {
         gap,
         level: 0,
         frame: Frame::Extension { is_last: false },
-        wants: None,
+        subject: None,
+        is_wanted: false,
         content,
     };
     let mut rows = vec![row(HEAD, Gap::Small, Arc::new(Content::Drawn(head)))];
@@ -49,6 +50,15 @@ pub fn rows(block: Key, head: Drawn, shown: &Shown) -> Vec<Row> {
     rows
 }
 
+/// Notes in each of these rows what they're about. Any of them can be the only one that somebody
+/// sees.
+pub fn mark(rows: &mut [Row], subject: &Arc<Subject>, is_wanted: bool) {
+    for row in rows {
+        row.subject = Some(subject.clone());
+        row.is_wanted = is_wanted;
+    }
+}
+
 /// Whether a block goes on with the code of the one before it.
 fn goes_on(block: &Block) -> bool {
     matches!(&block.kind, Kind::Code(code) if !code.is_first)
@@ -60,37 +70,49 @@ pub fn count_pieces(blocks: &[Arc<Block>]) -> usize {
     1 + more.count()
 }
 
-/// Goes back to where the code starts that this block is a piece of. An extension draws all of it.
-pub fn start_of_code(text: &Markdown, mut block: usize) -> usize {
-    while block > 0 && text.blocks().get(block).is_some_and(|it| goes_on(it)) {
-        block -= 1;
+/// The first block whose rows have to be made again if this one is different. As soon as some code
+/// is complete, an extension can draw all of it. Before that, its start stays as it is, or long code
+/// would take more and more time while it's written.
+pub fn first_to_show(text: &Markdown, block: usize) -> usize {
+    let blocks = text.blocks();
+    let before = blocks.iter().take(block + 1).rev();
+    let back = before.take_while(|block| goes_on(block)).count();
+    let start = block.saturating_sub(back);
+    let is_done = |start: usize| start + count_pieces(&blocks[start..]) <= text.done();
+    match block < blocks.len() && back > 0 && is_done(start) {
+        true => start,
+        false => block,
     }
-    block
 }
 
 /// A block of code that an extension can draw.
 pub struct Drawable<'a> {
-    pub subject: Arc<Subject>,
+    pub subject: Subject,
     pub painter: &'a Painter,
     /// How many blocks it has.
     pub count: usize,
 }
 
 impl<'a> Drawable<'a> {
-    /// `None` if there isn't one here, or if it isn't complete.
+    /// `None` if none starts here, or if it isn't complete.
     pub fn find(text: &Markdown, index: usize, drawings: &'a Drawings) -> Option<Self> {
         let blocks = &text.blocks()[index..];
         let first = blocks.first()?;
         let Kind::Code(code) = &first.kind else {
             return None;
         };
+        if !code.is_first {
+            return None;
+        }
         let language = code.fence.language();
         let painter = drawings.painter(&language)?;
         // In a quote or right behind the sign of a list, a drawing wouldn't look as if it belonged
         // there.
-        let is_beside = !first.markers.is_empty() || first.nest.contains(&Nest::Quote);
+        if !first.markers.is_empty() || first.nest.contains(&Nest::Quote) {
+            return None;
+        }
         let count = count_pieces(blocks);
-        if !code.is_first || is_beside || index + count > text.done() {
+        if index + count > text.done() {
             return None;
         }
         let mut code = String::new();
@@ -103,9 +125,8 @@ impl<'a> Drawable<'a> {
             }
             code.push_str(&piece.text.written(0..piece.text.text().len()));
         }
-        let subject = Arc::new(Subject::Code(Draw { language, code }));
         Some(Self {
-            subject,
+            subject: Subject::Code { language, code },
             painter,
             count,
         })

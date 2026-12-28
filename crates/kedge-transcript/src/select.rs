@@ -15,6 +15,7 @@ use crate::{
     call::Detail,
     diff,
     document::{Content, Document, Key, Row},
+    drawings::Subject,
     markdown::{Block, Code, Kind, Table},
     rich::Rich,
 };
@@ -91,7 +92,10 @@ impl Selection {
 
     pub fn all(document: &Document) -> Option<Self> {
         let rows = document.rows();
-        let mut texts = rows.iter().filter(|row| length(&row.content) > 0);
+        // Code that's only a picture at the moment is still text for whoever copies it.
+        let is_code = |row: &Row| matches!(row.subject.as_deref(), Some(Subject::Code { .. }));
+        let has_text = |row: &&Row| length(&row.content) > 0 || is_code(row);
+        let mut texts = rows.iter().filter(has_text);
         let first = texts.next()?;
         let last = texts.next_back().unwrap_or(first);
         let start = Place::new(first, 0);

@@ -6,11 +6,11 @@ use gpui_kit::*;
 use kedge_link::{
     client::Failure,
     extensions::{
-        CommandSpec, EXTENSIONS, ExtensionsState, Listed, ListedStatus, RENDER, Render as Order,
-        Rendered, Suggested, Theme,
+        CommandSpec, EXTENSIONS, ExtensionsState, Listed, ListedStatus, RENDER, Render, Rendered,
+        Suggested, Theme,
     },
 };
-use kedge_transcript::drawings::{Draw, Painter, Painters};
+use kedge_transcript::drawings::{Painter, Painters};
 use serde::{Deserialize, Serialize};
 
 use crate::{door::Door, reader::Update};
@@ -209,14 +209,15 @@ impl Extensions {
     pub fn draw(
         &self,
         session: Uri,
-        draw: &Draw,
+        language: &str,
+        code: &str,
     ) -> BoxFuture<'static, Result<Option<String>, Failure>> {
-        let order = Order {
+        let render = Render {
             channel: session,
-            language: draw.language.clone(),
-            code: draw.code.clone(),
+            language: language.to_owned(),
+            code: code.to_owned(),
         };
-        let drawn = self.door.ask::<Rendered>(RENDER, &order);
+        let drawn = self.door.ask::<Rendered>(RENDER, &render);
         let drawn = drawn.map(|drawn| Ok(drawn?.tree.map(|tree| tree.get().to_owned())));
         drawn.boxed()
     }

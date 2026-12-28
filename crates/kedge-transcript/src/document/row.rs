@@ -81,8 +81,10 @@ pub struct Row {
     /// How far it's indented, because it belongs to something above it.
     pub level: u8,
     pub frame: Frame,
-    /// What has to be drawn as soon as somebody sees this row.
-    pub wants: Option<Arc<Subject>>,
+    /// What an extension has drawn here, or could draw.
+    pub subject: Option<Arc<Subject>>,
+    /// Somebody has to ask for that as soon as this row is visible.
+    pub is_wanted: bool,
     pub content: Arc<Content>,
 }
 
@@ -94,7 +96,8 @@ impl Row {
             && self.gap == other.gap
             && self.level == other.level
             && self.frame == other.frame
-            && self.wants == other.wants
+            && self.is_wanted == other.is_wanted
+            && self.subject == other.subject
             && Arc::ptr_eq(&self.content, &other.content)
     }
 }

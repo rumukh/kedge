@@ -17,7 +17,7 @@ use ahp_types::{commands::ResourceReadResult, state::ChatState};
 use crate::{
     call::{Detail, Section},
     contents::{Contents, Read},
-    drawings::{Drawings, Painters, Shown, Subject},
+    drawings::{Drawings, Order, Painters, Shown, Subject},
     markdown::Kind,
     parts::Sheet,
     safe,
@@ -422,57 +422,44 @@ impl Document {
 
     /// These rows are on the screen. Returns what has to be drawn for them and for those nearby. It
     /// says that only once, and [`Self::drawn`] is the answer.
-    pub fn see(&mut self, rows: Range<usize>) -> Vec<Arc<Subject>> {
+    pub fn see(&mut self, rows: Range<usize>) -> Vec<Order> {
         let last = self.rows.len();
         let start = rows.start.saturating_sub(NEARBY).min(last);
         self.near = start..(rows.end + NEARBY).min(last);
         let wanted = self.rows[self.near.clone()].iter();
-        let wanted = wanted.filter_map(|row| row.wants.as_ref());
+        let wanted = wanted.filter(|row| row.is_wanted);
+        let mut subjects: Vec<_> = wanted.filter_map(|row| row.subject.as_ref()).collect();
+        subjects.dedup();
         let drawings = &mut self.around.drawings;
-        wanted
-            .filter(|subject| drawings.ask(subject))
-            .cloned()
-            .collect()
+        let orders = subjects.into_iter().filter_map(|it| drawings.ask(it));
+        orders.collect()
     }
 
-    /// Whether somebody waits for what comes of this subject.
-    pub fn waits_for(&self, subject: &Subject) -> bool {
-        self.around.drawings.is_coming(subject)
+    /// The order that somebody waits for, if there's one about this subject.
+    pub fn order(&self, subject: Subject) -> Option<Order> {
+        self.around.drawings.order(subject)
     }
 
-    /// Takes what was made for a subject, or why that didn't work. If it's empty, the extension
-    /// doesn't want to draw this.
-    pub fn drawn(&mut self, subject: &Subject, result: Result<Sheet, String>) -> Vec<Change> {
+    /// Takes what was made for an order, or why that didn't work. If it's empty, the extension
+    /// doesn't want to draw this. Nothing happens if there's a newer order by now.
+    pub fn drawn(&mut self, order: &Order, result: Result<Sheet, String>) -> Vec<Change> {
         let shown = match result {
             Ok(sheet) if sheet.is_empty() => Shown::Nothing,
             Ok(sheet) => Shown::Sheet(Arc::new(sheet)),
             Err(problem) => Shown::Failed(safe::message(&problem).into_owned()),
         };
-        let seen = self.drawings_nearby();
         let drawings = &mut self.around.drawings;
-        drawings.arrived(subject, shown);
-        let is_seen = |it: &Subject| it == subject || seen.iter().any(|seen| **seen == *it);
-        let gone = drawings.make_room(is_seen);
-        self.renew(|turn| {
-            turn.forget_subjects(|it| it == subject || gone.iter().any(|gone| **gone == *it))
-        })
+        if !drawings.answered(order, shown) {
+            return Vec::new();
+        }
+        let near = self.rows.iter().take(self.near.end).skip(self.near.start);
+        let mut seen: Vec<_> = near.filter_map(|row| row.subject.as_ref()).collect();
+        seen.push(&order.subject);
+        seen.dedup();
+        let mut gone = drawings.make_room(|it| seen.iter().any(|seen| ***seen == *it));
+        gone.push(order.subject.clone());
+        self.renew(|turn| turn.forget_subjects(&gone))
     }
-
-    /// What was drawn for the rows on the screen.
-    fn drawings_nearby(&self) -> Vec<Arc<Subject>> {
-        let rows = self.rows.iter().take(self.near.end).skip(self.near.start);
-        let framed = rows.filter(|row| matches!(row.frame, Frame::Extension { .. }));
-        let mut parts: Vec<(u32, u32)> = framed.map(|row| (row.key.turn, row.key.part)).collect();
-        parts.dedup();
-        let items = parts.into_iter().filter_map(|(turn, part)| {
-            let turn = self.turns.iter().find(|it| it.number == turn)?;
-            turn.items.iter().find(|item| item.part == part)
-        });
-        items
-            .flat_map(|item| item.subjects().iter().cloned())
-            .collect()
-    }
-
     /// If a row is in the drawing of a block of code: all rows of that drawing, and those of the code
     /// as the model has written it.
     pub(crate) fn written(&self, index: usize) -> Option<(Range<usize>, Vec<Row>)> {
@@ -624,7 +611,8 @@ impl Document {
             gap: Gap::None,
             level: 0,
             frame: Frame::None,
-            wants: None,
+            subject: None,
+            is_wanted: false,
             content: Arc::new(Content::Older(state.clone())),
         });
         row.into_iter().collect()

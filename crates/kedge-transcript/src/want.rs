@@ -7,7 +7,7 @@ use ahp_types::{
     state::{ToolCallCancellationReason, ToolCallConfirmationReason},
 };
 
-use crate::{contents::Read, document::Wish, drawings::Draw, link::Target};
+use crate::{contents::Read, document::Wish, drawings::Order, link::Target};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -36,7 +36,7 @@ pub enum Want {
     Read(Read),
     /// An extension should draw a block of code, with `x-kedge/render`. Its answer goes to
     /// [`Transcript::drawn`](crate::view::Transcript::drawn).
-    Draw(Draw),
+    Draw(Order),
     /// A link, or a file that the agent has named.
     Open(Target),
 }

@@ -241,8 +241,9 @@ impl Turn {
     }
 
     /// The same for rows with something that an extension has drawn or could draw.
-    pub fn forget_subjects(&mut self, is_gone: impl Fn(&Subject) -> bool) -> bool {
-        self.forget_items(|item| item.subjects().iter().any(|subject| is_gone(subject)))
+    pub fn forget_subjects(&mut self, subjects: &[Arc<Subject>]) -> bool {
+        let is_it = |subject: &Arc<Subject>| subjects.contains(subject);
+        self.forget_items(|item| item.subjects().iter().any(is_it))
     }
 
     /// The same for what the user sees of tools, and for code in these languages.
@@ -296,7 +297,6 @@ impl Turn {
             closed: &around.closed,
             contents: &mut around.contents,
             drawings: &around.drawings,
-            subjects: Vec::new(),
             failure: self.failure().map(|item| item.part),
             device: around.device.as_deref(),
             is_view_only: around.is_view_only,
@@ -449,7 +449,8 @@ impl Turn {
                 gap: if index == 0 { Gap::Turn } else { Gap::None },
                 level: 0,
                 frame: Frame::None,
-                wants: None,
+                subject: None,
+                is_wanted: false,
                 content: Arc::new(Content::Prompt(prompt)),
             }
         });
@@ -513,7 +514,8 @@ fn other<'a>(key: Key, content: Content, mut old: impl Iterator<Item = &'a Row>)
         gap: Gap::Medium,
         level: 0,
         frame: Frame::None,
-        wants: None,
+        subject: None,
+        is_wanted: false,
         content: same.map_or_else(|| Arc::new(content), |row| row.content.clone()),
     }
 }

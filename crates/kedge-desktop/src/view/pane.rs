@@ -854,7 +854,7 @@ impl Pane {
                 })
                 .detach();
             }
-            Want::Draw(draw) => self.draw(draw, cx),
+            Want::Draw(order) => self.draw(order, cx),
             Want::Open(target) => {
                 let this = cx.weak_entity();
                 let missing = move |path: &Path, cx: &mut App| {

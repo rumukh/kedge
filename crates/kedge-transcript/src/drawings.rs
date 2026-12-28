@@ -16,24 +16,38 @@ use crate::{contents::Read, parts::Sheet};
 /// made first go, unless somebody sees them. They're made again if somebody goes back to them.
 const MOST_MEMORY: usize = 32 << 20;
 
-/// A block of code in a language that an extension can draw.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Draw {
-    /// In lower case.
-    pub language: String,
-    /// As the model has written it.
-    pub code: String,
-}
-
 /// Something to draw. Two that are the same look the same.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Subject {
-    /// Its extension has to be asked for the tree of parts.
-    Code(Draw),
+    /// A block of code. Its extension has to be asked for the tree of parts.
+    Code {
+        /// In lower case.
+        language: String,
+        /// As the model has written it.
+        code: String,
+    },
     /// What Kedge knows about a call, as JSON. The tree is in there.
     Details(String),
     /// The same, but it has to be loaded.
     Far(Read),
+}
+
+/// The wish to have something drawn. If somebody else has to draw it later on, there's another one,
+/// and an answer to this one doesn't count any more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    pub subject: Arc<Subject>,
+    number: u64,
+}
+
+impl Order {
+    /// Its language and the code, if that's what it's about.
+    pub fn code(&self) -> Option<(&str, &str)> {
+        match &*self.subject {
+            Subject::Code { language, code } => Some((language, code)),
+            Subject::Details(_) | Subject::Far(_) => None,
+        }
+    }
 }
 
 /// The extension that draws a language. Another version of it can do that in another way.
@@ -55,7 +69,7 @@ pub fn make(subject: &Subject, json: &str) -> Result<Sheet, String> {
         view: Option<&'a RawValue>,
     }
     let tree = match subject {
-        Subject::Code(_) => Some(json),
+        Subject::Code { .. } => Some(json),
         Subject::Details(_) | Subject::Far(_) => {
             let details: Details = serde_json::from_str(json)
                 .map_err(|_| "The host has sent something that Kedge can't read.")?;
@@ -75,8 +89,9 @@ pub struct Drawings {
     /// Extensions may not draw anything here.
     pub is_off: bool,
     known: HashMap<Arc<Subject>, Known>,
-    /// How many have arrived.
-    count: usize,
+    /// How many orders there were, and how many answers.
+    orders: u64,
+    answers: u64,
     /// While this is set, what didn't work is wanted again.
     pub tries_again: bool,
 }
@@ -85,11 +100,12 @@ pub struct Drawings {
 struct Known {
     /// It stays until there's a newer one.
     shown: Shown,
-    /// Who was asked last.
+    /// Who has made that. Nobody has to, if it's what a tool has for the user.
     painter: Option<Painter>,
-    is_coming: bool,
-    /// The number of its arrival.
-    number: usize,
+    /// Somebody is at it: the number of the order, and who got it.
+    order: Option<(u64, Option<Painter>)>,
+    /// The number of its answer.
+    age: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -131,65 +147,104 @@ impl Drawings {
             return (Shown::Unknown, true);
         };
         let has_failed = matches!(known.shown, Shown::Failed(_)) && self.tries_again;
-        let is_old = known.painter.as_ref() != painter;
-        let is_wanted = !known.is_coming && (is_old || has_failed);
-        (known.shown.clone(), is_wanted)
+        let is_wanted = match &known.order {
+            Some((_, asked)) => asked.as_ref() != painter,
+            None => known.painter.as_ref() != painter || has_failed,
+        };
+        // Nobody should take the drawing of one extension for one of another.
+        let extension = |painter: Option<&Painter>| painter.map(|it| it.extension.clone());
+        let shown = match extension(known.painter.as_ref()) == extension(painter) {
+            true => known.shown.clone(),
+            false => Shown::Unknown,
+        };
+        (shown, is_wanted)
     }
 
-    /// Notes that somebody asks for it now. Returns whether nobody has done that before.
-    pub fn ask(&mut self, subject: &Arc<Subject>) -> bool {
+    /// Somebody wants to see it now. `None` if it's on its way already.
+    pub fn ask(&mut self, subject: &Arc<Subject>) -> Option<Order> {
         let painter = match &**subject {
-            Subject::Code(draw) => self.painters.get(&draw.language).cloned(),
+            Subject::Code { language, .. } => self.painters.get(language).cloned(),
             Subject::Details(_) | Subject::Far(_) => None,
         };
         let known = self.known.entry(subject.clone()).or_default();
-        if known.is_coming {
-            return false;
+        if matches!(&known.order, Some((_, asked)) if *asked == painter) {
+            return None;
         }
-        (known.painter, known.is_coming) = (painter, true);
+        self.orders += 1;
+        known.order = Some((self.orders, painter));
+        Some(Order {
+            subject: subject.clone(),
+            number: self.orders,
+        })
+    }
+
+    /// The order that somebody waits for.
+    pub fn order(&self, subject: Subject) -> Option<Order> {
+        let (number, _) = self.known.get(&subject)?.order.as_ref()?;
+        Some(Order {
+            subject: subject.into(),
+            number: *number,
+        })
+    }
+
+    /// Returns whether anybody still waits for this answer.
+    pub fn answered(&mut self, order: &Order, shown: Shown) -> bool {
+        let Some(known) = self.known.get_mut(&order.subject) else {
+            return false;
+        };
+        let answered = known.order.take_if(|(number, _)| *number == order.number);
+        let Some((_, painter)) = answered else {
+            return false;
+        };
+        self.answers += 1;
+        (known.shown, known.painter, known.age) = (shown, painter, self.answers);
         true
     }
 
-    /// Whether somebody waits for it.
-    pub fn is_coming(&self, subject: &Subject) -> bool {
-        self.known.get(subject).is_some_and(|it| it.is_coming)
-    }
-
-    pub fn arrived(&mut self, subject: &Subject, shown: Shown) {
-        self.count += 1;
-        // Nobody has asked for it if the user has just switched that off.
-        if let Some(known) = self.known.get_mut(subject) {
-            (known.shown, known.is_coming, known.number) = (shown, false, self.count);
-        }
-    }
-
-    /// Forgets the oldest ones if they need too much memory. `is_seen` says which of them have to
-    /// stay. Returns those that are gone.
+    /// Forgets the oldest ones if all of them need too much memory. `is_seen` says which of them
+    /// have to stay. Returns those that are gone.
     pub fn make_room(&mut self, is_seen: impl Fn(&Subject) -> bool) -> Vec<Arc<Subject>> {
-        let mut all: Vec<(usize, usize, Arc<Subject>)> = Vec::new();
-        for (subject, known) in &self.known {
-            if let Shown::Sheet(sheet) = &known.shown {
-                all.push((known.number, sheet.memory(), subject.clone()));
-            }
+        let all = self.known.iter();
+        let mut used: usize = all.map(|(subject, known)| known.memory(subject)).sum();
+        if used <= MOST_MEMORY {
+            return Vec::new();
         }
-        let mut used: usize = all.iter().map(|(_, memory, _)| memory).sum();
-        all.sort_by_key(|(number, ..)| *number);
+        let done = self.known.iter().filter(|(_, known)| known.order.is_none());
+        let done = done.map(|(subject, known)| (known.age, subject.clone()));
+        let mut done: Vec<(u64, Arc<Subject>)> = done.collect();
+        done.sort_by_key(|(age, _)| *age);
         let mut gone = Vec::new();
-        for (_, memory, subject) in all {
+        for (_, subject) in done {
             if used <= MOST_MEMORY {
                 break;
             }
-            if !is_seen(&subject) {
-                self.known.remove(&subject);
-                used -= memory;
+            if !is_seen(&subject)
+                && let Some(known) = self.known.remove(&subject)
+            {
+                used -= known.memory(&subject);
                 gone.push(subject);
             }
         }
         gone
     }
 
-    /// Nothing of extensions is shown any more, so nobody needs it.
+    /// Nothing of extensions is shown any more, so nobody needs it. No answer counts from now on.
     pub fn clear(&mut self) {
         self.known.clear();
+    }
+}
+
+impl Known {
+    fn memory(&self, subject: &Subject) -> usize {
+        let written = match subject {
+            Subject::Code { code, .. } => code.len(),
+            Subject::Details(json) => json.len(),
+            Subject::Far(_) => 0,
+        };
+        let drawn = match &self.shown {
+            Shown::Sheet(sheet) => sheet.memory(),
+            Shown::Unknown | Shown::Nothing | Shown::Failed(_) => 0,
+        };
+        500 + written + drawn
     }
 }

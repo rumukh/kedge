@@ -291,8 +291,8 @@ impl Transcript {
             cx.emit(Want::Read(read));
         }
         if !self.is_panel() {
-            for subject in self.document.see(self.visible()) {
-                self.ask_for(&subject, cx);
+            for order in self.document.see(self.visible()) {
+                Self::ask_for(order, cx);
             }
         }
         let has_clock = |view: &Entity<RowView>| view.read(cx).has_clock();

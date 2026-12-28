@@ -326,9 +326,9 @@ fn follow(
                 };
                 user.update(|transcript, cx| transcript.loaded(&read, Ok(result), cx));
             }
-            Want::Draw(draw) => {
+            Want::Draw(order) => {
                 let tree = (random.below(4) > 0).then(|| any_view(random).to_string());
-                user.update(|transcript, cx| transcript.drawn(&draw, tree, cx));
+                user.update(|transcript, cx| transcript.drawn(&order, tree, cx));
             }
             Want::Open(_) | Want::SignIn => {}
         }

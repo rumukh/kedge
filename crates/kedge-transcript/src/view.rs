@@ -23,7 +23,6 @@ use std::{
     collections::HashMap,
     ops::Range,
     rc::Rc,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -37,7 +36,7 @@ use gpui_kit::{
 use crate::{
     contents::{self, Read},
     document::{Change, Content, Document, Key, Models, Older, Position, Row},
-    drawings::{self, Draw, Painters, Subject},
+    drawings::{self, Order, Painters, Subject},
     guard::{Guard, Presses, Ready},
     link::Link,
     parts::{Entry, Part, Sheet, View},
@@ -492,12 +491,11 @@ impl Transcript {
         result: Result<ResourceReadResult, String>,
         cx: &mut Context<Self>,
     ) {
-        let subject = Subject::Far(read.clone());
-        if self.document.waits_for(&subject) {
+        if let Some(order) = self.document.order(Subject::Far(read.clone())) {
             let text = result.and_then(|result| contents::whole_text(&result));
             return match text {
-                Ok(json) => Self::make(subject.into(), json, cx),
-                Err(problem) => self.made(&subject, Err(problem), cx),
+                Ok(json) => Self::make(order, json, cx),
+                Err(problem) => self.made(&order, Err(problem), cx),
             };
         }
         let changes = self.document.loaded(read, result);
@@ -513,37 +511,39 @@ impl Transcript {
 
     /// The tree of parts that an extension has made of a block of code, as JSON, see
     /// [`Want::Draw`]. `None` if it leaves that as it is.
-    pub fn drawn(&mut self, draw: &Draw, tree: Option<String>, cx: &mut Context<Self>) {
-        let subject = Subject::Code(draw.clone());
+    pub fn drawn(&mut self, order: &Order, tree: Option<String>, cx: &mut Context<Self>) {
         match tree {
-            Some(json) => Self::make(subject.into(), json, cx),
-            None => self.made(&subject, Ok(Sheet::default()), cx),
+            Some(json) => Self::make(order.clone(), json, cx),
+            None => self.made(order, Ok(Sheet::default()), cx),
         }
     }
 
     /// Somebody sees the place for something that an extension draws.
-    fn ask_for(&self, subject: &Arc<Subject>, cx: &mut Context<Self>) {
-        match &**subject {
-            Subject::Code(draw) => cx.emit(Want::Draw(draw.clone())),
+    fn ask_for(order: Order, cx: &mut Context<Self>) {
+        match &*order.subject {
+            Subject::Code { .. } => cx.emit(Want::Draw(order)),
             Subject::Far(read) => cx.emit(Want::Read(read.clone())),
-            Subject::Details(json) => Self::make(subject.clone(), json.clone(), cx),
+            Subject::Details(json) => {
+                let json = json.clone();
+                Self::make(order, json, cx);
+            }
         }
     }
 
     /// Code gets its colours there, for example, and pictures are decoded. So the thread of the
     /// window doesn't do that.
-    fn make(subject: Arc<Subject>, json: String, cx: &mut Context<Self>) {
-        let about = subject.clone();
-        let made = cx.background_spawn(async move { drawings::make(&about, &json) });
+    fn make(order: Order, json: String, cx: &mut Context<Self>) {
+        let subject = order.subject.clone();
+        let made = cx.background_spawn(async move { drawings::make(&subject, &json) });
         cx.spawn(async move |this, cx| {
             let made = made.await;
-            let _ = this.update(cx, |this, cx| this.made(&subject, made, cx));
+            let _ = this.update(cx, |this, cx| this.made(&order, made, cx));
         })
         .detach();
     }
 
-    fn made(&mut self, subject: &Subject, sheet: Result<Sheet, String>, cx: &mut Context<Self>) {
-        let changes = self.document.drawn(subject, sheet);
+    fn made(&mut self, order: &Order, sheet: Result<Sheet, String>, cx: &mut Context<Self>) {
+        let changes = self.document.drawn(order, sheet);
         self.apply(&changes, cx);
     }
 
@@ -558,9 +558,7 @@ impl Transcript {
                 self.document.older(Older::Failed(problem))
             }
             Want::Read(read) => return self.loaded(read, Err(problem), cx),
-            Want::Draw(draw) => {
-                return self.made(&Subject::Code(draw.clone()), Err(problem), cx);
-            }
+            Want::Draw(order) => return self.made(order, Err(problem), cx),
             want => match want.wish() {
                 Some((id, wish)) => self.document.sent(id, wish, Some(problem)),
                 None => return,

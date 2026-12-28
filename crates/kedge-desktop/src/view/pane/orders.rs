@@ -7,7 +7,7 @@ use kedge_core::id::PromptId;
 use kedge_editor::{Outgoing, Part, Prompt};
 use kedge_panels::{Extensions, commands::Order};
 use kedge_transcript::{
-    drawings::{Draw, Painters},
+    drawings::{self, Painters},
     safe,
     want::Want,
 };
@@ -52,18 +52,21 @@ impl Pane {
     }
 
     /// An extension has to draw a block of code.
-    pub(super) fn draw(&self, draw: Draw, cx: &mut Context<Self>) {
+    pub(super) fn draw(&self, order: drawings::Order, cx: &mut Context<Self>) {
         let (Some(transcript), Some(extensions)) = (&self.transcript, self.extensions(cx)) else {
             return;
         };
-        let drawn = extensions.draw(self.key.session.clone(), &draw);
+        let Some((language, code)) = order.code() else {
+            return;
+        };
+        let drawn = extensions.draw(self.key.session.clone(), language, code);
         let drawn = cx.background_spawn(drawn);
         let transcript = transcript.downgrade();
         cx.spawn(async move |_, cx| {
             let drawn = drawn.await;
             let _ = transcript.update(cx, |transcript, cx| match drawn {
-                Ok(tree) => transcript.drawn(&draw, tree, cx),
-                Err(problem) => transcript.failed(&Want::Draw(draw), problem.to_string(), cx),
+                Ok(tree) => transcript.drawn(&order, tree, cx),
+                Err(problem) => transcript.failed(&Want::Draw(order), problem.to_string(), cx),
             });
         })
         .detach();

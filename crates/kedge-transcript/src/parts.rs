@@ -186,7 +186,8 @@ impl Sheet {
             gap,
             level: 0,
             frame: Frame::None,
-            wants: None,
+            subject: None,
+            is_wanted: false,
             content,
         });
         rows.collect()

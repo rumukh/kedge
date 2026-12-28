@@ -14,7 +14,7 @@ use kedge_link::extension::{self, NoteExtra, StretchReason};
 
 use super::{
     Sent, Wish,
-    drawing::{self, Drawable, HEAD, count_pieces, start_of_code},
+    drawing::{self, Drawable, HEAD, count_pieces, first_to_show},
     row::{
         Choice, Content, Drawn, Failure, Frame, Gap, Key, Line, Note, Place, Question, Row, Time,
         Tone, Way, What,
@@ -41,8 +41,6 @@ pub struct Context<'a> {
     pub closed: &'a HashSet<Key>,
     pub contents: &'a mut Contents,
     pub drawings: &'a Drawings,
-    /// What the rows that are being made have from there.
-    pub subjects: Vec<Arc<Subject>>,
     /// The part whose failure has ended the turn, if nothing has come after that.
     pub failure: Option<u32>,
     pub device: Option<&'a str>,
@@ -372,7 +370,7 @@ impl Item {
         };
         // In a long text, everything but its end stays as it is.
         let first = match &self.kind {
-            Kind::Text(text) => start_of_code(text, first),
+            Kind::Text(text) => first_to_show(text, first),
             _ => 0,
         };
         let is_kept = |row: &Row| {
@@ -387,12 +385,11 @@ impl Item {
             _ => self.make_rows(context),
         };
         self.used = context.contents.take_used();
-        if first == 0 {
-            self.subjects.clear();
-        }
-        self.subjects.append(&mut context.subjects);
         keep_same(&old, &mut new);
         self.rows.extend(new);
+        let subjects = self.rows.iter().filter_map(|row| row.subject.clone());
+        self.subjects = subjects.collect();
+        self.subjects.dedup_by(|one, other| Arc::ptr_eq(one, other));
         (&self.rows, kept)
     }
 
@@ -407,7 +404,8 @@ impl Item {
             gap,
             level,
             frame,
-            wants: None,
+            subject: None,
+            is_wanted: false,
             content: Arc::new(content),
         };
         let line = self.key(turn, Place::Line);
@@ -485,13 +483,12 @@ impl Item {
                     }));
                 }
                 if let Some((view, (shown, is_wanted))) = view {
-                    context.subjects.push(view.subject.clone());
                     let head = Drawn {
                         extension: view.extension.clone(),
                         shows_code: None,
                     };
                     let mut drawn = drawing::rows(line, head, &shown);
-                    drawn[0].wants = is_wanted.then(|| view.subject.clone());
+                    drawing::mark(&mut drawn, &view.subject, is_wanted);
                     rows.append(&mut drawn);
                 }
                 rows
@@ -577,11 +574,12 @@ impl Item {
                 let pieces = index..index + code.count;
                 rows.extend(pieces.map(|piece| self.block_row(turn, text, piece, false)));
             }
+            // Comparing it with itself takes no time, and it can be long.
+            let known = self.subjects.iter().find(|known| ***known == code.subject);
+            let subject = known.cloned().unwrap_or_else(|| code.subject.into());
             // Whoever may only watch can't let an extension do something.
-            if is_wanted && !context.is_view_only {
-                rows[start].wants = Some(code.subject.clone());
-            }
-            context.subjects.push(code.subject);
+            let is_wanted = is_wanted && !context.is_view_only;
+            drawing::mark(&mut rows[start..], &subject, is_wanted);
             index += code.count;
         }
         rows
@@ -594,7 +592,8 @@ impl Item {
             gap: block_gap(block),
             level: is_thought.into(),
             frame: Frame::None,
-            wants: None,
+            subject: None,
+            is_wanted: false,
             content: Arc::new(Content::Block {
                 block: block.clone(),
                 is_thought,

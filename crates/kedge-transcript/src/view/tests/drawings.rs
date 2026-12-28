@@ -1,5 +1,5 @@
 use super::*;
-use crate::drawings::{Draw, Painter, Painters};
+use crate::drawings::{Order, Painter, Painters};
 
 fn set_painters(user: &mut User) {
     let painter = Painter {
@@ -12,17 +12,17 @@ fn set_painters(user: &mut User) {
 
 /// What the transcript wants an extension to draw.
 #[track_caller]
-fn draw(user: &mut User) -> Draw {
+fn ordered(user: &mut User) -> Order {
     match &user.wants()[..] {
-        [Want::Draw(draw)] => draw.clone(),
+        [Want::Draw(order)] => order.clone(),
         wants => panic!("{wants:?}"),
     }
 }
 
 fn answer(user: &mut User, tree: &serde_json::Value) {
-    let draw = draw(user);
+    let order = ordered(user);
     let tree = Some(tree.to_string());
-    user.update(|transcript, cx| transcript.drawn(&draw, tree, cx));
+    user.update(|transcript, cx| transcript.drawn(&order, tree, cx));
 }
 
 const CODE: &str = "day,cost\nMon,3";
@@ -38,11 +38,8 @@ fn code_is_there_until_it_is_drawn(cx: &mut TestAppContext) {
     assert_eq!(user.wants(), []);
     set_painters(&mut user);
     let place = user.place("day,cost");
-    let expected = Draw {
-        language: "csv".into(),
-        code: CODE.into(),
-    };
-    assert_eq!(draw(&mut user), expected);
+    let order = ordered(&mut user);
+    assert_eq!(order.code(), Some(("csv", CODE)));
     user.scroll(-10.0);
     user.around(|_| {});
     assert_eq!(user.wants(), []);
@@ -54,7 +51,7 @@ fn code_is_there_until_it_is_drawn(cx: &mut TestAppContext) {
         { "kind": "input", "id": "name", "label": "Your password" },
     ] });
     let tree = Some(tree.to_string());
-    user.update(|transcript, cx| transcript.drawn(&expected, tree, cx));
+    user.update(|transcript, cx| transcript.drawn(&order, tree, cx));
     assert_eq!(user.find("day,cost"), None);
     // The frame says whose it is, and is wider than what's in it.
     assert!(user.place("Monday").y > place.y);
@@ -103,20 +100,20 @@ fn code_stays_if_an_extension_fails(cx: &mut TestAppContext) {
         chat.end(10);
     });
     set_painters(&mut user);
-    let first = draw(&mut user);
+    let first = ordered(&mut user);
     user.update(|transcript, cx| transcript.failed(&Want::Draw(first), "Lost".into(), cx));
     assert!(user.find("one").is_some());
     user.change(|chat| {
         chat.prompt("Again");
         chat.say("```csv\ntwo\n```\n");
     });
-    let second = draw(&mut user);
+    let second = ordered(&mut user);
     user.update(|transcript, cx| transcript.drawn(&second, None, cx));
     assert!(user.find("two").is_some());
     user.change(|chat| {
         chat.say("```csv\nthree\n```\n");
     });
-    let third = draw(&mut user);
+    let third = ordered(&mut user);
     let broken = Some("{ \"kind\": 5 }".into());
     user.update(|transcript, cx| transcript.drawn(&third, broken, cx));
     assert!(user.find("three").is_some());
@@ -186,10 +183,10 @@ fn a_question_waits_again_when_a_drawing_moves_it(cx: &mut TestAppContext) {
     });
     set_painters(&mut user);
     user.wait(1_000);
-    let draw = draw(&mut user);
+    let order = ordered(&mut user);
     let lines = vec![json!({ "kind": "text", "value": "A line" }); 6];
     let tree = json!({ "kind": "column", "children": lines }).to_string();
-    user.update(|transcript, cx| transcript.drawn(&draw, Some(tree), cx));
+    user.update(|transcript, cx| transcript.drawn(&order, Some(tree), cx));
     assert!(!user.can_approve());
     user.wait(1_000);
     assert!(user.can_approve());

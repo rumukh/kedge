@@ -296,9 +296,9 @@ mod look {
                             let problem = "There's no connection to the host.".to_owned();
                             transcript.failed(want, problem, cx);
                         }
-                        Want::Draw(draw) => {
-                            let tree = chart(&draw.code).to_string();
-                            transcript.drawn(draw, Some(tree), cx);
+                        Want::Draw(order) => {
+                            let tree = order.code().map(|(_, code)| chart(code).to_string());
+                            transcript.drawn(order, tree, cx);
                         }
                         _ => {}
                     });

@@ -156,11 +156,15 @@ struct Follower {
     copy: Vec<Row>,
 }
 
-/// Somebody draws code in `csv`.
-fn painters(version: u32) -> Option<Painters> {
-    let extension = "charts".to_owned();
+/// This extension draws code in `csv`.
+fn drawn_by(extension: &str, version: u32) -> Option<Painters> {
+    let extension = extension.to_owned();
     let painter = Painter { extension, version };
     Some(Painters::from([("csv".to_owned(), painter)]))
+}
+
+fn painters(version: u32) -> Option<Painters> {
+    drawn_by("charts", version)
 }
 
 impl Follower {
@@ -214,7 +218,7 @@ impl Follower {
         assert_eq!(show(&self.document), show(&new));
         for (row, new) in self.document.rows().iter().zip(new.rows()) {
             assert_eq!(row.content, new.content);
-            assert_eq!(row.wants, new.wants);
+            assert_eq!((&row.subject, row.is_wanted), (&new.subject, new.is_wanted));
         }
     }
 }
