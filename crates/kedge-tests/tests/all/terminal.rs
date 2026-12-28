@@ -2,6 +2,7 @@
 
 use std::{
     io::Read,
+    iter::zip,
     num::NonZero,
     path::Path,
     sync::{
@@ -13,6 +14,8 @@ use std::{
 };
 
 use kedge_tests::script::{Step, call, prompt, say};
+#[cfg(windows)]
+use portable_pty::SlavePty;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::json;
 use tokio::time::timeout;
@@ -29,6 +32,15 @@ const UP: &str = "\x1b[A";
 const CTRL_C: &str = "\x03";
 const CTRL_D: &str = "\x04";
 
+/// Nobody is faster than this from one key to the next.
+const KEY: Duration = Duration::from_millis(100);
+
+/// By then, something would have happened.
+const A_WHILE: Duration = Duration::from_millis(500);
+
+/// Nobody can read as fast as these tests, and Kedge knows that.
+const READING: Duration = Duration::from_secs(1);
+
 const ROWS: NonZero<u16> = NonZero::new(40).unwrap();
 const COLUMNS: NonZero<u16> = NonZero::new(160).unwrap();
 
@@ -41,6 +53,8 @@ struct Terminal {
     child: Box<dyn Child + Send + Sync>,
     /// The program loses its terminal with this.
     master: Box<dyn MasterPty + Send>,
+    #[cfg(windows)]
+    slave: Box<dyn SlavePty + Send>,
     /// What it did with keys before the program was there.
     before: String,
 }
@@ -51,6 +65,12 @@ impl Terminal {
     }
 
     fn start_with(rig: &Rig, arguments: &[&str], pipe: &Path) -> Self {
+        let mut command = CommandBuilder::new(CLI);
+        command.args(arguments);
+        Self::run(rig, command, pipe)
+    }
+
+    fn run(rig: &Rig, mut command: CommandBuilder, pipe: &Path) -> Self {
         let size = PtySize {
             rows: ROWS.get(),
             cols: COLUMNS.get(),
@@ -58,8 +78,6 @@ impl Terminal {
         };
         let pair = native_pty_system().openpty(size).unwrap();
         let before = mode(&*pair.master);
-        let mut command = CommandBuilder::new(CLI);
-        command.args(arguments);
         command.cwd(rig.project());
         command.env("TERM", "xterm-256color");
         command.env_remove(kedge_link::AGENT_MARK);
@@ -68,6 +86,7 @@ impl Terminal {
         }
         command.env("KEDGE_PIPE", pipe);
         let child = pair.slave.spawn_command(command).unwrap();
+        #[cfg(unix)]
         drop(pair.slave);
 
         let screen = Arc::new(Mutex::new(Parser::new(ROWS, COLUMNS, 1000)));
@@ -107,12 +126,61 @@ impl Terminal {
             keys,
             child,
             master: pair.master,
+            #[cfg(windows)]
+            slave: pair.slave,
             before,
         }
     }
 
+    /// All at once. On Windows, that's the same as pasting it.
     fn press(&self, keys: &str) {
         self.keys.send(keys.into()).unwrap();
+    }
+
+    /// Writes this and presses Enter, like a person. Returns when that has arrived.
+    fn enter(&self, text: &str) {
+        self.press(text);
+        self.until(text, || self.shows(text));
+        thread::sleep(KEY);
+        let above = self.above();
+        self.press("\r");
+        self.until("another line", || self.above() != above);
+    }
+
+    /// Everything above the line with the cursor.
+    fn above(&self) -> String {
+        let screen = self.screen.lock().unwrap();
+        let screen = screen.screen();
+        screen.contents_between(0, 0, screen.cursor_position().0, 0)
+    }
+
+    /// Pastes this, and waits until it's there.
+    fn paste(&self, text: &str) {
+        self.paste_hidden(text);
+        self.until("the pasted text", || self.shows(text));
+    }
+
+    /// What the terminal does when somebody pastes this.
+    fn paste_hidden(&self, text: &str) {
+        let keys = text.replace('\n', "\r");
+        let has_marks = self.screen.lock().unwrap().screen().bracketed_paste();
+        assert!(has_marks || cfg!(windows), "nobody asks for them");
+        self.press(&match has_marks {
+            true => format!("\x1b[200~{keys}\x1b[201~"),
+            false => keys,
+        });
+    }
+
+    /// Whether this is in front of the cursor. The terminal may have broken it anywhere.
+    fn shows(&self, text: &str) -> bool {
+        const MOST: usize = 40;
+        let without_breaks = |text: &str| text.split_whitespace().collect::<String>();
+        let text = without_breaks(text);
+        let end = &text[text.ceil_char_boundary(text.len().saturating_sub(MOST))..];
+        let screen = self.screen.lock().unwrap();
+        let screen = screen.screen();
+        let (row, column) = screen.cursor_position();
+        without_breaks(&screen.contents_between(0, 0, row, column)).ends_with(end)
     }
 
     /// The lines that aren't empty.
@@ -157,6 +225,15 @@ impl Terminal {
             }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Waits until these lines follow each other anywhere on the screen. Only their starts count.
+    fn has(&self, expected: &[&str]) {
+        self.until(&format!("{expected:#?}"), || {
+            let lines = self.lines();
+            let mut places = lines.windows(expected.len());
+            places.any(|lines| zip(lines, expected).all(|(line, start)| line.starts_with(start)))
+        });
     }
 
     /// Waits for something that isn't on the screen.
@@ -252,8 +329,8 @@ fn the_agent_speaks_while_the_user_writes() {
         speak("Three.\nFour.\n", "b", 60_000),
     ];
     rig.hold("a");
-    let prompt = prompt("Speak", &steps).replace('\n', "\\\r");
-    terminal.press(&format!("{prompt}\r"));
+    let prompt = prompt("Speak", &steps).replace('\n', "\\\n");
+    prompt.lines().for_each(|line| terminal.enter(line));
     terminal.ends_with(&["One.", "Two.", "- Run a", ">"]);
     terminal.press("I'm still wri");
     terminal.ends_with(&["One.", "Two.", "- Run a", "> I'm still wri"]);
@@ -263,7 +340,7 @@ fn the_agent_speaks_while_the_user_writes() {
     terminal.ends_with(&["Three.", "Four.", "- Run b", "> I'm still writing"]);
 
     // It steers the agent, and stays above what comes later.
-    terminal.press("\r");
+    terminal.enter("");
     terminal.ends_with(&[
         "> I'm still writing",
         "The agent gets this at its next step.",
@@ -273,9 +350,9 @@ fn the_agent_speaks_while_the_user_writes() {
     terminal.until("the command", || rig.ledger().contains_key("b"));
     terminal.press(CTRL_C);
     terminal.ends_with(&["- Run b was ended.", "Stopped.", ">"]);
-    terminal.press("/waiting\r");
+    terminal.enter("/waiting");
     terminal.ends_with(&["1. I'm still writing (steers)", ">"]);
-    terminal.press("/remove 1\r");
+    terminal.enter("/remove 1");
     terminal.press(CTRL_C);
     terminal.ends_with(&["Press Ctrl+C again to leave.", ">"]);
     terminal.press(CTRL_C);
@@ -291,7 +368,7 @@ fn the_agent_speaks_while_the_user_writes() {
     terminal.ends_with(&["> /waiting"]);
     terminal.press(UP);
     terminal.ends_with(&["> I'm still writing"]);
-    terminal.press("!\r");
+    terminal.enter("!");
     terminal.ends_with(&[
         "> I'm still writing!",
         "Deterministic echo: I'm still writing!",
@@ -336,11 +413,25 @@ export default extension({
         "Version 2 (",
         "Go on? y or n:",
     ]);
-    // Nobody can read as fast as this test.
-    thread::sleep(Duration::from_secs(1));
-    terminal.press("y\r");
+    thread::sleep(READING);
+    terminal.enter("y");
     terminal.ends_with(&["Version 2 of key is live."]);
     assert_eq!(terminal.wait_for_end(), 0);
+
+    // A pasted secret may bring a line break along.
+    let mut terminal = Terminal::start(&rig, &["extension", "secret", "key", "KEY"]);
+    terminal.ends_with(&["KEY for api.example (it isn't shown):"]);
+    terminal.paste_hidden("abc-123\n");
+    terminal.until("the hidden secret", || {
+        let lines = terminal.lines();
+        lines.last().is_some_and(|line| line.ends_with(": *******"))
+    });
+    thread::sleep(A_WHILE);
+    let needs_it = || cli::fine(&rig, &["extension"]).contains("It needs KEY.");
+    assert!(needs_it());
+    terminal.enter("");
+    assert_eq!(terminal.wait_for_end(), 0);
+    assert!(!needs_it());
 }
 
 #[test]
@@ -359,11 +450,10 @@ fn a_single_command_asks_the_user_in_a_terminal() {
         "  Needs",
         "  Allow it? y, or n and why:",
     ]);
-    // Nobody can read as fast as this test, so it has to wait a moment.
-    thread::sleep(Duration::from_secs(1));
-    terminal.press("what?\r");
+    thread::sleep(READING);
+    terminal.enter("what?");
     terminal.ends_with(&["  Allow it?", "  Allow it?"]);
-    terminal.press("y\r");
+    terminal.enter("y");
     terminal.ends_with(&[
         "  Approved: Write a.txt",
         "? Write b.txt",
@@ -372,6 +462,14 @@ fn a_single_command_asks_the_user_in_a_terminal() {
         "  Needs",
         "  Allow it? y, or n and why:",
     ]);
+    // Another program is in this console, too, like the user's shell. It shows what they write as
+    // long as nobody changes that.
+    #[cfg(windows)]
+    let mut other = {
+        let other = ["findstr", "x"].map(Into::into);
+        let other = CommandBuilder::from_argv(other.into());
+        terminal.slave.spawn_command(other).unwrap()
+    };
     // Somebody else may answer first.
     cli::fine(&rig, &["deny", "last"]);
     terminal.ends_with(&[
@@ -380,6 +478,15 @@ fn a_single_command_asks_the_user_in_a_terminal() {
         "That's it.",
     ]);
     assert_eq!(terminal.wait_for_end(), 0);
+    #[cfg(windows)]
+    {
+        terminal.until("the other program", || {
+            terminal.press("?");
+            terminal.shows("?")
+        });
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
     let exists = |name| rig.project().join(name).exists();
     assert_eq!(["a.txt", "b.txt"].map(exists), [true, false]);
 }
@@ -418,20 +525,32 @@ fn enter_never_stops_what_the_agent_says() {
         pause: 5,
         ..Step::default()
     };
-    let prompt = prompt("Speak", &[chatty]).replace('\n', "\\\r");
-    terminal.press(&format!("{prompt}\r"));
+    terminal.paste(&prompt("Speak", &[chatty]));
+    terminal.enter("");
     let is_speaking = || terminal.lines().iter().any(|it| it.starts_with("Line "));
     terminal.until("the first words", is_speaking);
-    for _ in 0..80 {
+    const LINES: usize = 80;
+    for _ in 0..LINES {
         terminal.press("\r");
         thread::sleep(Duration::from_millis(7));
     }
-    terminal.press("/wait\r/waiting\r");
+    let count = |text: &str| {
+        let lines = terminal.everything().into_iter();
+        lines.filter(|line| line == text).count()
+    };
+    terminal.until("an empty line for each Enter", || count(">") == LINES + 1);
+    terminal.until("the last words", || count("Line 150.") == 1);
+    terminal.enter("/wait");
+    terminal.ends_with(&["> /wait", ">"]);
+    // Somebody may hold it down.
+    terminal.press("\r\r\r");
+    terminal.ends_with(&["> /wait", ">", ">", ">", ">"]);
+    terminal.enter("/waiting");
     terminal.ends_with(&["> /waiting", "Nothing is waiting.", ">"]);
     let lines = terminal.everything().into_iter();
     let lines: Vec<String> = lines.filter(|line| line.starts_with("Line ")).collect();
     assert_eq!(lines, said);
-    terminal.press("/quit\r");
+    terminal.enter("/quit");
     assert_eq!(terminal.wait_for_end(), 0);
 }
 
@@ -443,14 +562,13 @@ fn whatever_is_typed_while_kedge_is_busy_comes_next() {
     let mut terminal = Terminal::start(&rig, &[]);
     terminal.ends_with(&["/help shows what you can do.", ">"]);
     rig.hold("a");
-    let work = prompt("Work", &[call("run", json!({ "id": "a" }))]).replace('\n', "\\\r");
-    terminal.press(&format!("{work}\r"));
+    terminal.paste(&prompt("Work", &[call("run", json!({ "id": "a" }))]));
+    terminal.enter("");
     terminal.ends_with(&["- Run a", ">"]);
-    terminal.press("/wait\r");
+    terminal.enter("/wait");
     terminal.ends_with(&["> /wait"]);
     let mut expected = vec!["Nobody types that fast. ".repeat(400) + "The end."];
     terminal.press(&format!("{}\r", expected[0]));
-    // On Windows, the clipboard has its own way.
     if cfg!(unix) {
         let marks_pastes = || terminal.screen.lock().unwrap().screen().bracketed_paste();
         terminal.until("marks around pasted text", marks_pastes);
@@ -459,13 +577,18 @@ fn whatever_is_typed_while_kedge_is_busy_comes_next() {
     }
     thread::sleep(Duration::from_millis(300));
     rig.release("a");
+    if cfg!(windows) {
+        // There, nobody knows whether that was typed or pasted, so it waits for another Enter.
+        terminal.until("the typed text", || terminal.shows(&expected[0]));
+        terminal.enter("");
+    }
     let prompts = || {
         let titles = rig.requests().into_iter().map(|it| it.title);
         titles.filter(|title| title != "Work").collect::<Vec<_>>()
     };
     terminal.until("all prompts", || prompts().len() >= expected.len());
     assert_eq!(prompts(), expected);
-    terminal.press("/quit\r");
+    terminal.enter("/quit");
     assert_eq!(terminal.wait_for_end(), 0);
 }
 
@@ -477,16 +600,16 @@ fn ctrl_c_works_while_kedge_is_busy() {
     let mut terminal = Terminal::start(&rig, &[]);
     terminal.ends_with(&["/help shows what you can do.", ">"]);
     rig.hold("a");
-    let work = prompt("Work", &[call("run", json!({ "id": "a" }))]).replace('\n', "\\\r");
-    terminal.press(&format!("{work}\r"));
+    terminal.paste(&prompt("Work", &[call("run", json!({ "id": "a" }))]));
+    terminal.enter("");
     terminal.ends_with(&["- Run a", ">"]);
-    terminal.press("/wait\r");
+    terminal.enter("/wait");
     // While the user writes a line, Ctrl+C is a key like all others.
     let is_busy = || mode(&*terminal.master).contains("ISIG");
     terminal.until("the end of the line", is_busy);
     terminal.press(CTRL_C);
     terminal.ends_with(&["- Run a was ended.", "Stopped.", ">"]);
-    terminal.press("/quit\r");
+    terminal.enter("/quit");
     assert_eq!(terminal.wait_for_end(), 0);
 }
 
@@ -497,10 +620,10 @@ async fn ctrl_c_leaves_a_host_that_doesnt_answer() {
     let mut terminal = Terminal::start_with(&rig, &[], &proxy.place.pipe);
     terminal.ends_with(&["/help shows what you can do.", ">"]);
     let work = call("run", json!({ "id": "a", "ms": 60_000 }));
-    let work = prompt("Work", &[work]).replace('\n', "\\\r");
-    terminal.press(&format!("{work}\r"));
+    terminal.paste(&prompt("Work", &[work]));
+    terminal.enter("");
     terminal.ends_with(&["- Run a", ">"]);
-    terminal.press("/rename Another title\r");
+    terminal.enter("/rename Another title");
     terminal.until_caught(&proxy).await;
     // The first one is for the agent. The host does hear that, but nobody hears the host.
     terminal.press(CTRL_C);
@@ -536,30 +659,30 @@ fn a_session_of_copilot_is_shown_before_all_of_it_is_there() {
     // It's missing, but nobody knows that yet.
     std::fs::write(log.folder.join("workspace.yaml"), "name: Old").unwrap();
     let mut terminal = Terminal::start(&rig, &["open", "Old"]);
-    terminal.ends_with(&[
+    terminal.has(&[
         "> Three",
         "Three is done.",
         "Importing this session from Copilot.",
         "/help shows what you can do.",
-        ">",
     ]);
     // It waits until the agent has everything that came before.
-    terminal.press("Go on\r");
+    terminal.enter("Go on");
     terminal.ends_with(&[
-        "All of it is here now.",
-        "! Its folder doesn't exist any more. /move chooses another one.",
-        "> Go on",
         "From here on, the agent has other tools.",
         "Deterministic echo: Go on",
         ">",
+    ]);
+    terminal.has(&[
+        "All of it is here now.",
+        "! Its folder doesn't exist any more. /move chooses another one.",
     ]);
     let lines = terminal.everything();
     let count = |text: &str| lines.iter().filter(|line| *line == text).count();
     let shown = ["> One", "Two is done.", "> Three", "Three is done."].map(count);
     assert_eq!(shown, [1; 4], "{lines:#?}");
-    terminal.press("/more\r");
+    terminal.enter("/more");
     terminal.ends_with(&["Old answer 19", "Up to here, that was older.", ">"]);
-    terminal.press("/quit\r");
+    terminal.enter("/quit");
     assert_eq!(terminal.wait_for_end(), 0);
 }
 
@@ -587,20 +710,167 @@ async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     terminal.ends_with(&["/help shows what you can do.", ">"]);
     let content: Vec<String> = (1..=500).map(|number| format!("Line {number}")).collect();
     let write = json!({ "path": "long.txt", "content": content.join("\n") });
-    let prompt = prompt("Write", &[call("write", write)]).replace('\n', "\\\r");
-    terminal.press(&format!("{prompt}\r"));
+    terminal.paste(&prompt("Write", &[call("write", write)]));
+    terminal.enter("");
     terminal.until_caught(&proxy).await;
-    terminal.press("y\r");
+    terminal.enter("y");
     terminal.ends_with(&["! The agent has only just asked this", ">"]);
 
     proxy.release();
     terminal.ends_with(&["    Line 27", "  This isn't all of it.", "  Needs", ">"]);
     let is_written = || rig.project().join("long.txt").exists();
     assert!(!is_written());
-    // Nobody can read as fast as this test, so it has to wait a moment.
-    thread::sleep(Duration::from_secs(1));
-    terminal.press("y\r");
+    thread::sleep(READING);
+    terminal.enter("y");
     terminal.until("the file", is_written);
-    terminal.press("/quit\r");
+    terminal.enter("/quit");
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
+/// Otherwise, a log of 50 lines would start 50 prompts, and a `y` would approve something.
+#[test]
+fn nothing_is_sent_or_approved_because_somebody_pastes_it() {
+    let rig = Rig::new();
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    let log: String = (1..=50).map(|line| format!("Line {line}\n")).collect();
+    terminal.paste(&log);
+    terminal.ends_with(&["Line 48", "Line 49", "Line 50"]);
+    let end = "\n\tГотово: 100 € 🦀\n";
+    terminal.paste(end);
+    thread::sleep(A_WHILE);
+    assert!(rig.requests().is_empty());
+    terminal.enter("");
+    terminal.ends_with(&["Line 50", "        Готово: 100 € 🦀", ">"]);
+    let shown = cli::json(&rig, &["show", "last"]);
+    assert_eq!(shown["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["turns"][0]["message"]["text"], log + end);
+
+    let write = call("write", json!({ "path": "a.txt", "content": "new" }));
+    terminal.paste(&prompt("Write", &[write]));
+    terminal.enter("");
+    terminal.ends_with(&["  content: new", "  Needs", ">"]);
+    let is_written = || rig.project().join("a.txt").exists();
+    thread::sleep(READING);
+    terminal.paste("y\n");
+    thread::sleep(A_WHILE);
+    assert!(!is_written());
+    terminal.enter("");
+    terminal.until("the file", is_written);
+    terminal.enter("/quit");
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
+#[test]
+fn a_single_command_doesnt_take_a_pasted_yes() {
+    let rig = Rig::new();
+    let write = call("write", json!({ "path": "a.txt", "content": "new" }));
+    let mut terminal = Terminal::start(&rig, &["new", &prompt("Write", &[write])]);
+    terminal.ends_with(&["  Allow it? y, or n and why:"]);
+    let is_written = || rig.project().join("a.txt").exists();
+    thread::sleep(READING);
+    terminal.paste("y\n");
+    terminal.ends_with(&["  Allow it? y, or n and why: y"]);
+    thread::sleep(A_WHILE);
+    assert!(!is_written());
+    terminal.enter("");
+    terminal.ends_with(&["  Approved: Write a.txt", "Done."]);
+    assert_eq!(terminal.wait_for_end(), 0);
+    assert!(is_written());
+}
+
+/// Whoever keeps a conversation in a file still writes in a terminal.
+#[test]
+fn pasted_text_also_waits_for_enter_if_the_output_goes_into_a_file() {
+    let rig = Rig::new();
+    let mut command = if cfg!(windows) {
+        rig.file("run.cmd", &format!("@\"{CLI}\" > out.txt"));
+        CommandBuilder::from_argv(["cmd", "/d", "/c", "run.cmd"].map(Into::into).into())
+    } else {
+        let script = "\"$0\" > out.txt";
+        CommandBuilder::from_argv(["sh", "-c", script, CLI].map(Into::into).into())
+    };
+    command.env("TERM", "xterm-256color");
+    let mut terminal = Terminal::run(&rig, command, &rig.place.pipe);
+    if cfg!(unix) {
+        let has_marks = || terminal.screen.lock().unwrap().screen().bracketed_paste();
+        terminal.until("marks around pasted text", has_marks);
+    }
+    terminal.paste("One\nTwo\n");
+    thread::sleep(A_WHILE);
+    assert!(rig.requests().is_empty());
+    terminal.enter("");
+    terminal.until("the prompt", || !rig.requests().is_empty());
+    terminal.press(CTRL_D);
+    assert_eq!(terminal.wait_for_end(), 0);
+    assert_eq!(rig.requests().len(), 1);
+    let output = std::fs::read_to_string(rig.project().join("out.txt")).unwrap();
+    let reply = "\nDeterministic echo: One\nTwo\n";
+    assert!(output.contains(reply), "{output:?}");
+    assert!(!output.contains('\x1b'), "{output:?}");
+}
+
+#[test]
+fn ctrl_c_works_at_a_question() {
+    let rig = Rig::new();
+    let write = call("write", json!({ "path": "a.txt", "content": "new" }));
+    let mut terminal = Terminal::start(&rig, &["new", &prompt("Write", &[write])]);
+    terminal.ends_with(&["  Allow it? y, or n and why:"]);
+    terminal.press(CTRL_C);
+    terminal.ends_with(&["If the agent is working, it goes on."]);
+    assert_eq!(terminal.wait_for_end(), 130);
+}
+
+/// If it changed something in the terminal, the system would stop it there.
+#[cfg(unix)]
+#[test]
+fn a_command_goes_on_in_the_background_after_a_question() {
+    let rig = Rig::new();
+    rig.hold("a");
+    let write = call("write", json!({ "path": "a.txt", "content": "new" }));
+    let run = call("run", json!({ "id": "a" }));
+    let shell = ["bash", "--norc", "--noprofile", "-i"].map(Into::into);
+    let mut shell = CommandBuilder::from_argv(shell.into());
+    shell.env("PS1", "$ ");
+    shell.env("PROMPT", prompt("Work", &[write, run]));
+    let mut terminal = Terminal::run(&rig, shell, &rig.place.pipe);
+    terminal.ends_with(&["$"]);
+    terminal.enter(&format!("{CLI} new \"$PROMPT\""));
+    terminal.ends_with(&["  Allow it? y, or n and why:"]);
+    thread::sleep(READING);
+    terminal.enter("y");
+    terminal.ends_with(&["  Approved: Write a.txt", "- Run a"]);
+    terminal.press("\x1a");
+    terminal.ends_with(&["[1]+  Stopped", "$"]);
+    terminal.enter("bg");
+    rig.release("a");
+    terminal.until("the agent's last words", || terminal.shows("Done."));
+    terminal.enter("wait %1; echo \"It ended with $?.\"");
+    terminal.ends_with(&["It ended with 0.", "$"]);
+    terminal.enter("exit");
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
+/// Only the finger that's still on the key tells somebody who's fast from a clipboard.
+#[cfg(windows)]
+#[test]
+fn nobody_is_too_fast_for_enter() {
+    let rig = Rig::new();
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    let key = |code: u8, key: char, is_down: u8| {
+        format!("\x1b[{code};0;{};{is_down};0;1_", u32::from(key))
+    };
+    let keys = [(b'H', 'h'), (b'I', 'i'), (13, '\r')];
+    let [h, i, enter] = keys.map(|(code, letter)| key(code, letter, 1));
+    terminal.press(&h);
+    terminal.until("the first letter", || terminal.shows(">h"));
+    terminal.press(&i);
+    terminal.until("the second letter", || terminal.shows(">hi"));
+    terminal.press(&enter);
+    terminal.ends_with(&["Deterministic echo: hi", ">"]);
+    let released: String = keys.map(|(code, letter)| key(code, letter, 0)).concat();
+    terminal.press(&released);
+    terminal.press(CTRL_D);
     assert_eq!(terminal.wait_for_end(), 0);
 }

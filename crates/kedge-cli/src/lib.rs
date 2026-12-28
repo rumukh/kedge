@@ -5,7 +5,10 @@
 //! things and ends, [`talk`] stays.
 
 mod args;
+#[cfg(windows)]
+mod console;
 mod devices;
+mod editor;
 mod extensions;
 mod handover;
 mod install;
@@ -102,7 +105,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
         _ => {}
     }
     let is_talk = matches!(arguments.command, None | Some(Command::Open { .. }));
-    if is_talk && talk::has_terminal() {
+    if is_talk && terminal::has_keys() {
         terminal::keep_keys();
     }
     match or_ctrl_c(start(arguments)).await? {

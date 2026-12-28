@@ -8,9 +8,11 @@
 //!
 //! On Windows, everything waits until the editor asks for it.
 
-pub use self::system::{keep_keys, keep_on};
+use std::env;
 
-/// When this is dropped, the terminal is as it was before [`keep_keys`]. The editor may still wait
+pub use self::system::{keep_keys, keep_on, press_ctrl_c, remember};
+
+/// When this is dropped, the terminal is as it was before the first line. The editor may still wait
 /// for a key then, so it can't do that itself.
 pub struct AsBefore;
 
@@ -20,20 +22,33 @@ impl Drop for AsBefore {
     }
 }
 
+/// Whether somebody types in a terminal that the editor can work with. All others only give whole
+/// lines.
+pub fn has_keys() -> bool {
+    const WITHOUT: [&str; 3] = ["cons25", "dumb", "emacs"];
+    let name = env::var("TERM").unwrap_or_default();
+    system::is_terminal() && !WITHOUT.iter().any(|it| it.eq_ignore_ascii_case(&name))
+}
+
 #[cfg(unix)]
 mod system {
     use std::{
-        io::{self, Write},
+        fs::OpenOptions,
+        io::{self, IsTerminal, Write},
         sync::{Mutex, MutexGuard, PoisonError},
     };
 
-    use rustix::termios::{
-        LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+    use rustix::{
+        process::{Signal, getpgrp, kill_current_process_group},
+        termios::{
+            LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcgetpgrp, tcsetattr,
+        },
     };
 
     struct Modes {
         before: Termios,
-        keeping: Termios,
+        /// Between two lines. `None` if nothing has to happen there.
+        keeping: Option<Termios>,
     }
 
     /// `None` before the first line and after the last one. So nobody can change the terminal any
@@ -44,47 +59,141 @@ mod system {
         MODES.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn is_terminal() -> bool {
+        io::stdin().is_terminal()
+    }
+
+    /// Has to be called before the first line.
+    pub fn remember() {
+        let mut modes = modes();
+        if modes.is_none() {
+            let before = tcgetattr(io::stdin()).ok();
+            *modes = before.map(|before| Modes {
+                before,
+                keeping: None,
+            });
+        }
+    }
+
     /// From now on, whatever is typed waits for the next line. Ctrl+C still works at once.
     ///
     /// Everything else stays as it is. After Ctrl+Z, a simple shell has to get along with this.
     pub fn keep_keys() {
-        let Ok(before) = tcgetattr(io::stdin()) else {
-            return;
-        };
-        let mut keeping = before.clone();
-        keeping.local_modes -= LocalModes::ICANON | LocalModes::ECHO | LocalModes::IEXTEN;
-        keeping.special_codes[SpecialCodeIndex::VMIN] = 1;
-        keeping.special_codes[SpecialCodeIndex::VTIME] = 0;
-        *modes() = Some(Modes { before, keeping });
+        remember();
+        if let Some(modes) = &mut *modes() {
+            let mut keeping = modes.before.clone();
+            keeping.local_modes -= LocalModes::ICANON | LocalModes::ECHO | LocalModes::IEXTEN;
+            keeping.special_codes[SpecialCodeIndex::VMIN] = 1;
+            keeping.special_codes[SpecialCodeIndex::VTIME] = 0;
+            modes.keeping = Some(keeping);
+        }
         keep_on();
     }
 
     /// Has to be called after each line. The editor no longer wants to know then where a pasted
     /// text starts and ends, and after Ctrl+Z, a shell may have changed the rest.
     pub fn keep_on() {
-        if let Some(modes) = &*modes() {
-            let _ = tcsetattr(io::stdin(), OptionalActions::Now, &modes.keeping);
+        if let Some(Modes {
+            keeping: Some(keeping),
+            ..
+        }) = &*modes()
+        {
+            let _ = tcsetattr(io::stdin(), OptionalActions::Now, keeping);
             write("\x1b[?2004h");
         }
     }
 
     pub fn restore() {
-        let mut modes = modes();
-        if let Some(modes) = modes.take() {
+        let Some(Modes { before, .. }) = modes().take() else {
+            return;
+        };
+        // In the background, the terminal belongs to somebody else, and changing it would stop
+        // this program.
+        let is_in_background = tcgetpgrp(io::stdin()).is_ok_and(|owner| owner != getpgrp());
+        if !is_in_background {
             write("\x1b[?2004l");
-            let _ = tcsetattr(io::stdin(), OptionalActions::Now, &modes.before);
+            let _ = tcsetattr(io::stdin(), OptionalActions::Now, &before);
         }
     }
 
+    /// Writes to the terminal, even if the output goes somewhere else.
     fn write(command: &str) {
         let mut out = io::stdout();
-        let _ = out.write_all(command.as_bytes()).and_then(|()| out.flush());
+        if out.is_terminal() {
+            let _ = out.write_all(command.as_bytes()).and_then(|()| out.flush());
+        } else if let Ok(mut terminal) = OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = terminal.write_all(command.as_bytes());
+        }
+    }
+
+    /// For all programs in this terminal, as if the user had pressed it.
+    pub fn press_ctrl_c() {
+        let _ = kill_current_process_group(Signal::INT);
     }
 }
 
 #[cfg(windows)]
 mod system {
-    pub fn keep_keys() {}
+    use std::{
+        io::Write,
+        sync::{Mutex, MutexGuard, PoisonError},
+    };
+
+    pub use crate::console::{is_input as is_terminal, press_ctrl_c};
+
+    use crate::console::Keys;
+
+    struct Modes {
+        keys: Keys,
+        before: u32,
+        has_asked: bool,
+    }
+
+    /// `None` before the first line and after the last one.
+    static MODES: Mutex<Option<Modes>> = Mutex::new(None);
+
+    fn modes() -> MutexGuard<'static, Option<Modes>> {
+        MODES.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has to be called before the first line.
+    pub fn remember() {
+        let mut modes = modes();
+        if modes.is_none()
+            && let Ok(keys) = Keys::open()
+            && let Some(before) = keys.mode()
+        {
+            *modes = Some(Modes {
+                keys,
+                before,
+                has_asked: false,
+            });
+        }
+    }
+
+    /// Windows Terminal warns before it pastes several lines, unless the program has asked it to
+    /// say where they start and end. The answer never arrives, but the warning isn't needed.
+    pub fn keep_keys() {
+        remember();
+        if let Some(modes) = &mut *modes() {
+            modes.has_asked = true;
+            write("\x1b[?2004h");
+        }
+    }
+
     pub fn keep_on() {}
-    pub fn restore() {}
+
+    pub fn restore() {
+        if let Some(modes) = modes().take() {
+            if modes.has_asked {
+                write("\x1b[?2004l");
+            }
+            modes.keys.set_mode(modes.before);
+        }
+    }
+
+    fn write(command: &str) {
+        let mut out = anstream::stdout();
+        let _ = out.write_all(command.as_bytes()).and_then(|()| out.flush());
+    }
 }

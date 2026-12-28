@@ -15,15 +15,14 @@ use std::{
 pub use kedge_link::text::clean;
 use kedge_link::text::is_tricky;
 use rustyline::{
-    ColorMode, Config, Editor, ExternalPrinter, Helper,
+    ColorMode, ExternalPrinter, Helper,
     completion::Completer,
     highlight::{CmdKind, Highlighter},
     hint::Hinter,
-    history::DefaultHistory,
     validate::Validator,
 };
 
-use crate::transcript::Screen;
+use crate::{editor, terminal::AsBefore, transcript::Screen};
 
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
@@ -63,10 +62,15 @@ fn write_out(text: &str) {
     // If nobody reads the output any more, for example because of `| head`, there's nothing left
     // to do. The agent goes on by itself.
     if error.kind() == io::ErrorKind::BrokenPipe {
-        process::exit(0);
+        end(0);
     }
     note(&format!("kedge: Can't write the output: {error}"));
-    process::exit(1);
+    end(1);
+}
+
+fn end(code: i32) -> ! {
+    drop(AsBefore);
+    process::exit(code)
 }
 
 /// Prints a line to the standard error output. If nobody sees it, that's fine.
@@ -298,8 +302,10 @@ impl Validator for Above {}
 struct Hidden;
 
 impl Highlighter for Hidden {
+    /// The editor counts the lines, and pasted text may have several.
     fn highlight<'l>(&self, line: &'l str, _: usize) -> Cow<'l, str> {
-        Cow::Owned("*".repeat(line.chars().count()))
+        let hide = |c| if c == '\n' { c } else { '*' };
+        Cow::Owned(line.chars().map(hide).collect())
     }
 
     fn highlight_char(&self, _: &str, _: usize, _: CmdKind) -> bool {
@@ -316,17 +322,13 @@ impl Hinter for Hidden {
 }
 impl Validator for Hidden {}
 
-/// Reads a line that nobody should see. Blocks.
-pub fn read_hidden(prompt: &str) -> io::Result<String> {
-    let config = Config::builder()
-        .auto_add_history(false)
-        // Without colours, it wouldn't ask how to show the line.
-        .color_mode(ColorMode::Forced)
-        .build();
-    let editor = Editor::<Hidden, DefaultHistory>::with_config(config);
-    let mut editor = editor.map_err(io::Error::other)?;
+/// Reads a line that nobody should see. Blocks. `None` if there won't be one.
+pub fn read_hidden(prompt: &str) -> io::Result<Option<String>> {
+    // Without colours, the editor wouldn't ask how to show the line.
+    let config = editor::on_its_own().color_mode(ColorMode::Forced).build();
+    let mut editor = editor::new(config).map_err(io::Error::other)?;
     editor.set_helper(Some(Hidden));
-    editor.readline(prompt).map_err(io::Error::other)
+    editor::read(&mut editor, prompt)
 }
 
 /// Long prompts are the user's own, so their start is enough.
