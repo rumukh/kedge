@@ -607,8 +607,7 @@ impl Frame {
     }
 }
 
-/// On a Mac, text fields need other keys, and nobody has made a list of those yet.
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;
     use kedge_link::extensions::keys::{every, is_taken};

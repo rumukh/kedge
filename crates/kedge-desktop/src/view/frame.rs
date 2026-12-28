@@ -14,7 +14,7 @@ use super::{
     commands,
     devices::DevicesPage,
     files::{is_choosing, show_in_folder},
-    hosts::{Changed, Hosts},
+    hosts::{Changed, Hosts, Show},
     icon::Icon,
     list::{List, Unsent, Wanted},
     look::apply,
@@ -118,6 +118,10 @@ impl Frame {
         let subscriptions = vec![
             cx.subscribe_in(&hosts, window, |this, _, changed, window, cx| {
                 this.host_changed(changed, window, cx);
+            }),
+            cx.subscribe_in(&hosts, window, |this, _, Show(key), window, cx| {
+                window.close_all_dialogs(cx);
+                this.open(key.clone(), window, cx);
             }),
             cx.subscribe_in(&list, window, |this, _, wanted, window, cx| {
                 this.carry_out(wanted, window, cx);

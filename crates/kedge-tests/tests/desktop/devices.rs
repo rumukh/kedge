@@ -11,12 +11,17 @@ use kedge_desktop::{
     view::{frame::Frame, pane::Pane},
 };
 use kedge_link::{
-    client::NOT_WELCOME,
+    client::{NOT_WELCOME, Target},
     devices::{
         CHANGE_DEVICE, ChangeDevice, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice,
         Rights, StartPairing,
     },
-    remote::{key::DeviceKey, known::Known, pairing, reach::knock},
+    remote::{
+        key::DeviceKey,
+        known::Known,
+        pairing,
+        reach::{Way, knock},
+    },
 };
 use kedge_tests::script::{call, prompt, say};
 use serde_json::{Value, json};
@@ -25,10 +30,10 @@ use tokio::runtime;
 use crate::{
     driver::{Driver, Part, Test, play as play_with},
     pair::{self, Pair, Weather, introduce},
-    rig::{Follower, Rig, calls, eventually},
+    rig::{Follower, Rig, calls, eventually, options},
     tests::{
         asked, beside_the_text, change_first_line, data, draft, into_the_text, is_called, project,
-        send, start, state_of, tell_the_rig,
+        send, start, state_of, tell_the_rig, until_told,
     },
 };
 
@@ -170,10 +175,26 @@ pub const ALL: &[Test] = &[
             let addresses = std::slice::from_ref(&way.address);
             let code = code.parse().unwrap();
             let laptop_there = pairing::pair(folder, addresses, &code, "phone").await;
+            let laptop_there = laptop_there.unwrap();
             let me = DeviceKey::load(folder).unwrap();
-            let key = laptop_there.unwrap().key;
+            let key = laptop_there.key;
             laptop.wait_for_file("let-in");
             assert!(knock(&way.address, &me, key).await.is_ok());
+
+            // What the phone starts here ends when it's locked out.
+            let there = Way {
+                folder: folder.clone(),
+                device: laptop_there.id(),
+            };
+            let mut from_phone = Follower::connect(options(Target::There(there))).await;
+            let talk = from_phone.new_session(&laptop).await;
+            laptop.hold("phone");
+            let run = call("run", json!({ "id": "phone" }));
+            let first = prompt("From the phone", &[run, say("Done")]);
+            from_phone.prompt(&talk, "a", &first).await.unwrap();
+            laptop.command("phone").await;
+            from_phone.prompt(&talk, "b", "And then?").await.unwrap();
+            fs::write(laptop.place.folder.join("works"), "").unwrap();
             laptop.wait_for_file("locked");
             let mut stream = knock(&way.address, &me, key).await.unwrap();
             let end = tokio::io::AsyncReadExt::read_u8(&mut stream).await;
@@ -756,9 +777,7 @@ async fn only_watch(app: &mut Driver) {
     app.picture("watching");
     assert!(app.look(|pane, cx| is_called(pane, "Watch me", cx) && pane.can_close(cx)));
     tell_the_rig("watched");
-    while !data().join("heard").exists() {
-        app.wait(Duration::from_millis(20)).await;
-    }
+    until_told(app, "heard").await;
     assert!(app.look(|pane, cx| pane.can_write(cx)));
 }
 
@@ -819,7 +838,17 @@ async fn pair_by_hand(app: &mut Driver) {
     app.until_gone("Code").await;
     app.picture("let-in");
     tell_the_rig("let-in");
-    // First comes the server, and then the phone.
+    until_told(app, "works").await;
+    // First comes the server, and then the phone. Both of these would end what it has started, so
+    // they ask first.
+    app.click(("rights", 2_usize));
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("only-watch");
+    app.press("escape");
+    app.wait(Duration::from_millis(400)).await;
+    assert!(app.is_there(("rights", 2_usize)));
+    let rights = app.frame_now(|frame, cx| guests(frame, cx)[0].rights);
+    assert_eq!(rights, Rights::Full);
     app.click(("lock-out", 2_usize));
     app.wait(Duration::from_millis(400)).await;
     app.picture("lock-out");
@@ -828,9 +857,23 @@ async fn pair_by_hand(app: &mut Driver) {
         guests(frame, cx).is_empty()
     })
     .await;
+    app.until_there(("ended", 0_usize)).await;
     app.wait(Duration::from_millis(400)).await;
     app.picture("locked");
     tell_the_rig("locked");
+    app.click(("ended", 0_usize));
+    app.until_gone("pair").await;
+    app.until_pane("the session of the phone", |pane, cx| {
+        is_called(pane, "From the phone", cx)
+    })
+    .await;
+    app.until_chat("a session where nothing runs", |chat| {
+        chat.active_turn.is_none() && chat.queued_messages.iter().flatten().next().is_none()
+    })
+    .await;
+    app.press("ctrl-shift-d");
+    app.until_there("pair").await;
+    app.wait(Duration::from_millis(400)).await;
 
     app.click(("rename", 1_usize));
     app.write("nothing");
@@ -909,7 +952,9 @@ async fn pair_and_forget(app: &mut Driver) {
     assert!(app.frame_now(|frame, cx| server(frame, cx).is_none()));
     tell_the_rig("alone");
     app.until_it("the session of the server", |frame, cx| {
-        state_of(frame, "Made there", cx).is_some()
+        // It gets this name a moment after it was paired.
+        let has_name = |host: &Host| host.place() == Some("server");
+        state_of(frame, "Made there", cx).is_some() && server(frame, cx).is_some_and(has_name)
     })
     .await;
     find(app, "server", "Made there").await;

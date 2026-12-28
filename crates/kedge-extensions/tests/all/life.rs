@@ -1601,6 +1601,40 @@ export default extension({
     assert!(second.contains(expected), "{second}");
 }
 
+/// It would only see its chart on a picture of the window.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_hears_if_nobody_could_read_its_chart() {
+    let world = World::new();
+    let session = world.session();
+    let publish = async |width: u32| {
+        let source = r#"
+import { column, drawing, extension, list } from "kedge";
+export default extension({
+  name: "chart",
+  description: "Draws a chart.",
+  panels: {
+    main: {
+      title: "Chart",
+      view: () => column([list({ id: "all", items: [WIDTH], key: String, row: (width) => drawing({
+        width, height: 90, label: "A chart",
+        shapes: [{ kind: "text", x: 5, y: 80, text: "Mon" }],
+      }) })]),
+    },
+  },
+});
+"#;
+        session.file("chart.ts", &source.replace("WIDTH", &width.to_string()));
+        let path = json!({ "path": "chart.ts" });
+        session.ok("kedge.publish", path).await
+    };
+    let wide = publish(1_050).await;
+    let expected = "with a width of 1050, but a panel usually has about 350. Everything in it gets \
+                    smaller then, and its text would only have a size of 4.";
+    assert!(wide.contains(expected), "{wide}");
+    let narrow = publish(350).await;
+    assert!(!narrow.contains("a panel usually has"), "{narrow}");
+}
+
 /// The agent can repair that. But the tool has done its work, so the call hasn't failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_hears_if_the_user_cant_see_a_result() {

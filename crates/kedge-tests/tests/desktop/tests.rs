@@ -226,6 +226,8 @@ pub const ON_REQUEST: &[Test] = &[
     #[cfg(windows)]
     ("measure_beside_a_heavy_panel", heavy::measure),
     #[cfg(windows)]
+    ("measure_among_drawings", heavy::measure_among_drawings),
+    #[cfg(windows)]
     ("on_screen", screen::on_screen),
     // On macOS, the window would be on the screen, and nobody can say who sees it.
     #[cfg(not(target_os = "macos"))]
@@ -329,6 +331,8 @@ pub fn play(part: &str) {
         #[cfg(windows)]
         "heavy" => heavy::play(),
         #[cfg(windows)]
+        "heavy/drawings" => heavy::play_among_drawings(),
+        #[cfg(windows)]
         "on_screen" => screen::play(),
         #[cfg(not(target_os = "macos"))]
         "wander" => play_with(wander::walk),
@@ -351,6 +355,13 @@ pub fn project() -> String {
 
 pub fn tell_the_rig(name: &str) {
     std::fs::write(data().join(name), "").unwrap();
+}
+
+/// Waits until the rig has left this file.
+pub async fn until_told(app: &mut Driver, name: &str) {
+    while !data().join(name).exists() {
+        app.wait(Duration::from_millis(5)).await;
+    }
 }
 
 /// This command won't end before [`release`].
@@ -1104,9 +1115,7 @@ async fn while_it_is_locked(app: &mut Driver) {
     app.wait(Duration::from_millis(100)).await;
     app.until_there("again").await;
     tell_the_rig("seen");
-    while !data().join("unlocked").exists() {
-        app.wait(Duration::from_millis(5)).await;
-    }
+    until_told(app, "unlocked").await;
     app.click("again");
     app.until_turns(1).await;
     app.until_editor().await;

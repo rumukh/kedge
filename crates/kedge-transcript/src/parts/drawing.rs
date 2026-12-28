@@ -3,7 +3,7 @@
 //! Its numbers can be anything, so they're checked here once. After that, nothing in a drawing can
 //! make the window slow or stop it.
 
-use kedge_link::extensions::parts::{self, Align, Tone};
+use kedge_link::extensions::parts::{self, Align, TEXT_SIZE, Tone};
 
 use crate::safe;
 
@@ -15,8 +15,6 @@ const FARTHEST: f32 = 100_000.0;
 
 const WIDEST_STROKE: f32 = 200.0;
 
-/// The size of a text if the author doesn't say one.
-const TEXT: f32 = 12.0;
 const LARGEST_TEXT: f32 = 400.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,7 +116,7 @@ impl Shape {
                 x: place(*x),
                 y: place(*y),
                 text: safe::line(text),
-                size: size.map_or(TEXT, |size| number(size, 1.0, LARGEST_TEXT)),
+                size: number(size.unwrap_or(TEXT_SIZE), 1.0, LARGEST_TEXT),
                 align: *align,
             },
             parts::Form::Unknown => return None,

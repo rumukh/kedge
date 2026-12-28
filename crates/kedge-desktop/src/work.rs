@@ -24,7 +24,7 @@ use kedge_link::{
     client::Failure,
     devices::{
         CHANGE_DEVICE, ChangeDevice, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice,
-        Rights, STOP_PAIRING, StartPairing, StopPairing,
+        Rights, STOP_PAIRING, StartPairing, StopPairing, TakenBack,
     },
     extension::{
         self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder,
@@ -427,26 +427,28 @@ impl Link {
         self.request::<Value>(STOP_PAIRING, params).await.map(drop)
     }
 
-    /// What it's called, or what it may do. Without one of them, that stays as it is.
+    /// What it's called, or what it may do. Without one of them, that stays as it is. Returns what
+    /// had to end because it may do less now.
     pub async fn change_guest(
         &self,
         device: DeviceId,
         name: Option<String>,
         rights: Option<Rights>,
-    ) -> Done {
+    ) -> Result<Option<TakenBack>, Failure> {
         let params = ChangeDevice {
             channel: DEVICES.into(),
             device,
             name,
             rights,
         };
-        self.request::<Value>(CHANGE_DEVICE, params).await.map(drop)
+        self.request(CHANGE_DEVICE, params).await
     }
 
-    pub async fn lock_out(&self, device: DeviceId) -> Done {
+    /// Returns what had to end because of that.
+    pub async fn lock_out(&self, device: DeviceId) -> Result<Option<TakenBack>, Failure> {
         let channel = DEVICES.into();
-        let params = RemoveDevice { channel, device };
-        self.request::<Value>(REMOVE_DEVICE, params).await.map(drop)
+        self.request(REMOVE_DEVICE, RemoveDevice { channel, device })
+            .await
     }
 }
 

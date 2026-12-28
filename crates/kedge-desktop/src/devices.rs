@@ -8,10 +8,15 @@ use std::{
     time::Duration,
 };
 
-use kedge_link::remote::{
-    address::Address,
-    known::{Device, Known},
+use ahp_types::common::Uri;
+use kedge_link::{
+    devices::{TakenBack, TakenBackIn},
+    remote::{
+        address::Address,
+        known::{Device, Known},
+    },
 };
+use kedge_transcript::safe;
 use tokio::{sync::mpsc::UnboundedSender, task::spawn_blocking, time::sleep};
 
 use crate::key::HostId;
@@ -77,6 +82,89 @@ pub fn plain(text: &str) -> String {
     text.replace('`', "")
 }
 
+/// What had to end because a device may do less than before.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ended {
+    pub sessions: Vec<EndedIn>,
+    /// What else there's to say about it.
+    pub others: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndedIn {
+    pub session: Uri,
+    pub title: String,
+    pub what: String,
+}
+
+impl From<&TakenBack> for Ended {
+    fn from(taken: &TakenBack) -> Self {
+        let sessions = taken.sessions.iter().map(|it| EndedIn {
+            session: it.session.clone(),
+            // The device may have chosen it.
+            title: safe::line(&it.title),
+            what: what_has_ended(it),
+        });
+        let sessions: Vec<_> = sessions.collect();
+        let has_others = taken.sign_in || taken.change.is_some() || taken.busy > 0;
+        let nothing = sessions.is_empty() && !has_others;
+        let sign_in = "Its attempt to sign in to GitHub is over.";
+        let change = taken.change.as_deref().map(|version| {
+            let version = safe::line(version);
+            format!("Kedge doesn't change to the version {version} any more.")
+        });
+        let late = match taken.busy {
+            0 => None,
+            1 => Some(
+                "One session is busy at the moment. If the device has started something in there, \
+                 that ends as soon as the session gets to it."
+                    .to_owned(),
+            ),
+            busy => Some(format!(
+                "{busy} sessions are busy at the moment. If the device has started something in \
+                 there, that ends as soon as they get to it."
+            )),
+        };
+        let others = [
+            nothing.then(|| "Nothing of it was running or waiting.".to_owned()),
+            taken.sign_in.then(|| sign_in.to_owned()),
+            change,
+            late,
+        ];
+        Self {
+            sessions,
+            others: others.into_iter().flatten().collect(),
+        }
+    }
+}
+
+fn what_has_ended(it: &TakenBackIn) -> String {
+    let count = |count: u32, one: &str, more: &str| match count {
+        0 => None,
+        1 => Some(one.to_owned()),
+        count => Some(format!("{count} {more}")),
+    };
+    let what = [
+        it.turn.then(|| "the agent was stopped".to_owned()),
+        count(
+            it.prompts,
+            "a waiting prompt was removed",
+            "waiting prompts were removed",
+        ),
+        count(
+            it.approvals,
+            "a command that it had approved was stopped",
+            "commands that it had approved were stopped",
+        ),
+        it.change.as_deref().map(|version| {
+            let version = safe::line(version);
+            format!("Kedge doesn't change to its version {version}")
+        }),
+    ];
+    let what: Vec<String> = what.into_iter().flatten().collect();
+    what.join(", ")
+}
+
 /// Forgets the sessions of devices that aren't in the list any more. Blocks.
 fn clean_up(memories: &Path, devices: &[Device]) {
     let known: Vec<String> = devices
@@ -117,6 +205,50 @@ mod tests {
         assert_eq!(found("kedge").unwrap(), ["kedge"]);
         assert!(found("kedge pair").is_err());
         assert!(plain(&found("http://server").unwrap_err()).contains("isn't an address"));
+    }
+
+    #[test]
+    fn whoever_locks_a_device_out_sees_what_has_ended() {
+        let mut taken = TakenBack::default();
+        let others = |taken: &TakenBack| Ended::from(taken).others.join(" ");
+        assert_eq!(others(&taken), "Nothing of it was running or waiting.");
+        taken.busy = 2;
+        assert!(others(&taken).starts_with("2 sessions are busy at the moment. If the device"));
+        taken.busy = 0;
+        taken.change = Some("0.2.0".into());
+        assert_eq!(
+            others(&taken),
+            "Kedge doesn't change to the version 0.2.0 any more."
+        );
+        taken.change = None;
+        let session = |title: &str, turn, prompts, approvals| TakenBackIn {
+            session: "ahp-session:/a".into(),
+            title: title.into(),
+            turn,
+            prompts,
+            approvals,
+            change: turn.then(|| "0.2.0".into()),
+        };
+        taken.sessions = vec![
+            session("Fix it", true, 2, 0),
+            session("Two\nlines", false, 1, 1),
+        ];
+        let ended = Ended::from(&taken);
+        let lines = ended.sessions.iter();
+        let lines: Vec<_> = lines.map(|it| (&*it.title, &*it.what)).collect();
+        let second = "a waiting prompt was removed, a command that it had approved was stopped";
+        assert_eq!(
+            lines,
+            [
+                (
+                    "Fix it",
+                    "the agent was stopped, 2 waiting prompts were removed, \
+                     Kedge doesn't change to its version 0.2.0"
+                ),
+                ("Two ⏎ lines", second),
+            ]
+        );
+        assert!(ended.others.is_empty());
     }
 
     #[tokio::test]
