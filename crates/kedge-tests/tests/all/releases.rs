@@ -189,6 +189,24 @@ async fn a_release_can_take_the_place_of_one_that_doesnt_start_any_more() {
     assert_eq!(counts(&rig), "0.1.0");
 }
 
+/// For example one from before there were versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kedge_that_cant_change_has_to_end_first() {
+    let rig = Rig::without_versions();
+    rig.start_host();
+    drop(rig.client().await);
+    let release = unpacked(&rig, "0.2.0");
+    let problem = fails(&install(&rig, &release, &[]));
+    assert!(problem.contains("`kedge stop-host`"), "{problem}");
+    assert_eq!(rig.versions().all().len(), 0);
+
+    let kedge = program::path(&release, program::CLI);
+    works(&run(&rig, &kedge, &["stop-host"]));
+    assert_eq!(rig.wait_for_end(), Some(0));
+    assert!(works(&install(&rig, &release, &[])).contains("Kedge runs now"));
+    assert_eq!(counts(&rig), "0.2.0");
+}
+
 fn link_folder(folder: &Path, link: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(folder, link).unwrap();

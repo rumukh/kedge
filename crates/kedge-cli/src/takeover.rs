@@ -231,8 +231,15 @@ pub async fn running(place: &Place, versions: &Versions) -> Result<Running> {
 async fn version_of(place: &Place, link: &Link) -> Result<RunningVersion> {
     let host = link.host();
     let Some(running) = host.running.clone() else {
-        // Nobody looks after it, so it says itself that it can't change.
-        return Ok(RunningVersion::default());
+        // Nobody looks after it, or it's from before there was somebody who did.
+        let service = match cfg!(target_os = "linux") {
+            true => ", or `systemctl --user stop kedge-host.service` if it's a service",
+            false => "",
+        };
+        return Err(format!(
+            "The Kedge that runs now can't change to another version by itself, so it has to end \
+             first. `kedge stop-host` does that{service}. Then try again."
+        ));
     };
     let start = Instant::now();
     loop {
