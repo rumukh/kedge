@@ -5,18 +5,26 @@
 //! - [`extension`]: what Kedge adds to the Agent Host Protocol.
 //! - [`extensions`]: the same for the extensions that agents and users write.
 //! - [`client`]: what every client needs. It starts a host, reconnects and never loses a prompt.
+//! - [`devices`]: what a host says about the devices that may connect to it.
 //! - [`files`]: names of files.
 //! - [`mirror`]: the client's copy of what the host shows.
+//! - [`remote`]: hosts on other devices.
+//! - [`save`]: small files that several programs change.
+//! - [`text`]: text that comes from somewhere else.
 //!
 //! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
 
 pub mod client;
+pub mod devices;
 pub mod extension;
 pub mod extensions;
 pub mod files;
 pub mod mirror;
 pub mod pipe;
 pub mod place;
+pub mod remote;
+pub mod save;
+pub mod text;
 #[cfg(windows)]
 mod windows;
 

@@ -34,12 +34,7 @@ fn open(folder: &Path) -> Store {
 }
 
 fn model(name: &str) -> ModelChoice {
-    ModelChoice {
-        model: name.into(),
-        effort: None,
-        max_input_tokens: 0,
-        accepts_images: true,
-    }
+    ModelChoice::unknown(name)
 }
 
 fn info(id: SessionId, title: &str) -> SessionInfo {

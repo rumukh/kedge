@@ -139,6 +139,41 @@ messages.
 
 Leave out what can easily be looked up again, such as the content of files.";
 
+/// For a model that hasn't got the conversation itself.
+pub(super) fn summarise_told(told: &str) -> String {
+    format!(
+        "This is what has happened in this conversation so far. Long texts and most outputs are cut \
+         or missing.\n\n<conversation>\n{told}\n</conversation>\n\n{SUMMARISE}"
+    )
+}
+
+pub(super) fn told_prompt(text: &str) -> String {
+    format!("The user wrote:\n{text}")
+}
+
+pub(super) fn told_note(text: &str) -> String {
+    format!("Kedge noted:\n{text}")
+}
+
+pub(super) fn told_reply(text: &str) -> String {
+    format!("You wrote:\n{text}")
+}
+
+/// Without an output, nobody knows what it was.
+pub(super) fn told_call(tool: &str, arguments: &str, output: &str, has_failed: bool) -> String {
+    let result = match (output, has_failed) {
+        ("", false) => String::new(),
+        ("", true) => " It failed.".into(),
+        (output, false) => format!(" It returned:\n{output}"),
+        (output, true) => format!(" It failed:\n{output}"),
+    };
+    format!("You called `{tool}` with {arguments}.{result}")
+}
+
+pub(super) const TOLD_IMAGE: &str = "[An image.]";
+
+pub(super) const TOLD_GAP: &str = "[There was more here, but it's too long.]";
+
 pub(super) fn summary(text: &str) -> String {
     format!(
         "The conversation became too long. This summary replaces its older part. The user's \

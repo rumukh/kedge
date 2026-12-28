@@ -54,6 +54,7 @@ actions!(
         // For models.
         NextLevel,
         PreviousLevel,
+        NextContext,
     ]
 );
 
@@ -209,6 +210,7 @@ pub fn bind(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", NextLevel, Some(MODELS)),
         KeyBinding::new("shift-tab", PreviousLevel, Some(MODELS)),
+        KeyBinding::new("alt-c", NextContext, Some(MODELS)),
         KeyBinding::new("escape", Leave, Some(TITLE)),
         KeyBinding::new("escape", Leave, Some(READ_ONLY)),
         KeyBinding::new("escape", Interrupt, Some(CHAT)),

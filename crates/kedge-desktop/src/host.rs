@@ -20,7 +20,7 @@ use ahp_types::{
         SessionModelInfo, SessionState, ToolCallState,
     },
 };
-use kedge_link::extension::{self, HostState, SessionExtra, THINKING_LEVEL};
+use kedge_link::extension::{self, CONTEXT_TIER, HostState, SessionExtra, THINKING_LEVEL};
 use kedge_transcript::document::Document;
 
 use crate::{
@@ -118,8 +118,7 @@ impl Host {
             }
             Update::SessionChanged { session, changes } => {
                 let moment = self.sessions.change(&session, *changes);
-                let moment = moment.map(|moment| News::Moment(session, moment));
-                [News::List].into_iter().chain(moment).collect()
+                in_the_list(session, moment)
             }
             Update::Session { session, state } => {
                 self.trouble.remove(&session);
@@ -149,6 +148,12 @@ impl Host {
                 }]
             }
         }
+    }
+
+    /// The user has seen this session.
+    pub fn mark_read(&mut self, session: &str) -> Vec<News> {
+        let moment = self.sessions.mark_read(session);
+        in_the_list(session.to_owned(), moment)
     }
 
     fn change(&mut self, channel: &str, action: &StateAction) -> Vec<News> {
@@ -261,6 +266,11 @@ fn comparable(folder: &Path) -> PathBuf {
     }
 }
 
+fn in_the_list(session: Uri, moment: Option<Moment>) -> Vec<News> {
+    let moment = moment.map(|moment| News::Moment(session, moment));
+    [News::List].into_iter().chain(moment).collect()
+}
+
 /// What Kedge says about a session, besides what AHP has.
 pub fn extra(session: &SessionState) -> SessionExtra {
     extension::from_meta(session.meta.as_ref()).unwrap_or_default()
@@ -278,6 +288,48 @@ pub fn levels(model: &SessionModelInfo) -> Vec<&str> {
 /// The level in a choice, if there's one.
 pub fn level(choice: &ModelSelection) -> Option<&str> {
     choice.config.as_ref()?.get(THINKING_LEVEL)?.as_str()
+}
+
+/// How long a conversation can get, for models that cost more from some length on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Context {
+    /// What the host calls it.
+    pub tier: String,
+    pub label: String,
+    /// The size, and what it costs.
+    pub about: String,
+    /// It's what a new session gets.
+    pub is_default: bool,
+}
+
+/// What there's to choose about that. Empty if the price is always the same.
+pub fn contexts(model: &SessionModelInfo) -> Vec<Context> {
+    let schema = model.config_schema.as_ref();
+    let Some(schema) = schema.and_then(|schema| schema.properties.get(CONTEXT_TIER)) else {
+        return Vec::new();
+    };
+    let default = schema.default.as_ref().and_then(|tier| tier.as_str());
+    let word = |words: &Option<Vec<String>>, index: usize| {
+        let word = words.as_ref().and_then(|words| words.get(index));
+        word.cloned().unwrap_or_default()
+    };
+    let tiers = schema.r#enum.iter().flatten().enumerate();
+    let tiers = tiers.filter_map(|(index, tier)| {
+        let tier = tier.as_str()?;
+        Some(Context {
+            tier: tier.to_owned(),
+            label: word(&schema.enum_labels, index),
+            about: word(&schema.enum_descriptions, index),
+            is_default: default == Some(tier),
+        })
+    });
+    tiers.collect()
+}
+
+/// The one in a choice, if there's one.
+pub fn context<'a>(choice: &ModelSelection, model: &'a [Context]) -> Option<&'a Context> {
+    let tier = choice.config.as_ref()?.get(CONTEXT_TIER)?.as_str()?;
+    model.iter().find(|context| context.tier == tier)
 }
 
 /// Whether the agent waits until the user allows something.
@@ -423,6 +475,32 @@ mod tests {
             origin: None,
             rejection_reason: None,
         }))
+    }
+
+    #[test]
+    fn long_conversations_are_a_choice_where_they_cost_more() {
+        let model = |properties: Value| -> SessionModelInfo {
+            serde_json::from_value(json!({
+                "id": "m", "provider": "copilot", "name": "M",
+                "configSchema": { "type": "object", "properties": properties },
+            }))
+            .unwrap()
+        };
+        assert_eq!(contexts(&model(json!({}))), []);
+        let model = model(json!({ CONTEXT_TIER: {
+            "type": "string", "title": "Context", "default": "default",
+            "enum": ["default", "long_context"], "enumLabels": ["Normal", "Long"],
+            "enumDescriptions": ["Up to 272k tokens.", "Above 272k tokens, it costs twice as much."],
+        } }));
+        let all = contexts(&model);
+        assert_eq!(all[0].label, "Normal");
+        assert!(all[0].is_default && !all[1].is_default);
+        assert_eq!(all[1].about, "Above 272k tokens, it costs twice as much.");
+        let choice = extension::select_model("m", Some("high"));
+        assert_eq!(context(&choice, &all), None);
+        let choice = extension::with_context(choice, "long_context");
+        assert_eq!(context(&choice, &all), Some(&all[1]));
+        assert_eq!(level(&choice), Some("high"));
     }
 
     #[test]

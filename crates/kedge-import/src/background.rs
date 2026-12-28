@@ -14,6 +14,9 @@ use crate::{Found, FoundState, ImportError, Imported, Importer, List, Progress};
 /// What happens in the background.
 #[derive(Clone, Debug)]
 pub enum News {
+    /// Whether the user has wanted a [long context](kedge_core::agent::ModelChoice::long_context)
+    /// the last time. Missing if nobody has said so in any of the newest sessions.
+    LongContext(bool),
     /// These sessions are there. If this round `imports` something, those that
     /// [need](Found::needs_import) it follow, one after the other. There's one of the next four for
     /// each.
@@ -184,10 +187,16 @@ fn do_round(importer: &Importer, wishes: &Wishes, round: &Round, news: &mut impl
     let mut needed = Vec::new();
     match importer.list() {
         Ok(list) => {
-            let found = list.sessions.iter();
-            let found = found.filter(|found| imports && found.needs_import());
+            /// In the others, the user may have wanted something else.
+            const NEWEST: usize = 10;
+            let all = list.sessions.iter();
+            let newest: Vec<_> = all.clone().take(NEWEST).map(|found| found.id).collect();
+            let found = all.filter(|found| imports && found.needs_import());
             needed.extend(found.map(|found| found.id));
             news(News::Found { list, imports });
+            if let Some(long_context) = importer.long_context(&newest) {
+                news(News::LongContext(long_context));
+            }
         }
         Err(error) => news(News::Failed {
             session: None,

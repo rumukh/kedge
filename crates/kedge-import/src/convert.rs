@@ -48,6 +48,7 @@ use serde_json::{Value, json};
 use crate::{
     ImportError, Models, Totals,
     calls::{describe, is_read_only},
+    choice::Choice,
     event::{self, Event},
     names::Names,
     words,
@@ -115,6 +116,8 @@ pub(crate) struct Talk {
     pub about: Option<About>,
     model: Option<String>,
     effort: Option<String>,
+    /// See [`Choice::long_context`]. Earlier versions didn't look at this.
+    pub long_context: Option<bool>,
     /// What the last [`Record::ModelChosen`] said.
     chosen: Option<(String, Option<String>)>,
     pub turn: Option<Turn>,
@@ -415,9 +418,7 @@ impl<'a> Converter<'a> {
 
     /// The model that would answer next.
     pub fn model(&self) -> ModelChoice {
-        let main = &self.state.main;
-        let model = main.model.as_deref().unwrap_or_default();
-        self.models.choose(model, main.effort.as_deref())
+        self.state.main.choice(self.models)
     }
 
     /// The ID of a turn whose beginning isn't there. This is the first event that is.
@@ -436,6 +437,14 @@ impl<'a> Converter<'a> {
 }
 
 impl Talk {
+    fn choice(&self, models: &Models) -> ModelChoice {
+        models.choose(&Choice {
+            model: self.model.clone().unwrap_or_default(),
+            effort: self.effort.clone(),
+            long_context: self.long_context,
+        })
+    }
+
     /// Returns whether something was running.
     fn interrupt(&mut self) -> bool {
         let is_running = |turn: &&mut Turn| turn.end.is_none() && !turn.is_done;
@@ -573,22 +582,6 @@ pub(crate) fn starts_turn(event: &Event<'_>) -> bool {
         && matches!(Sender::of(&event.data()), Sender::User | Sender::Other(..))
 }
 
-/// Whether an event says which model the main conversation goes on with, and how hard it thinks.
-pub(crate) fn chooses_model(event: &Event<'_>) -> bool {
-    let (model, _) = chosen_by(event);
-    event.agent.is_none() && model.is_some_and(|model| !model.is_empty())
-}
-
-/// For the start of a session and a change of its model.
-fn chosen_by(event: &Event<'_>) -> (Option<String>, Option<String>) {
-    if event.kind == "session.model_change" {
-        let change: event::ModelChange = event.data();
-        return (change.new_model, change.reasoning_effort);
-    }
-    let start: event::Start = event.data();
-    (start.selected_model, start.reasoning_effort)
-}
-
 /// Everything that's needed to take an event of one agent.
 struct Speaker<'a, O> {
     talk: &'a mut Talk,
@@ -609,8 +602,12 @@ impl<O: Output> Speaker<'_, O> {
     fn take(&mut self, event: &Event<'_>) -> Result<(), ImportError> {
         match &*event.kind {
             "session.start" | "session.resume" | "session.model_change" => {
-                let (model, effort) = chosen_by(event);
-                self.choose_model(model, effort)
+                if let Some(choice) = Choice::of(event) {
+                    self.talk.model = Some(choice.model);
+                    self.talk.effort = choice.effort;
+                    self.talk.long_context = choice.long_context;
+                }
+                Ok(())
             }
             "user.message" => self.take_message(event.data()),
             "assistant.message" => self.take_reply(event.data()),
@@ -657,7 +654,11 @@ impl<O: Output> Speaker<'_, O> {
             }
             "subagent.configured" => {
                 let configured: event::SubagentConfigured = event.data();
-                self.choose_model(configured.model, configured.reasoning_effort)
+                if let Some(model) = configured.model.filter(|model| !model.is_empty()) {
+                    self.talk.model = Some(model);
+                    self.talk.effort = configured.reasoning_effort;
+                }
+                Ok(())
             }
             "subagent.completed" => {
                 let completed: event::SubagentCompleted = event.data();
@@ -690,18 +691,6 @@ impl<O: Output> Speaker<'_, O> {
         if let Some(turn) = &mut self.talk.turn {
             turn.changed = turn.changed.max(at);
         }
-    }
-
-    fn choose_model(
-        &mut self,
-        model: Option<String>,
-        effort: Option<String>,
-    ) -> Result<(), ImportError> {
-        if let Some(model) = model.filter(|model| !model.is_empty()) {
-            self.talk.model = Some(model);
-            self.talk.effort = effort;
-        }
-        Ok(())
     }
 
     // Turns.
@@ -787,8 +776,8 @@ impl<O: Output> Speaker<'_, O> {
         if self.talk.chosen.as_ref() == Some(&choice) {
             return Ok(());
         }
-        let model = self.models.choose(&choice.0, choice.1.as_deref());
         self.talk.chosen = Some(choice);
+        let model = self.talk.choice(self.models);
         self.add(self.at, Record::ModelChosen(model))
     }
 
@@ -885,8 +874,7 @@ impl<O: Output> Speaker<'_, O> {
 
     fn start_stretch(&mut self, text: String, used: message::Usage) -> Result<(), ImportError> {
         self.touch();
-        let model = self.talk.model.clone().unwrap_or_default();
-        let model = self.models.choose(&model, self.talk.effort.as_deref());
+        let model = self.talk.choice(self.models);
         let stretch = Stretch::summarised_elsewhere(text, used, model);
         self.add(self.at, Record::StretchStarted(Box::new(stretch)))
     }

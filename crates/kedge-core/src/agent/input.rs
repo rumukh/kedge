@@ -146,17 +146,39 @@ pub struct ModelChoice {
     pub model: String,
     /// One of the model's [`efforts`](ModelInfo::efforts).
     pub effort: Option<String>,
+    /// Zero if nobody knows.
     pub max_input_tokens: u64,
     pub accepts_images: bool,
+    /// The most input tokens at the normal price, see [`ModelInfo::price_step`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_step: Option<u64>,
+    /// Whether the conversation may get so long that every token costs more. `None` if nobody has
+    /// said so yet, and then it may not. It only matters for models with a price step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<bool>,
 }
 
 impl ModelChoice {
-    pub fn new(info: &ModelInfo, effort: Option<String>) -> Self {
+    pub fn new(info: &ModelInfo, effort: Option<String>, long_context: Option<bool>) -> Self {
         Self {
             model: info.id.clone(),
             effort,
             max_input_tokens: info.max_input_tokens,
             accepts_images: info.accepts_images,
+            price_step: info.price_step.map(|step| step.tokens),
+            long_context,
+        }
+    }
+
+    /// A model that nobody knows anything about.
+    pub fn unknown(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            effort: None,
+            max_input_tokens: 0,
+            accepts_images: true,
+            price_step: None,
+            long_context: None,
         }
     }
 }

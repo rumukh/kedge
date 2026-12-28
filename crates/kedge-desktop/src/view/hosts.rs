@@ -68,19 +68,30 @@ impl Hosts {
     }
 
     pub fn take(&mut self, id: &HostId, update: Update, cx: &mut Context<Self>) {
-        let host = || id.clone();
         match update {
             Update::Extensions(update) => cx.emit(Extended {
-                host: host(),
+                host: id.clone(),
                 update,
             }),
             // Whoever waits for this goes on after everybody has heard of what came before.
             Update::Arrived(arrived) => drop(arrived.send(())),
             update => {
-                for news in self.get_mut(id).take(update) {
-                    cx.emit(Changed { host: host(), news });
-                }
+                let news = self.get_mut(id).take(update);
+                Self::tell(id, news, cx);
             }
+        }
+    }
+
+    /// The user has seen this session.
+    pub fn mark_read(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
+        let news = self.get_mut(&key.host).mark_read(&key.session);
+        Self::tell(&key.host, news, cx);
+    }
+
+    fn tell(id: &HostId, news: Vec<News>, cx: &mut Context<Self>) {
+        for news in news {
+            let host = id.clone();
+            cx.emit(Changed { host, news });
         }
     }
 

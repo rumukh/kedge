@@ -1,6 +1,6 @@
 //! Copilot's model list.
 
-use kedge_core::model::{ModelError, ModelErrorKind, ModelInfo};
+use kedge_core::model::{ModelError, ModelErrorKind, ModelInfo, PriceStep};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -22,6 +22,9 @@ struct Entry {
     capabilities: Capabilities,
     policy: Option<Policy>,
     supported_reasoning_efforts: Option<Vec<String>>,
+    /// Read later, because a model is useful without it, too.
+    #[serde(default)]
+    billing: Value,
 }
 
 #[derive(Default, Deserialize)]
@@ -50,6 +53,57 @@ struct Supports {
 #[derive(Deserialize)]
 struct Policy {
     state: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Billing {
+    token_prices: Option<Prices>,
+}
+
+/// What the tokens of a request cost if it has up to `max_prompt_tokens`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Prices {
+    input_price: Option<f64>,
+    output_price: Option<f64>,
+    cache_read_price: Option<f64>,
+    cache_write_price: Option<f64>,
+    cache_write_1h_price: Option<f64>,
+    max_prompt_tokens: Option<u64>,
+    /// For longer ones. Many models have the same prices there.
+    long_context: Option<Box<Prices>>,
+}
+
+impl Prices {
+    fn step(&self) -> Option<PriceStep> {
+        type Price = fn(&Prices) -> Option<f64>;
+        const INPUT: [Price; 4] = [
+            |prices| prices.input_price,
+            |prices| prices.cache_read_price,
+            |prices| prices.cache_write_price,
+            |prices| prices.cache_write_1h_price,
+        ];
+        let long = self.long_context.as_deref()?;
+        let times = |price: Price| {
+            let normal = price(self).filter(|normal| *normal > 0.0)?;
+            Some(price(long)? / normal)
+        };
+        let input = INPUT.into_iter().filter_map(times).fold(1.0, f64::max);
+        let output = times(|prices| prices.output_price).unwrap_or(1.0);
+        let step = PriceStep {
+            tokens: self.max_prompt_tokens?,
+            input,
+            output,
+        };
+        (input > 1.0 || output > 1.0).then_some(step)
+    }
+}
+
+fn price_step(model: &str, billing: Value) -> Option<PriceStep> {
+    let billing = Option::<Billing>::deserialize(billing)
+        .inspect_err(|reason| tracing::warn!(model, %reason, "a model has unreadable prices"));
+    billing.ok()??.token_prices?.step()
 }
 
 /// A model that may be usable, if there's an endpoint for it.
@@ -87,6 +141,7 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
         })?;
         Some(Candidate {
             info: ModelInfo {
+                price_step: price_step(&entry.id, entry.billing),
                 id: entry.id,
                 name: entry.name,
                 vendor: entry.vendor.unwrap_or_default(),

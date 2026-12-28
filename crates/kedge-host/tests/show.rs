@@ -83,10 +83,11 @@ struct Conversation {
 
 fn choice(model: &str) -> ModelChoice {
     ModelChoice {
-        model: model.into(),
         effort: Some("high".into()),
         max_input_tokens: 4_000,
-        accepts_images: true,
+        price_step: Some(2_000),
+        long_context: Some(true),
+        ..ModelChoice::unknown(model)
     }
 }
 

@@ -13,7 +13,7 @@ use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
 
 use super::{
     Limits,
-    context::{cut, message_tokens, model_limit, prompts, shorten, tokens},
+    context::{LARGEST_WHOLE, cut, message_tokens, prompts, shorten, tokens, whole},
     input::ModelChoice,
     record::{CallEnd, CallEnded, Entry, Record, Stretch, StretchReason, TurnEnd},
     state::{Carried, RunningTurn, tool_calls},
@@ -92,14 +92,15 @@ impl<'a> Adoption<'a> {
         limits: &Limits,
         image_size: &'a dyn Fn(&BlobId) -> Option<u64>,
     ) -> Self {
-        let limit = model_limit(&model, limits);
+        let whole = whole(&model, limits);
         Self {
             from: from.into(),
             model,
-            // The rest is for the system prompt, the tools and the next prompt.
-            most: limit / 10 * 9,
-            most_recent: limit / 10 * 3,
-            most_prompts: limit / 10,
+            // The rest is for the system prompt, the tools and the next prompt. A large model could
+            // take more, but it's all old, and the first request has to pay for it.
+            most: (whole / 10 * 9).min(LARGEST_WHOLE / 10 * 6),
+            most_recent: whole / 10 * 3,
+            most_prompts: whole / 10,
             summary: None,
             files: String::new(),
             pieces: Vec::new(),
@@ -221,6 +222,7 @@ impl<'a> Adoption<'a> {
             tools: Arc::from([]),
             history,
             cleared: 0,
+            cleared_images: 0,
             summary: None,
             summary_at,
             carried,
@@ -360,6 +362,7 @@ impl Stretch {
             tools: Arc::from([]),
             history: vec![Arc::new(Message::User(words::note(summary)))],
             cleared: 0,
+            cleared_images: 0,
             summary: Some(usage),
             summary_at: Some(0),
             carried: Carried::new(model),

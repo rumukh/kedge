@@ -1,23 +1,20 @@
-//! The channels that belong to no session: AHP's root channel, and Kedge's own ones about the host
-//! and its extensions.
+//! The channels that belong to no session: AHP's root channel, and Kedge's own ones about the host,
+//! about other devices and about extensions.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ahp_types::{
     actions::{RootActiveSessionsChangedAction, RootAgentsChangedAction, StateAction},
     common::ROOT_RESOURCE_URI,
-    state::{RootState, Snapshot, SnapshotState},
+    state::{AgentInfo, RootState, Snapshot, SnapshotState},
 };
-use kedge_core::model::ModelInfo;
 use kedge_link::{
+    devices::{DEVICES, DevicesState, Rights},
     extension::{self, HostState, SignIn},
     extensions::{EXTENSIONS, ExtensionsState, Listed, Suggested},
 };
 
-use crate::{
-    hub::{ConnectionId, Hub, Place},
-    models,
-};
+use crate::hub::{ConnectionId, Hub, Place};
 
 /// A state with its channel. Whoever holds its lock is the channel's owner.
 struct Shared<T> {
@@ -51,6 +48,23 @@ impl<T: Clone + PartialEq> Shared<T> {
         }
     }
 
+    /// The same if those who only watch get to see something else.
+    fn change_for(
+        &self,
+        hub: &Hub,
+        change: impl FnOnce(&mut T),
+        action: impl Fn(&T) -> StateAction,
+        for_viewers: impl Fn(&T) -> T,
+    ) {
+        let mut state = self.lock();
+        let before = state.clone();
+        change(&mut state);
+        if *state != before {
+            let for_viewers = action(&for_viewers(&state));
+            hub.publish_for(self.channel, &action(&state), &for_viewers);
+        }
+    }
+
     fn attach(
         &self,
         hub: &Arc<Hub>,
@@ -71,9 +85,9 @@ impl<T: Clone + PartialEq> Shared<T> {
 pub struct Root(Shared<RootState>);
 
 impl Root {
-    pub fn new(known: &[ModelInfo], sessions: usize) -> Self {
+    pub fn new(agent: AgentInfo, sessions: usize) -> Self {
         let state = RootState {
-            agents: vec![models::agent(known)],
+            agents: vec![agent],
             active_sessions: i64::try_from(sessions).ok(),
             terminals: None,
             config: None,
@@ -87,10 +101,12 @@ impl Root {
         self.0.attach(hub, connection, show)
     }
 
-    pub fn set_models(&self, hub: &Hub, known: &[ModelInfo]) {
+    /// Several things may change at once, so everyone looks at them only when nobody else is
+    /// telling.
+    pub fn set_agent(&self, hub: &Hub, agent: impl FnOnce() -> AgentInfo) {
         self.0.change(
             hub,
-            |state| state.agents = vec![models::agent(known)],
+            |state| state.agents = vec![agent()],
             |state| {
                 StateAction::RootAgentsChanged(RootAgentsChangedAction {
                     agents: state.agents.clone(),
@@ -124,8 +140,17 @@ impl About {
         self.0.lock().clone()
     }
 
-    pub fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId) -> Option<(Snapshot, Place)> {
+    pub fn attach(
+        &self,
+        hub: &Arc<Hub>,
+        connection: ConnectionId,
+        rights: Rights,
+    ) -> Option<(Snapshot, Place)> {
         let show = |state: HostState| {
+            let state = match rights {
+                Rights::Full => state,
+                Rights::ViewOnly => state.for_viewers(),
+            };
             let state = serde_json::to_value(state).unwrap_or_default();
             SnapshotState::Unknown(state)
         };
@@ -141,7 +166,33 @@ impl About {
     }
 
     pub fn change(&self, hub: &Hub, change: impl FnOnce(&mut HostState)) {
-        self.0.change(hub, change, HostState::changed);
+        let action = HostState::changed;
+        self.0
+            .change_for(hub, change, action, HostState::for_viewers);
+    }
+}
+
+pub struct AboutDevices(Shared<DevicesState>);
+
+impl AboutDevices {
+    pub fn new(state: DevicesState) -> Self {
+        Self(Shared::new(DEVICES, state))
+    }
+
+    pub fn get(&self) -> DevicesState {
+        self.0.lock().clone()
+    }
+
+    pub fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId) -> Option<(Snapshot, Place)> {
+        let show = |state: DevicesState| {
+            let state = serde_json::to_value(state).unwrap_or_default();
+            SnapshotState::Unknown(state)
+        };
+        self.0.attach(hub, connection, show)
+    }
+
+    pub fn change(&self, hub: &Hub, change: impl FnOnce(&mut DevicesState)) {
+        self.0.change(hub, change, DevicesState::changed);
     }
 }
 

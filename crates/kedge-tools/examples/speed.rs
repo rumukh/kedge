@@ -171,6 +171,7 @@ impl Lab {
             place: Workplace {
                 session: SessionId::new(),
                 folder: self.folder.clone(),
+                scratch: self.folder.join("scratch"),
                 trusted: true,
                 state: None,
             },

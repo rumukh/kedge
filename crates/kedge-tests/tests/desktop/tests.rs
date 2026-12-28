@@ -6,7 +6,7 @@ use std::{
     fs::File,
     os::windows::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 
@@ -18,6 +18,7 @@ use kedge_desktop::{
     view::{frame::Frame, pane::Pane},
 };
 use kedge_editor::Part;
+use kedge_link::extension;
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
@@ -320,22 +321,37 @@ fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
 /// What a double click does. The other tests start the app in their own process.
 fn program() {
     desktop::assert_hidden();
-    let mut app = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"))
-        .spawn()
-        .unwrap();
-    let mut window = None;
-    crate::rig::wait_until("a window", || {
-        assert_eq!(app.try_wait().unwrap(), None, "it has ended");
-        window = windows::of(app.id());
-        window.is_some()
-    });
+    let start = || {
+        let mut app = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"));
+        app.spawn().unwrap()
+    };
+    let window_of = |app: &mut Child| {
+        let mut window = None;
+        crate::rig::wait_until("a window", || {
+            assert_eq!(app.try_wait().unwrap(), None, "it has ended");
+            window = windows::of(app.id());
+            window.is_some()
+        });
+        window.unwrap()
+    };
+    let mut app = start();
+    let mut window = window_of(&mut app);
     // A second one only shows the window of the first.
-    let second = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"))
-        .status()
-        .unwrap();
+    let second = start().wait().unwrap();
     assert!(second.success(), "{second}");
     assert_eq!(app.try_wait().unwrap(), None, "the first one has ended");
-    windows::close(window.unwrap());
+    // But not if that one is just closing.
+    for _ in 0..3 {
+        windows::close(window);
+        while windows::of(app.id()).is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut next = start();
+        window = window_of(&mut next);
+        let end = std::mem::replace(&mut app, next).wait().unwrap();
+        assert!(end.success(), "{end}");
+    }
+    windows::close(window);
     let end = app.wait().unwrap();
     assert!(end.success(), "{end}");
     let state = std::fs::read_to_string(data().join("desktop/window.json")).unwrap();
@@ -636,6 +652,52 @@ async fn models(app: &mut Driver) {
     app.press("enter");
     app.until_pane("the first model again", |pane, cx| {
         name(pane, cx) == Some(before.clone())
+    })
+    .await;
+
+    // With this one, a long conversation costs more. So that's up to the user.
+    let context = |pane: &Pane, cx: &App| {
+        let choice = pane.model(cx)?;
+        extension::context_of(&choice).map(str::to_owned)
+    };
+    let limit = |pane: &Pane, cx: &App| pane.extra(cx).context.map(|context| context.limit);
+    let normal = app
+        .until("the normal size", |frame, cx| {
+            let pane = frame.pane()?.read(cx);
+            let is_normal = context(pane, cx)? == extension::DEFAULT_CONTEXT;
+            limit(pane, cx).filter(|_| is_normal)
+        })
+        .await;
+    app.press("ctrl-m");
+    app.press("alt-c");
+    app.picture("long-context");
+    app.press("enter");
+    app.until_pane("a long context", |pane, cx| {
+        context(pane, cx).as_deref() == Some(extension::LONG_CONTEXT)
+            && limit(pane, cx) > Some(normal)
+    })
+    .await;
+    app.picture("long");
+    app.press("ctrl-m");
+    app.click(("context", 0_usize));
+    app.until_pane("the normal size again", |pane, cx| {
+        limit(pane, cx) == Some(normal)
+    })
+    .await;
+
+    // A new session can start with it.
+    app.press("ctrl-n");
+    app.until_pane("page for a new session", |pane, _| pane.is_new())
+        .await;
+    app.press("enter");
+    app.until_editor().await;
+    app.press("ctrl-m");
+    app.press("alt-c");
+    app.press("enter");
+    send(app, "Long", &[say("Hi")]).await;
+    app.until_turns(1).await;
+    app.until_pane("a long context from the start", |pane, cx| {
+        !pane.is_new() && limit(pane, cx) > Some(normal)
     })
     .await;
 }
