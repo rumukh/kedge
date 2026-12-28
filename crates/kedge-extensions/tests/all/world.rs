@@ -29,13 +29,20 @@ use crate::programs;
 /// Writes down what extensions want from the host.
 #[derive(Default)]
 pub struct Noted {
+    /// Happens once, as soon as something else counts.
+    pub on_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub panels: Mutex<HashMap<PanelKey, PanelState>>,
     pub prompts: Mutex<Vec<String>>,
     pub suggestions: Mutex<Vec<Suggestion>>,
 }
 
 impl Host for Noted {
-    fn changed(&self) {}
+    fn changed(&self) {
+        let act = self.on_change.lock().unwrap().take();
+        if let Some(act) = act {
+            act();
+        }
+    }
 
     fn panel(&self, key: &PanelKey, state: &PanelState) {
         let mut panels = self.panels.lock().unwrap();

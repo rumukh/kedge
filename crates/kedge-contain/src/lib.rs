@@ -69,18 +69,24 @@ impl Contained {
         platform::hide(&mut command);
         prepare();
         let mut child = command.spawn()?;
-        match platform::Applied::new(&child, limits) {
-            Ok(applied) => Ok(Self {
-                child,
-                applied,
-                limits,
-            }),
-            Err(error) => {
-                child.kill()?;
-                child.wait()?;
-                Err(error)
+        let error = match platform::Applied::new(&child, limits) {
+            Ok(applied) => {
+                return Ok(Self {
+                    child,
+                    applied,
+                    limits,
+                });
             }
-        }
+            Err(error) => error,
+        };
+        let ended = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(match ended {
+            // Nobody can limit it any more, but that isn't the problem.
+            Ok(Some(status)) => io::Error::other(format!("it ended at once with {status}")),
+            _ => io::Error::new(error.kind(), format!("it can't be limited: {error}")),
+        })
     }
 
     /// The pipes to talk to it. Can be taken once.

@@ -5,7 +5,7 @@ use std::{fs, time::Duration};
 use kedge_core::{id::SessionId, time::Timestamp};
 use kedge_store::{
     Store,
-    extensions::{Care, Code, Extensions, NewVersion, SavedState},
+    extensions::{Care, Change, Code, Extensions, NewVersion, SavedState, Term},
 };
 use tempfile::TempDir;
 
@@ -36,11 +36,40 @@ fn publish(extensions: &Extensions, known: Option<u32>) -> Option<u32> {
         .unwrap()
 }
 
-fn save(extensions: &Extensions, version: u32, session: Option<SessionId>, json: &str) -> bool {
-    let states = [(session, json)];
+/// The time in which a version counts at the moment.
+fn term(extensions: &Extensions) -> Term {
+    let now = extensions.get("todo").unwrap().unwrap();
+    Term {
+        version: now.version,
+        since: now.since,
+    }
+}
+
+fn save_as(
+    extensions: &Extensions,
+    term: Term,
+    session: Option<SessionId>,
+    [before, after]: [&str; 2],
+) -> bool {
+    let before = Some(before).filter(|before| !before.is_empty());
+    let changes = [Change {
+        session,
+        before,
+        after,
+    }];
     extensions
-        .save_states("todo", version, &states, true, Care::Quick, Timestamp(9))
+        .save_states("todo", term, &changes, true, Care::Quick, Timestamp(9))
         .unwrap()
+}
+
+/// Saves something that a version has made of what's there now.
+fn save(extensions: &Extensions, version: u32, session: Option<SessionId>, json: &str) -> bool {
+    let before = state(extensions, session).map_or(String::new(), |(_, json)| json);
+    let term = Term {
+        version,
+        ..term(extensions)
+    };
+    save_as(extensions, term, session, [&before, json])
 }
 
 fn state(extensions: &Extensions, session: Option<SessionId>) -> Option<(u32, String)> {
@@ -251,15 +280,48 @@ fn an_older_version_can_only_save_what_nobody_else_has_changed() {
     publish(&extensions, None);
     save(&extensions, 1, a, "a");
     save(&extensions, 1, b, "b");
+    let first = term(&extensions);
     publish(&extensions, Some(1));
     save(&extensions, 2, b, "new b");
-    assert!(!save(&extensions, 1, a, "late a"));
+    assert!(!save_as(&extensions, first, a, ["a", "late a"]));
     extensions
         .switch("todo", 2, Some(""), Timestamp(5))
         .unwrap();
-    assert!(save(&extensions, 1, a, "late a"));
-    assert!(save(&extensions, 1, None, "late"));
-    assert!(!save(&extensions, 1, b, "late b"));
+    assert!(save_as(&extensions, first, a, ["a", "late a"]));
+    assert!(save_as(&extensions, first, None, ["", "late"]));
+    assert!(!save_as(&extensions, first, b, ["b", "late b"]));
     assert_eq!(state(&extensions, a), some(1, "late a"));
     assert_eq!(state(&extensions, b), some(2, "new b"));
+}
+
+/// Whoever runs it now has read the states anew, so a process from before can't change them any more.
+#[test]
+fn a_version_that_counts_again_is_another_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_store, extensions) = open(&folder);
+    // Everything happens at the same time.
+    let switch = |version, off| {
+        extensions
+            .switch("todo", version, off, Timestamp(5))
+            .unwrap()
+    };
+    publish(&extensions, None);
+    save(&extensions, 1, None, "one");
+    publish(&extensions, Some(1));
+    switch(1, None);
+    let first = term(&extensions);
+    // Nothing changes, so whoever runs it goes on.
+    switch(1, None);
+    assert_eq!(term(&extensions), first);
+    switch(2, None);
+    switch(1, None);
+    let second = term(&extensions);
+    assert_eq!((first.version, second.version), (1, 1));
+    assert!(!save_as(&extensions, first, None, ["one", "late"]));
+    assert!(save_as(&extensions, second, None, ["one", "two"]));
+    // Now nobody runs it, but there's something that the first one doesn't know.
+    switch(1, Some(""));
+    assert!(!save_as(&extensions, first, None, ["one", "late"]));
+    assert!(save_as(&extensions, second, None, ["two", "three"]));
+    assert_eq!(state(&extensions, None), some(1, "three"));
 }
