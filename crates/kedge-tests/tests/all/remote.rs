@@ -772,6 +772,30 @@ async fn the_last_answer_of_a_host_arrives() {
     assert_eq!(server.wait_for_end(), Some(0));
 }
 
+/// It gets lost all the same, for example with the connection, and there's no other host that could
+/// give it once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_the_answer_of_a_host_that_has_ended() {
+    let pair = Pair::new().await;
+    // So there's time to cut it before the answer has arrived.
+    let slow = Weather::Slow(Duration::from_millis(400), 10_000_000);
+    pair.line.set(slow);
+    let stopping = start(&mut pair.kedge(&["stop-host"]));
+    let log = || pair.server.log();
+    let has_heard = async || {
+        log()
+            .contains("a client wants the host to end")
+            .then_some(())
+    };
+    eventually("the wish", has_heard).await;
+    pair.line.cut();
+    let start = Instant::now();
+    let done = end(stopping);
+    assert_eq!(done.code, 0, "{done:?}");
+    assert!(done.err.ends_with("The host has ended.\n"), "{done:?}");
+    assert!(start.elapsed() < Duration::from_secs(30), "{done:?}");
+}
+
 /// A device that's gone may have let others in, and they're still there.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_guests_of_a_lost_device_are_named() {

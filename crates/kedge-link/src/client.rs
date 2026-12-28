@@ -325,6 +325,7 @@ impl Client {
             has_answers: false,
             wasted: 0,
             is_lost: false,
+            was_closed: false,
             told: None,
             rescue: None,
         };
@@ -333,7 +334,8 @@ impl Client {
 
     /// Sends a request until it has an answer, also across lost connections and restarts of the
     /// host. So it has to be one that can be repeated. Those that must happen [only
-    /// once](ONLY_ONCE) fail with [`Failure::Unclear`] when the host was restarted.
+    /// once](ONLY_ONCE) fail with [`Failure::Unclear`] when the host was restarted. And if the host
+    /// has to [end](extension::STOP_HOST), it's also an answer that it's gone.
     ///
     /// If this is dropped, it isn't sent any more. The host may have it by then, but only if there
     /// was a connection in the meantime, see [`Event`].
@@ -431,6 +433,8 @@ struct Driver {
     wasted: u32,
     /// Whether the user knows that there's no connection, or that it doesn't answer.
     is_lost: bool,
+    /// Whether the last connection was fine until the host has closed it.
+    was_closed: bool,
     /// Why that's so, as far as the user knows.
     told: Option<String>,
     /// Looks for another device, also while there's a connection that may be dead.
@@ -643,7 +647,11 @@ impl Driver {
                 Ok(connection) => return connection,
                 Err(problem) => problem,
             };
+            let is_gone = self.was_closed && problem.text != NOT_WELCOME;
             self.tell_no_host(problem.text);
+            if is_gone {
+                self.answer_for_the_host();
+            }
             match (&self.options.to, problem.kind) {
                 // Somebody else starts it, and that can be at any moment.
                 (Target::Here { host: None, .. }, _) => {
@@ -671,6 +679,17 @@ impl Driver {
         if self.told.as_ref() != Some(&problem) {
             self.tell(Event::NoHost(problem.clone()));
             self.told = Some(problem);
+        }
+    }
+
+    /// The host has closed the connection and is gone. If somebody wanted it to end, it has done
+    /// that, and only its answer got lost.
+    fn answer_for_the_host(&mut self) {
+        let is_done = |_: &u64, open: &mut Open| open.method == extension::STOP_HOST;
+        for (_, open) in self.open.extract_if(.., is_done) {
+            if let Some(answer) = open.answer {
+                let _ = answer.send(Ok(RawValue::NULL.to_owned()));
+            }
         }
     }
 
@@ -721,7 +740,7 @@ impl Driver {
         let mut doubts_since = Instant::now();
         let mut listening = Instant::now();
         let mut look_at_reason = Instant::now();
-        loop {
+        let was_closed = loop {
             let last_word = connection.traffic.arrivals.last();
             if last_word != self.last_word.0 {
                 // Later, the computer may have slept, and not every clock counts that.
@@ -775,15 +794,20 @@ impl Driver {
                             tracing::warn!("ignored a message of the host: {error}");
                         }
                     }
-                    Ok(None) => break,
+                    Ok(None) => break true,
                     Err(error) => {
                         tracing::warn!("the connection to the host broke: {error}");
-                        break;
+                        // With other errors, this computer has cut it, for example because it has
+                        // lost its network.
+                        break matches!(
+                            error.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                        );
                     }
                 },
                 _ = &mut connection.outgoing.writer => {
                     tracing::warn!("the host takes nothing any more");
-                    break;
+                    break false;
                 }
                 another = another => match another {
                     _ if connection.traffic.arrivals.last() > doubts_since => {
@@ -801,7 +825,7 @@ impl Driver {
                         return Served::Better(self.go_on_with(better));
                     }
                     // It's the same host, so this connection is over as well.
-                    Err(problem) if problem.kind == Kind::Clear => break,
+                    Err(problem) if problem.kind == Kind::Clear => break false,
                     Err(problem) => {
                         tracing::info!(problem.text, "another connection doesn't work either");
                     }
@@ -814,7 +838,7 @@ impl Driver {
                         (Some(_), _) if is_busy => self.asked = Some(Instant::now()),
                         (Some(_), Target::Here { .. }) => {
                             tracing::warn!("the host doesn't answer any more");
-                            break;
+                            break false;
                         }
                         (asked, Target::There(way)) if asked.is_some() || too_quiet.is_late() => {
                             tracing::info!(
@@ -859,7 +883,8 @@ impl Driver {
                     connection.say_listening();
                 }
             }
-        }
+        };
+        self.was_closed = was_closed && !self.is_lost;
         self.tell_lost();
         Served::Lost
     }
@@ -912,10 +937,12 @@ impl Driver {
                 return connection.unsubscribe(&channel);
             }
         };
+        let is_last = open.method == extension::STOP_HOST;
         self.ask(connection, open);
         // Somebody waits for this, and the answer may take long. Whether the other device is there
-        // at all should be clear sooner than that.
-        if self.asked.is_none() && matches!(self.options.to, Target::There(_)) {
+        // at all should be clear sooner than that. But if this arrives when the host has ended,
+        // Windows throws away here what nobody has read yet, and that can be its last answer.
+        if self.asked.is_none() && !is_last && matches!(self.options.to, Target::There(_)) {
             self.ask_for_life(connection);
         }
     }
@@ -1579,23 +1606,31 @@ mod tests {
         }
 
         fn client(&self) -> (Client, UnboundedReceiver<Event>) {
+            self.client_with(MOMENT)
+        }
+
+        fn client_with(&self, silence: Duration) -> (Client, UnboundedReceiver<Event>) {
             Client::start(Options {
                 to: Target::There(self.laptop.clone()),
                 name: "a test".into(),
                 version: "1".into(),
                 patience: Patience {
-                    silence: MOMENT,
+                    silence,
                     answer: MOMENT,
                 },
             })
         }
 
         async fn accept(&self) -> Line {
-            let (stream, _) = self.listener.accept().await.unwrap();
-            let door = Door::new(&self.key, Purpose::Talk, |_| true).unwrap();
-            let visitor = tls::accept(stream, |_| door).await.unwrap();
-            let (read, write) = tokio::io::split(Stream::new(visitor.stream));
-            Line(Lines::new(read, LONGEST_REQUEST), write)
+            loop {
+                let (stream, _) = self.listener.accept().await.unwrap();
+                let door = Door::new(&self.key, Purpose::Talk, |_| true).unwrap();
+                // Others have waited for too long and are gone.
+                if let Ok(visitor) = tls::accept(stream, |_| door).await {
+                    let (read, write) = tokio::io::split(Stream::new(visitor.stream));
+                    return Line(Lines::new(read, LONGEST_REQUEST), write);
+                }
+            }
         }
     }
 
@@ -1779,6 +1814,66 @@ mod tests {
         });
         assert_eq!(restarts.count(), 1);
     }
+
+    /// A host that has heard that it should end, but hasn't answered yet.
+    async fn asked_to_end(
+        far: &Far,
+        silence: Duration,
+    ) -> (Client, UnboundedReceiver<Event>, Line, JoinHandle<bool>) {
+        let (client, events) = far.client_with(silence);
+        let mut line = far.accept().await;
+        line.say_hello(Uuid::nil()).await;
+        let asking = client.clone();
+        let stopping = tokio::spawn(async move {
+            let stop = asking.request::<Value>(extension::STOP_HOST, json!({}));
+            stop.await.is_ok()
+        });
+        while line.hear().await["method"] != extension::STOP_HOST {}
+        (client, events, line, stopping)
+    }
+
+    /// If something arrives when the host has ended, Windows throws away what this program hasn't
+    /// read yet, and that can be the last answer.
+    #[tokio::test]
+    async fn nothing_follows_the_wish_that_a_host_ends() {
+        let far = Far::new().await;
+        let (_client, _events, mut line, _stopping) = asked_to_end(&far, LONGEST_HELLO).await;
+        let more = timeout(MOMENT, line.hear()).await;
+        assert!(more.is_err(), "{more:?}");
+    }
+
+    /// It has closed the connection, and nobody answers any more. A firewall can hide the reason.
+    #[tokio::test]
+    async fn a_host_that_was_asked_to_end_and_is_gone_has_ended() {
+        let far = Far::new().await;
+        let (client, _events, mut line, stopping) = asked_to_end(&far, MOMENT).await;
+        let ask = async move { client.request::<Value>("listSessions", json!({})).await };
+        let other = tokio::spawn(ask);
+        while line.hear().await["method"] != "listSessions" {}
+        drop(line);
+        let stopped = timeout(Duration::from_secs(20), stopping).await;
+        assert!(stopped.expect("nobody answers").unwrap());
+        assert!(!other.is_finished(), "the next host can still do this");
+    }
+
+    /// Nobody answers, so it may not even have heard it.
+    #[tokio::test]
+    async fn an_outage_doesnt_mean_that_a_host_has_ended() {
+        let far = Far::new().await;
+        let (_client, mut events, line, stopping) = asked_to_end(&far, MOMENT).await;
+        while !matches!(events.recv().await, Some(Event::NoHost(_))) {}
+        // Some time later, the system gives up on the connection as well.
+        drop(line);
+        sleep(LONGEST_SEARCH + MOMENT * 3).await;
+        assert!(!stopping.is_finished());
+
+        // It's still the same one, and only now it hears what somebody wants.
+        let mut line = far.accept().await;
+        line.say_hello(Uuid::nil()).await;
+        while line.hear().await["method"] != extension::STOP_HOST {}
+        assert!(!stopping.is_finished());
+    }
+
     /// The host keeps the connection busy, but never says anything.
     #[tokio::test]
     async fn nobody_waits_for_a_host_without_a_reason() {

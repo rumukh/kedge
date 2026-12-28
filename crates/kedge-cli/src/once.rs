@@ -573,6 +573,11 @@ async fn read_secret(name: &str) -> Result<String> {
 /// Returns when the host on another device has ended. Maybe something there starts a new one.
 pub async fn stop_host_there(link: &mut Link) -> Result<u8> {
     link.stop_host().await?;
+    if link.is_gone() {
+        // Its answer got lost. The user already knows that there's no connection, but not why.
+        screen::note("The host has ended.");
+        return Ok(DONE);
+    }
     let start = Instant::now();
     loop {
         match timeout(LONGEST_END.saturating_sub(start.elapsed()), link.next()).await {

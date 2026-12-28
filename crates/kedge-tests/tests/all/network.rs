@@ -16,6 +16,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Write},
     net::TcpStream,
+    pin::pin,
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
@@ -24,6 +25,7 @@ use std::{
 use kedge_link::{
     client::{Event, Target},
     devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing},
+    extension::{HOST, STOP_HOST, StopHost},
     remote::{known::Known, pairing::pair, reach::Way},
 };
 use rustix::{
@@ -125,12 +127,17 @@ impl Network {
     /// Everything that goes through the router gets this treatment, in both directions.
     fn treat(&self, how: &str) {
         for device in ["tolaptop", "toserver"] {
-            let router = &self.router;
-            run(
-                "tc",
-                &format!("-n {router} qdisc replace dev {device} root {how}"),
-            );
+            self.treat_way(device, how);
         }
+    }
+
+    /// The same in one direction.
+    fn treat_way(&self, device: &str, how: &str) {
+        let router = &self.router;
+        run(
+            "tc",
+            &format!("-n {router} qdisc replace dev {device} root {how}"),
+        );
     }
 
     fn give(&self, name: &str, address: &str) {
@@ -295,6 +302,50 @@ fn controls_work_again_soon_after_the_host_was_killed() {
         let what = "the host is killed, and the next one starts";
         let start = || world.server.start_host_in(&world.network.server);
         measure(&client, what, || world.server.kill_host(), start).await;
+    });
+}
+
+/// Somebody wants the host to end, and then the network fails in one direction. First, nobody hears
+/// the wish, so nobody may say that it's done. Then, nobody hears the answer, and only the next host
+/// can give it. That one stays.
+#[test]
+#[ignore = "needs root"]
+fn a_host_ends_despite_an_outage_and_the_next_one_stays() {
+    with_network(async |network| {
+        let world = World::new(network).await;
+        let mut client = world.client().await;
+        for (way, has_heard) in [("toserver", false), ("tolaptop", true)] {
+            use_it(&client).await;
+            let last = |it: &Follower| {
+                it.events.iter().rev().find_map(|event| match event {
+                    Event::Connected { host, .. } => Some(host.identity.instance),
+                    _ => None,
+                })
+            };
+            let params = StopHost {
+                channel: HOST.into(),
+                instance: Some(client.until("the host", last).await),
+            };
+            world.network.treat_way(way, "netem loss 100%");
+            let mut stopped = pin!(client.client.request::<Value>(STOP_HOST, params));
+            let early = timeout(Duration::from_secs(8), &mut stopped).await;
+            assert!(early.is_err(), "nobody can know that");
+            assert_eq!(world.server.has_host(), !has_heard);
+            if has_heard {
+                world.server.start_host_in(&world.network.server);
+            }
+            world.network.treat_way(way, "netem loss 0%");
+            let start = Instant::now();
+            let stopped = timeout(Duration::from_secs(20), stopped).await;
+            stopped.expect("nobody answers").unwrap();
+            println!("{way} lost everything: clear after {:?}", start.elapsed());
+            if !has_heard {
+                assert_eq!(world.server.wait_for_end(), Some(0));
+                world.server.start_host_in(&world.network.server);
+            }
+        }
+        use_it(&client).await;
+        assert!(world.server.has_host());
     });
 }
 

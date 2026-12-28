@@ -86,6 +86,8 @@ pub struct Link {
     pub is_patient: bool,
     /// Why there's no host at the moment, and since when.
     no_host: Option<(Instant, String)>,
+    /// Somebody has looked for it since then, and there's none.
+    is_gone: bool,
     /// The user knows that there's no connection.
     is_lost: bool,
     /// Since when the host can't show something that we follow, and why.
@@ -208,6 +210,7 @@ impl Link {
             there,
             is_patient: false,
             no_host: None,
+            is_gone: false,
             is_lost: false,
             trouble: None,
             loading: None,
@@ -348,6 +351,11 @@ impl Link {
         self.no_host.is_some()
     }
 
+    /// The same if it's not only the connection that has just ended.
+    pub fn is_gone(&self) -> bool {
+        self.is_gone
+    }
+
     fn take_in(&mut self, event: Option<Event>) -> Result<Event> {
         let event = event.ok_or(CLOSED)?;
         self.mirror_event(&event);
@@ -367,10 +375,12 @@ impl Link {
             Event::NoHost(problem) => {
                 let since = self.no_host.take().map(|(since, _)| since);
                 self.no_host = Some((since.unwrap_or_else(Instant::now), problem.clone()));
+                self.is_gone = true;
             }
             Event::Connected { host, .. } => {
                 self.welcome.clone_from(host);
                 self.no_host = None;
+                self.is_gone = false;
             }
             Event::Unavailable { problem, .. } => {
                 let since = self.trouble.take().map(|(since, _)| since);
