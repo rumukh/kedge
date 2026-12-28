@@ -100,6 +100,9 @@ impl Flavour {
 /// that isn't long, because some tests have nothing that could prove it.
 pub const PROOF: &str = "KEDGE_TEST_PROOF";
 
+/// A folder in which every client writes down what it does, for tests that wait for it in vain.
+pub const CLIENT_LOGS: &str = "KEDGE_TEST_CLIENT_LOGS";
+
 /// With this variable, there are no models before somebody has signed in.
 pub const SIGN_IN_FIRST: &str = "KEDGE_TEST_SIGN_IN_FIRST";
 

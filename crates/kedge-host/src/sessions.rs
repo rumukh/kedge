@@ -13,6 +13,7 @@ use std::{
 };
 
 use ahp_types::state::SessionSummary;
+use kedge_contain::be_silent_if_ending;
 use kedge_core::id::{PromptId, SessionId};
 use tokio_util::sync::CancellationToken;
 
@@ -345,6 +346,7 @@ fn start(host: &Arc<Host>, id: SessionId) -> Thread {
     };
     let name = format!("session {id}");
     if let Err(error) = thread::Builder::new().name(name).spawn(run) {
+        be_silent_if_ending();
         // Everyone who sends it a job finds out.
         tracing::error!(session = %id, %error, "couldn't start a thread");
     }

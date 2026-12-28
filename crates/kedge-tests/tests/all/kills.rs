@@ -6,12 +6,14 @@
 //! then, and three clients watch everything. At the end, three independent records have to agree:
 //! what the sessions say, what the commands have written into their ledger, and what the clients saw.
 //!
+//! Nobody may wait in vain either. If somebody does, the test says for what.
+//!
 //! `KEDGE_KILLS` says how many hosts have to die.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env, fs,
-    process::{Child, Stdio},
+    process::{Child, Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -36,7 +38,7 @@ use serde_json::{Value, json};
 
 use crate::{
     pair::{self, Line, Weather},
-    rig::{Follower, HOST, Proxy, Rig, Talk, options},
+    rig::{Follower, HOST, PATIENCE, Proxy, Rig, Talk, options, output_within},
 };
 
 const SESSIONS: usize = 3;
@@ -71,12 +73,15 @@ struct Task {
     text: String,
     /// The names of its commands in the ledger, in order.
     commands: Vec<String>,
+    /// The model refuses one of its steps.
+    may_fail: bool,
 }
 
 impl Task {
     fn random(dice: &mut Dice, number: u64) -> Self {
         let mut commands = Vec::new();
         let mut steps = Vec::new();
+        let mut may_fail = false;
         for step in 0..1 + dice.below(4) {
             let read_only = dice.percent(40);
             let mut wanted = Vec::new();
@@ -107,6 +112,7 @@ impl Task {
             } else if dice.percent(3) {
                 step.fail = 1;
                 step.error = Some(Failure::Rejected("The test wants it.".into()));
+                may_fail = true;
             }
             // A reply without calls is the last one.
             let is_last = step.calls.is_empty();
@@ -121,6 +127,7 @@ impl Task {
             steers: dice.percent(15),
             text: prompt(&format!("Task {number}"), &steps),
             commands,
+            may_fail,
         }
     }
 }
@@ -138,6 +145,8 @@ struct World {
     next: AtomicU64,
     tasks: Mutex<Vec<Task>>,
     killed_clients: AtomicU64,
+    /// The processes of the commands that run at the moment.
+    running: Mutex<HashSet<u32>>,
     /// How many commands of the other device came to an end.
     from_afar: AtomicU64,
 }
@@ -151,8 +160,10 @@ impl Drop for End {
     }
 }
 
-/// How a run of `kedge` ended. `None` if it was killed.
+/// How a run of `kedge` ended.
 struct Outcome {
+    process: u32,
+    /// `None` if it was killed.
     code: Option<i32>,
     text: String,
 }
@@ -160,6 +171,10 @@ struct Outcome {
 impl World {
     fn dice(&self, number: u64) -> Dice {
         Dice(self.seed ^ number.wrapping_mul(0xa076_1d64_78bd_642f))
+    }
+
+    fn device(&self, is_remote: bool) -> &Rig {
+        if is_remote { &self.laptop } else { &self.rig }
     }
 
     /// Runs `kedge`, and sometimes kills it.
@@ -172,6 +187,7 @@ impl World {
         };
         let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
+        let process = child.id();
         if dice.percent(30) {
             let life = Duration::from_millis(dice.below(600));
             if !ends_within(&mut child, life) {
@@ -179,19 +195,59 @@ impl World {
                 child.wait().unwrap();
                 self.killed_clients.fetch_add(1, Ordering::Relaxed);
                 return Outcome {
+                    process,
                     code: None,
                     text: String::new(),
                 };
             }
         }
-        let output = child.wait_with_output().unwrap();
+        self.running.lock().unwrap().insert(process);
+        let output = self.output_of(child, is_remote, arguments);
+        self.running.lock().unwrap().remove(&process);
         if is_remote {
             self.from_afar.fetch_add(1, Ordering::Relaxed);
         }
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         Outcome {
+            process,
             code: output.status.code(),
             text: format!("{}{}", text(&output.stdout), text(&output.stderr)),
+        }
+    }
+
+    /// Waits until a command has ended. If that never happens, this fails and says what it was
+    /// waiting for.
+    fn output_of(&self, client: Child, is_remote: bool, arguments: &[&str]) -> Output {
+        let process = client.id();
+        output_within(PATIENCE, client).unwrap_or_else(|problem| {
+            // Without the script for the model.
+            let titles = arguments.iter().filter_map(|it| it.lines().next());
+            let titles: Vec<&str> = titles.collect();
+            let log = self.device(is_remote).log_of(process);
+            let mut report = format!("{titles:?} takes too long, {problem}. Its log:\n{log}");
+            // What others get to see at this moment.
+            for talk in talks() {
+                let mut show = self.rig.kedge(&["show", talk.name()]);
+                let show = show.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let shown = output_within(Duration::from_secs(20), show.spawn().unwrap());
+                let shown = match &shown {
+                    Ok(shown) => String::from_utf8_lossy(&shown.stdout),
+                    Err(problem) => (*problem).into(),
+                };
+                report += &format!("----- kedge show {} -----\n{shown}\n", talk.name());
+            }
+            panic!("{report}")
+        })
+    }
+
+    /// Returns when all commands that run now have ended. Until then, no host should die, or that
+    /// would help the ones that wait in vain.
+    fn let_all_finish(&self) {
+        let running = self.running.lock().unwrap().clone();
+        while !self.is_over.load(Ordering::Relaxed)
+            && !self.running.lock().unwrap().is_disjoint(&running)
+        {
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -250,9 +306,10 @@ impl World {
                 Some(6) => &["queue", session, "start", &task.prompt],
                 Some(1) if is_remote && is_unreachable(&outcome.text) => continue,
                 code => panic!(
-                    "{arguments:?} ended with {code:?} (remote: {is_remote}): {}\n{}",
+                    "{arguments:?} ended with {code:?} (remote: {is_remote}): {}\n{}\nIts log:\n{}",
                     outcome.text,
-                    self.whereabouts(task)
+                    self.whereabouts(task),
+                    self.device(is_remote).log_of(outcome.process)
                 ),
             };
             // Somebody else may be faster, so it doesn't matter whether this works.
@@ -354,6 +411,9 @@ impl Witness {
                 witness.look(&follower);
             }
         }
+        // It has found its way back every time.
+        let is_there = |it: &Follower| it.is_connected.then_some(());
+        follower.until("a connection at the end", is_there).await;
         witness
     }
 
@@ -432,16 +492,19 @@ fn claims(call: &ToolCallState) -> (String, [(u32, u32); 3]) {
     let never = (0, 0);
     let half = (1, 0);
     let once = (1, 1);
+    // The next host could have run it.
+    let didnt_start = call["content"].to_string().contains("It didn't start");
+    if didnt_start || extra.end == Some(CallEnding::NotRun) {
+        panic!("{input} couldn't run: {call}");
+    }
     let possible = match (call["status"].as_str().unwrap(), extra.end) {
         ("completed", None) if call["success"] == true => [once; 3],
+        ("completed", None) if input["killed_after"].is_null() => panic!("{call} has failed"),
         // Somebody has killed it, or it's not known what became of it.
         ("completed", _) => [never, half, once],
         ("cancelled", _) => [never; 3],
         (other, _) => panic!("a call is still {other}"),
     };
-    if extra.end == Some(CallEnding::NotRun) {
-        panic!("{input} couldn't run: {call}");
-    }
     (input["id"].as_str().unwrap().to_owned(), possible)
 }
 
@@ -519,6 +582,7 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
         next: AtomicU64::new(0),
         tasks: Mutex::default(),
         killed_clients: AtomicU64::new(0),
+        running: Mutex::default(),
         from_afar: AtomicU64::new(0),
     });
     for number in 0..SESSIONS {
@@ -549,7 +613,7 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
         place: world.rig.place.clone(),
         host: Some(host),
     });
-    let proxy = Proxy::new(&world.rig).await;
+    let proxy = Arc::new(Proxy::new(&world.rig).await);
     let witnesses_are_done = Arc::new(AtomicBool::new(false));
     let witnesses = [direct, proxy.options(), remote]
         .map(|options| tokio::spawn(Witness::watch(options, witnesses_are_done.clone())));
@@ -560,7 +624,7 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
         // If one of them fails, all others stop, too.
         work.push(tokio::task::spawn_blocking(move || end.0.work(script)));
     }
-    let end = End(world.clone());
+    let (end, connection) = (End(world.clone()), proxy.clone());
     work.push(tokio::task::spawn_blocking(move || {
         let world = &end.0;
         let mut dice = world.dice(1);
@@ -579,7 +643,11 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
             }
             killed += world.rig.kill_started_hosts();
             if dice.percent(50) {
-                proxy.cut();
+                connection.cut();
+            }
+            if dice.percent(10) {
+                world.line.set(Weather::Fine);
+                world.let_all_finish();
             }
             let line = &world.line;
             match dice.below(9) {
@@ -623,21 +691,18 @@ fn check(world: World, seen: &[Witness]) {
     let mut sessions: Vec<Vec<Turn>> = Vec::new();
     for number in 0..SESSIONS {
         let session = format!("kills-{number}");
+        let kedge = |arguments: &[&str]| {
+            let mut command = world.rig.kedge(arguments);
+            let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            world.output_of(command.spawn().unwrap(), false, arguments)
+        };
         // Prompts of others may still be there after somebody has stopped the agent.
-        let waited = world
-            .rig
-            .kedge(&["wait", &session, "--yes"])
-            .output()
-            .unwrap();
+        let waited = kedge(&["wait", &session, "--yes"]);
         assert!(
             matches!(waited.status.code(), Some(0 | 4 | 5)),
             "{waited:?}"
         );
-        let shown = world
-            .rig
-            .kedge(&["show", &session, "--all", "--json"])
-            .output()
-            .unwrap();
+        let shown = kedge(&["show", &session, "--all", "--json"]);
         let mut shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
         assert_eq!(shown["waiting"], json!([]), "prompts still wait");
         assert_eq!(shown["activeTurn"], Value::Null);
@@ -673,6 +738,8 @@ fn check(world: World, seen: &[Witness]) {
         let turn = turns.get(&*task.prompt);
         let turn = turn.unwrap_or_else(|| panic!("prompt {} is lost", task.prompt));
         assert_eq!(turn.message.text, task.text);
+        let has_failed = turn.state == TurnState::Error;
+        assert!(task.may_fail || !has_failed, "{turn:?} has failed");
         let claims: Vec<_> = calls_of(&turn.response_parts).map(claims).collect();
         let commands: Vec<&String> = claims.iter().map(|(id, _)| id).collect();
         let is_whole = turn.state == TurnState::Complete && !steered.contains(&*turn.id);

@@ -18,7 +18,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::rig::{Follower, Proxy, Rig, Talk, calls, is_complete};
+use crate::rig::{Follower, Proxy, Rig, Talk, calls, in_time, is_complete};
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
 const NIGHT: &str = include_str!("../../../kedge-extensions/api/examples/night.ts");
@@ -93,7 +93,8 @@ impl Follower {
         method: &str,
         params: impl Serialize,
     ) -> Result<R, Failure> {
-        self.client.request(method, params).await
+        let answer = self.client.request(method, params);
+        in_time(&format!("an answer to {method}"), answer).await
     }
 
     pub async fn follow_extensions(&self) {

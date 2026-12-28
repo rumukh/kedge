@@ -262,7 +262,8 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 **States.** An extension has one state for each session and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
 
 - **A new version keeps them.** New fields start with their first value, and fields that it doesn't know stay. If the shape changes, the extension brings a function that makes the old one fit, and that's tried out before it goes live.
-- **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field. If that isn't possible any more, its work ends with an error, so nobody believes that it was saved.
+- **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field. What the new one has changed in the meantime always stays. If both have changed the same field, the work of the old one ends with an error, so nobody believes that it was saved.
+- **A new version first learns which panels are open.** A click can reach it before it has drawn anything, and it has to count. A click on a panel that isn't open is an error, never a success without an effect.
 
 **Going back.** In its first ten minutes, one failure is enough. The states then become what they were before the version, because it may have ruined them. What's lost by that is kept in a file. A version that has worked for longer just starts again, and only goes back if it fails three times within ten minutes. The states stay as they are then. Without a version to go back to, the extension is switched off. The user can go back or forward to any version, or switch one off, in one step.
 

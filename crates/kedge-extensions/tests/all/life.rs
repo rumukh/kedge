@@ -48,6 +48,7 @@ export default extension({
       },
     },
   },
+  commands: { more: { title: "Adds one", run: (_, { sessionState }) => `${++sessionState.count}` } },
   panels: {
     main: {
       title: "Count",
@@ -228,21 +229,150 @@ async fn a_new_version_takes_over_while_the_old_one_is_busy() {
         assert_eq!(session.ok("counter.add", json!({})).await, "v2: 6");
         session.file("go", "");
     };
-    let (later, ()) = tokio::join!(later, swap);
-    // The old version has ended what it had begun, and nothing of that got lost. Both have changed
-    // the same number, so the last one wins.
-    assert_eq!(later, (true, "v1: 105".to_owned()));
-    session.sees("counter.main", "v2: 105").await;
+    let ((is_fine, text), ()) = tokio::join!(later, swap);
+    // Both have counted. The agent was already told that it's 6, so the old version can't make 105
+    // of it, and whoever has called that hears so.
+    let expected = "counter was started anew in the meantime, with version 2, and that one has \
+                    changed `sessionState.count`, too.";
+    assert!(!is_fine && text.contains(expected), "{text}");
     session.click("counter.main", "more").await.unwrap();
-    session.sees("counter.main", "v2: 106").await;
+    session.sees("counter.main", "v2: 7").await;
 }
 
+/// The list of one version doesn't replace the one of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_versions_can_add_to_the_same_list() {
+    let world = World::new();
+    let session = world.session();
+    let source = r#"
+import { extension, sleep } from "kedge";
+export default extension({
+  name: "log",
+  description: "Writes things down.",
+  sessionState: { lines: [] as string[] },
+  tools: {
+    add: {
+      description: "Adds a line.",
+      parameters: { line: { type: "string" } },
+      run({ line }, { sessionState }) {
+        sessionState.lines.push(line);
+        return sessionState.lines.join();
+      },
+    },
+    later: {
+      description: "Adds one once there's a file called go.",
+      async run(_, { session, sessionState }) {
+        const { lines } = sessionState;
+        lines.push("start");
+        while ((await session.findFiles("go")).length === 0) await sleep(20);
+        lines.push("end");
+        return "Done.";
+      },
+    },
+  },
+});
+"#;
+    world.publish(source).await;
+    let add = |line: &str| json!({ "line": line });
+    session.ok("log.add", add("a")).await;
+    let later = session.call("log.later", json!({}));
+    let swap = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        world.publish(source).await;
+        assert_eq!(session.ok("log.add", add("b")).await, "a,start,b");
+        session.file("go", "");
+    };
+    let (later, ()) = tokio::join!(later, swap);
+    assert_eq!(later, (true, "Done.".to_owned()));
+    assert_eq!(session.ok("log.add", add("c")).await, "a,start,b,end,c");
+}
+
+/// It's for a process that has only just begun, and nobody may hear that it's done if that one doesn't
+/// know the panel yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_can_come_before_a_new_version_has_drawn_anything() {
+    let world = World::new();
+    let session = world.session();
+    world.publish(&counter("v1")).await;
+    session.show("counter.main");
+    session.click("counter.main", "more").await.unwrap();
+
+    let (extensions, key) = (world.extensions.clone(), session.key("counter.main"));
+    let (clicked, mut clicks) = tokio::sync::mpsc::unbounded_channel();
+    let click = move || {
+        let more = Event::Click { id: "more".into() };
+        let done = extensions.event(&key, more, None);
+        tokio::spawn(async move { clicked.send(done.await) });
+    };
+    *world.host.on_change.lock().unwrap() = Some(Box::new(click));
+    world.publish(&counter("v2")).await;
+    clicks.recv().await.unwrap().unwrap();
+    session.sees("counter.main", "v2: 2").await;
+
+    let other = world.session();
+    let problem = other.click("counter.main", "more").await.unwrap_err();
+    assert_eq!(problem, "This panel isn't open.");
+}
+
+/// Whoever hears that something is done relies on it, also in the very moment in which another version
+/// takes over, and if that's the one from before again.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_is_done_between_two_versions_counts() {
+    let world = World::new();
+    for version in ["one", "two"] {
+        world.publish(&counter(version)).await;
+    }
+    // Without a panel that somebody sees, a version ends as soon as it has nothing to do.
+    for has_panel in [true, false] {
+        let is_over = Arc::new(AtomicBool::new(false));
+        let sessions: Vec<_> = (0..8).map(|_| world.session()).collect();
+        let users = sessions.iter().map(|session| {
+            if has_panel {
+                session.show("counter.main");
+            }
+            let (extensions, is_over) = (world.extensions.clone(), is_over.clone());
+            let (key, place) = (session.key("counter.main"), session.place.clone());
+            tokio::spawn(async move {
+                let mut done = 0;
+                while !is_over.load(Ordering::Relaxed) {
+                    let id = "more".into();
+                    let result = match has_panel {
+                        true => extensions.event(&key, Event::Click { id }, None).await,
+                        false => {
+                            let more = extensions.run_command("counter", "more", "", &place, None);
+                            more.await.map(drop)
+                        }
+                    };
+                    result.unwrap();
+                    done += 1;
+                }
+                done
+            })
+        });
+        let users: Vec<_> = users.collect();
+        for round in 0..100 {
+            let version = Some(1 + round % 2);
+            let switched = world.extensions.go_to("counter", version).await;
+            switched.unwrap();
+            // Sometimes the next one comes while the last one is still starting.
+            tokio::time::sleep(Duration::from_millis(u64::from(round * 37 % 90))).await;
+        }
+        is_over.store(true, Ordering::Relaxed);
+        for (session, user) in sessions.iter().zip(users) {
+            let done: u32 = user.await.unwrap();
+            let count = session.ok("counter.add", json!({ "by": 0 })).await;
+            assert_eq!(count, format!("two: {done}"), "with a panel: {has_panel}");
+        }
+        world.extensions.hide_all(1);
+    }
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_off_doesnt_undo_what_was_going_on() {
     let world = World::new();
     let session = world.session();
     world.publish(&counter("v1")).await;
-    for (is_soon_back, expected) in [(false, "v1: 101"), (true, "v1: 202")] {
+    // Nobody can count for two processes at once, so the one that's about to end hears so.
+    for (is_soon_back, expected) in [(false, "v1: 101"), (true, "v1: 103")] {
         let later = session.call("counter.later", json!({}));
         let switch = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -254,7 +384,7 @@ async fn switching_off_doesnt_undo_what_was_going_on() {
             session.file("go", "");
         };
         let ((is_fine, text), ()) = tokio::join!(later, switch);
-        assert!(is_fine, "{text}");
+        assert_eq!(is_fine, !is_soon_back, "{text}");
         fs::remove_file(session.place.folder.join("go")).unwrap();
         world.extensions.turn_on("counter").await.unwrap();
         assert_eq!(session.ok("counter.add", json!({})).await, expected);
@@ -1404,12 +1534,23 @@ export default extension({
 async fn a_late_change_is_saved_or_the_agent_hears_that_it_is_not() {
     let world = World::new();
     let session = world.session();
-    for (is_changed, expected) in [(false, "new: 101"), (true, "new: 103")] {
+    for (is_new, is_changed, expected) in [
+        (true, false, "new: 101"),
+        (true, true, "new: 103"),
+        // Another process of the same version has changed it.
+        (false, true, "old: 105"),
+    ] {
         world.publish(&counter("old")).await;
         let later = session.call("counter.later", json!({}));
         let switch = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            world.publish(&counter("new")).await;
+            match is_new {
+                true => drop(world.publish(&counter("new")).await),
+                false => {
+                    world.extensions.turn_off("counter").await.unwrap();
+                    world.extensions.turn_on("counter").await.unwrap();
+                }
+            }
             if is_changed {
                 session.ok("counter.add", json!({})).await;
             }

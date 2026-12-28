@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use kedge_contain::be_silent_if_ending;
 use tracing_subscriber::EnvFilter;
 
 /// In bytes. A full file is kept until the next one is full, too.
@@ -75,6 +76,7 @@ impl Log {
             .map_err(io::Error::other)?;
         let before = panic::take_hook();
         panic::set_hook(Box::new(move |panic| {
+            be_silent_if_ending();
             let thread = thread::current();
             let thread = thread.name().unwrap_or("without a name");
             tracing::error!(thread, "{panic}");

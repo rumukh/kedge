@@ -7,10 +7,11 @@ use std::{
     fs,
     future::Future,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -41,7 +42,12 @@ use kedge_supervisor::{
     state::{State, Version},
     version::{Manifest, Versions, program},
 };
-use kedge_tests::{COPILOT, Flavour, PROOF, hosts::Hosts, ledger, script::Request};
+use kedge_tests::{
+    CLIENT_LOGS, COPILOT, Flavour, PROOF,
+    hosts::{self, Hosts},
+    ledger,
+    script::Request,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -75,6 +81,7 @@ pub struct Rig {
     host: Mutex<Option<Child>>,
     /// Those that clients have started.
     started: Mutex<Hosts>,
+    client_logs: PathBuf,
     /// Goes last.
     folder: TempDir,
 }
@@ -88,6 +95,8 @@ impl Rig {
         let folder = tempfile::tempdir_in(folder).unwrap();
         // A repository of its own, or the one of Kedge would count.
         fs::create_dir_all(folder.path().join("project/.git")).unwrap();
+        let client_logs = folder.path().join("clients");
+        fs::create_dir(&client_logs).unwrap();
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),
             is_supervised: false,
@@ -96,6 +105,7 @@ impl Rig {
             programs: None,
             host: Mutex::new(None),
             started: Mutex::default(),
+            client_logs,
             folder,
         }
     }
@@ -212,6 +222,7 @@ impl Rig {
             ("KEDGE_PIPE", self.place.pipe.as_os_str()),
             ("KEDGE_TEST_PROBE", PROBE.as_ref()),
             ("KEDGE_LOG", "debug".as_ref()),
+            (CLIENT_LOGS, self.client_logs.as_os_str()),
         ];
         if !self.is_supervised {
             variables.push(("KEDGE_HOST", HOST.as_ref()));
@@ -409,8 +420,9 @@ impl Rig {
 
     /// The file in which this session is saved.
     pub fn file_of(&self, talk: &Talk) -> PathBuf {
-        let name = talk.session.strip_prefix("ahp-session:/").unwrap();
-        self.place.folder.join(format!("sessions/{name}.db"))
+        self.place
+            .folder
+            .join(format!("sessions/{}.db", talk.name()))
     }
 
     /// Nobody can save this session until the result is dropped.
@@ -425,6 +437,25 @@ impl Rig {
 
     pub fn log(&self) -> String {
         fs::read_to_string(self.place.logs().join("host.log")).unwrap_or_default()
+    }
+
+    /// What a client has written down about its connection.
+    pub fn log_of(&self, client: u32) -> String {
+        let log = self.client_logs.join(format!("{client}.log"));
+        fs::read_to_string(log).unwrap_or_default()
+    }
+}
+
+/// Waits until a client has ended, but not forever. Then it's killed, and the error says what was
+/// missing.
+pub fn output_within(time: Duration, client: Child) -> Result<Output, &'static str> {
+    let process = client.id();
+    let (ended, end) = mpsc::channel();
+    thread::spawn(move || ended.send(client.wait_with_output()));
+    match end.recv_timeout(time) {
+        Ok(output) => Ok(output.unwrap()),
+        Err(_) if hosts::kill(process, Path::new(CLI)) => Err("it was still running"),
+        Err(_) => Err("it had ended, but somebody still had its output open"),
     }
 }
 
@@ -506,6 +537,10 @@ impl Talk {
             chat: format!("ahp-chat:/{name}"),
         }
     }
+
+    pub fn name(&self) -> &str {
+        self.session.strip_prefix("ahp-session:/").unwrap()
+    }
 }
 
 /// A client with a copy of everything it has subscribed to.
@@ -514,6 +549,7 @@ pub struct Follower {
     pub mirror: Mirror,
     /// Everything that has happened, in order.
     pub events: Vec<Event>,
+    pub is_connected: bool,
     incoming: UnboundedReceiver<Event>,
 }
 
@@ -528,11 +564,17 @@ impl Follower {
             client,
             mirror: Mirror::default(),
             events: Vec::new(),
+            is_connected: true,
             incoming,
         }
     }
 
     fn take(&mut self, event: Event) {
+        match event {
+            Event::Connected { .. } => self.is_connected = true,
+            Event::Lost { .. } | Event::NoHost(_) => self.is_connected = false,
+            _ => {}
+        }
         self.mirror.apply(&event);
         self.events.push(event);
     }
@@ -561,7 +603,8 @@ impl Follower {
         };
         match timeout(PATIENCE, waiting).await {
             Ok(found) => found,
-            Err(_) => panic!("waited too long for {what}"),
+            Err(_) if self.is_connected => panic!("waited too long for {what}"),
+            Err(_) => panic!("waited too long for {what}. The client isn't connected"),
         }
     }
 
@@ -580,8 +623,11 @@ impl Follower {
     }
 
     pub async fn open(&mut self, talk: &Talk, turns: Option<u32>) {
-        self.client.subscribe(&talk.session, None).await.unwrap();
-        self.client.subscribe(&talk.chat, turns).await.unwrap();
+        let subscribed = async {
+            self.client.subscribe(&talk.session, None).await?;
+            self.client.subscribe(&talk.chat, turns).await
+        };
+        in_time("a session", subscribed).await.unwrap();
         let is_there = |it: &Self| it.mirror.chats.contains_key(&talk.chat).then_some(());
         self.until("the chat", is_there).await;
     }
@@ -591,7 +637,7 @@ impl Follower {
         let list = self
             .client
             .request::<ListSessionsResult>("listSessions", params);
-        list.await.unwrap().items
+        in_time("the list of sessions", list).await.unwrap().items
     }
 
     pub fn session(&self, talk: &Talk) -> &SessionState {
@@ -621,9 +667,9 @@ impl Follower {
 
     /// Starts a turn, or queues the prompt if the agent is busy.
     pub async fn prompt(&self, talk: &Talk, id: &str, text: &str) -> Result<Dispatched, Failure> {
-        self.client
-            .dispatch(&talk.chat, &turn_started(id, text))
-            .await
+        let action = turn_started(id, text);
+        let taken = self.client.dispatch(&talk.chat, &action);
+        in_time(&format!("an answer to prompt {id}"), taken).await
     }
 
     pub async fn pending(
@@ -751,7 +797,12 @@ pub async fn eventually<T, F: Future<Output = Option<T>>>(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    match timeout(PATIENCE, looking).await {
+    in_time(what, looking).await
+}
+
+/// For everything that comes to an end, unless something is broken.
+pub async fn in_time<T>(what: &str, waiting: impl Future<Output = T>) -> T {
+    match timeout(PATIENCE, waiting).await {
         Ok(found) => found,
         Err(_) => panic!("waited too long for {what}"),
     }
@@ -805,7 +856,10 @@ impl Proxy {
         let refuses = is_closed.clone();
         tokio::spawn(async move {
             loop {
-                let client = listener.accept().await.unwrap();
+                // It may have gone already.
+                let Ok(client) = listener.accept().await else {
+                    continue;
+                };
                 if refuses.load(Ordering::Relaxed) {
                     continue;
                 }

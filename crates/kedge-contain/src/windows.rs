@@ -10,11 +10,12 @@ use std::{
     },
     process::{Child, Command},
     ptr::{from_ref, null},
+    thread,
     time::Duration,
 };
 
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HANDLE},
+    Foundation::{ERROR_ACCESS_DENIED, FILETIME, HANDLE},
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -52,6 +53,16 @@ pub fn hide(command: &mut Command) {
 
 /// Windows doesn't keep a list of those that have ended.
 pub fn bury(_: &mut Child) {}
+
+/// See [`crate::be_silent_if_ending`]. There's no better way to find out.
+pub fn be_silent_if_ending() {
+    let refused = thread::Builder::new().spawn(|| {}).err();
+    let refused = refused.and_then(|error| error.raw_os_error());
+    if refused == Some(ERROR_ACCESS_DENIED as i32) {
+        // It's gone long before this is over. If not, there's another reason.
+        thread::sleep(Duration::from_secs(5));
+    }
+}
 
 fn check(succeeded: i32) -> io::Result<()> {
     match succeeded {

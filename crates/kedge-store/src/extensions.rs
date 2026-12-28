@@ -28,7 +28,7 @@ const SCHEMA: &str = "
         name TEXT PRIMARY KEY,
         -- The version that counts, also while the extension is off.
         version INTEGER NOT NULL,
-        -- Since when it does.
+        -- Since when it does. Every change makes it later, so it's different for each `Term`.
         since INTEGER NOT NULL,
         -- Why it's off. Empty if the user wants it that way.
         off TEXT,
@@ -154,6 +154,24 @@ pub struct SavedState {
     /// Which version has saved it.
     pub version: u32,
     pub json: String,
+}
+
+/// A time in which a version counts. The same version can count again later, but that's another one.
+/// Whoever runs it then has read the states anew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Term {
+    pub version: u32,
+    pub since: Timestamp,
+}
+
+/// What somebody has made of a state.
+#[derive(Clone, Copy, Debug)]
+pub struct Change<'a> {
+    /// `None` for the state that all sessions share.
+    pub session: Option<SessionId>,
+    /// As it was before, if there was one.
+    pub before: Option<&'a str>,
+    pub after: &'a str,
 }
 
 /// How a state is saved.
@@ -345,7 +363,8 @@ impl Extensions {
             tx.execute(
                 "INSERT INTO extensions (name, version, since) VALUES (?1, ?2, ?3)
                  ON CONFLICT (name) DO UPDATE
-                 SET version = excluded.version, since = excluded.since, off = NULL, trouble = NULL",
+                 SET version = excluded.version, since = max(excluded.since, since + 1),
+                     off = NULL, trouble = NULL",
                 params![new.name, number, millis(now)],
             )?;
             forget_before(tx, new.name)?;
@@ -368,7 +387,9 @@ impl Extensions {
                 .prepare_cached(is_other)?
                 .exists(params![name, version])?;
             tx.execute(
-                "UPDATE extensions SET version = ?2, since = ?3, off = ?4, trouble = NULL
+                "UPDATE extensions SET version = ?2, off = ?4, trouble = NULL,
+                     since = CASE WHEN version = ?2 AND off IS NULL AND ?4 IS NULL THEN since
+                             ELSE max(?3, since + 1) END
                  WHERE name = ?1",
                 params![name, version, millis(now), off],
             )?;
@@ -400,7 +421,8 @@ impl Extensions {
                 params![name, broken, trouble],
             )?;
             let changed = tx.execute(
-                "UPDATE extensions SET version = ?2, since = ?3, off = ?4, trouble = ?5
+                "UPDATE extensions SET version = ?2, since = max(?3, since + 1), off = ?4,
+                                       trouble = ?5
                  WHERE name = ?1 AND version = ?6 AND off IS NULL",
                 params![
                     name,
@@ -501,35 +523,45 @@ impl Extensions {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Saves what a version has changed. Returns `false` and saves nothing if another version counts
-    /// by now. The exception is one that's switched off and hasn't changed the same states: nobody
-    /// runs it, so nobody else could take over the change. It sees later that an older version has
-    /// saved them.
+    /// Saves what a version has changed. Returns `false` and saves nothing if its term is over, because
+    /// whoever counts by now has already read the states. The exception is an extension that's
+    /// switched off: nobody runs it, so nobody else could take over the changes. Then it's enough that
+    /// nobody has changed the same states since. The next one sees that an older version has saved them.
     ///
     /// With `undoable`, [`Extensions::take_back`] can restore what's there now.
     pub fn save_states(
         &self,
         name: &str,
-        version: u32,
-        states: &[(Option<SessionId>, &str)],
+        term: Term,
+        changes: &[Change],
         undoable: bool,
         care: Care,
         now: Timestamp,
     ) -> Result<bool, StoreError> {
-        let sessions: Vec<_> = states.iter().map(|(session, _)| key(*session)).collect();
-        let sessions = serde_json::to_string(&sessions).unwrap_or_default();
+        let Term { version, since } = term;
         self.change_with(care, |tx| {
-            let may_save = tx
+            let is_off = tx
                 .prepare_cached(
-                    "SELECT 1 FROM extensions WHERE name = ?1 AND (version = ?2 OR off IS NOT NULL
-                     AND NOT EXISTS (SELECT 1 FROM states WHERE name = ?1 AND version > ?2
-                                     AND session IN (SELECT value FROM json_each(?3))))",
+                    "SELECT off IS NOT NULL FROM extensions
+                     WHERE name = ?1 AND (version = ?2 AND since = ?3 OR off IS NOT NULL)",
                 )?
-                .exists(params![name, version, sessions])?;
-            if !may_save {
+                .query_row(params![name, version, millis(since)], |row| row.get(0))
+                .optional()?;
+            let Some(is_off) = is_off else {
                 return Ok(false);
+            };
+            if is_off {
+                for change in changes {
+                    let there: Option<String> = tx
+                        .prepare_cached("SELECT json FROM states WHERE name = ?1 AND session = ?2")?
+                        .query_row(params![name, key(change.session)], |row| row.get(0))
+                        .optional()?;
+                    if there.as_deref() != change.before {
+                        return Ok(false);
+                    }
+                }
             }
-            for (session, json) in states {
+            for Change { session, after, .. } in changes {
                 let session = key(*session);
                 if undoable {
                     // Only the first change of a version counts.
@@ -547,7 +579,7 @@ impl Extensions {
                      SET version = excluded.version, changed = excluded.changed,
                          json = excluded.json",
                 )?
-                .execute(params![name, session, version, millis(now), json])?;
+                .execute(params![name, session, version, millis(now), after])?;
             }
             Ok(true)
         })
