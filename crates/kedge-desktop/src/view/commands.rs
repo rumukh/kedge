@@ -20,6 +20,8 @@ actions!(
         LastSession,
         NextUrgent,
         ToggleList,
+        /// Opens the panels, goes there, and closes them again.
+        TogglePanels,
         Rename,
         Archive,
         Delete,
@@ -40,6 +42,7 @@ actions!(
         /// What sub-agents did.
         ShowChats,
         OpenSettings,
+        ShowExtensions,
         ShowDevices,
         LargerText,
         SmallerText,
@@ -115,6 +118,7 @@ pub const COMMANDS: &[Command] = commands! {
         "Go to the next one in the list" NextSession ["ctrl-pagedown"],
         "Go to the previous one in the list" PreviousSession ["ctrl-pageup"],
         "Show or hide the list" ToggleList ["ctrl-shift-l"],
+        "Show or hide the panels" TogglePanels ["f9"],
     ],
     "This session": [
         "Send after this turn" SendLater ["alt-enter"],
@@ -137,6 +141,7 @@ pub const COMMANDS: &[Command] = commands! {
     "Kedge": [
         "All commands and keys" ShowCommands ["f1", "ctrl-shift-p"],
         "Settings" OpenSettings ["ctrl-,"],
+        "Extensions" ShowExtensions ["ctrl-shift-e"],
         "Other devices" ShowDevices ["ctrl-shift-d"],
         "Larger text" LargerText ["ctrl-=", "ctrl-+"],
         "Smaller text" SmallerText ["ctrl--"],

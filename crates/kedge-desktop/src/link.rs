@@ -24,18 +24,23 @@ use ahp_types::{
         SnapshotState,
     },
 };
+use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use kedge_link::{
     client::{Client, Event, Failure, Options},
     devices::{DEVICES, DevicesState},
     extension::{self, Dispatched, HostState, Welcome},
 };
+use kedge_panels::{door, reader};
 use kedge_transcript::document::Document;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     runtime::{self, Handle, Runtime},
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot,
+    },
     time::{sleep, sleep_until},
 };
 
@@ -103,6 +108,11 @@ pub enum Update {
         channel: Uri,
         problem: String,
     },
+    /// About extensions.
+    Extensions(reader::Update),
+    /// Everything that the host had said before it answered a request is here now, see
+    /// [`Link::arrived`].
+    Arrived(oneshot::Sender<()>),
 }
 
 /// The threads for all connections.
@@ -153,16 +163,23 @@ impl Connector {
         notebook: Option<Notebook>,
     ) -> (Link, UnboundedReceiver<Update>) {
         let (updates, received) = unbounded_channel();
+        let (answered, answers) = unbounded_channel();
         let _here = self.0.enter();
         let (client, events) = Client::start(options);
         let follower = Follower {
             updates,
             root: None,
             models: Vec::new(),
+            extensions: reader::Reader::default(),
             notebook,
         };
-        self.0.spawn(follower.follow(client.clone(), events));
-        let link = Link(Some((client, self.0.clone())));
+        self.0
+            .spawn(follower.follow(client.clone(), events, answers));
+        let link = Link(Some(There {
+            client,
+            tokio: self.0.clone(),
+            answered,
+        }));
         (link, received)
     }
 }
@@ -173,7 +190,14 @@ impl Connector {
 /// be awaited anywhere, but better not on the UI thread: a prompt with images takes a while to
 /// write.
 #[derive(Clone)]
-pub struct Link(Option<(Client, Handle)>);
+pub struct Link(Option<There>);
+
+#[derive(Clone)]
+struct There {
+    client: Client,
+    tokio: Handle,
+    answered: UnboundedSender<oneshot::Sender<()>>,
+}
 
 impl Link {
     /// Leads to no host at all, for tests and for pictures of the window.
@@ -183,7 +207,7 @@ impl Link {
 
     async fn client(&self) -> &Client {
         match &self.0 {
-            Some((client, _)) => client,
+            Some(there) => &there.client,
             None => pending().await,
         }
     }
@@ -192,7 +216,7 @@ impl Link {
     /// window don't have that.
     pub async fn with_tokio<T>(&self, work: impl Future<Output = T>) -> T {
         let mut work = pin!(work);
-        let handle = self.0.as_ref().map(|(_, handle)| handle);
+        let handle = self.0.as_ref().map(|there| &there.tokio);
         poll_fn(|context| {
             let _here = handle.map(Handle::enter);
             work.as_mut().poll(context)
@@ -232,9 +256,44 @@ impl Link {
     }
 
     pub fn unsubscribe(&self, channel: &str) {
-        if let Some((client, _)) = &self.0 {
-            client.unsubscribe(channel);
+        if let Some(there) = &self.0 {
+            there.client.unsubscribe(channel);
         }
+    }
+
+    /// Waits until the window has everything that the host has said so far. An answer takes another
+    /// way than what's different because of it, so it can overtake that.
+    async fn arrived(&self) {
+        let (sender, arrived) = oneshot::channel();
+        let there = self.0.as_ref();
+        if there.is_some_and(|there| there.answered.send(sender).is_ok()) {
+            // Without a window, there's nothing to wait for.
+            let _ = arrived.await;
+        }
+    }
+}
+
+impl door::Host for Link {
+    fn request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> BoxFuture<'static, Result<Value, Failure>> {
+        let link = self.clone();
+        Box::pin(async move {
+            let answer = Self::request(&link, method, params).await;
+            link.arrived().await;
+            answer
+        })
+    }
+
+    fn subscribe(&self, channel: Uri) -> BoxFuture<'static, Result<(), Failure>> {
+        let link = self.clone();
+        Box::pin(async move { Self::subscribe(&link, &channel, None).await })
+    }
+
+    fn unsubscribe(&self, channel: &str) {
+        Self::unsubscribe(self, channel);
     }
 }
 
@@ -282,11 +341,17 @@ struct Follower {
     updates: UnboundedSender<Update>,
     root: Option<RootState>,
     models: Vec<SessionModelInfo>,
+    extensions: reader::Reader,
     notebook: Option<Notebook>,
 }
 
 impl Follower {
-    async fn follow(mut self, client: Client, mut events: UnboundedReceiver<Event>) {
+    async fn follow(
+        mut self,
+        client: Client,
+        mut events: UnboundedReceiver<Event>,
+        mut answers: UnboundedReceiver<oneshot::Sender<()>>,
+    ) {
         if let Some(notebook) = &mut self.notebook
             && let Some(memory) = notebook.open().await
         {
@@ -306,6 +371,14 @@ impl Follower {
                     continue;
                 }
                 event = events.recv() => event,
+                Some(arrived) = answers.recv() => {
+                    // What came before the answer is here already, but maybe only since a moment.
+                    while let Ok(event) = events.try_recv() {
+                        self.hear(event, &mut listing, &client);
+                    }
+                    self.tell(Update::Arrived(arrived));
+                    continue;
+                }
                 () = at(due) => {
                     if let Some(notebook) = &mut self.notebook {
                         notebook.save().await;
@@ -314,16 +387,20 @@ impl Follower {
                 }
             };
             let Some(event) = event else { return };
-            // If both are there now, the event is newer: the host has said it after the list.
-            if let Some(list) = listing.take() {
-                self.take_list(list, &mut listing, &client);
-            }
-            if let Event::Connected { .. } = event {
-                // While there was no connection, nobody has told us about other sessions.
-                listing.ask(&client, Duration::ZERO);
-            }
-            self.take(event);
+            self.hear(event, &mut listing, &client);
         }
+    }
+
+    fn hear(&mut self, event: Event, listing: &mut Listing, client: &Client) {
+        // If both are there now, the event is newer: the host has said it after the list.
+        if let Some(list) = listing.take() {
+            self.take_list(list, listing, client);
+        }
+        if let Event::Connected { .. } = event {
+            // While there was no connection, nobody has told us about other sessions.
+            listing.ask(client, Duration::ZERO);
+        }
+        self.take(event);
     }
 
     fn tell(&mut self, update: Update) {
@@ -346,6 +423,7 @@ impl Follower {
     fn take(&mut self, event: Event) {
         let update = match event {
             Event::Connected { host, restarted } => {
+                self.extensions.connected();
                 self.tell(Update::Welcome(host));
                 Update::Connection(Connection::Connected { restarted })
             }
@@ -373,8 +451,21 @@ impl Follower {
                 };
                 Update::Guests(guests.into())
             }
+            Event::Changed(change) if reader::is_ours(&change.channel) => {
+                match self.extensions.action(&change.channel, &change.action) {
+                    Some(update) => Update::Extensions(update),
+                    None => return,
+                }
+            }
             Event::Changed(change) => Update::Changed(change),
+            Event::Gone(channel) if reader::is_ours(&channel) => {
+                let problem = "This panel isn't there any more.".to_owned();
+                Update::Extensions(reader::Update::Trouble { channel, problem })
+            }
             Event::Gone(channel) => Update::Gone(channel),
+            Event::Unavailable { channel, problem } if reader::is_ours(&channel) => {
+                Update::Extensions(reader::Update::Trouble { channel, problem })
+            }
             Event::Unavailable { channel, problem } => Update::Unavailable { channel, problem },
             Event::SessionAdded(summary) => Update::SessionAdded(summary.into()),
             Event::SessionRemoved(session) => Update::SessionRemoved(session),
@@ -404,6 +495,11 @@ impl Follower {
                     state,
                     document,
                 });
+            }
+            SnapshotState::Unknown(state) if reader::is_ours(&channel) => {
+                if let Some(update) = self.extensions.state(&channel, state) {
+                    self.tell(Update::Extensions(update));
+                }
             }
             SnapshotState::Unknown(state) if channel == extension::HOST => {
                 match serde_json::from_value::<HostState>(state) {

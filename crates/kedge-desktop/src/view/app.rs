@@ -25,7 +25,7 @@ use kedge_link::{
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
-    frame::Frame,
+    frame::{self, Frame},
     hosts::{Changed, Hosts, Reach},
     icon::Pictures,
     look::Fonts,
@@ -95,8 +95,15 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     let reading = {
         let (folder, paired) = (folder.clone(), paired.clone());
         let read = if is_later { store::look } else { store::load };
-        // If the list can't be read, whoever watches it says why.
-        thread::spawn(move || (read(&folder), Fonts::find(), paired.list().ok()))
+        let is_back = changer.as_ref().is_some_and(|it| it.without.is_some());
+        thread::spawn(move || {
+            if is_back {
+                // Another version has crashed, and this one isn't to blame.
+                store::forget_starts(&folder);
+            }
+            // If the list can't be read, whoever watches it says why.
+            (read(&folder), Fonts::find(), paired.list().ok())
+        })
     };
     let engine = Engine::start()?;
     let mut starts = Starts::new(engine.handle(), &place.pipe);
@@ -132,10 +139,11 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     });
     application.run(move |cx| {
         system::mark_start("GPUI");
-        let (loaded, fonts, devices) = reading.join().unwrap_or_else(|_| {
+        let (mut loaded, fonts, devices) = reading.join().unwrap_or_else(|_| {
             // It has already written into the log why.
             (Loaded::default(), Fonts::find(), None)
         });
+        frame::be_careful(&mut loaded, &store);
         super::init(loaded.settings.clone(), fonts, is_test, cx);
         system::mark_start("gpui-kit");
         if cfg!(target_os = "macos") {

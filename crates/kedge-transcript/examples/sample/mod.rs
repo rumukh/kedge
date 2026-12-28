@@ -11,7 +11,7 @@ use ahp_types::{
     state::{ChatState, Turn},
 };
 use jiff::Timestamp;
-use kedge_link::extensions::Question;
+use kedge_link::extensions::{Manifest, Question};
 use serde_json::{Value, json};
 
 pub struct Chat {
@@ -354,6 +354,41 @@ impl Chat {
         id
     }
 
+    /// A whole call of an extension's tool that has something for the user, which is a tree of
+    /// parts.
+    pub fn show(&mut self, tool: &str, view: Value) -> String {
+        let id = self.use_tool(tool);
+        let (extension, name) = tool.split_once('.').unwrap();
+        let details = json!({ "extension": extension, "version": 1, "tool": name, "view": view });
+        self.finish(&id, "For the agent", details, 200);
+        id
+    }
+
+    /// The same, but it's so large that it has to be loaded from this address.
+    pub fn show_large(&mut self, tool: &str, uri: &str) -> String {
+        let id = self.use_tool(tool);
+        let details = json!({ "uri": uri, "sizeHint": 90_000, "contentType": "application/json" });
+        self.act(json!({
+            "type": "chat/toolCallComplete",
+            "turnId": self.turn,
+            "toolCallId": id,
+            "result": {
+                "success": true,
+                "pastTenseMessage": self.title(&id),
+                "content": [{ "type": "text", "text": "For the agent" }],
+            },
+            "_meta": self.meta(&id, json!({ "duration": 200, "details": details })),
+        }));
+        id
+    }
+
+    fn use_tool(&mut self, tool: &str) -> String {
+        let id = self.plan("ext");
+        let arguments = json!({ "tool": tool, "arguments": "{\"days\":7}" });
+        self.run(&id, &format!("Use {tool} {{\"days\":7}}"), arguments);
+        id
+    }
+
     pub fn note(&mut self, text: &str, about: Value) {
         self.part(json!({
             "kind": "systemNotification",
@@ -451,37 +486,40 @@ impl Chat {
 
 /// What an extension wants, as the host says it to clients that know this.
 pub fn question() -> Value {
-    json!({
-        "extension": "checks",
-        "description": "Shows the state of the GitHub checks for the current commit.",
-        "version": 1,
-        "wants": [
-            {
-                "kind": "network",
-                "title": "reach `api.github.com`",
-                "why": "Reads the state of the checks",
-            },
-            {
-                "kind": "secret",
-                "title": "use the secret `GITHUB_TOKEN`, which you enter, for `api.github.com`",
-                "why": "GitHub only shows the checks with it",
-            },
-            {
-                "kind": "program",
-                "title": "run `git`",
-                "why": "Finds out which repository and commit you work on",
-            },
-        ],
-        "means": [
-            "So it could send every file in the folders of your sessions to `api.github.com`.",
-            "What `git` can do with your files and the internet, the extension can do, too: it \
-             runs with all your rights.",
-            "Because it uses a secret, you're asked again for each new version.",
-        ],
-        "fingerprint": "3f9c2a41",
+    question_after(None, 1, "3f9c2a41")
+}
+
+fn question_after(before: Option<&Manifest>, version: u32, fingerprint: &str) -> Value {
+    let manifest = checks();
+    let needs = before.map(|before| &before.needs);
+    let question = Question::new(needs, &manifest.needs, "");
+    json!(Question {
+        extension: manifest.name,
+        description: manifest.description,
+        version,
+        fingerprint: fingerprint.into(),
+        ..question.unwrap()
     })
 }
 
+fn checks() -> Manifest {
+    let manifest = json!({
+        "name": "checks",
+        "description": "Shows the state of the GitHub checks for the current commit.",
+        "needs": {
+            "network": [{ "name": "api.github.com", "why": "Reads the state of the checks" }],
+            "secrets": [{
+                "name": "GITHUB_TOKEN",
+                "server": "api.github.com",
+                "why": "GitHub only shows the checks with it",
+            }],
+            "programs": [
+                { "name": "git", "why": "Finds out which repository and commit you work on" },
+            ],
+        },
+    });
+    serde_json::from_value(manifest).unwrap()
+}
 /// The next version of that extension. It wants nothing new, but it uses a secret.
 pub fn next_question() -> Value {
     let diff = r#"@@ -45,7 +45,7 @@
@@ -512,19 +550,12 @@ pub fn next_question() -> Value {
      main: {
        title: "Checks",
 "#;
-    let mut question = question();
-    question["version"] = 2.into();
-    question["wants"] = json!([{
-        "kind": "secret",
-        "title": "go on using the secret `GITHUB_TOKEN` for `api.github.com`",
-        "why": "GitHub only shows the checks with it",
-    }]);
+    let mut question = question_after(Some(&checks()), 2, "b81e07d5");
     question["changes"] = json!([
         "Adds the command `rerun`",
         "Adds 12 lines to its code and removes 1",
     ]);
     question["diff"] = diff.into();
-    question["fingerprint"] = "b81e07d5".into();
     question
 }
 

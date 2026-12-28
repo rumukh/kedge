@@ -404,11 +404,12 @@ async fn extension_command(
             secret,
             forget,
         } => {
+            let server = extensions::server_of(link, &extension, &secret).await?;
             let value = match forget {
                 true => None,
-                false => Some(read_secret(&secret).await?),
+                false => Some(read_secret(&format!("{secret} for {server}")).await?),
             };
-            extensions::set_secret(link, &extension, &secret, value).await?;
+            extensions::set_secret(link, &extension, &secret, server, value).await?;
         }
         ExtensionCommand::Panel {
             panel,
@@ -501,7 +502,13 @@ async fn add_extension(
                 format!("{diff}{}", question.text())
             }
             PublishResult::Conflict { extension, newest } => {
-                extensions::describe_conflict(link, extension, *newest).await?
+                match extensions::describe_conflict(link, extension, *newest).await? {
+                    Some(question) => question,
+                    None => {
+                        publishing.accept(&result);
+                        continue;
+                    }
+                }
             }
             PublishResult::Published { extension, version } => {
                 match json {

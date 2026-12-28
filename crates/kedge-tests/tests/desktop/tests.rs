@@ -13,7 +13,9 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
-use gpui_kit::{App, Pixels, Point, Window, point, px, size, test::TestWindowExt as _};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::size;
+use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     change::Versioned,
     folder::Folder,
@@ -26,15 +28,16 @@ use kedge_link::{extension, place::Place};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
-#[cfg(not(target_os = "macos"))]
-use crate::wander;
 use crate::{
     copilot::Copilot,
-    driver::{Driver, Part as Process, SCALE, Test, play as play_with},
+    driver::{Driver, Part as Process, Test, play as play_with},
+    extensions,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
-use crate::{desktop, screen, speed, versions, windows};
+use crate::{desktop, heavy, screen, speed, versions, windows};
+#[cfg(not(target_os = "macos"))]
+use crate::{driver::SCALE, wander};
 
 pub const ALL: &[Test] = &[
     #[cfg(windows)]
@@ -132,6 +135,34 @@ pub const ALL: &[Test] = &[
         before.kill();
         Process::start(&rig, "crash/after").finish();
     }),
+    (
+        "a_panel_of_an_extension_comes_and_works",
+        extensions::a_panel_comes_and_works,
+    ),
+    (
+        "a_panel_can_have_all_kinds_of_parts",
+        extensions::a_panel_can_have_all_kinds_of_parts,
+    ),
+    (
+        "what_extensions_draw_is_in_the_conversation",
+        extensions::results_and_code_are_drawn,
+    ),
+    (
+        "users_run_commands_of_extensions",
+        extensions::users_run_commands,
+    ),
+    (
+        "a_theme_of_an_extension_changes_the_window",
+        extensions::a_theme_changes_the_window,
+    ),
+    (
+        "users_manage_extensions_in_the_window",
+        extensions::users_manage_extensions,
+    ),
+    (
+        "an_app_that_crashes_shows_nothing_of_extensions",
+        extensions::an_app_that_crashes_gets_safe,
+    ),
     ("what_was_written_outlives_its_session", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "gone/before");
@@ -189,6 +220,8 @@ pub const ON_REQUEST: &[Test] = &[
     #[cfg(windows)]
     ("measure", speed::measure),
     #[cfg(windows)]
+    ("measure_beside_a_heavy_panel", heavy::measure),
+    #[cfg(windows)]
     ("on_screen", screen::on_screen),
     // On macOS, the window would be on the screen, and nobody can say who sees it.
     #[cfg(not(target_os = "macos"))]
@@ -203,16 +236,10 @@ pub const ON_REQUEST: &[Test] = &[
         rig.start_host();
         Process::start(&rig, "look").finish();
     }),
+    ("live_extension", extensions::a_real_model_extends_the_app),
     ("live_task", || {
         let rig = Rig::new();
-        let host = env::current_exe().unwrap();
-        let host = host
-            .ancestors()
-            .find(|it| it.ends_with("debug") || it.ends_with("release"));
-        let host = host
-            .unwrap()
-            .join(format!("kedge-host{}", env::consts::EXE_SUFFIX));
-        assert!(host.exists(), "build kedge-host first");
+        let host = real_host();
         // Nothing of the user's own sessions should be in the pictures.
         let copilot = rig.place.folder.parent().unwrap().join("copilot");
         let variables = [
@@ -229,6 +256,17 @@ pub const ON_REQUEST: &[Test] = &[
         versions::a_real_agent_changes_kedge_and_goes_on,
     ),
 ];
+
+/// The host that people get, and not the one for tests.
+pub fn real_host() -> PathBuf {
+    let program = env::current_exe().unwrap();
+    let mut folders = program.ancestors();
+    let folder = folders.find(|it| it.ends_with("debug") || it.ends_with("release"));
+    let host = format!("kedge-host{}", env::consts::EXE_SUFFIX);
+    let host = folder.unwrap().join(host);
+    assert!(host.exists(), "build kedge-host first");
+    host
+}
 
 fn one_part(name: &str) {
     let rig = Rig::with_host();
@@ -284,13 +322,15 @@ pub fn play(part: &str) {
         #[cfg(windows)]
         "measure" => speed::play_measure(),
         #[cfg(windows)]
+        "heavy" => heavy::play(),
+        #[cfg(windows)]
         "on_screen" => screen::play(),
         #[cfg(not(target_os = "macos"))]
         "wander" => play_with(wander::walk),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
-        _ => panic!("nobody knows the part {part}"),
+        part => extensions::play(part),
     }
 }
 
@@ -1351,6 +1391,7 @@ async fn see_settings(app: &mut Driver) {
         appearance: Appearance::Dark,
         text: TextSize::Huge,
         enter_is_new_line: true,
+        ..Settings::default()
     };
     assert_eq!(settings, expected);
     app.picture("after");

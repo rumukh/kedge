@@ -76,6 +76,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt |
 | `kedge-editor` | The prompt editor of the desktop app |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
+| `kedge-panels` | What extensions add to the desktop app: panels, commands with keys, and the page with all extensions |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 | `kedge-package` | Puts together what Kedge ships: a version with all its programs, ripgrep, and the licences of everything in it. It isn't shipped itself |
@@ -263,7 +264,7 @@ Extension hooks can add to a request but never rewrite what was already sent.
 
 ## Extensions
 
-Extensions can add agent tools, loop hooks, commands, panels, transcript renderers, themes and keybindings. Each one is a single TypeScript file.
+Extensions can add agent tools, loop hooks, commands with keys, panels, ways to draw code blocks, and themes. Each one is a single TypeScript file.
 
 1. The agent saves the file and publishes it with one call. A user can do the same with `kedge extension add`.
 2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it.
@@ -277,8 +278,8 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 
 **Privileges.**
 
-- **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write.
-- **The question says what it adds up to.** Next to each privilege is the author's reason. Then Kedge says in its own words what all of them together make possible, such as "So it could send every file in the folders of your sessions to `api.github.com`." Whatever comes from the author is marked as such, so an extension can't speak for Kedge.
+- **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write or what agents have cost.
+- **The question says what it adds up to.** It starts with what all privileges together make possible, in Kedge's words, such as "It could send every file in the folders of your sessions to `api.github.com`." Then come the privileges, each with the author's reason. Whatever comes from the author is marked as such, so an extension can't speak for Kedge. If its code has invisible characters or letters that look like others, the question says that, too, because few users read the code.
 - **Later versions** only lead to a question if they want something new, because an agent could do the same with its shell. Secrets and conversations are different: nobody but an extension can use a secret, or see and comment on what happens in all sessions. Otherwise, an agent that somebody has misled could change an extension that the user has already approved, and do all of that without anybody noticing. So with one of those, the user is asked about every new version, and sees what has changed. The question says which of the two applies. Going back to a version that was approved before needs none.
 - **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved, and never take a secret along to another one. If a server sends it back, the host takes it out again. That's against mistakes: a server could still change it first.
 - **Other computers in the network** are only reached if an approved folder is there. Kedge finds that out before it looks at a path, because Windows would already sign in there.
@@ -288,7 +289,9 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 
 **The same rules as for other tools.** A call is saved before it runs, and never runs again by itself. When it's stopped, so is everything it has started. Its output is limited. What can't be undone needs a `confirm` in the extension. If it runs a program or writes a file without one, Kedge's own check of commands still finds what can't be undone and refuses it.
 
-**States.** An extension has one state for each session and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
+**States.** An extension has one state for each session, one for each project and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
+
+- **What belongs to a project stays with it.** All sessions in the same Git repository or folder share that state, also later ones. In the first version, real models kept todos in the state of the session, and in the next session they were gone.
 
 - **A new version keeps them.** New fields start with their first value, and fields that it doesn't know stay. If the shape changes, the extension brings a function that makes the old one fit, and that's tried out before it goes live.
 - **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field. What the new one has changed in the meantime always stays. If both have changed the same field, the work of the old one ends with an error, so nobody believes that it was saved.
@@ -298,7 +301,7 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 
 - **An error in a handler** isn't a failure. Whoever has clicked or called the tool gets to see it, and everything the handler had started ends.
 - **After an update of Kedge,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
-- **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off.
+- **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off. The desktop app has a safe mode of its own, see [below](#in-the-window).
 
 **Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. An agent has to ask before it brings that extension back, and its versions go on from there, so nobody mistakes them for the old ones.
 
@@ -318,11 +321,33 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 | What three hooks add before a request leaves | 2 ms | 2 ms |
 | Starting a host with 24 extensions, until a client has their list | 67 ms | 86 ms |
 
-**UI as data.** Extensions describe their UI with native building blocks (text, lists, inputs, tables, code, diffs, images). The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text. A free-drawing surface comes later. The app limits how long it draws, too, and draws large changes in steps.
-
-Built-in panels use the same slots and can be replaced. Approval and trust prompts can't, and links in panels show where they really lead. The native versions always remain as a safe mode.
+**UI as data.** Extensions describe their UI with native building blocks: text, lists, inputs, tables, code, diffs, images, and drawings of simple shapes, for example for charts. The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text. How long something takes to draw is limited, too. If it's too much, the author hears about it.
 
 This protects against mistakes and bad code. It doesn't contain a malicious agent, because the agent also has an unsandboxed shell.
+
+### In the window
+
+`kedge-panels` connects the desktop app with the extensions of its host. `kedge-transcript` draws what they describe, in panels as well as in the conversation.
+
+- **Panels** are next to the conversation. The same ones stay open for all sessions, and each session has its own content in them. If an agent makes one that somebody has asked for, it opens. Only the visible one is kept up to date.
+- **What the user does in a panel** arrives in this order, also if the host restarts in between or the user looks at something else by then. A text that an extension refuses stays in its field. What came after it doesn't happen, and the panel says so.
+- **What a tool has for the user** is below its call, for example a chart. An agent can call the same tool a hundred times in a turn, so only the newest one is open without a click.
+- **Blocks of code** that an extension can draw stay code until they're complete and the drawing is there. The code is one click away, and copying gives what the model has written.
+- **Commands** run from the prompt as `/todo.add Buy milk`, with a key, or from the list of all commands. A panel can have a key, too, which shows and hides it. Kedge's own keys and those that type a character can't be taken. An author who wants one of them hears that at once, or the agent would tell the user about a key that does something else.
+- **Themes** only change colours. What's missing comes from Kedge's own theme. An agent can switch to one, and the user takes that back with one click.
+- **One page has all extensions,** with their versions and what each of them has changed. There the user goes back, switches one off, enters a secret or removes one. If Kedge has gone back by itself, a note says so and why.
+- **Nobody takes a drawing for something else.** Whatever an extension draws is in a frame that names it, and that the extension can't change. Questions, trust and everything else that decides something can't be replaced, and never look like what's in such a frame. Links show where they really lead.
+- **Nothing is made on the UI thread.** What arrives becomes rows on another one, where code gets its colours and pictures are decoded. Rows that haven't changed stay as they are. Something that nobody sees isn't asked for, and the oldest drawings of a long chat go when they need too much memory.
+- **Typing and scrolling don't wait.** That was measured beside a panel with nearly as much as Kedge accepts, while a reply came in, on a PC that was busy for 63 to 68 %:
+
+  | From a key to the window | Median | 99% |
+  |---|---|---|
+  | Without a panel | 2.4 to 3.1 ms | 6 to 12 ms |
+  | Beside the panel | 3.1 to 3.7 ms | 9 to 10 ms |
+  | While everything in it changes 28 times per second | 3.4 to 5.1 ms | 11 to 18 ms |
+
+  Scrolling the conversation takes until the next refresh of the screen, with a panel and without one (19 to 20 ms at p99). When nothing happens, a panel costs nothing, and the app, its host and the extension need 36 MB together, without the memory of the graphics card. `cargo test --release -p kedge-tests --test desktop -- heavy_panel` measures all of this.
+- **Safe mode** shows nothing of extensions, and a bar says so. The user can switch it on, and it comes by itself if the app has crashed twice soon after its start, because an extension could be the reason.
 
 ## Handover to a new version
 
@@ -413,7 +438,7 @@ A release is an archive with all programs of a version, for Windows and for Linu
 - **The UI thread never waits.** Each host has a connection on other threads. They read what it says and turn a chat into rows, so the UI thread only gets the result. Even letting go of a long chat happens elsewhere, because that alone could take 50 ms.
 - **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same. Those of one session go out one after the other, so they arrive in the order in which they were written. Until the host has one, the user can still change it or take it back. The whole queue is on the disk, not only the texts.
 - **Each open chat has a pane.** The twelve latest ones stay, so going back takes no time. All others come from the host again, their last ten turns first.
-- **Room for extensions.** Panels go next to the conversation, not around it, and commands into the list of all commands.
+- **Extensions** have their place next to the conversation, not around it, see [In the window](#in-the-window).
 - **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
 - **Small windows** still show what the user needs now. Menus stay inside, what people miss the least gets shorter first, and the page for a new session moves to its field or its buttons. Tests go through everything with screens at 125, 150 and 200 %, also in the smallest window.
 - **One app for each folder of Kedge.** Another start only shows the window that's already there.
@@ -474,7 +499,7 @@ It gets the state of a chat and says what the user wants, such as an approval. I
 - **Never on the wrong device.** If the agent works on another one, every question says so in its title and on the button: "Allow on server". The title of a long question isn't visible any more at its end, but the button only counts while all of it is. If the name changes, everything has to be seen again. On a device where the user may only watch, the transcript shows the same, but offers nothing that would change something, and a question says that somebody with full control has to answer it.
 - **What an extension wants is always visible.** If an agent publishes one that needs new privileges, the question lists them and says what they add up to. What the author says about them is a quote, so nobody takes it for something that Kedge says. For a new version, it also says what's different from the one before. The same for its code is one click away, because most people can't read that. The call still shows all of it later.
 - **Selections** go across everything, also beyond what's visible. They copy the Markdown as it was written, or just the text if it's a part of one paragraph.
-- **Extensions.** An open call consists of parts, such as a command, a diff or an output. What an extension draws will be one more kind of part.
+- **What extensions draw** consists of rows like everything else, in a frame of its own, see [In the window](#in-the-window). A row says what it still needs, and the transcript only asks for that when somebody sees it. On a device that may only watch, no extension has to draw anything, so code stays code there.
 
 Highlighting is our own, too. It goes line by line and needs only a few bytes from the line before, so only what has changed is looked at again. It knows less about each language than a grammar would, but it takes about a microsecond per line, never stops at broken code, and has no dependencies.
 

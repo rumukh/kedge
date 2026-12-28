@@ -37,10 +37,14 @@ use crate::{
 
 pub mod alerts;
 mod chats;
+mod extensions;
 mod look;
 mod palette;
 mod picker;
 mod session;
+mod themes;
+
+pub use extensions::be_careful;
 
 const NARROWEST_LIST: f32 = 200.0;
 const WIDEST_LIST: f32 = 520.0;
@@ -69,11 +73,12 @@ pub struct Frame {
     /// What survives the end of the app.
     state: State,
     saving: Option<Task<()>>,
-    /// The user is changing the width of the list.
-    is_dragging: bool,
+    /// The user is changing the width of this.
+    dragging: Option<Drag>,
     /// The user has got hold of the window, so the next move is one of the window. Windows and
     /// macOS see to that themselves.
     is_taken: bool,
+    extending: extensions::Extending,
     /// The user wants to see this one as new again, so it stays like that until another one is on
     /// the screen.
     stays_new: Option<SessionKey>,
@@ -97,10 +102,17 @@ pub struct Frame {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    List,
+    Panels,
+}
+
 impl Frame {
     pub fn new(hosts: Entity<Hosts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         rest::watch(window);
         let list = cx.new(|cx| List::new(hosts.clone(), window, cx));
+        let extending = extensions::Extending::new(&hosts, window, cx);
         let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.subscribe_in(&hosts, window, |this, _, changed, window, cx| {
@@ -150,8 +162,9 @@ impl Frame {
             drafts: Vec::new(),
             state: State::default(),
             saving: None,
-            is_dragging: false,
+            dragging: None,
             is_taken: false,
+            extending,
             stays_new: None,
             looked: Instant::now(),
             painter: Painter::of(window),
@@ -560,13 +573,18 @@ impl Frame {
 
     /// Both end with the pane.
     fn follow(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
+        self.extend(pane, cx);
         cx.subscribe_in(pane, window, |this, pane, event, window, cx| {
             match event {
                 pane::Event::Scrolled => this.remember_place(pane, cx),
+                pane::Event::Run(order, prompt) => {
+                    return this.run(order.clone(), pane, *prompt, window, cx);
+                }
                 pane::Event::Changed | pane::Event::Started => {
                     this.tell_current(cx);
                     this.tell_unsent(cx);
                     this.tell_known_skills(pane, cx);
+                    this.tell_session(cx);
                 }
                 pane::Event::NeverThere => pane.update(cx, |pane, cx| pane.start_over(window, cx)),
             }
@@ -609,6 +627,7 @@ impl Frame {
         self.tell_current(cx);
         self.with_pane(cx, Pane::try_again);
         self.tell_unsent(cx);
+        self.tell_session(cx);
         self.focus_pane(window, cx);
         self.close_old(cx);
         self.mark_seen(window, cx);
@@ -684,6 +703,7 @@ impl Frame {
     fn take_state(&mut self, state: State, cx: &mut Context<Self>) {
         let list = state.list.clone();
         self.state = state;
+        self.restore_panels(cx);
         self.list.update(cx, |it, _| {
             it.wish.by = list.by;
             it.wish.closed = list.closed.into_iter().collect();
@@ -693,6 +713,7 @@ impl Frame {
     /// Shows everything as it was before.
     pub fn restore(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
         self.take_state(loaded.state, cx);
+        self.begin_probation(loaded.crashes, cx);
         for saved in loaded.drafts {
             if let Some(pane) = self.known_pane(&saved.session, &saved.chat, cx).cloned() {
                 pane.update(cx, |pane, cx| pane.restore(saved, cx));
@@ -754,6 +775,7 @@ impl Frame {
         closed.sort();
         self.state.list.by = wish.by;
         self.state.list.closed = closed;
+        self.state.panels.tabs = self.area().read(cx).tabs().clone();
         let pane = self.pane().map(|pane| pane.read(cx));
         let pane = pane.filter(|pane| !pane.is_new() || !pane.is_blank(cx));
         self.state.shown_is_new = pane.is_some_and(Pane::is_new);
@@ -814,20 +836,25 @@ impl Frame {
     }
 
     /// Whether something would be lost if the window changed now: an image that's still loading, what
-    /// the user is just choosing, or how it goes with another device that has just got the code.
+    /// the user is just choosing or has written into a panel, or how it goes with another device
+    /// that has just got the code.
     pub fn is_busy(&self, cx: &App) -> bool {
         let mut panes = self.panes.iter();
         is_choosing(cx)
             || self.hosts.read(cx).is_pairing()
+            || self.area().read(cx).is_needed(cx)
             || panes.any(|pane| pane.read(cx).editor.read(cx).is_busy())
     }
 
     /// Whether the user is in the middle of something that the next window wouldn't know about.
     pub fn is_in_use(&self, window: &mut Window, cx: &mut App) -> bool {
-        self.is_dragging
+        let mut panes = self.panes.iter();
+        self.dragging.is_some()
             || self.picker.is_some()
             || self.renaming.is_some()
             || window.has_active_dialog(cx)
+            // The next window couldn't say how a command has ended.
+            || panes.any(|pane| pane.read(cx).runs_command())
     }
 
     /// What the user is doing right now. From here on, the next window goes on with it, and this one
@@ -918,6 +945,11 @@ impl Frame {
                 }),
             )
             .on_action(cx.listener(|this, _: &commands::ToggleList, _, cx| this.toggle_list(cx)))
+            .on_action(cx.listener(|this, _: &commands::TogglePanels, window, cx| {
+                this.toggle_panels(window, cx);
+            }))
+            .on_action(cx.listener(Self::pressed))
+            .on_key_up(cx.listener(|this, _, _, _| this.released()))
             .on_action(cx.listener(|this, _: &commands::FindSession, window, cx| {
                 this.find_session(window, cx);
             }))
@@ -996,9 +1028,15 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::CopyId, _, cx| this.copy_id(cx)))
             .on_action(cx.listener(|this, _: &commands::OpenSettings, window, cx| {
                 if !window.has_active_dialog(cx) {
-                    Preferences::open(&this.hosts, window, cx);
+                    let extensions = this.known_extensions().clone();
+                    Preferences::open(&this.hosts, &extensions, window, cx);
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &commands::ShowExtensions, window, cx| {
+                    this.show_extensions(None, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &commands::ShowDevices, window, cx| {
                 this.show_devices(window, cx);
             }))
@@ -1103,16 +1141,20 @@ impl Frame {
         }
     }
 
-    fn drag_to(&mut self, width: f32, cx: &mut Context<Self>) {
-        if self.is_dragging {
-            self.state.list.width = width.clamp(NARROWEST_LIST, WIDEST_LIST);
-            self.save_soon(cx);
-            cx.notify();
+    fn drag_to(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
+        match self.dragging {
+            Some(Drag::List) => {
+                self.state.list.width = x.clamp(NARROWEST_LIST, WIDEST_LIST);
+                self.save_soon(cx);
+                cx.notify();
+            }
+            Some(Drag::Panels) => self.drag_panels(x, window, cx),
+            None => {}
         }
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.is_dragging) {
+        if self.dragging.take().is_some() {
             cx.notify();
         }
     }

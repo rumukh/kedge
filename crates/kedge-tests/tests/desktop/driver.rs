@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::OsStr,
     panic,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
     rc::Rc,
     time::{Duration, Instant},
@@ -14,7 +14,10 @@ use std::{
 use ahp_types::state::{ChatState, ToolCallState, TurnState};
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
-    Focusable as _, Pixels, PlatformInput, Point, Window, px, test::TestWindowExt as _,
+    Focusable as _, Pixels, PlatformInput, Point, Window,
+    component::WindowExt as _,
+    px,
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use kedge_desktop::{
     program,
@@ -86,6 +89,14 @@ pub fn run_all(tests: &[&[Test]], on_request: &[Test]) {
 
 /// Another process that uses the app.
 pub struct Part(Child);
+
+/// The folder for pictures, if somebody wants to have some. They must never get into the repository,
+/// so a path that isn't complete starts in the folder for temporary files, and nothing at all is no
+/// path.
+pub fn pictures() -> Option<PathBuf> {
+    let folder = env::var_os("KEDGE_PICTURES").filter(|folder| !folder.is_empty())?;
+    Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder))
+}
 
 impl Part {
     pub fn start(rig: &Rig, name: &str) -> Self {
@@ -172,14 +183,16 @@ fn play_with(
     let place = Place::from_env().unwrap();
     program::start_log(&place.logs());
     let log = place.logs().join("desktop.log");
+    let log = move || std::fs::read_to_string(&log).unwrap_or_default();
+    let all_of_it = log.clone();
     panic::set_hook(Box::new(move |problem| {
         eprintln!("{problem}\n----- the end of the app's log -----");
+        let log = log();
         // Next to the pictures, there's all of it.
-        if let Some(folder) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) {
+        if let Some(folder) = pictures() {
             let part = env::var(PART).unwrap_or_default().replace('/', "-");
-            let _ = std::fs::copy(&log, folder.join(format!("{part}.log")));
+            let _ = std::fs::write(folder.join(format!("{part}.log")), &log);
         }
-        let log = std::fs::read_to_string(&log).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         for line in &lines[lines.len().saturating_sub(30)..] {
             eprintln!("{line}");
@@ -208,6 +221,10 @@ fn play_with(
             driver.window(activate);
             driver.find_screen().await;
             part(&mut driver).await;
+            // There's nothing where an icon should be, and nobody else would notice.
+            let log = all_of_it();
+            let blank = log.lines().find(|line| line.contains("renders blank"));
+            assert_eq!(blank, None);
             driver.may_end.set(true);
             driver.press("ctrl-q");
         })
@@ -263,6 +280,7 @@ impl Driver {
     }
 
     /// Fails if something is cut off at the sides of the window. If it's too long, people can scroll.
+    #[cfg(not(target_os = "macos"))]
     pub fn assert_not_cut(&mut self, id: impl Into<ElementId>) {
         let id = id.into();
         self.window(|window, cx| {
@@ -445,6 +463,18 @@ impl Driver {
         self.window(|window, cx| window.press(keys, cx));
     }
 
+    /// Holds them down for so long that Windows repeats them five times.
+    pub fn hold(&mut self, keys: &str) {
+        let keys = &on_this_system(keys);
+        self.window(|window, cx| {
+            window.key_down(keys, false, cx);
+            for _ in 0..5 {
+                window.key_down(keys, true, cx);
+            }
+            window.key_up(keys, cx);
+        });
+    }
+
     /// All at once, as if it came from an input method.
     pub fn write(&mut self, text: &str) {
         self.window(|window, cx| window.input(text, cx));
@@ -505,6 +535,48 @@ impl Driver {
         });
     }
 
+    /// The same by what it's called for people who can't see it.
+    pub fn click_label(&mut self, label: &str) {
+        // Nobody can click on something before it's there. What has just been drawn for the first
+        // time only starts to listen after that.
+        self.window(Window::render_frame);
+        self.window(|window, cx| {
+            let place = window.find_by_label(label).bounds().center();
+            window.drag(place, place, cx);
+        });
+    }
+
+    /// Waits until the window asks something, or until it doesn't any more.
+    pub async fn until_dialog(&mut self, is_there: bool) {
+        let start = Instant::now();
+        while self.window(|window, cx| window.has_active_dialog(cx)) != is_there {
+            assert!(start.elapsed() < self.patience, "dialog: not {is_there}");
+            self.wait(Duration::from_millis(5)).await;
+        }
+        // It moves for a moment.
+        self.wait(Duration::from_millis(300)).await;
+    }
+
+    /// Waits until this is in the field with this label.
+    pub async fn until_field(&mut self, label: &str, text: &str) {
+        let start = Instant::now();
+        loop {
+            let found = self.window(|window, cx| {
+                window.render_frame(cx);
+                let field = window.find_by_label(label);
+                field.value().map(str::to_owned)
+            });
+            if found.as_deref() == Some(text) {
+                return;
+            }
+            assert!(
+                start.elapsed() < self.patience,
+                "{label} has {found:?} instead of {text:?}"
+            );
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Comes with files from somewhere else, and lets go of them at this place.
     pub fn drop_files(&mut self, files: &[PathBuf], place: impl FnOnce(&Window) -> Point<Pixels>) {
         trace("drops files");
@@ -539,7 +611,7 @@ impl Driver {
 
     /// For people who want to see what a test sees.
     pub fn picture(&mut self, name: &str) {
-        let Some(folder) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) else {
+        let Some(folder) = pictures() else {
             return;
         };
         let part = env::var(PART).unwrap().replace(['/', ':'], "-");

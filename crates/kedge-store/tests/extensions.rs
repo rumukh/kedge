@@ -45,15 +45,10 @@ fn term(extensions: &Extensions) -> Term {
     }
 }
 
-fn save_as(
-    extensions: &Extensions,
-    term: Term,
-    session: Option<SessionId>,
-    [before, after]: [&str; 2],
-) -> bool {
+fn save_as(extensions: &Extensions, term: Term, owner: &str, [before, after]: [&str; 2]) -> bool {
     let before = Some(before).filter(|before| !before.is_empty());
     let changes = [Change {
-        session,
+        owner,
         before,
         after,
     }];
@@ -63,19 +58,23 @@ fn save_as(
 }
 
 /// Saves something that a version has made of what's there now.
-fn save(extensions: &Extensions, version: u32, session: Option<SessionId>, json: &str) -> bool {
-    let before = state(extensions, session).map_or(String::new(), |(_, json)| json);
+fn save(extensions: &Extensions, version: u32, owner: &str, json: &str) -> bool {
+    let before = state(extensions, owner).map_or(String::new(), |(_, json)| json);
     let term = Term {
         version,
         ..term(extensions)
     };
-    save_as(extensions, term, session, [&before, json])
+    save_as(extensions, term, owner, [&before, json])
 }
 
-fn state(extensions: &Extensions, session: Option<SessionId>) -> Option<(u32, String)> {
-    let state = extensions.state("todo", session).unwrap();
+fn state(extensions: &Extensions, owner: &str) -> Option<(u32, String)> {
+    let state = extensions.state("todo", owner).unwrap();
     state.map(|state| (state.version, state.json))
 }
+
+/// The state that all sessions share.
+const SHARED: &str = "";
+const PROJECT: &str = "project:/shop";
 
 fn some(version: u32, json: &str) -> Option<(u32, String)> {
     Some((version, json.to_owned()))
@@ -115,9 +114,10 @@ fn versions_stay_as_they_are() {
 fn a_broken_version_takes_its_changes_with_it() {
     let folder = tempfile::tempdir().unwrap();
     let (_store, extensions) = open(&folder);
-    let [old, new, idle] = [(); 3].map(|()| Some(SessionId::new()));
+    let [new, idle] = [(); 2].map(|()| SessionId::new().to_string());
+    let (old, new, idle) = (PROJECT, &*new, &*idle);
     publish(&extensions, None);
-    assert!(save(&extensions, 1, None, "shared 1"));
+    assert!(save(&extensions, 1, SHARED, "shared 1"));
     assert!(save(&extensions, 1, old, "old 1"));
     assert!(save(&extensions, 1, idle, "idle 1"));
 
@@ -127,7 +127,7 @@ fn a_broken_version_takes_its_changes_with_it() {
         assert!(save(&extensions, 2, old, json));
     }
     assert!(save(&extensions, 2, new, "new 2"));
-    assert!(save(&extensions, 2, None, "shared 1"));
+    assert!(save(&extensions, 2, SHARED, "shared 1"));
 
     let take_back = |undo| {
         let now = Timestamp(20);
@@ -135,13 +135,13 @@ fn a_broken_version_takes_its_changes_with_it() {
     };
     let mut lost = take_back(true).unwrap().unwrap();
     lost.sort_by(|a, b| a.json.cmp(&b.json));
-    let expected = [(new, "new 2"), (old, "old 3")].map(|(session, json)| SavedState {
-        session,
+    let expected = [(new, "new 2"), (old, "old 3")].map(|(owner, json)| SavedState {
+        owner: owner.into(),
         version: 2,
         json: json.into(),
     });
     assert_eq!(lost, expected);
-    assert_eq!(state(&extensions, None), some(1, "shared 1"));
+    assert_eq!(state(&extensions, SHARED), some(1, "shared 1"));
     assert_eq!(state(&extensions, old), some(1, "old 1"));
     assert_eq!(state(&extensions, idle), some(1, "idle 1"));
     assert_eq!(state(&extensions, new), None);
@@ -160,7 +160,7 @@ fn without_a_good_version_the_extension_is_off() {
     let folder = tempfile::tempdir().unwrap();
     let (_store, extensions) = open(&folder);
     publish(&extensions, None);
-    save(&extensions, 1, None, "kept");
+    save(&extensions, 1, SHARED, "kept");
     let lost = extensions
         .take_back("todo", 1, None, false, "It crashed.", Timestamp(3))
         .unwrap();
@@ -171,7 +171,7 @@ fn without_a_good_version_the_extension_is_off() {
     publish(&extensions, Some(1));
     let now = extensions.get("todo").unwrap().unwrap();
     assert_eq!((now.version, now.off, now.trouble), (2, None, None));
-    assert_eq!(state(&extensions, None), some(1, "kept"));
+    assert_eq!(state(&extensions, SHARED), some(1, "kept"));
 }
 
 #[test]
@@ -179,22 +179,24 @@ fn the_states_of_a_session_go_with_it() {
     let folder = tempfile::tempdir().unwrap();
     let (_store, extensions) = open(&folder);
     let [a, b] = [(); 2].map(|()| SessionId::new());
+    let [of_a, of_b] = [a, b].map(|id| id.to_string());
     publish(&extensions, None);
-    for (session, json) in [(None, "shared"), (Some(a), "a"), (Some(b), "b")] {
-        save(&extensions, 1, session, json);
+    for owner in [SHARED, PROJECT, &of_a, &of_b] {
+        save(&extensions, 1, owner, &format!("of {owner}"));
     }
     extensions.set_known(a, "[1]").unwrap();
     extensions.set_known(a, "[2]").unwrap();
     assert_eq!(extensions.known(a).unwrap().as_deref(), Some("[2]"));
     assert_eq!(
-        extensions.recent_states("todo", 2).unwrap()[0].json,
-        "shared"
+        extensions.recent_states("todo", 2).unwrap()[0].owner,
+        SHARED
     );
-    assert_eq!(extensions.recent_states("todo", 9).unwrap().len(), 3);
+    assert_eq!(extensions.recent_states("todo", 9).unwrap().len(), 4);
 
     extensions.forget_session(a).unwrap();
-    assert_eq!(state(&extensions, Some(a)), None);
-    assert_eq!(state(&extensions, Some(b)), some(1, "b"));
+    assert_eq!(state(&extensions, &of_a), None);
+    assert_eq!(state(&extensions, &of_b), some(1, &format!("of {of_b}")));
+    assert_eq!(state(&extensions, PROJECT), some(1, "of project:/shop"));
     assert_eq!(extensions.known(a).unwrap(), None);
 
     assert!(!extensions.is_known().unwrap());
@@ -203,10 +205,10 @@ fn the_states_of_a_session_go_with_it() {
 
     extensions.remove("todo").unwrap();
     assert_eq!(extensions.all().unwrap(), []);
-    assert_eq!(state(&extensions, None), None);
+    assert_eq!(state(&extensions, PROJECT), None);
     // Somebody may still know version 1.
     assert_eq!(publish(&extensions, None), Some(2));
-    assert_eq!(state(&extensions, None), None);
+    assert_eq!(state(&extensions, SHARED), None);
     assert_eq!(extensions.versions("todo").unwrap().len(), 1);
 }
 
@@ -250,9 +252,9 @@ fn switching_off_and_on_keeps_what_there_was_before() {
     let folder = tempfile::tempdir().unwrap();
     let (_store, extensions) = open(&folder);
     publish(&extensions, None);
-    save(&extensions, 1, None, "five");
+    save(&extensions, 1, SHARED, "five");
     publish(&extensions, Some(1));
-    save(&extensions, 2, None, "seven");
+    save(&extensions, 2, SHARED, "seven");
     let switch = |version, off| {
         extensions
             .switch("todo", version, off, Timestamp(5))
@@ -269,14 +271,15 @@ fn switching_off_and_on_keeps_what_there_was_before() {
     switch(2, None);
     let lost = back(7).unwrap().unwrap();
     assert_eq!(lost[0].json, "seven");
-    assert_eq!(state(&extensions, None), some(1, "five"));
+    assert_eq!(state(&extensions, SHARED), some(1, "five"));
 }
 
 #[test]
 fn an_older_version_can_only_save_what_nobody_else_has_changed() {
     let folder = tempfile::tempdir().unwrap();
     let (_store, extensions) = open(&folder);
-    let [a, b] = [(); 2].map(|()| Some(SessionId::new()));
+    let [a, b] = [(); 2].map(|()| SessionId::new().to_string());
+    let (a, b) = (&*a, &*b);
     publish(&extensions, None);
     save(&extensions, 1, a, "a");
     save(&extensions, 1, b, "b");
@@ -288,7 +291,7 @@ fn an_older_version_can_only_save_what_nobody_else_has_changed() {
         .switch("todo", 2, Some(""), Timestamp(5))
         .unwrap();
     assert!(save_as(&extensions, first, a, ["a", "late a"]));
-    assert!(save_as(&extensions, first, None, ["", "late"]));
+    assert!(save_as(&extensions, first, SHARED, ["", "late"]));
     assert!(!save_as(&extensions, first, b, ["b", "late b"]));
     assert_eq!(state(&extensions, a), some(1, "late a"));
     assert_eq!(state(&extensions, b), some(2, "new b"));
@@ -306,7 +309,7 @@ fn a_version_that_counts_again_is_another_one() {
             .unwrap()
     };
     publish(&extensions, None);
-    save(&extensions, 1, None, "one");
+    save(&extensions, 1, SHARED, "one");
     publish(&extensions, Some(1));
     switch(1, None);
     let first = term(&extensions);
@@ -317,11 +320,11 @@ fn a_version_that_counts_again_is_another_one() {
     switch(1, None);
     let second = term(&extensions);
     assert_eq!((first.version, second.version), (1, 1));
-    assert!(!save_as(&extensions, first, None, ["one", "late"]));
-    assert!(save_as(&extensions, second, None, ["one", "two"]));
+    assert!(!save_as(&extensions, first, SHARED, ["one", "late"]));
+    assert!(save_as(&extensions, second, SHARED, ["one", "two"]));
     // Now nobody runs it, but there's something that the first one doesn't know.
     switch(1, Some(""));
-    assert!(!save_as(&extensions, first, None, ["one", "late"]));
-    assert!(save_as(&extensions, second, None, ["two", "three"]));
-    assert_eq!(state(&extensions, None), some(1, "three"));
+    assert!(!save_as(&extensions, first, SHARED, ["one", "late"]));
+    assert!(save_as(&extensions, second, SHARED, ["two", "three"]));
+    assert_eq!(state(&extensions, SHARED), some(1, "three"));
 }

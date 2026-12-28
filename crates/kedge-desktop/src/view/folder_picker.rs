@@ -509,6 +509,10 @@ impl FolderPicker {
             )
     }
 
+    pub fn has_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
     fn row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(index) else {
             return div().into_any_element();

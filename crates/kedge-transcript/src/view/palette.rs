@@ -7,7 +7,9 @@ use gpui_kit::{component::ActiveTheme, *};
 use kedge_highlight::Kind;
 
 use crate::{
+    document::Gap,
     markdown::breadth,
+    parts::Tone,
     rich::{Rich, Style},
 };
 
@@ -187,6 +189,29 @@ impl Palette {
     /// A distance that grows with the text.
     pub fn space(&self, factor: f32) -> Pixels {
         px((f32::from(self.size) * factor).round())
+    }
+
+    pub fn gap(&self, gap: Gap) -> Pixels {
+        match gap {
+            Gap::None => Pixels::ZERO,
+            Gap::Tiny => self.space(0.1),
+            Gap::Small => self.space(0.4),
+            Gap::Medium => self.space(0.8),
+            Gap::Large => self.space(1.3),
+            Gap::Turn => self.space(2.2),
+        }
+    }
+
+    /// What extensions call a colour.
+    pub fn tone(&self, tone: Tone) -> Hsla {
+        match tone {
+            Tone::Normal => self.text,
+            Tone::Muted => self.muted,
+            Tone::Accent => self.active,
+            Tone::Good => self.added,
+            Tone::Warning => self.warning,
+            Tone::Bad => self.danger,
+        }
     }
 
     /// The runs of a text, or of a part of it. GPUI wants to know all of it.

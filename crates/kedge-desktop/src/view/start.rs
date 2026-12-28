@@ -21,7 +21,7 @@ use super::{
     hosts::{Changed, Hosts},
     icon::Icon,
     list::place,
-    look::Look as _,
+    look::{FIRST, Look as _},
     pane::WIDEST,
 };
 use crate::{
@@ -43,7 +43,10 @@ pub enum Event {
 /// What the user does on the page now.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
-    Folder,
+    Folder {
+        /// They come later than the field above them.
+        has_rows: bool,
+    },
     Trust,
     Prompt,
 }
@@ -423,7 +426,11 @@ impl Render for Start {
         let devices = self.devices(cx).filter(|_| self.folder.is_none());
         let devices = devices.map(|devices| devices.pb(cx.space(0.9)));
         let (step, body) = match self.folder.clone() {
-            None => (Step::Folder, self.picker.clone().into_any_element()),
+            None => {
+                let has_rows = self.picker.read(cx).has_rows();
+                let picker = self.picker.clone().into_any_element();
+                (Step::Folder { has_rows }, picker)
+            }
             Some(folder) => {
                 let step = match self.is_asking(cx) {
                     true => Step::Trust,
@@ -433,20 +440,20 @@ impl Render for Start {
             }
         };
         // It gets longer and shorter while the user types, so it isn't in the middle.
-        let above = div().h(relative(0.14));
-        let parts = [Some(above), Some(title), devices, Some(div().child(body))];
-        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        let above = div().h(relative(0.14)).flex_shrink(FIRST);
+        let parts = [Some(title), devices, Some(div().child(body))];
+        let parts = parts.into_iter().flatten().map(|part| part.flex_none());
+        let parts: Vec<_> = [above].into_iter().chain(parts).collect();
         if self.step.replace(step) != Some(step) {
             // In a low window, only a part of it is on the screen.
             match step {
-                Step::Folder | Step::Prompt => self.scroll.scroll_to_item(parts.len() - 1),
+                Step::Folder { .. } | Step::Prompt => self.scroll.scroll_to_item(parts.len() - 1),
                 // The buttons are at the end.
                 Step::Trust => self.scroll.scroll_to_bottom(),
             }
         }
-        let parts = parts
-            .into_iter()
-            .map(|part| part.flex_none().w_full().max_w(cx.space(WIDEST)));
+        let parts = parts.into_iter();
+        let parts = parts.map(|part| part.w_full().max_w(cx.space(WIDEST)));
         let page = div()
             .id("start")
             .size_full()

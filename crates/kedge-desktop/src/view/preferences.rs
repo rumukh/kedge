@@ -12,7 +12,9 @@ use gpui_kit::{
     div,
 };
 use kedge_link::{client::Failure, extension::SignIn};
+use kedge_panels::{Extensions, manage};
 use kedge_supervisor::by_hand::{self, Listed};
+use kedge_transcript::safe;
 
 use super::{
     change_settings,
@@ -26,19 +28,20 @@ use crate::{
     folder::Folder,
     host::{Host, News},
     key::HostId,
-    settings::{Appearance, Settings, TextSize},
+    settings::{Appearance, ChosenTheme, Settings, TextSize},
     update::{Latest, Updater},
     words,
 };
 
 pub struct Preferences {
     hosts: Entity<Hosts>,
+    extensions: Entity<Extensions>,
     /// The versions on this computer: the one that counts, and the ones before it.
     versions: Vec<Listed>,
     update: Update,
     /// Something that the user wanted here didn't work.
     problem: Option<SharedString>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// What this page knows about the latest release. It only looks if the user wants that, because
@@ -55,11 +58,17 @@ enum Update {
 }
 
 impl Preferences {
-    pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
+    pub fn open(
+        hosts: &Entity<Hosts>,
+        extensions: &Entity<Extensions>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let page = cx.new(|cx| {
             Self::list_versions(cx);
             Self {
                 hosts: hosts.clone(),
+                extensions: extensions.clone(),
                 versions: Vec::new(),
                 update: Update::Unknown,
                 problem: None,
@@ -71,6 +80,7 @@ impl Preferences {
                         }
                     }),
                     cx.observe_global::<Settings>(|_, cx| cx.notify()),
+                    cx.observe(extensions, |_, _, cx| cx.notify()),
                 ],
             }
         });
@@ -320,6 +330,54 @@ impl Preferences {
         row("Kedge", Some(text.into()), buttons, cx)
     }
 
+    /// Extensions can have other colours, for a light window or for a dark one. If there are none,
+    /// there's nothing to choose.
+    fn themes(&self, is_dark: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let settings = cx.global::<Settings>();
+        let themes = self.extensions.read(cx).themes();
+        let themes = themes.filter(|(_, theme)| theme.dark == is_dark);
+        let themes = themes.map(|(extension, theme)| {
+            let is_on = settings.has_theme(extension, theme);
+            let chosen = ChosenTheme {
+                extension: extension.to_owned(),
+                theme: theme.clone(),
+                is_off: false,
+            };
+            (safe::line(&theme.title), is_on, Some(chosen))
+        });
+        let mut themes: Vec<_> = themes.collect();
+        if themes.is_empty() {
+            return None;
+        }
+        let is_own = themes.iter().all(|(_, is_on, _)| !is_on);
+        themes.insert(0, ("Kedge".to_owned(), is_own, None));
+        let (title, id) = match is_dark {
+            true => ("Dark colours", "dark-theme"),
+            false => ("Light colours", "light-theme"),
+        };
+        let buttons = themes.into_iter().enumerate();
+        let buttons = buttons.map(|(index, (name, is_on, chosen))| {
+            Button::new((id, index))
+                .label(name)
+                .outline()
+                .small()
+                .selected(is_on)
+                .on_click(move |_, _, cx| {
+                    change_settings(cx, |settings| {
+                        settings.theme_mut(is_dark).clone_from(&chosen);
+                    });
+                })
+        });
+        let buttons = div()
+            .max_w(cx.space(26.0))
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap(cx.space(0.4))
+            .children(buttons);
+        Some(row(title, None, buttons, cx))
+    }
+
     fn trusted_folder(
         &self,
         index: usize,
@@ -388,6 +446,26 @@ impl Preferences {
                 .children(rows)
         });
         lists.collect()
+    }
+
+    fn extensions(&self, cx: &mut Context<Self>) -> Div {
+        let extensions = self.extensions.read(cx);
+        let count = extensions.all().len();
+        let text = match count {
+            0 => "Agents can write some for you, for example with a panel or other colours.".into(),
+            1 => "There's one.".to_owned(),
+            count => format!("There are {count}."),
+        };
+        let extensions = self.extensions.clone();
+        let show = Button::new("show-extensions")
+            .label("Show them")
+            .outline()
+            .small()
+            .on_click(move |_, window, cx| {
+                window.close_dialog(cx);
+                manage::open(&extensions, None, window, cx);
+            });
+        row("Extensions", Some(text.into()), show, cx)
     }
 
     fn account(&self, cx: &mut Context<Self>) -> Div {
@@ -529,10 +607,18 @@ impl Render for Preferences {
             .flex_col()
             .text_size(cx.theme().font_size)
             .child(row("Colours", None, appearance, cx))
+            .children(
+                [false, true]
+                    .map(|is_dark| self.themes(is_dark, cx))
+                    .into_iter()
+                    .flatten(),
+            )
             .child(row("Text", Some("Ctrl+= and Ctrl+-".into()), text, cx))
             .child(row("Enter", Some(about_enter.into()), enter, cx))
             .child(line())
             .children(self.trusted_folders(cx))
+            .child(line())
+            .child(self.extensions(cx))
             .child(line())
             .child(self.account(cx))
             .child(line())

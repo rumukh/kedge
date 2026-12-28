@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Window,
+    App, AppContext as _, ClipboardItem, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -17,6 +17,7 @@ use kedge_link::{
     extension::SignIn,
     versions::{Decision, VersionChange},
 };
+use kedge_panels::Extensions;
 use uuid::Uuid;
 
 use super::{commands, files::open_address, icon::Icon, look::Look as _};
@@ -53,6 +54,11 @@ pub enum Notice {
     },
     /// It's about this computer and not about a host. What the user writes could get lost.
     NotSaved(String),
+    /// The window shows nothing of extensions. The user wants that, or the app has crashed.
+    Safe {
+        extensions: Entity<Extensions>,
+        has_crashed: bool,
+    },
 }
 
 impl Notice {
@@ -175,6 +181,19 @@ impl Notice {
             (Self::Preparing(what), Some(place)) => {
                 (format!("{place} is almost ready"), what.clone())
             }
+            (
+                Self::Safe {
+                    has_crashed: false, ..
+                },
+                _,
+            ) => (
+                "Safe mode is on".into(),
+                "This window shows nothing of extensions.".into(),
+            ),
+            (Self::Safe { .. }, _) => (
+                "This window shows nothing of extensions".into(),
+                "Kedge has ended several times without a reason, and one of them may be it.".into(),
+            ),
             (Self::NotSaved(problem), _) => (
                 "Kedge can't save what you write".into(),
                 format!(
@@ -199,6 +218,10 @@ impl Notice {
             Self::Connecting { .. } | Self::Preparing(_) | Self::Changing { .. } => {
                 cx.theme().muted_foreground
             }
+            Self::Safe { has_crashed, .. } => match has_crashed {
+                true => cx.theme().warning,
+                false => cx.theme().muted_foreground,
+            },
         }
     }
 
@@ -211,6 +234,7 @@ impl Notice {
             Self::NoHost(_) if host.device.is_some() => Icon::Device,
             Self::NotPaired => Icon::Device,
             Self::NoHost(_) | Self::NotSaved(_) => Icon::Warning,
+            Self::Safe { .. } => Icon::Shield,
             _ => Icon::Person,
         };
         let code = match self {
@@ -238,6 +262,9 @@ impl Notice {
             .px(cx.space(1.1))
             .py(cx.space(0.65))
             .flex()
+            // In a narrow window, the buttons go below the text.
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap(cx.space(0.8))
             .border_b_1()
@@ -248,7 +275,7 @@ impl Notice {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(cx.space(14.0))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
@@ -349,6 +376,16 @@ impl Notice {
                 let stop = (!commands.is_empty()).then_some(stop);
                 let wait = asks.then_some(wait);
                 [not_now].into_iter().chain(stop).chain(wait).collect()
+            }
+            Self::Safe { extensions, .. } => {
+                let extensions = extensions.clone();
+                vec![
+                    button("show-extensions", "Show them again")
+                        .outline()
+                        .on_click(move |_, _, cx| {
+                            extensions.update(cx, |extensions, cx| extensions.set_safe(false, cx));
+                        }),
+                ]
             }
             // Everything else gets better by itself.
             Self::Connecting { .. }

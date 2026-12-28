@@ -421,7 +421,7 @@ async fn let_go(
     starts: &mut Starts,
     cx: &mut AsyncApp,
 ) -> bool {
-    let written = cx.update(|cx| {
+    let (written, folder) = cx.update(|cx| {
         running.frame.update(cx, |frame, cx| {
             frame.save_all(cx);
             frame.set_leaving(true, cx);
@@ -429,10 +429,15 @@ async fn let_go(
         let store = cx.global::<Store>();
         let written = store.written();
         store.hold(true);
-        written
+        (written, store.folder().to_owned())
     });
     let is_written = {
-        let wait = async move { timeout(LONGEST_SAVE, written).await };
+        let wait = async move {
+            let written = timeout(LONGEST_SAVE, written).await;
+            // This app works. The next one shouldn't take it for one that has crashed.
+            store::forget_starts(&folder);
+            written
+        };
         let written = starts.runtime.spawn(wait).await;
         matches!(written, Ok(Ok(Ok(()))))
     };

@@ -25,6 +25,7 @@ use gpui_kit::{App, AppContext as _, Context, SharedString, Task};
 use kedge_core::id::PromptId;
 use kedge_editor::{Draft, Outgoing, Prompt};
 use kedge_link::client::Failure;
+use kedge_panels::commands::Order;
 use tokio::sync::{mpsc::unbounded_channel, oneshot};
 
 use super::{Event, PATIENCE, Pane, TURNS};
@@ -70,6 +71,9 @@ pub struct Sending {
     may_be_there: bool,
     /// Nobody will say any more whether the host has it, so it only goes out again after a restart.
     pub is_stuck: bool,
+    /// What it wants from an extension. Then it isn't for the agent, and the host never hears of it
+    /// as a prompt. The session just has to be there before the command runs.
+    order: Option<Order>,
 }
 
 impl Deref for Sending {
@@ -90,6 +94,7 @@ impl Sending {
             problem: None,
             may_be_there: false,
             is_stuck: false,
+            order: None,
         }
     }
 
@@ -145,6 +150,12 @@ impl Outbox {
         self.prompts.iter().find(|sending| sending.name == name)
     }
 
+    /// Whether the host has never heard of this one.
+    pub fn is_only_here(&self, name: &str) -> bool {
+        let is_new = |sending: &Sending| sending.what == What::New && !sending.may_be_there;
+        self.find(name).is_some_and(is_new)
+    }
+
     /// The user wants to change this one, so it shouldn't go out now. With a connection, it's too
     /// late for that. Returns what it says, or nothing if it isn't here.
     pub fn hold(&mut self, name: &str, is_connected: bool) -> Option<Prompt> {
@@ -174,13 +185,14 @@ impl Outbox {
     pub fn connected(&mut self) {
         let id = self.delivery.as_ref().map(|delivery| delivery.id);
         if let Some(sending) = id.and_then(|id| self.get_mut(id)) {
-            sending.may_be_there = true;
+            sending.may_be_there = sending.order.is_none();
         }
     }
 
-    /// For the disk.
+    /// For the disk. Commands aren't in there, see [`Self::restore`].
     pub fn saved(&self) -> Vec<OnItsWay> {
         let prompts = self.prompts.iter();
+        let prompts = prompts.filter(|sending| sending.order.is_none());
         prompts.map(|sending| sending.about.clone()).collect()
     }
 
@@ -190,9 +202,17 @@ impl Outbox {
         later.map(|sending| sending.id).collect()
     }
 
-    /// What was on its way before the app was closed goes out again, in the same order.
-    pub fn restore(&mut self, draft: &Draft, later: &[PromptId], saved: Vec<OnItsWay>) {
-        let mut sent: Vec<&Outgoing> = draft.sent().iter().collect();
+    /// What was on its way before the app was closed goes out again, in the same order. Only the
+    /// `orders` don't: nobody knows whether these commands have run.
+    pub fn restore(
+        &mut self,
+        draft: &Draft,
+        later: &[PromptId],
+        saved: Vec<OnItsWay>,
+        orders: &[PromptId],
+    ) {
+        let sent = draft.sent().iter();
+        let mut sent: Vec<&Outgoing> = sent.filter(|it| !orders.contains(&it.id)).collect();
         for about in saved {
             let index = sent.iter().position(|outgoing| outgoing.id == about.id);
             let prompt = index.map(|index| sent.remove(index).prompt.clone());
@@ -268,8 +288,13 @@ impl Pane {
             // It's from before the app was closed, and it's on its way again.
             return;
         }
+        let Ok(order) = self.find_order(&outgoing, cx) else {
+            return;
+        };
         self.problem = None;
-        if let Some(trust) = self.trust.take() {
+        if order.is_none()
+            && let Some(trust) = self.trust.take()
+        {
             self.hidden.push(trust);
         }
         let wish = self.when.take();
@@ -294,11 +319,12 @@ impl Pane {
         } else if self.start.is_some() {
             about.model = self.model.clone();
         }
-        if let (Some(transcript), What::New) = (&self.transcript, about.what) {
+        if let (Some(transcript), What::New, None) = (&self.transcript, about.what, &order) {
             transcript.update(cx, |transcript, cx| transcript.go_to_end(cx));
         }
         let index = self.outbox.position(&about.name);
-        let sending = Sending::new(about, outgoing.prompt);
+        let mut sending = Sending::new(about, outgoing.prompt);
+        sending.order = order;
         match index {
             Some(index) => self.replace(index, sending, cx),
             None => self.outbox.prompts.push(sending),
@@ -383,7 +409,8 @@ impl Pane {
         if changing.as_ref() == Some(&first.name) && !first.is_removal() {
             return;
         }
-        first.may_be_there |= is_connected;
+        let is_order = first.order.is_some();
+        first.may_be_there |= is_connected && !is_order;
         let (about, prompt) = (first.about.clone(), first.prompt.clone());
         let id = about.id;
         // The first prompt brings the session into being.
@@ -423,6 +450,13 @@ impl Pane {
                 link.create(&session, &uri).await?;
                 link.subscribe(&session, None).await?;
                 link.subscribe(&chat, Some(TURNS)).await?;
+            }
+            if is_order {
+                // A prompt says itself which model it wants.
+                if let Some(model) = about.model {
+                    link.use_model(&chat, model).await?;
+                }
+                return Ok(());
             }
             let mut prompt = Arc::unwrap_or_clone(prompt);
             let tell = |file: &str| {
@@ -486,7 +520,12 @@ impl Pane {
             sending.is_stuck = true;
             return self.outbox_changed(cx);
         }
-        let sending = self.outbox.withdraw(index);
+        let mut sending = self.outbox.withdraw(index);
+        if let (Some(order), Ok(())) = (sending.order.take(), &done) {
+            // What the user has written stays in the draft until the command is over.
+            cx.emit(Event::Run(order, Some(id)));
+            return self.outbox_changed(cx);
+        }
         self.editor.update(cx, |editor, cx| match &done {
             // Without the session, there's nothing to take back.
             Err(NotSent::NoSession(_)) if sending.is_removal() => editor.arrived(id, cx),
@@ -605,7 +644,7 @@ mod tests {
             describe(&outgoing(None, "It has arrived"), When::Now),
         ];
         let mut outbox = Outbox::default();
-        outbox.restore(&draft(&[&two, &one]), &[], saved.clone());
+        outbox.restore(&draft(&[&two, &one]), &[], saved.clone(), &[]);
         let two_name = two.id.to_string();
         assert_eq!(
             names(&outbox),
@@ -625,7 +664,7 @@ mod tests {
         let removed = outgoing(Some("y"), "");
         let mut outbox = Outbox::default();
         let draft = draft(&[&new, &changed, &removed]);
-        outbox.restore(&draft, &[changed.id], Vec::new());
+        outbox.restore(&draft, &[changed.id], Vec::new(), &[]);
         let new_name = new.id.to_string();
         assert_eq!(
             names(&outbox),

@@ -25,6 +25,7 @@ use gpui_kit::{
 use kedge_core::id::PromptId;
 use kedge_editor::{Draft, Editor};
 use kedge_link::{client::Failure, extension::SessionExtra};
+use kedge_panels::{Extensions, commands::Order};
 use kedge_transcript::{
     document::Position,
     view::{Scrolled, Transcript},
@@ -51,6 +52,7 @@ use crate::{
 mod composer;
 mod models;
 mod notes;
+mod orders;
 mod outbox;
 mod suggest;
 mod waiting;
@@ -80,6 +82,9 @@ pub enum Event {
     NeverThere,
     /// The user is at another place in the chat.
     Scrolled,
+    /// A command of an extension can run now, because its session is there. If it comes from a
+    /// prompt, [`Pane::command_ended`] wants to know when it's over.
+    Run(Order, Option<PromptId>),
 }
 
 pub struct Pane {
@@ -100,6 +105,8 @@ pub struct Pane {
     outbox: outbox::Outbox,
     /// See [`Self::set_leaving`].
     is_leaving: bool,
+    /// Those of the prompts that the draft still has that are commands of extensions.
+    orders: Vec<PromptId>,
     waiting: waiting::Waiting,
     models: models::Models,
     /// The model that the user has chosen for a session that doesn't exist yet.
@@ -126,6 +133,8 @@ pub struct Pane {
     looking: Task<()>,
     /// See [`Self::set_known_skills`].
     known_skills: Vec<Skill>,
+    /// They have commands that the user can write into a prompt.
+    extensions: Option<Entity<Extensions>>,
     /// The skills that the editor knows.
     commands: Vec<String>,
     /// The beginning of what the user is writing, as it was saved last.
@@ -247,6 +256,7 @@ impl Pane {
             when: None,
             outbox: outbox::Outbox::default(),
             is_leaving: false,
+            orders: Vec::new(),
             waiting: waiting::Waiting::new(cx),
             models: models::Models::default(),
             model: None,
@@ -262,6 +272,7 @@ impl Pane {
             placeholder: String::new(),
             looking: Task::ready(()),
             known_skills: Vec::new(),
+            extensions: None,
             commands: Vec::new(),
             line: SharedString::default(),
             saving: None,
@@ -337,6 +348,7 @@ impl Pane {
         self.model = model.filter(|model| self.host(cx).model(&model.id).is_some());
         self.models = models::Models::default();
         self.problem = None;
+        self.tell_skills(cx);
         self.save(cx);
         if let Some(store) = cx.try_global::<Store>() {
             store.remove_draft(&before, &self.chat);
@@ -643,6 +655,7 @@ impl Pane {
         self.transcript = Some(transcript);
         self.tell_device(cx);
         self.tell_models(cx);
+        self.tell_painters(cx);
         self.chat_changed(cx);
         self.learn_earlier_prompts(cx);
     }
@@ -777,6 +790,7 @@ impl Pane {
                 })
                 .detach();
             }
+            Want::Draw(order) => self.draw(order, cx),
             Want::Open(target) => {
                 let place = self.host(cx).place();
                 let refusal = place.and_then(|place| super::files::refusal(&target, place));
@@ -852,6 +866,10 @@ impl Pane {
             });
         }));
         cx.notify();
+    }
+
+    pub fn transcript(&self) -> Option<&Entity<Transcript>> {
+        self.transcript.as_ref()
     }
 
     /// Stops the agent.
@@ -983,6 +1001,7 @@ impl Pane {
     pub fn save(&mut self, cx: &mut Context<Self>) {
         self.saving = None;
         let Some(saved) = self.saved(cx) else { return };
+        self.orders.clone_from(&saved.orders);
         let line = message::line(saved.draft.prompt());
         if *self.line != *line {
             self.line = line.into();
@@ -1005,18 +1024,23 @@ impl Pane {
                 model: self.model.clone(),
             }
         });
+        let draft = self.editor.read(cx).draft();
+        let is_sent = |order: &PromptId| draft.sent().iter().any(|outgoing| outgoing.id == *order);
+        let orders = self.orders.iter().copied().filter(is_sent).collect();
         (!self.is_restoring).then(|| Saved {
             session: self.key.clone(),
             chat: self.chat.clone(),
-            draft: self.editor.read(cx).draft(),
+            draft,
             later: self.outbox.later(),
             outbox: self.outbox.saved(),
+            orders,
             start,
         })
     }
 
     /// Brings back what the user was writing. Prompts that were on their way are sent again.
     pub fn restore(&mut self, saved: Saved, cx: &mut Context<Self>) {
+        self.orders = saved.orders;
         if let (Some(start), Some(saved)) = (&self.start, saved.start) {
             start.update(cx, |start, cx| start.restore(&saved, cx));
             self.model = saved.model;
@@ -1051,7 +1075,7 @@ impl Pane {
         outbox: Vec<OnItsWay>,
         cx: &mut Context<Self>,
     ) {
-        self.outbox.restore(&draft, later, outbox);
+        self.outbox.restore(&draft, later, outbox, &self.orders);
         // It sends the same prompts once more.
         self.editor
             .update(cx, |editor, cx| editor.restore(draft, cx));

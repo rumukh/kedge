@@ -4218,6 +4218,7 @@ dependencies = [
  "kedge-core",
  "kedge-editor",
  "kedge-link",
+ "kedge-panels",
  "kedge-supervisor",
  "kedge-transcript",
  "raw-window-handle",
@@ -4274,6 +4275,7 @@ dependencies = [
 name = "kedge-extension-messages"
 version = "0.0.0"
 dependencies = [
+ "kedge-text",
  "serde",
  "serde_json",
 ]
@@ -4445,6 +4447,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-panels"
+version = "0.0.0"
+dependencies = [
+ "ahp-types",
+ "futures-util",
+ "gpui-kit",
+ "jiff 0.2.46",
+ "kedge-link",
+ "kedge-transcript",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "kedge-store"
 version = "0.0.0"
 dependencies = [
@@ -4498,8 +4517,10 @@ dependencies = [
  "kedge-instructions",
  "kedge-link",
  "kedge-package",
+ "kedge-panels",
  "kedge-supervisor",
  "kedge-tools",
+ "kedge-transcript",
  "portable-pty",
  "raw-window-handle",
  "rusqlite",
@@ -4517,6 +4538,10 @@ dependencies = [
  "windows 0.62.2",
  "windows-sys 0.101.0",
 ]
+
+[[package]]
+name = "kedge-text"
+version = "0.0.0"
 
 [[package]]
 name = "kedge-tools"
@@ -4548,9 +4573,11 @@ dependencies = [
  "base64",
  "gpui",
  "gpui-kit",
+ "image",
  "jiff 0.2.46",
  "kedge-highlight",
  "kedge-link",
+ "kedge-text",
  "pulldown-cmark",
  "serde",
  "serde_json",

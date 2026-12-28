@@ -20,6 +20,7 @@ jiff.workspace = true
 kedge-core.workspace = true
 kedge-editor.workspace = true
 kedge-link.workspace = true
+kedge-panels.workspace = true
 kedge-supervisor.workspace = true
 kedge-transcript.workspace = true
 serde.workspace = true

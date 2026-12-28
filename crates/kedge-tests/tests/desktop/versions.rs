@@ -95,6 +95,7 @@ impl Test {
             draft: Draft::from(Prompt { parts: vec![text] }),
             later: Vec::new(),
             outbox: Vec::new(),
+            orders: Vec::new(),
             start: None,
         });
         drop(store);

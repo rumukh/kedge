@@ -17,10 +17,13 @@ use gpui_kit::{
     },
     div, px,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::system;
-use crate::settings::{Appearance, Settings};
+use crate::{
+    settings::{Appearance, Settings},
+    theme::{self, Colors},
+};
 
 /// The font of the system, and the one for code that all of them have.
 #[cfg(target_os = "macos")]
@@ -113,10 +116,14 @@ fn blink() -> CursorBlink {
 
 fn config(mode: ThemeMode, fonts: &Fonts, settings: &Settings) -> Rc<ThemeConfig> {
     let size = settings.text.pixels();
-    let (name, colors, code) = match mode {
+    let (name, mut colors, mut code) = match mode {
         ThemeMode::Light => ("Kedge light", light(), light_code()),
         ThemeMode::Dark => ("Kedge dark", dark(), dark_code()),
     };
+    let chosen = settings.theme(mode == ThemeMode::Dark);
+    if let Some(chosen) = chosen.filter(|chosen| !chosen.is_off && !settings.safe_mode) {
+        theme::apply(&chosen.theme, &mut colors, &mut code);
+    }
     let config = json!({
         "name": name,
         "mode": mode.name(),
@@ -135,7 +142,7 @@ fn config(mode: ThemeMode, fonts: &Fonts, settings: &Settings) -> Rc<ThemeConfig
     Rc::new(config.expect("the theme is complete"))
 }
 
-fn light() -> Value {
+fn light() -> Colors {
     colors(&[
         ("background", "#fdfdfd"),
         ("foreground", "#1f2327"),
@@ -198,7 +205,7 @@ fn light() -> Value {
     ])
 }
 
-fn dark() -> Value {
+fn dark() -> Colors {
     colors(&[
         ("background", "#1c1e21"),
         ("foreground", "#dcdfe3"),
@@ -261,7 +268,7 @@ fn dark() -> Value {
     ])
 }
 
-fn colors(colors: &[(&str, &str)]) -> Value {
+fn colors(colors: &[(&str, &str)]) -> Colors {
     let colors = colors.iter();
     colors
         .map(|(name, color)| ((*name).to_owned(), json!(color)))
@@ -269,13 +276,13 @@ fn colors(colors: &[(&str, &str)]) -> Value {
 }
 
 /// Only what helps to find one's way: names stay as they are.
-fn light_code() -> Value {
+fn light_code() -> Colors {
     code([
         "#70777e", "#8a3b8f", "#2f7244", "#9a5a00", "#1b5f9e", "#0f6b74", "#5f4bb0", "#1f2327",
     ])
 }
 
-fn dark_code() -> Value {
+fn dark_code() -> Colors {
     code([
         "#858c94", "#cf9fdc", "#9ccb9f", "#e0b072", "#8bbdf0", "#7fcbd2", "#b3a6ee", "#dcdfe3",
     ])
@@ -292,9 +299,9 @@ fn code(
         attribute,
         text,
     ]: [&str; 8],
-) -> Value {
+) -> Colors {
     let color = |color: &str| json!({ "color": color });
-    json!({
+    let code = json!({
         "comment": { "color": quiet, "font_style": "italic" },
         "comment.doc": { "color": quiet, "font_style": "italic" },
         "keyword": color(keyword),
@@ -320,7 +327,8 @@ fn code(
         "link_uri": color(function),
         "text.literal": color(string),
         "text.code.span": color(string),
-    })
+    });
+    serde_json::from_value(code).unwrap_or_default()
 }
 
 /// For `flex_shrink`: what gets shorter before anything else in the line does.

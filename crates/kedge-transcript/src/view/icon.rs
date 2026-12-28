@@ -18,14 +18,24 @@ pub enum Icon {
     Info,
     Down,
     Copy,
+    Code,
     Dot,
     /// A box in a list of tasks, and one that's done.
     Task,
     Done,
     Network,
     Secret,
+    Costs,
     Folder,
     Conversation,
+    Extension,
+    /// The place for panels.
+    Panels,
+    More,
+    Add,
+    Again,
+    Clock,
+    Back,
 }
 
 impl Icon {
@@ -47,6 +57,7 @@ impl Icon {
             Self::Info => "<circle cx='8' cy='8' r='5.5'/><path d='M8 7.4v3.4M8 5.1v.4'/>",
             Self::Down => "<path d='M8 3v10M4 9l4 4 4-4'/>",
             Self::Copy => "<path d='M5.5 5.5h7v7h-7zM10.5 5.5v-2h-7v7h2'/>",
+            Self::Code => "<path d='M5.6 4.6L2.2 8l3.4 3.4M10.4 4.6L13.8 8l-3.4 3.4'/>",
             Self::Dot => "<circle cx='8' cy='8' r='2.6' fill='black'/>",
             Self::Network => {
                 "<circle cx='8' cy='8' r='5.5'/><path d='M2.5 8h11M8 2.5c-3.2 3.4-3.2 7.6 0 11M8 \
@@ -55,8 +66,24 @@ impl Icon {
             Self::Secret => {
                 "<circle cx='5.6' cy='10.4' r='2.6'/><path d='M7.5 8.5L13 3M10.8 5.2l1.9 1.9'/>"
             }
+            Self::Costs => "<path d='M2.5 13h11M4.8 10.4V8M8 10.4V3.6M11.2 10.4V6'/>",
             Self::Folder => "<path d='M2.5 12.5v-9h4L8 5.2h5.5v7.3z'/>",
             Self::Conversation => "<path d='M3 3.5h10v7H7.6L4.8 13v-2.5H3z'/>",
+            Self::Extension => {
+                "<path d='M6.3 4.4a1.7 1.7 0 1 1 3.4 0h2.8v2.9a1.7 1.7 0 1 1 0 3.4v2.8H3.5v-2.8a1.7 \
+                 1.7 0 1 0 0-3.4V4.4z'/>"
+            }
+            Self::Panels => {
+                "<rect x='2.2' y='3' width='11.6' height='10' rx='1.8'/><path d='M9.7 3v10'/>"
+            }
+            Self::More => {
+                "<g fill='black' stroke='none'><circle cx='3.6' cy='8' r='1.1'/><circle cx='8' \
+                 cy='8' r='1.1'/><circle cx='12.4' cy='8' r='1.1'/></g>"
+            }
+            Self::Add => "<path d='M8 3.2v9.6M3.2 8h9.6'/>",
+            Self::Again => "<path d='M12.8 8a4.8 4.8 0 1 1-1.5-3.5M11.6 2.2v2.6H9'/>",
+            Self::Clock => "<circle cx='8' cy='8' r='5.4'/><path d='M8 5v3.2l2.1 1.3'/>",
+            Self::Back => "<path d='M10 4L6 8l4 4'/>",
             Self::Task => "<rect x='3' y='3' width='10' height='10' rx='2'/>",
             Self::Done => {
                 "<rect x='3' y='3' width='10' height='10' rx='2'/><path d='M5.5 8.2l1.8 1.8 3.2-3.8'/>"

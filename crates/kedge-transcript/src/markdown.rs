@@ -27,6 +27,7 @@ pub mod prompt;
 mod unfinished;
 
 pub use build::breadth;
+pub(crate) use build::widths;
 use lines::Start;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,6 +189,11 @@ impl Markdown {
 
     pub fn blocks(&self) -> &[Arc<Block>] {
         &self.blocks
+    }
+
+    /// How many of them are complete, so that nothing in them changes any more.
+    pub fn done(&self) -> usize {
+        self.closed
     }
 
     /// Takes over the whole text, which has usually become longer. Returns the first block that
@@ -443,6 +449,12 @@ impl Fence {
             closing: closing.to_owned(),
             indent,
         }
+    }
+
+    /// The first word behind the backticks, in lower case.
+    pub fn language(&self) -> String {
+        let first = self.info.split_whitespace().next();
+        first.unwrap_or_default().to_lowercase()
     }
 }
 

@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ahp_types::{
@@ -23,6 +23,7 @@ use ahp_types::{
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
+use kedge_panels::area::Tabs;
 use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
@@ -61,6 +62,7 @@ const MOST_VERSIONS: usize = 50;
 pub struct State {
     pub window: Option<Place>,
     pub list: List,
+    pub panels: Panels,
     /// The session that was on the screen, and its chat.
     pub shown: Option<(SessionKey, Uri)>,
     /// It was the page for a new session. So maybe it's nowhere else but in its draft.
@@ -132,6 +134,25 @@ impl Default for List {
     }
 }
 
+/// The place for panels of extensions, next to the session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Panels {
+    pub is_open: bool,
+    pub width: f32,
+    pub tabs: Tabs,
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            width: 380.0,
+            tabs: Tabs::default(),
+        }
+    }
+}
+
 /// Only the path for a folder on this computer. No path starts with the ID of another device.
 fn skills_key(host: &HostId, folder: &Folder) -> String {
     match host.is_here() {
@@ -188,6 +209,10 @@ pub struct Saved {
     /// All prompts on their way to the host, in this order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<OnItsWay>,
+    /// Those of the sent prompts in the draft that are commands of extensions. Nobody knows whether
+    /// they have run, so they don't go out again by themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<PromptId>,
     /// The session doesn't exist before its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Start>,
@@ -263,6 +288,40 @@ pub struct Loaded {
     pub state: State,
     /// Without the content of their images, see [`load_images`].
     pub drafts: Vec<Saved>,
+    /// How often the app has ended lately without a reason, soon after its start.
+    pub crashes: usize,
+}
+
+/// When the app was started, in milliseconds since 1970, as long as nobody knows whether that went
+/// well.
+const STARTS: &str = "starts.json";
+
+/// Starts from longer ago have nothing to do with this one.
+const FORGET_STARTS: Duration = Duration::from_secs(600);
+
+/// Notes down that the app starts, and returns how many of the last starts have ended badly. This
+/// doesn't wait for the [`Store`], because the next crash may come at once.
+fn note_start(folder: &Path) -> usize {
+    let path = folder.join(STARTS);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_millis() as u64;
+    let mut starts: Vec<u64> = read(&path, true).unwrap_or_default();
+    let oldest = now.saturating_sub(FORGET_STARTS.as_millis() as u64);
+    starts.retain(|start| (oldest..=now).contains(start));
+    let crashes = starts.len();
+    starts.push(now);
+    let json = serde_json::to_vec(&starts).unwrap_or_default();
+    // Nobody has made the folder before the first start.
+    let written = fs::create_dir_all(folder).and_then(|()| fs::write(&path, json));
+    if let Err(error) = written {
+        tracing::warn!("can't write {}: {error}", path.display());
+    }
+    crashes
+}
+
+/// Whoever comes next shouldn't count the starts until now.
+pub fn forget_starts(folder: &Path) {
+    let _ = fs::remove_file(folder.join(STARTS));
 }
 
 impl Loaded {
@@ -339,6 +398,7 @@ fn read_all(folder: &Path, is_ours: bool) -> Loaded {
         settings: read(&folder.join(SETTINGS), is_ours).unwrap_or_default(),
         state: read(&folder.join(STATE), is_ours).unwrap_or_default(),
         drafts,
+        crashes: if is_ours { note_start(folder) } else { 0 },
     }
 }
 
@@ -498,6 +558,14 @@ impl Store {
 
     pub fn is_held(&self) -> bool {
         self.shared.is_held.load(Ordering::Relaxed)
+    }
+
+    /// The app works, or it ends as it should. If another one has the folder, that's about its own
+    /// start.
+    pub fn started_well(&self) {
+        if !self.is_held() {
+            forget_starts(self.folder());
+        }
     }
 
     pub fn save_settings(&self, settings: &Settings) {
@@ -682,6 +750,7 @@ mod tests {
             draft: Draft::from(prompt.into()),
             later: Vec::new(),
             outbox: Vec::new(),
+            orders: Vec::new(),
             start: None,
         }
     }
@@ -695,6 +764,22 @@ mod tests {
             name: None,
             content: Some(Bytes::from_static(b"png")),
         })
+    }
+
+    #[test]
+    fn starts_that_end_badly_are_counted() {
+        let folder = tempfile::tempdir().unwrap();
+        // Before the first start, there's nothing at all.
+        let folder = folder.path().join("desktop");
+        let start = || load(&folder).crashes;
+        assert_eq!([start(), start(), start()], [0, 1, 2]);
+        forget_starts(&folder);
+        assert_eq!([start(), start()], [0, 1]);
+        // Longer ago, or before somebody has changed the clock.
+        fs::write(folder.join(STARTS), format!("[1, {}]", u64::MAX)).unwrap();
+        assert_eq!([start(), start()], [0, 1]);
+        fs::write(folder.join(STARTS), "?").unwrap();
+        assert_eq!(start(), 0);
     }
 
     #[test]
@@ -837,11 +922,17 @@ mod tests {
         let is_there = |name: &str| folder.path().join(name).exists();
         let mut loaded = look(folder.path());
         assert_eq!(loaded.drafts, [saved("a", "Before"), new.clone()]);
+        assert!(!is_there(STARTS));
         assert!(is_there("images/aa") && is_there("drafts/b.json"));
         // It isn't a session yet, so nobody can open it.
         assert_eq!((loaded.shown(), &loaded.state), (None, &state));
         assert_eq!(load(folder.path()).drafts, loaded.drafts);
         assert!(!is_there("images/aa") && !is_there("drafts/b.json"));
+
+        // Whether the other app has started well is its own business.
+        assert!(is_there(STARTS));
+        store.started_well();
+        assert!(is_there(STARTS));
 
         // The user has sent the first one in the meantime, and written another one.
         let mut page = saved("page", Prompt::default());
@@ -861,6 +952,8 @@ mod tests {
         assert_eq!((loaded.shown(), &loaded.state.shown), (None, &shown));
 
         store.hold(false);
+        store.started_well();
+        assert!(!is_there(STARTS));
         state.shown = Some((key("a"), key("a").chat()));
         store.save_state(state.clone());
         store.save_draft(saved("a", "After"));

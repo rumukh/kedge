@@ -22,6 +22,7 @@ pub mod sessions;
 pub mod settings;
 pub mod single;
 pub mod store;
+pub mod theme;
 pub mod update;
 pub mod view;
 pub mod words;
