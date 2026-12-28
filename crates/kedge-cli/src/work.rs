@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::{
     args::Origin,
-    link::{Link, Result, Talk},
+    link::{LOOKING, Link, Result, Sessions, Talk},
     screen::Silent,
     transcript::{self, Input, Progress, Question, Screen, call_id, question, title, was_steered},
 };
@@ -53,22 +53,31 @@ pub fn only_for_users() -> Result<()> {
 
 /// Finds a session by its ID, a unique part of the ID or the title, or `last`.
 pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
-    let list = link.list().await?;
     let program = link.program();
     if name.trim().is_empty() {
         return Err(format!("Which session? `{program} list` shows all."));
     }
+    let mut sessions = link.list().await?;
+    if sessions.is_looking && !is_certain(&sessions.items, name) {
+        sessions = link.complete_list().await?;
+    }
+    let Sessions { items, is_looking } = sessions;
+    // Only if it takes very long.
+    let still = |problem: String| match is_looking {
+        true => format!("{problem} {LOOKING}"),
+        false => problem,
+    };
     if name == "last" {
-        let last = latest(&list).ok_or_else(|| no_sessions(link))?;
+        let last = latest(&items).ok_or_else(|| still(no_sessions(link)))?;
         return Ok(Talk::new(&last.resource));
     }
-    let found = fitting(&list, name);
+    let found = fitting(&items, name);
     match found[..] {
         [summary] => Ok(Talk::new(&summary.resource)),
-        [] => Err(format!(
+        [] => Err(still(format!(
             "There's no session \"{name}\"{}. `{program} list` shows all.",
             on(link)
-        )),
+        ))),
         _ => {
             let names = found.iter().take(5).map(|it| describe_session(link, it));
             let names = names.collect::<Vec<_>>().join("\n");
@@ -115,11 +124,22 @@ fn latest(list: &[SessionSummary]) -> Option<&SessionSummary> {
     used.or_else(|| current().next())
 }
 
+/// Whether this name means the same, whatever sessions of other programs there are.
+fn is_certain(list: &[SessionSummary], name: &str) -> bool {
+    match name {
+        "last" => latest(list).is_some_and(was_used_here),
+        name => list.iter().any(|it| has_id(it, name.trim())),
+    }
+}
+
+fn has_id(summary: &SessionSummary, name: &str) -> bool {
+    Talk::new(&summary.resource).id() == name || summary.resource == name
+}
+
 /// All sessions that the user could mean.
 fn fitting<'a>(list: &'a [SessionSummary], name: &str) -> Vec<&'a SessionSummary> {
     let name = name.trim();
-    let is_id = |it: &&SessionSummary| Talk::new(&it.resource).id() == name || it.resource == name;
-    if let Some(exact) = list.iter().find(is_id) {
+    if let Some(exact) = list.iter().find(|it| has_id(it, name)) {
         return vec![exact];
     }
     let name = name.to_lowercase();
@@ -235,7 +255,7 @@ pub async fn create(link: &mut Link, folder: &str, id: Option<&str>) -> Result<T
         return Ok(talk);
     }
     // The same command again is fine, but the agent mustn't work somewhere else than it says.
-    let list = link.list().await?;
+    let list = link.list().await?.items;
     let known = list.iter().find(|it| it.resource == talk.session);
     let known = known.and_then(|it| it.working_directories.as_ref()?.first());
     match known.filter(|known| **known != folder) {

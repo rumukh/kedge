@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::{
     extensions,
-    link::{IMPORTING, Link, Result, Talk},
+    link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
     },
@@ -148,7 +148,8 @@ pub async fn latest(link: &mut Link) -> Result<Talk> {
         return work::find_session(link, "last").await;
     }
     let here = work::folder(link, None).await?;
-    let mut list = link.list().await?;
+    let sessions = link.list().await?;
+    let mut list = sessions.items;
     list.retain(|it| {
         let folder = it.working_directories.iter().flatten().next();
         folder == Some(&here) && !work::is_archived(it)
@@ -156,11 +157,14 @@ pub async fn latest(link: &mut Link) -> Result<Talk> {
     if let Some(session) = list.iter().find(|it| work::was_used_here(it)) {
         return Ok(Talk::new(&session.resource));
     }
-    if !list.is_empty() {
-        let count = list.len();
+    let of_copilot = match (sessions.is_looking, list.len()) {
+        (true, _) => Some(LOOKING.to_owned()),
+        (false, 0) => None,
+        (false, count) => Some(format!("Copilot has {count} in this folder.")),
+    };
+    if let Some(of_copilot) = of_copilot {
         screen::note(&format!(
-            "This is a new session. Copilot has {count} in this folder. /sessions lists them, and \
-             /open goes on with one."
+            "This is a new session. {of_copilot} /sessions lists them, and /open goes on with one."
         ));
     }
     work::create(link, &here, None).await
@@ -546,7 +550,8 @@ impl Chatting {
                 self.console.note("Up to here, that was older.");
             }
             "sessions" => {
-                let mut list = link.list().await?;
+                let Sessions { items, is_looking } = link.list().await?;
+                let mut list = items;
                 list.retain(|it| !work::is_archived(it));
                 let latest = list.iter().take(LATEST_SESSIONS);
                 let lines = latest.map(|it| work::describe_session(link, it));
@@ -554,6 +559,7 @@ impl Chatting {
                 if list.len() > lines.len() {
                     lines.push(format!("`{} list` shows all of them.", link.program()));
                 }
+                lines.extend(is_looking.then(|| NOT_ALL.to_owned()));
                 self.note_all(lines.iter().map(String::as_str));
             }
             "agents" => {

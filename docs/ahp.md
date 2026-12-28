@@ -39,6 +39,7 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | `x-kedge/dispatchAction` | `dispatchAction` has no answer, so after a lost connection nobody knows whether a prompt arrived. This one can be repeated until there is an answer, and still counts once |
 | `x-kedge/useModel` | AHP has a model for each message, but none for an agent that's already working |
 | `x-kedge/moveSession` | AHP only lets clients change folders if a session can have several. All clients then get its `session/workingDirectoryReplaced` |
+| Whether some sessions are still missing, in the answer to `listSessions` | Kedge doesn't wait long for its first look for sessions of GitHub Copilot, and AHP can't say that a list isn't complete yet. The rest arrives as `root/sessionAdded` |
 | `x-kedge/import` | Kedge looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
 | `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 | `x-kedge/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |

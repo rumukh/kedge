@@ -1,10 +1,15 @@
 //! The command line, used the way people and scripts use it.
 
 use std::{
-    io::{Read, Write},
+    fs,
+    io::{Read, Seek, SeekFrom, Write},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{RecvTimeoutError, channel},
+    },
     thread,
+    time::Duration,
 };
 
 use kedge_tests::script::{self, Failure, Step, call, prompt, say};
@@ -778,6 +783,58 @@ fn an_import_says_what_it_has_done() {
         done,
         "! There are no sessions of GitHub Copilot on this computer.\n"
     );
+}
+
+/// Copilot's app changes its database all the time here. So a look tries for more than a second to
+/// get a copy that fits together, before it goes on without one.
+#[test]
+fn a_list_says_if_something_is_missing() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    // Whoever had everything once waits only a moment for the first look.
+    let memory = json!({ "has_imported": true }).to_string();
+    fs::write(rig.place.folder.join("host.json"), memory).unwrap();
+    new_log(&copilot, &rig, 1).prompt("Hi");
+    let database = copilot.database();
+    let large = "INSERT INTO sessions VALUES ('x', hex(zeroblob(2000000)), NULL)";
+    database.execute_batch(large).unwrap();
+    drop(database);
+    let file = copilot.home().join("data.db");
+    let mut file = fs::OpenOptions::new().write(true).open(file).unwrap();
+    let (is_busy, end_of_that) = channel::<()>();
+    let app = thread::spawn(move || {
+        const MOMENT: Duration = Duration::from_millis(1);
+        for number in 0_u64.. {
+            // SQLite doesn't care about this part.
+            file.seek(SeekFrom::Start(72)).unwrap();
+            file.write_all(&number.to_le_bytes()).unwrap();
+            if end_of_that.recv_timeout(MOMENT) == Err(RecvTimeoutError::Disconnected) {
+                return;
+            }
+        }
+    });
+
+    // A busy computer may only ask when the look is over.
+    let mut lists = (0..10).map(|_| {
+        rig.kill_started_hosts();
+        kedge(&rig, &["list"])
+    });
+    let first = lists.find(|list| list.out.is_empty()).unwrap();
+    assert_eq!(first.code, 0, "{first:?}");
+    assert!(first.err.contains("That's not all."), "{first:?}");
+    // Whoever has to know waits for the rest.
+    let all = start(&mut rig.kedge(&["list", "--json"]));
+    let shown = start(&mut rig.kedge(&["show", "Session 1"]));
+    thread::sleep(Duration::from_millis(300));
+    drop(is_busy);
+    app.join().unwrap();
+    let all = end(all);
+    assert_eq!(all.code, 0, "{all:?}");
+    let all: Value = serde_json::from_str(&all.out).unwrap();
+    assert_eq!(all[0]["title"], "Session 1", "{all}");
+    let shown = end(shown);
+    assert_eq!(shown.code, 0, "{shown:?}");
 }
 
 #[test]
