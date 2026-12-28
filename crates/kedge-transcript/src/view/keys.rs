@@ -23,9 +23,11 @@ impl Transcript {
         self.selection_changed(cx);
     }
 
-    pub(super) fn leave(&mut self, _: &Leave, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn leave(&mut self, _: &Leave, window: &mut Window, cx: &mut Context<Self>) {
         if self.current.is_some() {
             self.set_current(None, cx);
+            // It can be in a field.
+            window.focus(&self.focus, cx);
         } else if self.selected.is_some() {
             self.selection = None;
             self.selection_changed(cx);
@@ -74,8 +76,8 @@ impl Transcript {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.neighbour(is_next) {
-            Some(spot) => self.set_current(Some(spot), cx),
+        match self.neighbour(is_next, |_| true) {
+            Some(spot) => self.reach(spot, window, cx),
             None => {
                 self.set_current(None, cx);
                 match is_next {
@@ -86,11 +88,37 @@ impl Transcript {
         }
     }
 
-    fn neighbour(&self, is_next: bool) -> Option<(Key, Spot)> {
+    /// In a list of an extension, the arrows go from row to row. Everywhere else, they scroll.
+    pub(super) fn step(&mut self, is_next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let is_entry = |spot: &Spot| matches!(spot, Spot::Entry(_));
+        let entry = self.is_panel().then(|| self.neighbour(is_next, is_entry));
+        match entry.flatten() {
+            Some(entry) => self.reach(entry, window, cx),
+            None => self.scroll_by(self.line() * if is_next { 2.0 } else { -2.0 }, cx),
+        }
+    }
+
+    /// The keyboard is here now. If that's a field, keys go there, and otherwise they come here.
+    fn reach(&mut self, spot: (Key, Spot), window: &mut Window, cx: &mut Context<Self>) {
+        self.set_current(Some(spot), cx);
+        window.focus(&self.focus, cx);
+        let (key, Spot::Control(control)) = spot else {
+            return;
+        };
+        let control = self
+            .view_at(key)
+            .and_then(|view| view.controls.get(control));
+        if let (Some(control), Some(controls)) = (control.cloned(), self.shared.controls.clone()) {
+            window.defer(cx, move |window, cx| controls.reach(&control, window, cx));
+        }
+    }
+
+    fn neighbour(&self, is_next: bool, is_wanted: impl Fn(&Spot) -> bool) -> Option<(Key, Spot)> {
         let rows = self.document.rows();
         let spots_of = |index: usize| {
             let row = &rows[index];
-            spots(&row.content).into_iter().map(|spot| (row.key, spot))
+            let spots = spots(&row.content).into_iter().filter(&is_wanted);
+            spots.map(|spot| (row.key, spot))
         };
         let here = self
             .current
@@ -99,8 +127,12 @@ impl Transcript {
             // It starts with what's visible. A question is more important than everything else.
             let questions = self.document.questions();
             let question = questions.first().map(|(_, range)| range.end - 1);
-            let visible = self.scroll.placed().iter().map(|placed| placed.index);
-            let mut visible = question.into_iter().chain(visible);
+            let placed = self.scroll.placed().iter().map(|placed| placed.index);
+            if self.is_panel() && !is_next {
+                let mut placed = placed.rev();
+                return placed.find_map(|index| spots_of(index).next_back());
+            }
+            let mut visible = question.into_iter().chain(placed);
             return visible.find_map(|index| spots_of(index).next());
         };
         let all: Vec<(Key, Spot)> = spots_of(row).collect();

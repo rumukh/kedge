@@ -224,9 +224,14 @@ dependencies = [
 name = "kedge-extension-messages"
 version = "0.0.0"
 dependencies = [
+ "kedge-text",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "kedge-text"
+version = "0.0.0"
 
 [[package]]
 name = "libc"

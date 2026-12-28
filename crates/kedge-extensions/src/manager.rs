@@ -18,15 +18,16 @@ use std::{
 };
 
 use futures_util::future::{BoxFuture, join_all};
+use kedge_contain::be_silent_if_ending;
 use kedge_core::{id::SessionId, time::Timestamp};
 use kedge_extension_messages::{
-    Author, Confirmation, Event, Failure, FailureKind, HookName, Listed, ListedStatus,
-    ListedVersion, Manifest, Needs, PanelSpec, PanelState, Setback, Task, parts::Part,
+    Answer, Author, Confirmation, Event, Failure, FailureKind, HookName, Listed, ListedStatus,
+    ListedVersion, Manifest, Needs, PanelSpec, PanelState, Setback, Task, parts::Part, quoted,
 };
 use kedge_store::extensions::{Care, Extensions as Store, Installed, SavedState, VersionInfo};
 use kedge_tools::Access;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, value::RawValue};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json, value::RawValue};
 use tokio::{runtime::Handle, sync::oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -56,6 +57,8 @@ const QUESTION: Duration = Duration::from_secs(10);
 const DRAWING: Duration = Duration::from_secs(5);
 
 const LOG: usize = 200;
+/// How far back an extension can see what agents have cost.
+const MOST_DAYS: f64 = 366.0;
 /// How many rows a list has if nobody has asked for others.
 const FIRST_ROWS: u32 = 100;
 /// How many rows of a list can be described at once.
@@ -123,6 +126,24 @@ pub trait Host: Send + Sync {
     fn suggest(&self, session: SessionId, suggestion: Suggestion);
     /// The title of a session, if it has one.
     fn title(&self, session: SessionId) -> Option<String>;
+    /// The folder of the project that a session belongs to. All sessions of a project have the same
+    /// one here, wherever they work. This may ask the disk.
+    fn project(&self, session: SessionId) -> Option<PathBuf>;
+    /// What agents have cost since then, the newest first. This asks the disk.
+    fn costs(&self, since: Timestamp) -> Result<Vec<Cost>, String>;
+}
+
+/// What a prompt has cost, as extensions get it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Cost {
+    /// When the agent began, in milliseconds since 1970.
+    pub time: u64,
+    pub model: String,
+    /// In AI credits.
+    pub credits: f64,
+    /// Its folder.
+    pub project: String,
+    pub session: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,6 +345,7 @@ impl Extensions {
                 number: version.number,
                 created: version.created.0,
                 author: read(&version.author),
+                follows: version.follows.filter(|it| before(Some(*it)).is_some()),
                 change: version.change.clone(),
                 changes: describe_changes(before(version.follows), manifest),
                 broken: version.broken.as_deref().map(|it| read::<Setback>(it).why),
@@ -347,19 +369,24 @@ impl Extensions {
         entry.map_or_else(Vec::new, |entry| entry.log.iter().cloned().collect())
     }
 
-    /// Goes to another version, or to the one that this one has replaced. The states stay.
-    pub async fn go_to(&self, name: &str, version: Option<u32>) -> Result<u32, String> {
-        self.0.go_to(name, version).await
+    /// Goes to another version, or to the one that this one has replaced. The states stay. `seen` is
+    /// the version that counted when somebody decided that. If it's another one by now, nothing
+    /// changes.
+    pub async fn go_to(
+        &self,
+        name: &str,
+        version: Option<u32>,
+        seen: Option<u32>,
+    ) -> Result<u32, String> {
+        self.0.go_to(name, version, seen).await
     }
 
     pub async fn turn_off(&self, name: &str) -> Result<(), String> {
-        let number = self.0.current(name)?.number;
-        self.0.switch(name, number, Some("")).await
+        self.0.switch(name, None, Some(""), None).await
     }
 
     pub async fn turn_on(&self, name: &str) -> Result<(), String> {
-        let number = self.0.current(name)?.number;
-        self.0.switch(name, number, None).await
+        self.0.switch(name, None, None, None).await
     }
 
     /// Deletes an extension with all its versions, states and secrets.
@@ -367,11 +394,12 @@ impl Extensions {
         self.0.remove(name).await
     }
 
-    /// The user has entered a secret. Without a value, it's forgotten.
+    /// The user has entered a secret for this server. Without a value, it's forgotten.
     pub async fn set_secret(
         &self,
         name: &str,
         secret: &str,
+        server: Option<&str>,
         value: Option<String>,
     ) -> Result<(), String> {
         let version = self.0.current(name)?;
@@ -380,6 +408,12 @@ impl Extensions {
         let need = need
             .ok_or_else(|| format!("{name} doesn't need a secret called {secret}."))?
             .clone();
+        if let Some(server) = server.filter(|server| *server != need.server) {
+            let now = &need.server;
+            return Err(format!(
+                "{name} uses {secret} for {now} by now, and not for {server}. So nothing was saved."
+            ));
+        }
         let (secrets, name) = (self.0.outside.secrets.clone(), name.to_owned());
         let saved = self
             .0
@@ -572,7 +606,8 @@ impl Extensions {
     /// Draws a code block, if an extension can draw this language. The result is a
     /// [`Part`](kedge_extension_messages::parts::Part).
     pub async fn render(&self, language: &str, code: &str, place: &Place) -> Option<Box<RawValue>> {
-        let has_it = |manifest: &Manifest| manifest.renderers.iter().any(|it| it == language);
+        let language = &language.to_lowercase();
+        let has_it = |manifest: &Manifest| manifest.renderers.contains(language);
         let name = {
             let state = self.0.state();
             let mut entries = state.entries.iter();
@@ -851,6 +886,23 @@ impl Inner {
         let code = code.map_err(|error| error.to_string())?;
         code.map(|code| code.source)
             .ok_or_else(|| format!("{name} has no version {version}."))
+    }
+
+    /// What agents have cost, for an extension with these privileges.
+    pub async fn costs(&self, days: f64, needs: &Needs) -> Answer {
+        if needs.costs.is_none() {
+            return Answer::Failed("`costs` is a privilege. Add `costs` to `needs`.".into());
+        }
+        let ago = days.clamp(0.0, MOST_DAYS) * 86_400_000.0;
+        let since = Timestamp(now().0.saturating_sub(ago as u64));
+        let host = self.host.clone();
+        match self.block(move || host.costs(since)).await {
+            Ok(costs) => Answer::Done(json!(costs)),
+            Err(problem) => {
+                be_silent_if_ending();
+                Answer::Failed(problem)
+            }
+        }
     }
 
     pub fn log(&self, name: &str, lines: Vec<String>) {
@@ -1306,10 +1358,11 @@ impl Inner {
     /// Writes down what somebody has changed with a version that didn't work.
     fn keep_lost(&self, name: &str, version: u32, lost: &[SavedState]) -> io::Result<PathBuf> {
         let states = lost.iter().map(|state| {
-            let session = state
-                .session
-                .map_or("all sessions".into(), |id| id.to_string());
-            (session, read::<Value>(&state.json))
+            let owner = match state.owner.as_str() {
+                "" => "all sessions",
+                owner => owner,
+            };
+            (owner.to_owned(), read::<Value>(&state.json))
         });
         let states: serde_json::Map<String, Value> = states.collect();
         let folder = self.folder.join("extension-states");
@@ -1321,9 +1374,15 @@ impl Inner {
 
     // --- Changes
 
-    async fn go_to(self: &Arc<Self>, name: &str, version: Option<u32>) -> Result<u32, String> {
+    async fn go_to(
+        self: &Arc<Self>,
+        name: &str,
+        version: Option<u32>,
+        seen: Option<u32>,
+    ) -> Result<u32, String> {
         let versions = self.versions(name).await?;
         let current = self.current(name)?.number;
+        still_counts(name, current, seen)?;
         let find = |number| versions.iter().find(|it| it.number == number);
         let wanted = match version {
             Some(version) => version,
@@ -1332,20 +1391,25 @@ impl Inner {
         };
         let version = find(wanted).ok_or_else(|| format!("{name} has no version {wanted}."))?;
         if let Some(why) = &version.broken {
-            let why = read::<Setback>(why).why;
+            let why = quoted(&read::<Setback>(why).why);
             return Err(format!("Version {wanted} doesn't work: {why}"));
         }
-        self.switch(name, wanted, None).await?;
+        self.switch(name, Some(wanted), None, Some(current)).await?;
         Ok(wanted)
     }
 
+    /// Without a version, it's the one that counts.
     async fn switch(
         self: &Arc<Self>,
         name: &str,
-        version: u32,
+        version: Option<u32>,
         off: Option<&'static str>,
+        seen: Option<u32>,
     ) -> Result<(), String> {
         let _changing = self.changing.lock().await;
+        let current = self.current(name)?.number;
+        still_counts(name, current, seen)?;
+        let version = version.unwrap_or(current);
         let (inner, wanted) = (self.clone(), name.to_owned());
         let switched = self.block(move || inner.store.switch(&wanted, version, off, now()));
         switched.await.map_err(|error| error.to_string())?;
@@ -1630,6 +1694,17 @@ fn asking(version: &Version, place: &Place, may_change: bool) -> Asking {
         only_asks: false,
         may_change,
         is_confirmed: false,
+    }
+}
+
+/// Whether what somebody has seen is still true.
+fn still_counts(name: &str, current: u32, seen: Option<u32>) -> Result<(), String> {
+    match seen {
+        Some(seen) if seen != current => Err(format!(
+            "By now, version {current} of {name} counts, and not version {seen}. So nothing has \
+             changed."
+        )),
+        _ => Ok(()),
     }
 }
 

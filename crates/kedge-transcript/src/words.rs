@@ -2,6 +2,7 @@
 
 use jiff::{Timestamp, tz::TimeZone};
 use kedge_link::extension::Cost;
+pub use kedge_text::size;
 
 /// How long something took, in milliseconds.
 pub fn duration(millis: i64) -> String {
@@ -25,14 +26,6 @@ pub fn duration(millis: i64) -> String {
 pub fn elapsed(since: Timestamp, now: Timestamp) -> String {
     let millis = now.as_millisecond() - since.as_millisecond();
     duration(millis.max(0) / 1_000 * 1_000)
-}
-
-pub fn size(bytes: u64) -> String {
-    match bytes {
-        0..1_000 => format!("{bytes} bytes"),
-        1_000..1_000_000 => format!("{} KB", bytes / 1_000),
-        _ => format!("{:.1} MB", bytes as f64 / 1e6),
-    }
 }
 
 /// `1 line`, `2,000 lines`

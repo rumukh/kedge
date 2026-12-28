@@ -9,7 +9,7 @@ use std::{
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use kedge_contain::thread_cpu_time;
-use kedge_extension_messages::{Failure, FailureKind, Finish, Saved, Thrown};
+use kedge_extension_messages::{Failure, FailureKind, Finish, Saved, Session, Thrown};
 use rquickjs::{
     CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent, Promise, Runtime,
     Value,
@@ -239,11 +239,15 @@ impl Engine {
         Ok(lost.map(|json| serde_json::from_str(&json).unwrap_or_default()))
     }
 
-    /// Draws all panels once, with these states or with fresh ones.
-    pub fn draw_all(&self, saved: &[Saved]) -> Result<Vec<(String, Finish)>, Failure> {
+    /// Draws all panels once, for these sessions with what was saved, or with fresh states.
+    pub fn draw_all(
+        &self,
+        saved: &[Saved],
+        sessions: &[Session],
+    ) -> Result<Vec<(String, Finish)>, Failure> {
         self.clock.allow(TURN_TIME, TEST_TIME);
-        let saved = serde_json::to_string(saved).unwrap_or_default();
-        let drawn: String = self.call_tests("drawAll", (saved,))?;
+        let with = serde_json::json!({ "saved": saved, "sessions": sessions }).to_string();
+        let drawn: String = self.call_tests("drawAll", (with,))?;
         let drawn: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&drawn).unwrap_or_default();
         let read = |(panel, tree)| Some((panel, serde_json::from_value(tree).ok()?));

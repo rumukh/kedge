@@ -18,9 +18,15 @@ use std::{
 
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{
+            CloseHandle, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT, WPARAM,
+        },
         Graphics::Gdi::ClientToScreen,
         System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
             Power::{
                 DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, POWERBROADCAST_SETTING,
                 PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
@@ -42,7 +48,8 @@ use windows_sys::{
             WindowsAndMessaging::{
                 DEVICE_NOTIFY_CALLBACK, EnumWindows, GA_ROOT, GetAncestor, GetClientRect,
                 GetForegroundWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
-                IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WindowFromPoint,
+                IsWindowVisible, PostMessageW, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+                WindowFromPoint,
             },
         },
     },
@@ -91,6 +98,11 @@ pub fn press(window: isize, key: u8) {
     }
 }
 
+/// A message that means nothing, except that something happens.
+pub fn nudge(window: isize) {
+    unsafe { PostMessageW(window as HWND, WM_APP, 0, 0) };
+}
+
 /// What a process has needed so far.
 pub struct Used {
     /// How long it had a core.
@@ -137,6 +149,30 @@ fn cycles_in_a_second() -> f64 {
 fn duration(time: FILETIME) -> Duration {
     let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     Duration::from_nanos(ticks * 100)
+}
+
+/// The processes that this one has started and that are still there, with the names of their programs.
+pub fn children(process: u32) -> Vec<(String, u32)> {
+    let mut entry = PROCESSENTRY32W {
+        dwSize: mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut children = Vec::new();
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        assert!(all != INVALID_HANDLE_VALUE);
+        let mut is_there = Process32FirstW(all, &mut entry);
+        while is_there != 0 {
+            if entry.th32ParentProcessID == process {
+                let end = entry.szExeFile.iter().position(|unit| *unit == 0);
+                let name = &entry.szExeFile[..end.unwrap_or(entry.szExeFile.len())];
+                children.push((String::from_utf16_lossy(name), entry.th32ProcessID));
+            }
+            is_there = Process32NextW(all, &mut entry);
+        }
+        CloseHandle(all);
+    }
+    children
 }
 
 /// What all cores together have done since the computer was started.

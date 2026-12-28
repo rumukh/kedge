@@ -27,6 +27,8 @@ const TINY: f32 = 1.5;
 pub struct Visible<K> {
     pub row: K,
     pub height: f32,
+    /// The space at its top. There's nothing in there that somebody has to see.
+    pub space: f32,
     /// The part of it that can be seen, from its top.
     pub part: Range<f32>,
 }
@@ -57,6 +59,7 @@ pub struct Guard<K> {
 #[derive(Clone, Debug, Default)]
 struct Seen {
     height: f32,
+    space: f32,
     /// They don't touch each other.
     parts: Vec<Range<f32>>,
 }
@@ -162,6 +165,7 @@ impl Seen {
             // Its lines are at other places now.
             *self = Self {
                 height: visible.height,
+                space: visible.space,
                 parts: Vec::new(),
             };
         }
@@ -177,7 +181,8 @@ impl Seen {
     }
 
     fn is_complete(&self) -> bool {
-        let is_all = |part: &Range<f32>| part.start <= TINY && part.end >= self.height - TINY;
+        let (start, end) = (self.space + TINY, self.height - TINY);
+        let is_all = |part: &Range<f32>| part.start <= start && part.end >= end;
         self.parts.iter().any(is_all)
     }
 }
@@ -225,6 +230,7 @@ mod tests {
         Visible {
             row,
             height: 50.0,
+            space: 0.0,
             part,
         }
     }
@@ -291,6 +297,14 @@ mod tests {
         assert_eq!(look(vec![row(2, 20.0..30.0)]), Ready::Unseen);
         assert_eq!(look(vec![row(2, 14.0..21.0)]), Ready::Unseen);
         assert_eq!(look(vec![row(2, 29.0..36.0)]), Ready::Now);
+        // There's nothing at its top.
+        let spaced = |start| Visible {
+            space: 8.0,
+            height: 60.0,
+            ..row(2, start..60.0)
+        };
+        assert_eq!(look(vec![spaced(12.0)]), Ready::Unseen);
+        assert_eq!(look(vec![spaced(7.0)]), Ready::Now);
         // In a narrower window, other lines are at these places.
         let higher = Visible {
             height: 80.0,

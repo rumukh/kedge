@@ -123,7 +123,7 @@ fn hints_say_what_to_do_instead() {
         ("missing-export", "`text(value, { style: \"heading\" })`"),
         (
             "state-of-the-context",
-            "called `sessionState` or `sharedState`",
+            "called `sessionState`, `projectState` or `sharedState`",
         ),
         (
             "prompt-in-a-tool",

@@ -341,6 +341,8 @@ impl Host {
                 vec![News::Opened(chat)]
             }
             Update::Changed(change) => self.change(&change.channel, &change.action),
+            // These belong to others, see `Hosts::take`.
+            Update::Extensions(_) | Update::Arrived(_) => Vec::new(),
             Update::Gone(channel) => self.forget(channel),
             Update::Unavailable { channel, problem } => {
                 let is_chat = self.chats.contains_key(&channel);

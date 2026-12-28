@@ -17,7 +17,6 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use crate::{
     StoreError,
     disk::{Safety, begin, open_database, set_aside},
-    file::parse_session_id,
 };
 
 // Later versions may only add columns with a default value and tables.
@@ -55,6 +54,7 @@ const SCHEMA: &str = "
     );
     CREATE TABLE states (
         name TEXT NOT NULL,
+        -- Whose it is: a session by its ID, or something else by the name that the caller has for it.
         -- Empty for the one that all sessions share.
         session TEXT NOT NULL,
         -- Which version has saved it.
@@ -149,8 +149,8 @@ pub struct NewVersion<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedState {
-    /// `None` for the one that all sessions share.
-    pub session: Option<SessionId>,
+    /// See [`Extensions::state`].
+    pub owner: String,
     /// Which version has saved it.
     pub version: u32,
     pub json: String,
@@ -167,8 +167,8 @@ pub struct Term {
 /// What somebody has made of a state.
 #[derive(Clone, Copy, Debug)]
 pub struct Change<'a> {
-    /// `None` for the state that all sessions share.
-    pub session: Option<SessionId>,
+    /// Whose state it is, see [`Extensions::state`].
+    pub owner: &'a str,
     /// As it was before, if there was one.
     pub before: Option<&'a str>,
     pub after: &'a str,
@@ -499,20 +499,18 @@ impl Extensions {
         })
     }
 
-    pub fn state(
-        &self,
-        name: &str,
-        session: Option<SessionId>,
-    ) -> Result<Option<SavedState>, StoreError> {
+    /// The owner is a session by its ID, or anything else that the caller has a name for. Without a
+    /// name, it's the state that all sessions share.
+    pub fn state(&self, name: &str, owner: &str) -> Result<Option<SavedState>, StoreError> {
         let db = self.db();
         let mut statement = db.prepare_cached(
             "SELECT session, version, json FROM states WHERE name = ?1 AND session = ?2",
         )?;
-        let state = statement.query_row(params![name, key(session)], saved_state);
+        let state = statement.query_row([name, owner], saved_state);
         Ok(state.optional()?)
     }
 
-    /// The shared state, and those of the sessions that have changed theirs last.
+    /// The state that all sessions share, and then those that have changed last.
     pub fn recent_states(&self, name: &str, most: u32) -> Result<Vec<SavedState>, StoreError> {
         let db = self.db();
         let mut statement = db.prepare_cached(
@@ -554,15 +552,14 @@ impl Extensions {
                 for change in changes {
                     let there: Option<String> = tx
                         .prepare_cached("SELECT json FROM states WHERE name = ?1 AND session = ?2")?
-                        .query_row(params![name, key(change.session)], |row| row.get(0))
+                        .query_row(params![name, change.owner], |row| row.get(0))
                         .optional()?;
                     if there.as_deref() != change.before {
                         return Ok(false);
                     }
                 }
             }
-            for Change { session, after, .. } in changes {
-                let session = key(*session);
+            for Change { owner, after, .. } in changes {
                 if undoable {
                     // Only the first change of a version counts.
                     tx.prepare_cached(
@@ -570,7 +567,7 @@ impl Extensions {
                          SELECT ?1, ?2, s.version, s.changed, s.json FROM (SELECT 1)
                          LEFT JOIN states s ON s.name = ?1 AND s.session = ?2",
                     )?
-                    .execute(params![name, session])?;
+                    .execute([name, owner])?;
                 }
                 tx.prepare_cached(
                     "INSERT INTO states (name, session, version, changed, json)
@@ -579,7 +576,7 @@ impl Extensions {
                      SET version = excluded.version, changed = excluded.changed,
                          json = excluded.json",
                 )?
-                .execute(params![name, session, version, millis(now), after])?;
+                .execute(params![name, owner, version, millis(now), after])?;
             }
             Ok(true)
         })
@@ -651,7 +648,7 @@ fn find(db: &Connection, name: &str) -> rusqlite::Result<Option<Installed>> {
 
 fn saved_state(row: &Row) -> rusqlite::Result<SavedState> {
     Ok(SavedState {
-        session: parse_session_id(&row.get::<_, String>(0)?),
+        owner: row.get(0)?,
         version: row.get(1)?,
         json: row.get(2)?,
     })
@@ -664,10 +661,6 @@ fn time(row: &Row, column: usize) -> rusqlite::Result<Timestamp> {
 
 fn millis(time: Timestamp) -> i64 {
     time.0.cast_signed()
-}
-
-fn key(session: Option<SessionId>) -> String {
-    session.map(|id| id.to_string()).unwrap_or_default()
 }
 
 /// From now on, nobody can go back to what the states were before.

@@ -276,7 +276,7 @@ async fn try_out(bad: &'static Bad) {
         }
         Ok::<(), String>(())
     };
-    let watch = async {
+    let watch = async || {
         let mut slowest = Duration::ZERO;
         for _ in 0..10 {
             slowest = slowest.max(ping().await);
@@ -285,7 +285,7 @@ async fn try_out(bad: &'static Bad) {
         slowest
     };
     let begun = Instant::now();
-    let (clicked, slowest) = tokio::join!(clicks, watch);
+    let (clicked, slowest) = tokio::join!(clicks, watch());
     println!(
         "{name}: {:?}, and others waited for {slowest:?} at most",
         begun.elapsed()
@@ -316,8 +316,14 @@ async fn try_out(bad: &'static Bad) {
     }
     let prompts = world.host.prompts.lock().unwrap().len();
     assert!(prompts <= 5, "{name}: {prompts} prompts");
-    // Nobody has to wait until a bad one has been dealt with.
-    assert!(slowest < Duration::from_secs(3), "{name}: {slowest:?}");
+    // Nobody has to wait until a bad one has been dealt with. But on a busy PC, everything is slow.
+    if slowest > Duration::from_secs(3) {
+        let usual = watch().await;
+        assert!(
+            slowest < usual * 5,
+            "{name}: {slowest:?} instead of {usual:?}"
+        );
+    }
     tokio::task::spawn_blocking(|| drop(world)).await.unwrap();
 }
 

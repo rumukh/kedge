@@ -6,12 +6,12 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use kedge_core::{id::SessionId, tool::Tool};
 use kedge_extension_messages::{Changed, Confirmation, Event, HookName, ListedStatus};
-use kedge_extensions::{Suggestion, Trouble};
+use kedge_extensions::{Cost, Suggestion, Trouble};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -104,10 +104,10 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
     let problem = session.err("todo.done", json!({ "id": 7 })).await;
     assert_eq!(problem, "There's no todo with the number 7.");
 
-    // Another session has its own list.
+    // It's still there in another session of the project.
     let other = world.session();
     other.show("todo.todos");
-    other.sees("todo.todos", "0 open").await;
+    other.sees("todo.todos", "[ ] Buy milk").await;
 
     let tick = Event::Change {
         id: "todos/1/done".into(),
@@ -259,6 +259,10 @@ export default extension({
         return sessionState.lines.join();
       },
     },
+    show: {
+      description: "Shows all lines.",
+      run: (_, { sessionState }) => sessionState.lines.join(),
+    },
     later: {
       description: "Adds one once there's a file called go.",
       async run(_, { session, sessionState }) {
@@ -277,7 +281,9 @@ export default extension({
     session.ok("log.add", add("a")).await;
     let later = session.call("log.later", json!({}));
     let swap = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        while session.ok("log.show", json!({})).await != "a,start" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         world.publish(source).await;
         assert_eq!(session.ok("log.add", add("b")).await, "a,start,b");
         session.file("go", "");
@@ -352,7 +358,7 @@ async fn whatever_is_done_between_two_versions_counts() {
         let users: Vec<_> = users.collect();
         for round in 0..100 {
             let version = Some(1 + round % 2);
-            let switched = world.extensions.go_to("counter", version).await;
+            let switched = world.extensions.go_to("counter", version, None).await;
             switched.unwrap();
             // Sometimes the next one comes while the last one is still starting.
             tokio::time::sleep(Duration::from_millis(u64::from(round * 37 % 90))).await;
@@ -606,11 +612,70 @@ async fn nobodys_work_gets_lost() {
     let changes = versions.iter().map(|it| (it.number, it.change.as_str()));
     let changes: Vec<_> = changes.collect();
     assert_eq!(changes, [(3, ""), (2, "says theirs"), (1, "")]);
-    assert_eq!(world.extensions.go_to("counter", None).await, Ok(2));
+    assert_eq!(world.extensions.go_to("counter", None, None).await, Ok(2));
     assert_eq!(mine.ok("counter.add", json!({})).await, "theirs: 1");
-    assert_eq!(world.extensions.go_to("counter", Some(3)).await, Ok(3));
+    assert_eq!(
+        world.extensions.go_to("counter", Some(3), None).await,
+        Ok(3)
+    );
     assert_eq!(mine.ok("counter.add", json!({})).await, "mine again: 2");
-    assert!(world.extensions.go_to("counter", Some(9)).await.is_err());
+    assert!(
+        world
+            .extensions
+            .go_to("counter", Some(9), None)
+            .await
+            .is_err()
+    );
+}
+
+/// While the user looks at something, an agent can change it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_decides_is_about_what_they_have_seen() {
+    let world = World::new();
+    let extensions = &world.extensions;
+    world.publish(&counter("v1")).await;
+    world.publish(&counter("v2")).await;
+    assert_eq!(extensions.go_to("counter", None, Some(2)).await, Ok(1));
+    world.publish(&counter("v3")).await;
+    let versions = extensions.versions("counter").await.unwrap();
+    let follows: Vec<_> = versions.iter().map(|it| (it.number, it.follows)).collect();
+    assert_eq!(follows, [(3, Some(1)), (2, Some(1)), (1, None)]);
+
+    let refused = extensions.go_to("counter", None, Some(2)).await;
+    let refused = refused.unwrap_err();
+    let expected = "By now, version 3 of counter counts, and not version 2.";
+    assert!(refused.starts_with(expected), "{refused}");
+    assert_eq!(extensions.list()[0].version, 3);
+    assert_eq!(extensions.go_to("counter", None, Some(3)).await, Ok(1));
+
+    let vault = |server: &str| {
+        r#"
+import { extension } from "kedge";
+export default extension({
+  name: "vault",
+  description: "Has a secret.",
+  needs: {
+    network: { "SERVER": "Asks" },
+    secrets: { KEY: { server: "SERVER", why: "Asks" } },
+  },
+  tools: { a: { description: "A.", run: () => "a" } },
+});
+"#
+        .replace("SERVER", server)
+    };
+    world.publish(&vault("one.example")).await;
+    world.publish(&vault("two.example")).await;
+    let set = async |server| {
+        let value = Some("open sesame".to_owned());
+        extensions
+            .set_secret("vault", "KEY", Some(server), value)
+            .await
+    };
+    let refused = set("one.example").await.unwrap_err();
+    assert!(refused.contains("for two.example by now"), "{refused}");
+    assert_eq!(extensions.list()[1].missing_secrets, ["KEY"]);
+    set("two.example").await.unwrap();
+    assert!(extensions.list()[1].missing_secrets.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -822,7 +887,7 @@ export default extension({
     assert_eq!(checked.title, "Add the extension net: first");
     let reason = checked.needs_approval.unwrap();
     for expected in [
-        "reach `api.example.com`. Its author says: \"Gets the weather\"",
+        "reach `api.example.com`: \"Gets the weather\"",
         "could send every file in the folders of your sessions to `api.example.com`",
     ] {
         assert!(reason.contains(expected), "{expected}\n---\n{reason}");
@@ -880,6 +945,81 @@ export default extension({
     assert_eq!(session.ok("net.a", json!({})).await, "two");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn what_agents_have_cost_is_for_those_who_may_see_it() {
+    let world = World::new();
+    let session = world.session();
+    let source = |needs: &str| {
+        let source = r#"
+import { assertEqual, costs, extension } from "kedge";
+export default extension({
+  name: "costs",
+  description: "Adds up the costs.",
+  needs: { NEEDS },
+  tools: {
+    sum: {
+      description: "Adds them up.",
+      parameters: { days: { type: "number", description: "How many" } },
+      async run({ days }) {
+        const all = await costs({ days });
+        return all.map(({ model, credits, project }) => `${model} ${credits} ${project}`).join(", ");
+      },
+    },
+  },
+  tests: {
+    async "adds up"({ call, fake }) {
+      const cost = { model: "m", credits: 2, project: "/shop", session: "s" };
+      const day = 86_400_000;
+      fake.costs = [{ ...cost, time: Date.now() - 2 * day }, { ...cost, time: Date.now(), model: "n" }];
+      assertEqual(await call("sum", { days: 1 }), "n 2 /shop");
+      assertEqual(await call("sum", { days: 3 }), "n 2 /shop, m 2 /shop");
+    },
+  },
+});
+"#;
+        source.replace("NEEDS", needs)
+    };
+    let publish = json!({ "path": "costs.ts" });
+    session.file("costs.ts", &source(""));
+    let problem = session.err("kedge.publish", publish.clone()).await;
+    let expected =
+        "`costs` is a privilege. Add `costs` to `needs`, with a reason that the user reads.";
+    assert!(problem.contains(expected), "{problem}");
+
+    let wants_them = source(r#"costs: "Draws them""#);
+    session.file("costs.ts", &wants_them);
+    let checked = session.check("kedge.publish", publish).unwrap();
+    let reason = checked.needs_approval.unwrap();
+    let expected = "see when your agents have worked, in which projects, and what that has cost: \
+                    \"Draws them\"";
+    assert!(reason.contains(expected), "{reason}");
+
+    world.publish(&wants_them).await;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap().as_millis() as u64;
+    let cost = |days: u64, credits: f64| Cost {
+        time: now - days * 24 * 60 * 60 * 1_000,
+        model: "large".into(),
+        credits,
+        project: "C:/shop".into(),
+        session: "1".into(),
+    };
+    *world.host.costs.lock().unwrap() = vec![cost(1, 0.25), cost(5, 3.0), cost(300, 7.0)];
+    let mut sums = Vec::new();
+    for days in [7, 366] {
+        sums.push(session.ok("costs.sum", json!({ "days": days })).await);
+    }
+    let week = "large 0.25 C:/shop, large 3 C:/shop";
+    assert_eq!(sums, [week, &format!("{week}, large 7 C:/shop")]);
+    for days in [0, -1, 367] {
+        let problem = session.err("costs.sum", json!({ "days": days })).await;
+        assert!(
+            problem.contains("`days` can be anything up to 366"),
+            "{problem}"
+        );
+    }
+}
+
 /// An agent that somebody has misled must not get at the user's secrets by changing an extension that
 /// may use them.
 #[tokio::test(flavor = "multi_thread")]
@@ -923,7 +1063,7 @@ export default extension({
 
     let (first, question) = publish(&secret, "one").await;
     let first = first.unwrap();
-    let again = "Because it uses a secret, you're asked again for each new version.";
+    let again = "You're asked again for each new version.";
     assert!(first.contains(again), "{first}");
     assert!(!first.contains("What's different"), "{first}");
     assert_eq!(question["diff"], json!(null));
@@ -931,10 +1071,10 @@ export default extension({
     let (second, question) = publish(&secret, "two").await;
     let second = second.unwrap();
     for expected in [
-        "- go on using the secret `KEY` for `api.example.com`. Its author says: \"Asks\"",
-        "What's different from the version before:\n- Adds 1 line to its code and removes 1.",
+        "- go on using the secret `KEY` for `api.example.com`: \"Asks\"",
+        "What's different from the version before:\n- Adds 1 line to its code and removes 1\n",
         again,
-        "This is version 2 (",
+        "Version 2 (",
     ] {
         assert!(second.contains(expected), "{expected}\n---\n{second}");
     }
@@ -944,13 +1084,13 @@ export default extension({
 
     // The user has already seen both of these.
     assert_eq!(publish(&secret, "two").await.0, None);
-    assert_eq!(extensions.go_to("guarded", Some(1)).await, Ok(1));
+    assert_eq!(extensions.go_to("guarded", Some(1), None).await, Ok(1));
     assert_eq!(session.ok("guarded.a", json!({})).await, "one");
 
     // What sees everything the user writes is no different.
     let sees = publish(&conversation, "three").await.0.unwrap();
     assert!(
-        sees.contains("- see what you write and what your agents do."),
+        sees.contains("- see what you write and what your agents do: "),
         "{sees}"
     );
     assert!(
@@ -973,10 +1113,7 @@ export default extension({
         "{back}"
     );
     let newest = extensions.list()[0].newest;
-    assert!(
-        back.contains(&format!("This is version {newest} (")),
-        "{back}"
-    );
+    assert!(back.contains(&format!("\nVersion {newest} (")), "{back}");
     assert!(newest > 7, "{newest}");
     extensions.remove("guarded").await.unwrap();
     let back = publish(network, "eight").await.0.unwrap();
@@ -1392,24 +1529,120 @@ export default extension({
     session.sees("more.main", "0 items").await;
 
     let place = &session.place;
-    let drawn = extensions.render("csv", "a,b\nc,d", place).await.unwrap();
+    let drawn = extensions.render("CSV", "a,b\nc,d", place).await.unwrap();
     assert!(drawn.get().contains("\"total\":2"), "{drawn}");
     assert!(extensions.render("csv", "", place).await.is_none());
     assert!(extensions.render("rust", "fn", place).await.is_none());
 
-    let show = json!({ "extension": "more", "theme": "night" });
+    let show = json!({ "extension": "more", "panel": "main", "theme": "night" });
     session.ok("kedge.show", show).await;
+    let panel = Suggestion::Panel {
+        extension: "more".into(),
+        panel: "main".into(),
+    };
     let theme = Suggestion::Theme {
         extension: "more".into(),
         theme: "night".into(),
     };
-    assert_eq!(*world.host.suggestions.lock().unwrap(), [theme]);
-    let show = json!({ "extension": "more", "panel": "no" });
+    assert_eq!(*world.host.suggestions.lock().unwrap(), [panel, theme]);
+    let show = json!({ "extension": "more", "panel": "no", "theme": "night" });
     let problem = session.err("kedge.show", show).await;
     assert!(
         problem.contains("Its panels: main. Its themes: night."),
         "{problem}"
     );
+}
+
+/// Or it would tell the user about a key that does something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_hears_if_a_key_has_no_effect() {
+    let world = World::new();
+    let session = world.session();
+    let source = |name: &str| {
+        let source = r#"
+import { extension, text } from "kedge";
+export default extension({
+  name: "NAME",
+  description: "Keys.",
+  sharedState: {},
+  commands: {
+    go: { title: "Go", key: "ctrl-shift-g", run() {} },
+    start: { title: "Start", key: "ctrl-n", run() {} },
+  },
+  panels: { main: { title: "Main", key: "shift-ctrl-g", view: () => text("Here") } },
+});
+"#;
+        source.replace("NAME", name)
+    };
+    let publish = async |name: &str| {
+        session.file(&format!("{name}.ts"), &source(name));
+        let path = json!({ "path": format!("{name}.ts") });
+        session.ok("kedge.publish", path).await
+    };
+    let first = publish("first").await;
+    for expected in [
+        "`ctrl-n` does something else in Kedge's window, so the command `start` doesn't get it.",
+        "Only one of these gets the key `shift-ctrl-g`: the command `go` or the panel `main`.",
+        "The user can run the command /first.go (Go), also with `ctrl-shift-g`.",
+        "The user can open the panel main, also with `shift-ctrl-g`.",
+        "F9 shows or hides the panels",
+    ] {
+        assert!(first.contains(expected), "{expected}\n---\n{first}");
+    }
+    let second = publish("second").await;
+    let expected = "gets the key `ctrl-shift-g`: the extension first or the command `go`.";
+    assert!(second.contains(expected), "{second}");
+}
+
+/// The agent can repair that. But the tool has done its work, so the call hasn't failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_hears_if_the_user_cant_see_a_result() {
+    let world = World::new();
+    let session = world.session();
+    let source = r#"
+import { column, extension, image, text } from "kedge";
+export default extension({
+  name: "charts",
+  description: "Shows what things have cost.",
+  tools: {
+    show: {
+      description: "Shows some lines and a picture.",
+      parameters: { lines: { type: "integer" }, bytes: { type: "integer" } },
+      run({ lines, bytes }) {
+        const all = Array.from({ length: lines }, (_, line) => text(`Line ${line}`));
+        const picture = { data: "A".repeat(bytes), type: "image/png", label: "A" } as const;
+        return { text: "Here it is.", view: column([...all, image(picture)]) };
+      },
+    },
+  },
+});
+"#;
+    world.publish(source).await;
+    let show = async |lines: usize, bytes: usize| {
+        let arguments = json!({ "lines": lines, "bytes": bytes });
+        let outcome = session.outcome("charts.show", arguments).await.unwrap();
+        assert!(!outcome.is_error);
+        (text(&outcome), outcome.details)
+    };
+    let (text_, details) = show(3, 100_000).await;
+    assert_eq!(text_, "Here it is.");
+    assert_eq!(
+        (&details["extension"], &details["tool"]),
+        (&json!("charts"), &json!("show"))
+    );
+    assert_eq!(details["view"]["children"].as_array().unwrap().len(), 4);
+    for (lines, bytes, expected) in [
+        (2_000, 4, "This is too much to draw. Use `list` or `table`"),
+        (3, 5_100_000, "It has 5.1 MB, and 5 MB are the most."),
+    ] {
+        let (text_, details) = show(lines, bytes).await;
+        let start = "Here it is.\n\nThe user can't see the `view` of this. ";
+        let problem = text_
+            .strip_prefix(start)
+            .unwrap_or_else(|| panic!("{text_}"));
+        assert!(problem.starts_with(expected), "{problem}");
+        assert!(details["view"].is_null());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1608,13 +1841,23 @@ export default extension({
 "#;
     world.publish(beat).await;
     session.show("beat.main");
-    let count = || fs::read_dir(session.place.folder.join("beats")).map_or(0, Iterator::count);
+    // While a file is written, it has another name.
+    let is_done = |entry: &fs::DirEntry| {
+        let name = entry.file_name();
+        name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
+    };
+    let count = || {
+        let files = fs::read_dir(session.place.folder.join("beats"));
+        files.map_or(0, |files| files.flatten().filter(is_done).count())
+    };
     while count() < 2 {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     world.extensions.remove("beat").await.unwrap();
-    let before = count();
     session.sees("beat.main", "no extension called beat").await;
+    // The last one can still be on its way to the disk.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = count();
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert_eq!(count(), before);
 }
@@ -1665,6 +1908,100 @@ export default extension({
     world.publish(&source("two")).await;
     session.show("shared.main");
     session.sees("shared.main", "two: 1").await;
+}
+
+/// Whatever a user would miss in the next session.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_sessions_of_a_project_have_its_state_together() {
+    let world = World::new();
+    let source = r#"
+import { extension, text } from "kedge";
+export default extension({
+  name: "notes",
+  description: "Notes for a project.",
+  sessionState: { seen: 0 },
+  projectState: { notes: [] as string[] },
+  tools: {
+    add: {
+      description: "Adds one.",
+      parameters: { note: { type: "string" } },
+      run({ note }, { projectState, sessionState }) {
+        projectState.notes.push(note);
+        return `${++sessionState.seen}`;
+      },
+    },
+  },
+  panels: {
+    main: {
+      title: "Notes",
+      view: ({ projectState, sessionState }) =>
+        text(`VERSION ${sessionState.seen}: ${projectState.notes.join()}`),
+    },
+  },
+});
+"#;
+    let version = |version: &str| source.replace("VERSION", version);
+    world.publish(&version("one")).await;
+    let add = |note: &str| json!({ "note": note });
+
+    let [first, second, tree, mut other] = [(); 4].map(|()| world.session());
+    // This one works in another worktree of the same repository.
+    let mut tree = tree;
+    let project = first.place.folder.clone();
+    tree.place.folder = world.folder("tree");
+    other.place.folder = world.folder("other");
+    let projects = || world.host.projects.lock().unwrap();
+    projects().insert(tree.place.session, project.clone());
+
+    for session in [&first, &second, &tree, &other] {
+        session.show("notes.main");
+        session.sees("notes.main", "one 0: ").await;
+    }
+    assert_eq!(first.ok("notes.add", add("a")).await, "1");
+    assert_eq!(tree.ok("notes.add", add("b")).await, "1");
+    for (session, expected) in [
+        (&first, "one 1: a,b"),
+        (&second, "one 0: a,b"),
+        (&tree, "one 1: a,b"),
+    ] {
+        session.sees("notes.main", expected).await;
+    }
+    assert_eq!(other.look("notes.main"), "one 0: \n");
+
+    // A version that can't draw what's there doesn't go live, although nobody has a panel open.
+    let world = world.restart().await;
+    let bad = version("bad").replace(
+        "projectState.notes.join()",
+        "projectState.notes.map((it) => (it as any).text.length)",
+    );
+    let unfit = world
+        .extensions
+        .prepare(&bad, "notes.ts")
+        .await
+        .unwrap_err();
+    let problems = unfit.problems.join("\n");
+    assert!(
+        problems.contains("with the state that's there now failed"),
+        "{problems}"
+    );
+
+    // What a broken version has changed is undone, and the sessions can go.
+    let hangs = version("two").replace(
+        "return `${",
+        "if (note === \"hang\") while (true) {} return `${",
+    );
+    world.publish(&hangs).await;
+    let session = world.session();
+    session.ok("notes.add", add("c")).await;
+    let problem = session.err("notes.add", add("hang")).await;
+    assert!(
+        problem.contains("Kedge went back to version 1"),
+        "{problem}"
+    );
+    world.extensions.forget_session(session.place.session);
+    let next = world.session();
+    next.show("notes.main");
+    next.sees("notes.main", "one 0: a,b").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

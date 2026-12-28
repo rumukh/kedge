@@ -6,11 +6,14 @@ use serde_json::json;
 use super::*;
 use crate::{
     call::{Detail, Known},
+    drawings::{Painter, Painters},
     markdown::Kind,
     random::{Random, Talk},
     sample::{Chat, question},
     spot::{Spot, spots},
 };
+
+mod drawings;
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
 fn show(document: &Document) -> Vec<String> {
@@ -34,6 +37,14 @@ fn show_content(content: &Content) -> String {
     let text = content.text().map_or("", |text| text.text());
     match content {
         Content::Older(older) => format!("older {older:?}"),
+        Content::View(view) => format!("view {}", view.copy(&(0..view.length()))),
+        Content::Drawn(drawn) => {
+            let code = match drawn.shows_code {
+                Some(true) => " (as code)",
+                Some(false) | None => "",
+            };
+            format!("from {}{code}", drawn.extension)
+        }
         Content::Prompt(prompt) => {
             let mut shown = format!("> {text}");
             for more in prompt
@@ -140,14 +151,33 @@ fn show_content(content: &Content) -> String {
 /// Follows a chat, and checks after each step that everything is right.
 struct Follower {
     document: Document,
+    painters: Option<Painters>,
     /// What somebody has who only applies the changes.
     copy: Vec<Row>,
 }
 
+/// This extension draws code in `csv`.
+fn drawn_by(extension: &str, version: u32) -> Option<Painters> {
+    let extension = extension.to_owned();
+    let painter = Painter { extension, version };
+    Some(Painters::from([("csv".to_owned(), painter)]))
+}
+
+fn painters(version: u32) -> Option<Painters> {
+    drawn_by("charts", version)
+}
+
 impl Follower {
+    fn set_painters(&mut self, painters: Option<Painters>) {
+        self.painters.clone_from(&painters);
+        let changes = self.document.set_painters(painters);
+        self.apply(changes);
+    }
+
     fn new() -> Self {
         Self {
             document: Document::default(),
+            painters: Some(Painters::new()),
             copy: Vec::new(),
         }
     }
@@ -183,10 +213,12 @@ impl Follower {
     /// The same, if the user hasn't opened anything.
     fn check(&mut self, chat: &Chat) {
         self.update(chat);
-        let new = Document::new(&chat.state);
+        let mut new = Document::new(&chat.state);
+        new.set_painters(self.painters.clone());
         assert_eq!(show(&self.document), show(&new));
         for (row, new) in self.document.rows().iter().zip(new.rows()) {
             assert_eq!(row.content, new.content);
+            assert_eq!((&row.subject, row.is_wanted), (&new.subject, new.is_wanted));
         }
     }
 }
@@ -649,11 +681,14 @@ fn an_extension_says_what_it_wants() {
     follower.check(&chat);
     let asked = show(&follower.document);
     let title = format!("#? The agent wants to add the extension checks: {others}");
-    let values = ",detail tool: kedge.publish\nfile: checks.ts\nchange: a panel for the checks";
     let expected = [
         "=> Go",
         &title,
-        ",detail Its author says: “Shows the state of the GitHub checks for the current commit.”",
+        ",detail It could send every file in the folders of your sessions to api.github.com.",
+        ",detail It could use git for anything that you can do, such as sending your files to other \
+         computers.",
+        ",detail You're asked again for each new version.",
+        ":detail Its author says: “Shows the state of the GitHub checks for the current commit.”",
         ",detail It wants to",
         ",detail reach api.github.com",
         ".detail “Reads the state of the checks”",
@@ -661,20 +696,14 @@ fn an_extension_says_what_it_wants() {
         ".detail “GitHub only shows the checks with it”",
         ",detail run git",
         ".detail “Finds out which repository and commit you work on”",
-        ":detail So it could send every file in the folders of your sessions to api.github.com.",
-        ",detail What git can do with your files and the internet, the extension can do, too: it \
-         runs with all your rights.",
-        ",detail Because it uses a secret, you're asked again for each new version.",
-        ",detail This is version 1 (3f9c2a41).",
-        values,
         ":choice",
         ":working asks",
     ];
     assert_eq!(asked, expected);
     assert!(
-        follower.document.rows()[1..16]
+        follower.document.rows()[1..14]
             .iter()
-            .all(|row| row.is_asked)
+            .all(|row| row.frame == Frame::Question)
     );
 
     // Everybody can still see later what was decided.
@@ -687,9 +716,9 @@ fn an_extension_says_what_it_wants() {
     let decided = show(&follower.document);
     let title = "#v Done: Add the extension checks: a panel for the checks 200 ms";
     assert_eq!(decided[1], title);
-    assert_eq!(decided[3], ",  detail You've allowed it to");
-    for (index, row) in expected.iter().enumerate().take(15).skip(4) {
-        assert_eq!(decided[index].replace("  detail", "detail"), *row);
+    for (index, row) in expected.iter().enumerate().take(13).skip(2) {
+        let row = row.replace("It wants to", "You've allowed it to");
+        assert_eq!(decided[index].replace("  detail", "detail"), row);
     }
 }
 
@@ -1020,6 +1049,7 @@ fn following_a_chat_is_the_same_as_reading_it() {
     for _ in 0..60 {
         let mut chat = Chat::default();
         let mut follower = Follower::new();
+        follower.set_painters([Some(Painters::new()), painters(1), None][random.below(3)].clone());
         let mut talk = Talk::default();
         for _ in 0..80 {
             for _ in 0..1 + random.below(4) {

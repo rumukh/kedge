@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Window,
+    App, AppContext as _, ClipboardItem, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -13,6 +13,7 @@ use gpui_kit::{
     div,
 };
 use kedge_link::{client::NOT_WELCOME, extension::SignIn};
+use kedge_panels::Extensions;
 
 use super::{commands, files::open_address, icon::Icon, look::Look as _};
 use crate::{
@@ -41,6 +42,11 @@ pub enum Notice {
     Preparing(String),
     /// It's about this computer and not about a host. What the user writes could get lost.
     NotSaved(String),
+    /// The window shows nothing of extensions. The user wants that, or the app has crashed.
+    Safe {
+        extensions: Entity<Extensions>,
+        has_crashed: bool,
+    },
 }
 
 impl Notice {
@@ -131,6 +137,19 @@ impl Notice {
             (Self::Preparing(what), Some(place)) => {
                 (format!("{place} is almost ready"), what.clone())
             }
+            (
+                Self::Safe {
+                    has_crashed: false, ..
+                },
+                _,
+            ) => (
+                "Safe mode is on".into(),
+                "This window shows nothing of extensions.".into(),
+            ),
+            (Self::Safe { .. }, _) => (
+                "This window shows nothing of extensions".into(),
+                "Kedge has ended several times without a reason, and one of them may be it.".into(),
+            ),
             (Self::NotSaved(problem), _) => (
                 "Kedge can't save what you write".into(),
                 format!(
@@ -150,7 +169,12 @@ impl Notice {
             Self::SignedOut(_) | Self::EnterCode { .. } | Self::NoKeyring | Self::NotPaired => {
                 cx.theme().warning
             }
-            Self::Connecting { .. } | Self::Preparing(_) => cx.theme().muted_foreground,
+            Self::Connecting { .. }
+            | Self::Preparing(_)
+            | Self::Safe {
+                has_crashed: false, ..
+            } => cx.theme().muted_foreground,
+            Self::Safe { .. } => cx.theme().warning,
         }
     }
 
@@ -163,6 +187,7 @@ impl Notice {
             Self::NoHost(_) if host.device.is_some() => Icon::Device,
             Self::NotPaired => Icon::Device,
             Self::NoHost(_) | Self::NotSaved(_) => Icon::Warning,
+            Self::Safe { .. } => Icon::Shield,
             _ => Icon::Person,
         };
         let code = match self {
@@ -281,6 +306,16 @@ impl Notice {
                     .outline()
                     .on_click(sign_in(Some(true))),
             ],
+            Self::Safe { extensions, .. } => {
+                let extensions = extensions.clone();
+                vec![
+                    button("show-extensions", "Show them again")
+                        .outline()
+                        .on_click(move |_, _, cx| {
+                            extensions.update(cx, |extensions, cx| extensions.set_safe(false, cx));
+                        }),
+                ]
+            }
             // Everything else gets better by itself.
             Self::Connecting { .. }
             | Self::NoHost(_)

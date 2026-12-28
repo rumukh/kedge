@@ -10,6 +10,7 @@ mod guide;
 mod input;
 mod manager;
 mod news;
+mod owner;
 mod positions;
 mod process;
 mod publish;
@@ -18,7 +19,7 @@ mod secrets;
 mod tool;
 mod wishes;
 
-pub use manager::{Extensions, Host, Manner, PanelKey, Parts, Place, Programs, Suggestion};
+pub use manager::{Cost, Extensions, Host, Manner, PanelKey, Parts, Place, Programs, Suggestion};
 pub use news::News;
 pub use publish::{Prepared, Published, Unfit};
 pub use runner::{Rows, Trouble};

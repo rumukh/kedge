@@ -119,11 +119,14 @@ fn privileges(needs: &Needs) -> Vec<String> {
     });
     let conversation = needs.conversation.iter();
     let conversation = conversation.map(|_| "see what the user and the agents write".to_owned());
+    let costs = needs.costs.iter();
+    let costs = costs.map(|_| "see what agents have cost".to_owned());
     network
         .chain(secrets)
         .chain(programs)
         .chain(folders)
         .chain(conversation)
+        .chain(costs)
         .collect()
 }
 

@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
     time::Duration,
 };
@@ -20,16 +20,21 @@ use kedge_core::{
     agent::{DoneCall, Matter, Moment, NoteReason, Work},
     id::SessionId,
     message::{Author as By, Part, UserMessage},
+    time::Timestamp,
     tool::{CallCheck, Workplace},
 };
 use kedge_extensions::{
-    Extensions as All, News, PanelKey, Place, Programs, Published, Suggestion, Trouble, called_tool,
+    Cost, Extensions as All, News, PanelKey, Place, Programs, Published, Suggestion, Trouble,
+    called_tool,
 };
-use kedge_link::extensions::{
-    self as link, AboutExtension, Author, ChangeExtension, ChangedTo, CommandDone, ExtensionChange,
-    ExtensionLog, ExtensionSource, ExtensionVersions, ExtensionsState, HookName, Panel, PanelEvent,
-    PanelState, PublishExtension, PublishResult, Render, Rendered, RunCommand, SetSecret, ShowRows,
-    Suggested, panel_changed,
+use kedge_link::{
+    extensions::{
+        self as link, AboutExtension, Author, ChangeExtension, ChangedTo, CommandDone,
+        ExtensionChange, ExtensionLog, ExtensionSource, ExtensionVersions, ExtensionsState,
+        HookName, Panel, PanelEvent, PanelState, PublishExtension, PublishResult, Render, Rendered,
+        RunCommand, SetSecret, ShowRows, Suggested, panel_changed,
+    },
+    files,
 };
 use kedge_store::{Store, StoreError};
 use kedge_tools::Access;
@@ -40,12 +45,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    costs::Costs,
     host::Host,
     hub::{ConnectionId, Hub, Place as Seat, Reply},
     names::{self, Channel},
     prompts,
     rpc::{self, Fault},
-    session::{Answer, Job, Subscriber},
+    session::{Answer, Job, Subscriber, summary},
     shared::Shown,
 };
 
@@ -90,6 +96,7 @@ impl Extensions {
             hub,
             host: OnceLock::new(),
             names: Mutex::default(),
+            costs: Costs::default(),
         });
         let all = All::new(kedge_extensions::Parts {
             store,
@@ -150,6 +157,7 @@ struct Outlet {
     host: OnceLock<Weak<Host>>,
     /// The names of sessions with panels that somebody has seen. Their channels have these names.
     names: Mutex<HashMap<SessionId, String>>,
+    costs: Costs,
 }
 
 impl Outlet {
@@ -223,6 +231,19 @@ impl kedge_extensions::Host for Outlet {
     fn title(&self, session: SessionId) -> Option<String> {
         let summary = self.host()?.sessions.summary(session)?;
         Some(summary.title).filter(|title| !title.is_empty())
+    }
+
+    fn project(&self, session: SessionId) -> Option<PathBuf> {
+        let host = self.host()?;
+        let open = host.sessions.summary(session);
+        let summary = open.or_else(|| summary::of_closed(&host.store, session));
+        files::path(&summary?.project?.uri)
+    }
+
+    fn costs(&self, since: Timestamp) -> Result<Vec<Cost>, String> {
+        let host = self.host().ok_or("The host is about to end.")?;
+        let costs = self.costs.since(&host.store, since);
+        costs.map_err(|error| format!("Kedge can't find out what agents have cost: {error}"))
     }
 }
 
@@ -514,7 +535,9 @@ pub fn pass_on(
             let params: SetSecret = rpc::params(params)?;
             answer_once(host, reply, params.id, || {
                 let set = async move {
-                    let set = all.set_secret(&params.extension, &params.secret, params.value);
+                    let (name, secret) = (&params.extension, &params.secret);
+                    let server = params.server.as_deref();
+                    let set = all.set_secret(name, secret, server, params.value);
                     set.await.map_err(Fault::invalid)
                 };
                 set.boxed()
@@ -631,8 +654,11 @@ async fn publish(all: &All, params: PublishExtension) -> Result<PublishResult, F
 async fn change(all: &All, params: ChangeExtension) -> Result<ChangedTo, Fault> {
     let name = &params.extension;
     let done = match params.change {
-        ExtensionChange::Undo => all.go_to(name, None).await.map(drop),
-        ExtensionChange::Version(version) => all.go_to(name, Some(version)).await.map(drop),
+        ExtensionChange::Undo => all.go_to(name, None, params.seen).await.map(drop),
+        ExtensionChange::Version(version) => {
+            let done = all.go_to(name, Some(version), params.seen).await;
+            done.map(drop)
+        }
         ExtensionChange::TurnOff => all.turn_off(name).await,
         ExtensionChange::TurnOn => all.turn_on(name).await,
         ExtensionChange::Remove => all.remove(name).await,
