@@ -30,6 +30,7 @@ use crate::{
     link::{IMPORTING, Link, Result, Talk},
     once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer},
     screen::{self, Above, Console},
+    terminal,
     transcript::{self, Progress, Screen, question, show_turn},
     work::{self, End, Prompt},
 };
@@ -884,6 +885,7 @@ fn read_line(
             true => editor.readline(ask),
             false => editor.readline(&" ".repeat(ask.chars().count())),
         };
+        terminal::keep_on();
         if let Some(above) = editor.helper() {
             above.end_line();
         }

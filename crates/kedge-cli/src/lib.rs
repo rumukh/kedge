@@ -12,6 +12,7 @@ mod once;
 mod screen;
 mod service;
 mod talk;
+mod terminal;
 mod transcript;
 mod work;
 
@@ -29,6 +30,7 @@ use self::{
 const LONGEST_SAVE: Duration = Duration::from_secs(2);
 
 pub fn main() -> ExitCode {
+    let _terminal = terminal::AsBefore;
     let arguments = Arguments::read();
     if let Some(device) = &arguments.on {
         link::work_on(device);
@@ -77,6 +79,10 @@ async fn run(arguments: Arguments) -> Result<u8> {
         return service::run(change, arguments.json)
             .await
             .map(|()| once::DONE);
+    }
+    let is_talk = matches!(arguments.command, None | Some(Command::Open { .. }));
+    if is_talk && talk::has_terminal() {
+        terminal::keep_keys();
     }
     match or_ctrl_c(start(arguments)).await? {
         None => Ok(once::INTERRUPTED),

@@ -4164,6 +4164,7 @@ dependencies = [
  "clap",
  "jiff 0.2.46",
  "kedge-link",
+ "rustix",
  "rustyline",
  "serde",
  "serde_json",

@@ -434,6 +434,40 @@ fn enter_never_stops_what_the_agent_says() {
     assert_eq!(terminal.wait_for_end(), 0);
 }
 
+/// While Kedge does something else, nobody edits a line. Then a terminal on Unix would drop what's
+/// too long for a line, on macOS that's after 1,024 characters and on Linux after 4,096.
+#[test]
+fn whatever_is_typed_while_kedge_is_busy_comes_next() {
+    let rig = Rig::new();
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    rig.hold("a");
+    let work = prompt("Work", &[call("run", json!({ "id": "a" }))]).replace('\n', "\\\r");
+    terminal.press(&format!("{work}\r"));
+    terminal.ends_with(&["- Run a", ">"]);
+    terminal.press("/wait\r");
+    terminal.ends_with(&["> /wait"]);
+    let mut expected = vec!["Nobody types that fast. ".repeat(400) + "The end."];
+    terminal.press(&format!("{}\r", expected[0]));
+    // On Windows, the clipboard has its own way.
+    if cfg!(unix) {
+        let marks_pastes = || terminal.screen.lock().unwrap().screen().bracketed_paste();
+        terminal.until("marks around pasted text", marks_pastes);
+        terminal.press("\x1b[200~A paste\rwith two lines\x1b[201~\r");
+        expected.push("A paste".into());
+    }
+    thread::sleep(Duration::from_millis(300));
+    rig.release("a");
+    let prompts = || {
+        let titles = rig.requests().into_iter().map(|it| it.title);
+        titles.filter(|title| title != "Work").collect::<Vec<_>>()
+    };
+    terminal.until("all prompts", || prompts().len() >= expected.len());
+    assert_eq!(prompts(), expected);
+    terminal.press("/quit\r");
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
 /// The end of a large session is there at once, and nothing on the screen comes again with the rest.
 #[test]
 fn a_session_of_copilot_is_shown_before_all_of_it_is_there() {
