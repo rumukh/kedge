@@ -560,15 +560,11 @@ async fn manage(app: &mut Driver) {
     app.click_label("counter");
     app.wait(Duration::from_millis(300)).await;
     app.picture("2-one");
-    app.click_label("Changes");
-    app.wait(Duration::from_millis(600)).await;
-    app.picture("3-changes");
-    app.click_label("Changes");
 
     // With all of them, and switching one off and on.
     app.click("all-extensions");
     app.wait(Duration::from_millis(100)).await;
-    app.picture("4-all");
+    app.picture("3-all");
     app.click_label("Switch counter on or off");
     until_panel(app, None).await;
     app.wait(Duration::from_millis(300)).await;
@@ -577,9 +573,14 @@ async fn manage(app: &mut Driver) {
     app.wait(Duration::from_millis(300)).await;
     app.click_label("Safe mode");
     until_panel(app, None).await;
-    app.picture("5-safe");
+    app.picture("4-safe");
     app.click_label("Safe mode");
     until_panel(app, Some("1 so far")).await;
+    app.click_label("counter");
+    app.until_there("changes-2").await;
+    app.click("changes-2");
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("5-changes");
     app.press("escape");
     app.until_dialog(false).await;
 

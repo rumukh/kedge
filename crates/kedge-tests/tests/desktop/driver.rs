@@ -165,9 +165,11 @@ fn play_with(
     let place = Place::from_env().unwrap();
     program::start_log(&place.logs());
     let log = place.logs().join("desktop.log");
+    let log = move || std::fs::read_to_string(&log).unwrap_or_default();
+    let all_of_it = log.clone();
     panic::set_hook(Box::new(move |problem| {
         eprintln!("{problem}\n----- the end of the app's log -----");
-        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let log = log();
         let lines: Vec<&str> = log.lines().collect();
         for line in &lines[lines.len().saturating_sub(30)..] {
             eprintln!("{line}");
@@ -192,7 +194,12 @@ fn play_with(
                 patience: PATIENCE,
             };
             driver.window(activate);
+
             part(&mut driver).await;
+            // There's nothing where an icon should be, and nobody else would notice.
+            let log = all_of_it();
+            let blank = log.lines().find(|line| line.contains("renders blank"));
+            assert_eq!(blank, None);
             driver.press("ctrl-q");
         })
         .detach();
@@ -393,6 +400,7 @@ impl Driver {
 
     /// Holds them down for so long that Windows repeats them five times.
     pub fn hold(&mut self, keys: &str) {
+        let keys = &on_this_system(keys);
         self.window(|window, cx| {
             window.key_down(keys, false, cx);
             for _ in 0..5 {

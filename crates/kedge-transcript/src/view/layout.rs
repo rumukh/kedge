@@ -229,6 +229,7 @@ impl Transcript {
             .retain(|key, _| questions.iter().any(|(question, _)| question == key));
         let now = cx.background_executor().now();
         let below = self.shared.below_buttons();
+        let palette = &self.shared.palette;
         // If it's in the background, the first click may only be there to change that.
         let is_active = window.is_window_active();
         let mut all = HashMap::new();
@@ -243,6 +244,7 @@ impl Transcript {
                 (start < end).then_some(Visible {
                     row: row.key,
                     height: placed.height,
+                    space: palette.gap(row.gap).into(),
                     part: start..end,
                 })
             });

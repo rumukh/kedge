@@ -167,10 +167,10 @@ impl Run {
         let note = Notification::new()
             .id1::<Note>(self.number)
             .title(self.title())
-            .message(safe::text(text).into_owned())
-            .with_type(kind);
+            .message(safe::text(text).into_owned());
+        // With a type, it has the icon of that.
         match kind {
-            NotificationType::Error => note,
+            NotificationType::Error => note.with_type(kind),
             _ => note.icon(Icon::Extension.in_button()),
         }
     }

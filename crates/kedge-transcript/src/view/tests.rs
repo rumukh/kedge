@@ -640,6 +640,35 @@ fn the_end_of_a_long_question_says_where_it_is(cx: &mut TestAppContext) {
     }
 }
 
+/// All of the question is there, so nobody would know what to scroll for.
+#[gpui::test]
+fn the_space_above_a_question_doesnt_matter(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        long(chat, "Before", 30);
+    });
+    // While the window gets its size, nobody sees the question.
+    user.around(|frame| frame.is_covered = true);
+    user.change(ask);
+    let top_and_space = |user: &mut User| {
+        let transcript = user.transcript.clone();
+        user.cx.update(|_, cx| {
+            let transcript = transcript.read(cx);
+            let (_, rows) = transcript.document.questions().remove(0);
+            let gap = transcript.document.rows()[rows.start].gap;
+            let space = f32::from(transcript.shared.palette.gap(gap));
+            (transcript.scroll.find(rows.start).unwrap().top, space)
+        })
+    };
+    let (top, space) = top_and_space(&mut user);
+    let height = 600.0 - top - space * 0.5;
+    user.cx.simulate_resize(size(px(800.0), px(height)));
+    assert!(top_and_space(&mut user).0 < -2.0);
+    user.around(|frame| frame.is_covered = false);
+    user.wait(1000);
+    assert!(user.can_approve());
+}
+
 /// Otherwise, somebody could allow it in the wrong place.
 #[gpui::test]
 fn another_device_has_to_be_noticed_first(cx: &mut TestAppContext) {
