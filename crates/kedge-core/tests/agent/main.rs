@@ -1680,6 +1680,34 @@ fn an_approval_ends_with_the_device_it_came_from() {
     }
 }
 
+/// With a message, it says what to do instead.
+#[test]
+fn a_no_with_a_message_counts_like_a_prompt() {
+    for message in [None, Some("Delete the other one.".to_owned())] {
+        let mut rig = Rig::new();
+        rig.send_by(Some(OTHER), say(1, "go", Delivery::Queue));
+        rig.reply(vec![call("shell", "{}")]);
+        let shell = rig.check(false, Some("It deletes files."));
+        let has_wish = message.is_some();
+        let decision = Decision::Deny { message };
+        let deny = Input::Decide {
+            call: shell,
+            decision,
+        };
+        rig.send_by(Some(LOST), deny);
+        rig.crash();
+        assert_eq!(rig.agent.under_way(OTHER).turn, Some(id(1)));
+        if has_wish {
+            assert_eq!(rig.take_back(LOST).turn, Some(id(1)));
+            assert_eq!(rig.ends(), [(id(1), TurnEnd::Stopped)]);
+        } else {
+            assert_eq!(rig.agent.grants(), [OTHER]);
+            rig.reply(vec![text("Then I'm done.")]);
+            assert_eq!(rig.ends(), [(id(1), TurnEnd::Completed)]);
+        }
+    }
+}
+
 #[test]
 fn whoever_gets_a_turn_going_answers_for_it() {
     let mut rig = Rig::new();

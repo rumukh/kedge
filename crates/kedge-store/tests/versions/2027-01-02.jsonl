@@ -6,6 +6,8 @@
 {"tool_result":{"call_id":"toolu_1","parts":[{"text":"[4 bytes and an image of old output cleared to save space.]"}],"is_error":false}}
 {"tool_result":{"call_id":"toolu_1","parts":[{"text":"Not run: there's no tool called \"fly\". You have: shell, read."}],"is_error":true}}
 {"user":{"author":"kedge","parts":[{"text":"An extension was updated."}]}}
+{"assistant":{"model":"claude-haiku-5.5","parts":[{"tool_call":{"id":"toolu_1","name":"shell","arguments":"{\"path\":\"c\"}"}}],"native":null,"stop":{"other":"pause"},"usage":{"input":1000,"cache_read":900,"cache_write":50,"output":70,"cost":{"nanos":5,"unit":"copilot_ai_credit"}}}}
+{"tool_result":{"call_id":"toolu_1","parts":[{"text":"Not run: the user didn't allow it. They say: Look at it first."}],"is_error":true}}
 {"assistant":{"model":"claude-haiku-5.5","parts":[{"text":"Done."}],"native":null,"stop":{"other":"pause"},"usage":{"input":1000,"cache_read":900,"cache_write":50,"output":70,"cost":{"nanos":5,"unit":"copilot_ai_credit"}}}}
 {"user":{"author":"user","parts":[{"text":"Prompt 3"}]}}
 {"assistant":{"model":"claude-haiku-5.5","parts":[{"thinking":"Well"},{"text":"I was about to"}],"native":null,"stop":{"other":"stopped"},"usage":null}}

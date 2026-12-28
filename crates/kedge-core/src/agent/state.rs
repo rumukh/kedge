@@ -117,9 +117,10 @@ pub(super) struct RunningTurn {
     /// When the user wanted it to stop.
     #[serde(default)]
     pub stop: Option<Timestamp>,
-    /// With which right somebody has started or resumed it, see [`Prompt::by`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<GrantId>,
+    /// With which rights somebody has started or resumed it, or has said in it what to do instead of
+    /// a call, see [`Prompt::by`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by: Vec<GrantId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -394,7 +395,7 @@ impl State {
                     id: *turn,
                     started: at,
                     stop: None,
-                    by,
+                    by: by.into_iter().collect(),
                 });
                 self.carried.failed = None;
                 self.carried.streak = Streak::default();
@@ -537,6 +538,11 @@ impl State {
                 },
             }),
             Record::CallEnded(ended) => {
+                if let (Some(turn), Some(by)) = (&mut self.carried.turn, ended.by)
+                    && !turn.by.contains(&by)
+                {
+                    turn.by.push(by);
+                }
                 self.set_phase(ended.call, |_| Phase::Ended(ended.clone()));
                 self.remember(ended);
                 self.note_done(ended);
@@ -613,7 +619,7 @@ impl State {
             id: turn,
             started: failed.map_or(at, |failed| failed.started),
             stop: None,
-            by,
+            by: by.into_iter().collect(),
         });
     }
 

@@ -191,7 +191,8 @@ pub struct TakenBack {
 pub struct TakenBackIn {
     pub session: Uri,
     pub title: String,
-    /// The running turn was stopped, because the device had got it going.
+    /// The running turn was stopped, because the device had got it going, or had said in there what
+    /// to do instead of a command.
     #[serde(default)]
     pub turn: bool,
     /// How many of its prompts were still waiting. They're gone.

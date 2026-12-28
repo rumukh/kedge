@@ -381,6 +381,7 @@ mod tests {
             parts: vec![Part::Text("x".repeat(5_000))],
             details: json!({"exit_code": 0}),
             state: None,
+            by: None,
             left_out: LeftOut::default(),
         };
         let row = to_row(&Record::CallEnded(ended.clone())).unwrap();

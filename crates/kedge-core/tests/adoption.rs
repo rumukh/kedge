@@ -116,6 +116,7 @@ impl Recording {
                 parts,
                 details: Value::Null,
                 state: None,
+                by: None,
                 left_out: LeftOut::default(),
             }));
         }

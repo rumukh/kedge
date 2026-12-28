@@ -62,12 +62,12 @@
 //!
 //! # Rights that end
 //!
-//! Prompts, approvals and the wish to go on with a turn can come from another device, and that one
-//! may get lost. So the host says with which [right](crate::id::GrantId) each of them comes, see
-//! [`Agent::handle_for`], and it's saved with what follows. When the right is gone, the host looks
-//! which ones are still [in use](Agent::grants), also in a session that was just opened, and
-//! [takes back](Input::TakeBack) what's left of that. An older version of Kedge doesn't know about
-//! this, and just goes on.
+//! Prompts, answers to questions and the wish to go on with a turn can come from another device, and
+//! that one may get lost. So the host says with which [right](crate::id::GrantId) each of them
+//! comes, see [`Agent::handle_for`], and it's saved with what follows. When the right is gone, the
+//! host looks which ones are still [in use](Agent::grants), also in a session that was just opened,
+//! and [takes back](Input::TakeBack) what's left of that. An older version of Kedge doesn't know
+//! about this, and just goes on.
 //!
 //! # Showing a session through AHP
 //!

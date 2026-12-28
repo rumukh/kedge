@@ -315,7 +315,7 @@ impl Agent {
         let carried = &self.state.carried;
         let waiting = carried.waiting.iter().filter_map(|prompt| prompt.by);
         let turn = carried.turn.iter().filter(|turn| turn.stop.is_none());
-        let turn = turn.filter_map(|turn| turn.by);
+        let turn = turn.flat_map(|turn| turn.by.iter().copied());
         let calls = self.calls_by_others().map(|(_, by)| by);
         let mut grants: Vec<GrantId> = waiting.chain(turn).chain(calls).collect();
         grants.sort();
@@ -334,7 +334,7 @@ impl Agent {
                 .filter(|prompt| prompt.by == Some(grant))
                 .map(|prompt| prompt.id)
                 .collect(),
-            turn: turn.filter(|turn| turn.by == Some(grant)).map(|it| it.id),
+            turn: turn.filter(|it| it.by.contains(&grant)).map(|it| it.id),
             calls: calls.map(|(id, _)| id).collect(),
         }
     }
@@ -644,7 +644,10 @@ impl Agent {
             }
             Decision::Deny { message } => {
                 let text = words::denied(message.as_deref());
-                self.end_unrun_call(fx, id, CallEnd::Denied, text);
+                let ended = CallEnded::unrun(id, CallEnd::Denied, text);
+                // Without a message, the agent has nothing to do for them.
+                let by = fx.by.filter(|_| message.is_some());
+                self.end_call(fx, CallEnded { by, ..ended });
             }
         }
         Ok(Taken::Done)
@@ -966,6 +969,7 @@ impl Agent {
                 parts,
                 details: outcome.details,
                 state: outcome.state,
+                by: None,
                 left_out: LeftOut::default(),
             },
         );
@@ -1478,18 +1482,7 @@ impl Agent {
 
     /// Ends a call that has no outcome of its own.
     fn end_unrun_call(&mut self, fx: &mut Effects, call: ExecutionId, end: CallEnd, text: String) {
-        self.end_call(
-            fx,
-            CallEnded {
-                call,
-                end,
-                is_error: true,
-                parts: vec![Part::Text(text)],
-                details: Value::Null,
-                state: None,
-                left_out: LeftOut::default(),
-            },
-        );
+        self.end_call(fx, CallEnded::unrun(call, end, text));
     }
 
     fn end_call(&mut self, fx: &mut Effects, ended: CallEnded) {

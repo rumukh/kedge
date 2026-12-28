@@ -534,6 +534,7 @@ fn no_result(call: &Call, at: Timestamp, end: CallEnd, text: &str) -> Entry {
             parts: vec![Part::Text(text.into())],
             details: Value::Null,
             state: None,
+            by: None,
             left_out: LeftOut::default(),
         }),
     }
@@ -1080,6 +1081,7 @@ impl<O: Output> Speaker<'_, O> {
                 parts,
                 details,
                 state: None,
+                by: None,
                 left_out: LeftOut::default(),
             }),
         )

@@ -292,6 +292,40 @@ async fn nothing_runs_any_more_because_a_lost_device_has_approved_it() {
     }
 }
 
+/// Then the agent does something else for the one who has refused it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_doesnt_do_what_a_lost_device_wanted_instead() {
+    let mut scene = Scene::new().await;
+    let (server, talk) = (&scene.pair.server, scene.talk.clone());
+    server.hold("other");
+    let steps = [
+        call("run", json!({ "id": "delete", "ask": true })),
+        call("run", json!({ "id": "other" })),
+        say("Never."),
+    ];
+    let own = prompt("Clean up", &steps);
+    scene.owner.prompt(&talk, "a", &own).await.unwrap();
+    let question = scene.from_laptop.question(&talk).await;
+    let instead = Some("Do the other one.");
+    let refused = scene.from_laptop.answer(&talk, &question, false, instead);
+    refused.await.unwrap();
+    server.command("other").await;
+    let next = runs("b");
+    scene
+        .owner
+        .pending(&talk, QUEUED, "b", &next)
+        .await
+        .unwrap();
+
+    let ended = scene.lose(Loss::LockedOut);
+    assert_eq!(ended, ended_in(&talk, "Clean up", true, 0, 0));
+    let turn = scene.owner.end_of(&talk, "a").await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert!(is_complete(&scene.owner.end_of(&talk, "b").await));
+    let ran = scene.ran(["delete", "other", "b"]);
+    assert_eq!(ran, [(0, 0), (1, 0), (1, 1)]);
+}
+
 /// That waits until nothing runs in it any more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_device_doesnt_delete_a_session_that_still_works() {

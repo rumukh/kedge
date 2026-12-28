@@ -192,9 +192,29 @@ pub struct CallEnded {
     pub details: Value,
     /// What the tool wants to remember.
     pub state: Option<Value>,
+    /// With which right somebody has said what to do instead, see [`Prompt::by`]. For the agent,
+    /// that's as good as a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<GrantId>,
     /// Never saved.
     #[serde(skip)]
     pub left_out: LeftOut,
+}
+
+impl CallEnded {
+    /// It never ran. The text says why.
+    pub(super) fn unrun(call: ExecutionId, end: CallEnd, text: String) -> Self {
+        Self {
+            call,
+            end,
+            is_error: true,
+            parts: vec![Part::Text(text)],
+            details: Value::Null,
+            state: None,
+            by: None,
+            left_out: LeftOut::default(),
+        }
+    }
 }
 
 /// The size of what's missing in a call's result, in bytes. Zero means that it isn't missing.

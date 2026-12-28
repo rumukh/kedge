@@ -95,6 +95,7 @@ fn turn(number: u128) -> Vec<Entry> {
             parts: vec![Part::Text("output ".repeat(1_000))],
             details: Value::Null,
             state: None,
+            by: None,
             left_out: LeftOut::default(),
         }),
     ];
