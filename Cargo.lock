@@ -4335,6 +4335,7 @@ dependencies = [
  "kedge-store",
  "kedge-supervisor",
  "kedge-tools",
+ "libc",
  "rustix",
  "same-file",
  "serde",
