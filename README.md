@@ -2,7 +2,7 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
-> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. The first release isn't out yet, so for now, you have to [build Kedge](#from-the-code) yourself.
+> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. It's new, so expect rough edges, and tell us about them in the [issues](https://github.com/rumukh/kedge/issues).
 
 A kedge is a small anchor a boat uses to pull itself forward.
 
