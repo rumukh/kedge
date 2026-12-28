@@ -3,6 +3,7 @@
 //! Its host is tried separately, because it stays when it works.
 
 use std::{
+    io,
     path::Path,
     process::{ExitCode, Stdio},
     time::Duration,
@@ -11,6 +12,7 @@ use std::{
 use tokio::{process::Command, task::spawn_blocking, time::timeout};
 
 use crate::{
+    files::retry,
     platform,
     state::Version,
     version::{Versions, program},
@@ -76,13 +78,20 @@ async fn try_to_start(path: &Path, argument: Option<&str>) -> Result<(), String>
     command
         .args(argument)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = timeout(LONGEST_CHECK, command.output()).await;
+    let run = async {
+        // If it only can't start at the moment, that says nothing about the version.
+        let child = spawn_blocking(move || retry(|| command.spawn())).await;
+        child.map_err(io::Error::other)??.wait_with_output().await
+    };
+    let output = timeout(LONGEST_CHECK, run).await;
     let output = output.map_err(|_| format!("`{program}` takes too long."))?;
     let output = output.map_err(|error| format!("`{program}` doesn't start: {error}."))?;
     if output.status.success() {

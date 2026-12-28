@@ -11,7 +11,8 @@ use std::{
 /// How long a virus scanner or a backup may keep us from a file.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// Tries again for a while if something else is using the file.
+/// Tries again for a while if something else is using the file, or if a program can't start at the
+/// moment.
 pub fn retry<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let start = Instant::now();
     let mut pause = Duration::from_millis(5);
@@ -29,9 +30,15 @@ pub fn retry<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 /// Whether that can go away by itself: access denied, open or locked by another program, a folder
 /// that isn't empty yet, a file that's just being deleted, or a program that's still in memory. On
 /// Unix, a program can't start while another process that's just being created still has it open.
+///
+/// Windows says 5 or 299 if somebody ends a program while it's just starting, and 5 if this process
+/// is being ended itself. In that case, it's gone before anybody hears of the failure.
 pub fn is_in_use(error: &io::Error) -> bool {
     match cfg!(windows) {
-        true => matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145 | 303 | 1224)),
+        true => matches!(
+            error.raw_os_error(),
+            Some(5 | 32 | 33 | 145 | 299 | 303 | 1224)
+        ),
         false => error.kind() == io::ErrorKind::ExecutableFileBusy,
     }
 }

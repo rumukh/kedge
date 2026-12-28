@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::Event;
 use crate::{
+    files::retry,
     machine::{End, Input},
     message::{CANT_RUN_HERE, INSTANCE, NEW, VERSION_FOLDER, start_problem},
     platform::{self, Groups},
@@ -234,7 +235,8 @@ impl Start {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = Command::from(command).spawn()?;
+        let mut command = Command::from(command);
+        let child = retry(|| command.spawn())?;
         let number = child.id().unwrap_or(0);
         // If it has ended already, whoever waits for it notices.
         let nobody = Process { number, started: 0 };

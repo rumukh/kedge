@@ -387,6 +387,7 @@ versions/
 - **The supervisor changes, too.** Once a version counts, its own supervisor takes over. If that one doesn't work, the old one stays.
 - **Slow isn't stuck.** The host answers the supervisor from a thread of its own and says what its main loop is doing. Simple pings killed healthy hosts on a busy machine. Time in which the supervisor couldn't run itself doesn't count.
 - **Some failures say nothing about the version:** no network, an expired sign-in, a rate limit, a window that nobody had open, or a computer without a screen. Then the probation goes on, and after ten minutes the version counts.
+- **A program that can't start at the moment gets ten seconds,** for example if a virus scanner wants to look at it first. Only then does it count against its version.
 - **One damaged session file isn't a broken version.** It's set aside, and everything else opens.
 - **Storage changes only ever add,** so the old version can still read everything. New storage features stay unused until the new version has proven itself.
 

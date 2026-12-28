@@ -460,6 +460,31 @@ fn a_program_that_isnt_one_is_no_problem() {
     assert_eq!(rig.settle(&rig.first), host);
 }
 
+/// For example because a virus scanner wants to look at it first.
+#[test]
+fn a_program_can_be_in_use_for_a_moment() {
+    let rig = Rig::new();
+    let _supervisor = rig.start();
+    rig.settle(&rig.first);
+    let second = rig.version("second", "good");
+    let use_it = |program: &str| {
+        let path = rig.versions.program(&second, program);
+        // All versions here share their files, and the other tests don't have to wait for this.
+        fs::remove_file(&path).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_kedge-supervisor-actor"), &path).unwrap();
+        fs::OpenOptions::new().write(true).open(path).unwrap()
+    };
+    let [supervisor, host] = [program::SUPERVISOR, program::HOST].map(use_it);
+    let id = rig.want(&second);
+    for (file, step) in [(supervisor, "Check("), (host, "is_new: true")] {
+        until(step, || rig.log().contains(step));
+        sleep(Duration::from_secs(2));
+        drop(file);
+    }
+    assert_eq!(rig.outcome(id).problem, None);
+    rig.settle(&second);
+}
+
 #[test]
 fn a_version_without_a_proof_counts_after_a_while() {
     let rig = Rig::new();

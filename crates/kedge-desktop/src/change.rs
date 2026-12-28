@@ -25,6 +25,7 @@ use kedge_link::{
 };
 use kedge_supervisor::{
     client,
+    files::retry,
     launch::{IN_THE_WAY, LAUNCHED, PROBLEM},
     message::{ToClient, ToSupervisor},
     platform, start,
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
     process::{Child, ChildStdout, Command},
+    task::spawn_blocking,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -313,9 +315,11 @@ impl Next {
             .stderr(Stdio::null());
         platform::hide_window(&mut command);
         let broken = |problem: String| Trouble::Broken(problem);
-        let mut child = Command::from(command)
-            .spawn()
-            .map_err(|error| broken(format!("It doesn't start: {error}.")))?;
+        let mut command = Command::from(command);
+        // If it only can't start at the moment, that says nothing about the version.
+        let child = spawn_blocking(move || retry(|| command.spawn())).await;
+        let child = child.unwrap_or_else(|error| Err(io::Error::other(error)));
+        let mut child = child.map_err(|error| broken(format!("It doesn't start: {error}.")))?;
         let output = child.stdout.take();
         let output = output.ok_or_else(|| broken("It says nothing.".into()))?;
         let mut said = BufReader::new(output).lines();
@@ -550,6 +554,27 @@ mod tests {
         assert_eq!(hear("d", Some("A clock"), undone), again);
         let again = [Notable::New("It's the version b again.".into())];
         assert_eq!(hear("b", Some("Bigger letters"), end(8, "b", None)), again);
+    }
+
+    /// For example because a virus scanner wants to look at it first.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_app_can_be_in_use_for_a_moment() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = Place::new(folder.path()).unwrap();
+        // It only has to start. This one doesn't understand what it should do, and ends.
+        let app = folder.path().join("app.exe");
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        fs::copy(windows.join("System32/hostname.exe"), &app).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&app).unwrap();
+        let door = Door::open(&place).await.unwrap();
+        let start = tokio::spawn(async move { Next::start(&app, &place, door).await });
+        sleep(Duration::from_millis(500)).await;
+        drop(file);
+        let Err(Trouble::Broken(problem)) = start.await.unwrap() else {
+            panic!("it should have ended");
+        };
+        assert!(problem.starts_with("It has crashed"), "{problem}");
     }
 
     #[tokio::test]
