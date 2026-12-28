@@ -258,9 +258,9 @@ impl Host {
                     _ => {}
                 }
             }
-            if self.folder.join("leave").exists() {
+            if fs::remove_file(self.folder.join("leave")).is_ok() {
                 self.link.leave();
-                sleep(Duration::from_millis(100));
+                self.link.say_goodbye();
                 return ExitCode::SUCCESS;
             }
             if is_paused {

@@ -7,7 +7,10 @@
 use std::{
     env, io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -60,8 +63,10 @@ struct Work {
 #[derive(Clone, Debug)]
 pub struct Link {
     said: Arc<watch::Sender<Said>>,
-    /// What the supervisor knows of that.
+    /// What was sent of that over this connection. The supervisor may have gone before it read it.
     told: Arc<watch::Sender<Option<Said>>>,
+    /// The supervisor wants this host to end.
+    is_dismissed: Arc<AtomicBool>,
     work: Arc<Mutex<Work>>,
 }
 
@@ -71,6 +76,13 @@ const PATIENCE: Duration = Duration::from_millis(300);
 
 /// How long a host waits that never got its turn. It isn't needed without a supervisor.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a host tries to say its last words.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
+/// The same if the user wants it to end. If nobody hears that, another host starts. This is enough
+/// for the next supervisor to come, also on a busy computer.
+const FAREWELL: Duration = Duration::from_secs(15);
 
 /// What the host does with a message, on the thread of the connection. So it has to be quick.
 ///
@@ -98,6 +110,7 @@ impl Link {
         let link = Self {
             said: Arc::new(watch::channel(said).0),
             told: Arc::new(watch::channel(None).0),
+            is_dismissed: Arc::default(),
             work: Arc::new(Mutex::new(Work {
                 free: Instant::now(),
                 doing: None,
@@ -164,10 +177,16 @@ impl Link {
     }
 
     /// Blocks until the supervisor knows everything. For a host that's about to end.
-    pub fn flush(&self, patience: Duration) {
+    pub fn say_goodbye(&self) {
         let start = Instant::now();
         let is_told = || self.told.borrow().as_ref() == Some(&*self.said.borrow());
-        while !is_told() && start.elapsed() < patience {
+        // A supervisor that has heard it answers with this order. One that's just handing over to
+        // the next one doesn't, and then the next one hears it, too.
+        let is_heard =
+            || !self.said.borrow().is_leaving || self.is_dismissed.load(Ordering::SeqCst);
+        while !is_told() && start.elapsed() < LAST_WORDS
+            || !is_heard() && start.elapsed() < FAREWELL
+        {
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -316,6 +335,19 @@ impl End {
                 Some(ToHost::Welcome { is_service }) => self.is_service = is_service,
                 Some(message) => {
                     let is_order = matches!(message, ToHost::Do { .. });
+                    match message {
+                        ToHost::Do { order: Order::End } => {
+                            self.link.is_dismissed.store(true, Ordering::SeqCst);
+                        }
+                        // The main thread only does it in a moment. If this supervisor is gone
+                        // then, the next one has to know it.
+                        ToHost::Do {
+                            order: Order::TakeOver,
+                        } if self.link.phase() == Phase::Ready => {
+                            self.link.set_phase(Phase::TakingOver);
+                        }
+                        _ => {}
+                    }
                     listener(message);
                     if is_order {
                         // Also if nothing has changed, or the supervisor would wait for it.
@@ -351,4 +383,35 @@ fn news(told: &Said, now: &Said) -> Vec<ToSupervisor> {
         news.push(ToSupervisor::Leaving);
     }
     news
+}
+
+#[cfg(test)]
+mod tests {
+    use kedge_link::pipe::Listener;
+    use tokio::{io::split, task::spawn_blocking};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_host_only_leaves_when_a_supervisor_has_heard_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = Place::new(&folder.path().join("k")).unwrap();
+        let mut supervisor = Listener::bind(&message::pipe(&place.pipe)).await.unwrap();
+        let link = Link::start(&place, Uuid::new_v4(), |_| {}).unwrap();
+        let last = supervisor.accept().await.unwrap();
+        link.leave();
+        let goodbye = spawn_blocking(move || link.say_goodbye());
+        // The host has sent it, but this supervisor is just handing over and doesn't read it.
+        sleep(Duration::from_millis(300)).await;
+        assert!(!goodbye.is_finished());
+        drop(last);
+
+        let (read, mut write) = split(supervisor.accept().await.unwrap());
+        let mut lines = client::lines(read);
+        while client::read(&mut lines).await.unwrap() != Some(ToSupervisor::Leaving) {}
+        assert!(!goodbye.is_finished());
+        let order = ToHost::Do { order: Order::End };
+        client::write(&mut write, &order).await.unwrap();
+        timeout(LAST_WORDS, goodbye).await.unwrap().unwrap();
+    }
 }

@@ -899,7 +899,8 @@ impl Machine {
             return self.enter(Stage::TakingOver);
         }
         if is_early && self.active.is_none() && self.adopt(Role::Active) {
-            return true;
+            // Nobody has asked this one yet to finish what it's doing.
+            return stage != Stage::Leaving || self.enter(Stage::Pausing);
         }
         match stage {
             Stage::Checking => self.check(to),
@@ -1099,15 +1100,15 @@ impl Machine {
     /// Lets the old host work, whether it's new or was asked to pause before. Returns whether it
     /// does.
     fn go_on(&mut self) -> bool {
-        let Some(host) = &mut self.active else {
+        // Whoever was told to end can't take that back.
+        let Some(host) = self.active.as_mut().filter(|it| it.leaving.is_none()) else {
             return false;
         };
         if host.is_ready() {
             self.tell(Role::Active, Order::TakeOver);
             return false;
         }
-        // Whoever was told to end can't take that back.
-        if !host.is_linked || !host.works() || host.leaving.is_some() {
+        if !host.is_linked || !host.works() {
             return false;
         }
         self.problem = None;
@@ -1297,13 +1298,16 @@ impl Machine {
         }
         let is_urgent = self.state.change.as_ref();
         let is_urgent = is_urgent.is_some_and(|change| change.request.at_once);
+        // One that's only ready hasn't touched anything yet. But if it was just told to take over,
+        // it's about to.
+        let is_idle = |host: &Host| match host.phase {
+            Phase::Ready => host.told.is_none(),
+            _ => host.phase == Phase::Paused,
+        };
         match &self.active {
             // It has crashed, and its commands are gone with it.
             None => self.enter(Stage::TakingOver),
-            // One that's only ready hasn't touched anything yet.
-            Some(host) if matches!(host.phase, Phase::Paused | Phase::Ready) || is_urgent => {
-                self.enter(Stage::Leaving)
-            }
+            Some(host) if is_idle(host) || is_urgent => self.enter(Stage::Leaving),
             Some(host) if host.works() => {
                 self.tell(Role::Active, Order::Pause);
                 false

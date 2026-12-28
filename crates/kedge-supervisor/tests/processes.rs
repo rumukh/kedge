@@ -222,6 +222,12 @@ impl Rig {
         until("everything has ended", || !self.is_running());
     }
 
+    /// The user says it to the host, which passes it on.
+    fn leave(&self) {
+        fs::write(self.place.folder.join("leave"), "").unwrap();
+        until("everything has ended", || !self.is_running());
+    }
+
     fn start_if_necessary(&self) {
         if self.has_user.get() && !self.is_running() {
             drop(self.start());
@@ -537,13 +543,16 @@ fn a_supervisor_that_dies_in_charge_doesnt_get_far() {
 #[test]
 fn everything_ends_at_any_moment_of_a_succession() {
     let rig = Rig::new();
-    for number in 0..10 {
+    for number in 0..20 {
         drop(rig.start());
         let version = rig.version(&format!("v{number}"), "good");
         rig.want(&version);
         rig.settle(&version);
-        sleep(Duration::from_millis(number * 50));
-        rig.stop();
+        sleep(Duration::from_millis(number / 2 * 50));
+        match number % 2 {
+            0 => rig.stop(),
+            _ => rig.leave(),
+        }
         sleep(Duration::from_secs(1));
         assert!(!rig.is_running(), "after {number}: {}", rig.log());
     }
@@ -633,12 +642,10 @@ fn everything_ends_when_the_user_wants_that() {
     let rig = Rig::new();
     let supervisor = rig.start();
     rig.settle(&rig.first);
-    fs::write(rig.place.folder.join("leave"), "").unwrap();
+    rig.leave();
     assert!(rig.ended(supervisor).success());
-    assert!(!rig.is_running());
 
     // In the middle of a change, too. The next time, it goes on.
-    fs::remove_file(rig.place.folder.join("leave")).unwrap();
     let _supervisor = rig.start();
     rig.settle(&rig.first);
     fs::write(rig.place.folder.join("busy"), "").unwrap();

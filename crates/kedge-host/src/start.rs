@@ -48,9 +48,6 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// How long everything that runs may take to stop. Sessions give up a little earlier.
 const LONGEST_END: Duration = Duration::from_secs(28);
 
-/// How long the supervisor may take to hear why this host has ended.
-const LONGEST_NEWS: Duration = Duration::from_secs(1);
-
 /// If this can't be written, the disk is full or nobody may write there, and no host would work. In
 /// bytes.
 const LEAST_ROOM: usize = 1024 * 1024;
@@ -390,7 +387,7 @@ fn run(
     work.shutdown_timeout(Duration::from_secs(1));
     if let Some(link) = link {
         // If the user wants this host to end, no other one should start.
-        link.flush(LONGEST_NEWS);
+        link.say_goodbye();
     }
     tracing::info!("the host has ended");
     Ok(())

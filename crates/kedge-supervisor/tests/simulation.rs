@@ -1,7 +1,8 @@
 //! Plays through changes in a pretended world where everything goes wrong that can, at any time.
 //!
 //! Each world depends on one number, so a failure can be repeated: `KEDGE_SEED=123 cargo test -p
-//! kedge-supervisor --test simulation`. `KEDGE_WORLDS` says how many to try.
+//! kedge-supervisor --test simulation`. `KEDGE_WORLDS` says how many to try, for example `50000`, or
+//! `50000..100000` for the next ones.
 
 use std::{collections::HashMap, env, ops::Range, time::Duration};
 
@@ -657,8 +658,12 @@ impl World {
             || self.chaos.connection > 0
             || (is_killed && host.is_told_to_end);
         let is_working = works(&host.phase) && self.now < host.commands;
+        // One that has just begun starts its first command in a moment. If the disk is full, a new
+        // supervisor doesn't know it.
+        let mut known = state.active.iter().map(|known| known.instance);
+        let has_begun = host.phase == Phase::TakingOver && known.any(|it| it == host.instance);
         assert!(
-            is_excused || !is_working,
+            is_excused || !is_working && !has_begun,
             "a host that works has to end, although commands are running"
         );
     }
@@ -901,10 +906,16 @@ fn play(seed: u64, chaos: Chaos, story: impl Fn(&mut World)) -> World {
 }
 
 fn worlds(count: u64) -> Range<u64> {
-    let number = |name| env::var(name).ok()?.parse::<u64>().ok();
-    match number("KEDGE_SEED") {
-        Some(seed) => seed..seed + 1,
-        None => 0..number("KEDGE_WORLDS").unwrap_or(count),
+    let number = |text: &str| text.parse::<u64>().expect("a number");
+    if let Ok(seed) = env::var("KEDGE_SEED") {
+        return number(&seed)..number(&seed) + 1;
+    }
+    let Ok(wanted) = env::var("KEDGE_WORLDS") else {
+        return 0..count;
+    };
+    match wanted.split_once("..") {
+        Some((first, end)) => number(first)..number(end),
+        None => 0..number(&wanted),
     }
 }
 
@@ -1005,6 +1016,24 @@ fn kedge_always_comes_back() {
             wait(world, 60);
             world.settle();
             world.check();
+        });
+    }
+}
+
+#[test]
+fn an_old_host_that_starts_again_during_a_change_isnt_interrupted() {
+    for seed in worlds(500) {
+        play(seed, Chaos::default(), |world| {
+            world.settle();
+            world.want("second", Good, false);
+            while world.coming.is_empty() {
+                world.tick();
+            }
+            // Both are ready at about the same time then.
+            world.exit(0, End::Crashed("It was killed.".into()));
+            world.settle();
+            world.check();
+            assert_eq!(world.state().current, Some(version("second")));
         });
     }
 }
