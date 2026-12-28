@@ -35,29 +35,35 @@ impl Pane {
     /// What Enter does now. An empty editor says it.
     pub(super) fn tell_what_enter_does(&mut self, cx: &mut Context<Self>) {
         let start = self.start.as_ref();
+        let on = self.host(cx).on();
         let text = if start.is_some_and(|start| start.read(cx).is_asking(cx)) {
-            "Alt+Y trusts the folder, with Alt+N the agent asks every time"
+            format!("Alt+Y trusts the folder{on}, with Alt+N the agent asks every time")
         } else if start.is_some() {
-            "What should the agent do?"
+            format!("What should the agent do{on}?")
         } else if self.turn(cx).is_none() {
-            "What's next?"
+            format!("What's next{on}?")
         } else if self.is_asking(cx) {
-            "Alt+Y allows it, Alt+N denies it. The agent gets what you write here after that."
+            format!(
+                "Alt+Y allows it{on}, Alt+N denies it. The agent gets what you write here after \
+                 that."
+            )
         } else {
-            "Enter tells the agent now, Alt+Enter after this turn"
+            "Enter tells the agent now, Alt+Enter after this turn".into()
         };
         if self.placeholder != text {
-            self.placeholder = text;
+            self.placeholder.clone_from(&text);
             self.editor
                 .update(cx, |editor, cx| editor.set_placeholder(text, cx));
         }
     }
 
     pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        // Before the host is there, nobody knows which ones there are.
+        let has_models = !self.host(cx).models.is_empty();
         let model = div()
             .relative()
             .children(self.model_menu(cx))
-            .child(self.model_button(cx));
+            .children(has_models.then(|| self.model_button(cx)));
         let send = self.send_buttons(cx);
         let add = Button::new("add")
             .ghost()
@@ -94,6 +100,22 @@ impl Pane {
                     .child(div().flex_1())
                     .children(send),
             )
+    }
+
+    /// What there's instead of the prompt in a session that the user can only watch.
+    pub(super) fn only_watched(&self, cx: &App) -> Option<Div> {
+        let text = self.host(cx).only_watched()?;
+        let theme = cx.theme();
+        let line = div()
+            .w_full()
+            .px(cx.space(0.9))
+            .py(cx.space(0.7))
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(cx.quiet())
+            .child(text);
+        Some(line)
     }
 
     fn model_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -188,9 +210,17 @@ impl Pane {
     }
 
     fn add_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if let Some(place) = self.host(cx).place() {
+            let problem = format!(
+                "Files on this computer can't go to {place} yet. Copy the file there first. \
+                 Pictures that you paste here work."
+            );
+            self.problem = Some(problem.into());
+            return cx.notify();
+        }
         let files = paths.iter().map(|path| File {
             path: path.to_string_lossy().into_owned(),
-            label: words::folder(path),
+            label: words::file(path),
         });
         let files = files.collect();
         self.editor
@@ -220,18 +250,30 @@ impl Pane {
 
     /// Where the agent works, whether it's trusted there, and how much it has used.
     pub(super) fn status_line(&self, cx: &mut Context<Self>) -> Div {
+        let host = self.host(cx);
         let folder = self.folder(cx).filter(|_| self.start.is_none());
         let folder = folder.map(|folder| {
-            let whole = words::path(&folder, self.home.as_deref());
+            let whole = host.paths.show(&folder);
             let short = words::short_path(whole.clone(), LONGEST_PATH);
+            if let Some(place) = host.place() {
+                let whole = SharedString::from(format!("{whole} on {place}"));
+                let line = div().id("folder").px(cx.space(0.4)).child(short);
+                let line = line.tooltip(move |window, cx| {
+                    let whole = whole.clone();
+                    Tooltip::new(whole).build(window, cx)
+                });
+                return line.into_any_element();
+            }
             let mut button = Button::new("folder").ghost().xsmall().label(short);
             button = button.tooltip(format!("Open {whole}"));
-            button.on_click(commands::run(commands::OpenFolder))
+            let button = button.on_click(commands::run(commands::OpenFolder));
+            button.into_any_element()
         });
         let extra = self.extra(cx);
-        let trust = extra
-            .trusted
-            .map(|is_trusted| self.trust_button(is_trusted, cx));
+        let trust = extra.trusted.map(|is_trusted| match host.can_change() {
+            true => self.trust_button(is_trusted, cx).into_any_element(),
+            false => trust_line(is_trusted, cx).into_any_element(),
+        });
         let context = extra.context.map(|context| {
             let share = context.used as f32 / context.limit.max(1) as f32;
             let (used, limit) = (words::tokens(context.used), words::tokens(context.limit));
@@ -265,11 +307,9 @@ impl Pane {
     }
 
     fn trust_button(&self, is_trusted: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let (icon, label) = match is_trusted {
-            true => (Icon::Shield, "Trusted"),
-            false => (Icon::ShieldOff, "Asks before changes"),
-        };
+        let (icon, label) = trust(is_trusted);
         let this = cx.entity().downgrade();
+        let on = self.host(cx).on();
         Button::new("trust")
             .ghost()
             .xsmall()
@@ -277,12 +317,12 @@ impl Pane {
             .label(label)
             .dropdown_menu(move |menu, _, _| {
                 let explain = match is_trusted {
-                    true => "The agent works in this folder without asking.",
-                    false => "The agent asks before every change and every command.",
+                    true => format!("The agent works in this folder{on} without asking."),
+                    false => format!("The agent asks before every change and every command{on}."),
                 };
                 let change = match is_trusted {
-                    true => "Ask me every time",
-                    false => "Trust this folder",
+                    true => "Ask me every time".to_owned(),
+                    false => format!("Trust this folder{on}"),
                 };
                 let this = this.clone();
                 let change = PopupMenuItem::new(change).on_click(move |_, _, cx| {
@@ -299,6 +339,25 @@ impl Pane {
         let link = self.host(cx).link.clone();
         self.try_to(async move { link.trust(&folder, is_trusted).await }, cx);
     }
+}
+
+fn trust(is_trusted: bool) -> (Icon, &'static str) {
+    match is_trusted {
+        true => (Icon::Shield, "Trusted"),
+        false => (Icon::ShieldOff, "Asks before changes"),
+    }
+}
+
+/// The same for whoever can't change it.
+fn trust_line(is_trusted: bool, cx: &App) -> Div {
+    let (icon, label) = trust(is_trusted);
+    div()
+        .px(cx.space(0.4))
+        .flex()
+        .items_center()
+        .gap(cx.space(0.35))
+        .child(icon.show(cx.space(1.0), cx.quiet()))
+        .child(label)
 }
 
 /// A model, how hard it thinks, and whether it may take long conversations, in words.

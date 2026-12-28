@@ -43,7 +43,7 @@ impl Waiting {
 impl Pane {
     pub fn focus_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.all_waiting(cx).len();
-        if count > 0 {
+        if count > 0 && self.host(cx).can_change() {
             // It's the one next to the editor.
             self.waiting.selected = count - 1;
             window.focus(&self.waiting.focus, cx);
@@ -269,10 +269,14 @@ impl Pane {
 
     /// Why the host doesn't have it yet.
     fn on_its_way(&self, sending: &Sending, cx: &App) -> SharedString {
-        match (&sending.problem, self.host(cx).is_connected()) {
+        let host = self.host(cx);
+        match (&sending.problem, host.is_connected()) {
             (Some(problem), _) => problem.clone(),
             (None, true) => "Sending…".into(),
-            (None, false) => "goes to the host as soon as it's there".into(),
+            (None, false) => {
+                let host = host.place().unwrap_or("the host");
+                format!("goes to {host} as soon as it's there").into()
+            }
         }
     }
 
@@ -296,7 +300,7 @@ impl Pane {
             (_, Some(new)) if new.is_slow() => self.on_its_way(new, cx),
             _ if is_changing => "you're changing it".into(),
             _ if !is_working => "waits for you".into(),
-            (When::Now, _) if self.is_asking(cx) => "after your answer".into(),
+            (When::Now, _) if self.is_asking(cx) => "after the answer".into(),
             (When::Now, _) => "at the next step".into(),
             (When::Later, _) => "after this turn".into(),
         };
@@ -369,16 +373,19 @@ impl Pane {
                 this.remove_waiting(id, cx);
             },
         );
-        let buttons = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(cx.space(0.1))
-            .children(up)
-            .children(down)
-            .child(switch)
-            .child(change)
-            .child(remove);
+        let can_change = self.host(cx).can_change();
+        let buttons = can_change.then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(cx.space(0.1))
+                .children(up)
+                .children(down)
+                .child(switch)
+                .child(change)
+                .child(remove)
+        });
         // One that's being removed has no text any more.
         let line = new.map(|new| new.line.clone());
         let line = line.filter(|line| !line.is_empty());
@@ -398,11 +405,13 @@ impl Pane {
                 false => row.hover(|row| row.bg(theme.list_hover)),
             })
             .child(self.note(note, cx))
-            .child(buttons)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.waiting.selected = index;
-                this.change_waiting(&id, window, cx);
-            }))
+            .children(buttons)
+            .when(can_change, |row| {
+                row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.waiting.selected = index;
+                    this.change_waiting(&id, window, cx);
+                }))
+            })
             .into_any_element()
     }
 }

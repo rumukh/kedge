@@ -7,6 +7,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, WindowControlArea,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -24,6 +25,7 @@ use crate::{
     view::{
         commands::{self, Quit, tip},
         icon::Icon,
+        list,
         look::Look as _,
         notice::Notice,
         rest,
@@ -178,7 +180,7 @@ impl Frame {
     /// Without the list, something else has to say that another session needs the user.
     fn urgent_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let current = self.pane().map(|pane| &pane.read(cx).key);
-        let entries = self.hosts.read(cx).entries();
+        let entries = self.hosts.read(cx).current_entries();
         let others = entries.filter(|entry| Some(&entry.key) != current && !entry.is_archived);
         let (mut asking, mut news) = (0, 0);
         for entry in others {
@@ -279,16 +281,20 @@ impl Frame {
                 }))
         });
         let chats = self.chats_button(cx);
-        let menu = self.pane().filter(|pane| !pane.read(cx).is_new()).map(|_| {
+        let known = self.pane().filter(|pane| !pane.read(cx).is_new());
+        let menu = known.map(|pane| {
+            let host = pane.read(cx).host(cx);
+            let (is_here, can_change) = (host.id.is_here(), host.can_change());
             let menu = Button::new("session-menu")
                 .ghost()
                 .small()
                 .tab_stop(false)
                 .icon(Icon::More.in_button())
                 .tooltip("What you can do with this session")
-                .dropdown_menu(session_menu);
+                .dropdown_menu(move |menu, _, _| session_menu(menu, is_here, can_change));
             div().occlude().child(menu)
         });
+        let device = self.device(cx);
         let has_lights = cfg!(target_os = "macos") && !self.state.list.is_open;
         self.handle_of_window(cx)
             .h(STRIP)
@@ -306,6 +312,7 @@ impl Frame {
                     .items_center()
                     .gap(cx.space(0.5))
                     .children(toggle)
+                    .children(device)
                     .children(title)
                     .children(input)
                     .children(menu)
@@ -314,6 +321,23 @@ impl Frame {
             .when(has_own_buttons(window), |strip| {
                 strip.child(caption_buttons(window, cx))
             })
+    }
+
+    /// Another device that the session on the screen is on. It's the first thing above the
+    /// conversation, so that nobody takes it for one on this computer.
+    fn device(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let name = self.pane()?.read(cx).host(cx).place()?;
+        let color = cx.theme().primary;
+        let device = list::place(name, cx)
+            .max_w(cx.space(14.0))
+            .h(cx.space(1.7))
+            .px(cx.space(0.6))
+            .rounded(cx.theme().radius)
+            .bg(color.opacity(0.14))
+            .text_size(cx.small())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(cx.theme().foreground);
+        Some(device.id("device").test_support())
     }
 
     /// The way to what sub-agents did, and back from there.
@@ -397,13 +421,21 @@ impl Frame {
     }
 }
 
-fn session_menu(menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>) -> PopupMenu {
-    menu.menu("Rename", Box::new(commands::Rename))
+fn session_menu(menu: PopupMenu, is_here: bool, can_change: bool) -> PopupMenu {
+    let copy = |menu: PopupMenu| menu.menu("Copy the ID", Box::new(commands::CopyId));
+    if !can_change {
+        return copy(menu);
+    }
+    let menu = menu
+        .menu("Rename", Box::new(commands::Rename))
         .menu("Mark as new", Box::new(commands::MarkUnread))
         .menu("Archive", Box::new(commands::Archive))
-        .separator()
-        .menu("Open the folder", Box::new(commands::OpenFolder))
-        .menu("Copy the ID", Box::new(commands::CopyId))
+        .separator();
+    let menu = match is_here {
+        true => menu.menu("Open the folder", Box::new(commands::OpenFolder)),
+        false => menu,
+    };
+    copy(menu)
         .separator()
         .menu("Delete…", Box::new(commands::Delete))
 }
@@ -482,12 +514,17 @@ impl Render for Frame {
         // This is asked for every picture, also if only a small part of it is new.
         rest::wake();
         self.tell_title(window, cx);
-        let host = self.hosts.read(cx).here();
-        let notices = [
-            self.not_saved.clone().map(Notice::NotSaved),
-            Notice::of(host, Instant::now()),
-        ];
-        let notices = notices.map(|notice| notice.map(|notice| notice.show(host, cx)));
+        let (here, now) = (self.hosts.read(cx).here(), Instant::now());
+        let not_saved = self.not_saved.clone().map(Notice::NotSaved);
+        let not_saved = not_saved.map(|notice| notice.show(here, cx).into_any_element());
+        let shown = self.pane().map(|pane| pane.read(cx).host(cx));
+        let shown = shown.filter(|host| !host.id.is_here());
+        let hosts = [here].into_iter().chain(shown);
+        let notices = hosts.filter_map(|host| {
+            let notice = Notice::of(host, now)?;
+            Some(notice.show(host, cx).into_any_element())
+        });
+        let notices: Vec<AnyElement> = not_saved.into_iter().chain(notices).collect();
         let side = self.state.list.is_open.then(|| self.side(cx));
         let handle = self.state.list.is_open.then(|| self.handle(cx));
         let strip = self.strip(window, cx);
@@ -526,7 +563,7 @@ impl Render for Frame {
                     .flex()
                     .flex_col()
                     .child(strip)
-                    .children(notices.into_iter().flatten())
+                    .children(notices)
                     .child(div().flex_1().min_h_0().child(body)),
             )
             .children(handle)

@@ -1,0 +1,312 @@
+//! The window of a laptop, with the sessions of a server in it.
+
+use std::time::Duration;
+
+use ahp_types::state::{SessionStatus, SessionSummary};
+use gpui_kit::App;
+use kedge_desktop::{
+    host::Host,
+    sessions::State,
+    view::{frame::Frame, pane::Pane},
+};
+use kedge_link::{devices::Rights, remote::known::Known};
+use kedge_tests::script::{call, prompt, say};
+use serde_json::json;
+use tokio::runtime;
+
+use crate::{
+    driver::{Driver, Part, Test, play as play_with},
+    pair::{self, Pair, Weather, introduce},
+    rig::{Follower, Rig, calls},
+    tests::{draft, is_called, send, start, state_of, tell_the_rig},
+};
+
+pub const ALL: &[Test] = &[
+    ("sessions_of_another_device_are_in_the_list", || {
+        with_server(Rights::Full, async |pair| {
+            let mut owner = pair.server.client().await;
+            make_session(&mut owner, &pair.server, "Made there").await;
+            pair.server.file("only-there.txt", "");
+            let part = Part::start(&pair.laptop, "devices/there");
+            pair.laptop.wait_for_file("works");
+            assert!(pair.server.ledger().contains_key("mark"));
+            assert!(pair.laptop.ledger().is_empty());
+            pair.line.set(Weather::Gone);
+            pair.laptop.wait_for_file("waits");
+            assert!(!pair.server.ledger().contains_key("later"));
+            pair.line.set(Weather::Fine);
+            part.finish();
+            assert_eq!(pair.server.ledger()["later"], (1, 1));
+
+            pair.line.set(Weather::Gone);
+            let part = Part::start(&pair.laptop, "devices/away");
+            pair.laptop.wait_for_file("alone");
+            pair.line.set(Weather::Fine);
+            part.finish();
+        });
+    }),
+    ("whoever_only_watches_changes_nothing", || {
+        with_server(Rights::ViewOnly, async |pair| {
+            let mut owner = pair.server.client().await;
+            make_session(&mut owner, &pair.server, "Watch me").await;
+            Part::start(&pair.laptop, "devices/watch").finish();
+            let [session] = &owner.list().await[..] else {
+                panic!("there's no session any more, or another one");
+            };
+            assert_eq!(session.title, "Watch me");
+            let status = SessionStatus(session.status);
+            assert!(!status.contains(SessionStatus::IsRead), "{status:?}");
+            assert!(!status.contains(SessionStatus::IsArchived), "{status:?}");
+        });
+    }),
+    ("a_device_comes_and_goes", || {
+        in_the_background(async || {
+            let (server, line) = pair::server().await;
+            server.start_host();
+            let mut owner = server.client().await;
+            make_session(&mut owner, &server, "Made there").await;
+            let laptop = Rig::with_host();
+            let part = Part::start(&laptop, "devices/new");
+            laptop.wait_for_file("alone");
+            let id = introduce(&server, &line.address, &laptop, Rights::Full).await;
+            laptop.wait_for_file("paired");
+            let known = Known::new(&laptop.place.folder);
+            known.rename(&id, "attic").unwrap();
+            laptop.wait_for_file("renamed");
+            known.forget(&id).unwrap();
+            part.finish();
+        });
+    }),
+];
+
+/// Plays the part with this name.
+pub fn play(part: &str) {
+    match part {
+        "devices/there" => play_with(work_there),
+        "devices/away" => play_with(start_without_it),
+        "devices/watch" => play_with(only_watch),
+        "devices/new" => play_with(pair_and_forget),
+        _ => panic!("nobody knows the part {part}"),
+    }
+}
+
+/// The network between the devices goes on while the test waits for something.
+fn in_the_background(work: impl AsyncFnOnce()) {
+    let runtime = runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build();
+    runtime.unwrap().block_on(work());
+}
+
+fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
+    in_the_background(async || {
+        let pair = Pair::with_rights(rights).await;
+        pair.laptop.start_host();
+        work(&pair).await;
+    });
+}
+
+async fn make_session(owner: &mut Follower, rig: &Rig, title: &str) {
+    let talk = owner.new_session(rig).await;
+    owner.ask(&talk, &prompt(title, &[say("Hello")])).await;
+    let is_there = |session: &SessionSummary| session.title == title;
+    while !owner.list().await.iter().any(is_there) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The host on the other device.
+fn server<'a>(frame: &Frame, cx: &'a App) -> Option<&'a Host> {
+    let mut hosts = frame.hosts().read(cx).iter();
+    hosts.find(|host| host.device.is_some())
+}
+
+fn is_there(frame: &Frame, cx: &App) -> bool {
+    server(frame, cx).is_some_and(|host| host.is_there(std::time::Instant::now()))
+}
+
+fn place(pane: &Pane, cx: &App) -> Option<String> {
+    pane.host(cx).place().map(str::to_owned)
+}
+
+/// Opens the first session that fits to this.
+async fn find(app: &mut Driver, words: &str, title: &str) {
+    app.press("ctrl-k");
+    app.write(words);
+    app.press("enter");
+    app.until_pane(title, |pane, cx| is_called(pane, title, cx))
+        .await;
+}
+
+async fn work_there(app: &mut Driver) {
+    start(app).await;
+    send(app, "Made here", &[say("Hi")]).await;
+    app.until_turns(1).await;
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    assert!(!app.is_there("device"));
+    app.picture("list");
+    find(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    assert_eq!(app.look(place).as_deref(), Some("server"));
+    assert!(app.is_there("device"));
+
+    let ask = call("run", json!({ "id": "mark", "ask": true }));
+    send(app, "Do it there", &[ask, say("Done")]).await;
+    app.until_it("a question", |frame, cx| {
+        state_of(frame, "Made there", cx) == Some(State::Asks)
+    })
+    .await;
+    app.until_chat("a question", |chat| {
+        let turn = chat.active_turn.as_ref();
+        turn.is_some_and(|turn| calls(&turn.response_parts).next().is_some())
+    })
+    .await;
+    app.picture("question");
+    app.answer(true).await;
+    app.until_turns(2).await;
+
+    // The files are those of the server.
+    app.write("@only-th");
+    app.until_pane("a file there", |pane, cx| {
+        let suggested = pane.editor.read(cx).suggested();
+        suggested
+            .first()
+            .is_some_and(|it| it.label == "only-there.txt")
+    })
+    .await;
+    app.picture("file");
+    app.press("escape");
+    for _ in 0.."@only-th".len() {
+        app.press("backspace");
+    }
+    app.until_pane("empty prompt", |pane, cx| draft(pane, cx).is_empty())
+        .await;
+
+    tell_the_rig("works");
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    let later = call("run", json!({ "id": "later" }));
+    send(app, "Do it later", &[later, say("Late")]).await;
+    app.until_pane("a prompt that waits", |pane, cx| {
+        draft(pane, cx).is_empty() && !pane.is_blank(cx)
+    })
+    .await;
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("away");
+    // Nothing changes there while it's away, so nobody finds that out later.
+    app.press("ctrl-shift-a");
+    app.press("f2");
+    app.wait(Duration::from_millis(100)).await;
+    app.picture("refused");
+
+    // Here, everything goes on.
+    app.press("ctrl-n");
+    app.until_pane("page for a new session", |pane, _| pane.is_new())
+        .await;
+    app.press("enter");
+    app.until_editor().await;
+    send(app, "All is well here", &[say("Yes")]).await;
+    app.until_turns(1).await;
+    assert_eq!(app.look(place), None);
+    app.press("ctrl-tab");
+    app.until_pane("the session there", |pane, cx| {
+        is_called(pane, "Made there", cx)
+    })
+    .await;
+    tell_the_rig("waits");
+    app.until_turns(3).await;
+    app.until_it("a quiet list", |frame, cx| {
+        state_of(frame, "Made there", cx) == Some(State::Quiet)
+    })
+    .await;
+}
+
+/// The app starts, but the server isn't there.
+async fn start_without_it(app: &mut Driver) {
+    app.until_it("what was there the last time", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    find(app, "well", "All is well here").await;
+    app.until_turns(1).await;
+    find(app, "server", "Made there").await;
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    app.write("Half a sen");
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("empty");
+    tell_the_rig("alone");
+    app.until_turns(3).await;
+    assert_eq!(app.look(draft), "Half a sen");
+    app.picture("back");
+}
+
+async fn only_watch(app: &mut Driver) {
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Watch me", cx) == Some(State::New)
+    })
+    .await;
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    find(app, "server", "Watch me").await;
+    app.until_turns(1).await;
+    // Whoever has seen it knows it, but only here.
+    app.until_it("a quiet list", |frame, cx| {
+        state_of(frame, "Watch me", cx) == Some(State::Quiet)
+    })
+    .await;
+    assert!(app.look(|pane, cx| !pane.can_write(cx)));
+    assert!(!app.is_there("send"));
+    app.write("Nobody gets this");
+    app.press("enter");
+    for keys in ["ctrl-shift-a", "ctrl-shift-u", "f2"] {
+        app.press(keys);
+    }
+    app.write("Another name");
+    app.press("enter");
+    app.press("f1");
+    app.write("delete");
+    app.press("enter");
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("refused");
+    app.press("tab");
+    app.press("enter");
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("watching");
+    assert!(app.look(|pane, cx| is_called(pane, "Watch me", cx) && pane.can_close(cx)));
+}
+
+async fn pair_and_forget(app: &mut Driver) {
+    start(app).await;
+    send(app, "Made here", &[say("Hi")]).await;
+    app.until_turns(1).await;
+    assert!(app.frame_now(|frame, cx| server(frame, cx).is_none()));
+    tell_the_rig("alone");
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    find(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    tell_the_rig("paired");
+    app.until_pane("another name", |pane, cx| {
+        place(pane, cx).as_deref() == Some("attic")
+    })
+    .await;
+    app.write("Not sent yet");
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("renamed");
+    tell_the_rig("renamed");
+    app.until_it("no other device", |frame, cx| server(frame, cx).is_none())
+        .await;
+    // Nothing goes there any more, but what the user has written is still there.
+    app.press("enter");
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("forgotten");
+    assert_eq!(app.look(draft), "Not sent yet");
+    assert!(app.frame_now(|frame, cx| state_of(frame, "Made there", cx).is_none()));
+}

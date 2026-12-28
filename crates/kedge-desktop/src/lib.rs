@@ -7,10 +7,13 @@
 //! Everything that decides something is plain Rust that needs no window. The window itself is in
 //! [`view`]. It's made for Windows, and only a preview on Linux and macOS.
 
+pub mod devices;
 pub mod finder;
+pub mod folder;
 pub mod host;
 pub mod key;
 pub mod link;
+pub mod memory;
 pub mod message;
 pub mod note;
 pub mod program;

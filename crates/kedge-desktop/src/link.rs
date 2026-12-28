@@ -9,7 +9,7 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ahp::reducers::apply_action_to_root;
@@ -23,18 +23,21 @@ use ahp_types::{
         SnapshotState,
     },
 };
+use jiff::Timestamp;
 use kedge_link::{
     client::{Client, Event, Failure, Options},
-    extension::{self, Dispatched, HostState},
+    extension::{self, Dispatched, HostState, Welcome},
 };
 use kedge_transcript::document::Document;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tokio::{
-    runtime::{self, Runtime},
+    runtime::{self, Handle, Runtime},
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-    time::sleep,
+    time::{sleep, sleep_until},
 };
+
+use crate::{folder::Paths, memory::Notebook};
 
 /// How long to wait before asking again for a list that the host couldn't give.
 const RETRY_LIST: Duration = Duration::from_secs(3);
@@ -49,14 +52,21 @@ pub enum Connection {
         /// It's another host than before, so replies that were being written are gone.
         restarted: bool,
     },
-    /// It was there a moment ago.
-    Lost,
+    /// It was there a moment ago. This is when something has arrived for the last time.
+    Lost { since: Timestamp },
     /// No host can be reached, for this reason.
     NoHost(String),
 }
 
 /// Something about a host has changed.
 pub enum Update {
+    /// What was known about another device when the app was open the last time.
+    Remembered {
+        paths: Option<Paths>,
+        sessions: Vec<SessionSummary>,
+    },
+    /// Who has answered. [`Connection::Connected`] follows.
+    Welcome(Box<Welcome>),
     Connection(Connection),
     Models(Vec<SessionModelInfo>),
     About(Box<HostState>),
@@ -109,23 +119,43 @@ impl Engine {
         self.runtime.spawn(work);
     }
 
+    pub fn connector(&self) -> Connector {
+        Connector(self.runtime.handle().clone())
+    }
+
     /// Ends all connections. Only waits for a moment, so that nobody talks to an app that's gone:
     /// Windows may take long to clean up after a program.
     pub fn stop(self) {
         self.runtime.shutdown_timeout(LONGEST_STOP);
     }
+}
 
-    /// Goes on trying for as long as somebody takes the updates.
-    pub fn connect(&self, options: Options) -> (Link, UnboundedReceiver<Update>) {
+/// Makes connections. They end with the [`Engine`]. It's cheap to clone.
+#[derive(Clone)]
+pub struct Connector(Handle);
+
+impl Connector {
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.0.spawn(work);
+    }
+
+    /// Goes on trying for as long as somebody takes the updates. With a `notebook`, the app
+    /// remembers what's there.
+    pub fn connect(
+        &self,
+        options: Options,
+        notebook: Option<Notebook>,
+    ) -> (Link, UnboundedReceiver<Update>) {
         let (updates, received) = unbounded_channel();
-        let _here = self.runtime.enter();
+        let _here = self.0.enter();
         let (client, events) = Client::start(options);
         let follower = Follower {
             updates,
             root: None,
             models: Vec::new(),
+            notebook,
         };
-        self.runtime.spawn(follower.follow(client.clone(), events));
+        self.0.spawn(follower.follow(client.clone(), events));
         (Link(Some(client)), received)
     }
 }
@@ -226,12 +256,22 @@ struct Follower {
     updates: UnboundedSender<Update>,
     root: Option<RootState>,
     models: Vec<SessionModelInfo>,
+    notebook: Option<Notebook>,
 }
 
 impl Follower {
     async fn follow(mut self, client: Client, mut events: UnboundedReceiver<Event>) {
+        if let Some(notebook) = &mut self.notebook
+            && let Some(memory) = notebook.open().await
+        {
+            let _ = self.updates.send(Update::Remembered {
+                sessions: memory.sessions(),
+                paths: memory.paths,
+            });
+        }
         let mut listing = Listing::default();
         while !self.updates.is_closed() {
+            let due = self.notebook.as_ref().and_then(Notebook::due);
             let event = tokio::select! {
                 biased;
                 list = listing.arrives() => {
@@ -239,6 +279,12 @@ impl Follower {
                     continue;
                 }
                 event = events.recv() => event,
+                () = at(due) => {
+                    if let Some(notebook) = &mut self.notebook {
+                        notebook.save().await;
+                    }
+                    continue;
+                }
             };
             let Some(event) = event else { return };
             // If both are there now, the event is newer: the host has said it after the list.
@@ -253,11 +299,14 @@ impl Follower {
         }
     }
 
-    fn tell(&self, update: Update) {
+    fn tell(&mut self, update: Update) {
+        if let Some(notebook) = &mut self.notebook {
+            notebook.note(&update);
+        }
         let _ = self.updates.send(update);
     }
 
-    fn take_list(&self, list: List, listing: &mut Listing, client: &Client) {
+    fn take_list(&mut self, list: List, listing: &mut Listing, client: &Client) {
         match list {
             Ok(list) => self.tell(Update::Sessions(list.items)),
             Err(problem) => {
@@ -269,10 +318,13 @@ impl Follower {
 
     fn take(&mut self, event: Event) {
         let update = match event {
-            Event::Connected { restarted, .. } => {
+            Event::Connected { host, restarted } => {
+                self.tell(Update::Welcome(host));
                 Update::Connection(Connection::Connected { restarted })
             }
-            Event::Lost { .. } => Update::Connection(Connection::Lost),
+            Event::Lost { since } => Update::Connection(Connection::Lost {
+                since: since.try_into().unwrap_or_else(|_| Timestamp::now()),
+            }),
             Event::NoHost(problem) => Update::Connection(Connection::NoHost(problem)),
             Event::State(snapshot) => return self.take_state(snapshot),
             // The one who has sent it hears about it.
@@ -337,6 +389,13 @@ impl Follower {
             self.models = models.to_vec();
             self.tell(Update::Models(self.models.clone()));
         }
+    }
+}
+
+async fn at(time: Option<Instant>) {
+    match time {
+        Some(time) => sleep_until(time.into()).await,
+        None => pending().await,
     }
 }
 

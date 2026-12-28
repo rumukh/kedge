@@ -1,9 +1,6 @@
 //! The window: the list of sessions on the left, and the one that the user works in.
 
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use ahp_types::common::Uri;
 use gpui_kit::{
@@ -18,19 +15,18 @@ use super::{
     hosts::{Changed, Hosts},
     list::{List, Unsent, Wanted},
     look::apply,
-    notice,
     pane::{self, Pane},
     preferences::Preferences,
     rest,
     system::Painter,
 };
 use crate::{
+    folder::Folder,
     host::{self, News},
     key::{HostId, SessionKey},
     link::Link,
     settings::{Settings, TextSize},
     store::{self, Loaded, Saved, State, Store},
-    words,
     work::When,
 };
 
@@ -52,6 +48,9 @@ const SAVE_AFTER: Duration = Duration::from_millis(500);
 
 /// Looking for new sessions of other programs isn't free, so not every click may do it.
 const LOOK_AGAIN: Duration = Duration::from_secs(10);
+
+/// The notice that says why something can't be done.
+struct Refused;
 
 pub struct Frame {
     hosts: Entity<Hosts>,
@@ -93,6 +92,7 @@ impl Frame {
     pub fn new(hosts: Entity<Hosts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         rest::watch(window);
         let list = cx.new(|cx| List::new(hosts.clone(), window, cx));
+        let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.subscribe_in(&hosts, window, |this, _, changed, window, cx| {
                 this.host_changed(changed, window, cx);
@@ -120,6 +120,13 @@ impl Frame {
             cx.observe_keystrokes(|this, _, _, _| this.paint_soon()),
             // What had it isn't there any more, and without it, no key would do anything.
             cx.on_focus_lost(window, |this, window, cx| this.focus_pane(window, cx)),
+            // The kit draws its short notices outside of this. They go away by themselves, so the
+            // Tab key shouldn't lead there. None of the window's keys would work from there.
+            cx.on_focus_out(&focus, window, |this, _, window, cx| {
+                if !this.focus.contains_focused(window, cx) && !window.has_active_dialog(cx) {
+                    this.focus_pane(window, cx);
+                }
+            }),
         ];
         let frame = Self {
             hosts,
@@ -140,7 +147,7 @@ impl Frame {
             not_saved: None,
             title: "Kedge".into(),
             overlay: None,
-            focus: cx.focus_handle(),
+            focus,
             _subscriptions: subscriptions,
         };
         frame.look_again_later(cx);
@@ -173,7 +180,10 @@ impl Frame {
     }
 
     fn watch_the_disk(cx: &mut Context<Self>) {
-        let mut problem = cx.global::<Store>().problem();
+        let Some(store) = cx.try_global::<Store>() else {
+            return;
+        };
+        let mut problem = store.problem();
         cx.spawn(async move |this, cx| {
             while problem.changed().await.is_ok() {
                 let now = problem.borrow_and_update().clone();
@@ -212,7 +222,7 @@ impl Frame {
     /// What there's to say about the connection depends on how long it has been like that.
     fn look_again_later(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(notice::PATIENCE).await;
+            cx.background_executor().timer(host::PATIENCE).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
@@ -225,7 +235,7 @@ impl Frame {
                 self.look_again_later(cx);
                 cx.notify();
             }
-            News::About => cx.notify(),
+            News::About | News::Device => cx.notify(),
             News::List => {
                 self.mark_seen(window, cx);
                 self.start_first(window, cx);
@@ -244,15 +254,15 @@ impl Frame {
     }
 
     /// Remembers which skills there are in a folder, for the next session in it.
-    fn learn_skills(&mut self, host: &HostId, session: &str, cx: &mut Context<Self>) {
-        let host = self.hosts.read(cx).get(host);
+    fn learn_skills(&mut self, id: &HostId, session: &str, cx: &mut Context<Self>) {
+        let host = self.hosts.read(cx).get(id);
         let entry = host.sessions.get(session);
         let folder = entry.and_then(|entry| entry.folder.clone());
         let skills = host.session(session).map(host::skills);
         if let (Some(folder), Some(skills)) = (folder, skills)
-            && self.state.skills_in(&folder) != skills
+            && self.state.skills_in(id, &folder) != skills
         {
-            self.state.learn_skills(&folder, &skills);
+            self.state.learn_skills(id, &folder, &skills);
             self.save_soon(cx);
         }
     }
@@ -279,11 +289,15 @@ impl Frame {
         {
             return;
         }
-        let link = hosts.get(&key.host).link.clone();
+        let host = hosts.get(&key.host);
+        let (link, is_allowed) = (host.link.clone(), host.can_change());
         let session = key.session.clone();
         // The list doesn't wait for the host. Otherwise, what's on the screen would look new for a
         // moment.
         self.hosts.update(cx, |hosts, cx| hosts.mark_read(&key, cx));
+        if !is_allowed {
+            return;
+        }
         let mark = async move {
             if let Err(problem) = link.mark_read(&session, true).await {
                 tracing::warn!("can't mark a session as read: {problem}");
@@ -298,7 +312,10 @@ impl Frame {
             return;
         }
         self.looked = Instant::now();
-        for host in self.hosts.read(cx).iter() {
+        let hosts = self.hosts.read(cx);
+        // Those that aren't there would do it once for every time that the user was here.
+        let hosts = hosts.iter().filter(|host| host.is_connected());
+        for host in hosts.filter(|host| host.can_change()) {
             let link = host.link.clone();
             let look = async move {
                 if let Err(problem) = link.look_for_sessions().await {
@@ -310,6 +327,14 @@ impl Frame {
     }
 
     fn carry_out(&mut self, wanted: &Wanted, window: &mut Window, cx: &mut Context<Self>) {
+        if let Wanted::Rename(key)
+        | Wanted::Archive(key, _)
+        | Wanted::MarkRead(key, _)
+        | Wanted::Delete(key) = wanted
+            && self.is_refused(key, window, cx)
+        {
+            return;
+        }
         match wanted {
             Wanted::Open(key) => self.open(key.clone(), window, cx),
             Wanted::Start(folder) => self.start(folder.clone(), window, cx),
@@ -334,6 +359,22 @@ impl Frame {
             }
             Wanted::Delete(key) => self.ask_to_delete(key.clone(), window, cx),
         }
+    }
+
+    /// Says why, if nothing can be changed about this session at the moment.
+    fn is_refused(&self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // One that only exists here can always go.
+        let mut panes = self.panes.iter().map(|pane| pane.read(cx));
+        if panes.any(|pane| pane.key == *key && !pane.may_exist()) {
+            return false;
+        }
+        let host = self.hosts.read(cx).get(&key.host);
+        let Some(refusal) = host.refusal(Instant::now()) else {
+            return false;
+        };
+        // Whoever tries it again needs only one.
+        window.push_notification(Notification::warning(refusal).id::<Refused>(), cx);
+        true
     }
 
     fn link_to(&self, key: &SessionKey, cx: &Context<Self>) -> (Link, Uri) {
@@ -399,12 +440,18 @@ impl Frame {
 
     /// Shows the page for a new session. An older one that nobody has written anything in goes
     /// away.
-    pub fn start(&mut self, folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start(
+        &mut self,
+        folder: Option<(HostId, Folder)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.panes.retain(|pane| {
             let pane = pane.read(cx);
             !(pane.is_new() && pane.is_blank(cx))
         });
-        let key = SessionKey::fresh(&HostId::here());
+        let (host, folder) = folder.unzip();
+        let key = SessionKey::fresh(&host.unwrap_or_else(HostId::here));
         let hosts = self.hosts.clone();
         let pane = cx.new(|cx| Pane::start(hosts, key, folder, window, cx));
         self.follow(&pane, cx);
@@ -421,6 +468,7 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Pane> {
+        self.hosts.update(cx, |hosts, cx| hosts.meet(&key.host, cx));
         let hosts = self.hosts.clone();
         let start = saved.as_ref().and_then(|saved| saved.start.clone());
         let place = self.state.place_in(&key, &chat);
@@ -471,7 +519,8 @@ impl Frame {
     fn tell_known_skills(&self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
         let folder = pane.read(cx).folder(cx).filter(|_| pane.read(cx).is_new());
         if let Some(folder) = folder {
-            let skills = self.state.skills_in(&folder).to_vec();
+            let host = &pane.read(cx).key.host;
+            let skills = self.state.skills_in(host, &folder).to_vec();
             pane.update(cx, |pane, cx| pane.set_known_skills(skills, cx));
         }
     }
@@ -531,7 +580,7 @@ impl Frame {
         let unsent = self.panes.iter().filter_map(|pane| {
             let pane = pane.read(cx);
             let is_shown = pane.is_new() && !pane.is_blank(cx);
-            let project = || pane.folder(cx).map(|folder| words::folder(&folder));
+            let project = || pane.folder(cx).map(|folder| folder.name().to_owned());
             is_shown.then(|| Unsent {
                 key: pane.key.clone(),
                 title: pane.title(cx).unwrap_or_default(),
@@ -717,16 +766,28 @@ impl Frame {
                 this.show_chats(window, cx);
             }))
             .on_action(cx.listener(|this, _: &commands::Rename, window, cx| {
-                this.rename(window, cx);
+                if this.can_change_this(window, cx) {
+                    this.rename(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &commands::Delete, window, cx| {
-                if let Some(pane) = this.pane() {
+                if this.can_change_this(window, cx)
+                    && let Some(pane) = this.pane()
+                {
                     let key = pane.read(cx).key.clone();
                     this.ask_to_delete(key, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &commands::Archive, _, cx| this.archive(cx)))
-            .on_action(cx.listener(|this, _: &commands::MarkUnread, _, cx| this.mark_unread(cx)))
+            .on_action(cx.listener(|this, _: &commands::Archive, window, cx| {
+                if this.can_change_this(window, cx) {
+                    this.archive(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &commands::MarkUnread, window, cx| {
+                if this.can_change_this(window, cx) {
+                    this.mark_unread(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &commands::OpenFolder, _, cx| this.open_folder(cx)))
             .on_action(cx.listener(|this, _: &commands::CopyId, _, cx| this.copy_id(cx)))
             .on_action(cx.listener(|_, _: &commands::FullScreen, window, _| {
@@ -755,6 +816,12 @@ impl Frame {
                     cx.quit();
                 }
             }))
+    }
+
+    /// Whether something can be done with the session on the screen. If not, it says why.
+    fn can_change_this(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = self.pane().map(|pane| pane.read(cx).key.clone());
+        key.is_some_and(|key| !self.is_refused(&key, window, cx))
     }
 
     pub fn toggle_list(&mut self, cx: &mut Context<Self>) {
@@ -803,10 +870,14 @@ impl Frame {
         self.with_pane(cx, Pane::mark_unread);
     }
 
+    /// Only for one on this computer.
     fn open_folder(&self, cx: &mut Context<Self>) {
-        let folder = self.pane().and_then(|pane| pane.read(cx).folder(cx));
-        if let Some(folder) = folder {
-            cx.reveal_path(&folder);
+        let Some(pane) = self.pane().map(|pane| pane.read(cx)) else {
+            return;
+        };
+        let folder = pane.folder(cx);
+        if let Some(path) = folder.as_ref().and_then(|it| it.here(&pane.key.host)) {
+            cx.reveal_path(path);
         }
     }
 

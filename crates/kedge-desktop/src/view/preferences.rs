@@ -1,8 +1,6 @@
 //! The page with the settings. There are only a few, see [`Settings`]. The rest is about the host:
 //! the folders that the user trusts, and the account.
 
-use std::path::{Path, PathBuf};
-
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _,
     Render, SharedString, Styled as _, Subscription, Window,
@@ -21,14 +19,13 @@ use super::{
     look::Look as _,
 };
 use crate::{
+    folder::Folder,
     host::News,
     settings::{Appearance, Settings, TextSize},
-    words,
 };
 
 pub struct Preferences {
     hosts: Entity<Hosts>,
-    home: Option<PathBuf>,
     /// Something that the user wanted here didn't work.
     problem: Option<SharedString>,
     _subscriptions: [Subscription; 2],
@@ -38,7 +35,6 @@ impl Preferences {
     pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
         let page = cx.new(|cx| Self {
             hosts: hosts.clone(),
-            home: std::env::home_dir(),
             problem: None,
             _subscriptions: [
                 cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
@@ -123,12 +119,11 @@ fn row(
 }
 
 impl Preferences {
-    fn trusted_folder(&self, index: usize, folder: &str, cx: &mut Context<Self>) -> Div {
-        let path = PathBuf::from(folder);
-        let shown = words::path(&path, self.home.as_deref());
+    fn trusted_folder(&self, index: usize, folder: Folder, cx: &mut Context<Self>) -> Div {
+        let shown = self.hosts.read(cx).here().paths.show(&folder);
         let forget = cx.listener(move |this, _, _, cx| {
             let link = this.hosts.read(cx).here().link.clone();
-            let folder = path.clone();
+            let folder = folder.clone();
             this.try_to(async move { link.trust(&folder, false).await }, cx);
         });
         div()
@@ -153,7 +148,7 @@ impl Preferences {
     fn trusted_folders(&self, cx: &mut Context<Self>) -> Div {
         let about = self.hosts.read(cx).here().about.as_ref();
         let mut folders = about.map_or_else(Vec::new, |about| about.trusted_folders.clone());
-        folders.sort_by_key(|folder| Path::new(folder).to_string_lossy().to_lowercase());
+        folders.sort_by_key(|folder| folder.to_lowercase());
         let text = match folders.is_empty() {
             true => "None yet. Kedge asks when you start a session in a new folder.",
             false => {
@@ -162,9 +157,9 @@ impl Preferences {
             }
         };
         let rows: Vec<Div> = folders
-            .iter()
+            .into_iter()
             .enumerate()
-            .map(|(index, folder)| self.trusted_folder(index, folder, cx))
+            .map(|(index, folder)| self.trusted_folder(index, Folder::new(folder), cx))
             .collect();
         row("Folders you trust", Some(text.into()), div(), cx)
             .flex_col()

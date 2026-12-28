@@ -21,7 +21,14 @@ use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
 
-use crate::{host::Skill, key::SessionKey, sessions::By, settings::Settings, words};
+use crate::{
+    folder::Folder,
+    host::Skill,
+    key::{HostId, SessionKey},
+    sessions::By,
+    settings::Settings,
+    words,
+};
 
 const SETTINGS: &str = "settings.json";
 const STATE: &str = "window.json";
@@ -46,8 +53,8 @@ pub struct State {
     /// The session that was on the screen, and its chat.
     pub shown: Option<(SessionKey, Uri)>,
     /// The skills that agents had in a folder, for a session that doesn't exist yet. The latest
-    /// come last.
-    pub skills: Vec<(PathBuf, Vec<Skill>)>,
+    /// come last. See [`skills_key`] for how the folders are written.
+    pub skills: Vec<(String, Vec<Skill>)>,
     /// Where the user was in a chat, unless that was the end. The latest come last.
     pub places: Vec<(SessionKey, Uri, Position)>,
 }
@@ -85,17 +92,27 @@ impl Default for List {
     }
 }
 
+/// Only the path for a folder on this computer. No path starts with the ID of another device.
+fn skills_key(host: &HostId, folder: &Folder) -> String {
+    match host.is_here() {
+        true => folder.as_str().to_owned(),
+        false => format!("{} {}", host.name(), folder.as_str()),
+    }
+}
+
 impl State {
-    pub fn learn_skills(&mut self, folder: &Path, skills: &[Skill]) {
-        self.skills.retain(|(known, _)| known != folder);
-        self.skills.push((folder.to_owned(), skills.to_vec()));
+    pub fn learn_skills(&mut self, host: &HostId, folder: &Folder, skills: &[Skill]) {
+        let key = skills_key(host, folder);
+        self.skills.retain(|(known, _)| *known != key);
+        self.skills.push((key, skills.to_vec()));
         let surplus = self.skills.len().saturating_sub(MOST_FOLDERS);
         self.skills.drain(..surplus);
     }
 
-    pub fn skills_in(&self, folder: &Path) -> &[Skill] {
+    pub fn skills_in(&self, host: &HostId, folder: &Folder) -> &[Skill] {
+        let key = skills_key(host, folder);
         let mut known = self.skills.iter();
-        let known = known.find(|(known, _)| known == folder);
+        let known = known.find(|(known, _)| *known == key);
         known.map_or(&[], |(_, skills)| skills)
     }
 
@@ -136,7 +153,7 @@ pub struct Saved {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Start {
-    pub folder: Option<PathBuf>,
+    pub folder: Option<Folder>,
     /// The user doesn't want to trust the folder.
     pub has_declined: bool,
     /// The user trusts it, but the host didn't know that yet.
@@ -526,11 +543,13 @@ mod tests {
             name: "review".into(),
             description: "Looks".into(),
         };
-        state.learn_skills(Path::new("/work"), std::slice::from_ref(&skill));
+        let (here, there) = (HostId::here(), HostId::nobody());
+        let work = Folder::new("/work");
+        state.learn_skills(&here, &work, std::slice::from_ref(&skill));
         let first = saved("a", "Half a sen");
         let mut second = saved("b", "Another");
         second.start = Some(Start {
-            folder: Some("/work".into()),
+            folder: Some(work.clone()),
             ..Start::default()
         });
         store.save_settings(&settings);
@@ -542,7 +561,8 @@ mod tests {
         let loaded = load(folder.path());
         assert_eq!(loaded.settings, settings);
         assert_eq!(loaded.state, state);
-        assert_eq!(loaded.state.skills_in(Path::new("/work")), [skill]);
+        assert_eq!(loaded.state.skills_in(&here, &work), [skill]);
+        assert_eq!(loaded.state.skills_in(&there, &work), []);
         assert_eq!(loaded.drafts, [first, second]);
     }
 

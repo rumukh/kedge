@@ -43,16 +43,16 @@ pub type Test = (&'static str, fn());
 
 /// Runs all tests with one of the words in their names that it was started with, one after the
 /// other. Without a word, it's all of these tests, but not the ones that only run on request.
-pub fn run_all(tests: &[Test], on_request: &[Test]) {
+pub fn run_all(tests: &[&[Test]], on_request: &[Test]) {
     let words: Vec<String> = env::args()
         .skip(1)
         .filter(|word| !word.starts_with('-'))
         .collect();
     let is_wanted = |name: &str| words.iter().any(|word| name.contains(word));
-    let mut wanted: Vec<&Test> = tests.iter().chain(on_request).collect();
-    match words.is_empty() {
-        true => wanted.truncate(tests.len()),
-        false => wanted.retain(|(name, _)| is_wanted(name)),
+    let mut wanted: Vec<&Test> = tests.iter().copied().flatten().collect();
+    if !words.is_empty() {
+        wanted.extend(on_request);
+        wanted.retain(|(name, _)| is_wanted(name));
     }
     let mut failed = Vec::new();
     for (name, test) in &wanted {

@@ -9,6 +9,8 @@ use gpui_kit::{
     div,
 };
 
+use kedge_link::files;
+
 use super::Pane;
 use crate::{
     note::Note,
@@ -28,7 +30,9 @@ impl Pane {
         {
             notes.push(trust.clone());
         }
-        let is_shown = |note: &Note| !self.hidden.contains(note);
+        let can_change = self.host(cx).can_change();
+        let is_shown =
+            |note: &Note| !self.hidden.contains(note) && (can_change || !note.is_a_question());
         notes.into_iter().filter(is_shown).collect()
     }
 
@@ -65,6 +69,8 @@ impl Pane {
         let button = |id: &'static str, label: &'static str| {
             Button::new((id, index)).small().outline().label(label)
         };
+        let host = self.host(cx);
+        let text = note.text(host.place());
         let buttons = match &note {
             Note::Old(_) | Note::NotImported(_) => vec![
                 button("again", "Try again")
@@ -74,6 +80,8 @@ impl Pane {
                 button("model", "Choose a model")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx))),
             ],
+            // The window can't show the folders of another computer.
+            Note::NoFolder(_) if host.device.is_some() => Vec::new(),
             Note::NoFolder(_) => vec![
                 button("folder", "Choose a folder")
                     .on_click(cx.listener(|this, _, _, cx| this.browse_folder(cx))),
@@ -112,7 +120,7 @@ impl Pane {
             .bg(theme.muted)
             .text_size(cx.small())
             .child(icon.show(cx.space(1.1), color).into_any_element())
-            .child(div().flex_1().min_w_0().child(note.text()))
+            .child(div().flex_1().min_w_0().child(text))
             .child(
                 div()
                     .flex_none()
@@ -146,11 +154,9 @@ impl Pane {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                let folder = files::uri(&folder);
                 let (link, session) = (this.host(cx).link.clone(), this.key.session.clone());
-                this.try_to(
-                    async move { link.move_session(&session, &folder).await },
-                    cx,
-                );
+                this.try_to(async move { link.move_session(&session, folder).await }, cx);
             });
         })
         .detach();

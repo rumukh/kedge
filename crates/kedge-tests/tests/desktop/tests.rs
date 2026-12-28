@@ -16,6 +16,7 @@ use std::{
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
 use gpui_kit::{App, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
+    folder::Folder,
     sessions::State,
     settings::{Appearance, Settings, TextSize},
     view::{frame::Frame, pane::Pane},
@@ -181,7 +182,7 @@ fn one_part(name: &str) {
 
 impl Rig {
     /// A part of the test leaves this file when it has come so far.
-    fn wait_for_file(&self, name: &str) {
+    pub fn wait_for_file(&self, name: &str) {
         let file = self.place.folder.join(name);
         crate::rig::wait_until(name, || file.exists());
     }
@@ -241,7 +242,7 @@ fn project() -> String {
     project.to_str().unwrap().to_owned()
 }
 
-fn tell_the_rig(name: &str) {
+pub fn tell_the_rig(name: &str) {
     std::fs::write(data().join(name), "").unwrap();
 }
 
@@ -255,7 +256,7 @@ fn release(id: &str) {
 }
 
 /// The first session, in a trusted folder.
-async fn start(app: &mut Driver) {
+pub async fn start(app: &mut Driver) {
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
     choose_folder(app).await;
@@ -270,7 +271,7 @@ async fn choose_folder(app: &mut Driver) {
         .await;
 }
 
-async fn send(app: &mut Driver, title: &str, steps: &[Step]) {
+pub async fn send(app: &mut Driver, title: &str, steps: &[Step]) {
     app.write(&prompt(title, steps));
     app.press("enter");
 }
@@ -307,19 +308,19 @@ fn is_connected(frame: &Frame, cx: &App) -> bool {
 /// Whether the host says that the folder of these tests is trusted.
 fn is_trusted(frame: &Frame, cx: &App) -> bool {
     let project = project();
-    frame.hosts().read(cx).here().trusts(Path::new(&project))
+    frame.hosts().read(cx).here().trusts(&Folder::new(project))
 }
 
 fn is_changing(pane: &Pane, cx: &App) -> bool {
     pane.editor.read(cx).changing().is_some()
 }
 
-fn draft(pane: &Pane, cx: &App) -> String {
+pub fn draft(pane: &Pane, cx: &App) -> String {
     pane.editor.read(cx).draft().prompt().plain_text()
 }
 
 /// What the list says about the session with this title.
-fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
+pub fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
     let mut entries = frame.hosts().read(cx).entries();
     let entry = entries.find(|entry| entry.title == title && !entry.is_archived)?;
     Some(entry.state)
@@ -888,7 +889,7 @@ async fn trust(app: &mut Driver) {
     // Somebody takes it back, for example with `kedge`.
     let hosts = app.hosts();
     let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
-    link.trust(Path::new(&project()), false).await.unwrap();
+    link.trust(&Folder::new(project()), false).await.unwrap();
     app.until_it("no trust", |frame, cx| !is_trusted(frame, cx))
         .await;
     app.until_there("trust").await;

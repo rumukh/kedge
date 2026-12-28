@@ -9,11 +9,16 @@ use gpui_kit::{
 };
 use image::RgbaImage;
 use kedge_desktop::{
+    folder::Folder,
     host::Host,
     key::{HostId, SessionKey},
     link::{Connection, Link, Update},
     settings::{Appearance, Settings},
     view::{self, frame::Frame, hosts::Hosts, look::Fonts},
+};
+use kedge_link::{
+    devices::Rights,
+    remote::{key::DeviceKey, known},
 };
 use serde_json::json;
 
@@ -40,10 +45,33 @@ impl Render for Part {
 struct Scene {
     name: &'static str,
     updates: fn() -> Vec<Update>,
+    /// The same for a host on another device.
+    there: fn() -> Vec<Update>,
     /// What the user does then.
     then: fn(&mut Frame, &mut Window, &mut Context<Frame>),
     typed: &'static str,
     keys: &'static [&'static str],
+}
+
+fn nothing() -> Vec<Update> {
+    Vec::new()
+}
+
+fn server(rights: &str, status: u32) -> Vec<Update> {
+    vec![
+        world::welcome(rights),
+        world::connected(),
+        world::about(world::signed_in()),
+        world::models(),
+        world::sessions_there(status),
+    ]
+}
+
+fn open_there(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    let hosts = frame.hosts().read(cx);
+    let there = hosts.iter().find(|host| host.device.is_some());
+    let there = there.map(|host| host.key(world::SESSION));
+    frame.open(there.expect("the server is there"), window, cx);
 }
 
 fn host() -> Vec<Update> {
@@ -80,6 +108,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "conversation",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -97,6 +126,7 @@ const SCENES: &[Scene] = &[
                 ],
             )
         },
+        there: nothing,
         then: open,
         typed: "Use the same thread as for drafts",
         keys: &[],
@@ -114,6 +144,7 @@ const SCENES: &[Scene] = &[
                 ],
             )
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -121,6 +152,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "new-session",
         updates: host,
+        there: nothing,
         then: |frame, window, cx| frame.start(None, window, cx),
         typed: "",
         keys: &[],
@@ -128,8 +160,10 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "trust",
         updates: host,
+        there: nothing,
         then: |frame, window, cx| {
-            frame.start(Some(r"C:\work\website".into()), window, cx);
+            let folder = Folder::new(r"C:\work\website");
+            frame.start(Some((HostId::here(), folder)), window, cx);
         },
         typed: "The menu should also work with the keyboard",
         keys: &[],
@@ -147,6 +181,7 @@ const SCENES: &[Scene] = &[
                 Update::Sessions(Vec::new()),
             ]
         },
+        there: nothing,
         then: |frame, window, cx| frame.start(None, window, cx),
         typed: "",
         keys: &[],
@@ -161,6 +196,7 @@ const SCENES: &[Scene] = &[
                 [Update::Connection(Connection::NoHost(problem.into()))],
             )
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -168,6 +204,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "models",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["ctrl-m", "down", "tab"],
@@ -175,6 +212,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "commands",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["f1", "down"],
@@ -182,6 +220,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "rename",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["f2"],
@@ -189,6 +228,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "delete",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["f1", "d", "e", "l", "e", "t", "e", "enter"],
@@ -196,6 +236,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "settings",
         updates: finished,
+        there: nothing,
         then: open,
         typed: "",
         keys: &["ctrl-,"],
@@ -217,6 +258,7 @@ const SCENES: &[Scene] = &[
                 ],
             )
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &[],
@@ -233,13 +275,67 @@ const SCENES: &[Scene] = &[
                 ],
             )
         },
+        there: nothing,
         then: open,
         typed: "",
         keys: &["f7", "down"],
     },
     Scene {
+        name: "another-device",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("full", 24),
+                [
+                    world::session(title, world::details(true, 121_000)),
+                    world::chat(&world::asking()),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "device-away",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("full", 1 | 32),
+                [
+                    world::session(title, world::details(true, 82_400)),
+                    world::chat(&world::conversation()),
+                    world::away(),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "Does it also work without a network?",
+        keys: &[],
+    },
+    Scene {
+        name: "only-watching",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("viewOnly", 8),
+                [
+                    world::session(title, world::details(true, 104_000)),
+                    world::chat(&world::at_work()),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
         name: "search",
         updates: host,
+        there: nothing,
         then: |frame, window, cx| {
             let list = frame.list().clone();
             list.update(cx, |list, cx| list.focus_search(window, cx));
@@ -328,6 +424,15 @@ async fn prepare(
                 for update in (scene.updates)() {
                     hosts.take(&HostId::here(), update, cx);
                 }
+                let there = (scene.there)();
+                if there.is_empty() {
+                    return;
+                }
+                let device = another_device();
+                hosts.set_devices(std::slice::from_ref(&device), cx);
+                for update in there {
+                    hosts.take(&HostId::of(&device.id()), update, cx);
+                }
             });
             (scene.then)(frame, window, cx);
         });
@@ -364,6 +469,18 @@ async fn prepare(
     for _ in 0..3 {
         wait(cx).await;
         let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+    }
+}
+
+fn another_device() -> known::Device {
+    let folder = tempfile::tempdir().expect("there's a place for a key");
+    let key = DeviceKey::load(folder.path()).expect("a key can be made");
+    known::Device {
+        name: "server".into(),
+        key: key.public(),
+        rights: Rights::Full,
+        addresses: Vec::new(),
+        last_seen: None,
     }
 }
 

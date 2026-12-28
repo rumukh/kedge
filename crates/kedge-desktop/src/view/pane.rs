@@ -4,7 +4,7 @@
 //! going back to them takes no time.
 
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -43,6 +43,7 @@ use super::{
     start::{self, Start},
 };
 use crate::{
+    folder::Folder,
     host::{self, Host, News, Skill},
     key::SessionKey,
     message,
@@ -126,8 +127,7 @@ pub struct Pane {
     hidden: Vec<Note>,
     /// Whether the folder is trusted, as long as the user has neither said it nor sent anything.
     trust: Option<Note>,
-    placeholder: &'static str,
-    home: Option<PathBuf>,
+    placeholder: String,
     /// Looks for files.
     looking: Task<()>,
     /// See [`Self::set_known_skills`].
@@ -223,7 +223,7 @@ impl Pane {
     pub fn start(
         hosts: Entity<Hosts>,
         key: SessionKey,
-        folder: Option<PathBuf>,
+        folder: Option<Folder>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -285,8 +285,7 @@ impl Pane {
             problem: None,
             hidden: Vec::new(),
             trust: None,
-            placeholder: "",
-            home: std::env::home_dir(),
+            placeholder: String::new(),
             looking: Task::ready(()),
             known_skills: Vec::new(),
             commands: Vec::new(),
@@ -373,9 +372,9 @@ impl Pane {
     }
 
     /// Where the agent works, or will work.
-    pub fn folder(&self, cx: &App) -> Option<PathBuf> {
+    pub fn folder(&self, cx: &App) -> Option<Folder> {
         if let Some(start) = &self.start {
-            return start.read(cx).folder().map(PathBuf::from);
+            return start.read(cx).folder().cloned();
         }
         let entry = self.hosts.read(cx).entry(&self.key)?;
         entry.folder.clone()
@@ -388,9 +387,10 @@ impl Pane {
         }
         let entry = self.hosts.read(cx).entry(&self.key);
         let is_damaged = entry.is_some_and(|entry| entry.damage.is_some());
+        let is_over = self.trouble.is_some() || is_damaged || !self.host(cx).can_change();
         match self.state(cx) {
             // It can't be sent, but whoever has written it wants to have it.
-            _ if self.trouble.is_some() || is_damaged => !self.editor.read(cx).is_empty(),
+            _ if is_over => !self.editor.read(cx).is_empty(),
             Some(chat) => !host::is_read_only(chat.interactivity.as_ref()),
             None => self.chat == self.key.chat(),
         }
@@ -495,7 +495,7 @@ impl Pane {
                 }
                 cx.notify();
             }
-            News::About => {
+            News::About | News::Device => {
                 self.look_for_obstacles(cx);
                 cx.notify();
             }
@@ -600,7 +600,10 @@ impl Pane {
         let obstacle = match (&self.start, &self.trouble) {
             (Some(start), _) => start.read(cx).obstacle(cx),
             (None, Some(trouble)) => Some(trouble.text().into()),
-            (None, None) => self.all_notes(cx).iter().find_map(Note::obstacle),
+            (None, None) => {
+                let watched = self.host(cx).only_watched();
+                watched.or_else(|| self.all_notes(cx).iter().find_map(Note::obstacle))
+            }
         };
         self.editor
             .update(cx, |editor, cx| editor.set_obstacle(obstacle, cx));
@@ -697,7 +700,9 @@ impl Pane {
         // The first prompt brings the session into being.
         let start = self.start.as_ref().and_then(|start| {
             let start = start.read(cx);
-            Some((start.folder()?.to_owned(), start.has_trusted()))
+            let folder = start.folder()?.clone();
+            let uri = self.host(cx).paths.uri(&folder)?;
+            Some((folder, uri, start.has_trusted()))
         });
         let line = message::line(&outgoing.prompt);
         let changes = outgoing.replaces;
@@ -731,11 +736,11 @@ impl Pane {
             if let Some(written) = written {
                 select(written, patience).await;
             }
-            if let Some((folder, is_trusted)) = start {
+            if let Some((folder, uri, is_trusted)) = start {
                 if is_trusted {
                     link.trust(&folder, true).await?;
                 }
-                link.create(&session, &folder).await?;
+                link.create(&session, &uri).await?;
                 link.subscribe(&session, None).await?;
                 link.subscribe(&chat, Some(TURNS)).await?;
             }
@@ -827,6 +832,12 @@ impl Pane {
                 .detach();
             }
             Want::Open(target) => {
+                let place = self.host(cx).place();
+                let refusal = place.and_then(|place| super::files::refusal(&target, place));
+                if let Some(refusal) = refusal {
+                    self.problem = Some(refusal.into());
+                    return cx.notify();
+                }
                 let this = cx.weak_entity();
                 let missing = move |path: &Path, cx: &mut App| {
                     let problem = format!("{} isn't there.", path.display());
@@ -835,10 +846,20 @@ impl Pane {
                         cx.notify();
                     });
                 };
-                super::files::open(target, self.folder(cx), missing, cx);
+                let folder = self.folder(cx);
+                let folder = folder.as_ref().and_then(|it| it.here(&self.key.host));
+                super::files::open(target, folder, missing, cx);
             }
             want => {
                 let action = want.action();
+                let refusal = self.host(cx).refusal(Instant::now());
+                if let Some(refusal) = refusal.filter(|_| action.is_some()) {
+                    self.stopping = None;
+                    let _ = transcript.update(cx, |transcript, cx| {
+                        transcript.failed(&want, refusal, cx);
+                    });
+                    return cx.notify();
+                }
                 let cursor = match &want {
                     Want::LoadOlder { cursor } => Some(cursor.clone()),
                     _ => None,
@@ -915,7 +936,11 @@ impl Pane {
     where
         F: Future<Output = Result<(), Failure>> + Send + 'static,
     {
-        self.problem = None;
+        cx.notify();
+        self.problem = self.host(cx).refusal(Instant::now()).map(Into::into);
+        if self.problem.is_some() {
+            return;
+        }
         let done = cx.background_spawn(work);
         cx.spawn(async move |this, cx| {
             if let Err(problem) = done.await {
@@ -926,7 +951,6 @@ impl Pane {
             }
         })
         .detach();
-        cx.notify();
     }
 
     pub fn archive(&mut self, is_archived: bool, cx: &mut Context<Self>) {
@@ -1022,7 +1046,7 @@ impl Pane {
         let start = self.start.as_ref().map(|start| {
             let start = start.read(cx);
             store::Start {
-                folder: start.folder().map(PathBuf::from),
+                folder: start.folder().cloned(),
                 has_declined: start.has_declined(),
                 has_trusted: start.has_trusted(),
                 model: self.model.clone(),
@@ -1096,9 +1120,10 @@ impl Pane {
         let is_slow = self.opened.elapsed() >= PATIENCE;
         let text = trouble.or_else(|| match self.host(cx).is_connected() {
             true => is_slow.then(|| "Loading…".into()),
-            false => {
-                is_slow.then(|| "You'll see this session as soon as the host is there.".into())
-            }
+            false => is_slow.then(|| {
+                let host = self.host(cx).place().unwrap_or("the host");
+                format!("You'll see this session as soon as {host} is there.").into()
+            }),
         })?;
         Some(
             div()
@@ -1174,7 +1199,11 @@ impl Render for Pane {
         }
         let body = self.body(cx);
         let can_write = self.can_write(cx);
-        let below = can_write.then(|| {
+        let prompt = match can_write {
+            true => Some(self.composer(window, cx)),
+            false => self.only_watched(cx),
+        };
+        let below = prompt.map(|prompt| {
             div()
                 .w_full()
                 .flex()
@@ -1189,7 +1218,7 @@ impl Render for Pane {
                         .flex_col()
                         .children(self.notes(cx))
                         .children(self.waiting_prompts(window, cx))
-                        .child(self.composer(window, cx))
+                        .child(prompt)
                         .child(self.status_line(cx)),
                 )
         });

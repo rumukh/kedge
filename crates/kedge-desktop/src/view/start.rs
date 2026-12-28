@@ -1,7 +1,7 @@
 //! The page for a new session: first the folder, then whether the user trusts it. The prompt is
 //! below, in the same place as in every other session.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable, FontWeight,
@@ -24,9 +24,10 @@ use super::{
     look::Look as _,
 };
 use crate::{
+    folder::Folder,
     host::{Host, News},
     key::HostId,
-    store, words,
+    store,
 };
 
 /// So many folders fit without scrolling.
@@ -42,7 +43,7 @@ pub enum Event {
 pub struct Start {
     hosts: Entity<Hosts>,
     host: HostId,
-    folder: Option<PathBuf>,
+    folder: Option<Folder>,
     /// The user doesn't want to trust the folder, at least not now.
     has_declined: bool,
     /// The user trusts it, but the host doesn't know that yet.
@@ -50,7 +51,7 @@ pub struct Start {
     /// The first prompt is already on its way to this folder.
     is_locked: bool,
     /// Folders of other sessions, the latest first.
-    recent: Vec<PathBuf>,
+    recent: Vec<Folder>,
     /// The row that Enter takes.
     selected: usize,
     search: Entity<InputState>,
@@ -67,7 +68,7 @@ impl Start {
     pub fn new(
         hosts: Entity<Hosts>,
         host: HostId,
-        folder: Option<PathBuf>,
+        folder: Option<Folder>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -112,8 +113,8 @@ impl Start {
         start
     }
 
-    pub fn folder(&self) -> Option<&Path> {
-        self.folder.as_deref()
+    pub fn folder(&self) -> Option<&Folder> {
+        self.folder.as_ref()
     }
 
     pub fn has_declined(&self) -> bool {
@@ -168,8 +169,8 @@ impl Start {
         };
         self.is_open(cx).then(|| match self.is_asking(cx) {
             true => {
-                let name = words::folder(folder);
-                format!("Say first whether you trust the folder \"{name}\".")
+                let (name, on) = (folder.name(), self.host(cx).on());
+                format!("Say first whether you trust the folder \"{name}\"{on}.")
             }
             false => "Wait until the host is there. It knows whether you trust this folder.".into(),
         })
@@ -181,11 +182,11 @@ impl Start {
     }
 
     /// The recent folders that fit to what the user has entered.
-    fn found(&self, cx: &Context<Self>) -> Vec<PathBuf> {
+    fn found(&self, cx: &Context<Self>) -> Vec<Folder> {
         let search = self.search.read(cx).value().to_lowercase();
         let parts: Vec<&str> = search.split_whitespace().collect();
-        let fits = |folder: &&PathBuf| {
-            let path = folder.to_string_lossy().to_lowercase();
+        let fits = |folder: &&Folder| {
+            let path = folder.as_str().to_lowercase();
             parts.iter().all(|part| path.contains(part))
         };
         self.recent
@@ -200,7 +201,7 @@ impl Start {
         let found = self.found(cx).into_iter().nth(self.selected);
         let entered = self.search.read(cx).value().trim().to_owned();
         match found {
-            Some(folder) => self.take(folder, cx),
+            Some(folder) => self.look_for(folder.as_str(), cx),
             None if entered.is_empty() => {}
             None => self.look_for(&entered, cx),
         }
@@ -215,6 +216,7 @@ impl Start {
         cx.notify();
     }
 
+    /// One that the user has found on this computer.
     pub fn take(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.look_for(&folder.to_string_lossy(), cx);
     }
@@ -242,7 +244,7 @@ impl Start {
             let _ = this.update(cx, |this, cx| {
                 match found {
                     Ok(folder) => {
-                        this.folder = Some(folder);
+                        this.folder = Some(Folder::from_path(&folder));
                         this.has_declined = false;
                         this.has_trusted = false;
                         cx.emit(Event::Chosen);
@@ -344,17 +346,17 @@ impl Start {
             .overflow_hidden()
     }
 
-    fn folder_line(&self, folder: &Path, cx: &Context<Self>) -> Div {
+    fn folder_line(&self, folder: &Folder, cx: &Context<Self>) -> Div {
         let name = div()
             .flex_none()
             .font_weight(FontWeight::MEDIUM)
-            .child(words::folder(folder));
+            .child(folder.name().to_owned());
         let path = div()
             .min_w_0()
             .truncate()
             .text_size(cx.small())
             .text_color(cx.quiet())
-            .child(words::path(folder, self.home.as_deref()));
+            .child(self.host(cx).paths.show(folder));
         div()
             .flex_1()
             .min_w_0()
@@ -383,7 +385,9 @@ impl Start {
                         false => row.hover(|row| row.bg(theme.list_hover)),
                     })
                     .child(line)
-                    .on_click(cx.listener(move |this, _, _, cx| this.take(folder.clone(), cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.look_for(folder.as_str(), cx);
+                    }))
             })
             .collect();
         let has_rows = !rows.is_empty();
@@ -426,7 +430,7 @@ impl Start {
             .into_any_element()
     }
 
-    fn chosen(&self, folder: &Path, cx: &mut Context<Self>) -> AnyElement {
+    fn chosen(&self, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
         let line = div()
             .h(cx.space(2.9))
             .px(cx.space(0.9))
@@ -449,9 +453,9 @@ impl Start {
         self.card(cx).child(line).children(trust).into_any_element()
     }
 
-    fn trust_question(&self, folder: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+    fn trust_question(&self, folder: &Folder, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let name = words::folder(folder);
+        let (name, on) = (folder.name(), self.host(cx).on());
         let text = |text: &'static str| {
             div()
                 .text_size(cx.small())
@@ -469,7 +473,7 @@ impl Start {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Do you trust what's in \"{name}\"?")),
+                    .child(format!("Do you trust what's in \"{name}\"{on}?")),
             )
             .child(text(
                 "If you do, the agent works in it without asking you. It changes files, runs \

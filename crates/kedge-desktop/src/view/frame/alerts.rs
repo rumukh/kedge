@@ -88,20 +88,28 @@ impl Frame {
         let Some(entry) = hosts.entry(&key) else {
             return;
         };
+        let host = hosts.get(&key.host);
         let text = match (moment, entry.state) {
-            (Moment::Asks, State::Asks) => "The agent needs your answer.".to_owned(),
+            (Moment::Asks, State::Asks) if host.can_change() => {
+                "The agent needs your answer.".to_owned()
+            }
+            (Moment::Asks, State::Asks) => "The agent needs an answer.".to_owned(),
             (Moment::Failed, State::Failed) if !entry.is_read => {
                 "The agent couldn't go on.".to_owned()
             }
             (Moment::Done, State::New) => {
-                let chat = hosts.get(&key.host).chat(&key.chat());
+                let chat = host.chat(&key.chat());
                 let words = chat.and_then(message::last_words);
                 words.unwrap_or_else(|| "The agent is done.".into())
             }
             // It isn't like that any more, or somebody has seen it.
             _ => return,
         };
-        let title = entry.title.clone();
+        // Windows cuts off the end of a long title.
+        let title = match host.place() {
+            Some(place) => format!("{place}: {}", entry.title),
+            None => entry.title.clone(),
+        };
         self.take_back(|alert| alert.key == key, cx);
         let alert = Alert { key, title, text };
         if !cx.global::<IsTest>().0 {

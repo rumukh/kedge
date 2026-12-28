@@ -21,12 +21,17 @@ mod desktop;
 #[cfg(not(windows))]
 #[path = "desktop/others.rs"]
 mod desktop;
+#[path = "desktop/devices.rs"]
+mod devices;
 #[path = "desktop/driver.rs"]
 mod driver;
 #[cfg(windows)]
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;
+#[allow(dead_code)]
+#[path = "all/pair.rs"]
+mod pair;
 #[path = "../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
 #[allow(dead_code)]
@@ -55,7 +60,8 @@ fn main() {
         return println!("Without KEDGE_WINDOWS, no test of the desktop app runs here.");
     }
     match std::env::var(driver::PART) {
+        Ok(part) if part.starts_with("devices/") => devices::play(&part),
         Ok(part) => tests::play(&part),
-        Err(_) => driver::run_all(tests::ALL, tests::ON_REQUEST),
+        Err(_) => driver::run_all(&[tests::ALL, devices::ALL], tests::ON_REQUEST),
     }
 }

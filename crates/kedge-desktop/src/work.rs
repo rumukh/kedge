@@ -3,7 +3,7 @@
 //! All of this can be repeated if nobody knows whether it has worked: names and IDs come from
 //! here, and the host counts each of them once.
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use ahp_types::{
     actions::StateAction,
@@ -18,14 +18,16 @@ use ahp_types::{
 use jiff::Timestamp;
 use kedge_link::{
     client::Failure,
-    extension::{self, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder, UseModel},
-    files,
+    extension::{
+        self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder,
+        UseModel,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::link::Link;
+use crate::{folder::Folder, link::Link};
 
 /// How long to wait before something is sent again that the host couldn't save.
 const PAUSES: [Duration; 4] = [
@@ -96,8 +98,7 @@ pub async fn insist<F: Future<Output = Done>>(
 impl Link {
     /// It's fine if there's one with this name already. This may have created it before the
     /// connection broke.
-    pub async fn create(&self, session: &str, folder: &Path) -> Done {
-        let folder = files::uri(folder);
+    pub async fn create(&self, session: &str, folder: &str) -> Done {
         let params = json!({ "channel": session, "workingDirectories": [folder] });
         match self.request::<Value>("createSession", params).await {
             Err(failure) if failure.code() == Some(SESSION_ALREADY_EXISTS) => Ok(()),
@@ -129,10 +130,10 @@ impl Link {
     }
 
     /// From now on, the agent works in this folder. Only while it isn't working.
-    pub async fn move_session(&self, session: &str, folder: &Path) -> Done {
+    pub async fn move_session(&self, session: &str, folder: Uri) -> Done {
         let params = MoveSession {
             channel: session.to_owned(),
-            folder: files::uri(folder),
+            folder,
         };
         let done = self.request::<Value>(extension::MOVE_SESSION, params).await;
         done.map(drop)
@@ -233,14 +234,31 @@ impl Link {
     pub async fn read(&self, params: ResourceReadParams) -> Result<ResourceReadResult, Failure> {
         self.request("resourceRead", params).await
     }
+
+    /// What fits to this text in a folder of the host. If it isn't complete, there may be more the
+    /// next time.
+    pub async fn find_files(
+        &self,
+        folder: &str,
+        text: &str,
+        most: u32,
+    ) -> Result<FoundFiles, Failure> {
+        let params = FindFiles {
+            channel: HOST.into(),
+            folder: folder.to_owned(),
+            text: text.to_owned(),
+            most,
+        };
+        self.request(extension::FIND_FILES, params).await
+    }
 }
 
 /// The host itself.
 impl Link {
-    pub async fn trust(&self, folder: &Path, trusted: bool) -> Done {
+    pub async fn trust(&self, folder: &Folder, trusted: bool) -> Done {
         let params = TrustFolder {
             channel: HOST.into(),
-            folder: folder.to_string_lossy().into_owned(),
+            folder: folder.as_str().to_owned(),
             trusted,
         };
         let done = self.request::<Value>(extension::TRUST_FOLDER, params).await;
