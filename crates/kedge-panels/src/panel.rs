@@ -457,12 +457,14 @@ impl Panel {
             event,
             confirmed: Some(confirmation),
         };
-        let again = move |window: &mut Window, cx: &mut App| {
-            let sending = sending.clone();
-            let _ = this.update(cx, |this, cx| this.act(sending, window, cx));
+        let answered = move |is_yes: bool, window: &mut Window, cx: &mut App| {
+            if is_yes {
+                let _ = this.update(cx, |this, cx| this.act(sending, window, cx));
+            }
         };
-        ask(&self.extension, &question, again, window, cx);
+        ask(&self.extension, &question, answered, window, cx);
     }
+
     fn click(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let event = Did::Click { id: id.to_owned() };
         // Whoever clicks twice wants it once.

@@ -880,6 +880,11 @@ impl<S: Shaper> Field<S> {
     /// The app couldn't do anything with a prompt.
     pub fn failed(&mut self, id: PromptId, reason: String) {
         self.notify(reason);
+        self.put_back(id);
+    }
+
+    /// The same if somebody else tells the user why.
+    pub fn put_back(&mut self, id: PromptId) {
         self.arrive_soon(Later::PutBack(id));
     }
 

@@ -1,9 +1,9 @@
 //! Themes of extensions: which one is on, and what becomes of it when its extension changes.
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
-    Context, SharedString, Window,
+    App, Context, SharedString, Window,
     component::{ActiveTheme as _, WindowExt as _, button::Button, notification::Notification},
 };
 use kedge_link::extensions::{ListedStatus, Suggested, Theme, quoted};
@@ -37,6 +37,26 @@ fn choose(settings: &mut Settings, extension: &str, theme: &Theme, is_dark: bool
     }
 }
 
+/// Undoes what [`choose`] has done. `before` and `after` are the settings from back then. Whatever
+/// the user has changed since stays.
+fn take_back(settings: &mut Settings, before: &Settings, after: &Settings) {
+    if settings.appearance == after.appearance {
+        settings.appearance = before.appearance;
+    }
+    let name = |settings: &Settings, is_dark: bool| {
+        let chosen = settings.theme(is_dark)?;
+        Some((chosen.extension.clone(), chosen.theme.name.clone()))
+    };
+    for is_dark in [false, true] {
+        if name(settings, is_dark) == name(after, is_dark)
+            && name(before, is_dark) != name(after, is_dark)
+        {
+            let theme = before.theme(is_dark).cloned();
+            *settings.theme_mut(is_dark) = theme;
+        }
+    }
+}
+
 /// A theme changes with its extension, and it's off as long as that is.
 fn follow(settings: &mut Settings, extensions: &Extensions) {
     for is_dark in [false, true] {
@@ -49,7 +69,7 @@ fn follow(settings: &mut Settings, extensions: &Extensions) {
             }
             continue;
         };
-        let is_on = extension.status == ListedStatus::On && !extensions.is_safe();
+        let is_on = extension.status == ListedStatus::On;
         let mut themes = extension.manifest.themes.iter();
         let is_it = |theme: &&Theme| theme.name == chosen.theme.name && theme.dark == is_dark;
         let theme = themes.find(is_it).filter(|_| is_on);
@@ -111,43 +131,46 @@ impl Frame {
         if is_here {
             change_settings(cx, |settings| choose(settings, &extension, &theme, is_dark));
         }
+        let after = cx.global::<Settings>().clone();
         let title = quoted(&safe::line(&theme.title));
         let text: SharedString = match is_here {
             true => format!("The agent has switched to the theme {title}.").into(),
             false => format!("An agent has made the theme {title}.").into(),
         };
+        let this = cx.weak_entity();
+        // The user may click when much has changed.
+        let act = Rc::new(move |cx: &mut App| {
+            let _ = this.update(cx, |this, cx| match is_here {
+                true => {
+                    change_settings(cx, |settings| take_back(settings, &before, &after));
+                    this.follow_themes(cx);
+                }
+                false => this.choose_theme(Some((&extension, &theme.name)), cx),
+            });
+        });
         let note = Notification::new()
             .id::<Note>()
             .message(text)
             .action(move |_, _, cx| {
-                let (before, extension, theme) = (before.clone(), extension.clone(), theme.clone());
+                let act = act.clone();
                 let label = if is_here { "Undo" } else { "Use it" };
                 Button::new("colours")
                     .outline()
                     .label(label)
                     .on_click(cx.listener(move |note, _, window, cx| {
-                        change_settings(cx, |settings| match is_here {
-                            // Whatever else the user has set in the meantime stays.
-                            true => {
-                                settings.appearance = before.appearance;
-                                settings.light_theme.clone_from(&before.light_theme);
-                                settings.dark_theme.clone_from(&before.dark_theme);
-                            }
-                            false => choose(settings, &extension, &theme, is_dark),
-                        });
+                        act(cx);
                         note.dismiss(window, cx);
                     }))
             });
         window.push_notification(note, cx);
         self.paint_soon();
-        cx.spawn_in(window, async move |_, cx| {
+        // The one before doesn't count any more.
+        self.extending.colours = cx.spawn_in(window, async move |_, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = cx.update(|window, cx| window.remove_notification::<Note>(cx));
-        })
-        .detach();
+        });
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +194,27 @@ mod tests {
         assert!(settings.has_theme("night", &theme("ink", true)));
         assert!(!settings.has_theme("night", &theme("paper", true)));
         assert!(!settings.has_theme("day", &theme("ink", true)));
+    }
+
+    #[test]
+    fn undo_only_takes_back_what_the_agent_has_changed() {
+        let mut before = Settings::default();
+        choose(&mut before, "old", &theme("paper", false), false);
+        let mut after = before.clone();
+        choose(&mut after, "new", &theme("sand", false), false);
+        choose(&mut after, "new", &theme("ink", true), false);
+
+        let mut settings = after.clone();
+        take_back(&mut settings, &before, &after);
+        assert_eq!(settings, before);
+
+        // In the meantime, the user has chosen other dark colours and a larger text.
+        let mut settings = after.clone();
+        choose(&mut settings, "mine", &theme("night", true), true);
+        settings.text = crate::settings::TextSize::Large;
+        take_back(&mut settings, &before, &after);
+        assert!(settings.has_theme("old", &theme("paper", false)));
+        assert!(settings.has_theme("mine", &theme("night", true)));
+        assert_eq!(settings.text, crate::settings::TextSize::Large);
     }
 }

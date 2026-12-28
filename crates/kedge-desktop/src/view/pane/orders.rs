@@ -5,7 +5,10 @@ use std::path::Path;
 use gpui_kit::{App, AppContext, Context, Entity};
 use kedge_core::id::PromptId;
 use kedge_editor::{Outgoing, Part, Prompt};
-use kedge_panels::{Extensions, commands::Order};
+use kedge_panels::{
+    Extensions,
+    commands::{End, Order},
+};
 use kedge_transcript::{
     drawings::{self, Painters},
     safe,
@@ -90,10 +93,21 @@ impl Pane {
         };
         match self.read_order(&outgoing, cx) {
             Some(_) if self.start.is_some() => self.send(outgoing, cx),
-            Some(order) => cx.emit(Event::Run(order)),
+            Some(order) => cx.emit(Event::Run(order, None)),
             // The extension is gone.
             None => {}
         }
+    }
+
+    /// A command from this prompt is over.
+    pub fn command_ended(&mut self, id: PromptId, end: End, cx: &mut Context<Self>) {
+        self.orders.retain(|order| *order != id);
+        self.editor.update(cx, |editor, cx| match end {
+            End::Done => editor.arrived(id, cx),
+            End::Failed => editor.put_back(id, cx),
+        });
+        self.save(cx);
+        cx.notify();
     }
 
     /// What this prompt wants from an extension. `None` if it's for the agent.

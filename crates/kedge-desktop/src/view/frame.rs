@@ -43,6 +43,8 @@ mod picker;
 mod session;
 mod themes;
 
+pub use extensions::be_careful;
+
 const NARROWEST_LIST: f32 = 200.0;
 const WIDEST_LIST: f32 = 520.0;
 
@@ -459,7 +461,9 @@ impl Frame {
         cx.subscribe_in(pane, window, |this, pane, event, window, cx| {
             match event {
                 pane::Event::Scrolled => this.remember_place(pane, cx),
-                pane::Event::Run(order) => return this.run(order.clone(), window, cx),
+                pane::Event::Run(order, prompt) => {
+                    return this.run(order.clone(), pane, *prompt, window, cx);
+                }
                 pane::Event::Changed | pane::Event::Started => {
                     this.tell_unsent(cx);
                     this.tell_known_skills(pane, cx);

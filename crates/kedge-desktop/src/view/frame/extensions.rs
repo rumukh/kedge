@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 
 use gpui_kit::{
     App, AppContext as _, Context, CursorStyle, Div, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, Styled as _, Window,
+    MouseButton, ParentElement as _, SharedString, Styled as _, Task, Window,
     component::{
         ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -13,10 +13,11 @@ use gpui_kit::{
     },
     div, px,
 };
+use kedge_core::id::PromptId;
 use kedge_panels::{
     Area, Extensions, News, PanelName,
     area::{self, Event},
-    commands::Order,
+    commands::{Order, WhenOver},
     door::Door,
     keys::{self, Keyed, Pressed},
     manage,
@@ -26,7 +27,7 @@ use kedge_transcript::{link::Target, view::icon::Icon};
 use super::{Drag, Frame, WIDEST_LIST};
 use crate::{
     settings::Settings,
-    store::{self, Store},
+    store::{self, Loaded, Store},
     view::{
         change_settings,
         commands::{self, WINDOW, tip},
@@ -51,11 +52,24 @@ const MOST_CRASHES: usize = 2;
 /// Once the app has been there for so long, a crash has nothing to do with its start.
 const PROBATION: Duration = Duration::from_secs(60);
 
+/// If the app has crashed each time lately, an extension may be the reason. Then nothing of them
+/// counts from the start on, not even their colours.
+pub fn be_careful(loaded: &mut Loaded, store: &Store) {
+    let crashes = loaded.crashes;
+    if crashes >= MOST_CRASHES && !loaded.settings.safe_mode {
+        tracing::warn!("the app has crashed {crashes} times, so it leaves out extensions");
+        loaded.settings.safe_mode = true;
+        store.save_settings(&loaded.settings);
+    }
+}
+
 /// Everything that the frame has for extensions.
 pub struct Extending {
     known: Entity<Extensions>,
     area: Entity<Area>,
     has_crashed: bool,
+    /// Removes the note about new colours after a while.
+    pub(super) colours: Task<()>,
 }
 
 impl Extending {
@@ -90,6 +104,7 @@ impl Extending {
             known,
             area,
             has_crashed: false,
+            colours: Task::ready(()),
         }
     }
 }
@@ -100,15 +115,9 @@ impl Frame {
         &self.extending.area
     }
 
-    /// The app has just been started. If it has crashed each time lately, an extension may be the
-    /// reason.
+    /// The app has just been started, and nobody knows yet whether that goes well.
     pub(super) fn begin_probation(&mut self, crashes: usize, cx: &mut Context<Self>) {
-        if crashes >= MOST_CRASHES {
-            tracing::warn!("the app has crashed {crashes} times, so it leaves out extensions");
-            self.extending.has_crashed = true;
-            let known = self.extending.known.clone();
-            known.update(cx, |known, cx| known.set_safe(true, cx));
-        }
+        self.extending.has_crashed = crashes >= MOST_CRASHES;
         let Some(store) = cx.try_global::<Store>() else {
             return;
         };
@@ -146,11 +155,27 @@ impl Frame {
         pane.update(cx, |pane, cx| pane.extend(known, cx));
     }
 
-    /// Runs a command of an extension. Its session is there.
-    pub(super) fn run(&mut self, order: Order, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs a command of an extension. Its session is there. If it comes from a prompt, the pane
+    /// keeps that until the command is over.
+    pub(super) fn run(
+        &mut self,
+        order: Order,
+        pane: &Entity<Pane>,
+        prompt: Option<PromptId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.paint_soon();
         let door = self.extending.known.read(cx).door.clone();
-        kedge_panels::commands::run(&door, order, window, cx);
+        let when_over = prompt.map(|prompt| {
+            // The pane stays as long as this does, also if the user goes somewhere else.
+            let pane = pane.clone();
+            let tell = move |end, cx: &mut App| {
+                pane.update(cx, |pane, cx| pane.command_ended(prompt, end, cx));
+            };
+            Box::new(tell) as WhenOver
+        });
+        kedge_panels::commands::run(&door, order, when_over, window, cx);
     }
 
     /// Somebody has pressed a key of an extension.
@@ -186,7 +211,8 @@ impl Frame {
         match self.pane().cloned() {
             Some(pane) => pane.update(cx, |pane, cx| pane.run(extension, command, cx)),
             None => {
-                let note = Notification::info("Open a session first, because this works in one.");
+                let why = "Open a session first, because this works in one.";
+                let note = Notification::new().message(why);
                 window.push_notification(note, cx);
             }
         }

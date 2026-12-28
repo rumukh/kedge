@@ -102,6 +102,15 @@ impl Color {
             .unwrap_or(end)
     }
 
+    /// Moves towards the page until this text can be read on it, as it can on the page.
+    fn under(self, text: Self, page: Self, least: f32) -> Self {
+        let steps = (0..=20).map(|step| self.mix(page, step as f32 / 20.0));
+        steps
+            .into_iter()
+            .find(|it| it.contrast(text) >= least)
+            .unwrap_or(page)
+    }
+
     fn solid(self) -> Value {
         self.with_share(None)
     }
@@ -134,14 +143,21 @@ pub fn apply(theme: &Theme, colors: &mut Colors, code: &mut Colors) {
     // Towards the text, so it's brighter in a dark theme and darker in a light one.
     let ink = theirs("text").unwrap_or_else(|| own("foreground"));
     let ink = ink.readable_on(&[page], TEXT);
-    let raised = |share: f32| page.mix(ink, share);
+    // All backgrounds have the same text, so none can be dark if another one is bright.
+    let end = match ink.light() > page.light() {
+        true => WHITE,
+        false => BLACK,
+    };
+    let raised = |share: f32| page.mix(ink, share).under(end, page, TEXT);
     let (soft, firm) = (raised(0.055), raised(0.095));
     let surface = theirs("surface").unwrap_or_else(|| match theme.dark {
         true => page.mix(WHITE, 0.04),
         false => page.mix(WHITE, 0.6),
     });
+    let surface = surface.under(end, page, TEXT);
     let side =
         theirs("sidebar").unwrap_or_else(|| page.mix(BLACK, if theme.dark { 0.22 } else { 0.04 }));
+    let side = side.under(end, page, TEXT);
     let behind = [page, soft, firm, surface, side];
     let ink = ink.readable_on(&behind, TEXT);
     let quiet = theirs("muted").unwrap_or_else(|| ink.mix(page, 0.35));
@@ -188,11 +204,13 @@ pub fn apply(theme: &Theme, colors: &mut Colors, code: &mut Colors) {
         set(name, border.solid());
     }
     set("input.border", border.mix(ink, 0.12).solid());
-    set("accent.background", page.mix(accent, 0.14).solid());
+    let marked = page.mix(accent, 0.14).under(ink, page, TEXT);
+    set("accent.background", marked.solid());
     for name in ["caret", "ring", "drag.border"] {
         set(name, accent.solid());
     }
-    let selection = theirs("selection").map_or_else(|| accent.thin(0.25), Color::solid);
+    let selection = theirs("selection").map(|color| color.under(ink, page, SIGN));
+    let selection = selection.map_or_else(|| accent.thin(0.25), Color::solid);
     set("selection.background", selection);
     set("list.active.background", accent.thin(0.14));
     set("drop_target.background", accent.thin(0.14));
@@ -395,6 +413,46 @@ mod tests {
                 let keyword = code["keyword"]["color"].as_str().unwrap();
                 let keyword = Color::read(keyword, page).unwrap();
                 assert!(keyword.contrast(page) >= TEXT - 0.05, "{given}, {dark}");
+            }
+        }
+    }
+
+    /// Menus, lists and buttons have backgrounds of their own.
+    #[test]
+    fn all_text_can_be_read_where_it_is() {
+        let some = [
+            "#000000", "#ffffff", "#777777", "#757575", "#ff0000", "#00ff00", "#0000ff", "#ffff00",
+            "#1e1e2e", "#cccccc",
+        ];
+        let at = |index: usize| some[index % some.len()];
+        for index in 0..some.len().pow(3) {
+            let (page, surface, text) = (index, index / 10, index / 100);
+            let given = json!({
+                "background": at(page), "surface": at(surface), "text": at(text),
+                "sidebar": at(surface + text), "selection": at(page + text),
+                "accent": at(page + surface), "muted": at(page + surface + text),
+            });
+            let (colors, _) = applied(&theme(index % 2 == 0, given.clone()));
+            for (text, behind, least) in [
+                ("foreground", "background", TEXT),
+                ("popover.foreground", "popover.background", TEXT),
+                ("sidebar.foreground", "sidebar.background", TEXT),
+                ("accent.foreground", "accent.background", TEXT),
+                ("link", "popover.background", TEXT),
+                ("secondary.foreground", "secondary.background", TEXT),
+                (
+                    "sidebar.accent.foreground",
+                    "sidebar.accent.background",
+                    SIGN,
+                ),
+                ("foreground", "selection.background", SIGN),
+                ("muted.foreground", "popover.background", SIGN),
+                ("muted.foreground", "sidebar.background", SIGN),
+                ("danger.background", "popover.background", SIGN),
+            ] {
+                let contrast = color(&colors, text).contrast(color(&colors, behind));
+                let is_fine = contrast >= least - 0.05;
+                assert!(is_fine, "{given}: {text} has {contrast} on {behind}");
             }
         }
     }

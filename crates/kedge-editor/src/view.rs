@@ -295,6 +295,12 @@ impl Editor {
         self.follow_up(cx);
     }
 
+    /// The same if somebody else tells the user why.
+    pub fn put_back(&mut self, id: PromptId, cx: &mut Context<Self>) {
+        self.field.put_back(id);
+        self.follow_up(cx);
+    }
+
     /// Puts a waiting prompt into the editor, so that the user can change it. The draft stays as it
     /// is and comes back afterwards. `key` is whatever the app calls it.
     ///

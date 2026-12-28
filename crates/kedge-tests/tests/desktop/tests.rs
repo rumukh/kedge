@@ -152,7 +152,7 @@ pub const ALL: &[Test] = &[
 ];
 
 /// The app can't start a host, so there's only the one of the test.
-fn start_alone(rig: &Rig, name: &str) -> Process {
+pub fn start_alone(rig: &Rig, name: &str) -> Process {
     Process::start_with(rig, name, &[("KEDGE_HOST", OsStr::new("nothing"))])
 }
 
@@ -334,7 +334,7 @@ fn is_changing(pane: &Pane, cx: &App) -> bool {
     pane.editor.read(cx).changing().is_some()
 }
 
-fn draft(pane: &Pane, cx: &App) -> String {
+pub fn draft(pane: &Pane, cx: &App) -> String {
     pane.editor.read(cx).draft().prompt().plain_text()
 }
 

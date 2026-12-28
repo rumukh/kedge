@@ -20,7 +20,7 @@ use serde_json::json;
 use crate::{
     driver::{Driver, Part as Process, play as play_with},
     rig::Rig,
-    tests::{project, real_host, start},
+    tests::{draft, project, real_host, start, start_alone},
 };
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
@@ -102,6 +102,14 @@ pub fn users_run_commands() {
     rig.file("kitchen.ts", KITCHEN);
     rig.start_host();
     Process::start(&rig, "extensions/commands").finish();
+    // The host is gone while the user runs one, and then they close the app.
+    let app = start_alone(&rig, "extensions/commands without a host");
+    crate::rig::wait_until("the app", || rig.project().join("ready").exists());
+    rig.kill_host();
+    rig.file("gone", "");
+    app.finish();
+    rig.start_host();
+    Process::start(&rig, "extensions/commands again").finish();
 }
 
 /// They stay after a restart, also as long as the host isn't there.
@@ -153,6 +161,8 @@ pub fn play(part: &str) {
         "extensions/themes" => play_with(themes),
         "extensions/themes after a restart" => play_with(themes_again),
         "extensions/commands" => play_with(commands),
+        "extensions/commands without a host" => play_with(commands_without_host),
+        "extensions/commands again" => play_with(commands_again),
         "extensions/live" => play_with(live),
         "extensions/drawn" => play_with(drawn),
         "extensions/drawn after a restart" => play_with(drawn_again),
@@ -438,8 +448,13 @@ async fn commands(app: &mut Driver) {
 
     app.type_in("/kitchen.burn");
     app.press("enter");
-    app.wait(Duration::from_millis(700)).await;
+    // The user can repair it and try it again.
+    let failed = "/kitchen.burn";
+    app.until_pane("the text again", |pane, cx| draft(pane, cx) == failed)
+        .await;
+    app.wait(Duration::from_millis(400)).await;
     app.picture("5-failed");
+    app.press("ctrl-a");
     app.type_in("/kitchen.explain");
     app.press("enter");
     app.until_dialog(true).await;
@@ -461,8 +476,14 @@ async fn commands(app: &mut Driver) {
     app.until_pane("folder", |pane, cx| pane.folder(cx).is_some())
         .await;
     app.until_editor().await;
+    app.press("ctrl-m");
+    app.type_in("small");
+    app.press("enter");
+    let is_small = |pane: &Pane, cx: &App| pane.model(cx).is_some_and(|it| it.id.contains("small"));
+    app.until_pane("another model", is_small).await;
     app.press("ctrl-shift-b");
     app.until_pane("a session", |pane, _| !pane.is_new()).await;
+    app.until_pane("the same model", is_small).await;
     app.until_it("the first cup here", |frame, cx| says(frame, cx, "1 cups"))
         .await;
     app.until_chat("an empty chat", |chat| {
@@ -600,6 +621,37 @@ async fn after_that(app: &mut Driver) {
 }
 
 /// The background of the window, such as `#fdfdfd`.
+async fn commands_without_host(app: &mut Driver) {
+    app.until_it("panel", |frame, cx| says(frame, cx, "1 cups"))
+        .await;
+    let file = |name: &str| std::path::Path::new(&project()).join(name);
+    std::fs::write(file("ready"), "").unwrap();
+    while !file("gone").exists() {
+        app.wait(Duration::from_millis(10)).await;
+    }
+    app.until_editor().await;
+    app.type_in("/kitchen.brew 5");
+    app.press("enter");
+    app.wait(Duration::from_secs(1)).await;
+    assert!(app.look(|pane, cx| pane.editor.read(cx).is_empty()));
+    app.picture("waits");
+}
+
+/// Nobody knows whether it was done, so the user decides.
+async fn commands_again(app: &mut Driver) {
+    let text = "/kitchen.brew 5";
+    app.until_pane("the text again", |pane, cx| draft(pane, cx) == text)
+        .await;
+    app.until_it("panel", |frame, cx| says(frame, cx, "1 cups"))
+        .await;
+    app.picture("text");
+    app.press("enter");
+    app.until_it("coffee", |frame, cx| says(frame, cx, "6 cups"))
+        .await;
+    app.until_pane("no text", |pane, cx| draft(pane, cx).is_empty())
+        .await;
+}
+
 fn background(app: &mut Driver) -> String {
     let color = app.window(|_, cx| cx.theme().background.to_rgb());
     let byte = |part: f32| (part * 255.0).round() as u8;

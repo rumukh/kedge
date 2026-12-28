@@ -98,7 +98,7 @@ fn config(mode: ThemeMode, fonts: &Fonts, settings: &Settings) -> Rc<ThemeConfig
         ThemeMode::Dark => ("Kedge dark", dark(), dark_code()),
     };
     let chosen = settings.theme(mode == ThemeMode::Dark);
-    if let Some(chosen) = chosen.filter(|chosen| !chosen.is_off) {
+    if let Some(chosen) = chosen.filter(|chosen| !chosen.is_off && !settings.safe_mode) {
         theme::apply(&chosen.theme, &mut colors, &mut code);
     }
     let config = json!({

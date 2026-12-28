@@ -86,8 +86,9 @@ pub enum Event {
     Started,
     /// The user is at another place in the chat.
     Scrolled,
-    /// A command of an extension can run now, because its session is there.
-    Run(Order),
+    /// A command of an extension can run now, because its session is there. If it comes from a
+    /// prompt, [`Pane::command_ended`] wants to know when it's over.
+    Run(Order, Option<PromptId>),
 }
 
 pub struct Pane {
@@ -108,7 +109,7 @@ pub struct Pane {
     sending: Vec<Sending>,
     /// Those of them that the agent should get when it's done.
     later: Vec<PromptId>,
-    /// Those of them that aren't for the agent, but for an extension.
+    /// Prompts for an extension that aren't done yet.
     orders: Vec<PromptId>,
     /// Changes of waiting prompts from before the app was closed. Only the chat knows what else
     /// belongs to these prompts, so they go out when it's there.
@@ -759,6 +760,10 @@ impl Pane {
                 link.create(&session, &folder).await?;
                 link.subscribe(&session, None).await?;
                 link.subscribe(&chat, Some(TURNS)).await?;
+                // A prompt says it itself.
+                if let (What::Order, Some(model)) = (&what, &model) {
+                    link.use_model(&chat, model.clone()).await?;
+                }
             }
             let prompt = message::message(&outgoing.prompt, model, kept);
             let trouble = |problem| drop(trouble.send(problem));
@@ -824,10 +829,12 @@ impl Pane {
         let order = sending.and_then(|at| self.sending.remove(at).order);
         self.lock_start(cx);
         self.later.retain(|later| *later != id);
-        self.orders.retain(|order| *order != id);
         if let (Some(order), Ok(())) = (order, &done) {
-            cx.emit(Event::Run(order));
+            // What the user has written stays in the draft until it's done.
+            cx.emit(Event::Run(order, Some(id)));
+            return cx.notify();
         }
+        self.orders.retain(|order| *order != id);
         self.editor.update(cx, |editor, cx| match done {
             Ok(()) => editor.arrived(id, cx),
             Err(problem) => editor.failed(id, problem.to_string(), cx),
