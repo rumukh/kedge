@@ -200,7 +200,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kedge-builder"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "kedge-contain",
  "kedge-extension-messages",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-contain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "rustix",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-extension-messages"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "kedge-text",
  "serde",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "kedge-text"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "libc"
