@@ -8,7 +8,7 @@
 
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::{
     devices::{in_the_background, make_session, pair_with_home, start_server},
-    driver::{Driver, Part},
+    driver::{Driver, Part, pictures},
     pair::{Pair, Weather, introduce},
     rig::{Rig, Talk, message, text},
     tests::{data, draft, project, tell_the_rig},
@@ -161,7 +161,7 @@ pub fn wander() {
 
 /// What the app has saved, for whoever wants to know what has gone wrong. It's next to the pictures.
 fn keep(pair: &Pair) {
-    let Some(to) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) else {
+    let Some(to) = pictures() else {
         return;
     };
     let from = pair.laptop.place.folder.join("desktop");

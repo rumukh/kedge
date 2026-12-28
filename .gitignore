@@ -3,3 +3,5 @@ target/
 .env
 .env.*
 node_modules/
+# What tests see. It belongs somewhere else, see KEDGE_PICTURES.
+/crates/kedge-tests/**/*.png

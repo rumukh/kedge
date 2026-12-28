@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::OsStr,
     panic,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
     time::{Duration, Instant},
 };
@@ -82,6 +82,14 @@ pub fn run_all(tests: &[&[Test]], on_request: &[Test]) {
 
 /// Another process that uses the app.
 pub struct Part(Child);
+
+/// The folder for pictures, if somebody wants to have some. They must never get into the repository,
+/// so a path that isn't complete starts in the folder for temporary files, and nothing at all is no
+/// path.
+pub fn pictures() -> Option<PathBuf> {
+    let folder = env::var_os("KEDGE_PICTURES").filter(|folder| !folder.is_empty())?;
+    Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder))
+}
 
 impl Part {
     pub fn start(rig: &Rig, name: &str) -> Self {
@@ -530,7 +538,7 @@ impl Driver {
 
     /// For people who want to see what a test sees.
     pub fn picture(&mut self, name: &str) {
-        let Some(folder) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) else {
+        let Some(folder) = pictures() else {
             return;
         };
         let part = env::var(PART).unwrap().replace(['/', ':'], "-");
