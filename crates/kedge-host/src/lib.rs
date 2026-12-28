@@ -35,6 +35,7 @@ mod host;
 mod hub;
 mod imports;
 mod log;
+mod memory;
 mod models;
 mod names;
 mod network;

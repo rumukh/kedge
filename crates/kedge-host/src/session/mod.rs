@@ -54,7 +54,7 @@ use crate::{
     history::{self, Limit},
     host::Host,
     hub::{ConnectionId, Hub, Place, Reply},
-    names,
+    memory, names,
     rpc::Fault,
     sessions::{Inbox, Pulse},
 };
@@ -365,6 +365,7 @@ impl Actor {
                 }
                 self.coming = None;
                 if sessions.leave(self.id) {
+                    memory::give_back();
                     return;
                 }
             }

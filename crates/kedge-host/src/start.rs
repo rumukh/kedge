@@ -36,7 +36,7 @@ use crate::{
     handover::{self, Handover},
     host::{Found, Host},
     log::Log,
-    network,
+    memory, network,
     session::Job,
     settings::{Remembered, Settings},
     websocket,
@@ -120,6 +120,7 @@ pub fn main_with_check(
     // This remembers it before it's gone from the environment.
     let _ = own_folder();
     mark_children();
+    memory::prepare();
     // So that the host stays when the terminal of whoever has started it goes. It fails if that
     // has already happened.
     #[cfg(unix)]
