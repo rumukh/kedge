@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ahp_types::{
@@ -46,6 +46,10 @@ const IMAGES: &str = "images";
 
 /// How long to wait before writing again what couldn't be written.
 const PAUSE: Duration = Duration::from_secs(1);
+
+/// Images that no draft has stay for so long, and this is also how often the app looks for them.
+/// The user may bring one back, or another app may be about to save a draft with it.
+const KEEP_IMAGES: Duration = Duration::from_secs(600);
 
 /// The skills of so many folders are remembered.
 const MOST_FOLDERS: usize = 100;
@@ -369,7 +373,7 @@ pub struct Late {
 /// Reads everything. Blocks.
 pub fn load(folder: &Path) -> Loaded {
     let loaded = read_all(folder, true);
-    remove_old_images(folder, &loaded.drafts);
+    remove_old_images(folder, Duration::ZERO, &mut HashSet::new());
     loaded
 }
 
@@ -426,22 +430,45 @@ fn read<T: DeserializeOwned>(path: &Path, is_ours: bool) -> Option<T> {
     }
 }
 
-fn remove_old_images(folder: &Path, drafts: &[Saved]) {
-    let used = drafts.iter().flat_map(|saved| saved.draft.images());
-    let used: HashSet<&str> = used.map(|image| image.blob.0.as_str()).collect();
-    for entry in fs::read_dir(folder.join(IMAGES))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if entry
-            .file_name()
-            .to_str()
-            .is_none_or(|name| !used.contains(name))
-        {
-            let _ = fs::remove_file(entry.path());
+/// Deletes images that no draft has, unless they're newer than this, and takes them out of `on_disk`.
+fn remove_old_images(folder: &Path, keep: Duration, on_disk: &mut HashSet<BlobId>) {
+    let removed = find_old_images(folder, keep).and_then(|old| {
+        old.into_iter().try_for_each(|name| {
+            fs::remove_file(folder.join(IMAGES).join(&name))?;
+            on_disk.remove(&BlobId(name));
+            Ok(())
+        })
+    });
+    if let Err(error) = removed {
+        tracing::warn!("can't delete old images: {error}");
+    }
+}
+
+/// If a draft can't be read, nobody knows which images it has, so this fails. A damaged one counts as
+/// well, because somebody may repair it. So this looks for the names, and doesn't care what else is
+/// in there.
+fn find_old_images(folder: &Path, keep: Duration) -> io::Result<HashSet<String>> {
+    let list = |name: &str| match fs::read_dir(folder.join(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        entries => entries?.collect::<io::Result<Vec<_>>>(),
+    };
+    let before = SystemTime::now().checked_sub(keep).unwrap_or(UNIX_EPOCH);
+    let mut old = HashSet::new();
+    for image in list(IMAGES)? {
+        if image.metadata()?.modified()? <= before {
+            old.extend(image.file_name().into_string());
         }
     }
+    if old.is_empty() {
+        return Ok(old);
+    }
+    for draft in list(DRAFTS)? {
+        let draft = fs::read(draft.path())?;
+        for word in draft.split(|byte| !byte.is_ascii_alphanumeric()) {
+            old.remove(str::from_utf8(word).unwrap_or_default());
+        }
+    }
+    Ok(old)
 }
 
 /// Reads the images of a draft. Blocks.
@@ -473,6 +500,8 @@ struct Writer {
 
 struct Shared {
     folder: PathBuf,
+    /// See [`KEEP_IMAGES`].
+    keep_images: Duration,
     work: Mutex<Work>,
     wake: Condvar,
     problem: watch::Sender<Option<String>>,
@@ -514,8 +543,13 @@ impl Work {
 
 impl Store {
     pub fn new(folder: PathBuf) -> io::Result<Self> {
+        Self::keeping_images(folder, KEEP_IMAGES)
+    }
+
+    fn keeping_images(folder: PathBuf, keep_images: Duration) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             folder,
+            keep_images,
             work: Mutex::default(),
             wake: Condvar::new(),
             problem: watch::channel(None).0,
@@ -629,6 +663,7 @@ impl Shared {
     fn write(&self) {
         // These are on the disk.
         let mut images = HashSet::new();
+        let mut looked = Instant::now();
         loop {
             let (mut work, is_over) = {
                 let mut work = self.work();
@@ -641,7 +676,14 @@ impl Shared {
             if self.was_held.swap(false, Ordering::Relaxed) {
                 images.clear();
             }
+            let has_drafts = !work.drafts.is_empty();
             let problem = self.write_all(&mut work, &mut images).err();
+            // Not later: once somebody has heard that all of it is written, the folder may belong to
+            // another app.
+            if has_drafts && problem.is_none() && looked.elapsed() >= self.keep_images {
+                looked = Instant::now();
+                remove_old_images(&self.folder, self.keep_images, &mut images);
+            }
             if let Some(problem) = &problem {
                 tracing::error!("can't write to {}: {problem}", self.folder.display());
                 self.problem.send_replace(Some(words::problem(problem)));
@@ -961,6 +1003,58 @@ mod tests {
         let loaded = load(folder.path());
         assert_eq!(loaded.shown(), state.shown);
         assert_eq!(loaded.drafts[0], saved("a", "After"));
+    }
+
+    #[test]
+    fn images_go_while_the_app_runs() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::keeping_images(folder.path().to_owned(), Duration::ZERO).unwrap();
+        let is_there = |image: &str| folder.path().join(IMAGES).join(image).exists();
+        let save = |name: &str, images: &[&str]| {
+            let parts = images.iter().map(|blob| picture(blob)).collect();
+            store.save_draft(saved(name, Prompt { parts }));
+            store.written().blocking_recv().unwrap();
+        };
+        save("a", &["own", "both"]);
+        save("b", &["both"]);
+        assert!(is_there("own") && is_there("both"));
+        save("a", &[]);
+        assert!(!is_there("own") && is_there("both"));
+        // The user brings it back. The app still knows it, but it isn't on the disk any more.
+        save("a", &["own"]);
+        assert!(is_there("own"));
+
+        // Nobody knows what's in something that can't be read.
+        let unknown = folder.path().join("drafts/unknown.json");
+        fs::create_dir(&unknown).unwrap();
+        save("a", &[]);
+        assert!(is_there("own"));
+        fs::remove_dir(&unknown).unwrap();
+        // Somebody may repair this one.
+        let damaged = folder.path().join("drafts/c.damaged");
+        fs::write(&damaged, r#"{ "blob": "own", "#).unwrap();
+        save("b", &["both"]);
+        load(folder.path());
+        assert!(is_there("own"));
+        fs::remove_file(damaged).unwrap();
+        save("b", &["both"]);
+        assert!(!is_there("own") && is_there("both"));
+    }
+
+    #[test]
+    fn new_images_stay_for_a_while() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("images/aa");
+        write_file(&path, b"png").unwrap();
+        let mut known = HashSet::from([BlobId("aa".into())]);
+        remove_old_images(folder.path(), KEEP_IMAGES, &mut known);
+        assert!(path.exists() && known.len() == 1);
+        let then = SystemTime::now() - KEEP_IMAGES;
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(then).unwrap();
+        drop(file);
+        remove_old_images(folder.path(), KEEP_IMAGES, &mut known);
+        assert!(!path.exists() && known.is_empty());
     }
 
     #[test]
