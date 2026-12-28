@@ -122,7 +122,7 @@ Kedge starts the official runtime as a separate process, asks it for the model l
 
 | Change | Cache |
 |---|---|
-| Effort | Stays with Claude from 5.5 on and GPT from 6 on. The others read everything again, but still find it if the old effort comes back in time |
+| Effort | Stays with Claude from 5.5 on and GPT from 6 on. The others read everything again, so the host tells clients what that costs. If the old effort comes back in time, they still find it |
 | Model | The new one reads everything once. On the way back, the old one finds its part again, unless the conversation had to get smaller for the new one |
 | Normal or long context | Stays. Only when it goes back to normal above that limit, a fresh stretch starts |
 | Extensions | Stays, because agents hear of them in notes |
