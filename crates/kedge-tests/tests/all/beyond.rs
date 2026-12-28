@@ -119,7 +119,8 @@ async fn the_user_decides_how_long_a_conversation_may_get() {
         let schema = model.config_schema.as_ref()?;
         schema.properties.get("contextTier").map(|it| json!(it))
     };
-    let about = setting(&client, "scripted-large").unwrap();
+    let of_large = |it: &Follower| setting(it, "scripted-large");
+    let about = client.until("the models", of_large).await;
     assert_eq!(about["enum"], json!(["default", "long_context"]));
     assert_eq!(about["enumLabels"], json!(["Normal", "Long"]));
     let long = "Up to 160,000 tokens. Above 100,000, every token costs 2 times as much.";
@@ -166,10 +167,11 @@ async fn the_user_decides_how_long_a_conversation_may_get() {
     let mut client = rig.client().await;
     let new = client.new_session(&rig).await;
     assert_eq!(client.context(&new).as_deref(), Some("long_context"));
-    let about = setting(&client, "scripted-large").unwrap();
+    let about = client.until("the models", of_large).await;
     assert_eq!(about["default"], "long_context");
-    let model = client.mirror.host.as_ref().unwrap().model.clone();
-    assert_eq!(json!(model), long);
+    let next = |it: &Follower| it.mirror.host.as_ref()?.model.clone();
+    let next = client.until("the model for new sessions", next).await;
+    assert_eq!(json!(next), long);
 
     // It can come with a prompt, too. That's how AHP does it.
     let mut action = json!(turn_started("b", "Second"));
@@ -177,7 +179,8 @@ async fn the_user_decides_how_long_a_conversation_may_get() {
     let action = serde_json::from_value(action).unwrap();
     client.client.dispatch(&new.chat, &action).await.unwrap();
     client.end_of(&new, "b").await;
-    assert_eq!(client.context(&new).as_deref(), Some("default"));
+    let is_normal = |it: &Follower| (it.context(&new)? == "default").then_some(());
+    client.until("the choice of the prompt", is_normal).await;
     let new = client.new_session(&rig).await;
     assert_eq!(client.context(&new).as_deref(), Some("default"));
 }
