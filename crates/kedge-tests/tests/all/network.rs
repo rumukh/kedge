@@ -375,7 +375,8 @@ fn a_bad_line_loses_nothing() {
             world.network.treat(how);
             let lost = client.events.len();
             let mut times = Vec::new();
-            for number in 0..20 {
+            // Which packets get lost is a matter of luck, so this takes many of them.
+            for number in 0..100 {
                 let start = Instant::now();
                 let answer = client.ask(&talk, &format!("number {number}")).await;
                 assert_eq!(
@@ -389,8 +390,8 @@ fn a_bad_line_loses_nothing() {
             sum_up(&format!("{how}: a prompt and its answer"), times);
             println!("  the connection was lost {lost} times");
         }
-        assert_eq!(world.server.requests().len(), 60);
-        assert_eq!(client.chat(&talk).turns.len(), 60);
+        assert_eq!(world.server.requests().len(), 300);
+        assert_eq!(client.chat(&talk).turns.len(), 300);
     });
 }
 

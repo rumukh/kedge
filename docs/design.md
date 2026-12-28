@@ -426,18 +426,18 @@ The user works with the sessions on another device as if they were here: in the 
 - **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
 - **A slow device holds nobody up.** It has a queue of its own, like every client.
 
-**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 20 times each:
+**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 40 times each, and 100 times if packets get lost:
 
 | | Median | 95% | Longest |
 |---|---|---|---|
-| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.25 s | 0.83 s | 0.99 s |
-| The same with the laptop's Wi-Fi | 0.15 s | 0.33 s | 0.45 s |
-| The host was killed: from the start of the next one until the controls work | 0.34 s | 0.99 s | 1.01 s |
+| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.20 s | 0.83 s | 0.99 s |
+| The same with the laptop's Wi-Fi | 0.11 s | 0.28 s | 0.45 s |
+| The host was killed: from the start of the next one until the controls work | 0.47 s | 0.99 s | 1.14 s |
 | The laptop suddenly has another address | 1.02 s | 1.03 s | 1.07 s |
-| A prompt and its answer if 5% of all packets get lost | 0.32 s | 0.53 s | 0.78 s |
-| The same with 15%, and some of the others damaged | 0.82 s | 2.21 s | 2.88 s |
+| A prompt and its answer if 5% of all packets get lost | 0.36 s | 0.84 s | 1.44 s |
+| The same with 15%, and some of the others damaged. One connection of these had to be replaced | 0.79 s | 1.95 s | 4.62 s |
 
-If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.02 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
+If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.01 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
 
 Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `kedge-tests/tests/all/speed.rs`.
 
