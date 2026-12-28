@@ -90,6 +90,27 @@ fn crashes_are_noticed_at_once() {
     }
 }
 
+/// Windows still lets it run for a moment, but it can't do much then.
+#[cfg(windows)]
+#[test]
+fn nobody_hears_what_fails_while_a_process_ends() {
+    for _ in 0..20 {
+        let mut hog = Command::new(HOG);
+        let hog = hog.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut hog = hog.spawn().unwrap();
+        writeln!(hog.stdin.as_mut().unwrap(), "threads").unwrap();
+        let mut stdout = BufReader::new(hog.stdout.take().unwrap());
+        for expected in ["ready", "busy"] {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), expected);
+        }
+        hog.kill().unwrap();
+        hog.wait().unwrap();
+        assert_eq!(answer(stdout), "");
+    }
+}
+
 #[test]
 fn it_ends_when_the_host_dies() {
     let mut host = Command::new(HOG);

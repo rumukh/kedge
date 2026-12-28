@@ -23,6 +23,7 @@ use ahp_types::{
     actions::{ActionOrigin, StateAction},
     common::Uri,
 };
+use kedge_contain::be_silent_if_ending;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -774,7 +775,10 @@ impl Reply {
         match result {
             Ok(result) => Some(rpc::answer(&id, &result)),
             Err(_) if self.hub.stop.is_cancelled() => None,
-            Err(fault) => Some(rpc::refusal(&id, &fault)),
+            Err(fault) => {
+                be_silent_if_ending();
+                Some(rpc::refusal(&id, &fault))
+            }
         }
     }
 }
@@ -792,6 +796,7 @@ impl Drop for Reply {
             }
             false => "The host couldn't do this. Its log says more.",
         };
+        be_silent_if_ending();
         let fault = Fault::internal(problem);
         self.hub.send(self.connection, rpc::refusal(&id, &fault));
     }

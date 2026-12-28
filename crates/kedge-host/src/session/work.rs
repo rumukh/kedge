@@ -12,6 +12,7 @@ use std::{
 };
 
 use futures_util::{FutureExt, StreamExt};
+use kedge_contain::be_silent_if_ending;
 use kedge_core::{
     agent::{Input, Moment, Work},
     id::{ExecutionId, RequestId},
@@ -148,6 +149,9 @@ pub fn check(
                 words(&*panic)
             ))
         });
+        if check.is_err() {
+            be_silent_if_ending();
+        }
         let call = work.call;
         reports.send(Job::Report(Input::Checked { call, check }));
     });
@@ -214,6 +218,9 @@ pub fn run(
                 "The tool crashed while it ran, so it may have done only a part: {problem}"
             ))
         });
+        if outcome.is_error {
+            be_silent_if_ending();
+        }
         tracing::debug!(%call, took = ?start.elapsed(), "a call has ended");
         reports.send(Job::Report(Input::Ran { call, outcome }));
     });
