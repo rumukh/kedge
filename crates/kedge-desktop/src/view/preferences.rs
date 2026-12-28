@@ -13,7 +13,7 @@ use gpui_kit::{
     div,
 };
 use kedge_link::{client::Failure, extension::SignIn};
-use kedge_panels::Extensions;
+use kedge_panels::{Extensions, manage};
 use kedge_transcript::safe;
 
 use super::{
@@ -231,6 +231,26 @@ impl Preferences {
             .children(rows)
     }
 
+    fn extensions(&self, cx: &mut Context<Self>) -> Div {
+        let extensions = self.extensions.read(cx);
+        let count = extensions.all().len();
+        let text = match count {
+            0 => "Agents can write some for you, for example with a panel or other colours.".into(),
+            1 => "There's one.".to_owned(),
+            count => format!("There are {count}."),
+        };
+        let extensions = self.extensions.clone();
+        let show = Button::new("show-extensions")
+            .label("Show them")
+            .outline()
+            .small()
+            .on_click(move |_, window, cx| {
+                window.close_dialog(cx);
+                manage::open(&extensions, None, window, cx);
+            });
+        row("Extensions", Some(text.into()), show, cx)
+    }
+
     fn account(&self, cx: &mut Context<Self>) -> Div {
         let about = self.hosts.read(cx).here().about.as_ref();
         let sign_in = about.map(|about| about.sign_in.clone());
@@ -362,6 +382,8 @@ impl Render for Preferences {
             .child(row("Enter", Some(about_enter.into()), enter, cx))
             .child(line())
             .child(self.trusted_folders(cx))
+            .child(line())
+            .child(self.extensions(cx))
             .child(line())
             .child(self.account(cx))
             .child(line())

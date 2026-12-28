@@ -7,7 +7,7 @@ use gpui_kit::{
     component::{ActiveTheme as _, WindowExt as _, button::Button, notification::Notification},
 };
 use kedge_link::extensions::{ListedStatus, Suggested, Theme, quoted};
-use kedge_panels::{Extensions, News};
+use kedge_panels::Extensions;
 use kedge_transcript::safe;
 
 use super::Frame;
@@ -87,20 +87,9 @@ impl Frame {
         }
     }
 
-    pub(super) fn heard_of_extensions(
-        &mut self,
-        news: &News,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let News::Suggested(suggested) = news {
-            self.suggest_theme(suggested, window, cx);
-        }
-    }
-
     /// An agent wants to show a theme. If that's the one that the user is working with, they see it
     /// at once and can take it back. Another one only offers it.
-    fn suggest_theme(
+    pub(super) fn suggest_theme(
         &mut self,
         suggested: &Suggested,
         window: &mut Window,

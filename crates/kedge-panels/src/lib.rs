@@ -11,6 +11,7 @@ mod field;
 mod given;
 pub mod keys;
 mod look;
+pub mod manage;
 mod menu;
 mod outgoing;
 mod panel;

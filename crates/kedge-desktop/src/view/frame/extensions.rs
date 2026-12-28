@@ -5,7 +5,7 @@ use std::path::Path;
 
 use gpui_kit::{
     App, AppContext as _, Context, CursorStyle, Div, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Styled as _, Window,
+    MouseButton, ParentElement as _, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -14,11 +14,12 @@ use gpui_kit::{
     div, px,
 };
 use kedge_panels::{
-    Area, Extensions, PanelName,
+    Area, Extensions, News, PanelName,
     area::{self, Event},
     commands::Order,
     door::Door,
     keys::{self, Pressed},
+    manage,
 };
 use kedge_transcript::{link::Target, view::icon::Icon};
 
@@ -148,7 +149,7 @@ impl Frame {
                 cx.notify();
             }
             Event::Leave => self.focus_pane(window, cx),
-            Event::About(_) => {}
+            Event::About(name) => self.show_extensions(name.as_deref(), window, cx),
         }
     }
 
@@ -171,6 +172,85 @@ impl Frame {
         let session = session.map(|pane| pane.key.id().to_owned());
         let area = &self.extending.area;
         area.update(cx, |area, cx| area.set_session(session.as_deref(), cx));
+    }
+
+    /// The page with all of them. With a name, it's about this one.
+    pub(super) fn show_extensions(
+        &self,
+        name: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.has_active_dialog(cx) {
+            manage::open(&self.extending.known, name, window, cx);
+        }
+    }
+
+    /// Something has happened to an extension that the user should know, also if they're busy with
+    /// something else.
+    fn note_about(
+        &self,
+        name: &str,
+        text: String,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        struct About;
+
+        let (known, name) = (self.extending.known.clone(), name.to_owned());
+        let id = SharedString::from(name.clone());
+        let note = Notification::new()
+            .id1::<About>(id)
+            .message(text)
+            .action(move |_, _, cx| {
+                let (known, name) = (known.clone(), name.clone());
+                Button::new("about-extension")
+                    .outline()
+                    .label(label)
+                    .on_click(cx.listener(move |note, _, window, cx| {
+                        note.dismiss(window, cx);
+                        manage::open(&known, Some(&name), window, cx);
+                    }))
+            });
+        window.push_notification(note, cx);
+        self.paint_soon();
+    }
+
+    pub(super) fn heard_of_extensions(
+        &mut self,
+        news: &News,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match news {
+            News::Suggested(suggested) => self.suggest_theme(suggested, window, cx),
+            News::WentBack(name) if self.area().read(cx).is_waiting_for(name, cx) => {}
+            News::WentBack(name) => {
+                let known = self.extending.known.read(cx);
+                let setback = known.get(name).and_then(|it| it.setback.clone());
+                let Some(setback) = setback else { return };
+                let broken = setback.version;
+                let text = match setback.now {
+                    Some(now) => format!(
+                        "Version {broken} of the extension {name} didn't work, so version {now} is \
+                         back."
+                    ),
+                    None => format!("The extension {name} doesn't work, so it's off."),
+                };
+                self.note_about(name, text, "Why?", window, cx);
+            }
+            News::NeedsSecret(name) => {
+                let known = self.extending.known.read(cx);
+                let missing = known.get(name).map(|it| it.missing_secrets.join(" and "));
+                let text = format!(
+                    "The extension {name} needs {}.",
+                    missing.unwrap_or_default()
+                );
+                self.note_about(name, text, "Enter it", window, cx);
+            }
+            News::Changed | News::Panels(_) => {}
+        }
     }
 
     /// Shows a panel, and goes there.

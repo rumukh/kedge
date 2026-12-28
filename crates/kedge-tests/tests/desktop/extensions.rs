@@ -27,6 +27,25 @@ const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts"
 const GALLERY: &str = include_str!("gallery.ts");
 const KITCHEN: &str = include_str!("kitchen.ts");
 const COLOURS: &str = include_str!("colours.ts");
+const COUNTER: &str = include_str!("counter.ts");
+const VAULT: &str = r#"
+import { extension, secret } from "kedge";
+
+export default extension({
+  name: "vault",
+  description: "Knows what is in the vault.",
+  needs: {
+    network: { "vault.example": "Asks what is in there" },
+    secrets: { VAULT_KEY: { server: "vault.example", why: "The vault only opens with it" } },
+  },
+  commands: {
+    look: {
+      title: "Look into the vault",
+      run: async () => (await fetch(`https://vault.example/${secret("VAULT_KEY")}`)).text(),
+    },
+  },
+});
+"#;
 
 pub fn a_panel_comes_and_works() {
     let rig = Rig::with_extensions();
@@ -61,8 +80,18 @@ pub fn a_theme_changes_the_window() {
     Process::start(&rig, "extensions/themes after a restart").finish();
 }
 
+/// Going back, switching off, secrets, safe mode: everything that's in the page for extensions.
+pub fn users_manage_extensions() {
+    let rig = Rig::with_extensions();
+    rig.file("counter.ts", COUNTER);
+    rig.file("vault.ts", VAULT);
+    rig.start_host();
+    Process::start(&rig, "extensions/manage").finish();
+}
+
 pub fn play(part: &str) {
     match part {
+        "extensions/manage" => play_with(manage),
         "extensions/themes" => play_with(themes),
         "extensions/themes after a restart" => play_with(themes_again),
         "extensions/commands" => play_with(commands),
@@ -220,6 +249,99 @@ async fn commands(app: &mut Driver) {
     })
     .await;
     app.picture("8-new-session");
+}
+
+/// Waits until the panel is there with this text, or until there's none.
+async fn until_panel(app: &mut Driver, text: Option<&str>) {
+    app.until_it("panel", |frame, cx| match text {
+        Some(text) => says(frame, cx, text),
+        None => frame.area().read(cx).panel(cx).is_none(),
+    })
+    .await;
+}
+
+async fn manage(app: &mut Driver) {
+    start(app).await;
+    app.write(&prompt("Count", &[publish("counter.ts"), say("Done.")]));
+    app.press("enter");
+    until_panel(app, Some("0 so far")).await;
+    app.until_turns(1).await;
+    app.click_label("One more");
+    until_panel(app, Some("1 so far")).await;
+
+    // The next version never comes to an end.
+    let bad = COUNTER.replace("void sessionState.count++", "{ for (;;); }");
+    std::fs::write(Path::new(&project()).join("counter.ts"), bad).unwrap();
+    app.until_editor().await;
+    app.write(&prompt("Faster", &[publish("counter.ts"), say("Done.")]));
+    app.press("enter");
+    app.until_turns(2).await;
+    // Whoever has clicked hears about it where they have clicked.
+    app.click_label("One more");
+    app.until_it("the reason", |frame, cx| {
+        let panel = frame.area().read(cx).panel(cx).unwrap();
+        let failed = panel.read(cx).failed();
+        failed.is_some_and(|failed| failed.contains("went back to version 1"))
+    })
+    .await;
+    until_panel(app, Some("1 so far")).await;
+    app.picture("1-went-back");
+    app.press("ctrl-shift-e");
+    app.until_dialog(true).await;
+    app.click_label("counter");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("2-one");
+    app.click_label("Changes");
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("3-changes");
+    app.click_label("Changes");
+
+    // With all of them, and switching one off and on.
+    app.click("all-extensions");
+    app.wait(Duration::from_millis(100)).await;
+    app.picture("4-all");
+    app.click_label("Switch counter on or off");
+    until_panel(app, None).await;
+    app.click_label("Switch counter on or off");
+    until_panel(app, Some("1 so far")).await;
+    app.click_label("Safe mode");
+    until_panel(app, None).await;
+    app.picture("5-safe");
+    app.click_label("Safe mode");
+    until_panel(app, Some("1 so far")).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+
+    // A secret is asked for once the extension is there.
+    app.until_editor().await;
+    app.write(&prompt(
+        "Open the vault",
+        &[publish("vault.ts"), say("Done.")],
+    ));
+    app.press("enter");
+    app.until_pane("a question", |pane, cx| pane.is_asking(cx))
+        .await;
+    app.answer(true).await;
+    until_note(app).await;
+    app.picture("6-needs-a-secret");
+    app.click_label("Enter it");
+    app.until_dialog(true).await;
+    app.click_label("VAULT_KEY");
+    app.type_in("open sesame");
+    app.picture("7-secret");
+    app.press("enter");
+    app.until_there("forget-VAULT_KEY").await;
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("8-has-a-secret");
+
+    app.click_label("Remove…");
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("9-remove");
+    app.click_label("Remove it");
+    app.until_there("about-counter").await;
+    app.wait(Duration::from_millis(300)).await;
+    assert!(!app.is_there("about-vault"));
+    app.picture("10-gone");
 }
 
 /// The background of the window, such as `#fdfdfd`.

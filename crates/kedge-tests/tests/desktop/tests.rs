@@ -129,6 +129,10 @@ pub const ALL: &[Test] = &[
         "a_theme_of_an_extension_changes_the_window",
         extensions::a_theme_changes_the_window,
     ),
+    (
+        "users_manage_extensions_in_the_window",
+        extensions::users_manage_extensions,
+    ),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");

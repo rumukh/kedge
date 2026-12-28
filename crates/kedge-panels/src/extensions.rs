@@ -24,6 +24,10 @@ pub enum News {
     Suggested(Suggested),
     /// These panels weren't there before.
     Panels(Vec<PanelName>),
+    /// Kedge just went back from a version of this one, because it didn't work.
+    WentBack(String),
+    /// This one is new, or it's a new version, and it needs a secret.
+    NeedsSecret(String),
 }
 
 /// A panel, by the name of its extension and its own.
@@ -56,13 +60,16 @@ impl Extensions {
         match update {
             Update::Extensions(state) => {
                 let old = self.panels();
-                self.state.clone_from(state);
-                self.has_arrived = true;
+                let before = std::mem::replace(&mut self.state, state.clone());
+                let is_first = !std::mem::replace(&mut self.has_arrived, true);
                 cx.emit(News::Changed);
                 let mut new = self.panels();
                 new.retain(|panel| !old.contains(panel));
                 if !new.is_empty() {
                     cx.emit(News::Panels(new));
+                }
+                if !is_first {
+                    self.tell_troubles(&before, cx);
                 }
                 cx.notify();
             }
@@ -70,6 +77,23 @@ impl Extensions {
                 cx.emit(News::Suggested(suggested.clone()));
             }
             Update::Suggested(_) | Update::Panel { .. } | Update::Trouble { .. } => {}
+        }
+    }
+
+    /// What has just happened, and what the user should know. What was there before isn't news.
+    fn tell_troubles(&self, before: &ExtensionsState, cx: &mut Context<Self>) {
+        for listed in &self.state.extensions {
+            let name = &listed.manifest.name;
+            let old = before.get(name);
+            let setback = listed.setback.as_ref();
+            if setback.is_some() && setback != old.and_then(|old| old.setback.as_ref()) {
+                cx.emit(News::WentBack(name.clone()));
+            }
+            let needed_one = old.is_some_and(|old| !old.missing_secrets.is_empty());
+            let needs_one = !listed.missing_secrets.is_empty();
+            if needs_one && !needed_one && listed.status == ListedStatus::On {
+                cx.emit(News::NeedsSecret(name.clone()));
+            }
         }
     }
 

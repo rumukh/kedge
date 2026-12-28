@@ -199,6 +199,15 @@ impl Panel {
         self.failed.as_deref()
     }
 
+    pub fn extension(&self) -> &str {
+        &self.extension
+    }
+
+    /// Whether the user has done something here that has no answer yet.
+    pub fn is_waiting(&self) -> bool {
+        !self.outgoing.is_empty()
+    }
+
     pub fn shown(&self) -> &Shown {
         &self.shown
     }

@@ -756,6 +756,11 @@ impl Frame {
                     Preferences::open(&this.hosts, &extensions, window, cx);
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &commands::ShowExtensions, window, cx| {
+                    this.show_extensions(None, window, cx);
+                }),
+            )
             .on_action(cx.listener(|_, _: &commands::LargerText, _, cx| {
                 change_settings(cx, |settings| {
                     settings.text = settings.text.larger().unwrap_or(settings.text);

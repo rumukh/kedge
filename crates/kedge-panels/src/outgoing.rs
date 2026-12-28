@@ -84,6 +84,10 @@ impl Outgoing {
         self.going.iter().map(|(_, event)| event).chain(waiting)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.all().next().is_none()
+    }
+
     pub fn has(&self, event: &Event) -> bool {
         self.all().any(|it| it == event)
     }

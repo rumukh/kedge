@@ -155,6 +155,7 @@ impl Area {
                     self.open(name, cx);
                 }
             }
+            News::WentBack(_) | News::NeedsSecret(_) => {}
         }
     }
 
@@ -203,6 +204,16 @@ impl Area {
     pub fn panel(&self, cx: &App) -> Option<Entity<Panel>> {
         let channel = self.channel(&self.current(cx)?)?;
         self.kept(&channel, cx)
+    }
+
+    /// Whether the user has just done something with this extension in the visible panel. Then the
+    /// answer comes there.
+    pub fn is_waiting_for(&self, extension: &str, cx: &App) -> bool {
+        let panel = self.panel(cx).filter(|_| self.is_visible);
+        panel.is_some_and(|panel| {
+            let panel = panel.read(cx);
+            panel.extension() == extension && panel.is_waiting()
+        })
     }
 
     fn channel(&self, name: &PanelName) -> Option<Uri> {

@@ -33,6 +33,7 @@ pub enum Icon {
     Add,
     Again,
     Clock,
+    Back,
 }
 
 impl Icon {
@@ -78,6 +79,7 @@ impl Icon {
             Self::Add => "<path d='M8 3.2v9.6M3.2 8h9.6'/>",
             Self::Again => "<path d='M12.8 8a4.8 4.8 0 1 1-1.5-3.5M11.6 2.2v2.6H9'/>",
             Self::Clock => "<circle cx='8' cy='8' r='5.4'/><path d='M8 5v3.2l2.1 1.3'/>",
+            Self::Back => "<path d='M10 4L6 8l4 4'/>",
             Self::Task => "<rect x='3' y='3' width='10' height='10' rx='2'/>",
             Self::Done => {
                 "<rect x='3' y='3' width='10' height='10' rx='2'/><path d='M5.5 8.2l1.8 1.8 3.2-3.8'/>"
