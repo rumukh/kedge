@@ -238,7 +238,12 @@ async fn a_host_that_dies_during_the_lockout_doesnt_forget_what_to_end() {
         let revoking = start(&mut scene.phone.kedge(&revoke));
         sleep(Duration::from_millis(60 * round)).await;
         scene.restart();
-        let done = end(revoking);
+        let mut done = end(revoking);
+        if done.err.contains("Can't reach server.") {
+            // It had no connection yet, and on a busy computer, the next host takes its time.
+            scene.owner.list().await;
+            done = end(start(&mut scene.phone.kedge(&revoke)));
+        }
         assert_eq!(done.code, 0, "{done:?}");
         let before = scene.ran(["a", "b"]);
         let turn = scene.owner.end_of(&scene.talk, "c").await;

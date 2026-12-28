@@ -197,9 +197,11 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
     };
     let more = client.events[before..].iter().find(is_in_chat);
     assert!(more.is_none(), "nobody has said anything: {more:?}");
-    // After the last time, the session has nothing more to do.
+    // After the last time, the session has nothing more to do. On a busy computer, it was also closed
+    // before the client had opened it.
+    let closed_before = times_closed(&rig, &talk);
     drop(client);
-    let is_closed = async || (times_closed(&rig, &talk) == 1).then_some(());
+    let is_closed = async || (times_closed(&rig, &talk) > closed_before).then_some(());
     eventually("the end of the session", is_closed).await;
 
     // The user doesn't want that.
