@@ -103,7 +103,14 @@ struct Around {
     models: Models,
     activity: Option<String>,
     hides_stop: bool,
+    /// Where the agent works, if that's another device.
+    device: Option<String>,
+    /// The user may see everything and change nothing.
+    is_view_only: bool,
 }
+
+/// How much is shown of the name of a device, in characters. Kedge never gives them longer ones.
+const LONGEST_NAME: usize = 60;
 
 impl Document {
     pub fn new(chat: &ChatState) -> Self {
@@ -371,6 +378,33 @@ impl Document {
     pub fn set_shows_stop(&mut self, shows_stop: bool) -> Vec<Change> {
         self.around.hides_stop = !shows_stop;
         self.renew(|turn| turn.is_live())
+    }
+
+    /// The name of the device where the agent works, if that's another one. Every question says it.
+    pub fn set_device(&mut self, name: Option<&str>) -> Vec<Change> {
+        let device = name.map(|name| match safe::joined(name, LONGEST_NAME) {
+            // Nobody should think that it's this one.
+            name if name.is_empty() => "another device".to_owned(),
+            name => name,
+        });
+        if device == self.around.device {
+            return Vec::new();
+        }
+        self.around.device = device;
+        self.renew(Turn::forget_decisions)
+    }
+
+    /// Whether the user may only watch. Then the rows offer nothing that would change something.
+    pub fn set_view_only(&mut self, is_view_only: bool) -> Vec<Change> {
+        if is_view_only == self.around.is_view_only {
+            return Vec::new();
+        }
+        self.around.is_view_only = is_view_only;
+        self.renew(Turn::forget_decisions)
+    }
+
+    pub fn is_view_only(&self) -> bool {
+        self.around.is_view_only
     }
 
     /// The turn that a row belongs to, and all rows of it.

@@ -41,6 +41,7 @@ impl Privileges {
     pub fn other_reasons(&self, asked: &str) -> String {
         extensions::other_reasons(asked, &self.0).join("\n")
     }
+
     /// What the author has chosen in there, such as names, which could look like others.
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         let titles = self.0.wants.iter().map(|want| &want.title);

@@ -181,6 +181,17 @@ impl Turn {
         has_changed || items.has_changed
     }
 
+    /// What the user can decide has to be made again. Returns whether there can be anything.
+    pub fn forget_decisions(&mut self) -> bool {
+        // In all other turns, everything is decided.
+        if self.is_last {
+            let items = self.items.iter_mut();
+            let open = items.filter(|item| item.needs_decision());
+            open.for_each(Item::forget);
+        }
+        self.is_last
+    }
+
     /// How it can go on after a failure depends on the turn.
     fn forget_failures(&mut self) {
         let failures = self.items.iter_mut().filter(|item| item.is_failure());
@@ -247,6 +258,8 @@ impl Turn {
             open: &around.open,
             contents: &mut around.contents,
             failure: self.failure().map(|item| item.part),
+            device: around.device.as_deref(),
+            is_view_only: around.is_view_only,
         };
         let moved = std::mem::replace(&mut self.moved, usize::MAX);
         let old = std::mem::take(&mut self.chunks);
@@ -409,8 +422,9 @@ impl Turn {
             activity: around.activity.as_deref().map(safe::title),
             since: self.since,
             asks: self.question().is_some(),
+            is_view_only: around.is_view_only,
             is_stopping,
-            has_stop: !around.hides_stop,
+            has_stop: !around.hides_stop && !around.is_view_only,
             problem,
         }))
     }
@@ -511,7 +525,6 @@ fn gap(before: &Row, row: &Row) -> Gap {
     match (&*before.content, &*row.content) {
         (Content::Line(_), Content::Line(_)) => Gap::Tiny,
         (Content::Prompt(_), _) => Gap::Large,
-
         (_, Content::Block { .. }) if row.gap == Gap::Large => Gap::Large,
         _ => Gap::Medium,
     }
