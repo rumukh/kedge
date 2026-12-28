@@ -294,6 +294,14 @@ impl Driver {
         }
     }
 
+    pub async fn until_gone(&mut self, id: impl Into<ElementId>) {
+        let (id, start) = (id.into(), Instant::now());
+        while self.is_there(id.clone()) {
+            assert!(start.elapsed() < self.patience, "{id} doesn't go away");
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
     pub fn is_there(&mut self, id: impl Into<ElementId>) -> bool {
         self.window(|window, cx| {
             window.render_frame(cx);
@@ -394,6 +402,14 @@ impl Driver {
                 self.wait(Duration::from_millis(10)).await;
             }
         }
+    }
+
+    /// Some buttons are only there while the mouse is near them.
+    pub fn hover(&mut self, id: impl Into<ElementId>) {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window.hover(id, cx);
+        });
     }
 
     pub fn click(&mut self, id: impl Into<ElementId>) {

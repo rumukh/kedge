@@ -3,14 +3,17 @@
 //! All of this can be repeated if nobody knows whether it has worked: names and IDs come from
 //! here, and the host counts each of them once.
 
-use std::{fs, path::Path, time::Duration};
+use std::{fs, io, path::Path, time::Duration};
 
 use ahp_types::{
     actions::StateAction,
-    commands::{ResourceReadParams, ResourceReadResult},
+    commands::{
+        ResourceListResult, ResourceReadParams, ResourceReadResult, ResourceResolveResult,
+        ResourceType,
+    },
     common::Uri,
     errors::{
-        ahp_error_codes::{CONFLICT, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
+        ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
         json_rpc_error_codes::INTERNAL_ERROR,
     },
     state::{Message, ModelSelection, PendingMessageKind},
@@ -23,6 +26,7 @@ use kedge_link::{
         self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder,
         UseModel,
     },
+    files,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +35,7 @@ use tokio::time::sleep;
 use crate::{
     folder::{Folder, Paths},
     link::Link,
+    words,
 };
 
 /// How long to wait before something is sent again that the host couldn't save.
@@ -280,6 +285,54 @@ impl Link {
         };
         self.request(extension::FIND_FILES, params).await
     }
+
+    /// The names of the folders in a folder of the host.
+    pub async fn folders_in(&self, folder: &str) -> Result<Vec<String>, NoFolder> {
+        let params = json!({ "channel": HOST, "uri": folder });
+        let list: ResourceListResult = self.request("resourceList", params).await?;
+        let folders = list.entries.into_iter();
+        let folders = folders.filter(|entry| entry.r#type == "directory");
+        Ok(folders.map(|entry| entry.name).collect())
+    }
+
+    /// The true name of a folder of the host, without links.
+    pub async fn find_folder(&self, folder: &str) -> Result<Uri, NoFolder> {
+        let params = json!({ "channel": HOST, "uri": folder });
+        let found: ResourceResolveResult = self.request("resourceResolve", params).await?;
+        match found.r#type == ResourceType::Directory {
+            true => Ok(found.uri),
+            false => Err(NoFolder::File),
+        }
+    }
+}
+
+/// Why something isn't a folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoFolder {
+    Nothing,
+    File,
+    /// Nobody could find out, for this reason.
+    Unknown(String),
+}
+
+impl From<Failure> for NoFolder {
+    fn from(failure: Failure) -> Self {
+        match failure.code() {
+            Some(NOT_FOUND) => Self::Nothing,
+            _ => Self::Unknown(failure.to_string()),
+        }
+    }
+}
+
+/// The same as [`Link::find_folder`] for this computer, also if its host isn't there yet. Blocks.
+pub fn find_folder_here(folder: &str) -> Result<Uri, NoFolder> {
+    let path = files::path(folder).ok_or(NoFolder::Nothing)?;
+    match files::real_path(&path) {
+        Ok(real) if real.is_dir() => Ok(files::uri(&real)),
+        Ok(_) => Err(NoFolder::File),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(NoFolder::Nothing),
+        Err(error) => Err(NoFolder::Unknown(words::problem(&error))),
+    }
 }
 
 /// The host itself.
@@ -388,6 +441,18 @@ mod tests {
         let failure = done.await.unwrap_err();
         assert_eq!(failure.code(), Some(CONFLICT));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn only_a_folder_is_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let find = |path: &Path| find_folder_here(&files::uri(path));
+        let real = files::real_path(folder.path()).unwrap();
+        assert_eq!(find(folder.path()), Ok(files::uri(&real)));
+        let file = folder.path().join("a.txt");
+        assert_eq!(find(&file), Err(NoFolder::Nothing));
+        fs::write(&file, "a").unwrap();
+        assert_eq!(find(&file), Err(NoFolder::File));
     }
 
     #[test]

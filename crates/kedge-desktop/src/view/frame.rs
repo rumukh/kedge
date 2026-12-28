@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     folder::Folder,
-    host::{self, News},
+    host::{self, Host, News},
     key::{HostId, SessionKey},
     link::Link,
     settings::{Settings, TextSize},
@@ -271,7 +271,7 @@ impl Frame {
     fn start_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sessions = &self.hosts.read(cx).here().sessions;
         if self.is_empty && sessions.is_complete && sessions.iter().next().is_none() {
-            self.start(None, window, cx);
+            self.start(&HostId::here(), None, window, cx);
         }
     }
 
@@ -337,7 +337,7 @@ impl Frame {
         }
         match wanted {
             Wanted::Open(key) => self.open(key.clone(), window, cx),
-            Wanted::Start(folder) => self.start(folder.clone(), window, cx),
+            Wanted::Start(host, folder) => self.start(host, folder.clone(), window, cx),
             Wanted::Leave => self.focus_pane(window, cx),
             Wanted::Look => self.save_soon(cx),
             Wanted::Rename(key) => {
@@ -442,7 +442,8 @@ impl Frame {
     /// away.
     pub fn start(
         &mut self,
-        folder: Option<(HostId, Folder)>,
+        host: &HostId,
+        folder: Option<Folder>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -450,13 +451,48 @@ impl Frame {
             let pane = pane.read(cx);
             !(pane.is_new() && pane.is_blank(cx))
         });
-        let (host, folder) = folder.unzip();
-        let key = SessionKey::fresh(&host.unwrap_or_else(HostId::here));
+        let key = SessionKey::fresh(host);
         let hosts = self.hosts.clone();
         let pane = cx.new(|cx| Pane::start(hosts, key, folder, window, cx));
         self.follow(&pane, cx);
         self.tell_known_skills(&pane, cx);
         self.show(pane, window, cx);
+    }
+
+    /// Shows the page for a new session on another device. If it's there already, it goes on to the
+    /// next device.
+    fn start_there(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let hosts = self.hosts.read(cx);
+        let places = hosts.places();
+        let places: Vec<_> = places
+            .map(|host| (host.id.clone(), host.is_there(now)))
+            .collect();
+        if places.len() < 2 {
+            let watched = hosts.iter().find_map(Host::only_watched);
+            let text = watched.unwrap_or_else(|| {
+                "This computer isn't paired with another one yet. Run `kedge pair` on the other \
+                 one, and it says how that works."
+                    .into()
+            });
+            window.push_notification(Notification::info(text).id::<Refused>(), cx);
+            return;
+        }
+        let pane = self.pane().cloned();
+        let current = pane.as_ref().map(|pane| pane.read(cx).key.host.clone());
+        let is_current = |id: &HostId| Some(id) == current.as_ref();
+        if let Some(pane) = pane.filter(|pane| pane.read(cx).can_move(cx)) {
+            let place = places.iter().position(|(id, _)| is_current(id));
+            let next = place.map_or(0, |place| place + 1) % places.len();
+            let next = places[next].0.clone();
+            return pane.update(cx, |pane, cx| pane.move_to(&next, window, cx));
+        }
+        // The one that the user works on at the moment comes first, and then one that's there.
+        let others = places.iter().filter(|(id, _)| !id.is_here());
+        let other = others.min_by_key(|(id, is_there)| (!is_current(id), !is_there));
+        if let Some((host, _)) = other {
+            self.start(host, None, window, cx);
+        }
     }
 
     /// A pane that nobody sees yet, with what the user was writing in it.
@@ -500,6 +536,7 @@ impl Frame {
             match event {
                 pane::Event::Scrolled => this.remember_place(&pane, cx),
                 pane::Event::Changed | pane::Event::Started => {
+                    this.tell_current(cx);
                     this.tell_unsent(cx);
                     this.tell_known_skills(&pane, cx);
                 }
@@ -540,8 +577,7 @@ impl Frame {
         if self.stays_new.as_ref() != Some(&key) {
             self.stays_new = None;
         }
-        self.list
-            .update(cx, |list, cx| list.set_current(Some(key), cx));
+        self.tell_current(cx);
         self.with_pane(cx, Pane::try_again);
         self.tell_unsent(cx);
         self.focus_pane(window, cx);
@@ -549,6 +585,12 @@ impl Frame {
         self.mark_seen(window, cx);
         self.save_soon(cx);
         cx.notify();
+    }
+
+    /// A new session can move to another device, and then its key is another one.
+    fn tell_current(&self, cx: &mut Context<Self>) {
+        let key = self.pane().map(|pane| pane.read(cx).key.clone());
+        self.list.update(cx, |list, cx| list.set_current(key, cx));
     }
 
     /// Lets go of sessions that nobody has looked at for a while.
@@ -712,8 +754,13 @@ impl Frame {
     fn listen<E: InteractiveElement>(element: E, cx: &mut Context<Self>) -> E {
         element
             .on_action(cx.listener(|this, _: &commands::NewSession, window, cx| {
-                this.start(None, window, cx);
+                this.start(&HostId::here(), None, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &commands::NewSessionThere, window, cx| {
+                    this.start_there(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &commands::ToggleList, _, cx| this.toggle_list(cx)))
             .on_action(cx.listener(|this, _: &commands::FindSession, window, cx| {
                 this.find_session(window, cx);

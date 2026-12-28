@@ -46,8 +46,8 @@ const ROW: f32 = 2.15;
 #[derive(Clone)]
 pub enum Wanted {
     Open(SessionKey),
-    /// A new session, maybe in this folder.
-    Start(Option<(HostId, Folder)>),
+    /// A new session on this host, maybe in this folder.
+    Start(HostId, Option<Folder>),
     /// The user is done with the search.
     Leave,
     Rename(SessionKey),
@@ -510,9 +510,12 @@ impl List {
             let host = self.hosts.read(cx).get(host);
             Some(place(host.place()?, cx).font_weight(FontWeight::NORMAL))
         });
-        let new = folder.clone().filter(|(host, _)| host.is_here());
-        let new = new.map(|folder| {
-            let tooltip = format!("New session in {name}");
+        let hosts = self.hosts.read(cx);
+        let new = folder
+            .clone()
+            .filter(|(host, _)| hosts.get(host).can_change());
+        let new = new.map(|(host, folder)| {
+            let tooltip = format!("New session in {name}{}", hosts.get(&host).on());
             Button::new(("new-in", index))
                 .icon(Icon::New.in_button())
                 .xsmall()
@@ -521,12 +524,13 @@ impl List {
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
-                    cx.emit(Wanted::Start(Some(folder.clone())));
+                    cx.emit(Wanted::Start(host.clone(), Some(folder.clone())));
                 }))
         });
         let head = self
             .line(cx)
             .id(("head", index))
+            .test_support()
             .group("head")
             .text_size(cx.smaller())
             .font_weight(FontWeight::SEMIBOLD)
@@ -901,7 +905,9 @@ impl Render for List {
                             .outline()
                             .tab_stop(false)
                             .tooltip(tip("New session", &commands::NewSession))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Wanted::Start(None)))),
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(Wanted::Start(HostId::here(), None));
+                            })),
                     ),
             )
             .children(self.summary(cx))

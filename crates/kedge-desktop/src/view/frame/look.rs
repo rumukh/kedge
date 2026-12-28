@@ -21,6 +21,7 @@ use kedge_link::extension::SignIn;
 
 use super::Frame;
 use crate::{
+    key::HostId,
     sessions::{By, State},
     view::{
         commands::{self, Quit, tip},
@@ -415,7 +416,9 @@ impl Frame {
                     .primary()
                     .label("New session")
                     .tooltip(tip("New session", &commands::NewSession))
-                    .on_click(cx.listener(|this, _, window, cx| this.start(None, window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.start(&HostId::here(), None, window, cx);
+                    })),
             )
             .into_any_element()
     }

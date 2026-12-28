@@ -12,6 +12,7 @@ actions!(
     kedge,
     [
         NewSession,
+        NewSessionThere,
         FindSession,
         ShowCommands,
         NextSession,
@@ -104,6 +105,7 @@ macro_rules! commands {
 pub const COMMANDS: &[Command] = commands! {
     "Sessions": [
         "New session" NewSession ["ctrl-n"],
+        "New session on another device" NewSessionThere ["ctrl-shift-n"],
         "Find a session" FindSession ["ctrl-k"],
         "Go to the next one that needs you" NextUrgent ["f8"],
         "Go to the one from before" LastSession ["ctrl-tab"],

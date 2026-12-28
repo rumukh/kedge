@@ -1,20 +1,22 @@
 //! How the [notes](Note) about a session look, and what can be done about them.
 
 use gpui_kit::{
-    Context, Div, IntoElement as _, ParentElement as _, PathPromptOptions, Styled as _,
+    AppContext as _, Context, Div, IntoElement as _, ParentElement as _, Styled as _, Window,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
     },
     div,
 };
 
-use kedge_link::files;
-
 use super::Pane;
 use crate::{
     note::Note,
-    view::{icon::Icon, look::Look as _},
+    view::{
+        folder_picker::{FolderPicker, Picked},
+        icon::Icon,
+        look::Look as _,
+    },
 };
 
 impl Pane {
@@ -69,8 +71,7 @@ impl Pane {
         let button = |id: &'static str, label: &'static str| {
             Button::new((id, index)).small().outline().label(label)
         };
-        let host = self.host(cx);
-        let text = note.text(host.place());
+        let text = note.text(self.host(cx).place());
         let buttons = match &note {
             Note::Old(_) | Note::NotImported(_) => vec![
                 button("again", "Try again")
@@ -80,11 +81,9 @@ impl Pane {
                 button("model", "Choose a model")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx))),
             ],
-            // The window can't show the folders of another computer.
-            Note::NoFolder(_) if host.device.is_some() => Vec::new(),
             Note::NoFolder(_) => vec![
                 button("folder", "Choose a folder")
-                    .on_click(cx.listener(|this, _, _, cx| this.browse_folder(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),
             ],
             Note::Untrusted(_) => {
                 let hidden = note.clone();
@@ -139,26 +138,34 @@ impl Pane {
     }
 
     /// The old folder doesn't exist any more.
-    fn browse_folder(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Work in this folder".into()),
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (hosts, host) = (self.hosts.clone(), self.key.host.clone());
+        let missing = self.folder(cx);
+        let picker = cx.new(|cx| {
+            let mut picker = FolderPicker::new(hosts, host, window, cx);
+            if let Some(missing) = missing {
+                picker.look_beside(&missing, window, cx);
+            }
+            picker
         });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
+        // It ends with the picker.
+        cx.subscribe_in(&picker, window, |this, _, Picked(folder), window, cx| {
+            window.close_dialog(cx);
+            let host = this.host(cx);
+            let Some(folder) = host.paths.uri(folder) else {
                 return;
             };
-            let Some(folder) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let folder = files::uri(&folder);
-                let (link, session) = (this.host(cx).link.clone(), this.key.session.clone());
-                this.try_to(async move { link.move_session(&session, folder).await }, cx);
-            });
+            let (link, session) = (host.link.clone(), this.key.session.clone());
+            this.try_to(async move { link.move_session(&session, folder).await }, cx);
         })
         .detach();
+        let title = format!("Where should the agent work now{}?", self.host(cx).on());
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let width = cx.space(44.0);
+            let title = title.clone();
+            // Otherwise, Enter would close it, and not go into a folder.
+            let dialog = dialog.on_ok(|_, _, _| false);
+            dialog.title(title).width(width).child(picker.clone())
+        });
     }
 }

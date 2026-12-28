@@ -67,11 +67,15 @@ fn server(rights: &str, status: u32) -> Vec<Update> {
     ]
 }
 
-fn open_there(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+fn id_there(frame: &Frame, cx: &App) -> HostId {
     let hosts = frame.hosts().read(cx);
     let there = hosts.iter().find(|host| host.device.is_some());
-    let there = there.map(|host| host.key(world::SESSION));
-    frame.open(there.expect("the server is there"), window, cx);
+    there.expect("the server is there").id.clone()
+}
+
+fn open_there(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    let there = SessionKey::new(&id_there(frame, cx), world::SESSION);
+    frame.open(there, window, cx);
 }
 
 fn host() -> Vec<Update> {
@@ -153,8 +157,31 @@ const SCENES: &[Scene] = &[
         name: "new-session",
         updates: host,
         there: nothing,
-        then: |frame, window, cx| frame.start(None, window, cx),
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
         typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "begin-there",
+        updates: host,
+        there: || server("full", 1 | 32),
+        then: |frame, window, cx| {
+            let there = id_there(frame, cx);
+            frame.start(&there, None, window, cx);
+        },
+        typed: "",
+        keys: &["down"],
+    },
+    Scene {
+        name: "trust-there",
+        updates: host,
+        there: || server("full", 1 | 32),
+        then: |frame, window, cx| {
+            let there = id_there(frame, cx);
+            let folder = Folder::new("/srv/monitoring");
+            frame.start(&there, Some(folder), window, cx);
+        },
+        typed: "Tell me when the disk is nearly full",
         keys: &[],
     },
     Scene {
@@ -163,7 +190,7 @@ const SCENES: &[Scene] = &[
         there: nothing,
         then: |frame, window, cx| {
             let folder = Folder::new(r"C:\work\website");
-            frame.start(Some((HostId::here(), folder)), window, cx);
+            frame.start(&HostId::here(), Some(folder), window, cx);
         },
         typed: "The menu should also work with the keyboard",
         keys: &[],
@@ -182,7 +209,7 @@ const SCENES: &[Scene] = &[
             ]
         },
         there: nothing,
-        then: |frame, window, cx| frame.start(None, window, cx),
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
         typed: "",
         keys: &[],
     },

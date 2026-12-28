@@ -17,10 +17,10 @@ use ahp_types::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, HitboxBehavior, InteractiveElement as _,
-    IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Task, Window, canvas,
+    IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas,
     component::{Sizable as _, button::Button},
-    div,
+    div, relative,
 };
 use kedge_core::id::PromptId;
 use kedge_editor::{Draft, Editor};
@@ -40,7 +40,7 @@ use super::{
 use crate::{
     folder::Folder,
     host::{self, Host, News, Skill},
-    key::SessionKey,
+    key::{HostId, SessionKey},
     message,
     note::Note,
     settings::Settings,
@@ -190,8 +190,12 @@ impl Pane {
             this.look_for_obstacles(cx);
             let start = this.start.as_ref();
             let is_ready = start.is_some_and(|start| start.read(cx).obstacle(cx).is_none());
-            if let (start::Event::Chosen, true) = (event, is_ready) {
-                window.focus(&this.editor.focus_handle(cx), cx);
+            match event {
+                start::Event::Chosen if is_ready => {
+                    window.focus(&this.editor.focus_handle(cx), cx);
+                }
+                start::Event::Moved(host) => return this.move_to(host, window, cx),
+                _ => {}
             }
             this.save_soon(cx);
             cx.emit(Event::Changed);
@@ -287,6 +291,39 @@ impl Pane {
 
     pub fn is_new(&self) -> bool {
         self.start.is_some()
+    }
+
+    /// Whether the user can still say on which device this session should be.
+    pub fn can_move(&self, cx: &App) -> bool {
+        let start = self.start.as_ref();
+        let has_folder = start.is_none_or(|start| start.read(cx).folder().is_some());
+        !has_folder && !self.is_locked() && !self.is_restoring
+    }
+
+    /// The session should be on another device. What the user has already written goes there, too.
+    pub fn move_to(&mut self, host: &HostId, window: &mut Window, cx: &mut Context<Self>) {
+        let start = self.start.clone().filter(|_| self.can_move(cx));
+        let Some(start) = start.filter(|_| self.key.host != *host) else {
+            return;
+        };
+        let key = SessionKey::new(host, &self.key.session);
+        let before = std::mem::replace(&mut self.key, key);
+        start.update(cx, |start, cx| start.set_host(host.clone(), window, cx));
+        let is_elsewhere = !host.is_here();
+        self.editor
+            .update(cx, |editor, _| editor.set_is_elsewhere(is_elsewhere));
+        // Each device has its own models.
+        let model = self.model.take();
+        self.model = model.filter(|model| self.host(cx).model(&model.id).is_some());
+        self.models = models::Models::default();
+        self.problem = None;
+        self.save(cx);
+        if let Some(store) = cx.try_global::<Store>() {
+            store.remove_draft(&before, &self.chat);
+        }
+        self.look_for_obstacles(cx);
+        cx.emit(Event::Changed);
+        cx.notify();
     }
 
     /// Whether the user has written nothing yet.
@@ -982,13 +1019,23 @@ impl Pane {
 
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(start) = &self.start {
-            let start = div().w_full().max_w(cx.space(WIDEST)).child(start.clone());
+            let start = div()
+                .flex_none()
+                .w_full()
+                .max_w(cx.space(WIDEST))
+                .child(start.clone());
+            // It gets longer and shorter while the user types, so it isn't in the middle.
+            let above = div().flex_none().h(relative(0.14));
             return div()
+                .id("start")
                 .size_full()
+                .overflow_y_scroll()
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
                 .px(cx.space(1.5))
+                .pb(cx.space(1.0))
+                .child(above)
                 .child(start)
                 .into_any_element();
         }

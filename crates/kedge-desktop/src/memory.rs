@@ -10,10 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::{common::Uri, state::SessionSummary};
+use ahp_types::{
+    common::Uri,
+    state::{SessionStatus, SessionSummary},
+};
 use kedge_link::save;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::task::spawn_blocking;
 
 use crate::{folder::Paths, link::Update};
@@ -21,13 +24,24 @@ use crate::{folder::Paths, link::Update};
 /// Everything that comes in this time is saved together.
 const SAVE_AFTER: Duration = Duration::from_secs(2);
 
-/// How old the file can be. A session changes often while its agent works, and nobody needs each
-/// step on the disk.
+/// How long everything that isn't [urgent](Need::Soon) can wait.
 const LONGEST: Duration = Duration::from_secs(30);
 
+/// When something has to be on the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// Otherwise, the user wouldn't find a session, or one that shouldn't be there.
+    Soon,
+    /// A session changes often while its agent works, and nobody needs each step on the disk.
+    Sometime,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Memory {
     pub paths: Option<Paths>,
+    /// The folders that the user trusts there. The host still has the last word.
+    pub trusted: Vec<String>,
     /// As the host has sent them.
     sessions: BTreeMap<Uri, Value>,
 }
@@ -39,36 +53,60 @@ impl Memory {
         known.collect()
     }
 
-    /// Whether anything is different.
-    fn take(&mut self, update: &Update) -> bool {
+    /// `None` if nothing is different.
+    fn take(&mut self, update: &Update) -> Option<Need> {
         let as_json = |summary: &SessionSummary| {
             let json = serde_json::to_value(summary).unwrap_or_default();
             (summary.resource.clone(), json)
         };
-        match update {
-            Update::Welcome(welcome) => match Paths::of(welcome) {
-                Some(paths) if self.paths.as_ref() != Some(&paths) => self.paths = Some(paths),
-                _ => return false,
-            },
-            Update::Sessions(all) => self.sessions = all.iter().map(as_json).collect(),
-            Update::SessionAdded(summary) => self.sessions.extend([as_json(summary)]),
-            Update::SessionRemoved(session) => return self.sessions.remove(session).is_some(),
-            Update::SessionChanged { session, changes } => {
-                let known = self
-                    .sessions
-                    .get_mut(session)
-                    .and_then(Value::as_object_mut);
-                // It only has what's different.
-                let changes = serde_json::to_value(changes).unwrap_or_default();
-                let (Some(known), Value::Object(changes)) = (known, changes) else {
-                    return false;
-                };
-                known.extend(changes);
+        let is_new = match update {
+            Update::Welcome(welcome) => {
+                let paths = Paths::of(welcome).or_else(|| self.paths.clone());
+                let is_new = self.paths != paths;
+                self.paths = paths;
+                is_new
             }
-            _ => return false,
-        }
-        true
+            Update::About(about) => {
+                let is_new = self.trusted != about.trusted_folders;
+                self.trusted.clone_from(&about.trusted_folders);
+                is_new
+            }
+            Update::Sessions(all) => {
+                let all = all.iter().map(as_json).collect();
+                let before = std::mem::replace(&mut self.sessions, all);
+                before != self.sessions
+            }
+            Update::SessionAdded(summary) => {
+                let (session, summary) = as_json(summary);
+                self.sessions.insert(session, summary);
+                true
+            }
+            Update::SessionRemoved(session) => self.sessions.remove(session).is_some(),
+            Update::SessionChanged { session, changes } => {
+                let known = self.sessions.get_mut(session)?.as_object_mut()?;
+                // It only has what's different.
+                let Ok(Value::Object(changes)) = serde_json::to_value(changes) else {
+                    return None;
+                };
+                let is_urgent = changes.contains_key("title")
+                    || changes.contains_key("status")
+                        && is_archived(&changes) != is_archived(known);
+                known.extend(changes);
+                return Some(match is_urgent {
+                    true => Need::Soon,
+                    false => Need::Sometime,
+                });
+            }
+            _ => false,
+        };
+        is_new.then_some(Need::Soon)
     }
+}
+
+fn is_archived(session: &Map<String, Value>) -> bool {
+    let status = session.get("status").and_then(Value::as_u64);
+    let status = status.and_then(|status| u32::try_from(status).ok());
+    status.is_some_and(|status| SessionStatus(status).contains(SessionStatus::IsArchived))
 }
 
 /// Keeps a [`Memory`] in a file.
@@ -98,11 +136,15 @@ impl Notebook {
     }
 
     pub fn note(&mut self, update: &Update) {
-        if self.memory.take(update) {
-            let soon = Instant::now() + SAVE_AFTER;
-            let next = self.saved.map_or(soon, |saved| soon.max(saved + LONGEST));
-            self.due.get_or_insert(next);
-        }
+        let Some(need) = self.memory.take(update) else {
+            return;
+        };
+        let soon = Instant::now() + SAVE_AFTER;
+        let due = match (need, self.saved) {
+            (Need::Sometime, Some(saved)) => soon.max(saved + LONGEST),
+            _ => soon,
+        };
+        self.due = Some(self.due.map_or(due, |before| before.min(due)));
     }
 
     /// When it has to be saved.
@@ -156,6 +198,12 @@ mod tests {
         let mut notebook = Notebook::new(path.clone());
         assert_eq!(notebook.open().await, None);
         assert_eq!(notebook.due(), None);
+        let about = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+            "signIn": { "state": "unknown" }, "trustedFolders": ["/srv/site"],
+        });
+        let about = serde_json::from_value(about).unwrap();
+        notebook.note(&Update::About(Box::new(about)));
         notebook.note(&Update::Sessions(vec![summary("a"), summary("b")]));
         notebook.note(&Update::SessionAdded(summary("c").into()));
         notebook.note(&Update::SessionRemoved("ahp-session:/a".into()));
@@ -164,18 +212,55 @@ mod tests {
             session: "ahp-session:/b".into(),
             changes: Box::new(changes),
         });
-        let first = notebook.due().unwrap();
         notebook.save().await;
         assert_eq!(notebook.due(), None);
-        notebook.note(&Update::SessionAdded(summary("c").into()));
-        assert!(notebook.due().unwrap() > first + LONGEST - 2 * SAVE_AFTER);
 
         let memory = Notebook::new(path.clone()).open().await.unwrap();
+        assert_eq!(memory.trusted, ["/srv/site"]);
         let sessions = memory.sessions();
         let titles: Vec<_> = sessions.iter().map(|it| (&*it.title, it.status)).collect();
         assert_eq!(titles, [("New", 8), ("c", 1)]);
 
         fs::write(&path, "{").unwrap();
         assert_eq!(Notebook::new(path).open().await, None);
+    }
+
+    #[tokio::test]
+    async fn only_what_changes_all_the_time_can_wait() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut notebook = Notebook::new(folder.path().join("ab.json"));
+        let change = |changes: Value| Update::SessionChanged {
+            session: "ahp-session:/a".into(),
+            changes: Box::new(serde_json::from_value(changes).unwrap()),
+        };
+        notebook.note(&Update::Sessions(vec![summary("a")]));
+        let changes = [
+            (Update::Sessions(vec![summary("a")]), None),
+            (Update::SessionRemoved("ahp-session:/x".into()), None),
+            (change(json!({ "status": 8 })), Some(Need::Sometime)),
+            (change(json!({ "status": 1 | 64 })), Some(Need::Soon)),
+            (change(json!({ "status": 8 | 64 })), Some(Need::Sometime)),
+            (change(json!({ "title": "New" })), Some(Need::Soon)),
+            (Update::SessionAdded(summary("b").into()), Some(Need::Soon)),
+            (
+                Update::SessionRemoved("ahp-session:/b".into()),
+                Some(Need::Soon),
+            ),
+        ];
+        for (number, (update, need)) in changes.into_iter().enumerate() {
+            notebook.save().await;
+            notebook.note(&update);
+            let left = notebook.due().map(|due| due - Instant::now());
+            let found = left.map(|left| match left > SAVE_AFTER {
+                true => Need::Sometime,
+                false => Need::Soon,
+            });
+            assert_eq!(found, need, "change {number}");
+        }
+        // Something urgent doesn't have to wait for the rest.
+        notebook.save().await;
+        notebook.note(&change(json!({ "status": 1 })));
+        notebook.note(&change(json!({ "title": "Newer" })));
+        assert!(notebook.due().unwrap() <= Instant::now() + SAVE_AFTER);
     }
 }

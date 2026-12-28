@@ -98,7 +98,9 @@ impl Server {
         let copilot = Copilot::new();
         let rig = Rig::with_copilot(copilot.home());
         for number in 1..=COUNT {
-            let mut log = new_log(&copilot, &rig, number);
+            // They're older than the ones here. So whoever goes down the list from the top doesn't
+            // come to one that nobody can open.
+            let mut log = new_log(&copilot, &rig, number, &format!("Elsewhere {number}"));
             write_turns(&mut log, 2, 1, "a line");
         }
         let runtime = runtime::Builder::new_multi_thread()
@@ -185,11 +187,12 @@ fn starting(rig: &Rig) {
     }
 }
 
-fn new_log(copilot: &Copilot, rig: &Rig, number: u128) -> Log {
+/// The higher the number, the later the session was started.
+fn new_log(copilot: &Copilot, rig: &Rig, number: u128, name: &str) -> Log {
     let mut log = copilot.session(number);
     log.model = "scripted-large";
     let about = format!(
-        "id: {}\ncwd: {}\nclient_name: github/cli\nname: Session {number}\n",
+        "id: {}\ncwd: {}\nclient_name: github/cli\nname: {name}\n",
         log.id,
         rig.project().display()
     );
@@ -202,7 +205,7 @@ fn new_log(copilot: &Copilot, rig: &Rig, number: u128) -> Log {
 }
 
 fn write_session(copilot: &Copilot, rig: &Rig, number: u128) {
-    let mut log = new_log(copilot, rig, number);
+    let mut log = new_log(copilot, rig, 1_000 + number, &format!("Session {number}"));
     let line = "crates/kedge-desktop/src/view/pane.rs:42: let position = self.position(cx);\n";
     match number {
         // It's the newest, so it's at the top of the list.

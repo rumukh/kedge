@@ -117,6 +117,15 @@ impl Paths {
         files::uri_there(path, self.style, &home.unwrap_or_default())
     }
 
+    /// The same for somebody who wants to see what's in a folder. On Windows, that can also be the
+    /// place where the drives are.
+    pub fn uri_to_list(&self, folder: &str) -> Option<Uri> {
+        match self.is_above_all(folder) {
+            true => Some("file:///".into()),
+            false => self.entered(folder),
+        }
+    }
+
     /// As people write it: their home folder is `~`.
     pub fn show(&self, folder: &Folder) -> String {
         let home = self.home.as_ref();
@@ -134,21 +143,122 @@ impl Paths {
         self.depth_in(folder, other).is_some()
     }
 
-    /// How many parts the other path has, if this one starts with it.
-    fn depth_in(&self, folder: &Folder, other: &Folder) -> Option<usize> {
-        let same = |a: &str, b: &str| match self.style {
+    /// Whether two names of files or folders mean the same there.
+    pub fn is_same(&self, a: &str, b: &str) -> bool {
+        match self.style {
             PathStyle::Windows => a.to_lowercase() == b.to_lowercase(),
             PathStyle::Posix => a == b,
-        };
+        }
+    }
+
+    /// How many parts the other path has, if this one starts with it.
+    fn depth_in(&self, folder: &Folder, other: &Folder) -> Option<usize> {
         let mut parts_here = parts(&folder.0);
         let mut depth = 0;
         for part in parts(&other.0) {
-            if !same(parts_here.next()?, part) {
+            if !self.is_same(parts_here.next()?, part) {
                 return None;
             }
             depth += 1;
         }
         Some(depth)
+    }
+}
+
+/// What a user enters on the way to a folder.
+impl Paths {
+    fn is_separator(&self) -> impl Fn(char) -> bool + Copy + use<> {
+        let is_windows = self.style == PathStyle::Windows;
+        move |it| it == '/' || is_windows && it == '\\'
+    }
+
+    /// Whether this is the start of a path, and not some words to look for.
+    pub fn is_path(&self, text: &str) -> bool {
+        let is_separator = self.is_separator();
+        let mut letters = text.chars();
+        match (letters.next(), letters.next()) {
+            (Some('~'), next) => next.is_none_or(is_separator),
+            (Some(first), _) if is_separator(first) => true,
+            (Some(drive), Some(':')) => {
+                let is_drive = self.style == PathStyle::Windows && drive.is_ascii_alphabetic();
+                is_drive && letters.next().is_none_or(is_separator)
+            }
+            _ => false,
+        }
+    }
+
+    /// Splits a path into a folder and the start of a name in it. `None` if there's no folder yet.
+    pub fn split<'a>(&self, text: &'a str) -> Option<(&'a str, &'a str)> {
+        if !self.is_path(text) {
+            return None;
+        }
+        let last = text.rfind(self.is_separator());
+        let (folder, start) = text.split_at(last.map_or(text.len(), |last| last + 1));
+        // Nobody can say which shares a server has.
+        let is_share = self.style == PathStyle::Windows
+            && text
+                .chars()
+                .take(2)
+                .filter(|it| self.is_separator()(*it))
+                .count()
+                == 2;
+        let is_complete = !is_share || parts(folder).count() > 1;
+        is_complete.then_some((folder, start))
+    }
+
+    /// On Windows, a single backslash is the place where the drives are.
+    pub fn is_above_all(&self, folder: &str) -> bool {
+        self.style == PathStyle::Windows && matches!(folder, "/" | r"\")
+    }
+
+    /// The path of a folder in this one, ready to go on with what's in there.
+    pub fn enter(&self, folder: &str, name: &str) -> String {
+        // Whoever writes `/` on Windows gets it back.
+        let separator = match self.style {
+            PathStyle::Windows if !folder.contains('/') => '\\',
+            _ => '/',
+        };
+        let start = match folder {
+            "" => String::new(),
+            _ if self.is_above_all(folder) => String::new(),
+            _ if folder.ends_with(self.is_separator()) => folder.to_owned(),
+            _ => format!("{folder}{separator}"),
+        };
+        format!("{start}{name}{separator}")
+    }
+
+    /// The folder above this one. `None` if there's nothing above it.
+    pub fn above(&self, folder: &str) -> Option<String> {
+        let is_separator = self.is_separator();
+        let home = self.home.as_ref().map(Folder::as_str);
+        let folder = match folder.strip_prefix('~') {
+            Some(rest) => format!("{}{rest}", home?),
+            None => folder.to_owned(),
+        };
+        let folder = folder.trim_end_matches(is_separator);
+        if self.style == PathStyle::Windows {
+            if folder.len() == 2 && folder.ends_with(':') {
+                return Some(r"\".into());
+            }
+            if folder.starts_with(r"\\") && parts(folder).count() < 3 {
+                return None;
+            }
+        }
+        let last = folder.rfind(is_separator)?;
+        let above = &folder[..=last];
+        let is_home = |home: &str| self.is_same(above.trim_end_matches(is_separator), home);
+        Some(match home.is_some_and(is_home) {
+            true => self.enter("", "~"),
+            false => above.to_owned(),
+        })
+    }
+
+    /// For somebody who doesn't know what a path looks like there.
+    pub fn example(&self) -> &'static str {
+        match self.style {
+            PathStyle::Windows => r"C:\work\website",
+            PathStyle::Posix => "~/work/website",
+        }
     }
 }
 
@@ -204,6 +314,64 @@ mod tests {
             linux.entered("~/work").as_deref(),
             Some("file:///home/me/work")
         );
+    }
+
+    #[test]
+    fn a_user_goes_from_folder_to_folder() {
+        let windows = paths(PathStyle::Windows, r"C:\Users\me");
+        let linux = paths(PathStyle::Posix, "/home/me");
+        for (paths, text, split, above) in [
+            (&linux, "website", None, None),
+            (&linux, "~me", None, None),
+            (&linux, "C:/work", None, None),
+            (&linux, "~", Some(("~", "")), Some("/home/")),
+            (&linux, "~/wo", Some(("~/", "wo")), Some("/home/")),
+            (&linux, "~/work/x", Some(("~/work/", "x")), Some("~/")),
+            (&linux, "/", Some(("/", "")), None),
+            (&linux, "/srv", Some(("/", "srv")), None),
+            (&linux, r"/srv/a\b", Some(("/srv/", r"a\b")), Some("/")),
+            (&windows, "C", None, None),
+            (&windows, "C:x", None, None),
+            (&windows, "C:", Some(("C:", "")), Some(r"\")),
+            (&windows, r"C:\wo", Some((r"C:\", "wo")), Some(r"\")),
+            (&windows, "D:/a/b", Some(("D:/a/", "b")), Some("D:/")),
+            (&windows, r"\", Some((r"\", "")), None),
+            (&windows, r"~\a\b", Some((r"~\a\", "b")), Some(r"~\")),
+            // The shares of a server.
+            (&windows, r"\\server", None, None),
+            (&windows, r"\\server\sh", None, None),
+            (
+                &windows,
+                r"\\server\share\a",
+                Some((r"\\server\share\", "a")),
+                None,
+            ),
+            (
+                &windows,
+                r"\\server\share\a\",
+                Some((r"\\server\share\a\", "")),
+                Some(r"\\server\share\"),
+            ),
+        ] {
+            assert_eq!(paths.split(text), split, "{text}");
+            let folder = split.map(|(folder, _)| folder);
+            let found = folder.and_then(|folder| paths.above(folder));
+            assert_eq!(found.as_deref(), above, "above {text}");
+        }
+        for (paths, folder, name, entered) in [
+            (&linux, "~", "work", "~/work/"),
+            (&linux, "/srv/", "a b", "/srv/a b/"),
+            (&windows, r"\", "D:", r"D:\"),
+            (&windows, "D:", "work", r"D:\work\"),
+            (&windows, "D:/", "work", "D:/work/"),
+            (&windows, "", "~", r"~\"),
+        ] {
+            assert_eq!(paths.enter(folder, name), entered);
+        }
+        assert_eq!(windows.uri_to_list(r"\").as_deref(), Some("file:///"));
+        assert_eq!(windows.uri_to_list("D:").as_deref(), Some("file:///D:"));
+        assert_eq!(linux.uri_to_list("/").as_deref(), Some("file:///"));
+        assert!(windows.is_path(r"\\server"), "it's still a path");
     }
 
     #[test]

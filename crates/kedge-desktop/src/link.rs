@@ -65,6 +65,7 @@ pub enum Update {
     Remembered {
         paths: Option<Paths>,
         sessions: Vec<SessionSummary>,
+        trusted: Vec<String>,
     },
     /// Who has answered. [`Connection::Connected`] follows.
     Welcome(Box<Welcome>),
@@ -288,6 +289,7 @@ impl Follower {
             let _ = self.updates.send(Update::Remembered {
                 sessions: memory.sessions(),
                 paths: memory.paths,
+                trusted: memory.trusted,
             });
         }
         let mut listing = Listing::default();

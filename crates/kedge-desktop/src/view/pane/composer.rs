@@ -220,7 +220,8 @@ impl Pane {
             .update(cx, |editor, cx| editor.add_files(files, cx));
     }
 
-    /// The user has dropped them somewhere in the session. A new one takes a folder as its place.
+    /// The user has dropped them somewhere in the session. A new one takes a folder as its place, but
+    /// not if the agent should work on another device.
     pub(super) fn take_files(
         &mut self,
         paths: &[PathBuf],
@@ -229,6 +230,7 @@ impl Pane {
     ) {
         if let Some(start) = &self.start
             && start.read(cx).folder().is_none()
+            && self.key.host.is_here()
         {
             if let Some(path) = paths.first() {
                 start.update(cx, |start, cx| start.take(path.clone(), cx));

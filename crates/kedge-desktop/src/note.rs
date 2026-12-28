@@ -112,12 +112,8 @@ impl Note {
                 "This session used {model}, which doesn't exist any more. Choose another model to \
                  go on."
             ),
-            Self::NoFolder(folder) if place.is_some() => format!(
-                "The folder {}{on} doesn't exist any more, so the agent can't go on.",
-                folder.as_str()
-            ),
             Self::NoFolder(folder) => format!(
-                "The folder {} doesn't exist any more. Choose where the agent should work now.",
+                "The folder {}{on} doesn't exist any more. Choose where the agent should work now.",
                 folder.as_str()
             ),
             Self::Untrusted(folder) => format!(

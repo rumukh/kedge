@@ -86,6 +86,11 @@ impl Hosts {
         self.all.iter().filter(is_known)
     }
 
+    /// Those on which the user can work, and not only watch.
+    pub fn places(&self) -> impl Iterator<Item = &Host> {
+        self.iter().filter(|host| host.can_change())
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.iter().flat_map(|host| host.sessions.iter())
     }

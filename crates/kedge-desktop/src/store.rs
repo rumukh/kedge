@@ -475,9 +475,12 @@ impl Shared {
             write_json(&self.folder.join(SETTINGS), settings)?;
             work.settings = None;
         }
-        while let Some(entry) = work.drafts.first_entry() {
-            let path = self.folder.join(DRAFTS).join(entry.key());
-            match entry.get() {
+        // A draft can move to another file. That one is there before the old one goes.
+        let mut names: Vec<String> = work.drafts.keys().cloned().collect();
+        names.sort_by_key(|name| work.drafts[name].is_none());
+        for name in names {
+            let path = self.folder.join(DRAFTS).join(&name);
+            match &work.drafts[&name] {
                 Some(saved) => {
                     for image in saved.draft.images() {
                         self.write_image(image, images)?;
@@ -489,7 +492,7 @@ impl Shared {
                     _ => {}
                 },
             }
-            entry.remove();
+            work.drafts.remove(&name);
         }
         if let Some(state) = &work.state {
             write_json(&self.folder.join(STATE), state)?;

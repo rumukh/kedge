@@ -11,6 +11,7 @@ pub mod app;
 pub mod choices;
 pub mod commands;
 pub mod files;
+pub mod folder_picker;
 pub mod frame;
 pub mod hosts;
 pub mod icon;

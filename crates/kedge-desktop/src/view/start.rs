@@ -1,26 +1,24 @@
-//! The page for a new session: first the folder, then whether the user trusts it. The prompt is
-//! below, in the same place as in every other session.
+//! The page for a new session: first the device and the folder, then whether the user trusts what's
+//! in there. The prompt is below, in the same place as in every other session.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputEvent, InputState},
     },
     div,
-    prelude::FluentBuilder as _,
 };
-use kedge_link::files::real_path;
 
 use super::{
     commands::{self, tip},
+    folder_picker::{self, FolderPicker, Picked},
     hosts::{Changed, Hosts},
     icon::Icon,
+    list::place,
     look::Look as _,
 };
 use crate::{
@@ -30,35 +28,28 @@ use crate::{
     store,
 };
 
-/// So many folders fit without scrolling.
-const SHOWN: usize = 7;
-
 pub enum Event {
     /// The user has said where. Now comes the prompt.
     Chosen,
     /// Something else that should survive the end of the app.
     Changed,
+    /// The agent should work on another device.
+    Moved(HostId),
 }
 
 pub struct Start {
     hosts: Entity<Hosts>,
     host: HostId,
     folder: Option<Folder>,
+    picker: Entity<FolderPicker>,
     /// The user doesn't want to trust the folder, at least not now.
     has_declined: bool,
     /// The user trusts it, but the host doesn't know that yet.
     has_trusted: bool,
     /// The first prompt is already on its way to this folder.
     is_locked: bool,
-    /// Folders of other sessions, the latest first.
-    recent: Vec<Folder>,
-    /// The row that Enter takes.
-    selected: usize,
-    search: Entity<InputState>,
-    /// Why what the user has entered isn't a folder.
+    /// Why the host doesn't trust it.
     problem: Option<SharedString>,
-    home: Option<PathBuf>,
-    looking: Task<()>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -72,45 +63,36 @@ impl Start {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Find a folder, or enter the path of another one")
-        });
+        let picker = cx.new(|cx| FolderPicker::new(hosts.clone(), host.clone(), window, cx));
         let subscriptions = [
             cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
-                if matches!(changed.news, News::List | News::About) {
-                    this.look_at_sessions(cx);
-                    this.leave_it_to_the_host(cx);
-                    cx.notify();
+                match changed.news {
+                    News::About if changed.host == this.host => this.leave_it_to_the_host(cx),
+                    // Which devices there are, and which of them are there.
+                    News::Device | News::Connection => {}
+                    _ => return,
                 }
+                cx.notify();
             }),
-            cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
-                InputEvent::Change => {
-                    this.selected = 0;
-                    this.problem = None;
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => this.take_selected(cx),
-                _ => {}
+            cx.subscribe(&picker, |this, _, Picked(folder), cx| {
+                this.folder = Some(folder.clone());
+                this.has_declined = false;
+                this.has_trusted = false;
+                cx.emit(Event::Chosen);
+                cx.notify();
             }),
         ];
-        let mut start = Self {
+        Self {
             hosts,
             host,
             folder,
+            picker,
             has_declined: false,
             has_trusted: false,
             is_locked: false,
-            recent: Vec::new(),
-            selected: 0,
-            search,
             problem: None,
-            home: std::env::home_dir(),
-            looking: Task::ready(()),
             _subscriptions: subscriptions,
-        };
-        start.look_at_sessions(cx);
-        start
+        }
     }
 
     pub fn folder(&self) -> Option<&Folder> {
@@ -137,12 +119,16 @@ impl Start {
         }
     }
 
-    fn host<'a>(&self, cx: &'a App) -> &'a Host {
-        self.hosts.read(cx).get(&self.host)
+    /// From now on, it's about the folders of this one.
+    pub fn set_host(&mut self, host: HostId, window: &mut Window, cx: &mut Context<Self>) {
+        self.host = host.clone();
+        self.picker
+            .update(cx, |picker, cx| picker.set_host(host, window, cx));
+        self.change_folder(window, cx);
     }
 
-    fn look_at_sessions(&mut self, cx: &Context<Self>) {
-        self.recent = self.host(cx).sessions.folders();
+    fn host<'a>(&self, cx: &'a App) -> &'a Host {
+        self.hosts.read(cx).get(&self.host)
     }
 
     /// Once the host knows that the folder is trusted, only the host counts. Otherwise, this would
@@ -164,121 +150,40 @@ impl Start {
 
     /// Why nothing can be sent yet.
     pub fn obstacle(&self, cx: &App) -> Option<String> {
+        let host = self.host(cx);
+        if let Some(watched) = host.only_watched() {
+            return Some(watched);
+        }
         let Some(folder) = &self.folder else {
             return Some("Choose the folder first in which the agent should work.".into());
         };
         self.is_open(cx).then(|| match self.is_asking(cx) {
             true => {
-                let (name, on) = (folder.name(), self.host(cx).on());
+                let (name, on) = (folder.name(), host.on());
                 format!("Say first whether you trust the folder \"{name}\"{on}.")
             }
-            false => "Wait until the host is there. It knows whether you trust this folder.".into(),
+            false => {
+                let place = host.place().unwrap_or("the host");
+                format!("Wait until {place} is there. It knows whether you trust this folder.")
+            }
         })
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let search = self.search.focus_handle(cx);
-        window.focus(&search, cx);
-    }
-
-    /// The recent folders that fit to what the user has entered.
-    fn found(&self, cx: &Context<Self>) -> Vec<Folder> {
-        let search = self.search.read(cx).value().to_lowercase();
-        let parts: Vec<&str> = search.split_whitespace().collect();
-        let fits = |folder: &&Folder| {
-            let path = folder.as_str().to_lowercase();
-            parts.iter().all(|part| path.contains(part))
-        };
-        self.recent
-            .iter()
-            .filter(fits)
-            .take(SHOWN)
-            .cloned()
-            .collect()
-    }
-
-    fn take_selected(&mut self, cx: &mut Context<Self>) {
-        let found = self.found(cx).into_iter().nth(self.selected);
-        let entered = self.search.read(cx).value().trim().to_owned();
-        match found {
-            Some(folder) => self.look_for(folder.as_str(), cx),
-            None if entered.is_empty() => {}
-            None => self.look_for(&entered, cx),
-        }
-    }
-
-    fn select(&mut self, is_next: bool, cx: &mut Context<Self>) {
-        let count = self.found(cx).len();
-        self.selected = match is_next {
-            true => (self.selected + 1).min(count.saturating_sub(1)),
-            false => self.selected.saturating_sub(1),
-        };
-        cx.notify();
+        self.picker
+            .update(cx, |picker, cx| picker.focus(window, cx));
     }
 
     /// One that the user has found on this computer.
     pub fn take(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.look_for(&folder.to_string_lossy(), cx);
-    }
-
-    /// Takes a folder if there's one with this path.
-    fn look_for(&mut self, path: &str, cx: &mut Context<Self>) {
-        let path = path.trim_matches('"');
-        let path = match (path.strip_prefix('~'), &self.home) {
-            (Some(rest), Some(home)) => home.join(rest.trim_start_matches(['/', '\\'])),
-            _ => PathBuf::from(path),
-        };
-        self.problem = None;
-        self.looking = cx.spawn(async move |this, cx| {
-            let look = cx.background_spawn(async move {
-                if !path.is_absolute() {
-                    return Err("Enter the whole path, for example C:\\work\\website.".to_owned());
-                }
-                match real_path(&path) {
-                    Ok(real) if real.is_dir() => Ok(real),
-                    Ok(_) => Err("This is a file. Enter the folder it's in.".into()),
-                    Err(_) => Err("There's no such folder.".into()),
-                }
-            });
-            let found = look.await;
-            let _ = this.update(cx, |this, cx| {
-                match found {
-                    Ok(folder) => {
-                        this.folder = Some(Folder::from_path(&folder));
-                        this.has_declined = false;
-                        this.has_trusted = false;
-                        cx.emit(Event::Chosen);
-                    }
-                    Err(problem) => this.problem = Some(problem.into()),
-                }
-                cx.notify();
-            });
-        });
-    }
-
-    fn browse(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Work in this folder".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(folder) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| this.take(folder, cx));
-        })
-        .detach();
+        self.picker.update(cx, |picker, cx| picker.take(folder, cx));
     }
 
     fn change_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.folder = None;
         self.has_declined = false;
         self.has_trusted = false;
+        self.problem = None;
         self.focus(window, cx);
         cx.emit(Event::Changed);
         cx.notify();
@@ -291,7 +196,7 @@ impl Start {
         };
         self.has_trusted = true;
         self.problem = None;
-        let link = self.hosts.read(cx).get(&self.host).link.clone();
+        let link = self.host(cx).link.clone();
         let done = cx.background_spawn(async move { link.trust(&folder, true).await });
         cx.spawn(async move |this, cx| {
             if let Err(problem) = done.await {
@@ -336,108 +241,63 @@ impl Start {
 
 /// How it looks.
 impl Start {
-    fn card(&self, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        div()
-            .w_full()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden()
-    }
-
-    fn folder_line(&self, folder: &Folder, cx: &Context<Self>) -> Div {
-        let name = div()
-            .flex_none()
-            .font_weight(FontWeight::MEDIUM)
-            .child(folder.name().to_owned());
-        let path = div()
-            .min_w_0()
-            .truncate()
-            .text_size(cx.small())
-            .text_color(cx.quiet())
-            .child(self.host(cx).paths.show(folder));
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(cx.space(0.6))
-            .child(Icon::Folder.show(cx.space(1.15), cx.quiet()))
-            .child(name)
-            .child(path)
-    }
-
-    fn choice(&self, cx: &mut Context<Self>) -> AnyElement {
-        let found = self.found(cx).into_iter().enumerate();
-        let rows: Vec<_> = found
-            .map(|(index, folder)| {
-                let line = self.folder_line(&folder, cx);
-                let theme = cx.theme();
-                div()
-                    .id(("folder", index))
-                    .h(cx.space(2.5))
-                    .px(cx.space(0.9))
-                    .flex()
-                    .items_center()
-                    .map(|row| match index == self.selected {
-                        true => row.bg(theme.list_active),
-                        false => row.hover(|row| row.bg(theme.list_hover)),
-                    })
-                    .child(line)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.look_for(folder.as_str(), cx);
-                    }))
+    /// Whoever has only one device doesn't have to say which one.
+    fn devices(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let now = Instant::now();
+        let hosts = self.hosts.read(cx).places();
+        let hosts: Vec<_> = hosts
+            .map(|host| {
+                (
+                    host.id.clone(),
+                    host.place().map(str::to_owned),
+                    host.is_there(now),
+                )
             })
             .collect();
-        let has_rows = !rows.is_empty();
-        let theme = cx.theme();
-        self.card(cx)
-            .child(
-                div()
-                    .p(cx.space(0.5))
-                    .pr(cx.space(0.7))
-                    .flex()
-                    .items_center()
-                    .gap(cx.space(0.5))
-                    .when(has_rows, |search| {
-                        search.border_b_1().border_color(theme.border)
-                    })
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search)
-                                .appearance(false)
-                                .prefix(Icon::Search.show(cx.space(1.1), cx.quiet())),
-                        ),
-                    )
-                    .child(
-                        Button::new("browse")
-                            .outline()
-                            .small()
-                            .label("Browse…")
-                            .on_click(cx.listener(|this, _, _, cx| this.browse(cx))),
-                    ),
-            )
-            .children(rows)
-            .children(self.problem.clone().map(|problem| {
-                div()
-                    .px(cx.space(0.9))
-                    .py(cx.space(0.6))
-                    .text_size(cx.small())
-                    .text_color(theme.danger)
-                    .child(problem)
-            }))
-            .into_any_element()
+        if hosts.len() < 2 {
+            return None;
+        }
+        let keys = commands::keys(&commands::NewSessionThere);
+        let buttons = hosts.into_iter().enumerate();
+        let buttons = buttons.map(|(index, (id, name, is_there))| {
+            let name = name.unwrap_or_else(|| "This computer".into());
+            let soon = if is_there {
+                ""
+            } else {
+                " as soon as it's there"
+            };
+            let tooltip = format!("Work on {name}{soon}. {keys} goes to the next device.");
+            Button::new(("device", index))
+                .small()
+                .outline()
+                .icon(Icon::Device.in_button())
+                .label(name)
+                .selected(id == self.host)
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if id != this.host {
+                        cx.emit(Event::Moved(id.clone()));
+                    }
+                }))
+        });
+        let row = div().flex().flex_wrap().gap(cx.space(0.4));
+        Some(row.children(buttons.collect::<Vec<_>>()))
     }
 
     fn chosen(&self, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
+        let host = self.host(cx);
+        let path = host.paths.show(folder);
+        let device = host.place().map(|name| place(name, cx));
+        let device = device.map(|device| device.max_w(cx.space(12.0)).text_size(cx.small()));
+        let theme = cx.theme();
         let line = div()
             .h(cx.space(2.9))
             .px(cx.space(0.9))
             .flex()
             .items_center()
             .gap(cx.space(0.6))
-            .child(self.folder_line(folder, cx))
+            .child(folder_picker::line(folder.name(), Some(path), cx))
+            .children(device)
             .child(
                 Button::new("change")
                     .ghost()
@@ -446,11 +306,17 @@ impl Start {
                     .disabled(self.is_locked)
                     .on_click(cx.listener(|this, _, window, cx| this.change_folder(window, cx))),
             );
-        let trust = match self.is_asking(cx) {
-            true => Some(self.trust_question(folder, cx).into_any_element()),
-            false => None,
-        };
-        self.card(cx).child(line).children(trust).into_any_element()
+        let card = div()
+            .w_full()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .child(line);
+        let trust = self
+            .is_asking(cx)
+            .then(|| self.trust_question(folder, cx).into_any_element());
+        card.children(trust).into_any_element()
     }
 
     fn trust_question(&self, folder: &Folder, cx: &mut Context<Self>) -> impl IntoElement {
@@ -462,6 +328,10 @@ impl Start {
                 .line_height(gpui_kit::relative(1.5))
                 .text_color(theme.foreground)
                 .child(text)
+        };
+        let trust = match on.is_empty() {
+            true => "Trust this folder".into(),
+            false => format!("Trust it{on}"),
         };
         div()
             .border_t_1()
@@ -499,7 +369,7 @@ impl Start {
                         Button::new("trust")
                             .primary()
                             .small()
-                            .label("Trust this folder")
+                            .label(trust)
                             .tooltip(tip("The agent works without asking", &commands::Allow))
                             .on_click(cx.listener(|this, _, _, cx| this.trust(cx))),
                     )
@@ -521,15 +391,13 @@ impl Render for Start {
             None => "Where should the agent work?",
             Some(_) => "New session",
         };
+        let devices = self.devices(cx).filter(|_| self.folder.is_none());
         let body = match self.folder.clone() {
-            None => self.choice(cx),
+            None => self.picker.clone().into_any_element(),
             Some(folder) => self.chosen(&folder, cx),
         };
         div()
             .w_full()
-            .key_context(commands::START)
-            .on_action(cx.listener(|this, _: &commands::Previous, _, cx| this.select(false, cx)))
-            .on_action(cx.listener(|this, _: &commands::Next, _, cx| this.select(true, cx)))
             .flex()
             .flex_col()
             .gap(cx.space(0.9))
@@ -539,6 +407,7 @@ impl Render for Start {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
+            .children(devices)
             .child(body)
     }
 }

@@ -1,6 +1,6 @@
 //! The window of a laptop, with the sessions of a server in it.
 
-use std::{path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 use ahp_types::state::{SessionStatus, SessionSummary};
 use gpui_kit::App;
@@ -65,6 +65,51 @@ pub const ALL: &[Test] = &[
             part.finish();
         });
     }),
+    ("new_sessions_start_on_another_device", || {
+        in_the_background(async || {
+            let (server, line) = pair::server().await;
+            let home = server.project().with_file_name("home");
+            for folder in [".config", "infra", "notes", "work/website"] {
+                fs::create_dir_all(home.join(folder)).unwrap();
+            }
+            let home = home.to_str().unwrap();
+            server.start_host_with(&[("USERPROFILE", home), ("HOME", home)]);
+            let pair = Pair::between(server, line, Rights::Full).await;
+            pair.laptop.start_host();
+            let part = Part::start(&pair.laptop, "devices/begin");
+            pair.laptop.wait_for_file("done");
+            assert!(pair.server.ledger().contains_key("mark"));
+            pair.line.set(Weather::Gone);
+            pair.laptop.wait_for_file("sent");
+            // It takes this long at most until a draft is safe.
+            std::thread::sleep(Duration::from_secs(1));
+            part.kill();
+            let part = Part::start(&pair.laptop, "devices/begun");
+            pair.laptop.wait_for_file("shown");
+            pair.line.set(Weather::Fine);
+            part.finish();
+            assert_eq!(pair.server.ledger()["later"], (1, 1));
+            assert!(pair.laptop.ledger().is_empty());
+        });
+    }),
+    ("a_session_there_gets_another_folder", || {
+        in_the_background(async || {
+            let (server, line) = pair::server().await;
+            server.start_host();
+            let mut owner = server.client().await;
+            make_session(&mut owner, &server, "Made there").await;
+            drop(owner);
+            server.kill_host();
+            let folder = server.project();
+            let other = folder.with_file_name("other");
+            fs::create_dir(&other).unwrap();
+            fs::rename(&folder, other.join("moved")).unwrap();
+            server.start_host();
+            let pair = Pair::between(server, line, Rights::Full).await;
+            pair.laptop.start_host();
+            Part::start(&pair.laptop, "devices/move").finish();
+        });
+    }),
     ("whoever_only_watches_changes_nothing", || {
         with_server(Rights::ViewOnly, async |pair| {
             let mut owner = pair.server.client().await;
@@ -106,6 +151,9 @@ pub fn play(part: &str) {
         "devices/away" => play_with(start_without_it),
         "devices/write" => play_with(write_without_it),
         "devices/arrive" => play_with(see_them_arrive),
+        "devices/begin" => play_with(begin_there),
+        "devices/begun" => play_with(see_it_begin),
+        "devices/move" => play_with(choose_another_folder),
         "devices/watch" => play_with(only_watch),
         "devices/new" => play_with(pair_and_forget),
         "devices/remember" => play_with(remember),
@@ -211,7 +259,7 @@ async fn work_there(app: &mut Driver) {
 
     // A file from here goes along. Both devices are on this computer, so the test can look at it.
     let project = PathBuf::from(project());
-    std::fs::write(project.join("note.txt"), "From the laptop").unwrap();
+    fs::write(project.join("note.txt"), "From the laptop").unwrap();
     app.drop_files(std::slice::from_ref(&project), beside_the_text);
     app.press("enter");
     app.until_pane("folder that comes back", |pane, cx| {
@@ -233,7 +281,7 @@ async fn work_there(app: &mut Driver) {
     });
     let there = text.trim().trim_matches('`');
     assert!(!there.starts_with(&*project.to_string_lossy()), "{text}");
-    assert_eq!(std::fs::read_to_string(there).unwrap(), "From the laptop");
+    assert_eq!(fs::read_to_string(there).unwrap(), "From the laptop");
 
     tell_the_rig("works");
     app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
@@ -336,6 +384,157 @@ async fn see_them_arrive(app: &mut Driver) {
     app.wait(Duration::from_secs(1)).await;
     app.until_turns(3).await;
     app.picture("arrived");
+}
+
+fn is_on(name: &str) -> impl Fn(&Pane, &App) -> bool {
+    move |pane, cx| place(pane, cx).as_deref() == Some(name)
+}
+
+/// In its home folder, the server has `infra`, `notes` and `work/website`.
+async fn begin_there(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.until_it("the server", is_there).await;
+    assert!(!app.is_there("device"));
+    app.picture("here");
+    // What the user has written goes along.
+    app.press("f6");
+    app.until_editor().await;
+    let mark = call("run", json!({ "id": "mark" }));
+    app.write(&prompt("Begun from here", &[mark, say("Done")]));
+    app.press("ctrl-shift-n");
+    app.until_pane("page for the server", is_on("server")).await;
+    app.until_there(("found", 2_usize)).await;
+    app.picture("home");
+    app.press("down");
+    app.press("down");
+    app.press("enter");
+    app.until_gone(("found", 2_usize)).await;
+    app.picture("work");
+    app.press("down");
+    app.press("enter");
+    app.until_gone(("found", 1_usize)).await;
+    app.press("enter");
+    app.until_pane("folder", |pane, cx| {
+        let folder = pane.folder(cx);
+        folder.is_some_and(|folder| folder.name() == "website")
+    })
+    .await;
+    app.until_there("trust").await;
+    app.picture("trust");
+    app.press("alt-y");
+    app.until_editor().await;
+    app.press("enter");
+    app.until_turns(1).await;
+    assert_eq!(app.look(asked), ["Begun from here"]);
+    assert!(app.is_there("device"));
+    app.picture("begun");
+
+    // The usual key always stands for this computer, and `+` for the project that it's next to.
+    app.press("ctrl-n");
+    app.until_pane("page for this computer", |pane, cx| {
+        pane.is_new() && place(pane, cx).is_none()
+    })
+    .await;
+    app.hover(("head", 0_usize));
+    app.click(("new-in", 0_usize));
+    app.until_pane("page for the project there", |pane, cx| {
+        pane.is_new() && is_on("server")(pane, cx) && pane.folder(cx).is_some()
+    })
+    .await;
+    app.until_editor().await;
+
+    // Trust is known, so nothing is in the way of a prompt, even if the device isn't there.
+    tell_the_rig("done");
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    app.press("ctrl-shift-n");
+    app.until_there(("found", 0_usize)).await;
+    app.picture("away");
+    app.press("enter");
+    app.until_editor().await;
+    let later = call("run", json!({ "id": "later" }));
+    send(app, "Begin later", &[later, say("Late")]).await;
+    app.until_pane("a prompt that waits", |pane, cx| {
+        draft(pane, cx).is_empty() && !pane.is_blank(cx)
+    })
+    .await;
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("waits");
+    tell_the_rig("sent");
+    app.wait(Duration::from_secs(60)).await;
+}
+
+/// The app has crashed, and the server still isn't there.
+async fn see_it_begin(app: &mut Driver) {
+    app.until_pane("the new session", |pane, cx| {
+        pane.is_new() && is_called(pane, "Begin later", cx) && is_on("server")(pane, cx)
+    })
+    .await;
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    app.picture("still-waits");
+
+    // The app remembers that the user trusts this folder, so one more can wait.
+    app.press("ctrl-shift-n");
+    app.until_there(("found", 0_usize)).await;
+    app.press("enter");
+    app.until_editor().await;
+    send(app, "Another one", &[say("Now")]).await;
+    app.until_pane("a prompt that waits", |pane, cx| {
+        draft(pane, cx).is_empty() && !pane.is_blank(cx)
+    })
+    .await;
+    app.picture("both-wait");
+    tell_the_rig("shown");
+    app.until_turns(1).await;
+    assert_eq!(app.look(asked), ["Another one"]);
+    find(app, "server later", "Begin later").await;
+    app.until_turns(1).await;
+    assert_eq!(app.look(asked), ["Begin later"]);
+    app.until_it("all sessions", |frame, cx| {
+        let mut titles = ["Begun from here", "Begin later", "Another one"].into_iter();
+        titles.all(|title| state_of(frame, title, cx).is_some())
+    })
+    .await;
+    app.picture("arrived");
+}
+
+/// The folder of the session is in another one now.
+async fn choose_another_folder(app: &mut Driver) {
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    find(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    // It's looking where the folder was.
+    app.click(("folder", 0_usize));
+    app.until_there(("found", 0_usize)).await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("dialog");
+    app.press("escape");
+    app.until_gone(("found", 0_usize)).await;
+    // Next to it, there are `data` and `other`.
+    app.click(("folder", 0_usize));
+    app.until_there(("found", 2_usize)).await;
+    app.press("down");
+    app.press("down");
+    app.press("enter");
+    app.until_gone(("found", 2_usize)).await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("inside");
+    app.write("moved");
+    app.press("enter");
+    app.until_pane("another folder", |pane, cx| {
+        let folder = pane.folder(cx);
+        folder.is_some_and(|folder| folder.name() == "moved")
+    })
+    .await;
+    app.until_editor().await;
+    send(app, "Go on", &[say("Yes")]).await;
+    app.until_turns(2).await;
+    app.picture("moved");
 }
 
 async fn only_watch(app: &mut Driver) {

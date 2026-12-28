@@ -44,6 +44,7 @@ Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and pu
 
 - **Your Copilot sessions are already in the list,** and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files.
 - **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
+- **Sessions on your other devices** are in the same list once the devices are paired, see `kedge pair` below. **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt at its next step, and Alt+Enter after it's done. Escape, twice, stops it.
 - **Trust:** Kedge asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
 - **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.

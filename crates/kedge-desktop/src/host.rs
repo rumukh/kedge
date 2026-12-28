@@ -88,6 +88,8 @@ pub struct Host {
     /// Since when it's like that.
     pub since: Instant,
     pub about: Option<HostState>,
+    /// The folders that the user trusted there the last time, as long as nothing newer is known.
+    trusted: Vec<String>,
     pub models: Vec<SessionModelInfo>,
     pub sessions: Sessions,
     /// The states of sessions that somebody looks at.
@@ -133,6 +135,7 @@ impl Host {
             connection: Connection::Starting,
             since: Instant::now(),
             about: None,
+            trusted: Vec::new(),
             models: Vec::new(),
             open: HashMap::new(),
             chats: HashMap::new(),
@@ -237,10 +240,15 @@ impl Host {
 
     pub fn take(&mut self, update: Update) -> Vec<News> {
         match update {
-            Update::Remembered { paths, sessions } => {
+            Update::Remembered {
+                paths,
+                sessions,
+                trusted,
+            } => {
                 if let Some(paths) = paths {
                     self.set_paths(paths);
                 }
+                self.trusted = trusted;
                 self.sessions.remember(sessions);
                 vec![News::List]
             }
@@ -413,8 +421,9 @@ impl Host {
     /// Whether the agent may work in this folder without asking. The host has the last word, once
     /// there's a session.
     pub fn trusts(&self, folder: &Folder) -> bool {
-        let trusted = self.about.iter().flat_map(|about| &about.trusted_folders);
-        let mut trusted = trusted.map(Folder::new);
+        let about = self.about.as_ref();
+        let trusted = about.map_or(&self.trusted, |about| &about.trusted_folders);
+        let mut trusted = trusted.iter().map(Folder::new);
         trusted.any(|trusted| self.paths.is_in(folder, &trusted))
     }
 
@@ -747,6 +756,26 @@ mod tests {
         assert!(!host.can_change());
         assert_eq!(self::host().on(), "");
         assert_eq!(self::host().refusal(later), None);
+    }
+
+    #[test]
+    fn trust_from_the_last_time_counts_until_the_device_is_there() {
+        let mut host = there(Rights::Full);
+        host.take(welcome("full"));
+        let site = Folder::new("/srv/site/blog");
+        assert!(!host.trusts(&site));
+        host.take(Update::Remembered {
+            paths: None,
+            sessions: Vec::new(),
+            trusted: vec!["/srv/site".into()],
+        });
+        assert!(host.trusts(&site));
+        let about = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+            "signIn": { "state": "unknown" }, "trustedFolders": [],
+        });
+        host.take(Update::About(serde_json::from_value(about).unwrap()));
+        assert!(!host.trusts(&site), "the user has taken it back there");
     }
 
     #[test]
