@@ -382,8 +382,8 @@ async fn the_strict_mode_notices_a_changed_history() {
     }
 }
 
-/// Pictures from the user and from a tool, a reply whose original is gone, and a note that the
-/// user didn't write. Also makes sure that no library ever logs the token.
+/// Pictures from the user and from a tool that has failed, a reply whose original is gone, and a note
+/// that the user didn't write. Also makes sure that no library ever logs the token.
 #[tokio::test]
 #[ignore = "costs AI credits"]
 async fn every_model_understands_pictures_and_notes() {
@@ -411,8 +411,11 @@ async fn every_model_understands_pictures_and_notes() {
         })),
         Arc::new(Message::ToolResult(ToolResult {
             call_id: "an:odd/id".into(),
-            parts: vec![text("The second picture:"), picture(BLUE)],
-            is_error: false,
+            parts: vec![
+                text("The file is broken, but there's a second picture:"),
+                picture(BLUE),
+            ],
+            is_error: true,
         })),
         user(
             Author::Kedge,

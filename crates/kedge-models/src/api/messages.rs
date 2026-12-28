@@ -183,10 +183,13 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
                 pieces,
                 is_error,
             } => {
+                // Claude refuses a failed result with a picture, and then the conversation could
+                // never go on. The text says what went wrong, too.
+                let has_picture = pieces.iter().any(|piece| matches!(piece, Piece::Image(_)));
                 let result = Block::ToolResult {
                     tool_use_id: id,
                     content: pieces.into_iter().map(Block::from).collect(),
-                    is_error,
+                    is_error: is_error && !has_picture,
                     cache_control: None,
                 };
                 say(&mut messages, [result]);

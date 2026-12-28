@@ -478,6 +478,25 @@ fn visit(value: &Value, look: &mut impl FnMut(&serde_json::Map<String, Value>)) 
     }
 }
 
+/// Claude's server refuses a failed result with a picture.
+#[tokio::test]
+async fn a_failed_call_can_have_a_picture() {
+    let failed = |more: Option<Part>| {
+        let said = [Part::Text("It has failed.".into())];
+        let parts = said.into_iter().chain(more).collect();
+        vec![reply(vec![call("1", "{}")]), result("1", parts, true)]
+    };
+    for (more, expected) in [(None, true), (Some(picture("picture")), false)] {
+        let count = 1 + usize::from(more.is_some());
+        let sent = sent(Api::Messages, failed(more)).await;
+        let body: Value = serde_json::from_slice(&sent.body).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let result = &messages.last().unwrap()["content"][0];
+        assert_eq!(result["content"].as_array().unwrap().len(), count);
+        assert_eq!(result["is_error"], expected);
+    }
+}
+
 #[tokio::test]
 async fn a_picture_that_cannot_be_read_right_now_is_an_error() {
     let history = vec![Arc::new(Message::User(UserMessage {
