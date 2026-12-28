@@ -41,6 +41,13 @@ pub struct ModelRequest {
     pub model: String,
     /// One of the model's [`efforts`](ModelInfo::efforts). `None` leaves it to the server.
     pub effort: Option<String>,
+    /// If the effort has changed within [`history`](Self::history): which one has counted from
+    /// which message on, by its index. From the first, always at 0, to the current one. Empty if
+    /// it has always been the same.
+    ///
+    /// With it, a provider can send what was sent before unchanged, so that the server still finds
+    /// it in its cache.
+    pub effort_changes: Vec<(usize, Option<String>)>,
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     pub history: Vec<Arc<Message>>,
