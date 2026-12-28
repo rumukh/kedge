@@ -55,3 +55,10 @@ id! {
     /// One request to a model.
     RequestId
 }
+
+id! {
+    /// The right of another device to do something, from when it gets that until somebody takes it
+    /// away. If the device gets it back later, that's another one. The user of this computer needs
+    /// none.
+    GrantId
+}

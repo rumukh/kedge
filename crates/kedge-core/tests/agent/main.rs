@@ -11,10 +11,10 @@ use kedge_core::{
     agent::{
         Action, Agent, CallState, Decision, Delivery, Entry, Event, Failure, FailureKind, Input,
         Item, KnownPrompt, Limits, Matter, ModelChoice, Moment, NoteReason, Output, Prompt, Record,
-        Refusal, Saved, Setup, Status, StretchReason, Taken, Turn, TurnEnd, Work,
+        Refusal, Saved, Setup, Status, StretchReason, Taken, Turn, TurnEnd, UnderWay, Work,
     },
     blob::BlobId,
-    id::{ExecutionId, PromptId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
         AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, StopReason, ToolCall,
         Usage, UserMessage,
@@ -32,6 +32,8 @@ struct Rig {
     setup: Setup,
     /// Takes too long in a conversation with megabytes.
     compares: bool,
+    /// With which right everything is sent.
+    by: Option<GrantId>,
     log: Vec<String>,
     now: Timestamp,
     events: Vec<Event>,
@@ -77,6 +79,7 @@ fn say(number: u128, text: &str, delivery: Delivery) -> Input {
         delivery,
         model: None,
         extra: json!({ "number": number }),
+        by: None,
     })
 }
 
@@ -122,6 +125,7 @@ impl Rig {
             agent,
             setup,
             compares: true,
+            by: None,
             log: Vec::new(),
             now,
             events: Vec::new(),
@@ -139,7 +143,7 @@ impl Rig {
 
     fn send(&mut self, input: Input) -> Result<Taken, Refusal> {
         self.now.0 += 10;
-        let step = self.agent.handle(self.now, input);
+        let step = self.agent.handle_for(self.by, self.now, input);
         self.save(&step.records);
         let Output {
             answer,
@@ -197,12 +201,37 @@ impl Rig {
 
     /// The host dies and comes back.
     fn crash(&mut self) {
+        self.crash_and_look();
+        self.send(Input::Release).unwrap();
+    }
+
+    /// The same, but the new host may do something before the agent goes on.
+    fn crash_and_look(&mut self) {
         let (agent, step) = self.restored();
         self.agent = agent;
         self.save(&step.records);
         self.events = step.output.events;
         self.actions.clear();
-        self.send(Input::Release).unwrap();
+    }
+
+    fn send_by(&mut self, by: Option<GrantId>, input: Input) {
+        self.by = by;
+        self.send(input).unwrap();
+        self.by = None;
+    }
+
+    /// The host has found out that somebody may not do anything any more.
+    fn take_back(&mut self, grant: GrantId) -> UnderWay {
+        assert!(self.agent.grants().contains(&grant));
+        let under_way = self.agent.under_way(grant);
+        self.send(Input::TakeBack(vec![grant])).unwrap();
+        assert!(!self.agent.grants().contains(&grant));
+        assert_eq!(
+            self.send(Input::TakeBack(vec![grant])),
+            Ok(Taken::Already),
+            "there's nothing left"
+        );
+        under_way
     }
 
     fn wait(&mut self, time: Duration) {
@@ -1512,4 +1541,195 @@ fn others_repeat_themselves_only_if_the_model_may_have_forgotten_it() {
     let later = rig.advise(&["These tools are new."]);
     assert!(later.memory > memory);
     assert_eq!(news(&later), (None, vec![]));
+}
+
+/// Two devices that somebody works from, besides the user at this computer.
+const LOST: GrantId = GrantId(Uuid::from_u128(7));
+const OTHER: GrantId = GrantId(Uuid::from_u128(8));
+
+#[test]
+fn what_a_lost_device_has_sent_ends_and_the_rest_goes_on() {
+    // The host may die right after it has noticed, and also right before.
+    for dies in [None, Some(false), Some(true)] {
+        let mut rig = Rig::new();
+        rig.send_by(Some(LOST), say(1, "first", Delivery::Queue));
+        rig.reply(vec![call("shell", "{}")]);
+        let shell = rig.check(false, None);
+        assert_eq!(rig.runs().len(), 1);
+        rig.send_by(Some(LOST), say(2, "second", Delivery::Queue));
+        rig.send(say(3, "third", Delivery::Queue)).unwrap();
+        rig.send_by(Some(OTHER), say(4, "fourth", Delivery::Queue));
+        rig.send_by(Some(LOST), say(5, "at once", Delivery::Steer));
+        assert_eq!(rig.agent.grants(), [LOST, OTHER]);
+
+        if dies == Some(false) {
+            rig.crash_and_look();
+        }
+        let expected = UnderWay {
+            prompts: vec![id(2), id(5)],
+            turn: Some(id(1)),
+            calls: Vec::new(),
+        };
+        assert_eq!(rig.take_back(LOST), expected);
+        match dies {
+            None => {
+                let cancel = |action: &Action| match action {
+                    Action::Cancel { call } => Some(*call),
+                    _ => None,
+                };
+                assert_eq!(rig.take(cancel), Some(shell));
+                rig.ran(shell, outcome("half", true));
+            }
+            Some(true) => rig.crash(),
+            Some(false) => rig.send(Input::Release).map(drop).unwrap(),
+        }
+
+        assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::Stopped);
+        for next in ["User: third", "User: fourth"] {
+            assert_eq!(rig.agent.grants(), [OTHER]);
+            let sent = rig.reply(vec![text("Done.")]);
+            assert_eq!(sent.last().unwrap(), next);
+            let is_there = |words: &str| sent.iter().any(|line| line.contains(words));
+            assert!(!is_there("second") && !is_there("at once"), "{sent:?}");
+        }
+        assert_eq!(rig.agent.status(), Status::Idle);
+        let again = say(2, "second", Delivery::Queue);
+        assert_eq!(rig.send(again), Err(Refusal::Removed));
+    }
+}
+
+#[test]
+fn prompts_that_wait_for_the_user_still_do_after_a_device_is_lost() {
+    // The user has stopped the agent. They want to look at the rest first.
+    let mut rig = Rig::new();
+    rig.send_by(Some(LOST), say(1, "first", Delivery::Queue));
+    rig.reply(vec![call("shell", "{}")]);
+    let shell = rig.check(false, None);
+    rig.send(say(2, "second", Delivery::Queue)).unwrap();
+    rig.send_by(Some(LOST), say(3, "third", Delivery::Queue));
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    assert_eq!(rig.take_back(LOST).turn, None, "it stops anyway");
+    rig.ran(shell, outcome("half", true));
+    assert!(rig.asks_nothing());
+    assert_eq!(rig.agent.waiting().len(), 1);
+
+    // Somebody has stopped it to send something else. Without that, it goes on with the others.
+    rig.send(Input::StartPrompt(id(2))).unwrap();
+    rig.reply(vec![call("shell", "{}")]);
+    let shell = rig.check(false, None);
+    rig.send(say(4, "fourth", Delivery::Queue)).unwrap();
+    rig.send_by(Some(LOST), Input::Stop { turn: id(2) });
+    rig.send_by(Some(LOST), say(5, "fifth", Delivery::Queue));
+    rig.take_back(LOST);
+    rig.ran(shell, outcome("half", true));
+    let sent = rig.reply(vec![text("Done.")]);
+    assert_eq!(sent.last().unwrap(), "User: fourth");
+}
+
+#[test]
+fn an_approval_ends_with_the_device_it_came_from() {
+    for dies in [false, true] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "go", Delivery::Queue)).unwrap();
+        let calls = vec![call("read", "{}"), call("shell", "{}"), call("edit", "{}")];
+        rig.reply(calls);
+        let read = rig.check(true, None);
+        let shell = rig.check(false, Some("It deletes files."));
+        let decision = Decision::Approve;
+        rig.send_by(
+            Some(LOST),
+            Input::Decide {
+                call: shell,
+                decision,
+            },
+        );
+        assert_eq!(rig.runs().len(), 1, "it waits for the one before");
+
+        if dies {
+            rig.crash_and_look();
+        }
+        assert_eq!(rig.take_back(LOST).calls, [shell]);
+        match dies {
+            true => rig.send(Input::Release).map(drop).unwrap(),
+            false => rig.ran(read, outcome("text", false)),
+        }
+        // Another one is approved, too, and it runs already.
+        let edit = rig.check(false, Some("Again."));
+        let decision = Decision::Approve;
+        rig.send_by(
+            Some(LOST),
+            Input::Decide {
+                call: edit,
+                decision,
+            },
+        );
+        let runs: Vec<_> = rig.runs().iter().map(|work| work.call).collect();
+        assert_eq!(runs, [edit]);
+        assert_eq!(rig.take_back(LOST).calls, [edit]);
+        rig.ran(edit, outcome("half", true));
+
+        // The turn is the user's own, so it goes on, and the model knows why.
+        let sent = rig.reply(vec![text("I see.")]);
+        let results = &sent[sent.len() - 3..];
+        assert!(
+            results[1].contains("isn't allowed to do that any more"),
+            "{results:?}"
+        );
+        assert!(results[2].contains("half"), "{results:?}");
+        assert_eq!(rig.ends(), [(id(1), TurnEnd::Completed)]);
+    }
+}
+
+/// With a message, it says what to do instead.
+#[test]
+fn a_no_with_a_message_counts_like_a_prompt() {
+    for message in [None, Some("Delete the other one.".to_owned())] {
+        let mut rig = Rig::new();
+        rig.send_by(Some(OTHER), say(1, "go", Delivery::Queue));
+        rig.reply(vec![call("shell", "{}")]);
+        let shell = rig.check(false, Some("It deletes files."));
+        let has_wish = message.is_some();
+        let decision = Decision::Deny { message };
+        let deny = Input::Decide {
+            call: shell,
+            decision,
+        };
+        rig.send_by(Some(LOST), deny);
+        rig.crash();
+        assert_eq!(rig.agent.under_way(OTHER).turn, Some(id(1)));
+        if has_wish {
+            assert_eq!(rig.take_back(LOST).turn, Some(id(1)));
+            assert_eq!(rig.ends(), [(id(1), TurnEnd::Stopped)]);
+        } else {
+            assert_eq!(rig.agent.grants(), [OTHER]);
+            rig.reply(vec![text("Then I'm done.")]);
+            assert_eq!(rig.ends(), [(id(1), TurnEnd::Completed)]);
+        }
+    }
+}
+
+#[test]
+fn whoever_gets_a_turn_going_answers_for_it() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "first", Delivery::Queue)).unwrap();
+    rig.send(say(2, "second", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    let failure = error(ModelErrorKind::SignInNeeded, None);
+    rig.send(Input::ReplyFailed {
+        request,
+        error: failure,
+    })
+    .unwrap();
+    rig.send_by(Some(LOST), Input::Resume { turn: id(1) });
+    rig.crash();
+    assert_eq!(rig.take_back(LOST).turn, Some(id(1)));
+    assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::Stopped);
+
+    // The other one goes on. Once that's stopped, too, somebody starts the last one.
+    rig.send(say(3, "third", Delivery::Queue)).unwrap();
+    rig.send(Input::Stop { turn: id(2) }).unwrap();
+    assert!(rig.agent.grants().is_empty());
+    rig.send_by(Some(LOST), Input::StartPrompt(id(3)));
+    assert_eq!(rig.take_back(LOST).turn, Some(id(3)));
+    assert_eq!(rig.agent.status(), Status::Idle);
 }

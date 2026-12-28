@@ -129,6 +129,7 @@ impl Store {
             created: now,
             changed: now,
             status: Status::Idle,
+            grants: Vec::new(),
             extra: Default::default(),
         };
         self.index().mark(new.id)?;
@@ -425,6 +426,7 @@ fn nothing_known(id: SessionId) -> SessionInfo {
         created: Timestamp::default(),
         changed: Timestamp::default(),
         status: Status::Idle,
+        grants: Vec::new(),
         extra: Default::default(),
     }
 }

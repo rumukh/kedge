@@ -24,7 +24,7 @@ use kedge_core::{
         Work,
     },
     blob::BlobId,
-    id::{ExecutionId, PromptId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
         AssistantMessage, AssistantPart, Author, Cost, CostUnit, NativeReply, Part, StopReason,
         ToolCall, Usage, UserMessage,
@@ -65,6 +65,8 @@ fn id(number: u128) -> PromptId {
 struct Player {
     session: Session,
     now: Timestamp,
+    /// With which right everything is sent.
+    by: Option<GrantId>,
     events: Vec<Event>,
     actions: Vec<Action>,
 }
@@ -76,7 +78,7 @@ impl Player {
             answer,
             events,
             actions,
-        } = self.session.handle(self.now, input).unwrap();
+        } = self.session.handle_for(self.by, self.now, input).unwrap();
         answer.unwrap();
         self.events.extend(events);
         self.actions.extend(actions);
@@ -95,6 +97,7 @@ impl Player {
             delivery,
             model: None,
             extra: json!({"turn": format!("turn-{number}")}),
+            by: None,
         }));
     }
 
@@ -273,6 +276,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
     let mut player = Player {
         session,
         now,
+        by: None,
         events: Vec::new(),
         actions: Vec::new(),
     };
@@ -297,8 +301,15 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.send(Input::Wake);
     player.keep();
     let decision = Decision::Approve;
+    // From another device.
+    player.by = Some(GrantId(Uuid::from_u128(0xde1)));
     player.send(Input::Decide { call, decision });
     player.ran(call, "gone".into());
+    player.reply(vec![calls("shell", r#"{"path":"c"}"#)], None);
+    let call = player.check(false, Some("It deletes more."));
+    let message = Some("Look at it first.".into());
+    let decision = Decision::Deny { message };
+    player.send(Input::Decide { call, decision });
     player.fail(ModelErrorKind::Connection);
     player.now.0 += 60_000;
     player.send(Input::Wake);
@@ -313,6 +324,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
     // The next turn fails and goes on.
     player.fail(ModelErrorKind::SignInNeeded);
     player.send(Input::Resume { turn: id(3) });
+    player.by = None;
     let (request, _) = player.ask();
     let pieces = [
         ReplyEvent::Thinking("Well".into()),
@@ -338,7 +350,9 @@ fn write_everything(folder: &Path) -> Vec<String> {
 
     // In the middle of a command, the host dies.
     player.session.consults(true);
+    player.by = Some(GrantId(Uuid::from_u128(0xde1)));
     player.prompt(5, vec![text("Prompt 5")], Delivery::Steer);
+    player.by = None;
     player.advise(&[
         (NoteReason::News, "There are new tools."),
         (NoteReason::Advice, "An extension says: Hello."),
@@ -436,6 +450,7 @@ fn go_on(folder: &Path) -> (Player, Vec<String>) {
     let mut player = Player {
         session,
         now,
+        by: None,
         events: Vec::new(),
         actions: Vec::new(),
     };
@@ -553,7 +568,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
         TurnEnd::Stopped,
         "the closest we know"
     );
-    assert_eq!(first.items.len(), 7);
+    assert_eq!(first.items.len(), 8);
 
     let db = Connection::open(&file).unwrap();
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |row| row.get(0)).unwrap() };
@@ -580,6 +595,7 @@ fn the_written_session_has_everything_in_it() {
         Item::Call(shell),
         Item::Call(fly),
         Item::Note { .. },
+        Item::Call(refused),
         Item::Text { .. },
     ] = &first.items[..]
     else {
@@ -592,6 +608,7 @@ fn the_written_session_has_everything_in_it() {
     assert_eq!(end(read), (CallEnd::Finished, false, true));
     assert_eq!(end(shell), (CallEnd::Finished, true, false));
     assert_eq!(end(fly), (CallEnd::NotRun, false, false));
+    assert_eq!(end(refused), (CallEnd::Denied, false, false));
 
     let log = reader.log(1).unwrap();
     let is_failure = |record: &Record| match record {
