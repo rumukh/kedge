@@ -5,8 +5,8 @@ use std::{fmt, time::Duration};
 use serde_json::Value;
 
 use super::record::{
-    CallEnd, CallEnded, Entry, Failure, LeftOut, NoteReason, Record, StretchReason, Thinking,
-    Thought, TurnEnd,
+    CallEnd, CallEnded, Entry, Failure, LeftOut, NoteReason, Record, Stretch, StretchReason,
+    Thinking, Thought, TurnEnd,
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
@@ -66,8 +66,10 @@ pub enum Item {
     /// The model no longer gets everything that came before.
     FreshStretch {
         why: StretchReason,
-        /// How many old tool outputs and images were cleared.
+        /// How many old tool outputs were cleared.
         cleared: u32,
+        /// How many images were in them.
+        images: u32,
         summarised: bool,
     },
     /// The turn failed here, and later the user resumed it. There's no event for this, because
@@ -252,11 +254,7 @@ impl Turn {
                 if let Some(usage) = &stretch.summary {
                     self.head.usage += *usage;
                 }
-                self.items.extend(Item::fresh_stretch(
-                    stretch.why,
-                    stretch.cleared,
-                    stretch.summary.is_some(),
-                ));
+                self.items.extend(Item::fresh_stretch(&stretch));
             }
             Record::Replied {
                 request,
@@ -317,15 +315,12 @@ impl Turn {
 
 impl Item {
     /// The first stretch isn't worth a mention.
-    pub(super) fn fresh_stretch(
-        why: StretchReason,
-        cleared: u32,
-        summarised: bool,
-    ) -> Option<Self> {
-        (why != StretchReason::First).then_some(Self::FreshStretch {
-            why,
-            cleared,
-            summarised,
+    pub(super) fn fresh_stretch(stretch: &Stretch) -> Option<Self> {
+        (stretch.why != StretchReason::First).then_some(Self::FreshStretch {
+            why: stretch.why,
+            cleared: stretch.cleared,
+            images: stretch.cleared_images,
+            summarised: stretch.summary.is_some(),
         })
     }
 }

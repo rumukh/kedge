@@ -7,8 +7,8 @@ use std::{
 
 use kedge_core::{
     agent::{
-        Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, NoteReason,
-        Output, Prompt, Record, Refusal, Setup, Status, Taken, Turn, TurnEnd,
+        Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, ModelChoice,
+        NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Taken, Turn, TurnEnd,
     },
     id::{ExecutionId, PromptId, RequestId},
     message::{Author, Part, StopReason, UserMessage},
@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     checks::{Checks, Client},
     disk::{Disk, SavedSession},
-    fakes::{self, Model, Rng, model_choice},
+    fakes::{self, Kinds, Model, Rng},
 };
 
 /// In milliseconds since the start.
@@ -48,6 +48,8 @@ pub struct World<D: Disk> {
     version: u64,
     tools: u64,
     limits: Limits,
+    /// The session starts with this one.
+    first_model: ModelChoice,
     /// The state of the last host when it ended, if it wasn't in the middle of a call.
     last_state: Option<Value>,
     was_unfinished: bool,
@@ -130,16 +132,22 @@ enum WishKind {
 impl<D: Disk> World<D> {
     pub fn new(seed: u64, disk: D) -> Self {
         let mut rng = Rng(seed);
-        let context = rng.pick(&[1_500, 5_000, 20_000, 200_000]);
+        // In half of all worlds, the host knows its models.
+        let (context, kinds) = match rng.percent(50) {
+            true => (u64::MAX, Kinds::known(&mut rng)),
+            false => {
+                let context = rng.pick(&[1_500, 5_000, 20_000, 200_000]);
+                (context, Kinds::unknown(&mut rng, context))
+            }
+        };
+        let first_model = kinds.choose(&mut rng);
         let limits = Limits {
             context,
             retries: rng.pick(&[1, 3, 8]),
             parallel_calls: rng.pick(&[1, 2, 8]),
             ..Limits::default()
         };
-        // Often a bit less than we think it is.
-        let limit = context * rng.pick(&[70, 100, 150, 1_000]) / 100;
-        let model = Model::new(Rng(rng.next()), limit);
+        let model = Model::new(Rng(rng.next()), kinds);
         let mut checks = Checks::default();
         checks.parallel_calls = limits.parallel_calls;
         let mut world = Self {
@@ -156,6 +164,7 @@ impl<D: Disk> World<D> {
             version: 1,
             tools: 1,
             limits,
+            first_model,
             last_state: None,
             was_unfinished: false,
             model,
@@ -173,8 +182,10 @@ impl<D: Disk> World<D> {
 
     fn plan(&mut self) {
         self.schedule(0, Happening::HostStarts);
-        let end = 60_000;
-        for _ in 0..2 + self.rng.below(7) {
+        // With known models, it has to get too long for some of them.
+        let is_long = self.model.kinds.are_known;
+        let end = if is_long { 300_000 } else { 60_000 };
+        for _ in 0..if is_long { 10 } else { 2 } + self.rng.below(7) {
             let delivery = self.rng.pick(&[
                 Delivery::Queue,
                 Delivery::Queue,
@@ -199,6 +210,9 @@ impl<D: Disk> World<D> {
                 WishKind::SendAgain,
             ]);
             self.wish(end, kind);
+        }
+        for _ in 0..if is_long { 4 } else { 0 } {
+            self.wish(end, WishKind::Model);
         }
         for _ in 0..self.rng.below(4) {
             let time = self.rng.below(end);
@@ -325,7 +339,8 @@ impl<D: Disk> World<D> {
                 "nobody would open the session"
             );
         }
-        let (session, output) = self.disk.open(self.setup(), seed, self.wall_clock());
+        let (setup, now) = (self.setup(), self.wall_clock());
+        let (session, output) = self.disk.open(&self.first_model, setup, seed, now);
         assert!(output.actions.is_empty(), "it starts on hold");
         if let Some(state) = self.last_state.take()
             && self.looks_inside
@@ -532,7 +547,11 @@ impl<D: Disk> World<D> {
                     assert!(self.now >= time, "it doesn't wait long enough");
                 }
                 self.checks.request(&request);
-                let stream = self.model.answer(&request);
+                let is_told = request.history.len() == 1 && fakes::is_summary(&request);
+                if is_told && self.model.kinds.are_known {
+                    self.checks.counts.told += 1;
+                }
+                let stream = self.model.answer(&request, host.session.agent().model());
                 let mut time = self.rng.below(200);
                 for (after, event) in stream.pieces {
                     time += after;
@@ -736,10 +755,10 @@ impl<D: Disk> World<D> {
                         parts: vec![Part::Text(format!("Prompt {number}, please."))],
                     },
                     delivery,
-                    model: self
-                        .rng
-                        .percent(10)
-                        .then(|| model_choice(self.rng.below(3))),
+                    model: match self.rng.percent(10) {
+                        true => Some(self.model.kinds.choose(&mut self.rng)),
+                        false => None,
+                    },
                     extra: json!({ "number": number }),
                 })
             }
@@ -768,7 +787,7 @@ impl<D: Disk> World<D> {
                 let turn = self.client.turns.last()?;
                 Input::Resume { turn: turn.head.id }
             }
-            WishKind::Model => Input::UseModel(model_choice(self.rng.below(3))),
+            WishKind::Model => Input::UseModel(self.model.kinds.choose(&mut self.rng)),
             WishKind::Move => Input::Moved {
                 from: "/old".into(),
                 to: format!("/new-{number}").into(),

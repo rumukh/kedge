@@ -85,7 +85,7 @@ It works on our own requests from the second call on:
 - **GPT-6.2 and later never cache `instructions`** ([OpenAI's documentation](https://developers.openai.com/api/docs/guides/prompt-caching)). With the system prompt in that field, GPT-6.2 Sol cached nothing. As a `developer` message at the start of `input`, 99% came from the cache and a call cost 0.10 instead of 1.3 AI credits.
 - **Changing the effort** loses part of Claude's cache, but not its thinking.
 - **Every reply states its exact cost** in `copilot_usage`. It matched the prices in the model list.
-- **Haiku 5.5 gets five times as expensive** when the input exceeds 100,000 tokens. That's the only price step below the design's default budget of 200,000 tokens.
+- **Haiku 5.5 gets five times as expensive** when the input exceeds 100,000 tokens. Other models have such steps, too, and Kedge [stays below them](../design.md#context) unless the user wants something else.
 
 ## WebSocket for GPT
 
