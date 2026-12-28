@@ -25,7 +25,7 @@ use kedge_core::{
         AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, ToolResult,
         UserMessage,
     },
-    model::{ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
+    model::{Asked, ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
     tool::ToolSpec,
 };
 use kedge_models::{Provider, copilot::Copilot};
@@ -77,14 +77,14 @@ fn tools() -> Arc<[ToolSpec]> {
     ])
 }
 
-/// Long enough to be cached by every model. Each run has another one.
-fn system(run: &str) -> Arc<str> {
+/// With 240 entries, it's long enough to be cached by every model. Each run has another one.
+fn system(run: &str, entries: usize) -> Arc<str> {
     let entry = |number| {
         format!(
             "Entry {number}: a grey boat left at noon with {number} crates and came back empty."
         )
     };
-    let log = (1..=240).map(entry).collect::<Vec<_>>().join("\n");
+    let log = (1..=entries).map(entry).collect::<Vec<_>>().join("\n");
     format!("You work with files. Your archive {run} isn't needed for the task:\n{log}").into()
 }
 
@@ -120,6 +120,8 @@ struct Task {
     run: String,
     system: Arc<str>,
     history: Vec<Arc<Message>>,
+    /// What the agent loop would say.
+    asked: Vec<Asked>,
     replies: Vec<AssistantMessage>,
 }
 
@@ -135,9 +137,10 @@ impl Task {
             provider: Provider::new(Copilot::new(folder), Arc::new(Pictures))
                 .unwrap()
                 .strict(),
-            system: system(&run),
+            system: system(&run, 240),
             run,
             history: vec![says(prompt)],
+            asked: Vec::new(),
             replies: Vec::new(),
         }
     }
@@ -148,6 +151,7 @@ impl Task {
         let request = ModelRequest {
             model: choice.model.clone(),
             effort: choice.effort.clone(),
+            asked: self.asked.clone(),
             system: self.system.clone(),
             tools: tools(),
             history: serde_json::from_str(&saved).unwrap(),
@@ -171,6 +175,17 @@ impl Task {
 
     /// Sends one request and answers its calls. Returns the text if there are none.
     async fn step(&mut self, choice: &Choice) -> Option<String> {
+        let is_reply = |message: &Arc<Message>| matches!(**message, Message::Assistant(_));
+        let last_reply = self.history.iter().rposition(is_reply);
+        let asked = Asked {
+            from: last_reply.map_or(0, |reply| reply + 1),
+            model: choice.model.clone(),
+            effort: choice.effort.clone(),
+        };
+        let last = self.asked.last();
+        if last.is_none_or(|last| last.model != asked.model || last.effort != asked.effort) {
+            self.asked.push(asked);
+        }
         let reply = self.ask(choice).await.unwrap();
         self.replies.push(reply.clone());
         self.history
@@ -239,6 +254,7 @@ async fn every_model_in_the_list_answers() {
         task.ask(&choice).await.unwrap();
     }
 }
+
 #[tokio::test]
 #[ignore = "costs AI credits"]
 async fn every_model_finishes_a_task_with_its_cache() {
@@ -253,6 +269,83 @@ async fn every_model_finishes_a_task_with_its_cache() {
                 choice.model
             );
         }
+    }
+}
+
+/// Models that can do everything that the next two tests need. Not those from before Claude 5.5 and
+/// GPT-6, and neither MAI, Grok nor Gemini.
+fn newer_choices() -> Vec<Choice> {
+    let models = env::var("KEDGE_LIVE_MODELS");
+    choices_in(models.as_deref().unwrap_or("claude-haiku-5.5,gpt-6-luna"))
+}
+
+/// Makes sure that each request found everything that the one before had.
+fn check_cache(model: &str, replies: &[AssistantMessage]) {
+    let usages = replies.iter().map(|reply| reply.usage.unwrap());
+    for (number, (last, now)) in usages.clone().zip(usages.skip(1)).enumerate() {
+        // A note about a new effort only gets into the cache with the next request.
+        let is_there = now.cache_read + 200 > last.input;
+        assert!(is_there, "{model} had to read request {number} again");
+    }
+}
+
+/// In the middle of the task and with a new prompt.
+#[tokio::test]
+#[ignore = "costs AI credits"]
+async fn a_new_effort_keeps_the_cache() {
+    for Choice { model, .. } in newer_choices() {
+        let with = |effort: &str| Choice {
+            model: model.clone(),
+            effort: Some(effort.into()),
+        };
+        let mut task = Task::new(TASK);
+        // Cheap enough for the large models, too.
+        task.system = system(&task.run, 60);
+        let choices = ["low", "low", "high", "max", "low"].map(with);
+        task.run(choices.iter().cycle()).await;
+        task.history.push(says("Thanks. Which file was it in?"));
+
+        let text = task.step(&with("medium")).await.unwrap();
+
+        assert!(text.contains("garden.txt"), "{text}");
+        check_cache(&model, &task.replies);
+    }
+}
+
+#[tokio::test]
+#[ignore = "costs AI credits"]
+async fn another_model_in_between_keeps_the_cache() {
+    for choice in newer_choices() {
+        let mut task = Task::new(TASK);
+        task.system = system(&task.run, 60);
+        task.step(&choice).await;
+        task.step(&choice).await;
+        // By itself, no server looks back this far.
+        for number in 0..25 {
+            let id = format!("other_{number}");
+            let call = AssistantPart::ToolCall(ToolCall {
+                id: id.clone(),
+                name: "list".into(),
+                arguments: "{}".into(),
+            });
+            task.history
+                .push(Arc::new(Message::Assistant(AssistantMessage {
+                    model: "another".into(),
+                    parts: vec![AssistantPart::Text("I look again.".into()), call],
+                    native: None,
+                    stop: StopReason::ToolCalls,
+                    usage: None,
+                })));
+            task.history.push(Arc::new(Message::ToolResult(ToolResult {
+                call_id: id,
+                parts: vec![Part::Text("Nothing new.".into())],
+                is_error: false,
+            })));
+        }
+
+        task.step(&choice).await;
+
+        check_cache(&choice.model, &task.replies);
     }
 }
 
@@ -288,6 +381,7 @@ async fn the_strict_mode_notices_a_changed_history() {
         assert!(reason.contains("differs from when") || reason.contains("Lost thoughts"));
     }
 }
+
 /// Pictures from the user and from a tool, a reply whose original is gone, and a note that the
 /// user didn't write. Also makes sure that no library ever logs the token.
 #[tokio::test]

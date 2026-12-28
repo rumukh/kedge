@@ -1,11 +1,15 @@
 //! Shows turns as text, all at once or while they happen.
 
+use std::borrow::Cow;
+
 use ahp_types::state::{
     ChatState, ResponsePart, ToolCallCancellationReason, ToolCallState, ToolInput,
     ToolResultContent, Turn, TurnState,
 };
 use kedge_link::extension::{self, CallEnding, CallExtra, NoteExtra};
 use serde_json::Value;
+
+use crate::link::program;
 
 /// How long a call may take before it's worth saying that it has ended.
 const QUICK: i64 = 2_000;
@@ -29,11 +33,15 @@ pub trait Screen {
     fn say(&mut self, piece: &str);
     /// A line about what's going on.
     fn note(&mut self, line: &str);
+    /// The same, if it only matters to somebody who's watching.
+    fn aside(&mut self, line: &str) {
+        self.note(line);
+    }
     /// The user's own words, which have started this turn.
     fn prompt(&mut self, turn: &str, text: &str);
     /// The command that shows everything about the open question.
-    fn whole_question(&self) -> &'static str {
-        "`kedge question`"
+    fn whole_question(&self) -> String {
+        format!("`{} question`", program())
     }
 }
 
@@ -271,7 +279,7 @@ impl Progress {
                 Some(time) if time >= QUICK => {
                     self.end_text(screen);
                     self.last_call = None;
-                    screen.note(&format!("Thought for {}.", duration(time)));
+                    screen.aside(&format!("Thought for {}.", duration(time)));
                     1
                 }
                 _ => 0,
@@ -605,16 +613,19 @@ pub fn title(call: &ToolCallState) -> &str {
     }
 }
 
-fn last_lines(content: &[ToolResultContent]) -> Vec<&str> {
-    let texts = content.iter().filter_map(|part| match part {
-        ToolResultContent::Text(text) => Some(text.text.as_str()),
-        ToolResultContent::Resource(_) => Some("(See `kedge output` for what it printed.)"),
-        _ => None,
-    });
-    let lines = texts
-        .flat_map(str::lines)
-        .filter(|line| !line.trim().is_empty());
-    let mut lines: Vec<&str> = lines.collect();
+fn last_lines(content: &[ToolResultContent]) -> Vec<Cow<'_, str>> {
+    let mut lines = Vec::new();
+    for part in content {
+        match part {
+            ToolResultContent::Text(text) => lines.extend(text.text.lines().map(Cow::Borrowed)),
+            ToolResultContent::Resource(_) => {
+                let hint = format!("(See `{} output` for what it printed.)", program());
+                lines.push(hint.into());
+            }
+            _ => {}
+        }
+    }
+    lines.retain(|line| !line.trim().is_empty());
     lines.drain(..lines.len().saturating_sub(OUTPUT_LINES));
     lines
 }

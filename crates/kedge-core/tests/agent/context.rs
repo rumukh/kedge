@@ -97,11 +97,16 @@ impl Rig {
             api: "x".into(),
             body: Arc::from(RawValue::from_string(body).unwrap()),
         });
+        let is_call = |part: &AssistantPart| matches!(part, AssistantPart::ToolCall(_));
+        let stop = match parts.iter().any(is_call) {
+            true => StopReason::ToolCalls,
+            false => StopReason::EndTurn,
+        };
         let reply = AssistantMessage {
             model: asked.request.model.clone(),
             parts,
             native,
-            stop: StopReason::ToolCalls,
+            stop,
             usage: Some(Usage {
                 input: asked.size,
                 output: 100,
@@ -160,6 +165,7 @@ impl Rig {
             is_summarised = true;
             let messages = asked.request.history.len();
             assert_eq!(messages, 1, "it doesn't get everything again");
+            assert_eq!(asked.request.asked, [], "that's another conversation");
             self.reply_to(&asked, vec![text("Nearly done.")]);
         }
     }
@@ -392,6 +398,26 @@ fn text_that_counts_more_does_so_for_every_model() {
     assert!(is_summarised);
 }
 
+/// Nobody knows how a server counts the system prompt and the tools, and there's hardly more in the
+/// first request.
+#[test]
+fn a_small_request_doesnt_show_how_a_model_counts() {
+    let small = ModelChoice {
+        max_input_tokens: 136_000,
+        ..ModelChoice::unknown("claude-haiku-4.5")
+    };
+    let mut rig = Rig::at_work(small.clone());
+    let mut asked = rig.asked();
+    asked.size /= 5;
+    rig.reply_to(&asked, vec![call("shell", "{}")]);
+    rig.send(Input::UseModel(gpt(None))).unwrap();
+    rig.runs_with(outcome("ok", false));
+    // For Claude, that's half as many again.
+    rig.fill(100_000, &"x".repeat(9_000));
+    let (asked, _) = rig.go_on_with(&small, 136_000);
+    assert!(asked.size < 80_000, "{}", asked.size);
+}
+
 /// Whatever was small enough for one model may be too much for the next one, also if there's nothing
 /// else that's new.
 #[test]
@@ -478,6 +504,268 @@ fn what_was_counted_isnt_questioned_because_of_new_tools() {
     assert_eq!(rig.stretches(), [(StretchReason::NewTools, 0, 0, false)]);
 }
 
+/// An hour after the last request, no server has anything of a conversation in its cache any more, so
+/// all of it costs the full price again. That's the best moment to make it smaller.
+#[test]
+fn a_long_conversation_gets_smaller_after_a_long_break() {
+    let minutes = |count: u64| Duration::from_secs(count * 60);
+    let output = "x".repeat(23_000); // 10,000 tokens
+    for (tokens, writes, pause, is_smaller) in [
+        (700_000, 0, 59, false),
+        (700_000, 0, 60, true),
+        // The hour begins with the request, not with the end of the reply.
+        (700_000, 20, 39, false),
+        (700_000, 20, 41, true),
+        (210_000, 0, 24 * 60, true),
+        // Here, it isn't worth it.
+        (180_000, 0, 24 * 60, false),
+    ] {
+        for is_moved in [false, true] {
+            let mut rig = Rig::at_work(claude());
+            rig.fill(tokens, &output);
+            let asked = rig.asked();
+            let before = readable(&asked.request);
+            rig.wait(minutes(writes));
+            rig.reply_to(&asked, vec![text("Done.")]);
+            rig.wait(minutes(pause));
+            if is_moved {
+                // Whatever happens before the user goes on, the break stays a break.
+                let (from, to) = ("old".into(), "new".into());
+                rig.send(Input::Moved { from, to }).unwrap();
+                rig.crash();
+            }
+            rig.send(say(2, "Go on, please.", Delivery::Queue)).unwrap();
+
+            let next = rig.asked();
+            let sent = readable(&next.request);
+            assert!(sent.contains(&"User: Go on, please.".to_owned()));
+            assert_eq!(rig.agent.context().limit, 800_000);
+            if !is_smaller {
+                assert_eq!(sent[..before.len()], before);
+                assert_eq!(rig.stretches(), []);
+                continue;
+            }
+            let [(StretchReason::Break, cleared, 0, false)] = rig.stretches()[..] else {
+                panic!("{:?}", rig.stretches());
+            };
+            assert!(cleared > 0);
+            // It keeps as much as any other fresh stretch.
+            assert!((100_000..150_000).contains(&next.size), "{}", next.size);
+        }
+    }
+}
+
+/// If somebody sets the clock back while the model replies, the request seems to come later than the
+/// reply.
+#[test]
+fn a_wrong_clock_doesnt_hide_a_long_break() {
+    let mut rig = Rig::at_work(claude());
+    rig.fill(300_000, &"x".repeat(23_000));
+    let asked = rig.asked();
+    rig.now.0 -= 10 * 60 * 1_000;
+    rig.reply_to(&asked, vec![text("Done.")]);
+    rig.wait(Duration::from_secs(60 * 60));
+    rig.send(say(2, "Go on, please.", Delivery::Queue)).unwrap();
+    assert!(rig.asked().size < 150_000);
+    assert_eq!(rig.stretches()[0].0, StretchReason::Break);
+}
+
+/// The server has read everything for it, so it has everything in its cache again.
+#[test]
+fn a_stopped_reply_ends_a_break() {
+    let mut rig = Rig::at_work(claude());
+    rig.fill(300_000, &"x".repeat(23_000));
+    let asked = rig.asked();
+    rig.reply_to(&asked, vec![text("Done.")]);
+    let break_ = Duration::from_secs(40 * 60);
+    rig.wait(break_);
+    rig.send(say(2, "Go on, please.", Delivery::Queue)).unwrap();
+    let request = rig.asked().id;
+    let event = ReplyEvent::Text("Well".into());
+    rig.send(Input::Reply { request, event }).unwrap();
+    rig.send(Input::Stop { turn: id(2) }).unwrap();
+    rig.wait(break_);
+    rig.send(say(3, "Go on after all.", Delivery::Queue))
+        .unwrap();
+    assert!(rig.asked().size > 300_000);
+    assert_eq!(rig.stretches(), []);
+}
+
+/// How long that is depends on the server. But nobody wants to lose anything after a lunch break.
+#[test]
+fn a_long_break_is_longer_than_the_cache_lasts() {
+    for (cache_minutes, pause, is_smaller) in [
+        (None, 61, true),
+        (Some(30), 45, false),
+        (Some(30), 61, true),
+        (Some(12 * 60), 11 * 60, false),
+        (Some(12 * 60), 13 * 60, true),
+    ] {
+        let choice = ModelChoice {
+            cache_minutes,
+            ..claude()
+        };
+        let mut rig = Rig::at_work(choice);
+        rig.fill(300_000, &"x".repeat(23_000));
+        let asked = rig.asked();
+        rig.reply_to(&asked, vec![text("Done.")]);
+        rig.wait(Duration::from_secs(pause * 60));
+        rig.send(say(2, "Go on, please.", Delivery::Queue)).unwrap();
+        let size = rig.asked().size;
+        assert_eq!(size < 200_000, is_smaller, "{cache_minutes:?} {pause}");
+    }
+}
+
+/// GPT's servers promise 12 hours, but those begin with the first request. So whoever goes on in the
+/// next morning may find nothing in the cache any more, although the last request was only a few
+/// hours ago.
+#[test]
+fn some_servers_count_from_the_start_of_a_conversation() {
+    let choice = ModelChoice {
+        cache_minutes: Some(30),
+        cache_minutes_from_start: Some(12 * 60),
+        ..claude()
+    };
+    let other = ModelChoice {
+        model: "claude-sonnet-5.6".into(),
+        ..choice.clone()
+    };
+    let at_leisure = || {
+        let mut rig = Rig::at_work(choice.clone());
+        rig.fill(300_000, &"x".repeat(23_000));
+        let asked = rig.asked();
+        rig.reply_to(&asked, vec![text("Done.")]);
+        rig
+    };
+    let is_smaller = |rig: &mut Rig, prompt: u128, pause: u64| {
+        rig.wait(Duration::from_secs(pause * 60));
+        let next = say(prompt, "Go on, please.", Delivery::Queue);
+        rig.send(next).unwrap();
+        let asked = rig.asked();
+        rig.reply_to(&asked, vec![text("Done.")]);
+        asked.size < 200_000
+    };
+    let mut rig = at_leisure();
+    assert!(!is_smaller(&mut rig, 2, 8 * 60));
+    assert!(!is_smaller(&mut rig, 3, 3 * 60 + 30));
+    // The 12 hours are over, but the last request is still there.
+    assert!(!is_smaller(&mut rig, 4, 50));
+    assert!(is_smaller(&mut rig, 5, 70));
+
+    // Another model's server has never seen it.
+    let mut rig = at_leisure();
+    rig.send(Input::UseModel(other.clone())).unwrap();
+    assert!(is_smaller(&mut rig, 2, 70));
+
+    // Neither has the first one if a fresh stretch has started since its last reply.
+    let mut rig = at_leisure();
+    rig.setup.tools = rig.setup.tools[..2].iter().cloned().collect();
+    rig.agent.set_setup(rig.setup.clone());
+    rig.send(Input::UseModel(other)).unwrap();
+    assert!(!is_smaller(&mut rig, 2, 10));
+    rig.send(Input::UseModel(choice.clone())).unwrap();
+    assert!(is_smaller(&mut rig, 3, 70));
+}
+
+/// What others have said before the model could see it goes into the next stretch, however old it is.
+/// But no server has had that one for as long.
+#[test]
+fn a_promise_begins_with_the_stretch() {
+    let mut rig = Rig::new();
+    rig.compares = false;
+    rig.agent.consults(true);
+    let choice = ModelChoice {
+        cache_minutes_from_start: Some(12 * 60),
+        ..claude()
+    };
+    rig.send(Input::UseModel(choice)).unwrap();
+    rig.send(say(1, "Find the bug.", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    rig.advise(&["There's news."]);
+    let asked = rig.asked();
+    fail(&mut rig, &asked, ModelErrorKind::SignInNeeded);
+
+    rig.wait(Duration::from_secs(13 * 60 * 60));
+    rig.setup.tools = rig.setup.tools[..2].iter().cloned().collect();
+    rig.agent.set_setup(rig.setup.clone());
+    rig.send(say(2, "Try again.", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    rig.agent.consults(false);
+    rig.fill(300_000, &"x".repeat(23_000));
+    let asked = rig.asked();
+    rig.reply_to(&asked, vec![text("Done.")]);
+    rig.wait(Duration::from_secs(70 * 60));
+    rig.send(say(3, "Go on, please.", Delivery::Queue)).unwrap();
+    assert!(rig.asked().size > 300_000);
+}
+
+/// It isn't always the user who is away.
+#[test]
+fn a_command_that_takes_hours_is_a_long_break_too() {
+    let mut rig = Rig::at_work(claude());
+    rig.fill(300_000, &"x".repeat(23_000));
+    let asked = rig.asked();
+    rig.reply_to(&asked, vec![call("shell", "{\"n\":1}")]);
+    let running = rig.check(false, None);
+    rig.wait(Duration::from_secs(2 * 60 * 60));
+    rig.ran(running, outcome("All tests pass.", false));
+    let sent = readable(&rig.asked().request);
+    assert_eq!(sent.last().unwrap(), "Result: All tests pass.");
+    assert_eq!(rig.stretches()[0].0, StretchReason::Break);
+}
+
+/// Sending all of it once more, only for a summary, would cost as much as going on without one.
+#[test]
+fn after_a_long_break_the_model_is_only_told_what_to_summarise() {
+    let small = ModelChoice {
+        max_input_tokens: 136_000,
+        ..ModelChoice::unknown("claude-haiku-4.5")
+    };
+    let long = "y".repeat(40_000);
+    for (next, most, why) in [
+        // The model is the same, but its server has forgotten everything.
+        (claude(), 360_000, StretchReason::Break),
+        (gpt(None), 272_000, StretchReason::Break),
+        // Here, the user has to know another reason.
+        (small, 136_000, StretchReason::TooLong),
+    ] {
+        let mut rig = Rig::at_work(claude());
+        while rig.agent.context().used < 600_000 {
+            let asked = rig.asked();
+            rig.reply_to(&asked, vec![text(&long), call("shell", "{\"n\":1}")]);
+            let is_error = rig.log.len() % 2 == 0;
+            rig.runs_with(outcome("ok", is_error));
+        }
+        rig.wait(Duration::from_secs(2 * 60 * 60));
+        let (asked, is_summarised) = rig.go_on_with(&next, most);
+        assert!(is_summarised && asked.size < 240_000, "{}", asked.size);
+        assert_eq!(rig.stretches(), [(why, 0, 0, true)]);
+    }
+}
+
+/// What's left after a break can still be long.
+#[test]
+fn one_break_makes_it_smaller_only_once() {
+    let mut rig = Rig::at_work(claude());
+    // These are too short to be cleared.
+    rig.fill(100_000, &"o".repeat(900));
+    rig.fill(400_000, &"x".repeat(23_000));
+    let asked = rig.asked();
+    rig.reply_to(&asked, vec![text("Done.")]);
+    rig.wait(Duration::from_secs(5 * 60 * 60));
+    rig.send(say(2, "Go on, please.", Delivery::Queue)).unwrap();
+    let asked = rig.asked();
+    let sent = readable(&asked.request);
+    assert!((200_000..240_000).contains(&asked.size), "{}", asked.size);
+
+    // There's something new before the first answer.
+    fail(&mut rig, &asked, ModelErrorKind::RateLimited);
+    rig.send(say(3, "And this?", Delivery::Steer)).unwrap();
+    rig.wait(Duration::from_secs(70));
+    assert_eq!(readable(&rig.asked().request)[..sent.len()], sent);
+    assert_eq!(rig.stretches().len(), 1);
+}
+
 /// How GPT counts isn't forgotten while the user works with another model.
 #[test]
 fn a_conversation_can_come_back_to_its_first_model() {
@@ -513,21 +801,28 @@ fn a_repaired_conversation_has_to_be_small_enough_too() {
     assert_eq!(reasons.collect::<Vec<_>>(), expected);
 }
 
-/// The server still has the last request in its cache, so the same model gets that.
+/// The server still has the last request in its cache, so the same model gets that. A new effort
+/// only counts for what comes after it.
 #[test]
 fn whoever_knows_the_conversation_gets_it_again_for_the_summary() {
     let mut rig = Rig::at_work(claude());
     let long = "y".repeat(40_000);
-    let mut before = Vec::new();
+    let (mut before, mut asked_before) = (Vec::new(), Vec::new());
     for number in 0.. {
         let asked = rig.asked();
         let sent = readable(&asked.request);
         if wants_summary(&asked.request) {
             assert_eq!(sent[..sent.len() - 1], before);
             assert!(asked.size > 780_000);
+            let (now, earlier) = asked.request.asked.split_last().unwrap();
+            assert_eq!(earlier, asked_before);
+            assert_eq!(now.from, sent.len() - 1);
             break;
         }
-        before = sent;
+        (before, asked_before) = (sent, asked.request.asked.clone());
+        let effort = Some(format!("{}", number % 2));
+        let next = ModelChoice { effort, ..claude() };
+        rig.send(Input::UseModel(next)).unwrap();
         let arguments = format!("{{\"n\":{number}}}");
         rig.reply_to(&asked, vec![text(&long), call("shell", &arguments)]);
         rig.runs_with(outcome("ok", false));
@@ -681,9 +976,9 @@ fn old_thinking_goes_out_with_the_outputs() {
     assert_eq!(images, 2);
 }
 
-/// So earlier versions can read them, and nothing changes for those who don't have the choice.
+/// So earlier versions can read them.
 #[test]
-fn choices_without_a_price_step_look_like_before() {
+fn choices_that_know_nothing_more_look_like_before() {
     let json = r#"{"model":"m","effort":null,"max_input_tokens":1000000,"accepts_images":true}"#;
     assert_eq!(serde_json::to_string(&model("m")).unwrap(), json);
     assert_eq!(

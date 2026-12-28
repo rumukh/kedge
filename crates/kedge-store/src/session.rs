@@ -3,7 +3,9 @@
 use std::{path::PathBuf, time::Duration};
 
 use kedge_core::{
-    agent::{Action, Agent, Entry, Event, Input, Output, Refusal, Setup, Step, Taken, Turn},
+    agent::{
+        Action, Agent, Entry, Event, Input, Output, Record, Refusal, Setup, Step, Taken, Turn,
+    },
     time::Timestamp,
 };
 use serde_json::Value;
@@ -111,11 +113,10 @@ impl Session {
         let has_moved = self.held_back.has_moved;
         if has_moved || !self.held_back.records.is_empty() {
             let mut info = self.info.clone();
-            info.changed = self
-                .held_back
-                .records
-                .last()
-                .map_or(info.changed, |last| last.at);
+            // Nobody has done anything if it was only kept in the server's cache.
+            let is_change = |entry: &&Entry| !matches!(entry.record, Record::Refreshed { .. });
+            let mut changes = self.held_back.records.iter().filter(is_change);
+            info.changed = changes.next_back().map_or(info.changed, |last| last.at);
             info.status = self.agent.status();
             // In this order: a crash in between may leave a mark without a reason, but no reason
             // without a mark.
@@ -163,6 +164,11 @@ impl Session {
     /// See [`Agent::consults`].
     pub fn consults(&mut self, consults: bool) {
         self.agent.consults(consults);
+    }
+
+    /// See [`Agent::keeps_cache`].
+    pub fn keeps_cache(&mut self, keeps: bool) {
+        self.agent.keeps_cache(keeps);
     }
 
     pub fn info(&self) -> &SessionInfo {

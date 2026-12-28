@@ -7,6 +7,7 @@ use std::{
     mem,
     path::PathBuf,
     pin::pin,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -45,6 +46,8 @@ const MOMENT: Duration = Duration::from_millis(700);
 
 pub const IMPORTING: &str = "Importing this session from Copilot.";
 
+const DELETED: &str = "The session was deleted.";
+
 /// If the host can't open a session for this long, a script gives up.
 const LONGEST_TROUBLE: Duration = Duration::from_secs(30);
 
@@ -64,6 +67,8 @@ pub struct Link {
     events: UnboundedReceiver<Event>,
     /// What happened while we were waiting for an answer.
     missed: VecDeque<Event>,
+    /// How many of the newest turns of a chat we want at first.
+    turns: u32,
     /// What the host has said about itself.
     welcome: Box<Welcome>,
     /// The other device, if the host isn't on this one.
@@ -123,6 +128,21 @@ pub fn is_quotable(path: &str) -> bool {
     path.chars().all(is_fine) && !path.ends_with('\\')
 }
 
+/// How the user has called this program, for hints that they can copy. Without `--on`, they would
+/// stop or change something on the wrong device.
+static PROGRAM: OnceLock<String> = OnceLock::new();
+
+/// The same as [`Link::program`] where there's no link.
+pub fn program() -> &'static str {
+    PROGRAM.get().map_or("kedge", String::as_str)
+}
+
+/// The user has named this device.
+pub fn work_on(device: &str) {
+    let device = if is_word(device) { device } else { "DEVICE" };
+    let _ = PROGRAM.set(format!("kedge --on {device}"));
+}
+
 /// How this program introduces itself.
 pub fn options(to: Target) -> Options {
     let patience = match &to {
@@ -170,6 +190,7 @@ impl Link {
             mirror: Mirror::default(),
             events,
             missed: VecDeque::new(),
+            turns: 1,
             welcome,
             there,
             is_patient: false,
@@ -564,8 +585,20 @@ impl Link {
 
     /// Follows another chat of an open session.
     pub async fn open_chat(&mut self, talk: &Talk, turns: u32) -> Result<()> {
+        self.turns = turns;
         self.subscribe(&talk.chat, Some(turns)).await?;
         self.chat(talk).map(drop)
+    }
+
+    /// Asks the host how an open chat looks now.
+    pub async fn look_again(&mut self, talk: &Talk) -> Result<()> {
+        let client = self.client.clone();
+        let look = client.subscribe(&talk.chat, Some(self.turns));
+        match self.hear(look).await? {
+            Err(failure) if failure.code() == Some(SESSION_NOT_FOUND) => Err(DELETED.into()),
+            Err(failure) => Err(failure.to_string()),
+            Ok(()) => self.chat(talk).map(drop),
+        }
     }
 
     async fn subscribe(&mut self, channel: &str, turns: Option<u32>) -> Result<()> {
@@ -613,20 +646,21 @@ impl Link {
     /// Loads older turns of an open chat. Returns false if there are none. If the host was
     /// restarted, there may be fewer turns than before.
     pub async fn load_more(&mut self, talk: &Talk) -> Result<bool> {
-        loop {
-            let Some(cursor) = self.chat(talk)?.turns_next_cursor.clone() else {
-                return Ok(false);
-            };
-            let params = json!({ "channel": talk.chat, "cursor": cursor });
-            let client = self.client.clone();
-            let loaded = client.request::<Value>("fetchTurns", params);
-            let Err(failure) = self.hear(loaded).await? else {
-                return Ok(true);
-            };
-            let is_old = self.chat(talk)?.turns_next_cursor.as_ref() != Some(&cursor);
-            if failure.code() != Some(CONFLICT) || !is_old {
-                return Err(failure.to_string());
-            }
+        let Some(cursor) = self.chat(talk)?.turns_next_cursor.clone() else {
+            return Ok(false);
+        };
+        let params = json!({ "channel": talk.chat, "cursor": cursor });
+        let client = self.client.clone();
+        let loaded = client.request::<Value>("fetchTurns", params);
+        let Err(failure) = self.hear(loaded).await? else {
+            return Ok(true);
+        };
+        // The connection broke, and the next one has brought other turns. They may already be the
+        // ones that this has asked for.
+        let has_others = self.chat(talk)?.turns_next_cursor.as_ref() != Some(&cursor);
+        match failure.code() {
+            Some(CONFLICT) if has_others => Ok(true),
+            _ => Err(failure.to_string()),
         }
     }
 
@@ -701,12 +735,12 @@ impl Link {
 
     pub fn chat(&self, talk: &Talk) -> Result<&ChatState> {
         let chat = self.mirror.chats.get(&talk.chat);
-        chat.ok_or_else(|| "The session was deleted.".into())
+        chat.ok_or_else(|| DELETED.into())
     }
 
     pub fn session(&self, talk: &Talk) -> Result<&SessionState> {
         let session = self.mirror.sessions.get(&talk.session);
-        session.ok_or_else(|| "The session was deleted.".into())
+        session.ok_or_else(|| DELETED.into())
     }
 
     pub fn host(&self) -> &HostState {

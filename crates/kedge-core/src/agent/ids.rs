@@ -7,6 +7,12 @@ use crate::{
     time::Timestamp,
 };
 
+/// When this request was made. `None` if somebody else has chosen its ID.
+pub(super) fn time_of(request: RequestId) -> Option<Timestamp> {
+    let (seconds, nanos) = request.0.get_timestamp()?.to_unix();
+    Some(Timestamp(seconds * 1_000 + u64::from(nanos) / 1_000_000))
+}
+
 /// The same seed and the same times give the same IDs.
 #[derive(Clone, Debug)]
 pub(super) struct Ids {

@@ -4,7 +4,7 @@
 //! is possible now. That part only looks at the state, never at the input. So an agent that was
 //! restored in the middle of anything goes on by itself.
 
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use serde_json::Value;
 
@@ -13,6 +13,7 @@ use super::{
     context::{self, Plan},
     ids::Ids,
     input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
+    keep,
     output::{Action, Event, Matter, Moment, Output, Step, Work},
     record::{
         CallEnd, CallEnded, Entry, Failure, FailureKind, LeftOut, NoteReason, Record, Stretch,
@@ -28,8 +29,10 @@ use super::{
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId, SessionId},
-    message::{AssistantMessage, AssistantPart, Part, StopReason, ToolCall, Usage, UserMessage},
-    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    message::{
+        AssistantMessage, AssistantPart, Message, Part, StopReason, ToolCall, Usage, UserMessage,
+    },
+    model::{Asked, ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
     tool::{CallCheck, ToolOutcome},
 };
@@ -63,6 +66,9 @@ struct Live {
     /// See [`Agent::consults`].
     consults: bool,
     consulting: Option<RequestId>,
+    /// See [`Agent::keeps_cache`].
+    keeps_cache: bool,
+    refreshing: Option<RequestId>,
     asking: Option<Asking>,
     work: HashMap<ExecutionId, Progress>,
     /// When the host wakes us.
@@ -223,6 +229,12 @@ impl Agent {
         self.live.consults = consults;
     }
 
+    /// Whether to keep the conversation in the server's cache while nobody asks anything, see
+    /// [`Action::Refresh`]. It's off after a start.
+    pub fn keeps_cache(&mut self, keeps: bool) {
+        self.live.keeps_cache = keeps;
+    }
+
     /// Counts from the next request on, see [`Setup`].
     pub fn set_setup(&mut self, setup: Setup) {
         self.setup = setup;
@@ -335,6 +347,7 @@ impl Agent {
 
             Input::Reply { request, event } => Ok(self.take_reply(fx, request, event)),
             Input::ReplyFailed { request, error } => Ok(self.take_failure(fx, request, error)),
+            Input::Refreshed { request, result } => Ok(self.take_refresh(fx, request, result)),
             Input::Advised { request, notes } => Ok(self.take_advice(fx, request, notes)),
             Input::Checked { call, check } => Ok(self.take_check(fx, call, check)),
             Input::Ran { call, outcome } => Ok(self.take_outcome(fx, call, outcome)),
@@ -717,7 +730,7 @@ impl Agent {
         let is_summary = !text.is_empty() && reply.stop != StopReason::Refusal;
         let text = is_summary.then_some(text.as_str());
         let usage = Some(reply.usage.unwrap_or_default());
-        let stretch = context::summarised(&self.state, &self.setup, text, usage);
+        let stretch = context::summarised(&self.state, &self.setup, fx.now, text, usage);
         self.start_stretch(fx, turn, stretch);
         self.show_usage(fx, turn);
     }
@@ -754,6 +767,27 @@ impl Agent {
         } else {
             self.end_turn(fx, TurnEnd::Failed(error.into()));
         }
+        Taken::Done
+    }
+
+    fn take_refresh(
+        &mut self,
+        fx: &mut Effects,
+        request: RequestId,
+        result: Result<Usage, ModelErrorKind>,
+    ) -> Taken {
+        let is_ours = |refreshing: &mut RequestId| *refreshing == request;
+        if self.live.refreshing.take_if(is_ours).is_none() {
+            return Taken::TooLate;
+        }
+        self.save(
+            fx,
+            Record::Refreshed {
+                request,
+                usage: result.ok(),
+                failure: result.err().map(FailureKind::from),
+            },
+        );
         Taken::Done
     }
 
@@ -826,6 +860,8 @@ impl Agent {
             fx.actions.push(Action::Abort { id });
             fx.events.extend(asking.draft.drop_all(turn));
         }
+        let refreshing = self.live.refreshing.take();
+        fx.actions.extend(refreshing.map(|id| Action::Abort { id }));
         self.stop_consulting(fx);
         self.cancel_calls(fx, Cancelled::ForRestart);
     }
@@ -850,12 +886,13 @@ impl Agent {
     // What to do now.
 
     fn advance(&mut self, fx: &mut Effects) {
-        let wake = loop {
+        let wait = loop {
             if let Next::Wait(until) = self.next(fx) {
                 break until;
             }
         };
-        if let Some(at) = wake
+        let refresh = self.refresh(fx);
+        if let Some(at) = wait.into_iter().chain(refresh).min()
             && self.live.wake != Some(at)
         {
             self.live.wake = Some(at);
@@ -1141,8 +1178,32 @@ impl Agent {
         }
     }
 
+    /// Sends the last request once more if it's [time](keep::due). Otherwise returns when it will be.
+    fn refresh(&mut self, fx: &mut Effects) -> Option<Timestamp> {
+        let is_busy = self.live.asking.is_some() || self.live.refreshing.is_some();
+        if !self.live.keeps_cache || self.live.held || is_busy {
+            return None;
+        }
+        let due = keep::due(&self.state, &self.setup, fx.now)?;
+        if due.at > fx.now {
+            return Some(due.at);
+        }
+        let last = self.state.answered.as_ref()?;
+        let history = &self.state.history[..last.messages];
+        let request = ModelRequest {
+            // Without any, some servers refuse it.
+            max_output_tokens: Some(1),
+            ..self.request(history, &self.state.whom[..last.asked])?
+        };
+        let id = self.ids.request(fx.now);
+        self.live.refreshing = Some(id);
+        let until = due.end;
+        fx.actions.push(Action::Refresh { id, request, until });
+        None
+    }
+
     fn ask(&mut self, fx: &mut Effects, turn: PromptId) -> Next {
-        let (purpose, history) = match context::plan(&self.state, &self.setup) {
+        let (purpose, history) = match context::plan(&self.state, &self.setup, fx.now) {
             Plan::Ask => (Purpose::Reply, self.state.history.clone()),
             Plan::Summarise(history) => {
                 fx.events.push(Event::Summarising { turn });
@@ -1153,24 +1214,62 @@ impl Agent {
                 return Next::Again;
             }
         };
-        let Some(head) = &self.state.stretch else {
+        let whom = self.whom(fx, purpose, &history);
+        let Some(request) = self.request(&history, &whom) else {
             return Next::Wait(None);
-        };
-        let model = &self.state.carried.model;
-        let request = ModelRequest {
-            model: model.model.clone(),
-            effort: model.effort.clone(),
-            system: head.system.clone(),
-            tools: head.tools.clone(),
-            history: context::readable(&history, model.accepts_images),
-            cache_key: self.session.to_string(),
-            max_output_tokens: None,
         };
         let id = self.ids.request(fx.now);
         let draft = Draft::new(id);
         self.live.asking = Some(Asking { purpose, draft });
         fx.actions.push(Action::Ask { id, request });
         Next::Wait(None)
+    }
+
+    /// Who was asked in this stretch, and at the end who gets this request.
+    fn whom(&mut self, fx: &mut Effects, purpose: Purpose, history: &[Arc<Message>]) -> Vec<Asked> {
+        let model = &self.state.carried.model;
+        let now = Asked {
+            from: 0,
+            model: model.model.clone(),
+            effort: model.effort.clone(),
+        };
+        if purpose == Purpose::Summary && history.len() == 1 {
+            // The model is only told what has happened, so that's a conversation of its own.
+            return vec![now];
+        }
+        let is_same = |last: &Asked| last.model == now.model && last.effort == now.effort;
+        if !self.state.whom.last().is_some_and(is_same) {
+            let Asked { model, effort, .. } = now;
+            self.save(fx, Record::Asked { model, effort });
+        }
+        let mut whom = self.state.whom.clone();
+        if purpose == Purpose::Summary {
+            // It has what the last request had, but not the reply, and then the instruction.
+            let instruction = history.len() - 1;
+            for asked in &mut whom {
+                asked.from = asked.from.min(instruction);
+            }
+        }
+        whom
+    }
+
+    /// A request to the last one of these, with the start of this stretch.
+    fn request(&self, history: &[Arc<Message>], whom: &[Asked]) -> Option<ModelRequest> {
+        let head = self.state.stretch.as_ref()?;
+        let now = whom.last()?;
+        Some(ModelRequest {
+            model: now.model.clone(),
+            effort: now.effort.clone(),
+            asked: match whom {
+                [_] => Vec::new(),
+                _ => whom.to_vec(),
+            },
+            system: head.system.clone(),
+            tools: head.tools.clone(),
+            history: context::readable(history, self.state.carried.model.accepts_images),
+            cache_key: self.session.to_string(),
+            max_output_tokens: None,
+        })
     }
 
     // Small steps that several of the above need.

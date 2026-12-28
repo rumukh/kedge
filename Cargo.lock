@@ -4471,6 +4471,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "uuid",
  "vt100",

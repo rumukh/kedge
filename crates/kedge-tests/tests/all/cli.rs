@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::{
     copilot::Copilot,
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
-    rig::{Rig, wait_until},
+    rig::{PATIENCE, Rig, output_within, wait_until},
 };
 
 /// What a run of `kedge` has left behind.
@@ -30,7 +30,7 @@ pub fn start(command: &mut Command) -> Child {
 }
 
 pub fn end(child: Child) -> Done {
-    let output = child.wait_with_output().unwrap();
+    let output = output_within(PATIENCE, child).unwrap();
     let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
     Done {
         code: output.status.code().unwrap_or(-1),
@@ -462,7 +462,7 @@ fn exit_codes_say_how_it_ended() {
     let waited = fine(&rig, &["wait", &session, "next"]);
     // The agent may have been faster, and then only the rest is new.
     assert!(
-        "Deterministic echo: Next\n".ends_with(&waited),
+        "Deterministic echo: Next\n\n".ends_with(&waited),
         "{waited:?}"
     );
     assert_eq!(kedge(&rig, &["stop", &session]).code, 1, "nothing to stop");

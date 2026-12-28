@@ -104,7 +104,12 @@ Kedge starts the official runtime as a separate process, asks it for the model l
 - **APIs.** Claude uses `/v1/messages`, GPT, Grok and MAI use `/responses`, Gemini uses `/chat/completions`. All stream over HTTP. WebSocket for GPT saves about 0.1 s per request and comes later.
 - **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls. Models know only user messages, so a note from Kedge says that the user didn't write it.
 - **Same bytes.** A test compares requests with saved ones. If a new version of Kedge sent anything else, all running sessions would lose their prompt cache. Tests with real models use a strict mode, in which lost thinking is an error.
-- **Cache lifetime.** Claude keeps its prompt cache for 5 minutes, or for an hour if asked to. Kedge asks for the hour. Writing then costs 2 times the normal price instead of 1.25 times, but people often pause for longer than 5 minutes, and without the cache the whole conversation has to be written again. GPT keeps its cache for about half an hour, and Copilot ignores the setting for more.
+- **Cache lifetime.** Claude keeps its prompt cache for 5 minutes, or for an hour if asked to. Kedge asks for the hour. Writing then costs 2 times the normal price instead of 1.25 times, but people often pause for longer than 5 minutes, and without the cache the whole conversation has to be written again. GPT keeps it for about half an hour. From GPT-5.6 on, it can also be 12 hours, and Kedge asks for them. They count from the moment something was written, and each later request only guarantees another half an hour. OpenAI takes 2.5 times the normal price for writing then, but Copilot still takes 1.25 times. Older GPTs and MAI refuse the setting, and Grok ignores it.
+- **A new effort.** A server only finds a conversation in its cache if the effort of the whole request is the same as before. So a request keeps the one of the first request to the same model, and says within the conversation where another one began to count. Claude from 5.5 on and GPT from 6 on understand that. For all others, the new effort counts for the whole request, and they read everything again. GPT follows a new effort at once. In the middle of a turn, Claude only does so if there's a note with it. A lower one then counts nearly at once, a higher one only in part until the next prompt. The effort `none` is special: a GPT that got it doesn't reliably start to think again. So when it's over, GPT reads everything since then again.
+- **Requests count, not replies.** If the user stops a model while it's still thinking, nothing of that is in the history. But the server has the whole conversation in its cache. So Kedge remembers who was asked with which effort before a request goes out.
+- **Another model in between.** From the end of a request, the servers only look back over about 20 messages for something in their cache. So Kedge marks where the last requests to the same model ended. Then a model still finds its part after another one has worked for a long time.
+- **A simulation** checks all of this with random conversations against caches that follow the rules of Anthropic and OpenAI, because a mistake would only show on the bill.
+- **Newer features.** The model list doesn't say who understands new efforts, marks and the 12 hours. If a server refuses such a request because of its form, Kedge sends it without them, and remembers that until it ends.
 - **Refused token.** Kedge asks the runtime once more, then asks the user to sign in.
 - **Runtime.** Each Kedge release pins one stable version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off. Kedge speaks its protocol directly, without the SDK.
 - **No trace in Copilot.** Endpoints belong to a session, so the runtime has to create one. Kedge tells it that the session's files are stored in Kedge, and drops them. So nothing appears in the user's Copilot history, even if Kedge is killed.
@@ -112,6 +117,18 @@ Kedge starts the official runtime as a separate process, asks it for the model l
 - **Machines without a keyring,** such as a headless server. If the user agrees, the runtime saves the token as plain text in that folder. The runtime can't sign out there, so Kedge deletes the folder.
 - **After signing out,** GitHub goes on accepting the token until the user revokes it.
 - **Time limits.** 5 minutes for the first byte and 3 minutes of silence after it. That's long because a model that gets cut off while it's thinking is paid for twice. A dead connection is noticed within 30 seconds, because HTTP/2 lets Kedge check it. Behind a proxy that only speaks HTTP/1.1, the time limits have to do.
+
+**What the user can change in the middle of a conversation,** and what that does to the cache:
+
+| Change | Cache |
+|---|---|
+| Effort | Stays with Claude from 5.5 on and GPT from 6 on. The others read everything again, but still find it if the old effort comes back in time |
+| Model | The new one reads everything once. On the way back, the old one finds its part again, unless the conversation had to get smaller for the new one |
+| Normal or long context | Stays. Only when it goes back to normal above that limit, a fresh stretch starts |
+| Extensions | Stays, because agents hear of them in notes |
+| Instructions and skills | Stays, because they wait for the next stretch |
+| Another folder, or other tools after an update of Kedge | A fresh stretch starts |
+| A break | Lost after the time above |
 
 Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Kedge identifies itself honestly and never imitates another client.
 
@@ -181,8 +198,20 @@ In other folders, everything except reading needs approval.
 | 400,000 | 22,500 | 19 times |
 | 600,000 | 25,100 | 10 times |
 | 800,000 | 29,700 | 6 times |
+| 800,000, but 200,000 after a long break | 22,700 | 16 times |
+| **The same, and kept in the cache for almost five hours** | **21,800** | **8 times** |
 
-If the agent has to read half of what was cleared again, 800,000 still cost 50% more than 200,000. With GPT-6.2 Sol, a long context would have cost 2.7 times as much as the normal one.
+**That's why a fresh stretch comes earlier after a long break:** already from 200,000 tokens on. A long break is at least an hour, and longer than the server's cache lasts. All of the conversation costs the full price then anyway, so there's no cheaper moment to clear something. While the user works, nothing is cleared before the limit.
+
+**While the user is away, Kedge keeps a conversation in Claude's cache.** Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Kedge sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Kedge does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
+
+- **It's never too late.** Only the real time counts. If the computer has slept for too long, Kedge doesn't ask any more, because then this request would pay for everything.
+- **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see what it has cost.
+- **If it fails,** it isn't repeated before the next prompt. If the user has reached a limit or has no credits left, this session never does it again.
+- **After a new start,** the host only does this for sessions that somebody opens.
+- `{ "keep_cache": false }` in `settings.json` switches it off.
+
+With GPT-6.2 Sol, a long context would have cost about twice as much as the normal one.
 
 Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
 
@@ -194,7 +223,7 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 
 - **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: what was said, each call, and the start and the end of its output, which get shorter the less room there is. So already its first request fits.
 - **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most, unless this conversation has already shown how that family of models counts.
-- **A note says what was cleared,** without any alarm, because it's normal upkeep.
+- **A note says what was cleared and why,** without any alarm, because it's normal upkeep.
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
@@ -262,7 +291,8 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 **States.** An extension has one state for each session and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
 
 - **A new version keeps them.** New fields start with their first value, and fields that it doesn't know stay. If the shape changes, the extension brings a function that makes the old one fit, and that's tried out before it goes live.
-- **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field. If that isn't possible any more, its work ends with an error, so nobody believes that it was saved.
+- **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field. What the new one has changed in the meantime always stays. If both have changed the same field, the work of the old one ends with an error, so nobody believes that it was saved.
+- **A new version first learns which panels are open.** A click can reach it before it has drawn anything, and it has to count. A click on a panel that isn't open is an error, never a success without an effect.
 
 **Going back.** In its first ten minutes, one failure is enough. The states then become what they were before the version, because it may have ruined them. What's lost by that is kept in a file. A version that has worked for longer just starts again, and only goes back if it fails three times within ten minutes. The states stay as they are then. Without a version to go back to, the extension is switched off. The user can go back or forward to any version, or switch one off, in one step.
 
@@ -470,18 +500,18 @@ The user works with the sessions on another device as if they were here: in the 
 - **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
 - **A slow device holds nobody up.** It has a queue of its own, like every client.
 
-**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 20 times each:
+**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 40 times each, and 100 times if packets get lost:
 
 | | Median | 95% | Longest |
 |---|---|---|---|
-| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.25 s | 0.83 s | 0.99 s |
-| The same with the laptop's Wi-Fi | 0.15 s | 0.33 s | 0.45 s |
-| The host was killed: from the start of the next one until the controls work | 0.34 s | 0.99 s | 1.01 s |
+| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.20 s | 0.83 s | 0.99 s |
+| The same with the laptop's Wi-Fi | 0.11 s | 0.28 s | 0.45 s |
+| The host was killed: from the start of the next one until the controls work | 0.47 s | 0.99 s | 1.14 s |
 | The laptop suddenly has another address | 1.02 s | 1.03 s | 1.07 s |
-| A prompt and its answer if 5% of all packets get lost | 0.32 s | 0.53 s | 0.78 s |
-| The same with 15%, and some of the others damaged | 0.82 s | 2.21 s | 2.88 s |
+| A prompt and its answer if 5% of all packets get lost | 0.36 s | 0.84 s | 1.44 s |
+| The same with 15%, and some of the others damaged. One connection of these had to be replaced | 0.79 s | 1.95 s | 4.62 s |
 
-If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.02 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
+If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.01 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
 
 Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `kedge-tests/tests/all/speed.rs`.
 

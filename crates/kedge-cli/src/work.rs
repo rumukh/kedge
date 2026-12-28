@@ -196,20 +196,21 @@ pub async fn folder(link: &mut Link, folder: Option<&Path>) -> Result<String> {
     let Some(folder) = folder else {
         return Err(format!("Which folder{on}? For example `~/project`."));
     };
-    for uri in folders_there(link, folder) {
+    let mut name = folder.to_string_lossy().into_owned();
+    for (written, uri) in folders_there(link, folder) {
         let params = json!({ "channel": ROOT_RESOURCE_URI, "uri": uri });
         let found = link.find::<ResourceResolveResult>("resourceResolve", params);
         match found.await? {
             Some(found) if found.r#type == ResourceType::Directory => return Ok(found.uri),
-            _ => {}
+            _ => name = written,
         }
     }
-    Err(format!("There's no folder {}{on}.", folder.display()))
+    Err(format!("There's no folder {name}{on}."))
 }
 
-/// What the user can mean with the name of a folder on another device. The first one is the most
-/// likely.
-fn folders_there(link: &Link, folder: &Path) -> Vec<String> {
+/// What the user can mean with the name of a folder on another device, each with its URI. The last
+/// one is most likely what they've written.
+fn folders_there(link: &Link, folder: &Path) -> Vec<(String, String)> {
     let style = link.welcome().path_style.unwrap_or(files::STYLE);
     let home = link.welcome().home.as_deref().unwrap_or("file:///");
     let mut names = vec![folder.to_string_lossy().into_owned()];
@@ -219,9 +220,11 @@ fn folders_there(link: &Link, folder: &Path) -> Vec<String> {
     if let Some(rest) = from_home {
         names.push(format!("~/{}", rest.to_string_lossy().replace('\\', "/")));
     }
-    let uris = names.iter();
-    let uris = uris.filter_map(|name| files::uri_there(name, style, home));
-    uris.collect()
+    let folders = names.into_iter().filter_map(|name| {
+        let uri = files::uri_there(&name, style, home)?;
+        Some((name, uri))
+    });
+    folders.collect()
 }
 
 /// With an ID, this can be repeated and still creates only one session.
@@ -620,6 +623,8 @@ pub async fn wait(
 ) -> Result<End> {
     let prompted = turn;
     let mut followed = turn.map(str::to_owned);
+    // Since when nothing goes on. That's only certain if the host has just said so. What we know
+    // may be from one that has died in the middle of a sentence, and the next one needs a while.
     let mut calm_since: Option<Instant> = None;
     loop {
         link.load_question(talk);
@@ -654,15 +659,21 @@ pub async fn wait(
         let news = if goes_on {
             calm_since = None;
             Some(link.next().await?)
-        } else {
-            let calm = calm_since.get_or_insert_with(Instant::now).elapsed();
-            let rest = MOMENT.checked_sub(calm);
+        } else if let Some(since) = calm_since {
+            let rest = MOMENT.checked_sub(since.elapsed());
             match rest.map(|rest| timeout(rest, link.next())) {
                 Some(next) => next.await.ok().transpose()?,
                 None => None,
             }
+        } else {
+            link.look_again(talk).await?;
+            calm_since = Some(Instant::now());
+            continue;
         };
         if let Some(event) = news {
+            if matches!(event, Some(Event::Lost { .. })) {
+                calm_since = None;
+            }
             let note = match event {
                 Some(Event::Unavailable { channel, problem }) if channel == talk.chat => {
                     Some(format!("! {problem}"))
@@ -875,12 +886,17 @@ pub async fn folder_to_trust(
         return Ok(folder.to_string_lossy().into_owned());
     }
     let found = self::folder(link, folder).await;
-    let guess = folder.map(|folder| folders_there(link, folder));
-    let uri = match (found, guess.unwrap_or_default().into_iter().next()) {
-        (Err(_), Some(guess)) if !trusted => guess,
-        (found, _) => found?,
-    };
-    Ok(link.path(&uri))
+    if let (Err(_), Some(folder), false) = (&found, folder, trusted) {
+        let guesses = folders_there(link, folder).into_iter();
+        let mut guesses: Vec<String> = guesses.map(|(_, uri)| link.path(&uri)).collect();
+        // With another one, the user would believe that they've taken the trust back.
+        let known = &link.host().trusted_folders;
+        let right = guesses.iter().position(|guess| known.contains(guess));
+        if let Some(right) = right.or(guesses.len().checked_sub(1)) {
+            return Ok(guesses.swap_remove(right));
+        }
+    }
+    Ok(link.path(&found?))
 }
 
 pub async fn trust(link: &mut Link, folder: &str, trusted: bool) -> Result<()> {
