@@ -246,22 +246,30 @@ impl Reader {
         path: &Path,
         what: impl Fn() -> io::Result<T>,
     ) -> Result<Option<T>, String> {
+        // How often to look again at something that has just been created.
+        let mut looks = 3;
         let problem = loop {
-            match what() {
+            let problem = match what() {
                 Ok(result) => return Ok(Some(result)),
-                Err(problem) if is_locked(&problem) && Instant::now() < self.until => {
-                    thread::sleep(PAUSE);
+                Err(problem) => problem,
+            };
+            if is_locked(&problem) && Instant::now() < self.until {
+                thread::sleep(PAUSE);
+                continue;
+            }
+            if !is_missing(&problem) {
+                break problem;
+            }
+            match fs::symlink_metadata(path) {
+                Err(_) => return Ok(None),
+                Ok(found) if found.is_symlink() => {
+                    return Err("It's a link that leads nowhere.".into());
                 }
-                Err(problem) => break problem,
+                Ok(_) if looks > 0 => looks -= 1,
+                Ok(_) => break problem,
             }
         };
         Err(match problem.kind() {
-            _ if is_missing(&problem) => {
-                if fs::symlink_metadata(path).is_err() {
-                    return Ok(None);
-                }
-                "It's a link that leads nowhere.".into()
-            }
             _ if path.is_dir() => "It's a folder.".into(),
             _ if is_locked(&problem) => "Another program has locked it.".into(),
             io::ErrorKind::PermissionDenied => "Kedge isn't allowed to read it.".into(),
@@ -431,14 +439,36 @@ fn is_locked(problem: &io::Error) -> bool {
     cfg!(windows) && matches!(problem.raw_os_error(), Some(32 | 33))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
-    use std::os::windows::fs::OpenOptionsExt;
-
     use super::*;
 
     #[test]
+    fn a_file_can_appear_at_any_moment() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a");
+        let reader = Reader::new();
+        // Somebody creates it, just after Kedge has seen that it's missing.
+        let read = || {
+            let found = fs::read(&path);
+            if found.is_err() {
+                fs::write(&path, "rules").unwrap();
+            }
+            found
+        };
+        assert_eq!(reader.attempt(&path, read), Ok(Some(b"rules".into())));
+
+        // It's there, but nobody can open it. That must come to an end.
+        let read = || Err::<(), _>(io::ErrorKind::NotFound.into());
+        let problem = reader.attempt(&path, read).unwrap_err();
+        assert!(problem.starts_with("It can't be read"), "{problem}");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_locked_file_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("a");
         fs::write(&path, "rules").unwrap();
