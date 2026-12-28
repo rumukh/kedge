@@ -133,6 +133,11 @@ impl Rig {
                 .files
                 .insert(program::file_name(program), hash_of(from));
         }
+        // For hosts that don't get the variables of this test, such as in a service.
+        let probe = program::path(&folder, "kedge-test-probe");
+        fs::hard_link(PROBE, &probe)
+            .or_else(|_| fs::copy(PROBE, &probe).map(drop))
+            .unwrap();
         flavour.write(&folder).unwrap();
         let text = serde_json::to_vec(&manifest).unwrap();
         fs::write(folder.join("version.json"), text).unwrap();
@@ -227,10 +232,13 @@ impl Rig {
         command
     }
 
-    /// The program that starts hosts for as long as it runs.
+    /// The program that systemd starts.
     #[cfg(unix)]
     pub fn service(&self) -> Command {
-        let mut command = self.command_for(HOST);
+        let version = self.state().current;
+        let version = version.unwrap_or_else(|| Version::named("first"));
+        let program = self.versions().program(&version, program::SUPERVISOR);
+        let mut command = self.command_for(program);
         command.arg("--service");
         command
     }

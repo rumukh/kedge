@@ -26,9 +26,6 @@ use uuid::Uuid;
 
 use super::hosts::Variables;
 
-/// The name of the service.
-pub const UNIT: &str = "kedge-host.service";
-
 /// Tells a supervisor that systemd has started it, or the one before it.
 pub const SERVICE: &str = "--service";
 
@@ -70,7 +67,7 @@ fn is_from_agent(name: &OsStr) -> bool {
 }
 
 /// Whether that's really so. Hosts don't get this variable, and so no agent can have it.
-pub fn is_real() -> bool {
+pub(super) fn is_real() -> bool {
     env::var_os(SOCKET).is_some_and(|path| !path.is_empty())
 }
 

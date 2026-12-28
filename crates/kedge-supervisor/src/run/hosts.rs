@@ -45,16 +45,18 @@ pub struct Hosts {
 }
 
 impl Hosts {
+    /// `is_service` says whether systemd has started this.
     pub fn new(
         place: Place,
         versions: Versions,
         variables: Arc<Variables>,
+        is_service: bool,
         inbox: UnboundedSender<Event>,
     ) -> Self {
         Self {
             place,
             versions,
-            groups: Groups::prepare(),
+            groups: Groups::prepare(is_service),
             variables,
             inbox,
             watched: HashMap::new(),
@@ -161,12 +163,13 @@ impl Start {
             let problem = format!("there's no {}", self.program.display());
             return Err(io::Error::new(io::ErrorKind::NotFound, problem));
         }
-        let mut command = self.groups.command(&self.program, self.instance)?;
+        let mut command = self.groups.command(&self.program, self.instance);
         if self.is_new {
             command.arg(NEW);
         }
         command
             .env_clear()
+            .envs(self.groups.variables().iter().cloned())
             .envs(self.variables.iter().map(|(name, value)| (name, value)))
             // An agent may have started everything.
             .env_remove(AGENT_MARK)

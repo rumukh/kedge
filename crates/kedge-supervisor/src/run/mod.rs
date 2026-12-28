@@ -414,7 +414,17 @@ impl Supervisor {
         machine.state_mut().supervisor = Some(own.clone());
 
         let (post, inbox) = unbounded_channel();
-        let mut hosts = Hosts::new(place.clone(), versions.clone(), variables, post.clone());
+        #[cfg(unix)]
+        let is_real = reason.is_service && service::is_real();
+        #[cfg(windows)]
+        let is_real = false;
+        let mut hosts = Hosts::new(
+            place.clone(),
+            versions.clone(),
+            variables,
+            is_real,
+            post.clone(),
+        );
         let known = machine
             .state()
             .active
@@ -789,12 +799,7 @@ impl Supervisor {
             }
             Action::TidyUp => self.has_to_tidy_up = true,
             Action::Exit => {
-                #[cfg(unix)]
-                let unit =
-                    Some(service::UNIT).filter(|_| self.reason.is_service && service::is_real());
-                #[cfg(windows)]
-                let unit = None;
-                self.hosts.groups.end_all(unit);
+                self.hosts.groups.end_all();
                 self.has_ended = true;
             }
         }

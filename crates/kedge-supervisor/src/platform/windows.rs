@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io,
     mem::zeroed,
     os::windows::{
@@ -115,15 +115,19 @@ fn check(result: i32) -> io::Result<()> {
 pub struct Groups;
 
 impl Groups {
-    pub fn prepare() -> Self {
+    pub fn prepare(_is_service: bool) -> Self {
         Self
     }
 
-    pub fn command(&self, program: &Path, _instance: Uuid) -> io::Result<Command> {
-        Ok(Command::new(program))
+    pub fn command(&self, program: &Path, _instance: Uuid) -> Command {
+        Command::new(program)
+    }
+
+    pub fn variables(&self) -> &[(&'static str, OsString)] {
+        &[]
     }
 
     pub fn tidy_up(&self, _instance: Uuid, _was_in_order: bool) {}
 
-    pub fn end_all(&self, _unit: Option<&str>) {}
+    pub fn end_all(&self) {}
 }

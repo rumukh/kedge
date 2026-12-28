@@ -47,7 +47,7 @@ impl Follower {
     }
 
     /// Asks like `kedge handover` does in a command of an agent. Returns the ID of the change.
-    async fn want(&self, version: &str, talk: Option<&Talk>) -> Uuid {
+    pub async fn want(&self, version: &str, talk: Option<&Talk>) -> Uuid {
         let id = Uuid::now_v7();
         let params = ChangeVersion {
             channel: HOST.into(),
@@ -72,7 +72,7 @@ impl Follower {
     }
 
     /// Waits until this version has passed its probation.
-    async fn settles(&mut self, version: &str) {
+    pub async fn settles(&mut self, version: &str) {
         let what = format!("the version {version} to be trusted");
         self.until(&what, |it| {
             let running = it.mirror.host.as_ref()?.running.as_ref()?;

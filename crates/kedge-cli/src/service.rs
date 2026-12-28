@@ -26,7 +26,6 @@ use crate::{
     work::only_for_users,
 };
 
-/// The same in `kedge_supervisor::run::service`, which isn't there on Windows.
 const UNIT: &str = "kedge-host.service";
 
 /// The first time, it has to wait for the user's shell.
@@ -175,11 +174,9 @@ fn unit_file() -> Result<PathBuf> {
 ///
 /// - It starts again whatever happens, and as often as necessary. The supervisor has its own way to
 ///   wait longer if a host always crashes.
-/// - If the supervisor crashes, the host and the commands of its agents go on, and the next one
-///   finds them. So systemd only ends the supervisor, which ends all others by itself.
-/// - Supervisor and hosts have control groups of their own, so that hosts can limit what they
-///   start. Older versions than 254 don't know `DelegateSubgroup`, and then it's one for all.
-/// - If the computer runs out of memory because of a command, that one has to go and not the host.
+/// - Only the supervisor is in the service. It makes a scope for each host. So if the supervisor
+///   crashes, the host and the commands of its agents go on, and the next one finds them.
+/// - `mixed` asks only the supervisor to end, which then ends all others by itself.
 fn unit(program: &Path, variables: &[(&str, String)]) -> String {
     let quoted = |text: &str| {
         let text = text.replace('\\', r"\\").replace('"', "\\\"");
@@ -203,11 +200,8 @@ fn unit(program: &Path, variables: &[(&str, String)]) -> String {
          {}\
          Restart=always\n\
          RestartSec=1\n\
-         KillMode=process\n\
+         KillMode=mixed\n\
          TimeoutStopSec=60\n\
-         Delegate=yes\n\
-         DelegateSubgroup=supervisor\n\
-         OOMPolicy=continue\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
