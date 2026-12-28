@@ -79,6 +79,27 @@ pub struct Carried {
     /// then, or if an earlier version has saved this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) asked: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Keeping::is_new")]
+    pub(super) keeping: Keeping,
+}
+
+/// How often the conversation was [kept](super::keep) in the server's cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Keeping {
+    /// Since the last reply. It doesn't go on after one that has failed or found nothing, so that
+    /// counts like all of them.
+    #[serde(default)]
+    pub times: u32,
+    /// The server has refused it, for example because the user has reached a limit. So this session
+    /// doesn't try it again.
+    #[serde(default)]
+    pub is_over: bool,
+}
+
+impl Keeping {
+    fn is_new(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The size of a request in tokens: as its server has counted it, and as we have estimated it.
@@ -175,6 +196,10 @@ pub(super) struct State {
     /// What the model gets, apart from the system prompt and the tools.
     pub history: Vec<Arc<Message>>,
     pub measured: Option<Measured>,
+    pub answered: Option<Answered>,
+    /// The effort for new requests, and since when. All of them since the last answer, the current
+    /// one last.
+    pub efforts: Vec<(Timestamp, Option<String>)>,
     /// What a model has refused and still gets.
     pub refused: Option<Refused>,
     /// The calls of the last reply, until all of them have ended.
@@ -221,6 +246,15 @@ pub(super) struct Measured {
     /// How many messages of the history the request had.
     pub sent: usize,
     /// The same, including the reply.
+    pub messages: usize,
+}
+
+/// The last request that a model has answered. Its server has all of it in its cache.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Answered {
+    pub model: String,
+    pub effort: Option<String>,
+    /// How many messages of the history it had.
     pub messages: usize,
 }
 
@@ -287,6 +321,7 @@ impl Carried {
             since: None,
             counted: BTreeMap::new(),
             asked: None,
+            keeping: Keeping::default(),
         }
     }
 }
@@ -294,10 +329,12 @@ impl Carried {
 impl State {
     pub fn new(model: ModelChoice, known: impl IntoIterator<Item = KnownPrompt>) -> Self {
         Self {
+            efforts: vec![(Timestamp::default(), model.effort.clone())],
             carried: Carried::new(model),
             stretch: None,
             history: Vec::new(),
             measured: None,
+            answered: None,
             refused: None,
             calls: Vec::new(),
             fresh: Fresh::default(),
@@ -312,6 +349,7 @@ impl State {
                     // What was wrong with the old one says nothing about the new one.
                     self.carried.trouble = Trouble::default();
                 }
+                self.efforts.push((at, model.effort.clone()));
                 self.carried.model = model.clone();
             }
 
@@ -390,15 +428,20 @@ impl State {
                 calls,
                 ..
             } => {
-                self.carried.asked = Some(sent_at(*request, at));
+                self.take_answer(sent_at(*request, at), &reply.model);
                 self.take_reply(reply, calls);
             }
             Record::CutShort { request, reply, .. } => {
-                self.carried.asked = Some(sent_at(*request, at));
+                self.take_answer(sent_at(*request, at), &reply.model);
                 if has_content(reply) {
                     self.tell(Message::Assistant(reply.clone()));
                 }
             }
+            Record::Refreshed {
+                request,
+                usage,
+                failure,
+            } => self.take_refresh(sent_at(*request, at), usage.as_ref(), *failure),
             Record::RequestFailed {
                 failure,
                 retry_at,
@@ -587,12 +630,50 @@ impl State {
             },
         });
         self.history = stretch.history.clone();
+        self.efforts = vec![(at, self.carried.model.effort.clone())];
+        self.answered = None;
         self.measured = None;
         self.refused = None;
         self.calls.clear();
         if let Some(usage) = &stretch.summary {
             self.carried.usage += *usage;
         }
+    }
+
+    /// A model has said something to the request that was sent at this time.
+    fn take_answer(&mut self, sent: Timestamp, model: &str) {
+        self.carried.asked = Some(sent);
+        self.carried.keeping.times = 0;
+        // The user may have chosen another one while the model was writing.
+        let before = self.efforts.iter().rposition(|(since, _)| *since <= sent);
+        self.efforts.drain(..before.unwrap_or(0));
+        self.answered = Some(Answered {
+            model: model.to_owned(),
+            effort: self.efforts[0].1.clone(),
+            messages: self.history.len(),
+        });
+    }
+
+    fn take_refresh(
+        &mut self,
+        sent: Timestamp,
+        usage: Option<&Usage>,
+        failure: Option<FailureKind>,
+    ) {
+        // Without it, a fresh stretch has started since then, and no server knows that one.
+        if let (Some(asked), Some(_)) = (&mut self.carried.asked, usage) {
+            *asked = sent.max(*asked);
+        }
+        let keeping = &mut self.carried.keeping;
+        keeping.times = match usage {
+            Some(usage) if usage.cache_read >= usage.input / 10 * 9 => keeping.times + 1,
+            // Something is different from what we think. Better not pay for that again.
+            _ => u32::MAX,
+        };
+        keeping.is_over |= matches!(
+            failure,
+            Some(FailureKind::RateLimited | FailureKind::Rejected)
+        );
     }
 
     fn take_reply(&mut self, reply: &AssistantMessage, calls: &[ExecutionId]) {
@@ -748,6 +829,8 @@ impl State {
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
             "measured": self.measured.as_ref().map(|measured| format!("{measured:?}")),
+            "answered": self.answered.as_ref().map(|answered| format!("{answered:?}")),
+            "efforts": self.efforts,
             "refused": self.refused.as_ref().map(|refused| format!("{refused:?}")),
             "calls": self.calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
             "fresh": format!("{:?}", self.fresh),

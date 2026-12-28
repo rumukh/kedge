@@ -2,6 +2,7 @@
 //! `kedge-store/tests/simulation`.
 
 mod context;
+mod keep;
 
 use std::{sync::Arc, time::Duration};
 

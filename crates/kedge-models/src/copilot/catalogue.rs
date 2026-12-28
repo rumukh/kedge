@@ -148,6 +148,7 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 price_step: prices.step(),
                 // That depends on the API.
                 cache_minutes: None,
+                cache_renews: false,
                 id: entry.id,
                 name: entry.name,
                 vendor: entry.vendor.unwrap_or_default(),
@@ -204,6 +205,9 @@ impl Candidate {
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
             info: ModelInfo {
                 cache_minutes,
+                // Reading costs a fortieth of writing. More often than once an hour, it wouldn't
+                // pay off any more.
+                cache_renews: api == Api::Messages && self.has_hour,
                 ..self.info
             },
             adaptive_thinking: self.adaptive_thinking,

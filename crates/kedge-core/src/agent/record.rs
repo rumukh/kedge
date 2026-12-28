@@ -129,11 +129,21 @@ pub enum Record {
     /// [`Action::Consult`](super::Action::Consult). Saved before that, so that nobody is asked about
     /// the same twice.
     Consulted,
+    /// The last request was sent once more, so that the server keeps the conversation in its cache,
+    /// see [`Action::Refresh`](super::Action::Refresh). It isn't a part of any turn.
+    Refreshed {
+        request: RequestId,
+        /// `None` if it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<FailureKind>,
+    },
 }
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 18] = [
+    pub const KINDS: [&str; 19] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -152,6 +162,7 @@ impl Record {
         "call_started",
         "call_ended",
         "consulted",
+        "refreshed",
     ];
 }
 

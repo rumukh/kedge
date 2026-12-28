@@ -473,9 +473,13 @@ pub struct SessionExtra {
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,
-    /// What all turns together have cost. Missing in lists.
+    /// What it has cost until now. Missing in lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    /// The part of `cost` that only kept the conversation in the cache of the model's server, while
+    /// nobody asked anything. Missing if that's nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_of_keeping: Option<Cost>,
 }
 
 fn is_false(value: &bool) -> bool {

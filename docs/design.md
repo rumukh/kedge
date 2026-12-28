@@ -181,9 +181,18 @@ In other folders, everything except reading needs approval.
 | 400,000 | 22,500 | 19 times |
 | 600,000 | 25,100 | 10 times |
 | 800,000 | 29,700 | 6 times |
-| **800,000, but 200,000 after a long break** | **22,700** | **16 times** |
+| 800,000, but 200,000 after a long break | 22,700 | 16 times |
+| **The same, and kept in the cache for almost five hours** | **21,800** | **8 times** |
 
 **That's why a fresh stretch comes earlier after a long break:** already from 200,000 tokens on. A long break is at least an hour, and longer than the server's cache lasts. All of the conversation costs the full price then anyway, so there's no cheaper moment to clear something. While the user works, nothing is cleared before the limit.
+
+**While the user is away, Kedge keeps a conversation in Claude's cache.** Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Kedge sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Kedge does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
+
+- **It's never too late.** Only the real time counts. If the computer has slept for too long, Kedge doesn't ask any more, because then this request would pay for everything.
+- **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see what it has cost.
+- **If it fails,** it isn't repeated before the next prompt. If the user has reached a limit or has no credits left, this session never does it again.
+- **After a new start,** the host only does this for sessions that somebody opens.
+- `{ "keep_cache": false }` in `settings.json` switches it off.
 
 With GPT-6.2 Sol, a long context would have cost 1.8 times as much as the normal one.
 

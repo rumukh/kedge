@@ -53,10 +53,15 @@ pub struct Checks {
     tool_states: HashMap<String, Value>,
     stretches: usize,
     last_request: Option<(usize, Vec<String>)>,
-    /// When each request was sent, and in which stretch.
-    sent: HashMap<RequestId, (Time, usize)>,
-    /// The last one with an answer.
-    answered: Option<(Time, usize)>,
+    sent: HashMap<RequestId, Sent>,
+    /// The last one with an answer. The server has it in its cache.
+    answered: Option<Sent>,
+    /// How often it came once more, only to stay there.
+    kept: usize,
+    /// That has failed or found nothing. It doesn't come again before the next answer.
+    has_failed: bool,
+    /// The user has reached a limit, so it never comes again.
+    is_refused: bool,
     /// What the next request has to contain.
     expected: Vec<String>,
     /// Others were asked about these.
@@ -88,6 +93,8 @@ pub struct Counts {
     pub stretches: usize,
     /// Conversations that got smaller because of a long break.
     pub breaks: usize,
+    /// Requests that only kept a conversation in the cache.
+    pub kept: usize,
     pub failed_requests: usize,
     pub stopped: usize,
     pub failed_turns: usize,
@@ -99,6 +106,16 @@ pub struct Counts {
     pub consulted: usize,
     pub advised: usize,
     pub reminded: usize,
+}
+
+#[derive(Clone)]
+struct Sent {
+    /// In the server's cache, its time starts over whenever it comes again.
+    at: Time,
+    stretch: usize,
+    model: String,
+    effort: Option<String>,
+    lines: Vec<String>,
 }
 
 struct Planned {
@@ -120,6 +137,7 @@ impl Counts {
         self.told += more.told;
         self.stretches += more.stretches;
         self.breaks += more.breaks;
+        self.kept += more.kept;
         self.failed_requests += more.failed_requests;
         self.stopped += more.stopped;
         self.failed_turns += more.failed_turns;
@@ -238,7 +256,7 @@ impl Checks {
                 calls,
                 ..
             } => {
-                self.answered = self.sent.get(request).copied();
+                self.has_answered(*request);
                 self.all_calls_have_ended();
                 self.is_ending = calls.is_empty();
                 self.refused = reply.stop == StopReason::Refusal;
@@ -304,14 +322,49 @@ impl Checks {
                     self.expected.push(text.chars().take(60).collect());
                 }
             }
-            Record::CutShort { request, .. } => self.answered = self.sent.get(request).copied(),
+            Record::CutShort { request, .. } => self.has_answered(*request),
+            Record::Refreshed {
+                request,
+                usage,
+                failure,
+            } => {
+                self.kept += 1;
+                self.counts.kept += 1;
+                self.has_failed |= usage.is_none_or(|usage| usage.cache_read == 0);
+                self.is_refused |= *failure == Some(FailureKind::RateLimited);
+                if let (Some(answered), Some(_)) = (&mut self.answered, usage) {
+                    answered.at = answered.at.max(self.sent[request].at);
+                }
+            }
             Record::ModelChosen(_) | Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
         }
     }
 
+    fn has_answered(&mut self, request: RequestId) {
+        self.answered = self.sent.get(&request).cloned();
+        (self.kept, self.has_failed) = (0, false);
+    }
+
     /// Whether the server has forgotten everything.
     fn is_after_break(&self, now: Time) -> bool {
-        self.answered.is_some_and(|(sent, _)| now - sent >= HOUR)
+        let answered = self.answered.as_ref();
+        answered.is_some_and(|sent| now - sent.at >= HOUR)
+    }
+
+    /// The last request comes once more, only to stay in the server's cache.
+    pub fn keeps(&mut self, id: RequestId, request: &ModelRequest, now: Time) {
+        assert_eq!(request.max_output_tokens, Some(1));
+        let last = self.answered.clone().expect("nobody has answered yet");
+        let is_same = last.stretch == self.stretches
+            && last.model == request.model
+            && last.effort == request.effort
+            && last.lines == lines_of(request);
+        assert!(is_same, "the server doesn't know this one");
+        let is_late = !self.clock_was_set && self.is_after_break(now);
+        assert!(!is_late, "the server has forgotten it");
+        assert!(self.kept < 4, "the user doesn't come back that soon");
+        assert!(!self.has_failed && !self.is_refused, "it didn't work");
+        self.sent.insert(id, Sent { at: now, ..last });
     }
 
     pub fn has_moved(&self, folder: &Path) -> bool {
@@ -343,27 +396,29 @@ impl Checks {
         assert!(self.turn.is_some(), "a request without a turn");
         self.all_calls_have_ended();
         accepted_by_server(request);
-        self.sent.insert(id, (now, self.stretches));
+        let lines = lines_of(request);
+        let sent = Sent {
+            at: now,
+            stretch: self.stretches,
+            model: request.model.clone(),
+            effort: request.effort.clone(),
+            lines: lines.clone(),
+        };
+        self.sent.insert(id, sent);
         let is_expensive = self.is_after_break(now) && !self.clock_was_set;
         if is_summary(request) {
             let is_told = request.history.len() == 1;
             assert!(is_told || !is_expensive, "everything again for a summary");
             return;
         }
-        if let (Some((_, stretch)), Some(after_break)) = (self.answered, self.after_break)
-            && stretch == self.stretches
+        if let (Some(answered), Some(after_break)) = (&self.answered, self.after_break)
+            && answered.stretch == self.stretches
             && is_expensive
         {
             // The newest part is only an estimate.
             let most = after_break * 3 / 2;
             assert!(tokens <= most, "{tokens} tokens at the full price");
         }
-        let mut lines = vec![
-            request.system.to_string(),
-            serde_json::to_string(&*request.tools).unwrap(),
-        ];
-        let history = request.history.iter();
-        lines.extend(history.map(|message| serde_json::to_string(message).unwrap()));
         if let Some((stretch, before)) = &self.last_request
             && *stretch == self.stretches
         {
@@ -463,6 +518,17 @@ impl Checks {
             assert!(self.calls[id].started);
         }
     }
+}
+
+/// What the server compares, one line after the other.
+fn lines_of(request: &ModelRequest) -> Vec<String> {
+    let mut lines = vec![
+        request.system.to_string(),
+        serde_json::to_string(&*request.tools).unwrap(),
+    ];
+    let history = request.history.iter();
+    lines.extend(history.map(|message| serde_json::to_string(message).unwrap()));
+    lines
 }
 
 /// Real servers answer 400 to anything else.

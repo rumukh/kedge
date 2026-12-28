@@ -106,6 +106,30 @@ async fn requests_stay_the_same_in_every_version() {
         }
     }
 }
+
+/// Claude's server only finds a conversation in its cache if it gets the same once more. That's how
+/// Kedge keeps it there while the user is away.
+#[tokio::test]
+async fn asking_for_a_single_token_changes_nothing_else() {
+    let refusals = [(); 2].map(|()| Answer::new(400, "text/plain", "enough"));
+    let server = Server::start(refusals).await;
+    let provider = Provider::new(TestAccess::new(&server.url), blobs()).unwrap();
+    for max_output_tokens in [None, Some(1)] {
+        let request = ModelRequest {
+            max_output_tokens,
+            ..request(Api::Messages, conversation())
+        };
+        assert!(provider.reply(request).await.is_err());
+    }
+    let bodies = server.requests().into_iter();
+    let bodies: Vec<_> = bodies
+        .map(|request| String::from_utf8(request.body).unwrap())
+        .collect();
+    let expected = bodies[0].replacen("\"max_tokens\":64000", "\"max_tokens\":1", 1);
+    assert_ne!(bodies[0], expected);
+    assert_eq!(bodies[1], expected);
+}
+
 const SAVED: &str = "KEDGE_TEST_CONVERSATION";
 const SERVER: &str = "KEDGE_TEST_SERVER";
 

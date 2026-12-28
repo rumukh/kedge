@@ -14,7 +14,7 @@ use kedge_core::{
         TurnHead,
     },
     id::{ExecutionId, PromptId, SessionId},
-    message::{Cost, Part, Usage},
+    message::{Part, Usage},
     time::Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Branch, SessionInfo, StoreError,
+    Branch, SessionInfo, Spent, StoreError,
     disk::{Safety, begin, close_unfinished, create_unfinished, open_database, open_unfinished},
     row::{from_row, to_row},
 };
@@ -89,10 +89,21 @@ pub(crate) struct SessionFile {
     turn: Option<NewestTurn>,
 }
 
+#[derive(Clone, Copy)]
 struct NewestTurn {
     number: i64,
     started: Timestamp,
+    used: Used,
+}
+
+/// What a turn has used. As a `Usage`, it's only the turn itself, also for earlier versions.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Used {
+    #[serde(flatten)]
     usage: Usage,
+    /// What came after it only to [keep](Record::Refreshed) the conversation in the server's cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<Usage>,
 }
 
 /// What changes with almost every record.
@@ -149,7 +160,7 @@ impl SessionFile {
         unfinished: bool,
         has_moved: bool,
     ) -> Result<(), StoreError> {
-        let mut turn = self.turn.as_ref().map(|turn| NewestTurn { ..*turn });
+        let mut turn = self.turn;
         let tx = begin(&mut self.db)?;
         append(&tx, &mut turn, entries)?;
         set_now(&tx, info, unfinished)?;
@@ -407,7 +418,7 @@ fn append(
             *turn = Some(NewestTurn {
                 number: turn.as_ref().map_or(1, |turn| turn.number + 1),
                 started: *at,
-                usage: Usage::default(),
+                used: Used::default(),
             });
         }
         let row = to_row(record).map_err(|error| StoreError::Disk(error.to_string()))?;
@@ -422,6 +433,9 @@ fn append(
         note_blobs(db, record)?;
         if let (Some(turn), Some(_)) = (turn.as_mut(), number) {
             note_turn(db, turn, *at, seq, record)?;
+        }
+        if let (Some(turn), Record::Refreshed { usage, .. }) = (turn.as_mut(), record) {
+            note_kept(db, turn, usage.as_ref())?;
         }
     }
     Ok(())
@@ -454,6 +468,7 @@ fn belongs_to_turn(record: &Record) -> bool {
             | Record::PromptAccepted(_)
             | Record::PromptRemoved { .. }
             | Record::PromptsOrdered { .. }
+            | Record::Refreshed { .. }
     )
 }
 
@@ -506,12 +521,7 @@ fn note_turn(
             db.prepare_cached(
                 "INSERT INTO turns (number, id, first, last, usage) VALUES (?1, ?2, ?3, ?3, ?4)",
             )?
-            .execute(params![
-                turn.number,
-                id.to_string(),
-                seq,
-                json(&turn.usage)?
-            ])?;
+            .execute(params![turn.number, id.to_string(), seq, json(&turn.used)?])?;
             return Ok(());
         }
         Record::Replied { reply, .. } => reply.usage,
@@ -520,7 +530,7 @@ fn note_turn(
         _ => None,
     };
     if let Some(used) = used {
-        turn.usage += used;
+        turn.used.usage += used;
     }
     let ended = match record {
         Record::TurnEnded { end, .. } => Some(json(&StoredEnd {
@@ -538,7 +548,7 @@ fn note_turn(
     .execute(named_params! {
         ":last": seq,
         ":goes_on": goes_on,
-        ":usage": json(&turn.usage)?,
+        ":usage": json(&turn.used)?,
         ":ended": ended,
         ":number": turn.number,
     })?;
@@ -546,6 +556,19 @@ fn note_turn(
         db.prepare_cached("INSERT INTO calls (id, seq) VALUES (?1, ?2)")?
             .execute(params![ended.call.to_string(), seq])?;
     }
+    Ok(())
+}
+
+/// It isn't a part of the turn, which may have ended long ago. But it has to count somewhere.
+fn note_kept(
+    db: &Connection,
+    turn: &mut NewestTurn,
+    usage: Option<&Usage>,
+) -> Result<(), StoreError> {
+    let Some(usage) = usage else { return Ok(()) };
+    *turn.used.kept.get_or_insert_default() += *usage;
+    db.prepare_cached("UPDATE turns SET usage = ?1 WHERE number = ?2")?
+        .execute(params![json(&turn.used)?, turn.number])?;
     Ok(())
 }
 
@@ -560,7 +583,7 @@ fn newest_turn(db: &Connection) -> Result<Option<NewestTurn>, StoreError> {
             Ok(NewestTurn {
                 number: row.get(0)?,
                 started: timestamp(row, 1)?,
-                usage: from_json(row, 2)?,
+                used: from_json(row, 2)?,
             })
         })
         .optional()?;
@@ -614,17 +637,28 @@ pub(crate) fn read_info(db: &Connection) -> Result<Option<(SessionInfo, bool)>, 
     Ok(Some((info, now.unfinished)))
 }
 
-pub(crate) fn read_cost(db: &Connection) -> Result<Option<Cost>, StoreError> {
-    let cost = db
+pub(crate) fn read_cost(db: &Connection) -> Result<Option<Spent>, StoreError> {
+    let spent = db
         .prepare_cached(
-            "SELECT usage ->> '$.cost.unit' AS unit, sum(usage ->> '$.cost.nanos') FROM turns
-             WHERE unit IS NOT NULL GROUP BY unit ORDER BY max(number) DESC LIMIT 1",
+            "SELECT ifnull(usage ->> '$.cost.unit', usage ->> '$.kept.cost.unit') AS unit,
+                 total(usage ->> '$.cost.nanos'), total(usage ->> '$.kept.cost.nanos')
+             FROM turns WHERE unit IS NOT NULL
+             GROUP BY unit ORDER BY max(number) DESC LIMIT 1",
         )?
-        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row([], |row| {
+            let (unit, turns, kept): (String, f64, f64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            Ok((unit, turns as u64, kept as u64))
+        })
         .optional()?;
-    let cost = cost.map(|(unit, nanos): (String, i64)| json!({ "unit": unit, "nanos": nanos }));
     // Only a newer version knows other units.
-    Ok(cost.and_then(|cost| serde_json::from_value(cost).ok()))
+    Ok(spent.and_then(|(unit, turns, kept)| {
+        let cost =
+            |nanos: u64| serde_json::from_value(json!({ "unit": unit, "nanos": nanos })).ok();
+        Some(Spent {
+            all: cost(turns + kept)?,
+            kept: cost(kept).filter(|_| kept > 0),
+        })
+    }))
 }
 
 pub(crate) fn read_heads(

@@ -41,6 +41,9 @@ pub struct Settings {
     /// Whether the sessions of other programs are imported before anyone needs them. If not, they're
     /// still in the list, but Kedge only gets a copy of those that the user opens.
     pub import_in_background: bool,
+    /// Whether long conversations stay in the cache of Claude's server while the user is away. That
+    /// costs a little, but far less than going on after the server has forgotten them.
+    pub keep_cache: bool,
     /// Whether extensions start. If not, all of them are off until somebody switches them on. That
     /// helps if one of them is in the way.
     pub extensions: bool,
@@ -56,6 +59,7 @@ impl Default for Settings {
             network_public: false,
             network_announce: Vec::new(),
             import_in_background: true,
+            keep_cache: true,
             extensions: true,
         }
     }
@@ -278,6 +282,8 @@ mod models {
         price_step: Option<PriceStep>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cache_renews: bool,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -316,6 +322,7 @@ mod tests {
                 output: 1.5,
             }),
             cache_minutes: Some(60),
+            cache_renews: true,
         };
         let remembered = Remembered::open(folder.path()).unwrap();
         assert!(!remembered.is_trusted(&trusted));
@@ -352,6 +359,7 @@ mod tests {
             accepts_images: true,
             price_step,
             cache_minutes: Some(30),
+            cache_renews: false,
         };
         let step = PriceStep {
             tokens: 272_000,

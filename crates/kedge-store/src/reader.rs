@@ -3,12 +3,11 @@
 use kedge_core::{
     agent::{CallEnded, Entry, Turn, TurnHead},
     id::{ExecutionId, PromptId},
-    message::Cost,
 };
 use serde_json::Value;
 
 use crate::{
-    Branch, SessionInfo, Since, StoreError,
+    Branch, SessionInfo, Since, Spent, StoreError,
     file::{SessionFile, read_branches, read_call, read_cost, read_heads, read_info, read_turn},
     import::since,
 };
@@ -72,9 +71,8 @@ impl Reader {
         self.0.entries(first)
     }
 
-    /// What all turns together have cost. If they were paid in several units, it's the one of the
-    /// newest turn.
-    pub fn cost(&self) -> Result<Option<Cost>, StoreError> {
+    /// What the session has cost. If it was paid in several units, it's the one of the newest turn.
+    pub fn cost(&self) -> Result<Option<Spent>, StoreError> {
         read_cost(self.0.db())
     }
 

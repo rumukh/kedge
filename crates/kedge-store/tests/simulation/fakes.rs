@@ -113,6 +113,8 @@ impl Kinds {
             long_context: kind
                 .price_step
                 .and_then(|_| rng.pick(&[None, Some(false), Some(true), Some(true)])),
+            cache_minutes: self.are_known.then_some(60),
+            cache_renews: self.are_known && rng.percent(80),
             ..ModelChoice::unknown(&kind.name)
         }
     }
@@ -267,6 +269,28 @@ impl Model {
             return self.refuse(size);
         }
         self.reply(size, request)
+    }
+
+    /// What comes of a request that only keeps the conversation in the cache.
+    pub fn keep(&mut self, request: &ModelRequest) -> Result<Usage, ModelErrorKind> {
+        let input = self.tokens(request);
+        let found = Usage {
+            input,
+            cache_read: input,
+            output: 1,
+            ..Usage::default()
+        };
+        match self.rng.below(12) {
+            _ if self.calm => Ok(found),
+            0 => Err(ModelErrorKind::Connection),
+            1 => Err(ModelErrorKind::RateLimited),
+            2 => Ok(Usage {
+                cache_read: 0,
+                cache_write: input,
+                ..found
+            }),
+            _ => Ok(found),
+        }
     }
 
     fn refuse(&mut self, size: u64) -> Stream {

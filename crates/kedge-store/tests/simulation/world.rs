@@ -3,6 +3,7 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
+    time::Duration,
 };
 
 use kedge_core::{
@@ -155,6 +156,7 @@ impl<D: Disk> World<D> {
         let limits = Limits {
             context,
             after_break,
+            kept_from: rng.pick(&[500, 3_000]),
             retries: rng.pick(&[1, 3, 8]),
             parallel_calls: rng.pick(&[1, 2, 8]),
             ..Limits::default()
@@ -378,6 +380,7 @@ impl<D: Disk> World<D> {
         }
         let mut session = session;
         session.consults(self.rng.percent(50));
+        session.keeps_cache(self.rng.percent(80));
         self.host = Some(Host {
             session,
             held: true,
@@ -561,7 +564,11 @@ impl<D: Disk> World<D> {
         let Some(host) = &mut self.host else { return };
         let starts_something = matches!(
             action,
-            Action::Ask { .. } | Action::Check(_) | Action::Run(_) | Action::Consult { .. }
+            Action::Ask { .. }
+                | Action::Check(_)
+                | Action::Run(_)
+                | Action::Consult { .. }
+                | Action::Refresh { .. }
         );
         assert!(
             !host.held || !starts_something,
@@ -594,6 +601,19 @@ impl<D: Disk> World<D> {
                     self.schedule(time + after, Happening::Report { life, input });
                 }
             }
+            Action::Refresh { id, request, until } => {
+                self.checks.keeps(id, &request, now);
+                let left = until.since(self.wall_clock());
+                assert!(left >= Duration::from_secs(60), "only {left:?} left");
+                let result = self.model.keep(&request);
+                let longest = self.rng.pick(&[100, 10_000]);
+                let time = self.rng.below(longest);
+                let input = Input::Refreshed {
+                    request: id,
+                    result,
+                };
+                self.schedule(time, Happening::Report { life, input });
+            }
             // The rest of the stream still arrives now and then. Nobody may care.
             Action::Abort { id } => {
                 host.aborted.insert(id);
@@ -603,6 +623,7 @@ impl<D: Disk> World<D> {
                         input:
                             Input::Reply { request, .. }
                             | Input::ReplyFailed { request, .. }
+                            | Input::Refreshed { request, .. }
                             | Input::Advised { request, .. },
                         ..
                     } => *request != id || is_late,
@@ -871,6 +892,7 @@ fn brief(input: &Input) -> String {
 fn brief_action(action: &Action) -> String {
     match action {
         Action::Ask { request, .. } => format!("Ask({})", request.history.len()),
+        Action::Refresh { request, .. } => format!("Refresh({})", request.history.len()),
         Action::Abort { .. } => "Abort".into(),
         Action::Consult { moment, .. } => format!("Consult({:?})", moment.about),
         Action::Check(work) => format!("Check({})", work.tool),

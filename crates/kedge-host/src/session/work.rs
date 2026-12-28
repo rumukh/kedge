@@ -8,7 +8,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use futures_util::{FutureExt, StreamExt};
@@ -85,11 +85,58 @@ async fn relay(
             return Ok(());
         }
     }
-    Err(ModelError {
+    Err(broke_off())
+}
+
+fn broke_off() -> ModelError {
+    ModelError {
         kind: ModelErrorKind::Connection,
         message: "The reply of the model broke off.".into(),
         retry_after: None,
-    })
+    }
+}
+
+/// Sends a request only so that the server keeps the conversation in its cache for longer. Nobody
+/// waits for it, so a failure is only worth a line in the log. After `left`, it's too late.
+pub fn refresh(
+    host: &Host,
+    request: RequestId,
+    question: ModelRequest,
+    left: Duration,
+    reports: Inbox,
+) -> Asking {
+    let models = host.models.clone();
+    let task = host.work.spawn(async move {
+        let asked = async {
+            let mut reply = models.reply(question).await?;
+            while let Some(event) = reply.next().await {
+                if let ReplyEvent::Finished(reply) = event? {
+                    return Ok(reply.usage.unwrap_or_default());
+                }
+            }
+            Err(broke_off())
+        };
+        let asked = AssertUnwindSafe(asked).catch_unwind();
+        let result = match tokio::time::timeout(left, asked).await {
+            Ok(Ok(result)) => result.map_err(|error| error.kind),
+            Ok(Err(panic)) => {
+                tracing::error!("Kedge's model client crashed: {}", words(&*panic));
+                Err(ModelErrorKind::Protocol)
+            }
+            Err(_) => Err(ModelErrorKind::Connection),
+        };
+        match &result {
+            Ok(usage) => {
+                let (read, input) = (usage.cache_read, usage.input);
+                tracing::info!(%request, read, input, "kept a conversation in the cache");
+            }
+            Err(problem) => {
+                tracing::info!(%request, ?problem, "couldn't keep a conversation in the cache");
+            }
+        }
+        reports.send(Job::Report(Input::Refreshed { request, result }));
+    });
+    Asking(task.abort_handle())
 }
 
 /// Asks extensions whether they have something to say.

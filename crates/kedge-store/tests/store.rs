@@ -9,13 +9,14 @@ use kedge_core::{
     },
     id::{PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Part, StopReason, ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Part, StopReason, ToolCall, Usage,
+        UserMessage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
     tool::{CallCheck, ToolOutcome, ToolSpec},
 };
-use kedge_store::{NewSession, Session, Store, StoreError};
+use kedge_store::{NewSession, Session, Spent, Store, StoreError};
 use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -148,6 +149,112 @@ fn end(session: &mut Session, work: &Work, text: &str) -> Output {
     };
     let call = work.call;
     session.handle(NOW, Input::Ran { call, outcome }).unwrap()
+}
+
+/// Nobody has done anything, so nothing changes but what the session has cost.
+#[test]
+fn keeping_a_conversation_in_the_cache_only_costs_something() {
+    let credits = |nanos| Cost {
+        nanos,
+        unit: CostUnit::CopilotAiCredit,
+    };
+    let used = |nanos| Usage {
+        input: 60_000,
+        cache_read: 60_000,
+        output: 1,
+        cost: Some(credits(nanos)),
+        ..Usage::default()
+    };
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    let model = ModelChoice {
+        cache_minutes: Some(60),
+        cache_renews: true,
+        ..ModelChoice::unknown("m")
+    };
+    let new = NewSession {
+        model,
+        ..new_session(1)
+    };
+    let mut session = store.create(new, setup(), NOW).unwrap();
+    session.keeps_cache(true);
+    session.handle(NOW, Input::Release).unwrap();
+    let output = session.handle(NOW, prompt(1, "first")).unwrap();
+    let reply = |request, nanos| Input::Reply {
+        request,
+        event: ReplyEvent::Finished(Box::new(AssistantMessage {
+            model: "m".into(),
+            parts: say("Done."),
+            native: None,
+            stop: StopReason::EndTurn,
+            usage: Some(used(nanos)),
+        })),
+    };
+    let (request, _) = the_request(&output);
+    session.handle(NOW, reply(request, 500)).unwrap();
+    let look = || {
+        let reader = store.read(session_id(1)).unwrap();
+        let turn = |number| reader.turn(prompt_id(number)).unwrap();
+        (reader.heads(None, 9).unwrap(), turn(1), turn(2))
+    };
+    let spent = |all, kept| Spent {
+        all: credits(all),
+        kept: (kept > 0).then(|| credits(kept)),
+    };
+    let cost = || store.read(session_id(1)).unwrap().cost().unwrap();
+    assert_eq!(cost(), Some(spent(500, 0)));
+
+    let mut now = NOW;
+    let mut keep = |session: &mut Session, nanos| {
+        now = now + Duration::from_secs(57 * 60);
+        let output = session.handle(now, Input::Wake).unwrap();
+        let [Action::Refresh { id: request, .. }] = output.actions[..] else {
+            panic!("{:?}", output.actions);
+        };
+        let result = Ok(used(nanos));
+        let kept = Input::Refreshed { request, result };
+        assert_eq!(session.handle(now, kept).unwrap().events, []);
+        now
+    };
+    let before = (session.info().clone(), look());
+    keep(&mut session, 20);
+    let now = keep(&mut session, 30);
+    assert_eq!((session.info().clone(), look()), before);
+    assert_eq!(cost(), Some(spent(550, 50)));
+
+    // A turn that has failed goes on after that, and after a restart.
+    let output = session.handle(now, prompt(2, "second")).unwrap();
+    let (request, _) = the_request(&output);
+    let error = ModelError {
+        kind: ModelErrorKind::SignInNeeded,
+        message: "Sign in first.".into(),
+        retry_after: None,
+    };
+    let failed = Input::ReplyFailed { request, error };
+    session.handle(now, failed).unwrap();
+    let keep = |session: &mut Session, nanos| {
+        let now = now + Duration::from_secs(57 * 60);
+        let output = session.handle(now, Input::Wake).unwrap();
+        let Action::Refresh { id: request, .. } = output.actions[0] else {
+            panic!("{:?}", output.actions);
+        };
+        let result = Ok(used(nanos));
+        session
+            .handle(now, Input::Refreshed { request, result })
+            .unwrap();
+    };
+    keep(&mut session, 7);
+    drop(session);
+    let (mut session, _) = reopen(&store, 1);
+    session.handle(now, Input::Release).unwrap();
+    let turn = prompt_id(2);
+    let output = session.handle(now, Input::Resume { turn }).unwrap();
+    let (request, _) = the_request(&output);
+    session.handle(now, reply(request, 1_000)).unwrap();
+    assert_eq!(cost(), Some(spent(1_557, 57)));
+    let (heads, ..) = look();
+    let own: Vec<_> = heads.iter().map(|head| head.usage.cost).collect();
+    assert_eq!(own, [Some(credits(500)), Some(credits(1_000))]);
 }
 
 #[test]

@@ -95,6 +95,7 @@ impl Access for TestAccess {
                     accepts_images: true,
                     price_step: None,
                     cache_minutes: None,
+                    cache_renews: false,
                 },
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
                 adaptive_thinking: true,

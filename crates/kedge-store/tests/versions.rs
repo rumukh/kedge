@@ -171,6 +171,22 @@ impl Player {
         self.stream(request, [ReplyEvent::Finished(Box::new(reply))]);
     }
 
+    fn keep(&mut self) {
+        let mut asks = self.actions.iter().filter_map(|action| match action {
+            Action::Refresh { id, .. } => Some(*id),
+            _ => None,
+        });
+        let request = asks.next_back().expect("nobody keeps it in the cache");
+        self.actions.clear();
+        let result = Ok(Usage {
+            input: 1_000,
+            cache_read: 1_000,
+            output: 1,
+            ..Usage::default()
+        });
+        self.send(Input::Refreshed { request, result });
+    }
+
     fn fail(&mut self, kind: ModelErrorKind) {
         let (request, _) = self.ask();
         let error = ModelError {
@@ -241,10 +257,18 @@ fn write_everything(folder: &Path) -> Vec<String> {
             max_input_tokens: 1_000_000,
             price_step: Some(100_000),
             long_context: Some(true),
+            cache_minutes: Some(60),
+            cache_renews: true,
             ..ModelChoice::unknown("claude-haiku-5.5")
         },
     };
-    let mut session = store.create(new, setup(), now).unwrap();
+    let limits = Limits {
+        kept_from: 1_000,
+        ..Limits::default()
+    };
+    let short = Setup { limits, ..setup() };
+    let mut session = store.create(new, short, now).unwrap();
+    session.keeps_cache(true);
     session.set_extra("read", Some(json!(false))).unwrap();
     let mut player = Player {
         session,
@@ -268,6 +292,10 @@ fn write_everything(folder: &Path) -> Vec<String> {
     let read = player.check(true, None);
     player.ran(read, "long ".repeat(2_000));
     let call = player.check(false, Some("It deletes files."));
+    // The user takes so long to decide that the server would forget the conversation.
+    player.now.0 += 57 * 60_000;
+    player.send(Input::Wake);
+    player.keep();
     let decision = Decision::Approve;
     player.send(Input::Decide { call, decision });
     player.ran(call, "gone".into());
