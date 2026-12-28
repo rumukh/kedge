@@ -179,6 +179,8 @@ impl copilot::SignIn for Person<'_> {
 mod tests {
     use std::{fs, time::Duration};
 
+    use kedge_link::place::{DATA, PROGRAMS};
+
     use super::*;
 
     /// Otherwise an extension that may read the home folder could read what's new in a database.
@@ -198,6 +200,17 @@ mod tests {
         assert!(open.is_empty(), "{open:?}");
         for database in ["extensions.db-wal", "index.db-wal"] {
             assert!(files.contains(&folder.path().join(database)), "{database}");
+        }
+    }
+
+    /// Otherwise something would stay behind when Kedge is removed.
+    #[test]
+    fn everything_in_the_folder_has_a_name_that_is_known() {
+        for file in own_files(Path::new("kedge")) {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            let name = name.split('.').next().unwrap();
+            let is_known = PROGRAMS.contains(&name) || DATA.contains(&name);
+            assert!(is_known, "{name}");
         }
     }
 }

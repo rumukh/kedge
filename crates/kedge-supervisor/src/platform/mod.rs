@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
     time::Duration,
 };
@@ -34,6 +34,31 @@ pub fn identify(number: u32) -> io::Result<Process> {
 /// Whether this process is still there.
 pub fn lives(process: &Process) -> bool {
     system::lives(process)
+}
+
+/// A program that's running.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub process: Process,
+    /// The number of the process that has started it. That one may be gone.
+    pub parent: u32,
+    pub path: PathBuf,
+}
+
+/// The programs of this user that come from this folder. Blocks.
+pub fn programs_in(folder: &Path) -> io::Result<Vec<Program>> {
+    system::programs_in(folder)
+}
+
+/// Asks a program to end. A window closes as if the user had done it.
+pub fn ask_to_end(process: &Process) {
+    system::ask_to_end(process);
+}
+
+/// Whether this process has a window that the user can see. Everywhere but on Windows, that's the
+/// same as whether it's still there.
+pub fn has_window(process: &Process) -> bool {
+    system::has_window(process)
 }
 
 /// Ends it at once, wherever it is. Does nothing if it's gone already.
@@ -133,6 +158,19 @@ mod tests {
         child.wait().unwrap();
         assert!(wait(&process, Duration::from_secs(5)));
         kill(&process);
+    }
+
+    #[test]
+    fn programs_are_found_by_their_folder() {
+        let own = std::env::current_exe().unwrap();
+        let own = kedge_link::place::without_prefix(own.canonicalize().unwrap());
+        let found = programs_in(own.parent().unwrap()).unwrap();
+        let it = found.iter().find(|it| it.process == this().unwrap());
+        let it = it.unwrap();
+        assert_eq!(it.path, own);
+        assert!(it.parent != 0 && it.parent != it.process.number);
+        assert_eq!(programs_in(&own.join("other")).unwrap().len(), 0);
+        assert_eq!(has_window(&it.process), cfg!(unix));
     }
 
     #[test]

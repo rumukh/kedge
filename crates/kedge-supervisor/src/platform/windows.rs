@@ -7,35 +7,50 @@ use std::{
     io,
     mem::zeroed,
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command},
     ptr::{null, null_mut},
 };
 
 use uuid::Uuid;
-use windows_sys::Win32::{
-    Foundation::{FILETIME, WAIT_TIMEOUT},
-    Storage::FileSystem::GetDiskFreeSpaceExW,
-    System::{
-        Console::SetConsoleCtrlHandler,
-        Diagnostics::Debug::{
-            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+use windows_sys::{
+    Win32::{
+        Foundation::{FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT},
+        Storage::FileSystem::GetDiskFreeSpaceExW,
+        System::{
+            Console::SetConsoleCtrlHandler,
+            Diagnostics::{
+                Debug::{
+                    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
+                    SetErrorMode,
+                },
+                ToolHelp::{
+                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                    TH32CS_SNAPPROCESS,
+                },
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject,
+            },
+            Threading::{
+                GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+                TerminateProcess, WaitForSingleObject,
+            },
         },
-        JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, SetInformationJobObject,
-        },
-        Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
         },
     },
+    core::BOOL,
 };
 
+use super::Program;
 use crate::state::Process;
 
 pub fn identify(number: u32) -> io::Result<Process> {
@@ -53,6 +68,94 @@ pub fn kill(process: &Process) {
         // SAFETY: The handle is valid. If this fails, the process is ending already.
         unsafe { TerminateProcess(handle.as_raw_handle(), 1) };
     }
+}
+
+pub fn programs_in(folder: &Path) -> io::Result<Vec<Program>> {
+    // Upper and lower case are the same.
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let folder = PathBuf::from(lower(folder));
+    // SAFETY: No pointers are involved. A failure returns an invalid handle.
+    let all = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if all == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The call succeeded, so this is a valid handle that nobody else owns.
+    let all = unsafe { OwnedHandle::from_raw_handle(all) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..PROCESSENTRY32W::default()
+    };
+    let mut programs = Vec::new();
+    // SAFETY: A valid handle, and an entry that knows its own size. The same goes for the next ones.
+    let mut has_more = unsafe { Process32FirstW(all.as_raw_handle(), &mut entry) } != 0;
+    while has_more {
+        // Those of other users can't be opened.
+        if let Ok(handle) = open(entry.th32ProcessID)
+            && let (Ok(path), Ok(started)) = (path_of(&handle), started(&handle))
+            && Path::new(&lower(&path)).starts_with(&folder)
+        {
+            programs.push(Program {
+                process: Process {
+                    number: entry.th32ProcessID,
+                    started,
+                },
+                parent: entry.th32ParentProcessID,
+                path,
+            });
+        }
+        // SAFETY: See above.
+        has_more = unsafe { Process32NextW(all.as_raw_handle(), &mut entry) } != 0;
+    }
+    Ok(programs)
+}
+
+fn path_of(process: &OwnedHandle) -> io::Result<PathBuf> {
+    let mut path = vec![0_u16; 32 * 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: A valid handle, and a place to write to with its length.
+    check(unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+    })?;
+    Ok(OsString::from_wide(&path[..length as usize]).into())
+}
+
+/// The windows of a process that the user can see.
+fn windows_of(process: &Process) -> Vec<HWND> {
+    struct Search {
+        process: u32,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: `EnumWindows` hands on what it was given below, and only until it returns.
+        let search = unsafe { &mut *(search as *mut Search) };
+        let mut process = 0;
+        // SAFETY: The place to write to is valid. If the window is gone, both say nothing.
+        unsafe {
+            GetWindowThreadProcessId(window, &mut process);
+            if process == search.process && IsWindowVisible(window) != 0 {
+                search.found.push(window);
+            }
+        }
+        1
+    }
+    let mut search = Search {
+        process: process.number,
+        found: Vec::new(),
+    };
+    // SAFETY: The function has the right signature, and the search lives until this returns.
+    unsafe { EnumWindows(Some(look), (&raw mut search) as LPARAM) };
+    search.found
+}
+
+pub fn ask_to_end(process: &Process) {
+    for window in windows_of(process) {
+        // SAFETY: No pointers are involved. If the window is gone, nothing happens.
+        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+    }
+}
+
+pub fn has_window(process: &Process) -> bool {
+    lives(process) && !windows_of(process).is_empty()
 }
 
 fn find(process: &Process) -> Option<OwnedHandle> {

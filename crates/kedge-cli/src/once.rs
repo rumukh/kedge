@@ -315,6 +315,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::Service { .. }
         | Command::Handover(_)
         | Command::Install(_)
+        | Command::Uninstall(_)
         | Command::Update(_)
         | Command::Versions { .. }
         | Command::StopHost => {}
@@ -814,7 +815,7 @@ fn read_line() -> io::Result<Written> {
 }
 
 /// Asks something else than whether a call is fine. Without an answer, it's a no.
-async fn confirm(question: &str) -> Result<bool> {
+pub async fn confirm(question: &str) -> Result<bool> {
     loop {
         let _ = write!(anstream::stderr(), "{question} ");
         let asked = Instant::now();

@@ -16,6 +16,7 @@ mod service;
 mod takeover;
 mod talk;
 mod transcript;
+mod uninstall;
 mod update;
 mod versions;
 mod work;
@@ -89,6 +90,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
         Some(Command::Handover(wish)) => return change(handover::run(wish, json)).await,
         Some(Command::Install(wish)) => return change(install::run(wish, json)).await,
         Some(Command::Update(wish)) => return change(update::run(wish, json)).await,
+        Some(Command::Uninstall(wish)) => return uninstall::run(wish).await.map(|()| once::DONE),
         _ => {}
     }
     match or_ctrl_c(start(arguments)).await? {

@@ -18,6 +18,40 @@ pub const SETTINGS: &str = "settings.json";
 /// Locked by whoever starts the hosts here.
 const SERVICE: &str = "service.lock";
 
+/// What the programs have put into the folder. If all of it is gone, the next installation brings
+/// it back. A name also stands for what's written next to it, such as `index.db-wal` for `index`.
+pub const PROGRAMS: [&str; 7] = [
+    "bin",
+    "copilot/runtime",
+    "lock",
+    "logs",
+    "room",
+    "service",
+    "versions",
+];
+
+/// What belongs to the user, in the same way: everything they've done, wanted and allowed.
+pub const DATA: [&str; 18] = [
+    "blobs",
+    "branches",
+    "cli-history",
+    "copilot",
+    "desktop",
+    "device-key",
+    "devices",
+    "extension-secrets",
+    "extension-states",
+    "extensions",
+    "host",
+    "import",
+    "index",
+    "remote-hosts",
+    "scratch",
+    "sessions",
+    "settings",
+    "websocket-key",
+];
+
 /// The folder decides the name of the pipe. So hosts with different folders, such as the ones that
 /// tests start, never meet.
 #[derive(Clone, Debug, PartialEq, Eq)]

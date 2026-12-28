@@ -13,7 +13,10 @@ use std::{
 
 use kedge_package::release::{self, Release};
 use kedge_supervisor::{state::Version, version::program};
-use kedge_tests::Flavour;
+use kedge_tests::{
+    Flavour,
+    script::{call, prompt, say},
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -125,6 +128,69 @@ async fn a_release_is_installed_from_its_folder() {
     works(&install(&rig, &last, &["--anyway"]));
     client.settles("0.11.0").await;
     assert!(rig.state().before.contains(&Version::named("own")));
+}
+
+/// Whoever doesn't want Kedge any more gets rid of it, whatever it's doing. What they've done with
+/// it only goes if they say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn kedge_can_be_removed_while_it_works() {
+    for with_data in [false, true] {
+        let rig = Rig::without_versions();
+        let release = unpacked(&rig, "0.1.0");
+        works(&install(&rig, &release, &[]));
+        let mut client = rig.client().await;
+        let talk = client.new_session(&rig).await;
+        client.ask(&talk, "Is anybody there?").await;
+        rig.hold("long");
+        let steps = [call("run", json!({ "id": "long" })), say("Done.")];
+        client
+            .prompt(&talk, "p", &prompt("Work", &steps))
+            .await
+            .unwrap();
+        rig.command("long").await;
+        // Somebody else follows that. This one would start the next host.
+        let bin = rig.place.folder.join("bin");
+        let mut wait = rig.command_for(program::path(&bin, program::CLI));
+        let mut wait = wait.args(["wait", talk.session.as_str()]).spawn().unwrap();
+        fs::write(rig.place.folder.join("notes.txt"), "Not from Kedge").unwrap();
+
+        // Without an answer, nothing happens.
+        assert!(fails(&kedge(&rig, &["uninstall"])).contains("Nothing has changed"));
+        assert!(rig.is_running());
+        let arguments: &[&str] = match with_data {
+            true => &["uninstall", "--yes", "--with-data"],
+            false => &["uninstall", "--yes"],
+        };
+        works(&kedge(&rig, arguments));
+        assert!(!wait.wait().unwrap().success());
+        assert!(!rig.is_running());
+        let left = fs::read_dir(&rig.place.folder).unwrap();
+        let left = left.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut left: Vec<_> = left.collect();
+        left.sort();
+        // The test's own ones.
+        left.retain(|name| {
+            !["hosts.txt", "ledger.txt", "long.hold", "requests.jsonl"].contains(&&**name)
+        });
+        // On Windows, the programs that do this can't delete themselves.
+        left.retain(|name| !cfg!(windows) || !["bin", "versions"].contains(&&**name));
+        if with_data {
+            assert_eq!(left, ["notes.txt"]);
+            continue;
+        }
+        let is_there = |name: &str| left.iter().any(|it| it == name);
+        assert!(
+            ["sessions", "device-key", "notes.txt"]
+                .iter()
+                .all(|it| is_there(it))
+        );
+        assert!(!is_there("logs") && !is_there("lock"), "{left:?}");
+        // It's back as it was.
+        works(&install(&rig, &release, &[]));
+        let mut client = rig.client().await;
+        client.open(&talk, None).await;
+        assert!(client.chat(&talk).turns.iter().any(is_complete));
+    }
 }
 
 /// Where the latest release is, for a test.

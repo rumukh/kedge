@@ -122,6 +122,18 @@ async fn remove(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// If there's a service for this folder, it goes. That's a part of removing everything.
+pub async fn remove_from(place: &Place) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let unit = fs::read_to_string(unit_file()?).unwrap_or_default();
+    match unit.contains(&*place.folder.to_string_lossy()) {
+        true => remove(false).await,
+        false => Ok(()),
+    }
+}
+
 async fn status(json: bool) -> Result<()> {
     let file = unit_file()?;
     let (installed, runs) = match file.exists() {

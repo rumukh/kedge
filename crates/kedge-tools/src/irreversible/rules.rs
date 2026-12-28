@@ -390,13 +390,22 @@ const GROUPS: &[Group] = &[
         is_remote: false,
         is_guess: false,
         rules: &[
-            ("kedge", "stop-host | service remove | handover --now"),
+            (
+                "kedge",
+                "stop-host | service remove | handover --now | update --now | install --now",
+            ),
             (
                 "kedge",
                 "versions interrupt | version interrupt | versions back --now | version back --now \
                  | versions undo --now | version undo --now",
             ),
         ],
+    },
+    Group {
+        does: "ends all agents and removes Kedge from this computer",
+        is_remote: false,
+        is_guess: false,
+        rules: &[("kedge", "uninstall")],
     },
     Group {
         does: "decides for you how a new version of Kedge goes on",

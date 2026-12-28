@@ -65,6 +65,7 @@ impl Arguments {
                 Command::Service { .. }
                     | Command::Handover(_)
                     | Command::Install(_)
+                    | Command::Uninstall(_)
                     | Command::Update(_)
             )
         );
@@ -343,6 +344,11 @@ pub enum Command {
     /// That's for a folder that you've unpacked yourself. The installer for Windows and `kedge update`
     /// do it for you.
     Install(Install),
+    /// Remove Kedge from this computer. Your sessions and settings stay, unless you want them to go.
+    ///
+    /// If you've used the installer for Windows, take the list of apps in the settings of Windows
+    /// instead.
+    Uninstall(Uninstall),
     /// List the versions of Kedge on this computer, or go back to an earlier one.
     #[command(visible_alias = "version")]
     Versions {
@@ -404,6 +410,16 @@ pub struct Install {
     /// Return as soon as the change is on its way.
     #[arg(long)]
     pub no_wait: bool,
+}
+
+#[derive(Clone, Copy, Debug, clap::Args)]
+pub struct Uninstall {
+    /// Also delete all sessions, settings and drafts, and sign out. Nobody can bring them back.
+    #[arg(long)]
+    pub with_data: bool,
+    /// Don't ask first.
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 #[derive(Clone, Debug, Subcommand)]

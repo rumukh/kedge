@@ -17,6 +17,7 @@ use std::{
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use uuid::Uuid;
 
+use super::Program;
 use crate::state::Process;
 
 /// How long processes may take to end that can't do anything against it.
@@ -39,6 +40,64 @@ pub fn kill(process: &Process) {
     if let Some(id) = id(process).filter(|_| lives(process)) {
         let _ = kill_process(id, Signal::KILL);
     }
+}
+
+pub fn programs_in(folder: &Path) -> io::Result<Vec<Program>> {
+    let mut programs = all()?;
+    programs.retain(|(_, _, path)| path.starts_with(folder));
+    let programs = programs.into_iter().filter_map(|(number, parent, path)| {
+        let process = identify(number).ok()?;
+        Some(Program {
+            process,
+            parent,
+            path,
+        })
+    });
+    Ok(programs.collect())
+}
+
+/// The number of each process, that of its parent, and its program, as far as this user may know it.
+#[cfg(target_os = "linux")]
+fn all() -> io::Result<Vec<(u32, u32, PathBuf)>> {
+    let entries = fs::read_dir("/proc")?.flatten();
+    let all = entries.filter_map(|entry| {
+        let number = entry.file_name().to_str()?.parse().ok()?;
+        let path = fs::read_link(entry.path().join("exe")).ok()?;
+        // That's what it says once somebody has deleted the file.
+        let path = path.to_str()?.trim_end_matches(" (deleted)").into();
+        let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+        let parent = stat.rsplit_once(") ")?.1.split(' ').nth(1)?.parse().ok()?;
+        Some((number, parent, path))
+    });
+    Ok(all.collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn all() -> io::Result<Vec<(u32, u32, PathBuf)>> {
+    let mut ps = Command::new("/bin/ps");
+    ps.args(["-axo", "pid=,ppid=,comm="]).env("LC_ALL", "C");
+    let output = ps.output()?.stdout;
+    let output = String::from_utf8_lossy(&output);
+    let all = output.lines().filter_map(|line| {
+        let (number, line) = line.trim_start().split_once(' ')?;
+        let (parent, path) = line.trim_start().split_once(' ')?;
+        Some((
+            number.parse().ok()?,
+            parent.parse().ok()?,
+            path.trim().into(),
+        ))
+    });
+    Ok(all.collect())
+}
+
+pub fn ask_to_end(process: &Process) {
+    if let Some(id) = id(process).filter(|_| lives(process)) {
+        let _ = kill_process(id, Signal::TERM);
+    }
+}
+
+pub fn has_window(process: &Process) -> bool {
+    lives(process)
 }
 
 fn id(process: &Process) -> Option<Pid> {

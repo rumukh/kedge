@@ -1326,6 +1326,8 @@ fn deciding_for_the_user() {
         kedge stop-host                                         ## stops what all agents are doing
         kedge service remove                                    ## stops what all agents are doing
         kedge handover --now --note "a clock"                   ## stops what all agents are doing
+        kedge update --anyway --now                             ## stops what all agents are doing
+        kedge uninstall --with-data --yes                       ## removes Kedge from this computer
         kedge versions interrupt                                ## `kedge versions interrupt` stops
         kedge versions back 0.1.0 --now                         ## stops what all agents are doing
         kedge version cancel                                    ## `kedge version cancel` decides for you
@@ -1364,6 +1366,7 @@ fn deciding_for_the_user() {
         kedge extension back news; kedge extension off news; kedge extension panel news.main
         kedge handover; kedge handover ~/code/kedge --note "Fix the clock, now"; kedge handover --help
         kedge versions; kedge versions back; kedge version undo 0.1.0; kedge --json versions
+        kedge update; kedge update --check --json; ./kedge install
     "#;
     for language in [Language::Bash, Language::PowerShell] {
         must_ask(language, commands);
