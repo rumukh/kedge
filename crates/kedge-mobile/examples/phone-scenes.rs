@@ -107,7 +107,7 @@ fn draw(scene: &Scene) -> [Show; 2] {
     [
         Show::Talk {
             session: session.clone(),
-            talk,
+            talk: talk.into(),
         },
         Show::Rows {
             session,

@@ -1,42 +1,47 @@
 package placeholder.phone.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -57,13 +62,22 @@ import placeholder.phone.SessionKey
 /** Where the user is in a conversation is told this often at most, in milliseconds. */
 private const val PAUSE = 100L
 
+/** [folder] is only there for a new session. [chooseFolder] leads to where the user can change it. */
 @Composable
-fun ConversationScreen(phone: Phone, session: SessionKey, back: () -> Unit) {
+fun ConversationScreen(
+    phone: Phone,
+    session: SessionKey,
+    folder: String?,
+    back: () -> Unit,
+    chooseFolder: () -> Unit,
+) {
     val conversation = phone.conversation(session)
     DisposableEffect(session) {
-        phone.open(session)
+        phone.open(session, folder)
         onDispose { phone.close(session) }
     }
+    var choosesModel by rememberSaveable { mutableStateOf(false) }
+    val chooseModel = { choosesModel = true }
     val about = conversation.about ?: About()
     Column(Modifier.fillMaxSize().background(look.background).navigationBarsPadding().imePadding()) {
         Bar(about.title, listOfNotNull(about.project, about.place).joinToString(" · "), back)
@@ -71,12 +85,45 @@ fun ConversationScreen(phone: Phone, session: SessionKey, back: () -> Unit) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
                 conversation.rows.isNotEmpty() -> Rows(conversation, about)
+                about.isNew -> NewSession(conversation, about, chooseModel, chooseFolder)
                 trouble != null -> Hint(trouble)
                 about.isComing -> Hint("Loading…")
                 conversation.about != null -> Hint("Nothing has been said here yet.")
             }
         }
-        if (conversation.about != null && !about.isGone) Composer(conversation, about)
+        if (conversation.about != null && !about.isGone) {
+            Composer(conversation, about, chooseModel, chooseFolder)
+        }
+    }
+    if (choosesModel) {
+        val models = phone.models[session.host].orEmpty()
+        ModelSheet(models, about, conversation::use) { choosesModel = false }
+    }
+}
+
+/** What the user can decide before the first prompt. */
+@Composable
+private fun NewSession(
+    conversation: Conversation,
+    about: About,
+    chooseModel: () -> Unit,
+    chooseFolder: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Arrangement.spacedBy(14.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Picture(Icon.Folder, null, size = 24.dp)
+            Column(Modifier.weight(1f)) {
+                Text(about.project.orEmpty(), style = look.line.copy(fontWeight = FontWeight.SemiBold))
+                val where = listOfNotNull(about.folder, about.place).joinToString(" · ")
+                Text(where, style = look.small)
+            }
+            // The first prompt is already on its way to this one.
+            if (about.waiting.isEmpty()) TextButton(chooseFolder) { Text("Change") }
+        }
+        about.notes.forEach { NoteView(it, conversation, chooseModel, chooseFolder) }
     }
 }
 

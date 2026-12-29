@@ -24,6 +24,15 @@ class Phone(private val send: (Order) -> Unit) {
     var sessions: Sessions? by mutableStateOf(null)
         private set
 
+    /** What each device has, by the ID of the device. */
+    val models = mutableStateMapOf<String, List<Model>>()
+
+    /** The folders to choose from, and the device that they're on. */
+    var folders: Show.Folders? by mutableStateOf(null)
+
+    /** A new session that's just been made. Whoever goes there takes it away. */
+    var begun: Show.Begun? by mutableStateOf(null)
+
     var pairing: Pairing? by mutableStateOf(null)
 
     /** Why the app can't do anything at all. */
@@ -42,14 +51,14 @@ class Phone(private val send: (Order) -> Unit) {
     fun conversation(session: SessionKey): Conversation =
         conversations.getOrPut(session) { Conversation(session, send) }
 
-    /** The user looks at it now. */
-    fun open(session: SessionKey): Conversation {
+    /** The user looks at it now. If it's new and still empty, only its [folder] says what it is. */
+    fun open(session: SessionKey, folder: String? = null): Conversation {
         val conversation = conversations.remove(session) ?: Conversation(session, send)
         conversations[session] = conversation
         val others = conversations.values.filter { it != conversation && !it.isOpen }
         others.dropLast(KEPT).forEach { conversations.remove(it.key) }
         conversation.isOpen = true
-        send(Order.Open(session))
+        send(Order.Open(session, folder))
         return conversation
     }
 
@@ -69,6 +78,9 @@ class Phone(private val send: (Order) -> Unit) {
             is Show.Hosts -> hosts = show.hosts
             is Show.Pairing -> pairing = show.state
             is Show.List -> sessions = show.list
+            is Show.Models -> models[show.host] = show.models
+            is Show.Folders -> folders = show
+            is Show.Begun -> begun = show
             is Show.Talk -> conversation(show.session).about = show.talk
             is Show.Rows -> conversation(show.session).take(show)
             is Show.Ready -> conversation(show.session).ready[show.question] = show.ready
@@ -194,6 +206,14 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
     fun tryAgain(row: Int) = send(Order.TryAgain(key, row))
 
     fun resume(turn: String) = send(Order.Resume(key, turn))
+
+    fun trust(isTrusted: Boolean) = send(Order.Trust(key, isTrusted))
+
+    fun use(choice: Choice) = send(Order.UseModel(key, choice))
+
+    fun hide(note: Note) = send(Order.HideNote(key, note.text))
+
+    fun loadAgain() = send(Order.Again(key))
 
     fun stop() = send(Order.Stop(key))
 

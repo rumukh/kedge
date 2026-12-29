@@ -12,8 +12,9 @@ use kedge_desktop::{
 };
 use kedge_mobile::{
     message::{
-        Alerts, Change, Connection, Host, List, Note, Notice, NoticeKind, Order, Pairing, Place,
-        Ready, Section, Seen, Session, Show, State, Talk, Waiting,
+        Alerts, Change, Choice, Connection, Context, Folder, Folders, Host, List, Model, Note,
+        Notice, NoticeKind, Order, Pairing, Place, Ready, Section, Seen, Session, Show, State,
+        Talk, Waiting, Way,
     },
     rows::{
         Column, Content, DiffLine, Doing, End, Forward, Known, Link, Nested, Row, Sign, Status,
@@ -31,6 +32,22 @@ fn host() -> HostId {
 
 fn session() -> SessionKey {
     SessionKey::new(&host(), "ahp-session:/example")
+}
+
+fn choice() -> Choice {
+    Choice {
+        model: "example-large".into(),
+        level: some("high"),
+        context: some("long"),
+    }
+}
+
+fn folder(name: &str) -> Folder {
+    Folder {
+        path: format!("/srv/{name}/"),
+        name: name.into(),
+        shown: format!("/srv/{name}"),
+    }
 }
 
 fn some(text: &str) -> Option<String> {
@@ -61,8 +78,31 @@ fn orders() -> Vec<Order> {
             search: "two words".into(),
             most: 50,
         },
+        Order::LookInto {
+            host: host(),
+            folder: None,
+        },
+        Order::LookInto {
+            host: host(),
+            folder: some("/srv/"),
+        },
+        Order::WorkIn {
+            host: host(),
+            folder: "/srv/site".into(),
+            session: None,
+        },
+        Order::WorkIn {
+            host: host(),
+            folder: "/srv/site".into(),
+            session: Some(session.clone()),
+        },
         Order::Open {
             session: session.clone(),
+            folder: None,
+        },
+        Order::Open {
+            session: session.clone(),
+            folder: some("/srv/site"),
         },
         Order::Close {
             session: session.clone(),
@@ -116,6 +156,29 @@ fn orders() -> Vec<Order> {
             session: session.clone(),
             turn: "turn-1".into(),
         },
+        Order::Trust {
+            session: session.clone(),
+            is_trusted: true,
+        },
+        Order::UseModel {
+            session: session.clone(),
+            choice: choice(),
+        },
+        Order::UseModel {
+            session: session.clone(),
+            choice: Choice {
+                level: None,
+                context: None,
+                ..choice()
+            },
+        },
+        Order::HideNote {
+            session: session.clone(),
+            text: "An image is missing.".into(),
+        },
+        Order::Again {
+            session: session.clone(),
+        },
         Order::Write {
             session: session.clone(),
             text: "Half a thou".into(),
@@ -163,6 +226,12 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Listen { .. } => 19,
         Order::Check => 20,
         Order::PutAway { .. } => 21,
+        Order::LookInto { .. } => 22,
+        Order::WorkIn { .. } => 23,
+        Order::Trust { .. } => 24,
+        Order::UseModel { .. } => 25,
+        Order::HideNote { .. } => 26,
+        Order::Again { .. } => 27,
     }
 }
 
@@ -188,6 +257,8 @@ fn shows() -> Vec<Show> {
         alerts,
     });
     let states = [
+        (Section::Unsent, State::Draft),
+        (Section::Unsent, State::Waits),
         (Section::NeedsYou, State::Asks),
         (Section::Working, State::Works),
         (Section::NeedsYou, State::Failed),
@@ -208,13 +279,29 @@ fn shows() -> Vec<Show> {
         started: 1_798_400_000_000,
         damage: (state == State::Damaged).then(|| "The file is damaged.".into()),
     });
+    let ways = [
+        Way::None,
+        Way::Trust,
+        Way::Model,
+        Way::Folder,
+        Way::Again,
+        Way::Hide,
+    ];
+    let note = |way: Way| Note {
+        text: "The folder isn't trusted.".into(),
+        is_obstacle: way == Way::Trust,
+        way,
+    };
     let talk = Talk {
         title: "Fix the build".into(),
         project: some("example"),
         place: "Server".into(),
         folder: some("/home/example/code"),
         is_trusted: Some(true),
+        is_new: true,
         model: some("Example Large, high"),
+        choice: Some(choice()),
+        price: some("Another level costs about 2 credits."),
         turn: some("turn-1"),
         is_asking: true,
         is_stopping: false,
@@ -223,10 +310,7 @@ fn shows() -> Vec<Show> {
         trouble: some("The session can't be shown."),
         is_gone: false,
         is_coming: true,
-        notes: vec![Note {
-            text: "The folder isn't trusted.".into(),
-            is_obstacle: true,
-        }],
+        notes: ways.map(note).into(),
         waiting: vec![Waiting {
             id: "prompt-1".into(),
             line: "And then?".into(),
@@ -285,13 +369,49 @@ fn shows() -> Vec<Show> {
                 is_coming: true,
             },
         },
-        Show::Talk {
+        Show::Models {
+            host: host(),
+            models: vec![Model {
+                id: "example-large".into(),
+                name: "Example Large".into(),
+                size: "200k tokens".into(),
+                levels: vec!["low".into(), "high".into()],
+                contexts: vec![Context {
+                    tier: "long".into(),
+                    label: "Long".into(),
+                    about: "Up to 1M tokens. It costs twice as much.".into(),
+                    is_default: true,
+                }],
+            }],
+        },
+        Show::Folders {
+            host: host(),
+            folders: Folders::Recent {
+                folders: vec![folder("site"), folder("app")],
+            },
+        },
+        Show::Folders {
+            host: host(),
+            folders: Folders::Inside {
+                folder: folder("site"),
+                can_work: true,
+                above: some("/srv/"),
+                folders: vec![folder("site/a")],
+                is_coming: false,
+                problem: some("There's no such folder."),
+            },
+        },
+        Show::Begun {
             session: session.clone(),
-            talk,
+            folder: "/srv/site".into(),
         },
         Show::Talk {
             session: session.clone(),
-            talk: Talk::default(),
+            talk: talk.into(),
+        },
+        Show::Talk {
+            session: session.clone(),
+            talk: Box::default(),
         },
         Show::Rows {
             session: session.clone(),
@@ -351,6 +471,9 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Returned { .. } => 11,
         Show::Awake { .. } => 12,
         Show::Checked => 13,
+        Show::Models { .. } => 14,
+        Show::Folders { .. } => 15,
+        Show::Begun { .. } => 16,
     }
 }
 
@@ -612,8 +735,8 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 21));
-    assert!(has_all(shows.iter().map(kind_of_show), 13));
+    assert!(has_all(orders.iter().map(kind_of_order), 27));
+    assert!(has_all(shows.iter().map(kind_of_show), 16));
     assert!(has_all(contents().iter().map(kind_of_content), 19));
     come_back(&orders);
     come_back(&shows);

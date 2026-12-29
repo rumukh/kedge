@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -21,7 +22,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import placeholder.phone.ui.ConversationScreen
 import placeholder.phone.ui.DevicesScreen
+import placeholder.phone.ui.FolderScreen
 import placeholder.phone.ui.HearScreen
+import placeholder.phone.ui.Models
 import placeholder.phone.ui.PairScreen
 import placeholder.phone.ui.SessionsScreen
 import placeholder.phone.ui.SettingsScreen
@@ -65,6 +68,13 @@ class PicturesTest(private val name: String, private val screen: Screen) {
     }
 
     companion object {
+        /** The screen asks for the folders by itself, and this is the answer. */
+        @Composable
+        private fun FolderScreen(phone: Phone, answer: Show) {
+            FolderScreen(phone, session = null, back = {}) { _, _ -> }
+            LaunchedEffect(phone) { phone.take(answer) }
+        }
+
         @JvmStatic
         @Parameters(name = "{0}")
         fun screens(): List<Array<Any>> {
@@ -79,20 +89,27 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     val shows =
                         if (isRead) told + Show.Ready(session, choice, Ready.Now(1)) else told
                     val screen =
-                        Screen({ phone(shows) }) { ConversationScreen(it, session, back = {}) }
+                        Screen({ phone(shows) }) { ConversationScreen(it, session, null, {}, {}) }
                     arrayOf<Any>(name, screen)
                 }
             val others =
                 listOf(
-                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, null) },
+                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, null, {}) },
                     "welcome" to
                         Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
-                            SessionsScreen(it, {}, {}, {}, {}, null)
+                            SessionsScreen(it, {}, {}, {}, {}, null, {})
                         },
                     "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
+                    "folders" to Screen({ phone() }) { FolderScreen(it, recentFolders) },
+                    "folder" to Screen({ phone() }) { FolderScreen(it, oneFolder) },
+                    "new" to
+                        Screen({ phone(listOf(newSession)) }) {
+                            ConversationScreen(it, newSession.session, null, {}, {})
+                        },
+                    "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
                     "undecided" to
-                        Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}) },
+                        Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}, {}) },
                     "hear" to
                         Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, {}, {}) },
                     "settings" to

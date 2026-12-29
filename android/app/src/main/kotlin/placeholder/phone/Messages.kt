@@ -50,7 +50,17 @@ sealed interface Order {
 
     @Serializable @SerialName("list") data class List(val search: String, val most: Int) : Order
 
-    @Serializable @SerialName("open") data class Open(val session: SessionKey) : Order
+    @Serializable
+    @SerialName("lookInto")
+    data class LookInto(val host: String, val folder: String?) : Order
+
+    @Serializable
+    @SerialName("workIn")
+    data class WorkIn(val host: String, val folder: String, val session: SessionKey?) : Order
+
+    @Serializable
+    @SerialName("open")
+    data class Open(val session: SessionKey, val folder: String?) : Order
 
     @Serializable @SerialName("close") data class Close(val session: SessionKey) : Order
 
@@ -100,6 +110,20 @@ sealed interface Order {
     data class Resume(val session: SessionKey, val turn: String) : Order
 
     @Serializable
+    @SerialName("trust")
+    data class Trust(val session: SessionKey, val isTrusted: Boolean) : Order
+
+    @Serializable
+    @SerialName("useModel")
+    data class UseModel(val session: SessionKey, val choice: Choice) : Order
+
+    @Serializable
+    @SerialName("hideNote")
+    data class HideNote(val session: SessionKey, val text: String) : Order
+
+    @Serializable @SerialName("again") data class Again(val session: SessionKey) : Order
+
+    @Serializable
     @SerialName("write")
     data class Write(val session: SessionKey, val text: String) : Order
 
@@ -138,6 +162,18 @@ sealed interface Show {
     data class Pairing(val state: placeholder.phone.Pairing) : Show
 
     @Serializable @SerialName("list") data class List(val list: Sessions) : Show
+
+    @Serializable
+    @SerialName("models")
+    data class Models(val host: String, val models: kotlin.collections.List<Model>) : Show
+
+    @Serializable
+    @SerialName("folders")
+    data class Folders(val host: String, val folders: placeholder.phone.Folders) : Show
+
+    @Serializable
+    @SerialName("begun")
+    data class Begun(val session: SessionKey, val folder: String) : Show
 
     @Serializable
     @SerialName("talk")
@@ -250,6 +286,7 @@ data class Session(
 
 @Serializable
 enum class Section {
+    @SerialName("unsent") Unsent,
     @SerialName("needsYou") NeedsYou,
     @SerialName("working") Working,
     @SerialName("new") New,
@@ -258,6 +295,8 @@ enum class Section {
 
 @Serializable
 enum class State {
+    @SerialName("draft") Draft,
+    @SerialName("waits") Waits,
     @SerialName("asks") Asks,
     @SerialName("works") Works,
     @SerialName("failed") Failed,
@@ -274,7 +313,10 @@ data class About(
     val place: String = "",
     val folder: String? = null,
     val isTrusted: Boolean? = null,
+    val isNew: Boolean = false,
     val model: String? = null,
+    val choice: Choice? = null,
+    val price: String? = null,
     val turn: String? = null,
     val isAsking: Boolean = false,
     val isStopping: Boolean = false,
@@ -287,7 +329,57 @@ data class About(
     val waiting: List<Waiting> = emptyList(),
 )
 
-@Serializable data class Note(val text: String, val isObstacle: Boolean)
+@Serializable data class Note(val text: String, val isObstacle: Boolean, val way: Way)
+
+/** What the user can do about a [Note]. */
+@Serializable
+enum class Way {
+    @SerialName("none") None,
+    @SerialName("trust") Trust,
+    @SerialName("model") Model,
+    @SerialName("folder") Folder,
+    @SerialName("again") Again,
+    @SerialName("hide") Hide,
+}
+
+@Serializable
+data class Model(
+    val id: String,
+    val name: String,
+    val size: String,
+    val levels: List<String>,
+    val contexts: List<Context>,
+) {
+    @Serializable
+    data class Context(
+        val tier: String,
+        val label: String,
+        val about: String,
+        val isDefault: Boolean,
+    )
+}
+
+@Serializable data class Choice(val model: String, val level: String?, val context: String?)
+
+/** Folders to choose from. */
+@Serializable
+@JsonClassDiscriminator("are")
+sealed interface Folders {
+    @Serializable @SerialName("recent") data class Recent(val folders: List<Folder>) : Folders
+
+    @Serializable
+    @SerialName("inside")
+    data class Inside(
+        val folder: Folder,
+        val canWork: Boolean,
+        val above: String?,
+        val folders: List<Folder>,
+        val isComing: Boolean,
+        val problem: String?,
+    ) : Folders
+}
+
+@Serializable data class Folder(val path: String, val name: String, val shown: String)
 
 @Serializable
 data class Waiting(

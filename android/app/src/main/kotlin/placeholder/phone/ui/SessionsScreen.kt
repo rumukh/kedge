@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Button
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -71,6 +72,7 @@ fun SessionsScreen(
     pair: () -> Unit,
     showSettings: () -> Unit,
     chooseHow: (() -> Unit)?,
+    start: () -> Unit,
 ) {
     val hosts = phone.hosts
     val sessions = phone.sessions
@@ -91,8 +93,9 @@ fun SessionsScreen(
         if (hosts == null || sessions == null) return@Column
         if (hosts.isEmpty()) return@Column Welcome(pair)
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom + 24.dp)) {
-            item("search") { SearchField(search) }
+        Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom + 96.dp)) {
+            item("search") { SearchField(search, "Find a session") }
             if (chooseHow != null) item("how") { HowToHear(chooseHow) }
             items(hosts.filter { it.connection != Connection.There }, { "host ${it.id}" }) {
                 Missing(it, showDevices)
@@ -121,6 +124,17 @@ fun SessionsScreen(
                 }
             }
         }
+            if (hosts.any { it.canChange }) {
+                FloatingActionButton(
+                    start,
+                    Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = bottom + 16.dp),
+                    containerColor = look.accent,
+                    contentColor = look.onAccent,
+                ) {
+                    Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                }
+            }
+        }
     }
 }
 
@@ -140,7 +154,7 @@ private fun Welcome(pair: () -> Unit) {
 }
 
 @Composable
-private fun SearchField(search: TextFieldState) {
+fun SearchField(search: TextFieldState, hint: String) {
     val shape = RoundedCornerShape(22.dp)
     Row(
         Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -161,7 +175,7 @@ private fun SearchField(search: TextFieldState) {
             decorator = { field ->
                 Box {
                     if (search.text.isEmpty()) {
-                        Text("Find a session", style = look.line.copy(color = look.quiet))
+                        Text(hint, style = look.line.copy(color = look.quiet))
                     }
                     field()
                 }
@@ -224,6 +238,7 @@ private fun Missing(host: Host, showDevices: () -> Unit) {
 private fun Head(section: Section) {
     val name =
         when (section) {
+            Section.Unsent -> "Not sent yet"
             Section.NeedsYou -> "Needs you"
             Section.Working -> "Working"
             Section.New -> "New"
@@ -254,11 +269,17 @@ private fun SessionRow(session: Session, now: Long, open: () -> Unit) {
                 val style = look.line.copy(fontWeight = weight, color = color)
                 val fill = Modifier.weight(1f)
                 Text(session.title, fill, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(age(session.changed, now), style = look.small)
+                if (session.section != Section.Unsent) Text(age(session.changed, now), style = look.small)
             }
             val place = listOfNotNull(session.project, session.place).joinToString(" · ")
             Text(place, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val more = session.damage ?: session.activity?.takeIf { session.state == State.Works }
+            val more =
+                when (session.state) {
+                    State.Damaged -> session.damage
+                    State.Works -> session.activity
+                    State.Waits -> if (session.isThere) null else "Waits for the connection"
+                    else -> null
+                }
             if (more != null) {
                 Text(more, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -272,6 +293,8 @@ private fun Mark(session: Session) {
     val look = look
     val label =
         when (session.state) {
+            State.Draft -> "Draft"
+            State.Waits -> "Waiting"
             State.Asks -> "Needs your answer"
             State.Works -> "Working"
             State.Failed -> "Failed"
@@ -286,10 +309,14 @@ private fun Mark(session: Session) {
             State.Failed,
             State.Damaged -> look.danger
             State.New -> look.accent
+            State.Draft,
+            State.Waits -> look.quiet
             State.Quiet -> Color.Transparent
         }.let { if (session.isThere) it else it.copy(alpha = it.alpha * 0.4f) }
     val icon =
         when (session.state) {
+            State.Draft -> Icon.Edit
+            State.Waits -> Icon.Clock
             State.Asks,
             State.Damaged -> Icon.Warning
             State.Failed -> Icon.Cross

@@ -21,7 +21,7 @@ use serde_json::json;
 
 use crate::{
     pair::{self, Line, Weather},
-    rig::{Follower, Rig, hide_window},
+    rig::{Follower, Rig, Talk, hide_window},
 };
 
 /// What Android calls the app, unless `KEDGE_PHONE_APP` says something else, and where its code is.
@@ -206,12 +206,15 @@ struct Asleep<'a>(&'a Phone);
 
 impl<'a> Asleep<'a> {
     fn new(phone: &'a Phone) -> Self {
+        let asleep = Self(phone);
         phone.shell(["dumpsys", "battery", "unplug"]);
         phone.shell(["input", "keyevent", "KEYCODE_SLEEP"]);
+        // Some emulators don't do this by themselves.
+        phone.shell(["dumpsys", "deviceidle", "enable", "all"]);
         phone.shell(["dumpsys", "deviceidle", "force-idle"]);
         let state = phone.shell(["dumpsys", "deviceidle", "get", "deep"]);
         assert_eq!(state.trim(), "IDLE");
-        Self(phone)
+        asleep
     }
 }
 
@@ -331,6 +334,30 @@ async fn somebody_pairs_and_answers_and_asks() {
         (turns.len() == 2).then(|| turns[1].message.text.clone())
     });
     assert_eq!(turns.await, "Thanks a lot");
+}
+
+/// The user starts a session, and trusts its folder.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn somebody_starts_a_session() {
+    let (server, line, mut there) = server().await;
+    let known = there.new_session(&server).await;
+    there.ask(&known, &prompt("Known", &[say("Hi.")])).await;
+    let phone = Phone::with_new_app();
+    phone.pair(&there, &line, "Not at all").await;
+    phone.tap("New session");
+    let project = server.project();
+    phone.tap(&project.file_name().unwrap().to_string_lossy());
+    phone.tap("Trust this folder");
+    phone.tap("What should it do?");
+    phone.write("Say hello");
+    phone.tap("Send");
+    phone.find("Deterministic echo: Say hello");
+    let all = there.list().await;
+    let new = all.iter().find(|it| it.resource != known.session);
+    let talk = Talk::named(new.unwrap().resource.rsplit('/').next().unwrap());
+    there.open(&talk, None).await;
+    assert_eq!(there.extra(&talk).trusted, Some(true));
 }
 
 /// Somebody writes in the underground, and then looks at something else.

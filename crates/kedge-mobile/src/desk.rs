@@ -5,8 +5,9 @@ use ahp_types::{common::Uri, state::ChatState};
 use kedge_core::id::PromptId;
 use kedge_desktop::{
     key::SessionKey,
+    message,
     outbox::{Outbox, Packed, What, Wish},
-    store::Saved,
+    store::{Saved, Start},
     work::When,
 };
 use kedge_editor::{Draft, Outgoing, Prompt};
@@ -16,6 +17,8 @@ pub struct Desk {
     pub chat: Uri,
     pub draft: Prompt,
     pub outbox: Outbox,
+    /// What the user has chosen for a new session. It's gone as soon as the host has the session.
+    pub start: Option<Start>,
 }
 
 impl Desk {
@@ -25,7 +28,18 @@ impl Desk {
             session,
             draft: Prompt::default(),
             outbox: Outbox::default(),
+            start: None,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.draft.is_empty() && self.outbox.is_empty()
+    }
+
+    /// What a new session is about, in one line.
+    pub fn line(&self) -> String {
+        let first = self.outbox.iter().next();
+        first.map_or_else(|| message::line(&self.draft), |sent| sent.line.clone())
     }
 
     /// What was on its way when the app ended goes out again.
@@ -43,6 +57,7 @@ impl Desk {
             chat: saved.chat,
             draft,
             outbox,
+            start: saved.start,
         }
     }
 
@@ -61,7 +76,7 @@ impl Desk {
             later: Vec::new(),
             outbox: self.outbox.saved(),
             orders: Vec::new(),
-            start: None,
+            start: self.start.clone(),
         }
     }
 
@@ -80,8 +95,10 @@ impl Desk {
             replaces: None,
             prompt: text.into(),
         };
+        let start = self.start.as_ref();
         let wish = Wish {
             when: Some(when),
+            model: start.and_then(|start| start.model.clone()),
             ..Wish::default()
         };
         self.outbox.add(outgoing, wish, chat);
@@ -102,7 +119,8 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use kedge_desktop::key::HostId;
+    use kedge_desktop::{folder::Folder, key::HostId};
+    use kedge_link::extension::select_model;
 
     use super::*;
 
@@ -135,5 +153,27 @@ mod tests {
 
         assert_eq!(desk.put_back(&"One".into()), "One");
         assert_eq!(desk.draft.plain_text(), "One\n\nThree");
+    }
+
+    #[test]
+    fn a_new_session_keeps_what_the_user_has_chosen() {
+        let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
+        desk.start = Some(Start {
+            folder: Some(Folder::new("/srv/site")),
+            has_trusted: true,
+            model: Some(select_model("large", Some("high"))),
+            ..Start::default()
+        });
+        desk.write("Half a thou");
+        let mut desk = restart(&desk);
+        assert_eq!(desk.line(), "Half a thou");
+        desk.send("Fix it\nnow", When::Later, None);
+        let desk = restart(&desk);
+        let start = desk.start.as_ref().unwrap();
+        assert_eq!(start.folder, Some(Folder::new("/srv/site")));
+        assert!(start.has_trusted);
+        let sent = desk.outbox.iter().next().unwrap();
+        assert_eq!(sent.model, start.model, "the host has to know it at once");
+        assert_eq!(desk.line(), sent.line);
     }
 }

@@ -12,7 +12,10 @@ use kedge_desktop::{
     sessions::{self, Entry, Row, Wish},
 };
 
-use crate::message::{List, Section, Session, State};
+use crate::{
+    desk::Desk,
+    message::{List, Section, Session, State},
+};
 
 /// What the user wants to see.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,8 +69,30 @@ fn show(entry: &Entry, host: &Host, now: Instant) -> Session {
     }
 }
 
-/// Puts the sessions of all hosts into one list.
-pub fn arrange(hosts: &[Host], wanted: &Wanted, now: Instant) -> List {
+/// A new session that its device doesn't know yet.
+fn show_new(desk: &Desk, host: &Host, now: Instant) -> Option<Session> {
+    let start = desk.start.as_ref().filter(|_| !desk.is_empty())?;
+    let folder = start.folder.as_ref();
+    Some(Session {
+        key: desk.session.clone(),
+        title: desk.line(),
+        section: Section::Unsent,
+        state: match desk.outbox.is_empty() {
+            true => State::Draft,
+            false => State::Waits,
+        },
+        project: folder.map(|folder| folder.name().to_owned()),
+        place: host.place().unwrap_or_default().to_owned(),
+        is_there: host.is_there(now),
+        activity: None,
+        changed: 0,
+        started: 0,
+        damage: None,
+    })
+}
+
+/// Puts the sessions of all hosts into one list, with those that are only on this phone so far.
+pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) -> List {
     let is_searching = !wanted.search.trim().is_empty();
     let mut sessions: Vec<Session> = if is_searching {
         let found = find(hosts, &wanted.search).into_iter();
@@ -90,14 +115,17 @@ pub fn arrange(hosts: &[Host], wanted: &Wanted, now: Instant) -> List {
                 // The one that has waited for the shortest time is what the user is thinking of.
                 Section::NeedsYou | Section::New => b.changed.cmp(&a.changed),
                 // They keep their places while their agents work.
-                Section::Working | Section::Rest => b.started.cmp(&a.started),
+                Section::Unsent | Section::Working | Section::Rest => b.started.cmp(&a.started),
             });
             order.then_with(|| b.key.cmp(&a.key))
         });
+        let new = desks.iter().filter_map(|desk| {
+            let host = hosts.iter().find(|host| host.id == desk.session.host)?;
+            show_new(desk, host, now)
+        });
         let shown = shown.into_iter();
-        shown
-            .map(|(_, entry, host)| show(entry, host, now))
-            .collect()
+        let shown = shown.map(|(_, entry, host)| show(entry, host, now));
+        new.chain(shown).collect()
     };
     let urgent = match is_searching {
         true => 0,

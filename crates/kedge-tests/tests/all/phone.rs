@@ -13,8 +13,8 @@ use kedge_desktop::{key::SessionKey, work::When};
 use kedge_link::devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing};
 use kedge_mobile::{
     message::{
-        self, Alerts, Connection, List, Notice, NoticeKind, Order, Pairing, Ready, Section, Seen,
-        Show,
+        self, Alerts, Choice, Connection, Folders, List, Model, Notice, NoticeKind, Order, Pairing,
+        Ready, Section, Seen, Show, State, Way,
     },
     phone::{Phone, Start},
     rows::{Content, Row},
@@ -34,6 +34,10 @@ struct Screen {
     hosts: Vec<message::Host>,
     pairing: Option<Pairing>,
     list: List,
+    models: Vec<Model>,
+    folders: Option<Folders>,
+    /// A new session, and its folder.
+    begun: Option<(SessionKey, String)>,
     talks: HashMap<String, Conversation>,
     notices: Vec<Notice>,
     /// What it has rung for.
@@ -60,8 +64,11 @@ impl Screen {
             Show::Hosts { hosts } => self.hosts = hosts,
             Show::Pairing { state } => self.pairing = Some(state),
             Show::List { list } => self.list = list,
+            Show::Models { models, .. } => self.models = models,
+            Show::Folders { folders, .. } => self.folders = Some(folders),
+            Show::Begun { session, folder } => self.begun = Some((session, folder)),
             Show::Talk { session, talk } => {
-                self.talks.entry(name(&session)).or_default().about = talk;
+                self.talks.entry(name(&session)).or_default().about = *talk;
             }
             Show::Rows {
                 session,
@@ -255,6 +262,7 @@ impl App {
     fn open(&mut self, talk: &Talk) {
         self.order(Order::Open {
             session: self.key(talk),
+            folder: None,
         });
         self.until("the conversation", |screen| {
             let talk = screen.talks.get(&talk.session)?;
@@ -767,6 +775,7 @@ async fn a_prompt_without_a_connection_arrives_once() {
     app.until("the device", |screen| screen.hosts.first().map(drop));
     app.order(Order::Open {
         session: app.key(&talk),
+        folder: None,
     });
     app.until("the prompts after a restart", |screen| {
         let talk = screen.talks.get(&talk.session)?;
@@ -788,6 +797,181 @@ async fn a_prompt_without_a_connection_arrives_once() {
         "the agent has heard each of them once"
     );
     assert!(app.screen.problems.is_empty());
+}
+
+/// The user looks for a folder, starts a session in it, and chooses another model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_can_start_on_the_phone() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let host = app.screen.hosts[0].id.clone();
+    let project = server.project();
+    let above = project.parent().unwrap().to_string_lossy().into_owned();
+    app.order(Order::LookInto {
+        host: host.clone(),
+        folder: Some(above),
+    });
+    let folder = app.until("the folder", |screen| {
+        let Some(Folders::Inside { folders, .. }) = &screen.folders else {
+            return None;
+        };
+        let name = project.file_name()?.to_string_lossy();
+        folders.iter().find(|it| it.name == name).cloned()
+    });
+    app.order(Order::WorkIn {
+        host: host.clone(),
+        folder: folder.path,
+        session: None,
+    });
+    let (session, folder) = app.until("a new session", |screen| screen.begun.clone());
+    let talk = Talk::named(session.session.rsplit('/').next().unwrap());
+    app.order(Order::Open {
+        session: session.clone(),
+        folder: Some(folder),
+    });
+    app.until("the question whether it's trusted", |screen| {
+        let about = &screen.talks.get(&talk.session)?.about;
+        let [note] = &about.notes[..] else {
+            return None;
+        };
+        (about.is_new && note.is_obstacle && note.way == Way::Trust).then_some(())
+    });
+    app.order(Order::Trust {
+        session: session.clone(),
+        is_trusted: true,
+    });
+    let model = app.until("the models", |screen| {
+        let mut models = screen.models.iter();
+        models.find(|model| model.id == "scripted-small").cloned()
+    });
+    app.order(Order::UseModel {
+        session: session.clone(),
+        choice: Choice {
+            model: model.id,
+            level: None,
+            context: None,
+        },
+    });
+    app.until("no more questions", |screen| {
+        let about = &screen.talks[&talk.session].about;
+        let choice = about.choice.as_ref()?;
+        (about.notes.is_empty() && choice.model == "scripted-small").then_some(())
+    });
+    // The folder is trusted, so nobody has to allow this.
+    let write = call("write", json!({ "path": "a.txt", "content": "x" }));
+    app.send(
+        &talk,
+        &prompt("Write it", &[write, say("It's done.")]),
+        When::Now,
+    );
+    app.wait_for_words(&talk, "It's done.");
+    assert!(project.join("a.txt").exists());
+    app.until("an ordinary session", |screen| {
+        let about = &screen.talks[&talk.session].about;
+        let [session] = &screen.list.sessions[..] else {
+            return None;
+        };
+        let is_known = session.title == "Write it" && session.section != Section::Unsent;
+        (!about.is_new && is_known).then_some(())
+    });
+    assert_eq!(server.requests()[0].model, "scripted-small");
+    app.order(Order::UseModel {
+        session,
+        choice: Choice {
+            model: "scripted-large".into(),
+            level: Some("high".into()),
+            context: None,
+        },
+    });
+    app.until("the other model", |screen| {
+        let choice = screen.talks[&talk.session].about.choice.as_ref()?;
+        let is_it = choice.model == "scripted-large" && choice.level.as_deref() == Some("high");
+        is_it.then_some(())
+    });
+    there.open(&talk, None).await;
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// Somebody has an idea in the underground. Android ends the app twice before they're outside again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_without_a_connection_starts_once() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let known = there.new_session(&server).await;
+    there.ask(&known, &prompt("Known", &[say("One.")])).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let host = app.screen.hosts[0].id.clone();
+    app.until("the list", |screen| screen.list.sessions.first().map(drop));
+    // It's saved a bit later, for the next time without a connection.
+    app.wait_for_file("app/devices", |text| text.contains("Known"));
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the outage", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    app.order(Order::LookInto {
+        host: host.clone(),
+        folder: None,
+    });
+    let folder = app.until("the folders from before", |screen| {
+        match screen.folders.as_ref()? {
+            Folders::Recent { folders } => folders.first().cloned(),
+            Folders::Inside { .. } => None,
+        }
+    });
+    app.order(Order::WorkIn {
+        host,
+        folder: folder.path,
+        session: None,
+    });
+    let (session, folder) = app.until("a new session", |screen| screen.begun.clone());
+    let talk = Talk::named(session.session.rsplit('/').next().unwrap());
+    let open = Order::Open {
+        session: session.clone(),
+        folder: Some(folder),
+    };
+    app.order(open.clone());
+    app.order(Order::Write {
+        session: session.clone(),
+        text: "An idea".into(),
+    });
+    let state = |screen: &Screen| {
+        let first = screen.list.sessions.first()?;
+        Some((first.section, first.state, first.title.clone()))
+    };
+    app.until("the draft in the list", |screen| {
+        (state(screen)? == (Section::Unsent, State::Draft, "An idea".into())).then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("An idea"));
+
+    app.restart();
+    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.order(open.clone());
+    app.until("the draft", |screen| {
+        (screen.talks.get(&talk.session)?.draft == "An idea").then_some(())
+    });
+    let text = prompt("A better idea", &[say("Two.")]);
+    app.send(&talk, &text, When::Now);
+    app.until("that it waits", |screen| {
+        let (section, state, title) = state(screen)?;
+        let is_it = (section, state) == (Section::Unsent, State::Waits);
+        (is_it && title.contains("A better idea")).then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("A better idea"));
+
+    app.restart();
+    app.until("the device again", |screen| screen.hosts.first().map(drop));
+    app.order(open);
+    line.set(Weather::Fine);
+    app.wait_for_words(&talk, "Two.");
+    app.until("an ordinary session", |screen| {
+        let all = &screen.list.sessions;
+        let is_known = all.iter().all(|it| it.section != Section::Unsent);
+        (all.len() == 2 && is_known).then_some(())
+    });
+    assert_eq!(there.list().await.len(), 2);
+    assert_eq!(server.requests().len(), 2, "each prompt was sent once");
 }
 
 /// Nobody tells a phone that its old way to the host is gone. Without the hint, it would only notice

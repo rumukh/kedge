@@ -29,7 +29,12 @@ import placeholder.phone.Wishes
 sealed interface Screen : NavKey {
     @Serializable data object Sessions : Screen
 
-    @Serializable data class Conversation(val session: SessionKey) : Screen
+    /** If it's new and there's nothing in it, only [folder] says what it is. */
+    @Serializable
+    data class Conversation(val session: SessionKey, val folder: String? = null) : Screen
+
+    /** Where a new session should work, or this one from now on. */
+    @Serializable data class Folder(val session: SessionKey?) : Screen
 
     @Serializable data object Devices : Screen
 
@@ -50,7 +55,7 @@ fun Main(
     wanted: SessionKey?,
     hasShown: () -> Unit,
 ) {
-    val first = remember { listOfNotNull(Screen.Sessions, wanted?.let(Screen::Conversation)) }
+    val first = remember { listOfNotNull(Screen.Sessions, wanted?.let { Screen.Conversation(it) }) }
     val places = rememberNavBackStack(*first.toTypedArray())
     val back: () -> Unit = { places.removeLastOrNull() }
     val chooseHow: () -> Unit = { places.add(Screen.Hear) }
@@ -85,9 +90,20 @@ fun Main(
                                 pair = { places.add(Screen.Pair) },
                                 showSettings = { places.add(Screen.Settings) },
                                 chooseHow = chooseHow.takeIf { wishes.hears == null },
+                                start = { places.add(Screen.Folder(null)) },
                             )
                         }
-                        entry<Screen.Conversation> { ConversationScreen(phone, it.session, back) }
+                        entry<Screen.Conversation> { place ->
+                            ConversationScreen(phone, place.session, place.folder, back) {
+                                places.add(Screen.Folder(place.session))
+                            }
+                        }
+                        entry<Screen.Folder> { place ->
+                            FolderScreen(phone, place.session, back) { session, folder ->
+                                while (places.size > 1) places.removeAt(places.lastIndex)
+                                places += Screen.Conversation(session, folder)
+                            }
+                        }
                         entry<Screen.Devices> {
                             DevicesScreen(phone, back) { places.add(Screen.Pair) }
                         }

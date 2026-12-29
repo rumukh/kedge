@@ -44,11 +44,45 @@
       "most": 50
     },
     {
-      "do": "open",
+      "do": "lookInto",
+      "host": "3k9q-example",
+      "folder": null
+    },
+    {
+      "do": "lookInto",
+      "host": "3k9q-example",
+      "folder": "/srv/"
+    },
+    {
+      "do": "workIn",
+      "host": "3k9q-example",
+      "folder": "/srv/site",
+      "session": null
+    },
+    {
+      "do": "workIn",
+      "host": "3k9q-example",
+      "folder": "/srv/site",
       "session": {
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       }
+    },
+    {
+      "do": "open",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "folder": null
+    },
+    {
+      "do": "open",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "folder": "/srv/site"
     },
     {
       "do": "close",
@@ -142,6 +176,53 @@
         "session": "ahp-session:/example"
       },
       "turn": "turn-1"
+    },
+    {
+      "do": "trust",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isTrusted": true
+    },
+    {
+      "do": "useModel",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "choice": {
+        "model": "example-large",
+        "level": "high",
+        "context": "long"
+      }
+    },
+    {
+      "do": "useModel",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "choice": {
+        "model": "example-large",
+        "level": null,
+        "context": null
+      }
+    },
+    {
+      "do": "hideNote",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "An image is missing."
+    },
+    {
+      "do": "again",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
     },
     {
       "do": "write",
@@ -264,6 +345,38 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "section": "unsent",
+            "state": "draft",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "unsent",
+            "state": "waits",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
             "section": "needsYou",
             "state": "asks",
             "project": "example",
@@ -360,6 +473,79 @@
       }
     },
     {
+      "show": "models",
+      "host": "3k9q-example",
+      "models": [
+        {
+          "id": "example-large",
+          "name": "Example Large",
+          "size": "200k tokens",
+          "levels": [
+            "low",
+            "high"
+          ],
+          "contexts": [
+            {
+              "tier": "long",
+              "label": "Long",
+              "about": "Up to 1M tokens. It costs twice as much.",
+              "isDefault": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "show": "folders",
+      "host": "3k9q-example",
+      "folders": {
+        "are": "recent",
+        "folders": [
+          {
+            "path": "/srv/site/",
+            "name": "site",
+            "shown": "/srv/site"
+          },
+          {
+            "path": "/srv/app/",
+            "name": "app",
+            "shown": "/srv/app"
+          }
+        ]
+      }
+    },
+    {
+      "show": "folders",
+      "host": "3k9q-example",
+      "folders": {
+        "are": "inside",
+        "folder": {
+          "path": "/srv/site/",
+          "name": "site",
+          "shown": "/srv/site"
+        },
+        "canWork": true,
+        "above": "/srv/",
+        "folders": [
+          {
+            "path": "/srv/site/a/",
+            "name": "site/a",
+            "shown": "/srv/site/a"
+          }
+        ],
+        "isComing": false,
+        "problem": "There's no such folder."
+      }
+    },
+    {
+      "show": "begun",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "folder": "/srv/site"
+    },
+    {
       "show": "talk",
       "session": {
         "host": "3k9q-example",
@@ -371,7 +557,14 @@
         "place": "Server",
         "folder": "/home/example/code",
         "isTrusted": true,
+        "isNew": true,
         "model": "Example Large, high",
+        "choice": {
+          "model": "example-large",
+          "level": "high",
+          "context": "long"
+        },
+        "price": "Another level costs about 2 credits.",
         "turn": "turn-1",
         "isAsking": true,
         "isStopping": false,
@@ -383,7 +576,33 @@
         "notes": [
           {
             "text": "The folder isn't trusted.",
-            "isObstacle": true
+            "isObstacle": false,
+            "way": "none"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": true,
+            "way": "trust"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "model"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "folder"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "again"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "hide"
           }
         ],
         "waiting": [
@@ -409,7 +628,10 @@
         "place": "",
         "folder": null,
         "isTrusted": null,
+        "isNew": false,
         "model": null,
+        "choice": null,
+        "price": null,
         "turn": null,
         "isAsking": false,
         "isStopping": false,

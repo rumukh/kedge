@@ -5,6 +5,7 @@
 //! with what follows from it.
 
 mod ears;
+mod start;
 
 use std::{
     collections::HashMap,
@@ -25,8 +26,8 @@ use kedge_desktop::{
     memory::Notebook,
     message as prompts,
     note::Note,
-    outbox::{self, Destination, Ended, Outcome},
-    store::{self, State, Store},
+    outbox::{self, Destination, Ended, NewSession, Outcome},
+    store::{self, Start as NewStart, State, Store},
     work::When,
 };
 use kedge_link::{
@@ -125,6 +126,7 @@ impl Phone {
             has_checked: false,
             is_awake: false,
             watches: 0,
+            looks: 0,
             wanted: Wanted::default(),
             notices: HashMap::new(),
             hosts_news: Pace::new(HOSTS_PAUSE),
@@ -203,6 +205,8 @@ struct Core {
     is_awake: bool,
     /// How many have listened to devices since the start.
     watches: u64,
+    /// How often the user has asked for folders, and how often they've got an answer.
+    looks: u64,
     wanted: Wanted,
     /// The notifications that are there, as Kotlin knows them.
     notices: HashMap<SessionKey, Notice>,
@@ -275,7 +279,7 @@ impl Core {
             }
         }
         if self.list_news.take(now) {
-            let list = list::arrange(&self.hosts, &self.wanted, now);
+            let list = list::arrange(&self.hosts, &self.desks, &self.wanted, now);
             if self.told_list.as_ref() != Some(&list) {
                 self.told_list = Some(list.clone());
                 self.tell(Show::List { list });
@@ -312,7 +316,7 @@ impl Core {
                 talk.told = Some(about.clone());
                 shows.push(Show::Talk {
                     session: session.clone(),
-                    talk: about,
+                    talk: about.into(),
                 });
             }
         }
@@ -366,13 +370,42 @@ impl Core {
                 self.wanted = Wanted { search, most };
                 self.list_news.note();
             }
-            Order::Open { session } => self.open(session),
+            Order::LookInto { host, folder } => self.look_into(host, folder),
+            Order::WorkIn {
+                host,
+                folder,
+                session,
+            } => self.work_in(host, &folder, session),
+            Order::Open { session, folder } => {
+                if let Some(folder) = folder {
+                    self.start_again(&session, folder);
+                }
+                self.open(session);
+            }
             Order::Close { session } => {
                 if let Some(talk) = self.talk(&session) {
                     talk.is_open = false;
                 }
+                self.forget_if_empty(&session);
                 self.has_seen();
                 self.tidy_up();
+            }
+            Order::Trust {
+                session,
+                is_trusted,
+            } => self.trust(&session, is_trusted),
+            Order::UseModel { session, choice } => self.use_model(&session, &choice),
+            Order::HideNote { session, text } => {
+                if let Some(talk) = self.talk(&session) {
+                    talk.hidden.push(text);
+                    talk.about.note();
+                }
+            }
+            Order::Again { session } => {
+                if let Some(talk) = self.talk(&session) {
+                    talk.is_followed = false;
+                }
+                self.follow(&session);
             }
             Order::See {
                 session,
@@ -445,6 +478,17 @@ impl Core {
             } => self.send(&session, &text, when),
             Order::TakeBack { session, prompt } => self.take_back(&session, &prompt),
         }
+    }
+
+    /// Does something that the user wants. If it doesn't work, they hear why.
+    fn try_to(&self, work: impl Future<Output = Result<(), Failure>> + Send + 'static) {
+        self.spawn(work, |core, done| {
+            if let Err(problem) = done {
+                core.tell(Show::Problem {
+                    text: problem.to_string(),
+                });
+            }
+        });
     }
 
     fn talk(&mut self, session: &SessionKey) -> Option<&mut Talk> {
@@ -657,8 +701,10 @@ impl Core {
                 News::About => {
                     self.hosts_news.note();
                     self.note_talks(id);
+                    self.settle(id);
                 }
                 News::Models => {
+                    self.tell_models(id);
                     self.tell_around(id);
                     self.note_talks(id);
                 }
@@ -666,6 +712,7 @@ impl Core {
                 News::List => {
                     self.list_news.note();
                     self.note_talks(id);
+                    self.settle(id);
                     self.mark_open_as_read();
                 }
                 // The device says that in another way, see `ears`.
@@ -762,7 +809,9 @@ impl Core {
         let Some(talk) = talks.find(|talk| talk.key == *session) else {
             return;
         };
-        if talk.is_followed {
+        // The host hears of a new session with its first prompt, and then it says everything.
+        let mut desks = self.desks.iter();
+        if talk.is_followed || desks.any(|it| it.session == *session && it.start.is_some()) {
             return;
         }
         talk.is_followed = true;
@@ -807,9 +856,11 @@ impl Core {
         let talk = talks.find(|talk| talk.key.host == *id && talk.chat == chat);
         if let (Some(talk), Some(state)) = (talk, host.chat(chat)) {
             talk.arrived(document, state);
+            talk.is_followed = true;
             set_around(talk, host);
             talk.about.note();
         }
+        self.settle(id);
     }
 
     /// Lets go of conversations that nobody has looked at for a while.
@@ -896,6 +947,7 @@ impl Core {
     fn desk_changed(&mut self, session: &SessionKey) {
         let saved = self.desk(session).pack();
         self.store.save_draft(saved);
+        self.list_news.note();
         self.deliver(session);
         if let Some(talk) = self.talk(session) {
             talk.about.note();
@@ -907,6 +959,8 @@ impl Core {
         desk.write(text);
         let saved = desk.pack();
         self.store.save_draft(saved);
+        // A new session is in the list as soon as there's something in it.
+        self.list_news.note();
     }
 
     fn send(&mut self, session: &SessionKey, text: &str, when: When) {
@@ -966,12 +1020,18 @@ impl Core {
         let Some(delivery) = desk.outbox.deliver(None, host.is_connected()) else {
             return;
         };
+        let start = desk.start.as_ref().and_then(|start| {
+            Some(NewSession {
+                folder: start.folder.clone()?,
+                is_trusted: start.has_trusted,
+            })
+        });
         let to = Destination {
             link: host.link.clone(),
             place: host.place().map(str::to_owned),
             session: session.session.clone(),
             chat: desk.chat.clone(),
-            start: None,
+            start,
             turns: TURNS,
         };
         let written = self.store.written();
@@ -1090,6 +1150,10 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
             ..message::Talk::default()
         };
     };
+    let start = desk.and_then(|desk| Some((desk, desk.start.as_ref()?)));
+    if let Some((desk, start)) = start {
+        return about_new(host, desk, start, now);
+    }
     let session = talk.key.session.as_str();
     let entry = host.sessions.get(session);
     let state = host.session(session);
@@ -1100,18 +1164,26 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
     let folder = entry.and_then(|entry| entry.folder.as_ref());
     let project = entry.map(|entry| entry.project.name.clone());
     let turn = chat.and_then(|chat| Some(chat.active_turn.as_ref()?.id.clone()));
+    let can_change = host.can_change();
     let notes = Note::all(host, session, &talk.chat).into_iter();
+    let notes = notes.filter(|note| can_change || !note.is_a_question());
     let notes = notes.map(|note| message::Note {
         text: note.text(host.place()),
         is_obstacle: note.obstacle().is_some(),
+        way: start::way(&note),
     });
+    let notes = notes.filter(|note| !talk.hidden.contains(&note.text));
+    let choice = extra.model.as_ref();
     message::Talk {
         title: title.cloned().unwrap_or_default(),
         project: project.filter(|name| !name.is_empty()),
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,
-        model: extra.model.map(|choice| describe(&choice, host)),
+        is_new: false,
+        model: choice.map(|choice| describe(choice, host)),
+        price: start::price(&extra),
+        choice: choice.map(|choice| start::describe_choice(choice, host)),
         is_stopping: talk.stopping.is_some() && talk.stopping == turn,
         turn,
         is_asking: chat.is_some_and(host::is_asking),
@@ -1122,6 +1194,28 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
         is_coming: !talk.is_there(),
         notes: notes.collect(),
         waiting: waiting(chat, desk),
+    }
+}
+
+/// The same for a session that the device doesn't know yet.
+fn about_new(host: &Host, desk: &Desk, start: &NewStart, now: Instant) -> message::Talk {
+    let folder = start.folder.as_ref();
+    let choice = start.model.clone().or_else(|| host.chosen(None));
+    let note = start::before_start(host, start).filter(|_| host.can_change());
+    message::Talk {
+        title: "New session".into(),
+        project: folder.map(|folder| folder.name().to_owned()),
+        place: host.place().unwrap_or_default().to_owned(),
+        folder: folder.map(|folder| host.paths.show(folder)),
+        is_trusted: folder.map(|folder| start.has_trusted || host.trusts(folder)),
+        is_new: true,
+        model: choice.as_ref().map(|choice| describe(choice, host)),
+        choice: choice.map(|choice| start::describe_choice(&choice, host)),
+        is_there: host.is_there(now),
+        only_watched: host.only_watched(),
+        notes: note.into_iter().collect(),
+        waiting: waiting(None, Some(desk)),
+        ..message::Talk::default()
     }
 }
 

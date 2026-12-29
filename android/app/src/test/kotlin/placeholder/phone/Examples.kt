@@ -44,6 +44,69 @@ private val laptop =
         alerts = Alerts.Away,
     )
 
+private fun folder(shown: String) = Folder(shown, shown.substringAfterLast('/'), shown)
+
+val recentFolders =
+    Show.Folders(
+        server.id,
+        Folders.Recent(listOf("~/work/website", "~/work/app", "/srv/tools/backup").map(::folder)),
+    )
+
+val oneFolder =
+    Show.Folders(
+        server.id,
+        Folders.Inside(
+            folder = folder("~/work"),
+            canWork = true,
+            above = "~",
+            folders = listOf("app", "experiments", "website", ".cache").map { folder("~/work/$it") },
+            isComing = false,
+            problem = null,
+        ),
+    )
+
+val newSession =
+    Show.Talk(
+        SessionKey(server.id, "ahp-session:/new"),
+        About(
+            title = "New session",
+            project = "website",
+            place = "server",
+            folder = "~/work/website",
+            isNew = true,
+            model = "Example Large · high",
+            choice = Choice("large", "high", null),
+            price = "Another level costs about 2 credits, because the model reads everything again.",
+            isThere = true,
+            notes =
+                listOf(
+                    Note(
+                        "Do you trust what's in \"website\" on server? If you do, the agent works in it " +
+                            "without asking, and follows its instructions. If you don't, it asks before " +
+                            "every change.",
+                        isObstacle = true,
+                        Way.Trust,
+                    )
+                ),
+        ),
+    )
+
+val models =
+    listOf(
+        Model(
+            "large",
+            "Example Large",
+            "200k tokens",
+            listOf("low", "medium", "high", "xhigh"),
+            listOf(
+                Model.Context("short", "200k", "Up to 200k tokens, at the usual price.", true),
+                Model.Context("long", "1M", "Up to 1M tokens. From 200k on, it costs twice as much.", false),
+            ),
+        ),
+        Model("small", "Example Small", "128k tokens", listOf("low", "high"), emptyList()),
+        Model("plain", "Example Plain", "64k tokens", emptyList(), emptyList()),
+    )
+
 private const val MINUTE = 60_000L
 private const val HOUR = 60 * MINUTE
 
@@ -71,6 +134,8 @@ private fun sessions(): List<Session> {
             damage = if (state == State.Damaged) "The file is damaged." else null,
         )
     return listOf(
+        session("Compare both parsers", Section.Unsent, State.Draft, server, 0),
+        session("Look for dead links", Section.Unsent, State.Waits, laptop, 0),
         session("Publish the crate", Section.NeedsYou, State.Asks, server, MINUTE / 2),
         session("Translate the manual", Section.NeedsYou, State.Failed, server, 12 * MINUTE),
         session(

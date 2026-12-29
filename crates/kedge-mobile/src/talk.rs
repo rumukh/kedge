@@ -127,6 +127,8 @@ pub struct Talk {
     pub trouble: Option<Trouble>,
     /// The host is asked for it.
     pub is_followed: bool,
+    /// What the user doesn't want to read again.
+    pub hidden: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +163,7 @@ impl Talk {
             stopping: None,
             trouble: None,
             is_followed: false,
+            hidden: Vec::new(),
         }
     }
 

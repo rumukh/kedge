@@ -42,8 +42,25 @@ pub enum Order {
         /// How many of those that don't need the user.
         most: usize,
     },
-    /// The user wants to see this conversation.
-    Open { session: SessionKey },
+    /// The user looks for a folder on this device. Without one, it's about those where somebody has
+    /// worked before. [`Show::Folders`] has the answer.
+    LookInto {
+        host: HostId,
+        folder: Option<String>,
+    },
+    /// The agent should work in this folder: in a new session, or in this one from now on. For a new
+    /// one, [`Show::Begun`] says what it's called.
+    WorkIn {
+        host: HostId,
+        folder: String,
+        session: Option<SessionKey>,
+    },
+    /// The user wants to see this conversation. If it's a new one that has no prompt yet, only
+    /// Kotlin may still know its folder.
+    Open {
+        session: SessionKey,
+        folder: Option<String>,
+    },
     /// The user has left it.
     Close { session: SessionKey },
     /// What's on the screen of a conversation. `share` is how much of the first row is above it.
@@ -83,6 +100,17 @@ pub enum Order {
     Stop { session: SessionKey },
     /// Goes on after a failure.
     Resume { session: SessionKey, turn: String },
+    /// Whether the user trusts what's in the folder of a session.
+    Trust {
+        session: SessionKey,
+        is_trusted: bool,
+    },
+    /// The model that a session uses from the next question on. What's missing is left to the model.
+    UseModel { session: SessionKey, choice: Choice },
+    /// The user has read this note.
+    HideNote { session: SessionKey, text: String },
+    /// Asks the host once more for a conversation that it couldn't show.
+    Again { session: SessionKey },
     /// The user is writing this.
     Write { session: SessionKey, text: String },
     /// The user has sent it, so it isn't a draft any more.
@@ -123,8 +151,18 @@ pub enum Show {
     Pairing { state: Pairing },
     /// The whole list of sessions.
     List { list: List },
+    /// The models that a device has.
+    Models { host: HostId, models: Vec<Model> },
+    /// Folders on a device to choose from.
+    Folders { host: HostId, folders: Folders },
+    /// There's a new session, and the user can write its first prompt now. Nobody else knows it
+    /// before that is sent.
+    Begun { session: SessionKey, folder: String },
     /// Everything about a conversation, except for its rows.
-    Talk { session: SessionKey, talk: Talk },
+    Talk {
+        session: SessionKey,
+        talk: Box<Talk>,
+    },
     /// Some rows of a conversation are different. Each change counts after the ones before it.
     Rows {
         session: SessionKey,
@@ -252,6 +290,8 @@ pub struct Session {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Section {
+    /// New sessions that are only on this phone so far.
+    Unsent,
     /// Nothing goes on there without the user.
     NeedsYou,
     Working,
@@ -260,10 +300,14 @@ pub enum Section {
     Rest,
 }
 
-/// The same as [`kedge_desktop::sessions::State`].
+/// The same as [`kedge_desktop::sessions::State`], and two more for [`Section::Unsent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum State {
+    /// The user has written something and hasn't sent it.
+    Draft,
+    /// The first prompt hasn't got to the device yet.
+    Waits,
     Asks,
     Works,
     Failed,
@@ -283,8 +327,13 @@ pub struct Talk {
     /// Where it works there, the way in which people write it.
     pub folder: Option<String>,
     pub is_trusted: Option<bool>,
+    /// The device doesn't know it yet: the first prompt brings it into being.
+    pub is_new: bool,
     /// In words, with how hard it thinks.
     pub model: Option<String>,
+    pub choice: Option<Choice>,
+    /// What it costs if it thinks harder or less hard from now on, in a sentence.
+    pub price: Option<String>,
     /// The turn that the agent is working on.
     pub turn: Option<String>,
     pub is_asking: bool,
@@ -312,6 +361,92 @@ pub struct Note {
     pub text: String,
     /// Nothing can be sent before something is done about it.
     pub is_obstacle: bool,
+    pub way: Way,
+}
+
+/// What the user can do about a [`Note`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Way {
+    /// Only wait.
+    None,
+    /// Say whether they [trust](Order::Trust) the folder.
+    Trust,
+    /// Choose another [model](Order::UseModel).
+    Model,
+    /// Choose [where the agent works](Order::WorkIn).
+    Folder,
+    /// [Try it again](Order::Again).
+    Again,
+    /// [Hide it](Order::HideNote).
+    Hide,
+}
+
+/// A model, and what the user can choose about it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    /// How much fits into it, in words.
+    pub size: String,
+    /// How hard it can think, from least to most.
+    pub levels: Vec<String>,
+    /// How long a conversation can get, if that makes a difference for its price.
+    pub contexts: Vec<Context>,
+}
+
+/// The same as [`kedge_desktop::host::Context`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Context {
+    pub tier: String,
+    pub label: String,
+    /// The size, and what it costs.
+    pub about: String,
+    pub is_default: bool,
+}
+
+/// A model with one of its levels and one of its contexts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Choice {
+    pub model: String,
+    /// Without one, it's up to the model.
+    pub level: Option<String>,
+    /// Without one, it's the usual one.
+    pub context: Option<String>,
+}
+
+/// Folders to choose from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "are", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Folders {
+    /// Somebody has worked in these, the latest one first.
+    Recent { folders: Vec<Folder> },
+    /// The ones in another folder.
+    Inside {
+        /// This one. On Windows, there's a place above all drives, where nobody can work.
+        folder: Folder,
+        can_work: bool,
+        /// The one above it.
+        above: Option<String>,
+        folders: Vec<Folder>,
+        is_coming: bool,
+        /// Why nobody knows what's in there.
+        problem: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Folder {
+    /// The way in which its device writes it. Kotlin only sends it back.
+    pub path: String,
+    /// What people call it.
+    pub name: String,
+    /// The path, as people write it.
+    pub shown: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
