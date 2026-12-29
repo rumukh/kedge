@@ -117,6 +117,8 @@ pub struct Counts {
     pub changed: usize,
     pub failed_requests: usize,
     pub stopped: usize,
+    /// Stopped by a limit of what they may cost.
+    pub halted: usize,
     pub failed_turns: usize,
     pub steered: usize,
     pub refused: usize,
@@ -166,6 +168,7 @@ impl Counts {
         self.changed += more.changed;
         self.failed_requests += more.failed_requests;
         self.stopped += more.stopped;
+        self.halted += more.halted;
         self.failed_turns += more.failed_turns;
         self.steered += more.steered;
         self.refused += more.refused;
@@ -240,6 +243,9 @@ impl Checks {
                 assert!(*end == TurnEnd::Stopped || !self.has_lost_turn());
                 match end {
                     TurnEnd::Stopped => self.counts.stopped += 1,
+                    TurnEnd::Failed(failure) if failure.kind == FailureKind::Limit => {
+                        self.counts.halted += 1;
+                    }
                     TurnEnd::Failed(_) => self.counts.failed_turns += 1,
                     TurnEnd::Steered => self.counts.steered += 1,
                     TurnEnd::Refused => self.counts.refused += 1,

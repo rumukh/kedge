@@ -35,6 +35,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Parts, Protect, WarmUp,
+    automations::Automations,
     connection::Who,
     devices::Devices,
     extensions::{self, Extensions},
@@ -69,6 +70,7 @@ pub struct Host {
     pub settings: Settings,
     pub imports: Imports,
     pub extensions: Extensions,
+    pub automations: Automations,
     pub remembered: Remembered,
     pub handover: Handover,
     pub updates: Updates,
@@ -83,6 +85,7 @@ pub struct Host {
     pub tools: Tools,
     /// Makes the next call start faster.
     pub warm_up: WarmUp,
+    limits: Limits,
     pub sessions: Sessions,
     /// See [`Parts::linger`].
     pub linger: Duration,
@@ -193,6 +196,7 @@ impl Host {
             settings,
             imports,
             extensions,
+            automations: Automations::new(parts.commands, parts.clock, parts.look_at_clock),
             remembered,
             handover,
             updates: Updates::default(),
@@ -202,6 +206,7 @@ impl Host {
             models: parts.models,
             tools: Tools::new(tools),
             warm_up: parts.warm_up,
+            limits: parts.limits,
             sessions: Sessions::default(),
             linger: parts.linger,
             keep_content: parts.keep_content,
@@ -248,7 +253,7 @@ impl Host {
         Setup {
             system,
             tools: self.tools.specs.clone(),
-            limits: Limits::default(),
+            limits: self.limits.clone(),
         }
     }
 

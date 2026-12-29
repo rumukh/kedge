@@ -34,6 +34,13 @@ pub const LINGER: &str = "SEPULKIT_TEST_LINGER";
 /// How many milliseconds commands get before Sepulkit changes to another version.
 pub const PATIENCE: &str = "SEPULKIT_TEST_PATIENCE";
 
+/// How often an agent asks once more if it can't reach the model.
+pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
+
+/// A file in the folder of a host. It says by how many seconds the clock is wrong by which automations
+/// go.
+pub const CLOCK: &str = "test-clock.txt";
+
 /// A file next to a host that says what's wrong with its version, see [`Flavour`].
 pub const FLAVOUR: &str = "flavour.txt";
 

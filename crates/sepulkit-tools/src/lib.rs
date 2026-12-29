@@ -31,6 +31,7 @@ pub use access::{Access, Ended, Program, Reach};
 use edit::{Edit, Write};
 use files::Permit;
 use read::Read;
+pub use shell::Commands;
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 
@@ -85,6 +86,11 @@ impl Tools {
     /// For the code of extensions. The same own settings and programs count for it.
     pub fn access(&self) -> Access {
         Access::new(self.own_settings.clone(), &self.own_programs)
+    }
+
+    /// For commands that the host runs by itself.
+    pub fn commands(&self) -> Commands {
+        Commands::new(&self.shell)
     }
 
     /// The shell that commands are written for, in words for a model: `bash on Linux`.

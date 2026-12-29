@@ -12,16 +12,19 @@ use sepulkit_link::{
     when::{self, Cron},
 };
 
-use crate::{
-    models::PROVIDER,
-    names::{self, Channel},
-};
+use crate::{models::PROVIDER, names::Channel};
 
 /// In characters.
 const LONGEST_NAME: usize = 200;
 
 /// In bytes. It's saved with every change of any automation.
 const LONGEST_PROMPT: usize = 100_000;
+
+/// The same for all of a definition, with what other clients keep in it.
+const LARGEST: usize = 200_000;
+
+/// Words such as `every 45 minutes` need several.
+const MOST_TRIGGERS: usize = 50;
 
 /// So many times that were missed are counted. After that, nobody cares.
 const MOST_COUNTED: u32 = 1000;
@@ -92,6 +95,10 @@ impl Plan {
         if prompt.len() > LONGEST_PROMPT {
             let limit = LONGEST_PROMPT / 1000;
             return Err(format!("This prompt is too long. The limit is {limit} KB."));
+        }
+        let size = serde_json::to_vec(definition).map_or(0, |text| text.len());
+        if size > LARGEST || triggers.len() > MOST_TRIGGERS {
+            return Err("This automation is too large.".into());
         }
         let has_attachments = message.attachments.iter().any(|it| !it.is_empty());
         if has_attachments || message.agent.is_some() || message.model.is_some() {
@@ -248,15 +255,5 @@ impl Times {
             zone,
             only_in_time: trigger.misfire_policy == Some(AutomationMisfirePolicy::Skip),
         })
-    }
-}
-
-impl Place {
-    /// The session that it wakes.
-    pub fn session(&self) -> Option<sepulkit_core::id::SessionId> {
-        match self {
-            Self::Session(name) => Some(names::session_id(name)),
-            Self::New(_) => None,
-        }
     }
 }

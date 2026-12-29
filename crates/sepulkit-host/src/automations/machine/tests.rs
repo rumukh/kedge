@@ -108,6 +108,7 @@ impl World {
             plan: Plan::read(&definition).unwrap(),
             definition,
             by: None,
+            from: None,
             links: 0,
             needs_trust: false,
             printed: extra.look.is_some().then(|| self.prints.clone().unwrap()),
@@ -134,6 +135,7 @@ impl World {
             plan: Plan::read(&definition).unwrap(),
             definition,
             by: None,
+            from: None,
             links: 0,
             needs_trust: false,
             printed: is_new.then(|| self.prints.clone().unwrap()),
@@ -173,7 +175,10 @@ impl World {
             return Ok(());
         }
         for action in actions {
-            let is_real = !matches!(action, Action::TidyUp { .. } | Action::Forget { .. });
+            let is_real = !matches!(
+                action,
+                Action::GiveUp(..) | Action::TidyUp { .. } | Action::Forget { .. }
+            );
             let heard = self.carry_out(action);
             if is_real && self.dies_now(Death::AfterDoing) {
                 self.start();
@@ -230,7 +235,7 @@ impl World {
                 talk.ended.get_or_insert(End::Failed { why, message });
                 self.how_is(&run).pop().into_iter().collect()
             }
-            action @ (Action::TidyUp { .. } | Action::Forget { .. }) => {
+            action @ (Action::GiveUp(..) | Action::TidyUp { .. } | Action::Forget { .. }) => {
                 self.tidied.push(action);
                 Vec::new()
             }
@@ -591,9 +596,11 @@ fn after_an_outage_the_same_run_goes_on() {
     let run = world.one().active().unwrap();
     assert!(run.started.is_some());
     world.agent.how = End::Completed;
-    world.go_on(SignedDuration::from_mins(15));
+    // By now, it only tries once an hour.
+    world.go_on(SignedDuration::from_mins(65));
     assert_eq!(world.host.find("a"), None);
     assert_eq!(world.talks.len(), 1);
+    assert_eq!(world.tidied, [], "nobody had to hear of it");
 }
 
 #[test]
@@ -607,7 +614,12 @@ fn an_outage_does_not_last_for_ever() {
     world.go_on(SignedDuration::from_hours(5 * 24));
     // It isn't the automation's fault, so it goes on.
     assert!(world.one().definition.enabled);
-    assert!(world.talks.len() > 1);
+    let over = world.one().runs.iter().filter(|run| run.ended.is_some());
+    let over = over.count();
+    assert!(over > 1, "{over}");
+    // The user hears of each one that's over.
+    let given_up = |it: &&Action| matches!(it, Action::GiveUp(..));
+    assert_eq!(world.tidied.iter().filter(given_up).count(), over);
 }
 
 #[test]
@@ -808,7 +820,7 @@ fn a_run_that_cannot_begin_is_a_failure() {
         let Some(Action::Start(_, run)) = actions.pop() else {
             panic!("{actions:?}");
         };
-        let mut heard = |world: &mut World, news| {
+        let heard = |world: &mut World, news| {
             let heard = Event::Heard { run, news };
             world.host.step(world.now, heard).unwrap()
         };
@@ -818,7 +830,7 @@ fn a_run_that_cannot_begin_is_a_failure() {
             // It waits for the session, and then tries again.
             0 => {
                 assert!(it.active().is_some());
-                world.now = now + PAUSE;
+                world.now = now + SHORTEST_PAUSE;
                 let again = world.host.step(world.now, Event::Tick).unwrap();
                 assert_eq!(again, [Action::Start("a".into(), run)]);
                 let end = News::Ended {

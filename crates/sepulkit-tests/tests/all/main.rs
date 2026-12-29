@@ -1,6 +1,7 @@
 //! Tests of the whole of Sepulkit. Every test starts a real host, see `rig`.
 
 mod android;
+mod automations;
 mod beyond;
 mod boards;
 mod changes;

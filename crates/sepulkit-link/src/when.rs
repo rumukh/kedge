@@ -352,6 +352,15 @@ pub fn zone(name: &str) -> Result<TimeZone, String> {
     TimeZone::get(name).map_err(|_| format!("This computer doesn't know the time zone \"{name}\"."))
 }
 
+/// The time zone of whoever uses this program. `None` if that's an agent, or if the system doesn't know
+/// it.
+pub fn own_zone() -> Option<String> {
+    let is_agent = std::env::var_os(crate::AGENT_MARK).is_some();
+    let zone = TimeZone::system();
+    let name = zone.iana_name().filter(|_| !is_agent);
+    name.map(str::to_owned)
+}
+
 /// The name of a time zone. A few old systems don't say what theirs is called.
 pub fn name_of(zone: &TimeZone) -> &str {
     zone.iana_name().unwrap_or("UTC")

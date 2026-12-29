@@ -43,9 +43,10 @@ const MOST_DAYS: usize = 60;
 /// Whatever is due for longer than this is late. The host looks every few seconds.
 const LATE: SignedDuration = SignedDuration::from_mins(2);
 
-/// After that long, the host tries once more to give a prompt to a session that can't take it, or to
-/// go on after an outage.
-const PAUSE: SignedDuration = SignedDuration::from_mins(10);
+/// How long it takes until the host tries once more to give a prompt to a session that can't take it,
+/// or to go on after an outage. The longer that lasts, the less often it tries.
+const SHORTEST_PAUSE: SignedDuration = SignedDuration::from_mins(10);
+const LONGEST_PAUSE: SignedDuration = SignedDuration::from_hours(1);
 
 /// After an outage, it doesn't try for longer than this.
 const PATIENCE: SignedDuration = SignedDuration::from_hours(24);
@@ -81,6 +82,9 @@ pub struct Automation {
     /// computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<GrantId>,
+    /// The session whose agent has set it up. `None` if it was the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     pub created: Timestamp,
     pub modified: Timestamp,
     /// Every time up to this one is over.
@@ -225,6 +229,7 @@ pub enum Why {
     Other,
 }
 
+#[derive(Clone)]
 pub enum Event {
     /// The host has just started with this state.
     Started,
@@ -250,15 +255,22 @@ pub enum Event {
         run: Uuid,
         news: News,
     },
+    /// It can't go on, for this reason.
+    Stop {
+        id: String,
+        problem: String,
+    },
     /// Nobody has this right any more.
     TakeBack(GrantId),
 }
 
+#[derive(Clone)]
 pub struct New {
     pub id: String,
     pub definition: AutomationDefinition,
     pub plan: Plan,
     pub by: Option<GrantId>,
+    pub from: Option<String>,
     pub links: u32,
     pub needs_trust: bool,
     /// What its command has printed just now. `None` if it didn't have to look.
@@ -298,6 +310,9 @@ pub enum Action {
     Resume(String, Uuid),
     /// The run has reached the limit, so the agent has to stop after its current step.
     Halt(String, Uuid),
+    /// The outage lasts too long. Until now, the run was going to go on by itself, so nobody was told
+    /// that it has failed.
+    GiveUp(String, Uuid),
     /// The next run has begun. If the user has seen this session, they don't need it any more.
     TidyUp { session: String },
     /// There was nothing to report in this session, and by now nobody can want to know that any more.
@@ -365,6 +380,12 @@ impl Machine {
                     it.hear(now, news, &mut actions);
                 }
             }
+            Event::Stop { id, problem } => {
+                if let Ok(it) = self.find_mut(&id) {
+                    it.end_run_that_looks(now, &problem);
+                    it.stop(problem);
+                }
+            }
             Event::TakeBack(grant) => {
                 let is_lost = |it: &&mut Automation| it.by == Some(grant) && it.is_on();
                 let lost = self.all.iter_mut().filter(is_lost);
@@ -421,6 +442,7 @@ impl Machine {
             definition: new.definition,
             plan: Some(new.plan),
             by: new.by,
+            from: new.from,
             created: now,
             modified: now,
             settled: now,
@@ -477,6 +499,12 @@ impl Automation {
         self.runs.iter().find(|run| run.id == id)
     }
 
+    /// The one that somebody has wanted with this ID.
+    pub fn run_for(&self, wish: &str) -> Option<&Run> {
+        let mut runs = self.runs.iter();
+        runs.find(|run| matches!(&run.cause, Cause::Hand(it) if it == wish))
+    }
+
     /// From now on, every time up to this one is over.
     fn settle(&mut self, at: Timestamp) {
         self.settled = at;
@@ -515,6 +543,13 @@ impl Automation {
     fn stop_looking(&mut self) {
         let is_timed = |look: &mut Look| matches!(look.cause, Cause::Time { .. });
         self.look.take_if(is_timed);
+    }
+
+    /// Somebody wanted a run now, and its command can't even look.
+    fn end_run_that_looks(&mut self, now: Timestamp, problem: &str) {
+        if self.look.take().is_some() && self.active().is_some() {
+            self.end_run(never_ran(now, problem.to_owned()));
+        }
     }
 
     /// After a start of the host, nobody knows how far the last one has come.
@@ -676,10 +711,10 @@ impl Automation {
         by: Option<GrantId>,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        let cause = Cause::Hand(wish);
-        if self.runs.iter().any(|run| run.cause == cause) {
+        if self.run_for(&wish).is_some() {
             return Ok(());
         }
+        let cause = Cause::Hand(wish);
         if self.is_busy() {
             return Err("It's at work already.".into());
         }
@@ -748,11 +783,15 @@ impl Automation {
         let id = self.id.clone();
         let day = self.plan.as_ref().map(|plan| plan.day(now));
         let Some(run) = self.active_mut() else { return };
+        // The longer it lasts, the longer it takes.
+        let pause = now.duration_since(run.created) / 2;
+        let pause = pause.clamp(SHORTEST_PAUSE, LONGEST_PAUSE);
+        if matches!(news, News::Given | News::Cost(_) | News::Ended { .. }) {
+            run.started.get_or_insert(now);
+        }
         match news {
-            News::Given => {
-                run.started.get_or_insert(now);
-            }
-            News::Busy => run.again = Some(now + PAUSE),
+            News::Given => {}
+            News::Busy => run.again = Some(now + pause),
             News::Cost(cost) => {
                 let more = cost.saturating_sub(run.cost);
                 run.cost = run.cost.max(cost);
@@ -772,17 +811,25 @@ impl Automation {
                     why: Why::Outage, ..
                 },
                 ..
-            } if now.duration_since(run.created) < PATIENCE => run.again = Some(now + PAUSE),
+            } if now.duration_since(run.created) < PATIENCE => run.again = Some(now + pause),
             News::Ended {
                 how,
                 said,
                 is_quiet,
-            } => self.end_run(Ended {
-                at: now,
-                how,
-                said,
-                is_quiet,
-            }),
+            } => {
+                if let End::Failed {
+                    why: Why::Outage, ..
+                } = how
+                {
+                    actions.push(Action::GiveUp(id, run.id));
+                }
+                self.end_run(Ended {
+                    at: now,
+                    how,
+                    said,
+                    is_quiet,
+                });
+            }
             News::Refused(problem) => self.end_run(never_ran(now, problem)),
             News::Gone(problem) => {
                 self.end_run(never_ran(now, problem.clone()));
@@ -967,7 +1014,7 @@ pub fn at_limit(plan: &Plan) -> String {
 
 /// If it's much too far away, the clock was set back since then.
 fn is_time(now: Timestamp, at: Timestamp) -> bool {
-    now >= at || at.duration_since(now) > PAUSE
+    now >= at || at.duration_since(now) > LONGEST_PAUSE
 }
 
 fn lines(text: &str) -> Vec<String> {

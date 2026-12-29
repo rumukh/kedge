@@ -516,6 +516,8 @@ impl Job {
             Self::AddFile(_, reply) => reply.send(Err::<(), _>(fault.clone())),
             Self::Prompt { answer, .. } => answer.send(hub, Err(fault.clone())),
             Self::Where(work) => work(Err(fault.clone())),
+            Self::Run(job) => job.refuse(fault),
+            Self::About(answer) => drop(answer.send(Err(fault.clone()))),
             // It finds out by itself.
             Self::Then(work) => work(),
             _ => {}

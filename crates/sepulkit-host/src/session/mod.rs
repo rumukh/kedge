@@ -7,6 +7,7 @@ mod carry_out;
 mod coming;
 mod open;
 mod pictures;
+pub mod run;
 pub mod summary;
 mod work;
 
@@ -29,7 +30,7 @@ use ahp_types::{
     state::{ModelSelection, SessionActiveClient, Snapshot, SnapshotState},
 };
 use sepulkit_core::{
-    agent::{Input, NoteReason, Prompt},
+    agent::{Input, ModelChoice, NoteReason, Prompt},
     id::{ExecutionId, GrantId, RequestId, SessionId},
     message::UserMessage,
 };
@@ -48,7 +49,8 @@ use self::{
     carry_out::{Accepted, Trouble},
     coming::{Arrival, Coming},
     open::Open,
-    summary::Marks,
+    run::{About, RunJob},
+    summary::{Marks, RunOf},
 };
 use crate::{
     handover::Business,
@@ -102,6 +104,8 @@ pub enum Job {
         action: Box<StateAction>,
         connection: ConnectionId,
         origin: ActionOrigin,
+        /// See [`Marks::zone`].
+        zone: Option<Arc<str>>,
         answer: Answer,
     },
     UseModel(ModelSelection, Reply),
@@ -118,6 +122,15 @@ pub enum Job {
         prompt: Prompt,
         answer: Answer,
     },
+    /// From an automation.
+    Run(Box<RunJob>),
+    /// An automation wants to know this.
+    About(oneshot::Sender<Result<About, Fault>>),
+    /// The next run of the automation has begun that had made this session.
+    TidyUp,
+    /// The automation doesn't know anything of this session any more, and there was nothing to report.
+    /// The text is the name of the session.
+    Forget(String),
     /// A client that took part in the session has gone.
     Left {
         client: String,
@@ -184,7 +197,9 @@ impl Job {
             | Self::AddFile(..)
             | Self::Then(_)
             | Self::Where(_)
-            | Self::Prompt { .. } => true,
+            | Self::Prompt { .. }
+            | Self::Run(_)
+            | Self::About(_) => true,
             _ => false,
         }
     }
@@ -271,6 +286,32 @@ impl Answer {
                 };
                 hub.reject(connection, &channel, &action, &origin, &problem);
             }
+        }
+    }
+}
+
+/// A new session.
+struct Create {
+    name: String,
+    /// `None` means the user's home folder.
+    folder: Option<PathBuf>,
+    client: Option<(SessionActiveClient, ConnectionId)>,
+    /// Empty if the first prompt says what it's about.
+    title: String,
+    /// `None` means the one that was chosen last.
+    model: Option<ModelChoice>,
+    run: Option<RunOf>,
+}
+
+impl Create {
+    fn new(name: String, folder: Option<PathBuf>) -> Self {
+        Self {
+            name,
+            folder,
+            client: None,
+            title: String::new(),
+            model: None,
+            run: None,
         }
     }
 }
@@ -527,7 +568,10 @@ impl Actor {
                 client,
                 reply,
             } => {
-                let created = self.create(name, folder, client);
+                let created = self.create(Create {
+                    client,
+                    ..Create::new(name, folder)
+                });
                 reply.send(created.map(|()| Value::Null));
             }
             Job::Delete { name, reply } => self.delete(name, reply),
@@ -552,10 +596,14 @@ impl Actor {
                 action,
                 connection,
                 origin,
+                zone,
                 answer,
             } => {
                 let done = match self.open() {
-                    Ok(open) => open.carry_out(part, *action, origin, connection, by),
+                    Ok(open) => {
+                        open.note_zone(&action, zone.as_deref());
+                        open.carry_out(part, *action, origin, connection, by)
+                    }
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(answer, done);
@@ -588,6 +636,17 @@ impl Actor {
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(answer, done);
+            }
+            Job::Run(job) => self.do_run(*job),
+            Job::About(answer) => {
+                let about = self.open().map(|open| open.about());
+                let _ = answer.send(about);
+            }
+            Job::TidyUp => self.tidy_up(),
+            Job::Forget(name) => {
+                if self.is_forgettable() {
+                    self.delete_for(name, None);
+                }
             }
             Job::Outdated => {
                 if self.open.as_ref().is_some_and(Open::may_be_replaced) {
@@ -748,12 +807,15 @@ impl Actor {
         Ok(())
     }
 
-    fn create(
-        &mut self,
-        name: String,
-        folder: Option<PathBuf>,
-        client: Option<(SessionActiveClient, ConnectionId)>,
-    ) -> Result<(), Fault> {
+    fn create(&mut self, new: Create) -> Result<(), Fault> {
+        let Create {
+            name,
+            folder,
+            client,
+            title,
+            model,
+            run,
+        } = new;
         let host = self.host.clone();
         if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
             return Err(StoreError::AlreadyExists.into());
@@ -769,9 +831,9 @@ impl Actor {
             .ok_or_else(|| Fault::invalid(format!("There's no folder {}.", folder.display())))?;
         let new = NewSession {
             id: self.id,
-            title: String::new(),
+            title,
             folder: folder.clone(),
-            model: host.default_model()?,
+            model: model.map_or_else(|| host.default_model(), Ok)?,
         };
         let created = host.store.create(new, host.setup("".into()), now());
         if matches!(created, Err(StoreError::AlreadyExists)) {
@@ -781,6 +843,7 @@ impl Actor {
         let marks = Marks {
             name: Some(name).filter(|name| names::is_special(name)),
             project: Some(summary::project_of(&folder)),
+            run,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
@@ -840,6 +903,11 @@ impl Actor {
             by.push(self.by);
             return;
         }
+        self.delete_for(name, Some(reply));
+    }
+
+    /// `None` if nobody waits for that.
+    fn delete_for(&mut self, name: String, reply: Option<Reply>) {
         if let Some(open) = &mut self.open {
             // If deleting fails, the agent mustn't go on as if nothing had happened.
             open.report(Input::Hold);
@@ -849,7 +917,7 @@ impl Actor {
         }
         let ending = Ending::Delete {
             name,
-            replies: vec![reply],
+            replies: reply.into_iter().collect(),
             by: vec![self.by],
         };
         self.ending = Some((ending, Instant::now() + LONGEST_END));

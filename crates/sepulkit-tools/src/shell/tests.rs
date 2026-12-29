@@ -13,6 +13,7 @@ use sepulkit_core::tool::ToolOutcome;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::testing::{Session, link_folder, text, write_program};
@@ -92,6 +93,60 @@ async fn a_shell_that_works_passes_its_try() {
     let _turn = turn().await;
     for shell in shells() {
         assert_eq!(shell.try_out(), Ok(()));
+    }
+}
+
+/// What an automation looks for.
+#[tokio::test]
+async fn the_host_gets_what_a_command_prints_or_why_it_does_not_work() {
+    let _turn = turn().await;
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("notes.txt"), "one\ntwo\n").unwrap();
+    let cancel = CancellationToken::new();
+    for shell in shells() {
+        let commands = Commands::new(&shell);
+        let run = async |powershell: &str, bash: &str, seconds: u64| {
+            let (command, limit) = (on(powershell, bash).into(), Duration::from_secs(seconds));
+            let folder = folder.path().to_owned();
+            commands.run(command, folder, limit, &cancel).await
+        };
+        let printed = run("Get-Content notes.txt", "cat notes.txt", 60).await;
+        assert_eq!(printed.unwrap().trim_end(), "one\ntwo");
+        let nothing = run("findstr three notes.txt", "grep three notes.txt", 60).await;
+        assert_eq!(nothing.unwrap().trim_end(), "");
+        let colours = run(
+            "Write-Output \"$([char]27)[31mred$([char]27)[0m\"",
+            r"printf '\033[31mred\033[0m\n'",
+            60,
+        );
+        assert_eq!(colours.await.unwrap().trim_end(), "red");
+        for (powershell, bash, seconds, problem) in [
+            (
+                "'half'; exit 3",
+                "echo half; exit 3",
+                60,
+                "exit code 3. half",
+            ),
+            (
+                "'x' * 100000",
+                "head -c 100000 /dev/zero | tr '\\0' x",
+                60,
+                "more than 64 KB",
+            ),
+            (
+                "Start-Sleep 60",
+                "sleep 60",
+                1,
+                "come to an end after 1 seconds",
+            ),
+        ] {
+            let error = run(powershell, bash, seconds).await.unwrap_err();
+            assert!(error.contains(problem), "{error}");
+        }
+        let gone = folder.path().join("gone");
+        let limit = Duration::from_secs(60);
+        let error = commands.run("echo a".into(), gone, limit, &cancel).await;
+        assert!(error.unwrap_err().contains("no folder"));
     }
 }
 

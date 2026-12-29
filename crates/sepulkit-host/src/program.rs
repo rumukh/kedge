@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use sepulkit_core::model::ModelErrorKind;
+use sepulkit_core::{agent::Limits, model::ModelErrorKind};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::{DATA, Own, PROGRAMS, Place};
 use sepulkit_models::{
@@ -19,7 +19,9 @@ use sepulkit_store::Store;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tools::Tools;
 
-use crate::{Account, KEEP_CONTENT, LINGER, PATIENCE, Parts, Programs, SignedIn, User, start};
+use crate::{
+    Account, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, PATIENCE, Parts, Programs, SignedIn, User, start,
+};
 
 pub fn main() -> ExitCode {
     start::main_with_check(check, parts)
@@ -44,6 +46,9 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     Ok(Parts {
         programs: programs(),
         access: tools.access(),
+        commands: tools.commands(),
+        clock: Box::new(jiff::Timestamp::now),
+        look_at_clock: LOOK_AT_CLOCK,
         models: Arc::new(models.map_err(|error| error.message)?),
         account: Arc::new(CopilotAccount(copilot)),
         first_use: FIRST_USE,
@@ -56,6 +61,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
             move |files| tools.protect(protected(files))
         }),
         warm_up: Box::new(move || tools.warm_up()),
+        limits: Limits::default(),
         linger: LINGER,
         patience: PATIENCE,
         keep_content: KEEP_CONTENT,

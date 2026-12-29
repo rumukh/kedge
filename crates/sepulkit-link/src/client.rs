@@ -69,7 +69,9 @@ pub use self::{
 };
 use crate::{
     devices::{CHANGE_DEVICE, Rights},
-    extension::{self, AddressesChanged, Dispatched, Identity, LISTENING, Resume, Welcome},
+    extension::{
+        self, AddressesChanged, Dispatched, Identity, Introduction, LISTENING, Resume, Welcome,
+    },
     extensions::ONLY_ONCE,
     pipe::{self, LONGEST_REQUEST, Lines, Stream, Traffic},
     place::Place,
@@ -78,6 +80,7 @@ use crate::{
         reach::Way,
         tls::{self, Trouble},
     },
+    when::own_zone,
 };
 
 /// The versions of AHP that this client speaks.
@@ -1376,7 +1379,10 @@ impl Driver {
         if self.host.is_none() {
             let params = InitializeParams {
                 channel,
-                meta: None,
+                meta: extension::to_meta(&Introduction {
+                    time_zone: own_zone(),
+                    rests: false,
+                }),
                 protocol_versions: VERSIONS.map(str::to_owned).into(),
                 client_id: self.id.clone(),
                 client_info: Some(Implementation {
@@ -1397,6 +1403,7 @@ impl Driver {
             meta: extension::to_meta(&Resume {
                 turns: turns.collect(),
                 host: self.host.as_ref().map(|host| host.identity.instance),
+                time_zone: own_zone(),
             }),
             client_id: self.id.clone(),
             last_seen_server_seq: i64::try_from(self.seen).unwrap_or(i64::MAX),

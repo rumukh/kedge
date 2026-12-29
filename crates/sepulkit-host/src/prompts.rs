@@ -40,9 +40,12 @@ struct Extra {
     /// The fields of the AHP message that aren't anywhere else.
     #[serde(skip_serializing_if = "Map::is_empty")]
     message: Map<String, Value>,
-    /// Only extensions and the [import](sepulkit_import) have this.
+    /// Only extensions, automations and the [import](sepulkit_import) have this.
     #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<Sender>,
+    /// People only see the first part. The others say something about it to the model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    only_first: bool,
 }
 
 /// Who has written a prompt, if it wasn't the user.
@@ -111,6 +114,42 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
     }
 }
 
+/// An automation starts an agent with this. The first part is what it was told to say. What the model
+/// has to know about that follows, see [`automations`](crate::automations), and people see the last
+/// part of it as an attachment with this label.
+pub fn from_automation(
+    id: PromptId,
+    name: &str,
+    parts: Vec<String>,
+    attached: Option<(String, String)>,
+) -> Prompt {
+    let attached = attached.map(
+        |(label, text)| json!([{ "type": "simple", "label": label, "modelRepresentation": text }]),
+    );
+    let attached = attached.map(|it| ("attachments".to_owned(), it));
+    let extra = Extra {
+        message: attached.into_iter().collect(),
+        from: Some(Sender {
+            kind: "automation".into(),
+            name: Some(name.to_owned()),
+        }),
+        only_first: true,
+        ..Extra::default()
+    };
+    let parts = parts.iter().map(|part| Part::Text(without_notes(part)));
+    Prompt {
+        id,
+        message: UserMessage {
+            author: Author::User,
+            parts: parts.collect(),
+        },
+        delivery: Delivery::Queue,
+        model: None,
+        extra: json!(extra),
+        by: None,
+    }
+}
+
 /// Turns the message of a client into a prompt. `model` is the one that the client has chosen for
 /// it. Blocks if the message has images, because those are saved.
 pub fn read(
@@ -150,7 +189,7 @@ pub fn read(
     let extra = Extra {
         id: names::is_special(name).then(|| name.to_owned()),
         message: fields,
-        from: None,
+        ..Extra::default()
     };
     let extra = match extra.id.is_none() && extra.message.is_empty() {
         true => Value::Null,
@@ -283,12 +322,13 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
     let Extra {
         message: mut fields,
         from,
+        only_first,
         ..
     } = Extra::read(extra);
     let mut parts = message.parts.iter();
     let mut texts = Vec::new();
     let is_from_extension = from.as_ref().is_some_and(|from| from.kind == "extension");
-    if fields.contains_key("attachments") || is_from_extension {
+    if fields.contains_key("attachments") || is_from_extension || only_first {
         // The other parts come from the attachments, or say who has sent it.
         texts.extend(parts.next().and_then(as_text));
     } else {

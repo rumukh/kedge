@@ -2,14 +2,17 @@
 
 use std::collections::HashMap;
 
-use ahp::reducers::{apply_action_to_chat, apply_action_to_root, apply_action_to_session};
+use ahp::reducers::{
+    apply_action_to_automation, apply_action_to_chat, apply_action_to_root, apply_action_to_session,
+};
 use ahp_types::{
     actions::StateAction,
     common::{ROOT_RESOURCE_URI, Uri},
-    state::{ChatState, RootState, SessionState, SnapshotState},
+    state::{AutomationState, ChatState, RootState, SessionState, SnapshotState},
 };
 
 use crate::{
+    automations::AUTOMATIONS,
     client::Event,
     devices::{DEVICES, DevicesState},
     extension::{self, HostState},
@@ -26,6 +29,7 @@ pub struct Mirror {
     pub chats: HashMap<Uri, ChatState>,
     pub extensions: Option<ExtensionsState>,
     pub panels: HashMap<Uri, PanelState>,
+    pub automations: Option<AutomationState>,
 }
 
 impl Mirror {
@@ -42,6 +46,7 @@ impl Mirror {
                     SnapshotState::Chat(chat) => {
                         self.chats.insert(channel, *chat);
                     }
+                    SnapshotState::Automations(state) => self.automations = Some(*state),
                     SnapshotState::Unknown(state) if channel == extension::HOST => {
                         self.host = serde_json::from_value(state).ok();
                     }
@@ -87,6 +92,10 @@ impl Mirror {
                     && let Some(root) = &mut self.root
                 {
                     apply_action_to_root(root, action);
+                } else if channel == AUTOMATIONS
+                    && let Some(automations) = &mut self.automations
+                {
+                    apply_action_to_automation(automations, action);
                 }
             }
             Event::Gone(channel) => {

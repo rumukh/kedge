@@ -33,9 +33,11 @@ use crate::{
     trust::{CurrentSettings, UNTRUSTED},
 };
 
+mod commands;
 mod meaning;
 mod output;
 mod own_programs;
+pub use commands::Commands;
 use output::Output;
 pub use own_programs::OwnPrograms;
 

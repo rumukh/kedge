@@ -8,7 +8,7 @@
 //! | [`Identity`] in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
 //! | [`Welcome`], in the same place | What a client on another device may do, and where the device can be reached |
 //! | [`ADDRESSES_CHANGED`] and [`LISTENING`], for other devices | Where the host can be reached from now on, and that it's still receiving a long message |
-//! | [`Introduction`] in the parameters of `initialize` | A phone in a pocket doesn't say anything for long, and it isn't gone |
+//! | [`Introduction`] in the parameters of `initialize` | A phone in a pocket doesn't say anything for long, and it isn't gone. And 9:00 is somewhere else at another time |
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
@@ -25,6 +25,7 @@
 //! | [`ImageInText`] in the `contentRef`s of answers | Where in the text an image belongs, and how large it is |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
+//! | Everything in [`automations`](crate::automations) | What AHP doesn't have for prompts that start by themselves |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Sepulkit runs |
 //! | Everything in [`versions`](crate::versions) | Changing Sepulkit itself while it runs |
@@ -115,14 +116,18 @@ impl From<Identity> for Welcome {
     }
 }
 
-/// What a client on another device can say about itself when it says hello for the first time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What a client can say about itself when it says hello for the first time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Introduction {
+    /// The time zone of its user, such as `Europe/Berlin`. The host may be somewhere else, and have
+    /// another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     /// Whether it sleeps most of the time and still wants to hear of something. Then the host waits
     /// much longer until it takes the connection for dead, see [`Welcome::silence`]. Each device has
     /// one of these connections at most: a new one ends the last one.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub rests: bool,
 }
 
@@ -165,6 +170,9 @@ pub struct Resume {
     /// has missed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<Uuid>,
+    /// See [`Introduction::time_zone`]. By now, it can be another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
 
 /// A request with the parameters of AHP's `dispatchAction` that does the same, but has an answer:
@@ -560,6 +568,10 @@ pub struct SessionExtra {
     /// anyway: before the first one, after a long break, or if another level was just chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_of_new_level: Option<Cost>,
+    /// The time zone of whoever has written the last prompt, such as `Europe/Berlin`. When the agent
+    /// sets up something for 9:00, it's 9:00 there. Missing in lists, and if nobody knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {

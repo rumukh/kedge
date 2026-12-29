@@ -10,8 +10,8 @@ use ahp_types::{
     common::Uri,
     notifications::PartialSessionSummary,
     state::{
-        ChatState, ChatSummary, Message, ProjectInfo, SessionChatSummary, SessionLifecycle,
-        SessionState, SessionStatus, SessionSummary,
+        AutomationSessionOrigin, ChatState, ChatSummary, Message, ProjectInfo, SessionChatSummary,
+        SessionLifecycle, SessionOrigin, SessionState, SessionStatus, SessionSummary,
     },
 };
 use sepulkit_core::{agent::Status, id::SessionId};
@@ -23,6 +23,7 @@ use sepulkit_link::{
 use sepulkit_store::{Listed, SessionInfo, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::{models::PROVIDER, names};
 
@@ -50,6 +51,42 @@ pub struct Marks {
     /// See [`project_of`]. `None` if that's the same as what the import says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// If it was made for a run of an automation, which one that was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunOf>,
+    /// The user has done something in that session since then, so it's theirs now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
+    /// While a run is going on: whether the user had read everything before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_before_run: Option<bool>,
+    /// How many automations have led to what the agent does, without a word of the user in between.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub links: u32,
+    /// The time zone of whoever has written the last prompt, if that's known. If they talk about
+    /// 9:00, it's theirs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunOf {
+    /// The name that its client has given to it.
+    pub automation: String,
+    pub id: Uuid,
+}
+
+impl RunOf {
+    fn origin(&self) -> SessionOrigin {
+        SessionOrigin::Automation(AutomationSessionOrigin {
+            automation: names::automation_uri(&self.automation),
+            run: names::run_uri(self.id),
+        })
+    }
 }
 
 impl Marks {
@@ -202,7 +239,7 @@ pub fn summary(
         title: title(info),
         status: status(info.status, marks.read, is_archived),
         activity,
-        origin: None,
+        origin: marks.run.as_ref().map(RunOf::origin),
         project: project(info, marks, source),
         working_directories: has_folder.then(|| vec![files::uri(&info.folder)]),
         annotations: None,
@@ -335,7 +372,7 @@ pub fn state(summary: &SessionSummary, chats: Vec<ChatSummary>) -> SessionState 
         title: summary.title.clone(),
         status: summary.status,
         activity: None,
-        origin: None,
+        origin: summary.origin.clone(),
         project: summary.project.clone(),
         working_directories: summary.working_directories.clone(),
         annotations: None,

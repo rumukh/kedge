@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    Parts,
+    Parts, automations,
     connection::{self, Who},
     devices::Devices,
     handover::{self, Handover},
@@ -354,6 +354,7 @@ fn run(
             let host = host.clone();
             move || host.notices.complete(&host)
         });
+        work.spawn(automations::run(host.clone()));
         work.spawn({
             let extensions = host.extensions.all.clone();
             async move { extensions.check_again().await }

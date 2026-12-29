@@ -8,20 +8,34 @@ use std::{
     time::Duration,
 };
 
+use sepulkit_core::agent::Limits;
 use sepulkit_host::{Parts, Programs};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
-    COPILOT, FakeAccount, Flavour, KEEP_CONTENT, LINGER, PATIENCE, hosts, script::ScriptedModel,
-    tools,
+    COPILOT, FakeAccount, Flavour, KEEP_CONTENT, LINGER, PATIENCE, RETRIES, hosts,
+    script::ScriptedModel, tools,
 };
 use sepulkit_tools::Tools;
 
+fn number(name: &str) -> Option<u32> {
+    let number = std::env::var(name).ok()?;
+    Some(number.parse().expect("a number"))
+}
+
 /// In milliseconds, from the environment.
 fn duration(name: &str) -> Option<Duration> {
-    let millis = std::env::var(name).ok()?;
-    Some(Duration::from_millis(millis.parse().expect("a number")))
+    Some(Duration::from_millis(number(name)?.into()))
+}
+
+/// Tests move the clock of automations with a file that says by how many seconds it's wrong.
+fn clock(file: std::path::PathBuf) -> sepulkit_host::Clock {
+    Box::new(move || {
+        let wrong = fs::read_to_string(&file).unwrap_or_default();
+        let wrong: i64 = wrong.trim().parse().unwrap_or(0);
+        jiff::Timestamp::now() + jiff::SignedDuration::from_secs(wrong)
+    })
 }
 
 fn check(_: &Place) -> Result<(), String> {
@@ -61,6 +75,7 @@ fn main() -> ExitCode {
         // Cargo doesn't always put all programs into the same folder.
         let probe = std::env::var_os("SEPULKIT_TEST_PROBE").map_or(probe, Into::into);
         let crash = place.folder.join("crash");
+        let real = Tools::new(Vec::new())?;
         // Tests that need them say where they are.
         let find =
             |variable, name: &str| std::env::var_os(variable).map_or(own.join(name), Into::into);
@@ -70,7 +85,10 @@ fn main() -> ExitCode {
                 builder: find("SEPULKIT_BUILDER", "sepulkit-builder"),
                 app: std::env::var_os("SEPULKIT_APP").map(Into::into),
             },
-            access: Tools::new(Vec::new())?.access(),
+            access: real.access(),
+            commands: real.commands(),
+            clock: clock(place.folder.join(sepulkit_tests::CLOCK)),
+            look_at_clock: Duration::from_millis(100),
             models: Arc::new(models),
             account: Arc::new(FakeAccount::default()),
             first_use: "Making up some models.",
@@ -89,6 +107,10 @@ fn main() -> ExitCode {
                 let is_wanted = fs::remove_file(&crash).is_ok();
                 assert!(!is_wanted, "the test wants a session to crash");
             }),
+            limits: Limits {
+                retries: number(RETRIES).unwrap_or(Limits::default().retries),
+                ..Limits::default()
+            },
             linger: duration(LINGER).unwrap_or(sepulkit_host::LINGER),
             patience: duration(PATIENCE).unwrap_or(sepulkit_host::PATIENCE),
             keep_content: duration(KEEP_CONTENT).unwrap_or(sepulkit_host::KEEP_CONTENT),

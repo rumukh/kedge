@@ -26,7 +26,7 @@ use crate::{
 const LATER: Duration = Duration::from_secs(4);
 
 /// Everything that it has said about that, the newest at the end.
-fn said(it: &Follower) -> Vec<Attention> {
+pub fn said(it: &Follower) -> Vec<Attention> {
     let said = it.events.iter().filter_map(|event| match event {
         Event::State(snapshot) if snapshot.resource == ATTENTION => match &snapshot.state {
             SnapshotState::Unknown(state) => Attention::deserialize(state).ok(),
@@ -45,7 +45,7 @@ fn needs(it: &Follower) -> Option<Vec<Need>> {
     last.is_complete.then_some(last.needs)
 }
 
-async fn phone(rig: &Rig) -> Follower {
+pub async fn phone(rig: &Rig) -> Follower {
     let mut phone = rig.client().await;
     phone.client.subscribe(ATTENTION, None).await.unwrap();
     phone.until("everything that needs the user", needs).await;
@@ -53,7 +53,7 @@ async fn phone(rig: &Rig) -> Follower {
 }
 
 /// Waits until this is all that needs the user.
-async fn until(phone: &mut Follower, wanted: &[(NeedKind, &str)]) -> Vec<Need> {
+pub async fn until(phone: &mut Follower, wanted: &[(NeedKind, &str)]) -> Vec<Need> {
     phone
         .until(&format!("{wanted:?}"), |it| {
             let needs = needs(it)?;

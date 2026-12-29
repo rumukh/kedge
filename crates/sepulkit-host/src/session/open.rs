@@ -319,8 +319,8 @@ impl Open {
 
     /// Whether the user may come back to this conversation soon.
     fn keeps_cache(&self) -> bool {
-        let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
-        self.host.settings.keep_cache && !is_archived && !self.marks.chat_archived
+        let is_archived = self.is_archived() || self.marks.chat_archived;
+        self.host.settings.keep_cache && !is_archived && !self.is_only_for_run()
     }
 
     /// The same for something that nobody waits for.
@@ -959,10 +959,11 @@ impl Open {
         self.show_waiting_first(&mut events);
         for event in events {
             match &event {
-                Event::TurnStarted { model, .. } => {
+                Event::TurnStarted { turn, model, .. } => {
                     self.model.clone_from(&model.model);
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
+                    self.note_before_run(*turn);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),
@@ -1001,6 +1002,11 @@ impl Open {
                     host.sign_in_has_ended(self.sign_in, &failure.message);
                 }
             }
+            let ended = match &event {
+                Event::TurnEnded { turn, end, .. } => Some((*turn, end.clone())),
+                _ => None,
+            };
+            self.tell_automation(&event);
             let show = Show {
                 talk: self.id.into(),
                 chat: &self.chat,
@@ -1009,6 +1015,9 @@ impl Open {
             };
             for action in show.event(event) {
                 self.tell_chat(action);
+            }
+            if let Some((turn, end)) = ended {
+                self.run_has_ended(turn, &end);
             }
             if let Some(title) = title
                 && let Err(error) = self.agent.set_title(title)
@@ -1357,6 +1366,7 @@ impl Open {
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
             cost_of_new_level: of_new_level.map(show::cost),
+            time_zone: self.marks.zone.clone(),
         })
     }
 
@@ -1383,8 +1393,7 @@ impl Open {
     /// Somebody goes on with a session that was archived in the program that it comes from. So it
     /// isn't archived any more, and everyone gets to know that.
     fn want_back(&mut self) {
-        let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
-        if is_archived && self.marks.archived.is_none() {
+        if self.is_archived() && self.marks.archived.is_none() {
             self.set_archived(false);
         }
     }
