@@ -4,7 +4,7 @@
 use super::{
     Language,
     files::value,
-    rules::{concerns_only_this_computer, is_in_local_cluster, words},
+    rules::{is_in_local_cluster, words},
 };
 
 pub fn is_option(argument: &str) -> bool {
@@ -138,50 +138,86 @@ const ALIASES: &[(&str, &str)] = &[
     ("ps gps", "get-process"),
 ];
 
-/// The arguments of a program with which it can change something, if that's only some of them.
-pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
-    let only = |at: usize| Some(&arguments[at..at + 1]);
-    let is_plain = |argument: &String| !is_option(argument);
+/// Programs that build something. They change the folder that they're in, or one that they're told.
+/// Most of their words are names of something else: `npm run build`.
+pub fn builds(name: &str) -> bool {
+    const BUILDING: &str = "pip pip3 uv poetry npm npx pnpm yarn bun cargo go dotnet docker podman \
+         make just gh";
+    BUILDING.split_whitespace().any(|it| it == name)
+}
+
+/// The arguments with which a program can change something.
+pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Vec<&'a str> {
+    /// What these name is only read.
+    const GIVEN: &str = "-r --requirement -c --constraint -f --file --manifest-path --path --project \
+         --env-file --config";
+    let has = |option| find_option(arguments, option).is_some();
+    let all = || arguments.iter().map(String::as_str).collect();
+    let words = words(name, arguments);
+    let from = |at: usize| words.get(at..).unwrap_or_default().to_vec();
+    let only = |word: Option<&&'a str>| word.into_iter().copied().collect();
     match name {
-        "rsync" | "scp" => only(arguments.iter().rposition(is_plain)?),
-        "zip" => only(arguments.iter().position(is_plain)?),
-        "7z" if ["a", "u"].contains(&&**arguments.first()?) => {
-            only(1).filter(|it| is_plain(&it[0]))
+        // They can also take something away from where it was.
+        "rsync" if has("--remove-source-files") => all(),
+        "zip" if has("-m") || has("--move") => all(),
+        "7z" if arguments.iter().any(|it| it == "-sdel") => all(),
+        "rsync" | "scp" => from(1),
+        "zip" => only(words.first()),
+        "7z" if matches!(words.first(), Some(&("a" | "u"))) => only(words.get(1)),
+        "docker" | "podman" if words.contains(&"cp") => only(words.last()),
+        "gh" if !words.iter().any(|it| ["clone", "download"].contains(it)) => Vec::new(),
+        _ if builds(name) => {
+            let mut arguments = arguments.iter();
+            let mut changed = Vec::new();
+            while let Some(argument) = arguments.next() {
+                match GIVEN.split_whitespace().any(|it| it == argument) {
+                    true => drop(arguments.next()),
+                    false => changed.push(argument.as_str()),
+                }
+            }
+            changed
         }
-        _ => None,
+        _ => all(),
     }
 }
 
 /// Whether a program does nothing to the files that are given to it, or only what `files.rs` knows.
 pub fn only_reads(name: &str, arguments: &[String]) -> bool {
-    /// They only change the folder that they're in, or one that they're told.
-    const BUILDING: &str = "pip pip3 uv poetry npm npx pnpm yarn bun cargo go dotnet docker podman \
-         make just pytest code gh";
-    const PLACES: [&str; 6] = ["--target", "-t", "--prefix", "-C", "--directory", "--root"];
-    if BUILDING.split_whitespace().any(|it| it == name) && value(arguments, &PLACES).is_none()
+    /// `files.rs` knows what these change.
+    const KNOWN: &str = "cp copy-item sed gsed perl";
+    /// Nobody knows what's in there, but nothing happens to the files themselves.
+    const RUNNING: &str = "source . pytest code";
+    [KNOWN, RUNNING]
+        .iter()
+        .any(|names| names.split(' ').any(|it| it == name))
         || ["tar", "bsdtar"].contains(&name) && !unpacks(name, arguments)
-    {
-        return true;
-    }
+        || reads(name, arguments)
+}
+
+/// Whether nothing at all is different after a program has run.
+fn reads(name: &str, arguments: &[String]) -> bool {
     const READING: &str = "cat less more head tail ls stat file wc grep egrep fgrep rg diff cmp \
          comm cd echo printf test [ md5sum sha256sum sha1sum realpath readlink dirname basename \
          tree bat jq yq awk gawk cut tr sort uniq nl column shuf tac strings hexdump xxd od base64 \
-         du find fd fdfind sed gsed perl cp source . pushd \
+         du find fd fdfind pushd which type date whoami hostname uname id ps jobs wait \
          get-content get-childitem get-item select-string test-path resolve-path convert-path \
          join-path split-path set-location push-location get-acl get-filehash get-itemproperty \
          import-csv import-clixml write-output write-host format-hex compare-object measure-object \
-         copy-item";
-    const READING_GIT: &str =
-        "status log diff show ls-files rev-parse branch remote fetch blame grep";
+         get-command get-date get-process";
+    /// Of the files in the folder, at least.
+    const READING_GIT: &str = "status log diff show ls-files rev-parse branch remote fetch blame grep \
+         add commit push tag";
     READING.split_whitespace().any(|reading| reading == name)
         && !(name == "yq" && find_option(arguments, "-i").is_some())
         || name.starts_with("[io.path]::")
         || name.starts_with("[io.file]::read")
         || name.starts_with("[io.file]::exists")
         || name == "git"
-            && words(name, arguments)
-                .first()
-                .is_some_and(|word| READING_GIT.split(' ').any(|reading| reading == *word))
+            && words(name, arguments).first().is_some_and(|word| {
+                READING_GIT
+                    .split_whitespace()
+                    .any(|reading| reading == *word)
+            })
 }
 
 /// Whether a program adds something to files.
@@ -209,17 +245,35 @@ pub fn makes_nothing(name: &str, arguments: &[String]) -> bool {
     const NOTHING: &str = "rm rmdir unlink remove-item sleep start-sleep kill stop-process clear \
          cls clear-host true false exit out-null foreach-object where-object select-object \
          sort-object";
-    only_reads(name, arguments) || NOTHING.split_whitespace().any(|it| it == name)
+    reads(name, arguments) || NOTHING.split_whitespace().any(|it| it == name)
 }
 
 /// Whether a program puts files into the current folder without saying which ones.
 pub fn unpacks(name: &str, arguments: &[String]) -> bool {
+    let has = |option| find_option(arguments, option).is_some();
     match name {
         "tar" | "bsdtar" => {
-            let first = arguments.first().map(String::as_str).unwrap_or_default();
-            !first.contains(['c', 't']) && first != "--create" && first != "--list"
+            // `xzf` is as good as `-xzf`.
+            let first = arguments.first().filter(|first| !is_option(first));
+            first.is_some_and(|first| first.contains('x'))
+                || has("-x")
+                || has("--extract")
+                || has("--get")
         }
-        "unzip" | "7z" | "expand-archive" | "git" => true,
+        "curl" => has("-O") || has("--remote-name") || has("--remote-name-all"),
+        "wget" => !has("-O") && !has("--output-document") && !has("--spider"),
+        "gh" => {
+            let words = words(name, arguments);
+            words.iter().any(|it| ["clone", "download"].contains(it))
+        }
+        "docker" | "podman" => {
+            let words = words(name, arguments);
+            words.contains(&"cp") && words.last().is_some_and(|to| !to.contains(':'))
+        }
+        "7z" => !arguments
+            .first()
+            .is_some_and(|it| ["l", "t"].contains(&&**it)),
+        "unzip" | "expand-archive" | "git" => true,
         _ => false,
     }
 }
@@ -520,11 +574,10 @@ pub fn elsewhere(
             }
             shell(Some(value(arguments, &["-a", "--args"])?))
         }
-        ("kubectl" | "oc", ["exec", ..])
-            if !concerns_only_this_computer(name, arguments)
-                && !is_in_local_cluster(name, arguments, cluster) =>
-        {
-            after_dashes()?
+        ("kubectl" | "oc", ["exec", ..]) => {
+            // One on this computer is like any other container.
+            let is_here = is_in_local_cluster(name, arguments, cluster);
+            return Some((after_dashes()?, is_here.then(Container::default)));
         }
         ("docker" | "podman" | "nerdctl", ["compose" | "container", verb, ..] | [verb, ..])
         | ("docker-compose" | "podman-compose", [verb, ..])
@@ -575,7 +628,9 @@ fn contained(arguments: &[String]) -> Option<(Vec<String>, Option<Container>)> {
             _ => {}
         }
     }
-    (!line.is_empty()).then_some((line, Some(container)))
+    // Without a program, it's the one of the image. That gets the folders, too.
+    let is_something = !line.is_empty() || !container.mounts.is_empty();
+    is_something.then_some((line, Some(container)))
 }
 
 /// `~/x:/x:rw`, but not `name:/x`, which isn't a folder of this computer.

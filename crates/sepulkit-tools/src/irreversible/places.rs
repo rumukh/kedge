@@ -22,6 +22,8 @@ pub enum Harm {
     Deletes,
     /// The content of a file.
     Replaces,
+    /// The same, but the old one is still there with another name.
+    Changes,
     /// The same, but if a link is there, only that gets another target.
     Links,
     /// Takes something to where temporary files are, so it could be gone soon.
@@ -77,10 +79,9 @@ pub struct Places<'a> {
 
 impl<'a> Places<'a> {
     pub fn new(situation: &'a Situation<'a>) -> Self {
-        let home = situation.start.home.as_deref().map(Path::new);
         Self {
             situation,
-            is_home: home.is_some_and(|home| home.starts_with(situation.project)),
+            is_home: situation.start.has_home_in(situation.project),
             temporary: OnceCell::new(),
             seen: RefCell::default(),
             left: Cell::new(LOOKS),
@@ -120,7 +121,8 @@ impl<'a> Places<'a> {
             Spot::Elsewhere(folder, extent) => {
                 let is_temporary = is_temporary_elsewhere(&folder, extent);
                 // Whether there's something to replace can't be seen from here.
-                if is_temporary || matches!(harm, Harm::Replaces | Harm::Links | Harm::Resets) {
+                let is_here = matches!(harm, Harm::Deletes | Harm::Discards | Harm::Opens);
+                if is_temporary || !is_here {
                     return Ok(());
                 }
                 if is_remote {
@@ -136,7 +138,7 @@ impl<'a> Places<'a> {
         };
         let does = match harm {
             Harm::Deletes => "deletes",
-            Harm::Replaces | Harm::Links => "replaces",
+            Harm::Replaces | Harm::Links | Harm::Changes => "replaces",
             Harm::Discards => "moves",
             Harm::Opens => "changes the permissions of everything in",
             Harm::Resets => "throws away changes in",
@@ -162,7 +164,9 @@ impl<'a> Places<'a> {
                 let is_own = |own: &Path| folder.starts_with(own);
                 (self.is_home || !is_own(self.situation.project))
                     && !scratch.is_some_and(is_own)
-                    && (self.is_temporary(&folder, Extent::Unclear) || self.is_cache(&folder))
+                    && (self.is_temporary(&folder, Extent::Unclear)
+                        || self.is_cache(&folder)
+                        || is_usual_scrap(&folder.join("x")))
             }
             Spot::Elsewhere(folder, _) => is_temporary_elsewhere(&folder, Extent::Unclear),
             Spot::Nothing | Spot::System => false,
@@ -193,6 +197,9 @@ impl<'a> Places<'a> {
         let own = self.situation.own_settings;
         if own.contain(path) {
             return Err(trust::OWN.into());
+        }
+        if harm == Harm::Changes {
+            return Ok(None);
         }
         // What isn't there can't get lost, and a folder isn't replaced by a file. Agents often
         // write helpers outside of the project, and it would be tiresome to be asked each time

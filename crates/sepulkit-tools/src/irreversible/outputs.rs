@@ -51,7 +51,13 @@ impl Walker<'_> {
                 vec![if has_escapes { with_lines(&text) } else { text }]
             }
             "printf" => match arguments {
-                [format, values @ ..] if format.contains('%') => formatted(format, values),
+                [format, values @ ..] if format.contains('%') => {
+                    // The format can be there once for each value.
+                    match self.spend(format.len() * values.len().max(1)) {
+                        true => formatted(format, values),
+                        false => unknown(),
+                    }
+                }
                 [text, ..] => vec![with_lines(text)],
                 [] => Vec::new(),
             },

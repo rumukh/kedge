@@ -5,7 +5,7 @@
 //! or start other programs, and for paths that are written down right there. Everything else is
 //! something that only running it would tell.
 
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 use super::{UNKNOWN, files::within, programs::is_option, walk::MOST};
 
@@ -56,6 +56,8 @@ const KEEPING: &str = "join joinpath resolve Path PurePath str String expanduser
 /// Longer values and arguments aren't followed any more.
 const LONGEST: usize = 4_000;
 const MOST_TOKENS: usize = 200;
+/// In an expression, one of them costs as much as this many characters.
+const TOKEN: usize = 50;
 
 /// The code that a program gets, if it's an interpreter.
 pub fn of(name: &str, arguments: &[String], input: &[String]) -> Option<String> {
@@ -91,8 +93,8 @@ enum Token {
     Sign(char),
 }
 
-/// Paths in the home folder start with `~`.
-pub fn look_through(code: &str, language: &str) -> Vec<Does> {
+/// Paths in the home folder start with `~`. `left` is how many more characters to look at.
+pub fn look_through(code: &str, language: &str, left: &Cell<usize>) -> Vec<Does> {
     let tokens = tokens(code, language);
     let ends = ends(&tokens);
     // In these, a list of files is as good as one, and nothing needs brackets.
@@ -101,6 +103,7 @@ pub fn look_through(code: &str, language: &str) -> Vec<Does> {
         tokens: &tokens,
         ends: &ends,
         variables: HashMap::new(),
+        left,
     };
     let mut found = Vec::new();
     for at in 0..tokens.len() {
@@ -210,6 +213,7 @@ struct Scan<'a> {
     ends: &'a HashMap<usize, usize>,
     /// What's known of their values.
     variables: HashMap<String, Vec<String>>,
+    left: &'a Cell<usize>,
 }
 
 impl<'a> Scan<'a> {
@@ -278,6 +282,13 @@ impl<'a> Scan<'a> {
         });
         let mut all: Vec<String> = Vec::new();
         for (at, token) in tokens.iter().enumerate().take(MOST_TOKENS) {
+            let length: usize = all.iter().map(String::len).sum();
+            let left = self.left.get().saturating_sub(TOKEN + length);
+            self.left.set(left);
+            if left == 0 {
+                // Then it's too long anyway.
+                return Vec::new();
+            }
             let values = match token {
                 Token::Sign(_) => continue,
                 Token::Text { text, .. } if ["HOME", "USERPROFILE"].contains(&&**text) => {
@@ -454,7 +465,7 @@ mod tests {
 
     #[track_caller]
     fn check(language: &str, code: &str, expected: &str) {
-        let found = look_through(code, language)
+        let found = look_through(code, language, &Cell::new(LONGEST * 1_000))
             .into_iter()
             .map(|does| match does {
                 Does::Deletes(path) => format!("-{path}"),
@@ -538,7 +549,8 @@ mod tests {
         }
         // A value can't grow without end, and nothing here goes in circles.
         let doubled = format!("a = '/x'\n{}os.remove(a)", "a = a + a\n".repeat(200));
-        let found = look_through(&doubled, "python");
+        let left = Cell::new(LONGEST * 1_000);
+        let found = look_through(&doubled, "python", &left);
         let is_short = |path: &String| path.starts_with(UNKNOWN) && path.len() <= 2 * LONGEST;
         assert!(matches!(&*found, [Does::Deletes(path)] if is_short(path)));
         let nested = "os.remove(".repeat(3_000);

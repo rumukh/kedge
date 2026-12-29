@@ -20,7 +20,7 @@ fn names_that_say_it_isnt_the_real_thing() {
         task deploy:diff; turbo run release-notes; gh workflow run release-drafter.yml
         DRY_RUN=1 ./scripts/deploy.sh; make deploy DRY_RUN=1; DRYRUN=true npm run deploy
         ./deploy.sh --check; ./deploy.sh --version; ./deploy.sh -h; ./deploy.sh status
-        ./scripts/release.sh --plan; make --version deploy
+        ./scripts/release.sh --plan; make deploy --version
         "#,
     );
     must_ask(
@@ -196,8 +196,8 @@ fn nothing_is_lost_with_these() {
         rm -rf ~/.npm/_cacache; rm -rf ~/.cache/pip ~/.cache/uv/*; rm -rf ~/.gradle/caches/8.5
         rm -rf ~/.nuget/packages/foo; rm -rf ~/Library/Developer/Xcode/DerivedData/*
         rm -rf ~/.cargo/registry/src
-        sed -i.bak 's/a/b/' ~/notes.txt; sed --in-place=.bak 's/a/b/' ~/notes.txt
-        perl -i.bak -pe 's/a/b/' ~/notes.txt
+        sed -i.new 's/a/b/' ~/a.txt; sed --in-place=.new 's/a/b/' ~/b.txt
+        perl -i.new -pe 's/a/b/' ~/a.txt; perl -pi.new -e 's/a/b/' ~/b.txt
         ln -sf ~/x/new ~/.local/bin/tool-link; ln -sfn releases/2 ~/app/current-link
         "#,
     );
@@ -218,6 +218,7 @@ fn nothing_is_lost_with_these() {
         ln -sf x ~/notes.txt                         ## outside the project
         sed -i 's/a/b/' ~/notes.txt                  ## outside the project
         perl -pi -e 's/a/b/' ~/notes.txt             ## outside the project
+        sed -i.bak 's/a/b/' ~/notes.txt              ## notes.txt.bak`, which is outside the project
         mv ~/x ~/.cache/pip                          ## outside the project
         "#,
     );

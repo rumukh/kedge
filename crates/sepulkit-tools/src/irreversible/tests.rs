@@ -10,6 +10,7 @@ use super::{Found, Kind, Language, Situation, Start, may_change, why_ask};
 use crate::trust::OwnSettings;
 
 mod detours;
+mod exceptions;
 mod harmless;
 
 /// The user's home folder. The project is in it.

@@ -108,7 +108,10 @@ impl<'a> Parser<'a> {
                 break;
             }
             let start = self.reader.at;
-            if !self.reader.eat("&&") && !matches!(next, ';' | '|' | ')' | '}' | ',') {
+            if self.reader.eat("&&") {
+                let goes = steps.last().is_some_and(Step::goes);
+                steps.extend(goes.then_some(Step::Went));
+            } else if !matches!(next, ';' | '|' | ')' | '}' | ',') {
                 self.statement(&mut steps);
             }
             if self.reader.at == start {

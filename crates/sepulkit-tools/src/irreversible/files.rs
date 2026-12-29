@@ -1,10 +1,12 @@
 //! Which files a program deletes or replaces.
 
+use std::{iter, slice};
+
 use super::{
     SOME, UNKNOWN,
     places::Harm,
     programs::{find_option, is_option},
-    rules::{drops_rows, words},
+    rules::{drops_rows, without_values, words},
     walk::MOST_VALUES,
 };
 
@@ -48,7 +50,7 @@ const OUTPUTS: &[(&str, &[&str])] = &[
 
 /// Returns the paths as they're given. `input` is what comes through the pipe.
 pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, String)> {
-    use Harm::{Deletes, Links, Opens, Replaces};
+    use Harm::{Changes, Deletes, Links, Opens, Replaces};
 
     let has = |option| find_option(arguments, option).is_some();
     // Windows programs don't care about the case.
@@ -72,14 +74,15 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             (Deletes, plain(arguments, "-n -s --iterations --size"))
         }
         "find" if has("-delete") => (Deletes, found(arguments)),
-        _ if let Some(to) = synced(name, arguments) => {
-            let to = Some(to).filter(|to| !is_on_server(to) || name == "rsync");
-            (Deletes, all_that_isnt_new(to, arguments))
+        _ if let Some(places) = synced(name, arguments) => {
+            let here = places.into_iter().filter(|to| !is_on_server(to));
+            (Deletes, all_that_isnt_new(here.collect(), arguments))
         }
         "robocopy" if flag("/mir").or(flag("/purge")).is_some() => {
             // Only its options start like this.
-            let mut paths = arguments.iter().filter(|it| !it.starts_with('/'));
-            (Deletes, all_that_isnt_new(paths.nth(1).cloned(), arguments))
+            let paths = arguments.iter().filter(|it| !it.starts_with('/'));
+            let to = paths.skip(1).take(1).cloned();
+            (Deletes, all_that_isnt_new(to.collect(), arguments))
         }
         "unzip" if has("-o") => {
             let to = value(arguments, &["-d"]);
@@ -91,7 +94,32 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             let files = arguments.iter().filter_map(|it| it.strip_prefix("of="));
             (Replaces, files.map(Into::into).collect())
         }
-        "sed" | "gsed" | "perl" => (Replaces, edited_in_place(arguments)),
+        "sed" | "gsed" | "perl" => {
+            let edited = edited_in_place(arguments).into_iter();
+            let harms = edited.flat_map(|(file, copy)| match copy {
+                None => vec![(Replaces, file)],
+                Some(copy) => vec![(Changes, file), (Replaces, copy)],
+            });
+            return harms.collect();
+        }
+        // What was packed goes away.
+        "zip" if has("-m") || has("--move") => {
+            let given = words(name, arguments).into_iter().skip(1);
+            (Deletes, given.map(Into::into).collect())
+        }
+        "7z" if flag("-sdel").is_some() => {
+            let given = words(name, arguments).into_iter().skip(2);
+            (Deletes, given.map(Into::into).collect())
+        }
+        // It gets the name that the address ends with.
+        "curl" if has("-O") || has("--remote-name") || has("--remote-name-all") => {
+            let addresses = arguments.iter().filter(|it| it.contains("://"));
+            let names = addresses.filter_map(|address| {
+                let path = address.split(['?', '#']).next()?;
+                path.rsplit('/').next().filter(|name| !name.is_empty())
+            });
+            (Replaces, names.map(|name| within(".", name)).collect())
+        }
         "cp" | "mv" | "install" if !has("-n") && !has("--no-clobber") => {
             let to = value(arguments, &["-t", "--target-directory"]);
             let from = plain(
@@ -240,56 +268,78 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
     paths.into_iter().map(|path| (harm, path)).collect()
 }
 
-/// A file that a program fills with a text that's among its arguments or comes through the pipe.
-pub fn written_file(
-    name: &str,
-    arguments: &[String],
-    input: &[String],
-) -> Option<(String, Vec<String>)> {
+/// A text that a program puts into a file.
+pub struct Written {
+    pub file: String,
+    pub text: Vec<String>,
+    /// Whether what was in there stays.
+    pub is_added: bool,
+}
+
+/// Returns that if the text is among the arguments or comes through the pipe.
+pub fn written_file(name: &str, arguments: &[String], input: &[String]) -> Option<Written> {
     let parameters = Parameters::new(arguments);
+    let is_added = match name {
+        "tee" => ["-a", "--append"]
+            .iter()
+            .any(|it| find_option(arguments, it).is_some()),
+        _ => name == "add-content" || parameters.has("append"),
+    };
     let text = |text: Option<String>| text.map_or_else(|| input.to_vec(), |text| vec![text]);
-    match name {
-        "tee" | "tee-object" | "out-file" => {
+    let (file, text) = match name {
+        "tee" => (plain(arguments, "").into_iter().next()?, text(None)),
+        "tee-object" | "out-file" => {
             let file = parameters.paths().into_iter().next()?;
-            Some((file, text(None)))
+            (file, text(None))
         }
-        "set-content" => {
+        "set-content" | "add-content" => {
             let mut paths = parameters.paths().into_iter();
             let file = paths.next()?;
             let value = parameters.get("value").map(Into::into);
-            Some((file, text(value.or_else(|| paths.next()))))
+            (file, text(value.or_else(|| paths.next())))
         }
         "[io.file]::writealltext" => {
             let mut given = arguments.iter().cloned();
-            Some((given.next()?, text(given.next())))
+            (given.next()?, text(given.next()))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(Written {
+        file,
+        text,
+        is_added,
+    })
 }
 
-/// The folder in which a program deletes everything that isn't in another one, if it does so. That's the
-/// last one, or what comes right after something on a server.
-pub fn synced(name: &str, arguments: &[String]) -> Option<String> {
+/// Where a program deletes everything that isn't somewhere else, if it does so. That's the last place,
+/// but the value of an option that isn't known here looks like one, too. So it's all but the first.
+pub fn synced(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     let has = |option| find_option(arguments, option).is_some();
-    let words = words(name, arguments);
-    let deletes = match (name, &*words) {
-        ("rsync", _) => arguments.iter().any(|it| it.starts_with("--del")),
-        ("aws", ["s3", "sync", ..]) => has("--delete"),
-        ("gsutil", ["rsync", ..]) => has("-d"),
-        ("gcloud", ["storage", "rsync", ..]) => has("--delete-unmatched-destination-objects"),
-        ("azcopy", ["sync", ..]) => has("--delete-destination=true"),
-        ("rclone", ["sync", ..]) => true,
-        _ => false,
+    let (does, deletes): (&[&str], bool) = match name {
+        "rsync" => (&[], arguments.iter().any(|it| it.starts_with("--del"))),
+        "aws" => (&["s3", "sync"], has("--delete")),
+        "gsutil" => (&["rsync"], has("-d")),
+        "gcloud" => (
+            &["storage", "rsync"],
+            has("--delete-unmatched-destination-objects"),
+        ),
+        "azcopy" => (&["sync"], has("--delete-destination=true")),
+        "rclone" => (&["sync"], true),
+        _ => return None,
     };
     if !deletes {
         return None;
     }
-    let mut rest = arguments.iter().skip_while(|it| !is_on_server(it));
-    match (rest.next(), rest.next()) {
-        (Some(_), Some(to)) if !is_option(to) => Some(to.clone()),
-        (Some(server), _) => Some(server.clone()),
-        (None, _) => words.last().map(ToString::to_string),
-    }
+    let words = words(name, arguments);
+    let words = match words.starts_with(does) {
+        true => &words[..],
+        false => without_values(&words, arguments).filter(|words| words.starts_with(does))?,
+    };
+    let (first, others) = words[does.len()..].split_first()?;
+    // It never goes from one server to another, so these are more of what it gets.
+    let is_download = name == "rsync" && is_on_server(first) && !is_on_server(others.last()?);
+    let others = others.iter().filter(|to| !is_download || !is_on_server(to));
+    Some(others.map(ToString::to_string).collect())
 }
 
 /// `user@host:folder`, `remote:folder` or `s3://bucket`, but not `C:\folder`.
@@ -332,19 +382,42 @@ pub struct Moved {
     pub from: Vec<String>,
     pub to: String,
     pub is_link: bool,
+    /// Whether it has that name from now on, also if there's a folder.
+    pub is_itself: bool,
 }
 
 /// Returns that if the program does so. `input` is what comes through the pipe.
-pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved> {
+pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Vec<Moved> {
+    if ["sed", "gsed", "perl"].contains(&name) {
+        // What was in the file is only in the copy then.
+        let edited = edited_in_place(arguments).into_iter();
+        let moved = edited.filter_map(|(file, copy)| {
+            Some(Moved {
+                from: vec![file],
+                to: copy?,
+                is_link: false,
+                is_itself: true,
+            })
+        });
+        return moved.collect();
+    }
+    one_moved(name, arguments, input).into_iter().collect()
+}
+
+fn one_moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved> {
     let has = |option| find_option(arguments, option).is_some();
     let parameters = Parameters::new(arguments);
     let mut is_link = false;
+    let mut is_itself = false;
     let (mut from, to) = match name {
         "mv" | "ln" => {
             is_link = name == "ln";
             if is_link && !has("-s") && !has("--symbolic") {
                 return None;
             }
+            is_itself = has("-T")
+                || has("--no-target-directory")
+                || is_link && (has("-n") || has("-h") || has("--no-dereference"));
             let to = value(arguments, &["-t", "--target-directory"]);
             let values = "-t -S -m -o -g --target-directory --mode --suffix";
             (plain(arguments, values), to)
@@ -393,6 +466,16 @@ pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved
             arguments.iter().take(1).cloned().collect(),
             arguments.get(1).cloned(),
         ),
+        // What was in one folder is in the other one then.
+        "robocopy" => {
+            let is_it = |it: &String| ["/mov", "/move"].contains(&&*it.to_lowercase());
+            if !arguments.iter().any(is_it) {
+                return None;
+            }
+            is_itself = true;
+            let mut paths = arguments.iter().filter(|it| !it.starts_with('/')).cloned();
+            (paths.next().into_iter().collect(), paths.next())
+        }
         _ => return None,
     };
     let to = match to {
@@ -400,20 +483,28 @@ pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved
         None if from.len() > 1 => from.pop()?,
         None => return None,
     };
-    Some(Moved { from, to, is_link })
+    Some(Moved {
+        from,
+        to,
+        is_link,
+        is_itself,
+    })
 }
 
-/// Everything in a folder that isn't in the one it's made equal to. That goes for the history of a
+/// Everything in folders that isn't in the one they're made equal to. That goes for the history of a
 /// repository, too, unless it's left out.
-fn all_that_isnt_new(folder: Option<String>, arguments: &[String]) -> Vec<String> {
-    let Some(folder) = folder else {
-        return Vec::new();
+fn all_that_isnt_new(folders: Vec<String>, arguments: &[String]) -> Vec<String> {
+    // `--exclude=.git/`, but not `--exclude-from=.gitignore`
+    let is_history = |argument: &String| {
+        let mut parts = argument.split(['/', '\\', '=', ' ', ',']);
+        parts.any(|part| [".git", ".git*", ".*"].contains(&part))
     };
-    let mut all = vec![within(&folder, SOME)];
-    if !arguments.iter().any(|argument| argument.contains(".git")) {
-        all.push(within(&folder, ".git"));
-    }
-    all
+    let leaves_history = arguments.iter().any(is_history);
+    let folders = folders.iter().flat_map(|folder| {
+        let history = (!leaves_history).then(|| within(folder, ".git"));
+        [Some(within(folder, SOME)), history].into_iter().flatten()
+    });
+    folders.collect()
 }
 
 /// What git does to a folder that isn't saved in the repository.
@@ -488,6 +579,16 @@ pub fn plain(arguments: &[String], values: &str) -> Vec<String> {
 /// The value of an option, as in `-o value`, `-ovalue`, `--option value` or `--option=value`.
 pub fn value(arguments: &[String], names: &[&str]) -> Option<String> {
     let mut arguments = arguments.iter();
+    next_value(&mut arguments, names)
+}
+
+/// The same if it's there several times.
+pub fn values(arguments: &[String], names: &[&str]) -> Vec<String> {
+    let mut arguments = arguments.iter();
+    iter::from_fn(|| next_value(&mut arguments, names)).collect()
+}
+
+fn next_value(arguments: &mut slice::Iter<String>, names: &[&str]) -> Option<String> {
     while let Some(argument) = arguments.next() {
         for name in names {
             let Some(rest) = argument.strip_prefix(name) else {
@@ -543,30 +644,39 @@ pub fn found(arguments: &[String]) -> Vec<String> {
     all.take(MOST_VALUES).collect()
 }
 
-/// The files that `sed -i` or `perl -i` changes.
-fn edited_in_place(arguments: &[String]) -> Vec<String> {
-    let mut in_place = false;
+/// The files that `sed -i` or `perl -i` changes, and where a copy of each one goes, as with `-i.bak`.
+fn edited_in_place(arguments: &[String]) -> Vec<(String, Option<String>)> {
+    let mut end = None;
     let mut has_script = false;
     let mut files = Vec::new();
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         if !is_option(argument) {
             files.push(argument.clone());
-        } else if argument.starts_with("--") {
-            in_place |= argument == "--in-place";
+        } else if let Some(option) = argument.strip_prefix("--") {
+            if let Some(given) = option.strip_prefix("in-place") {
+                end = Some(given.trim_start_matches('=').to_owned());
+            }
         } else if !argument.starts_with("-M") && !argument.starts_with("-I") {
-            // `-i.bak` keeps the old one.
-            in_place |= argument.ends_with('i');
-            if argument.ends_with(['e', 'f']) {
+            // Whatever comes behind `i` belongs to it. It could only have a script in front of it.
+            let edits = argument[1..].split_once('i');
+            if let Some((_, given)) = edits.filter(|(before, _)| !before.contains(['e', 'f'])) {
+                end = Some(given.to_owned());
+            } else if argument.ends_with(['e', 'f']) {
                 has_script = true;
                 arguments.next();
             }
         }
     }
-    if !in_place {
+    let Some(end) = end else {
         return Vec::new();
-    }
-    files.into_iter().skip(usize::from(!has_script)).collect()
+    };
+    let files = files.into_iter().skip(usize::from(!has_script));
+    let with_copy = files.map(|file| {
+        let copy = (!end.is_empty()).then(|| format!("{file}{end}"));
+        (file, copy)
+    });
+    with_copy.collect()
 }
 
 fn inside(folder: &str) -> String {

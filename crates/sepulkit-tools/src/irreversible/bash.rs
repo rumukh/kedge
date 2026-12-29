@@ -90,6 +90,10 @@ impl<'a> Parser<'a> {
         // Whether the next command depends on the last one in the same line: `[ -d a ] && A=a`. Only
         // after `&&`, most of them run anyway.
         let mut is_conditional = false;
+        // Where such a branch starts, if it changes something for what follows. All of the line
+        // belongs to it: `[ -d a ] && cd a && b`.
+        let mut branch = None;
+        let mut is_fallback = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -136,14 +140,33 @@ impl<'a> Parser<'a> {
                     let new = &steps[count..];
                     let is_test = new.is_empty() || matches!(new, [step] if is_test(step));
                     if is_conditional && new.iter().any(changes_state) {
-                        let new = steps.split_off(count);
+                        branch.get_or_insert(count);
+                    }
+                    let was_fallback = is_fallback;
+                    is_fallback = self.reader.eat("||");
+                    let is_next = !is_fallback && self.reader.eat("&&");
+                    // `cd a && b` and `cd a || exit`
+                    let last = new.last();
+                    if is_next && last.is_some_and(Step::goes)
+                        || was_fallback && last.is_some_and(Step::leaves)
+                    {
+                        steps.push(Step::Went);
+                    }
+                    // In `a || b && c`, the last one also runs after the first one.
+                    if (!is_next || was_fallback)
+                        && let Some(start) = branch.take()
+                    {
+                        let new = steps.split_off(start);
                         steps.push(Step::Maybe(new));
                     }
-                    let is_fallback = self.reader.eat("||");
-                    let goes_on = is_fallback || self.reader.eat("&&");
+                    let goes_on = is_fallback || is_next;
                     is_conditional = goes_on && (is_conditional || is_test || is_fallback);
                 }
             }
+        }
+        if let Some(start) = branch {
+            let new = steps.split_off(start);
+            steps.push(Step::Maybe(new));
         }
         self.reader.depth -= 1;
         steps
@@ -1253,7 +1276,18 @@ mod tests {
         );
         check("fi; a; } done; b", "a\nb");
         check("[[ $a > b && ( c ) ]] && d", "d");
-        check("cd a || cd b && c; d || e", "cd a\nmaybe {cd b}\nc\nd\ne");
+        check(
+            "cd a || cd b && c; d || e",
+            "cd a\nmaybe {cd b; went}\nc\nd\ne",
+        );
+        check(
+            "cd a && b; cd c || exit 1; cd d; e || { f; exit; }",
+            "cd a\nwent\nb\ncd c\nexit 1\nwent\ncd d\ne\nf\nexit\nwent",
+        );
+        check(
+            "[ -d a ] && cd a && b || c; [ d ] && e && F=g && h",
+            "[ -d a ]\nmaybe {cd a; went; b}\nc\n[ d ]\ne\nmaybe {F = g; h}",
+        );
         check("! a && time b; time -p c", "a\nb\nc");
     }
 }

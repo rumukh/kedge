@@ -35,6 +35,10 @@ fn steps(reader: &mut Reader, is_line: bool) -> Vec<Step> {
                 if next != '|' || reader.eat("|") {
                     steps.extend(taken(&mut commands).map(Step::Pipeline));
                 }
+                if next == '&' && reader.eat("&") {
+                    let goes = steps.last().is_some_and(Step::goes);
+                    steps.extend(goes.then_some(Step::Went));
+                }
             }
             '<' | '>' => {
                 reader.next();
@@ -273,7 +277,7 @@ mod tests {
     fn commands_are_told_apart() {
         check(
             r#"cd /d "C:\a b" && rd /s /q x 2>nul & del y | z"#,
-            "cd /d C:\\a b\nrd /s /q x > nul\ndel y | z",
+            "cd /d C:\\a b\nwent\nrd /s /q x > nul\ndel y | z",
         );
         check("a ^& b > c 2>&1 >> d", "a & b > c >> d");
         check(

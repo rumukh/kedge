@@ -74,10 +74,8 @@ pub struct Situation<'a> {
 /// only the folder. Both have to be real. Whoever has a repository for all of their home folder still
 /// has other things in there, so that never counts.
 pub fn project(folder: &Path, trusted: Option<&Path>, start: &Start) -> PathBuf {
-    let home = start.home.as_deref().map(Path::new);
     let is_theirs = |above: &&Path| {
-        trusted.is_some_and(|trusted| paths::is_in(above, trusted))
-            && !home.is_some_and(|home| home.starts_with(above))
+        trusted.is_some_and(|trusted| paths::is_in(above, trusted)) && !start.has_home_in(above)
     };
     let mut above = folder.ancestors().take_while(is_theirs);
     let root = above.find(|above| fs::symlink_metadata(above.join(".git")).is_ok());
@@ -101,6 +99,8 @@ pub fn read_settings(folder: &Path, path: &Path) -> Option<String> {
 pub struct Start {
     temporary: Vec<PathBuf>,
     home: Option<String>,
+    /// The same without links.
+    real_home: Option<PathBuf>,
 }
 
 impl Start {
@@ -128,8 +128,18 @@ impl Start {
                 .map(PathBuf::from)
                 .filter(is_only_for_that)
                 .collect(),
+            real_home: home
+                .as_deref()
+                .and_then(|it| paths::target(it.as_ref()).ok()),
             home,
         }
+    }
+
+    /// Whether the user's home folder is this one, or in it.
+    fn has_home_in(&self, folder: &Path) -> bool {
+        let home = self.home.as_deref().map(Path::new);
+        let mut homes = home.into_iter().chain(self.real_home.as_deref());
+        homes.any(|home| home.starts_with(folder))
     }
 }
 
@@ -233,11 +243,37 @@ enum Step {
     Maybe(Vec<Step>),
     /// The same if the last one before it hasn't run.
     Else(Vec<Step>),
+    /// What follows only runs if the command before it has gone to another folder: `cd x && ls`.
+    Went,
     Function(String, Rc<[Step]>),
     /// Names for the arguments of the current function.
     Parameters(Vec<Parameter>),
     /// Something is missing here, and this says why.
     Unclear(&'static str),
+}
+
+impl Step {
+    /// Its program, if it's only one.
+    fn program(&self) -> &str {
+        let command = match self {
+            Self::Pipeline(commands) if commands.len() == 1 => &commands[0],
+            _ => return "",
+        };
+        let program = command.words.first().and_then(Word::as_text);
+        program.unwrap_or_default()
+    }
+
+    /// Whether it goes to another folder.
+    fn goes(&self) -> bool {
+        const GOING: &str = "cd chdir sl set-location pushd push-location";
+        let program = self.program().to_ascii_lowercase();
+        GOING.split(' ').any(|name| name == program)
+    }
+
+    /// Whether nothing that follows runs after it.
+    fn leaves(&self) -> bool {
+        ["exit", "return", "break", "continue"].contains(&self.program())
+    }
 }
 
 /// Variables that mean something to `sepulkit`, and what a change of them does.
@@ -453,6 +489,7 @@ fn show(steps: &[Step]) -> String {
             Step::Else(body) => lines.push(format!("else {{{}}}", inside(body))),
             Step::Function(name, body) => lines.push(format!("{name}() {{{}}}", inside(body))),
             Step::Unclear(why) => lines.push(format!("unclear: {why}")),
+            Step::Went => lines.push("went".into()),
             Step::Parameters(parameters) => {
                 let parameters = parameters.iter().map(|parameter| {
                     let switch = if parameter.is_switch { "!" } else { "" };

@@ -5,10 +5,10 @@
 //! number of words, and `!x` for an option or a word that must not be there. Alternatives have `|`
 //! in between. `@x` in front of the pattern stands for a script with that name.
 
-use std::net::Ipv4Addr;
+use std::{mem, net::Ipv4Addr};
 
 use super::{
-    files::{is_on_server, synced, value},
+    files::{is_on_server, synced, value, values},
     programs::{find_option, is_option},
 };
 
@@ -124,7 +124,7 @@ const GROUPS: &[Group] = &[
             ("pnpm yarn bun", "publish:* | release | release:*"),
             ("make just task rake", "... publish*"),
             ("mise", "run publish* | run release"),
-            ("turbo nx lerna", "run publish* | run release*"),
+            ("turbo nx lerna", "run ... publish* | run ... release*"),
             ("gh", "workflow run publish* | workflow run release*"),
             (
                 "fastlane",
@@ -194,7 +194,10 @@ const GROUPS: &[Group] = &[
             ("pnpm yarn bun", "deploy:*"),
             ("make just task rake fab invoke", "... deploy*"),
             ("mise", "run deploy*"),
-            ("turbo nx lerna", "run deploy* | run *:deploy | deploy"),
+            (
+                "turbo nx lerna",
+                "run ... deploy* | run ... *:deploy | deploy",
+            ),
             ("gh", "workflow run deploy*"),
             ("@deploy*", ""),
         ],
@@ -650,6 +653,15 @@ const VALUES: &[(&str, &str)] = &[
          -parallelism",
     ),
     ("rsync", RSYNC_VALUES),
+    ("scp", "-P -i -o -F -l -c -J -S -X -D"),
+    ("zip", "-b -n -t -tt -x -i -P -s -O"),
+    (
+        "rclone",
+        "--config --filter --filter-from --exclude --exclude-from --include --include-from \
+         --files-from --transfers --checkers --bwlimit --tpslimit --log-file --log-level \
+         --backup-dir --suffix --max-delete --max-age --min-age --max-size --min-size --stats",
+    ),
+    ("gsutil", "-o -h -u -x"),
     (
         "curl",
         "-X -H -d -b -c -o -u -A -e -F -T -m -w --request --header --data --data-raw \
@@ -663,7 +675,8 @@ const VALUES: &[(&str, &str)] = &[
     ("helm", "-n --namespace --kube-context --kubeconfig"),
     (
         "aws",
-        "--profile --region --endpoint-url --output --ca-bundle",
+        "--profile --region --endpoint-url --output --ca-bundle --exclude --include --acl \
+         --cache-control --content-type --storage-class --metadata --sse --source-region",
     ),
     ("gcloud", "--project --account --configuration --format"),
     ("az", "--subscription --output -o"),
@@ -681,8 +694,37 @@ const VALUES: &[(&str, &str)] = &[
     ),
 ];
 
-const RSYNC_VALUES: &str = "-e -f -M --rsh --exclude --include --filter --exclude-from \
-     --include-from --files-from --log-file --partial-dir --backup-dir --max-delete --bwlimit";
+const RSYNC_VALUES: &str = "-e -f -M -T -B --rsh --rsync-path --exclude --include --filter \
+     --exclude-from --include-from --files-from --log-file --log-file-format --out-format \
+     --partial-dir --backup-dir --temp-dir --compare-dest --copy-dest --link-dest --suffix \
+     --password-file --max-delete --max-size --min-size --bwlimit --timeout --contimeout --port \
+     --address --sockopts --block-size --chmod --chown --usermap --groupmap --modify-window \
+     --compress-level --compress-choice --skip-compress --info --debug --iconv --protocol";
+
+/// Programs whose arguments say which server they talk to. For all others, the address of one is about
+/// something else: `terraform apply -var origin=http://localhost`
+const TALKING: &str = "curl curlie wget http https xh invoke-restmethod invoke-webrequest aws az gsutil \
+     gcloud azcopy rclone rsync s3cmd mc s5cmd vault argocd npm pnpm yarn bun skopeo crane regctl \
+     dotnet nuget";
+
+/// The options that say where something gets published. Everybody else goes by the last word, which is
+/// the name of an image.
+const DESTINATIONS: &[(&str, &[&str])] = &[
+    ("docker podman nerdctl buildah", &["-t", "--tag"]),
+    ("skopeo crane regctl oras helm", &[]),
+    ("npm pnpm yarn bun", &["--registry"]),
+    (
+        "twine poetry uv flit hatch pdm maturin",
+        &[
+            "-r",
+            "--repository",
+            "--repository-url",
+            "--publish-url",
+            "--index",
+        ],
+    ),
+    ("dotnet nuget choco", &["-s", "--source", "-Source"]),
+];
 
 /// What a program meets when it starts.
 pub struct Around<'a> {
@@ -707,17 +749,15 @@ pub fn look_up(
     }
     let words = words(program, arguments);
     let without_values = without_values(&words, arguments);
-    let is_harmless = !around.is_remote
-        && (concerns_only_this_computer(program, arguments)
-            || is_in_local_cluster(program, arguments, around.cluster));
-    let is_told_to_try = is_told_to_try(arguments, around.variable);
+    let is_told_to_try = || is_told_to_try(given_to_script(program, arguments), around.variable);
+    let is_here = || !around.is_remote && concerns_only_this_computer(arguments);
+    let is_harmless = || match program {
+        _ if around.is_remote => false,
+        "kubectl" | "oc" | "helm" => is_in_local_cluster(program, arguments, around.cluster),
+        "ansible-playbook" => is_for_this_computer(arguments),
+        _ => TALKING.split_whitespace().any(|it| it == program) && is_here(),
+    };
     for group in GROUPS {
-        if group.is_remote && is_harmless
-            || group.is_guess && is_told_to_try
-            || group.does == PUBLISHES && stays_private(program, arguments, around.variable)
-        {
-            continue;
-        }
         for (programs, patterns) in group.rules {
             let is_it = |name: &str| match name.strip_prefix('@') {
                 Some(name) => is_script(program, name),
@@ -726,10 +766,33 @@ pub fn look_up(
             if !programs.split(' ').any(is_it) {
                 continue;
             }
+            let is_fine = match group.does {
+                // It only matters where that goes to.
+                PUBLISHES => stays_private(program, &words, arguments, around),
+                _ if group.is_guess => is_for_practice(program) || is_here() || is_told_to_try(),
+                _ => group.is_remote && is_harmless(),
+            };
+            if is_fine {
+                break;
+            }
+            // If only a name says what it does, that's also what says that it isn't the real thing.
+            // Another name next to it still is.
+            let guessed: Vec<&str>;
+            let words = match group.is_guess {
+                false => &words,
+                true => {
+                    let real = words.iter().map(|word| match is_for_practice(word) {
+                        true => "",
+                        false => *word,
+                    });
+                    guessed = real.collect();
+                    &guessed
+                }
+            };
             for pattern in patterns.split('|') {
-                if let Some(culprit) = matches(pattern, &words, arguments)
+                let without_values = without_values.filter(|_| !group.is_guess);
+                if let Some(culprit) = matches(pattern, words, arguments)
                     .or_else(|| matches(pattern, without_values?, arguments))
-                    && !(group.is_guess && (is_for_practice(&culprit) || is_for_practice(program)))
                     && !(group.does == DATABASE && is_for_tests(arguments, around.variable))
                 {
                     return Some((culprit, group.does));
@@ -802,11 +865,12 @@ pub fn look_up(
                 && words
                     .first()
                     .is_some_and(|word| word.eq_ignore_ascii_case("delete"));
-            let deletes = is_known && !is_harmless && (is_short || sends_delete(arguments));
+            let deletes = is_known && (is_short || sends_delete(arguments)) && !is_harmless();
             deletes.then(|| ("DELETE".into(), "deletes something on a server"))
         }
         "rsync" | "aws" | "gsutil" | "gcloud" | "azcopy" | "rclone" => {
-            let to = synced(program, arguments).filter(|to| is_on_server(to) && !is_harmless)?;
+            let mut places = synced(program, arguments)?.into_iter();
+            let to = places.find(|to| is_on_server(to) && !is_harmless())?;
             Some((to, "deletes what's only on the server"))
         }
         "sepulkit" if words.first().is_none_or(|word| *word == "open") => decision(around.input),
@@ -844,16 +908,30 @@ fn decision(said: &[String]) -> Option<(String, &'static str)> {
     })
 }
 
+/// What a script of the project gets. `npm` keeps all options for itself that don't come behind `--`.
+fn given_to_script<'a>(program: &str, arguments: &'a [String]) -> &'a [String] {
+    let runs = |word: &&str| ["run", "run-script"].contains(word);
+    if program != "npm" || !words(program, arguments).first().is_some_and(runs) {
+        return arguments;
+    }
+    let dashes = arguments.iter().position(|argument| argument == "--");
+    dashes.map_or(&[], |at| &arguments[at..])
+}
+
 /// Whether it only says what it would do.
 pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
-    let has = |short: &str| {
+    let arguments = given_to_script(program, arguments);
+    // Whatever comes behind some letters is their value: `-Cinfra`
+    let has = |short: char, with_values: &str| {
         arguments.iter().any(|argument| {
             let letters = argument.strip_prefix('-').unwrap_or_default();
-            !letters.starts_with('-') && letters.contains(short)
+            let mut letters = letters.chars().take_while(|it| !with_values.contains(*it));
+            !argument.starts_with("--") && letters.any(|letter| letter == short)
         })
     };
     let is_shorthand = match program {
-        "rsync" | "make" => has("n"),
+        "rsync" => has('n', "efMBT"),
+        "make" => has('n', "CfIjloW"),
         "robocopy" => arguments.iter().any(|it| it.eq_ignore_ascii_case("/l")),
         _ => false,
     };
@@ -861,7 +939,7 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
         || arguments.iter().any(|argument| {
             let argument = argument.to_lowercase();
             match argument.split_once(['=', ':']) {
-                Some(("--dry-run", value)) => !["false", "none", "0"].contains(&value),
+                Some(("--dry-run", value)) => !["false", "none", "no", "off", "0"].contains(&value),
                 Some(("-whatif", value)) => value == "true",
                 _ => [
                     "--dry-run",
@@ -882,45 +960,41 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
 /// then it isn't the last one.
 fn asks_for_help(program: &str, arguments: &[String]) -> bool {
     /// For these, it's something else.
-    const OTHERS: [&str; 2] = ["shutdown", "rsync"];
+    const OTHERS: &str = "shutdown halt poweroff reboot rsync http https xh";
     let last = arguments.last().map(String::as_str).unwrap_or_default();
-    ["-h", "-help", "-?", "/?"].contains(&last) && !OTHERS.contains(&program)
+    ["-h", "-help", "-?", "/?"].contains(&last) && !OTHERS.split(' ').any(|it| it == program)
+        || last == "--help"
         || last == "help" && program == "aws"
         || last == "--version" && arguments.len() == 1
 }
 
 /// Whether somebody's own script or task is told not to do the real thing. That's a guess, too.
 fn is_told_to_try(arguments: &[String], variable: &dyn Fn(&str) -> Option<String>) -> bool {
-    const OPTIONS: [&str; 6] = [
-        "--check",
-        "--list",
-        "--version",
-        "--status",
-        "--diff",
-        "--plan",
-    ];
+    const OPTIONS: [&str; 5] = ["--check", "--list", "--status", "--diff", "--plan"];
     const WORDS: [&str; 7] = ["help", "status", "logs", "plan", "diff", "check", "list"];
     const VARIABLES: [&str; 2] = ["DRY_RUN", "DRYRUN"];
-    let is_on = |value: &str| !["", "0", "false", "no"].contains(&&*value.to_lowercase());
+    let is_on = |value: &str| ["1", "true", "yes", "on", "y"].contains(&&*value.to_lowercase());
+    // `gh workflow run x -f dry_run=true` as well.
     let is_set = |argument: &String| {
         let set = argument.split_once('=');
-        set.is_some_and(|(name, value)| VARIABLES.contains(&name) && is_on(value))
+        set.is_some_and(|(name, value)| {
+            let name = name.to_uppercase().replace('-', "_");
+            VARIABLES.contains(&&*name) && is_on(value)
+        })
     };
     let mut names = VARIABLES.iter();
     // Only a script gets words like these. For `make`, each of them is one more thing to do.
     let is_word = |word: &String| arguments.len() == 1 && WORDS.contains(&word.as_str());
     let mut all = arguments.iter();
     all.any(|it| OPTIONS.contains(&it.as_str()) || is_set(it) || is_word(it))
+        // With something behind it, it's the one that gets deployed.
+        || arguments.last().is_some_and(|last| last == "--version")
         || names.any(|name| variable(name).is_some_and(|value| is_on(&value)))
 }
 
 /// Whether what's published only gets to a registry for tests, to one in the user's own network, or
-/// into a folder.
-fn stays_private(
-    program: &str,
-    arguments: &[String],
-    variable: &dyn Fn(&str) -> Option<String>,
-) -> bool {
+/// into a folder. All places that are named have to be like that.
+fn stays_private(program: &str, words: &[&str], arguments: &[String], around: &Around) -> bool {
     const ENDS: [&str; 4] = [".local", ".lan", ".internal", ".home.arpa"];
     let is_private = |host: &str| {
         let address = host.parse::<Ipv4Addr>();
@@ -929,29 +1003,37 @@ fn stays_private(
             || ENDS.iter().any(|end| host.ends_with(end))
             || host == "test.pypi.org"
     };
+    let mut known = DESTINATIONS.iter();
+    let known = known.find(|(names, _)| names.split(' ').any(|name| name == program));
+    let Some((_, options)) = known else {
+        return concerns_only_this_computer(arguments);
+    };
+    let mut places = values(arguments, options);
+    let is_node = options.contains(&"--registry");
+    if is_node && places.is_empty() {
+        let own = ["npm_config_registry", "NPM_CONFIG_REGISTRY"];
+        places.extend(own.iter().find_map(|name| (around.variable)(name)));
+    } else if places.is_empty() {
+        places.extend(words.last().map(ToString::to_string));
+    }
+    let is_folder = |place: &str| {
+        options.contains(&"--source") && (place.contains(['/', '\\']) || place.starts_with('.'))
+    };
     // `192.168.1.5:5000/app`
-    let registry = |argument: &str| -> Option<String> {
-        let (registry, _) = argument.split_once('/')?;
-        registry.split(':').next().map(Into::into)
+    let registry = |image: &str| {
+        let (registry, _) = image.split_once('/')?;
+        registry.split(':').next().map(is_private)
     };
-    let mut plain = arguments.iter().filter(|argument| !argument.contains(' '));
-    let is_folder = |source: String| {
-        !source.contains("://") && (source.contains(['/', '\\']) || source.starts_with('.'))
+    let is_fine = |place: &String| match host(place) {
+        Some(host) => is_private(host),
+        None if is_node => false,
+        None => {
+            ["testpypi", "test"].contains(&place.as_str())
+                || is_folder(place)
+                || registry(place).unwrap_or(false)
+        }
     };
-    let own = ["npm_config_registry", "NPM_CONFIG_REGISTRY"];
-    plain.any(|argument| {
-        argument.ends_with("testpypi")
-            || host(argument)
-                .map(Into::into)
-                .or_else(|| registry(argument))
-                .is_some_and(|host| is_private(&host))
-    }) || ["dotnet", "nuget"].contains(&program)
-        && value(arguments, &["-s", "--source", "-Source"]).is_some_and(is_folder)
-        || ["npm", "pnpm", "yarn"].contains(&program)
-            && own
-                .iter()
-                .filter_map(|name| variable(name))
-                .any(|address| host(&address).is_some_and(is_private))
+    !places.is_empty() && places.iter().all(is_fine)
 }
 
 /// Whether a text in GraphQL has a field such as `deleteIssue`. What's in quotes is only a text.
@@ -977,37 +1059,85 @@ fn is_local_cluster(name: &str) -> bool {
     CLUSTERS.contains(&name) || name.starts_with("kind-") || name.starts_with("k3d-")
 }
 
-/// Whether a program changes a cluster on this computer because that's the one in its settings.
+/// Whether `ansible-playbook` only changes this computer: `-i localhost,` or `-c local`
+fn is_for_this_computer(arguments: &[String]) -> bool {
+    let computers = value(arguments, &["-i", "--inventory", "-l", "--limit"]).unwrap_or_default();
+    let mut computers = computers
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .peekable();
+    value(arguments, &["-c", "--connection"]).is_some_and(|it| it == "local")
+        || computers.peek().is_some() && computers.all(is_name_of_this_computer)
+}
+
+/// Whether a program changes a cluster on this computer: one that it's told, or else the one in its
+/// settings.
 pub fn is_in_local_cluster(
     program: &str,
     arguments: &[String],
     cluster: &dyn Fn() -> Option<String>,
 ) -> bool {
-    const CHOOSING: [&str; 7] = [
-        "--context",
-        "--kube-context",
-        "--cluster",
-        "--kubeconfig",
-        "--server",
-        "--kube-apiserver",
-        "-s",
-    ];
+    let server = value(arguments, &["--server", "--kube-apiserver"]);
+    let server = server.or_else(|| value(arguments, &["-s"]).filter(|_| program != "helm"));
+    let given = value(arguments, &["--context", "--kube-context", "--cluster"]);
+    let has_settings = value(arguments, &["--kubeconfig"]).is_some();
     ["kubectl", "oc", "helm"].contains(&program)
-        && value(arguments, &CHOOSING).is_none()
-        && cluster().is_some_and(|name| is_local_cluster(&name))
+        && match (server, given) {
+            (Some(server), _) => host(&server).is_some_and(is_this_computer),
+            (None, None) if has_settings => false,
+            (None, given) => given
+                .or_else(cluster)
+                .is_some_and(|it| is_local_cluster(&it)),
+        }
 }
 
-/// Whether a server on this computer is meant.
-pub fn concerns_only_this_computer(program: &str, arguments: &[String]) -> bool {
-    let is_kubernetes = ["kubectl", "oc", "helm"].contains(&program);
+/// The cluster that all commands are about from now on, if a program says so. It's empty if nobody
+/// knows which one that is.
+pub fn chosen_cluster(program: &str, arguments: &[String]) -> Option<String> {
+    let words = words(program, arguments);
+    let chosen = match (program, &*words) {
+        ("kubectl" | "oc", ["config", "use-context", chosen, ..]) => chosen,
+        (
+            "kubectl" | "oc",
+            [
+                "config",
+                "set-context" | "set-cluster" | "set" | "unset",
+                ..,
+            ],
+        )
+        | ("oc", ["login" | "project", ..])
+        | ("aws", ["eks", "update-kubeconfig", ..])
+        | ("az", ["aks", "get-credentials", ..])
+        | ("doctl", ["kubernetes", ..])
+        | ("eksctl", ["create" | "utils", ..]) => "",
+        ("gcloud", words) if words.contains(&"get-credentials") => "",
+        ("kubectx", ["-"]) => "",
+        ("kubectx", [chosen]) => chosen,
+        ("minikube", ["start", ..]) => "minikube",
+        ("kind", ["create", "cluster", ..]) => "kind-",
+        ("k3d", ["cluster", "create", ..]) => "k3d-",
+        _ => return None,
+    };
+    Some(chosen.into())
+}
+
+/// Whether a server on this computer is meant, and no other one.
+fn concerns_only_this_computer(arguments: &[String]) -> bool {
+    let mut is_here = false;
     // Those with a space in them are texts.
-    let mut arguments = arguments.iter().filter(|argument| !argument.contains(' '));
-    arguments.any(|argument| match host(argument) {
-        Some(host) => is_this_computer(host),
-        None => argument
-            .split(['/', ':', '@', '=', ',', '\\'])
-            .any(|part| is_this_computer(part) || is_kubernetes && is_local_cluster(part)),
-    })
+    for argument in arguments.iter().filter(|argument| !argument.contains(' ')) {
+        match host(argument) {
+            Some(host) if is_this_computer(host) => is_here = true,
+            // Then the one on this computer is only on the way there, such as a proxy.
+            Some(_) if argument.contains("http") => return false,
+            Some(_) => {}
+            None => {
+                let mut parts = argument.split(['/', ':', '@', '=', ',', '\\']);
+                is_here |= parts.any(is_name_of_this_computer);
+            }
+        }
+    }
+    is_here
 }
 
 /// The computer in an address such as `https://me@example.com:80/x`.
@@ -1021,7 +1151,14 @@ fn host(address: &str) -> Option<&str> {
     }
 }
 
+/// The same for something that's certainly the name of a computer.
 fn is_this_computer(name: &str) -> bool {
+    // Nobody else can have such a name.
+    let ends = [".localhost", ".test"];
+    is_name_of_this_computer(name) || ends.iter().any(|end| name.to_lowercase().ends_with(end))
+}
+
+fn is_name_of_this_computer(name: &str) -> bool {
     let name = name.to_lowercase();
     [
         "localhost",
@@ -1034,15 +1171,14 @@ fn is_this_computer(name: &str) -> bool {
         "host.docker.internal",
     ]
     .contains(&&*name)
-        // Nobody else can have such a name.
-        || [".localhost", ".test"].iter().any(|end| name.ends_with(end))
 }
 
 /// Whether a name says that it isn't the real thing, such as `deploy:local`, `release-notes` or
-/// `publishLocal`.
+/// `publishLocal`, but not `deploy:skip-tests`.
 fn is_for_practice(name: &str) -> bool {
     const HARMLESS: &str = "local locally dry dryrun test tests check verify validate lint preview \
-         plan diff notes changelog version draft drafter status log logs list info help";
+         plan diff notes changelog draft drafter status log logs list info help";
+    const NEGATIONS: [&str; 3] = ["no", "skip", "without"];
     let mut words = String::new();
     let mut was_small = false;
     for char in name.chars() {
@@ -1052,8 +1188,17 @@ fn is_for_practice(name: &str) -> bool {
         was_small = char.is_lowercase();
         words.extend(char.to_lowercase());
     }
-    let mut words = words.split(|char: char| !char.is_alphanumeric());
-    words.any(|word| HARMLESS.split_whitespace().any(|harmless| harmless == word))
+    let words = words.split(|char: char| !char.is_alphanumeric());
+    let words: Vec<&str> = words.collect();
+    let is_harmless = |word: &str| HARMLESS.split_whitespace().any(|harmless| harmless == word);
+    let mut before = "";
+    let is_any = words.iter().any(|word| {
+        let is_it = is_harmless(word) && !NEGATIONS.contains(&before);
+        before = word;
+        is_it
+    });
+    // That one only counts it up, but `deploy-version` puts one online.
+    is_any || words.contains(&"release") && words.contains(&"version")
 }
 
 /// Whether the database is only there for tests: `RAILS_ENV=test`, `--env=testing`, `-d app_test`.
@@ -1068,20 +1213,29 @@ fn is_for_tests(arguments: &[String], variable: &dyn Fn(&str) -> Option<String>)
         "DATABASE_URL",
         "PGDATABASE",
     ];
+    // Somebody who's called `test` can have anything.
+    const USERS: [&str; 5] = ["-U", "-u", "--user", "--username", "-user"];
     // Of a path or an address, only the end is a name.
     let is_name = |text: &str| says_test(text.rsplit(['/', '\\']).next().unwrap_or_default());
-    let mut arguments = arguments.iter().filter(|argument| !argument.contains(' '));
-    arguments.any(|argument| is_name(argument))
-        || NAMES
-            .iter()
-            .any(|name| variable(name).is_some_and(|value| is_name(&value)))
+    let is_user = |argument: &str| USERS.contains(&argument.split('=').next().unwrap_or_default());
+    let mut follows_user = false;
+    arguments.iter().any(|argument| {
+        let is_other = mem::replace(&mut follows_user, is_user(argument)) || is_user(argument);
+        !is_other && !argument.contains(' ') && is_name(argument)
+    }) || NAMES
+        .iter()
+        .any(|name| variable(name).is_some_and(|value| is_name(&value)))
 }
 
-/// `app_test`, `testing` or `test1`, but not `latest`.
+/// `app_test`, `testing` or `test1`, but not `latest` or `testimonials`.
 fn says_test(text: &str) -> bool {
     let lower = text.to_lowercase();
     let mut parts = lower.split(|char: char| !char.is_alphanumeric());
-    parts.any(|part| part.starts_with("test") || ["tmp", "temp"].contains(&part))
+    parts.any(|part| {
+        part.starts_with("testing")
+            || part.starts_with("test") && !part.starts_with("testi")
+            || ["tmp", "temp"].contains(&part)
+    })
 }
 
 /// Whether a program is a script with that name, such as `deploy.sh` for `deploy`. With a star,
@@ -1124,7 +1278,7 @@ pub fn words<'a>(program: &str, arguments: &'a [String]) -> Vec<&'a str> {
 
 /// The words without those at the start that may be the value of an option that isn't known here, as
 /// in `npm --loglevel silent publish`.
-fn without_values<'a>(words: &'a [&'a str], arguments: &[String]) -> Option<&'a [&'a str]> {
+pub fn without_values<'a>(words: &'a [&'a str], arguments: &[String]) -> Option<&'a [&'a str]> {
     let is_after_option = |word: &&&str| {
         let at = arguments.iter().position(|argument| argument == **word);
         let before = at.and_then(|at| arguments.get(at.checked_sub(1)?));
