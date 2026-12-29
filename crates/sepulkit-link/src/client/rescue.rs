@@ -81,6 +81,15 @@ impl Rescue {
         found
     }
 
+    /// The network is another one, so what the search is waiting for won't come any more. If the
+    /// device is found already, that goes on.
+    pub fn look_anew(&mut self) {
+        if let Step::Look(search) = &mut self.step {
+            *search = Search::new(self.way.clone());
+            self.next = Instant::now();
+        }
+    }
+
     /// Why there's no connection, for the user. `None` if nobody knows yet, or if there's one that
     /// may work.
     pub fn problem(&self) -> Option<String> {

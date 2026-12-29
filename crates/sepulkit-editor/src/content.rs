@@ -10,7 +10,8 @@ use bytes::Bytes;
 use sepulkit_core::{blob::BlobId, id::PromptId};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 
-use crate::text::CHIP;
+/// Stands for a chip in the text of the editor. Nothing else in there has it.
+pub const CHIP: char = '\u{fffc}';
 
 /// What the user has written, from beginning to end.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -207,6 +208,11 @@ impl Draft {
     /// again when it gets the draft.
     pub fn sent(&self) -> &[Outgoing] {
         &self.sent
+    }
+
+    /// For an app that has no editor and keeps these itself.
+    pub fn with_sent(self, sent: Vec<Outgoing>) -> Self {
+        Self { sent, ..self }
     }
 
     /// Whether nothing would be lost without it.

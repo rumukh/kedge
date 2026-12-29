@@ -22,7 +22,7 @@ use jiff::{Timestamp, Zoned};
 use sepulkit_link::{
     client::Failure,
     devices::{DEVICES, PairedDevice, PairingCode, Rights, TakenBack},
-    remote::key::DeviceId,
+    remote::{invitation::Invitation, key::DeviceId},
 };
 use sepulkit_transcript::safe;
 
@@ -33,6 +33,7 @@ use super::{
     icon::Icon,
     latest,
     look::Look as _,
+    squares::Shape,
 };
 use crate::{
     devices::{Ended, EndedIn, addresses, plain},
@@ -80,10 +81,26 @@ pub struct DevicesPage {
 
 enum Shown {
     /// The host is making it.
-    Coming {
-        _task: Task<()>,
+    Coming { _task: Task<()> },
+    Code {
+        code: PairingCode,
+        /// The same for a camera. Without a network, there's nothing that it could lead to.
+        shape: Option<Shape>,
     },
-    Code(PairingCode),
+}
+
+impl Shown {
+    fn code(code: PairingCode) -> Self {
+        let squares = || {
+            let addresses = code.addresses.iter().map(|it| it.parse());
+            let addresses: Vec<_> = addresses.collect::<Result<_, _>>().ok()?;
+            let is_reachable = !addresses.is_empty();
+            let invitation = Invitation::new(code.code.parse().ok()?, addresses);
+            invitation.squares().filter(|_| is_reachable)
+        };
+        let shape = squares().map(|squares| Shape::new(&squares));
+        Self::Code { code, shape }
+    }
 }
 
 /// How the last change of who gets in has ended.
@@ -352,7 +369,7 @@ impl DevicesPage {
             let code = code.await;
             let _ = this.update(cx, |this, cx| {
                 match code {
-                    Ok(code) => this.shown = Some(Shown::Code(code)),
+                    Ok(code) => this.shown = Some(Shown::code(code)),
                     Err(problem) => {
                         this.shown = None;
                         let problem = plain(&problem.to_string());
@@ -368,7 +385,7 @@ impl DevicesPage {
 
     /// Whether somebody has used the code that's on the screen, or it isn't good any more.
     fn look_at_code(&mut self, cx: &mut Context<Self>) {
-        let Some(Shown::Code(code)) = &self.shown else {
+        let Some(Shown::Code { code, .. }) = &self.shown else {
             return;
         };
         let Some(guests) = &self.here(cx).guests else {
@@ -389,7 +406,7 @@ impl DevicesPage {
     }
 
     fn take_code_back(&mut self, cx: &mut App) {
-        let Some(Shown::Code(code)) = self.shown.take() else {
+        let Some(Shown::Code { code, .. }) = self.shown.take() else {
             return;
         };
         let link = self.here(cx).link.clone();
@@ -836,14 +853,17 @@ impl DevicesPage {
             .children(Self::result(self.paired.as_ref(), cx))
     }
 
-    fn let_in(&self, cx: &mut Context<Self>) -> Div {
+    fn let_in(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let here = HostId::here();
         let guests = self.guests(&here, cx);
         let network = self.here(cx).guests.as_ref().map(|guests| &guests.network);
         let problem = network.and_then(|network| network.problem.clone());
         let is_closed = network.is_none_or(|network| network.port.is_none());
         let code = match &self.shown {
-            Some(Shown::Code(code)) => Some(self.code_box(code, cx).into_any_element()),
+            Some(Shown::Code { code, shape }) => {
+                let code = self.code_box(code, shape.as_ref(), window, cx);
+                Some(code.into_any_element())
+            }
             shown => {
                 let is_coming = shown.is_some();
                 let button = |id: &'static str, label: &'static str, rights: Rights| {
@@ -868,7 +888,7 @@ impl DevicesPage {
             (false, _) => "These devices get in:",
         };
         // The user should know why.
-        let warning = ASKS.filter(|_| is_closed && !matches!(self.shown, Some(Shown::Code(_))));
+        let warning = ASKS.filter(|_| is_closed && !matches!(self.shown, Some(Shown::Code { .. })));
         let warning = warning.map(|system| {
             let text = format!(
                 "{system} may ask whether sepulkit-host may use the network. Allow it for private \
@@ -892,7 +912,13 @@ impl DevicesPage {
     }
 
     /// What the user has to enter on the other device.
-    fn code_box(&self, code: &PairingCode, cx: &mut Context<Self>) -> Div {
+    fn code_box(
+        &self,
+        code: &PairingCode,
+        shape: Option<&Shape>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = cx.theme();
         let line = |title: &'static str, value: String| {
             div()
@@ -924,9 +950,13 @@ impl DevicesPage {
         };
         let until = code.expires_at.parse::<Timestamp>();
         let until = until.map(|until| words::since(until, &Zoned::now()));
+        let how = match shape {
+            Some(_) => "On a phone, open Sepulkit and scan this. On a computer",
+            None => "On the other device",
+        };
         let mut note = format!(
-            "On the other device, open this page in Sepulkit and enter both, or run sepulkit pair {best} \
-             there. The code is for one device, and it's good until {}.",
+            "{how}, open this page in Sepulkit and enter both, or run sepulkit pair {best} there. The \
+             code is for one device, and it's good until {}.",
             until.unwrap_or_default()
         );
         if !others.is_empty() {
@@ -940,20 +970,33 @@ impl DevicesPage {
                 this.take_code_back(cx);
                 cx.notify();
             }));
+        let words = div()
+            .flex_1()
+            .min_w(cx.space(18.0))
+            .flex()
+            .flex_col()
+            .gap(cx.space(0.5))
+            .child(line("Address", best))
+            .child(line("Code", code.code.clone()))
+            .child(Self::about(note, cx))
+            .child(div().flex().child(back));
+        let shape = shape.map(|shape| {
+            let label = "The address and the code, for the camera of a phone";
+            shape.show(cx.space(12.0), label, window)
+        });
+        // In a narrow window, the squares are below the words.
         div()
             .w_full()
             .p(cx.space(0.8))
             .flex()
-            .flex_col()
-            .gap(cx.space(0.5))
+            .flex_wrap()
+            .gap(cx.space(0.8))
             .rounded(theme.radius)
             .border_1()
             .border_color(theme.border)
             .bg(theme.muted)
-            .child(line("Address", best))
-            .child(line("Code", code.code.clone()))
-            .child(Self::about(note, cx))
-            .child(div().flex().child(back))
+            .child(words)
+            .children(shape)
     }
 
     /// The same for other devices. So a lost one can be locked out everywhere.
@@ -1030,10 +1073,10 @@ fn describe_guest(device: &PairedDevice, now: &Zoned) -> String {
 }
 
 impl Render for DevicesPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let color = cx.theme().border;
         let there = self.work_there(cx);
-        let here = self.let_in(cx);
+        let here = self.let_in(window, cx);
         let others = self.elsewhere(cx);
         let line = || div().w_full().h_px().bg(color);
         let lost = Button::new("lost")

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What other apps may get, and only if the user wants it: see `lend` in `Sharing.kt`. -->
+<paths>
+    <cache-path name="new" path="new/" />
+    <cache-path name="shared" path="shared/" />
+</paths>

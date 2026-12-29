@@ -1,0 +1,92 @@
+# Sepulkit on a phone
+
+The app for Android shows what your agents do on your computers, and lets you answer, write and stop
+from anywhere. No agent runs on the phone itself. It talks to your computers directly, without a
+server of anybody else in between.
+
+## Get it
+
+1. On the phone, open [the app](https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit-android.apk).
+   Android asks whether your browser may install apps. You can forbid it again afterwards.
+2. **On the computer,** run `sepulkit pair`, or press Ctrl+Shift+D in the desktop app. It shows a QR
+   code, and the same as text: an address and a code. They count for ten minutes.
+3. **In the app,** choose "Pair with a computer", and scan the QR code or type the text. What the camera
+   sees stays on the phone.
+
+It needs Android 10 or later. At home, the phone finds your computers by itself. With
+[Tailscale](https://tailscale.com) on both, it also does that from everywhere else. What a computer
+needs for that is in [Sepulkit on a server](server.md).
+
+## Use it
+
+- **What needs you comes first,** in the list and in the notifications. A tap leads straight to the
+  question. "Allow" only works once you've seen all of it.
+- **Without a connection,** you can still write, add pictures and start sessions. That goes out as soon
+  as a computer is there again, and only once.
+- **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an
+  hour, or not at all while the app is closed. "At once" needs a small notification that's always there,
+  because Android ends such an app otherwise. No push service of anybody is involved.
+- **Your fingerprint** or your PIN is needed before a computer does something, unless the phone was
+  unlocked in the last five minutes. That's in the settings, too.
+- **A later version:** the settings can look for one, and only do that when you want it. If a computer
+  has a later version than the app, the list says so.
+- **A lost phone** is locked out with `sepulkit devices revoke NAME` on the computer. If it wasn't
+  locked, read [A lost device](server.md#a-lost-device).
+
+The rest of this page is for whoever works on the app.
+
+## Two halves
+
+```text
+  Kotlin (android/)                              Rust (crates/sepulkit-mobile)
+  screens, typing, notifications   ── Order ──>  one task that owns everything
+  draws what it was told           <── Show ───  there is to know
+```
+
+Neither half waits for the other one. What they say to each other is JSON, see `message.rs` and
+`Messages.kt`. Both test the same examples, so neither can change alone. After a change, run
+`SEPULKIT_WRITE_EXAMPLES=1 cargo test -p sepulkit-mobile` and then change `Messages.kt`.
+
+What the app does while nobody looks at it is in `phone/ears.rs`, `bell.rs` and `Background.kt`. The
+service, the alarm and the notifications of Android only do what those say.
+
+Most of what decides something comes from the desktop app: the connections, the list of sessions, the
+rows of a conversation, when the buttons of a question count, and how prompts get to a host. For that,
+the crates that draw with GPUI have a feature `view`, and the app uses them without it.
+
+## Build it
+
+You need Android's SDK (`ANDROID_HOME`), its NDK 29.0.14206865, a JDK 21 (`JAVA_HOME`), and
+`rustup target add aarch64-linux-android x86_64-linux-android`. Gradle calls Cargo by itself:
+
+```sh
+cd android
+./gradlew :app:assembleRelease                # for phones
+./gradlew -Pabis=x86_64 :app:assembleDebug    # for the emulator on a PC
+```
+
+Without `PHONE_KEY`, it's signed with a key that's only good for tests. For a release, `sign.sh` replaces
+that signature with the real one. The key for it is made once, by `release-key.ps1`, and only the jobs
+of a tag can use it.
+
+On Windows, the build folders have to be on the same drive as the code. To have them elsewhere, make
+`android/build` and `android/app/build` junctions before the first build.
+
+## Test it
+
+- `cargo test -p sepulkit-tests --test all phone::` uses the half in Rust with a real host and a network
+  that breaks. The test plays the part of Kotlin.
+- `./gradlew -Pabis=x86_64 :app:testDebugUnitTest` draws every screen, light, dark and with large text.
+  With `SEPULKIT_PICTURES=<folder>`, you can look at them. The conversations in there come from
+  `cargo run -p sepulkit-mobile --example phone-scenes -- android/app/src/test/resources/scenes`.
+- `SEPULKIT_PHONE=emulator-5554 cargo test -p sepulkit-tests --test all -- --ignored --test-threads=1 android::`
+  uses the whole app on an emulator where it's installed: it looks for words on the screen and taps on
+  them. It also lets Android end the app, sends the phone to sleep and waits for notifications.
+- **The scanner** also works without a phone. The emulator has a camera in a made-up room, and a picture
+  can hang on its wall. Start it with `-camera-back virtualscene`, then hang up a QR code with
+  `adb emu virtualscene-image wall code.png`, and walk there with `adb emu automation play` and the file
+  `resources/macros/Walk_to_image_room` of the emulator.
+- `./gradlew :app:lintRelease :app:licensee` looks for mistakes, and for licences that aren't allowed.
+- With `-PappReleases=http://10.0.2.2:8000/latest`, the app takes a server on your computer for GitHub.
+  So you can try out an update: build two apps with another `-PappVersion=`, install the older one, and
+  let the server say what GitHub would say about the later one.

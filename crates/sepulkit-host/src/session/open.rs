@@ -45,6 +45,7 @@ use sepulkit_core::{
 use sepulkit_extensions::{self as extensions, News};
 use sepulkit_import::Source;
 use sepulkit_link::{
+    attention::Need,
     devices::TakenBackIn,
     extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra},
     files,
@@ -64,7 +65,7 @@ use crate::{
     history,
     host::Host,
     hub::ConnectionId,
-    models, names, prompts,
+    models, names, notices, prompts,
     rpc::Fault,
     sessions::Inbox,
     show::{self, Show},
@@ -104,6 +105,8 @@ pub struct Open {
     pub state: SessionState,
     /// As it is in lists.
     pub summary: SessionSummary,
+    /// What it needs the user for, as the host knows it. `None` if it hasn't said that yet.
+    need: Option<Option<Need>>,
     pub marks: Marks,
     /// When to save the marks. `None` if they haven't changed.
     marks_due: Option<Instant>,
@@ -254,6 +257,7 @@ impl Open {
             chat,
             state,
             summary,
+            need: None,
             marks,
             marks_due: has_no_project.then(Instant::now),
             source,
@@ -1192,6 +1196,16 @@ impl Open {
             let hub = &self.host.hub;
             hub.notify(ROOT_RESOURCE_URI, "root/sessionSummaryChanged", &params);
             self.summary = summary;
+        }
+        self.sync_need();
+    }
+
+    fn sync_need(&mut self) {
+        let (last, running) = (self.chat.turns.last(), self.chat.active_turn.as_ref());
+        let need = notices::need(&self.summary, last, running);
+        if self.need.as_ref() != Some(&need) {
+            self.host.notices.set(&self.host, self.id, need.clone());
+            self.need = Some(need);
         }
     }
 

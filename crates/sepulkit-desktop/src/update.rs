@@ -1,6 +1,7 @@
 //! The way to the latest release of Sepulkit, for this computer and for other devices.
 
 use sepulkit_link::versions::{LatestRelease, no_update};
+#[cfg(feature = "view")]
 use sepulkit_supervisor::update::{self as own, How};
 use sepulkit_transcript::safe;
 
@@ -10,6 +11,7 @@ use crate::{host::Host, link::Link, words};
 #[derive(Clone)]
 pub enum Updater {
     /// `sepulkit` on this computer. It works without a host.
+    #[cfg(feature = "view")]
     Here(own::Updater),
     /// The host of the device with this name. It does the same over there.
     There(Link, String),
@@ -43,7 +45,9 @@ impl Updater {
     /// Here, it doesn't wait for the end, because this app changes as well.
     pub async fn go_on(&self, latest: Option<LatestRelease>) -> Result<Step, String> {
         match (self, latest) {
+            #[cfg(feature = "view")]
             (Self::Here(sepulkit), None) => sepulkit.look().await.map(Step::Known),
+            #[cfg(feature = "view")]
             (Self::Here(sepulkit), Some(latest)) => {
                 sepulkit.change(&How::default()).await?;
                 Ok(Step::Coming(latest))

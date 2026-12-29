@@ -11,15 +11,19 @@
 //! A network doesn't say that it's gone, and neither does a computer that falls asleep. So the task
 //! notices silence. If the host is on another device, it then begins a [`Rescue`] at once, but it
 //! goes on with the first connection until a second one works: maybe the line is only slow.
+//!
+//! A phone in a pocket can't do any of that without using up its battery. There, the client
+//! [pauses](Client::pause), and a [`Watcher`] hears when somebody is needed.
 
 mod brake;
 mod here;
 mod rescue;
 mod upload;
+mod watcher;
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    future::pending,
+    future::{pending, ready},
     io,
     sync::{
         Arc,
@@ -58,8 +62,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub use self::here::{HostProgram, start_host};
 use self::rescue::Rescue;
+pub use self::{
+    here::{HostProgram, start_host},
+    watcher::{Watched, Watcher, WatcherState},
+};
 use crate::{
     devices::{CHANGE_DEVICE, Rights},
     extension::{self, AddressesChanged, Dispatched, Identity, LISTENING, Resume, Welcome},
@@ -121,6 +128,10 @@ const ROUND_TRIPS: usize = 5;
 /// it. A second connection would only make that worse, so it gets at least this much time.
 const LONG_MESSAGE: usize = 16 * 1024;
 const LONG_MESSAGE_ANSWER: Duration = Duration::from_secs(4);
+
+/// Systems report the same change of the network several times. If the client began anew each time, it
+/// would never get anywhere.
+const SHORTEST_LOOK: Duration = Duration::from_secs(1);
 
 /// If an alarm goes off this late, the computer has slept.
 const NAP: Duration = Duration::from_secs(3);
@@ -257,6 +268,10 @@ impl Failure {
 #[derive(Clone)]
 pub struct Client {
     orders: UnboundedSender<Order>,
+    /// How often somebody wanted the driver to [look again](Self::look_again).
+    looks: Arc<watch::Sender<u64>>,
+    /// Whether nobody needs a connection [at the moment](Self::pause).
+    pauses: Arc<watch::Sender<bool>>,
     /// Tells the driver that somebody still needs it.
     _interest: watch::Receiver<()>,
 }
@@ -303,8 +318,13 @@ impl Client {
         let (orders, queue) = unbounded_channel();
         let (events, received) = unbounded_channel();
         let (interest, _interest) = watch::channel(());
+        let (looks, look) = watch::channel(0);
+        let (pauses, pause) = watch::channel(false);
         let driver = Driver {
             options,
+            look,
+            pause,
+            looked: None,
             id: Uuid::now_v7().to_string(),
             interest: Arc::new(interest),
             queue,
@@ -331,7 +351,13 @@ impl Client {
             rescue: None,
             brake: brake::Brake::new(),
         };
-        (Self { orders, _interest }, received, driver)
+        let client = Self {
+            orders,
+            looks: looks.into(),
+            pauses: pauses.into(),
+            _interest,
+        };
+        (client, received, driver)
     }
 
     /// Sends a request until it has an answer, also across lost connections and restarts of the
@@ -376,6 +402,25 @@ impl Client {
         let _ = self.order(Order::Unsubscribe { channel });
     }
 
+    /// The network is another one now, or there's one again. So the client finds out at once whether
+    /// another device still hears it, and looks for a new way there. Otherwise, it would only notice
+    /// that after a while of silence.
+    ///
+    /// For a host on this computer, this does nothing.
+    pub fn look_again(&self) {
+        self.looks.send_modify(|count| *count += 1);
+    }
+
+    /// Does without a connection to another device for as long as nobody needs it, for example because
+    /// the phone is in a pocket. If there's one, it closes as soon as everything is answered: whoever
+    /// allows something and puts the phone away at once doesn't expect that to wait. If there's none,
+    /// nobody looks for the host any more. What has no answer by then waits for the end of the pause.
+    ///
+    /// The events are the same as for a connection that gets lost and comes back.
+    pub fn pause(&self, is_paused: bool) {
+        self.pauses.send_replace(is_paused);
+    }
+
     /// Does something to a channel, for example sends a prompt. Returns once the host has saved
     /// it, or an error if it has refused.
     pub async fn dispatch(
@@ -405,6 +450,12 @@ async fn understand<R: DeserializeOwned>(
 /// The task that owns the connection.
 struct Driver {
     options: Options,
+    /// Says when it should look again, see [`Client::look_again`].
+    look: watch::Receiver<u64>,
+    /// When it has done that for the last time.
+    looked: Option<Instant>,
+    /// Whether it should do without a connection, see [`Client::pause`].
+    pause: watch::Receiver<bool>,
     id: String,
     /// Closed when nobody needs the client any more.
     interest: Arc<watch::Sender<()>>,
@@ -575,6 +626,8 @@ impl Drop for Outgoing {
 enum Served {
     /// Nobody needs the client any more.
     Done,
+    /// Nobody needs a connection at the moment.
+    Paused,
     Lost,
     /// This one works, and the last one hasn't answered for a while.
     Better(Connection),
@@ -621,19 +674,57 @@ impl Driver {
                     self.note_seen();
                     return current.outgoing.finish().await;
                 }
+                Served::Paused => {
+                    tracing::debug!("nobody needs the connection at the moment");
+                    self.was_closed = false;
+                    self.tell_lost();
+                    current.outgoing.finish().await;
+                }
                 Served::Lost => {}
                 Served::Better(better) => connection = Some(better),
             }
         }
     }
 
-    /// Tries until it works. `None` if nobody needs the client any more.
+    /// Tries until it works, except during a [pause](Client::pause). `None` if nobody needs the client
+    /// any more.
     async fn get_connected(&mut self) -> Option<Connection> {
         let interest = self.interest.clone();
-        tokio::select! {
-            biased;
-            () = interest.closed() => None,
-            connection = self.keep_trying() => Some(connection),
+        loop {
+            let changes = self.pause_changes();
+            let is_paused = self.is_paused();
+            if is_paused {
+                self.rescue = None;
+            }
+            tokio::select! {
+                biased;
+                () = interest.closed() => return None,
+                // Whatever has happened to the network in the meantime, the search is new anyway.
+                () = changes => self.look.mark_unchanged(),
+                connection = self.keep_trying(), if !is_paused => return Some(connection),
+            }
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        matches!(self.options.to, Target::There(_)) && *self.pause.borrow()
+    }
+
+    /// Whether nobody waits for an answer to something that the host has got.
+    fn has_all_answers(&self) -> bool {
+        let is_waited_for = |open: &Open| !open.is_ping() && !open.is_abandoned();
+        !self.open.values().any(is_waited_for)
+    }
+
+    /// Is ready when a pause begins or ends after this.
+    fn pause_changes(&mut self) -> impl Future<Output = ()> + Send + use<> {
+        self.pause.mark_unchanged();
+        let mut pause = self.pause.clone();
+        async move {
+            if pause.changed().await.is_err() {
+                // There's no client any more, and others look after that.
+                pending().await
+            }
         }
     }
 
@@ -641,7 +732,17 @@ impl Driver {
         let mut pause = FIRST_PAUSE;
         let mut short_pause = SHORTEST_PAUSE;
         loop {
-            let problem = match self.connect().await {
+            let wish = self.wish_to_look();
+            let connected = tokio::select! {
+                biased;
+                () = wish => {
+                    self.begin_to_look();
+                    pause = FIRST_PAUSE;
+                    continue;
+                }
+                connected = self.connect() => connected,
+            };
+            let problem = match connected {
                 Ok(connection) => return connection,
                 Err(problem) => problem,
             };
@@ -659,12 +760,41 @@ impl Driver {
                 (Target::Here { .. }, _) => sleep(FIRST_PAUSE).await,
                 // Another device that has said no will hardly change its mind.
                 (Target::There(way), Kind::Clear) => {
-                    wait_for_news(way, pause).await;
+                    tokio::select! {
+                        () = wait_for_news(way, pause) => {}
+                        () = self.wish_to_look() => {}
+                    }
                     pause = (pause * 2).min(LONGEST_PAUSE);
                 }
                 // A search has its own pauses, and it's still going on.
                 (Target::There(_), _) => {}
             }
+        }
+    }
+
+    /// Is ready when somebody wants the driver to look again. Then call [`Self::begin_to_look`].
+    fn wish_to_look(&self) -> impl Future<Output = ()> + Send + use<> {
+        let is_far = matches!(self.options.to, Target::There(_));
+        let mut look = self.look.clone();
+        let soonest = self.looked.map(|looked| looked + SHORTEST_LOOK);
+        async move {
+            // Without a client, there's nobody who could want that.
+            if !is_far || look.changed().await.is_err() {
+                return pending().await;
+            }
+            if let Some(soonest) = soonest {
+                sleep_until(soonest.into()).await;
+            }
+        }
+    }
+
+    /// A search that's going on forgets what it was waiting for.
+    fn begin_to_look(&mut self) {
+        tracing::info!("the network may be another one now");
+        self.look.mark_unchanged();
+        self.looked = Some(Instant::now());
+        if let Some(rescue) = &mut self.rescue {
+            rescue.look_anew();
         }
     }
 
@@ -762,6 +892,9 @@ impl Driver {
             let interest = self.interest.clone();
             let is_far = matches!(self.options.to, Target::There(_));
             let silent_until = connection.silent_until(listening);
+            let wish = self.wish_to_look();
+            let pause_changes = self.pause_changes();
+            let can_pause = self.is_paused() && (is_lost || self.has_all_answers());
             let (is_searching, rescue) = (self.rescue.is_some(), &mut self.rescue);
             let another = async {
                 match rescue {
@@ -781,6 +914,8 @@ impl Driver {
                     self.obey(connection, order);
                 }
                 () = interest.closed(), if is_lost => return Served::Done,
+                () = ready(()), if can_pause => return Served::Paused,
+                () = pause_changes => {}
                 () = look_again => self.ask_for_missing(connection),
                 line = connection.lines.next() => match line {
                     Ok(Some(line)) => {
@@ -834,6 +969,18 @@ impl Driver {
                         tracing::info!(problem.text, "another connection doesn't work either");
                     }
                 },
+                () = wish => {
+                    // As after a sleep: if this connection still works, its answer is faster than
+                    // another connection. If not, no time is lost.
+                    self.begin_to_look();
+                    if let (None, Target::There(way)) = (&self.rescue, &self.options.to) {
+                        self.rescue = Some(Rescue::new(way.clone(), self.greeting()));
+                        doubts_since = Instant::now();
+                    }
+                    if self.asked.is_none() {
+                        self.ask_for_life(connection);
+                    }
+                }
                 () = sleep_until(too_quiet.at.into()), if !is_searching => {
                     let is_news = connection.traffic.arrivals.last() > last_word;
                     let is_busy = connection.outgoing.is_moving(self.longest_answer());
@@ -1014,8 +1161,9 @@ impl Driver {
                     && let Some(device) = &mut host.device
                 {
                     device.addresses = params.addresses;
-                    let host = host.clone();
-                    self.remember(host);
+                    if let Target::There(way) = &self.options.to {
+                        remember(way, host.clone());
+                    }
                 }
             }
             Some(_) => {}
@@ -1274,7 +1422,9 @@ impl Driver {
         let restarted = before.is_some_and(is_other);
         tracing::debug!(host = host.identity.process, restarted, "connected");
         self.tell_connected(restarted);
-        self.remember(host);
+        if let Target::There(way) = &self.options.to {
+            remember(way, host);
+        }
         if restarted {
             for (_, open) in self.open.extract_if(.., |_, open| open.is_only_once()) {
                 if let Some(answer) = open.answer {
@@ -1315,16 +1465,16 @@ impl Driver {
             self.hear_action(change);
         }
     }
+}
 
-    /// What another device says about itself helps to find it when something has changed.
-    fn remember(&self, host: Welcome) {
-        if let (Target::There(way), Some(device)) = (&self.options.to, host.device) {
-            let id = way.device.clone();
-            Known::new(&way.folder).later(move |known| {
-                let news = (host.rights, &device.addresses[..]);
-                known.update(&id, None, Some(news))
-            });
-        }
+/// What another device says about itself helps to find it when something has changed.
+fn remember(way: &Way, host: Welcome) {
+    if let Some(device) = host.device {
+        let id = way.device.clone();
+        Known::new(&way.folder).later(move |known| {
+            let news = (host.rights, &device.addresses[..]);
+            known.update(&id, None, Some(news))
+        });
     }
 }
 
@@ -1677,6 +1827,20 @@ mod tests {
             self.say(&format!("{answer}\n")).await;
         }
 
+        /// Reads until the client closes the connection.
+        async fn until_closed(&mut self) {
+            let end = async { while self.0.next().await.is_ok_and(|line| line.is_some()) {} };
+            timeout(Duration::from_secs(5), end).await.unwrap();
+        }
+
+        /// Answers the first message as a host that doesn't let this device in.
+        async fn refuse(&mut self) {
+            let id = &self.hear().await["id"];
+            let error = json!({ "code": PERMISSION_DENIED, "message": "Go away." });
+            let answer = json!({ "jsonrpc": "2.0", "id": id, "error": error });
+            self.say(&format!("{answer}\n")).await;
+        }
+
         async fn answer_until<T>(&mut self, done: impl Future<Output = T>) -> T {
             let mut done = std::pin::pin!(done);
             loop {
@@ -1806,6 +1970,99 @@ mod tests {
             tokio::select! { () = is_back => {}, () = going_on => {} }
         };
         timeout(Duration::from_secs(10), heard).await.unwrap();
+    }
+
+    /// With the usual patience, everybody would wait here for longer than the test does.
+    #[tokio::test]
+    async fn a_new_network_is_used_at_once() {
+        const LONG: Duration = Duration::from_secs(3_600);
+        let at_once = Duration::from_secs(5);
+        let far = Far::new().await;
+        let (client, mut events) = far.client_with(LONG);
+        let mut first = far.accept().await;
+        first.answer().await;
+        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+
+        // It still works, so it stays. Several reports of the same change are one.
+        for _ in 0..5 {
+            client.look_again();
+        }
+        let ask = client.request::<Value>("listSessions", json!({}));
+        let answered = timeout(at_once, first.answer_until(ask)).await;
+        assert_eq!(answered.unwrap().unwrap(), json!({}));
+
+        // Nobody hears this one any more.
+        client.look_again();
+        let mut second = timeout(at_once, far.accept()).await.unwrap();
+        let ask = client.request::<Value>("listSessions", json!({}));
+        let answered = timeout(at_once, second.answer_until(ask)).await;
+        assert_eq!(answered.unwrap().unwrap(), json!({}));
+        drop(first);
+    }
+
+    /// Somebody has allowed something and puts the phone away. That still counts, but it mustn't happen
+    /// when they take the phone out again hours later.
+    #[tokio::test]
+    async fn a_pause_waits_for_answers_and_then_ends_everything() {
+        let far = Far::new().await;
+        let (client, mut events) = far.client_with(Duration::from_secs(3_600));
+        let mut first = far.accept().await;
+        first.answer().await;
+        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+
+        let ask = |client: &Client| {
+            let client = client.clone();
+            tokio::spawn(async move { client.request::<Value>("listSessions", json!({})).await })
+        };
+        let asked = ask(&client);
+        let request = first.hear().await;
+        client.pause(true);
+        // Meanwhile, it answers whether it's still there.
+        let a_while = timeout(MOMENT * 3, first.answer_until(pending::<()>()));
+        assert!(a_while.await.is_err() && !asked.is_finished());
+        let answer = json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} });
+        first.say(&format!("{answer}\n")).await;
+        assert_eq!(asked.await.unwrap().unwrap(), json!({}));
+        first.until_closed().await;
+        assert!(matches!(events.recv().await, Some(Event::Lost { .. })));
+
+        // This waits, and nobody looks for the host.
+        let asked = ask(&client);
+        assert!(timeout(MOMENT * 5, far.accept()).await.is_err());
+        client.pause(false);
+        let mut second = far.accept().await;
+        second.answer().await;
+        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        second.answer_until(asked).await.unwrap().unwrap();
+
+        // Without a connection, nothing is worth a search.
+        let asked = ask(&client);
+        second.hear().await;
+        drop(second);
+        let mut third = far.accept().await;
+        client.pause(true);
+        third.until_closed().await;
+        assert!(timeout(MOMENT * 5, far.accept()).await.is_err());
+        client.pause(false);
+        let mut fourth = far.accept().await;
+        fourth.answer_until(asked).await.unwrap().unwrap();
+    }
+
+    /// The host has said no, so the client only asks again after longer and longer pauses.
+    #[tokio::test]
+    async fn a_new_network_ends_a_pause() {
+        let far = Far::new().await;
+        let (client, _events) = far.client();
+        for _ in 0..3 {
+            far.accept().await.refuse().await;
+        }
+        sleep(MOMENT).await;
+        let start = Instant::now();
+        client.look_again();
+        far.accept().await;
+        // The next pause would have been four seconds long.
+        let time = start.elapsed();
+        assert!(time < Duration::from_secs(2), "{time:?}");
     }
 
     /// The answer got lost, and another host has started. By now, somebody else may have taken back
