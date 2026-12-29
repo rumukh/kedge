@@ -1,0 +1,127 @@
+name: phone
+
+# The app as people get it, on phones that don't exist, with a real host. That takes two computers for half
+# an hour, so it only runs if the app itself has changed. What it shares with the desktop app is tested in
+# `ci.yml`, also with the half of the app that's in Rust.
+on:
+  push:
+    branches: ["**"]
+    paths: &paths
+      - .github/workflows/phone.yml
+      - android/**
+      - crates/sepulkit-mobile/**
+      - crates/sepulkit-tests/tests/all/android.rs
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Its files from one run are of no use for the next one.
+  GRADLE_OPTS: -Dorg.gradle.daemon=false
+  NDK: 29.0.14206865
+
+jobs:
+  phone:
+    name: Try it on Android ${{ matrix.version }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest one that it's for, and the one that most new phones have.
+          - { version: 10, image: "system-images;android-29;default;x86_64" }
+          - { version: 16, image: "system-images;android-36;google_apis;x86_64" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain, for Android as well
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Choose Java, and get the NDK
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" > /dev/null || true
+          test -d "$ANDROID_HOME/ndk/$NDK"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-android
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.version == 16 }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/robolectric
+            ~/.gradle/wrapper
+          key: v1-gradle-${{ hashFiles('android/gradle/**') }}
+          restore-keys: v1-gradle-
+      # First, because the rest takes long, and it isn't needed if this doesn't work.
+      - name: Start a phone
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          # Otherwise, the two programs look for it in different places.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/phones"
+          mkdir "$ANDROID_AVD_HOME"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null || true
+          echo no | "$tools/avdmanager" create avd --force --name phone --package "$IMAGE" --device pixel_7
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -port 5554 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -no-metrics -gpu swiftshader_indirect -memory 3072 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator=$!
+          adb="$ANDROID_HOME/platform-tools/adb"
+          end=$((SECONDS + 400))
+          until [ "$(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2> /dev/null)" = 1 ]; do
+            if ! kill -0 "$emulator" || [ "$SECONDS" -gt "$end" ]; then
+              echo "::error::The phone doesn't start."
+              tail -n 100 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "It took $SECONDS s."
+          # The tests don't have to wait for things that only look nice.
+          for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
+            "$adb" -s emulator-5554 shell settings put global "$scale" 0
+          done
+      # `sepulkit-tests` needs what GPUI needs, even though nothing here has a window.
+      - name: Install what GPUI needs
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --quiet --yes --no-install-recommends libfontconfig-dev libxkbcommon-x11-dev
+      - name: Build the app and the tests
+        run: |
+          (cd android && ./gradlew --console=plain -Pabis=x86_64 :app:assembleRelease)
+          cargo test -p sepulkit-tests --test all --locked --no-run
+      - name: Use the app
+        env:
+          SEPULKIT_PHONE: emulator-5554
+        run: |
+          "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 install android/app/build/outputs/apk/release/app-release.apk
+          cargo test -p sepulkit-tests --test all --locked -- --ignored --test-threads=1 android::
+      - name: What the phone says about it
+        if: failure()
+        run: |
+          adb="timeout 30 $ANDROID_HOME/platform-tools/adb -s emulator-5554"
+          $adb exec-out screencap -p > "$RUNNER_TEMP/screen.png" || true
+          $adb logcat -d -b crash,main | tail -n 400 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: screen-${{ matrix.version }}
+          path: ${{ runner.temp }}/screen.png
+          if-no-files-found: ignore
+          retention-days: 7
