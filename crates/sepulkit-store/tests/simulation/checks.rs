@@ -119,6 +119,10 @@ pub struct Counts {
     pub stopped: usize,
     pub failed_turns: usize,
     pub steered: usize,
+    /// Calls that didn't run because a new prompt came first.
+    pub overtaken: usize,
+    /// Some of them were waiting for an approval.
+    pub unanswered: usize,
     pub refused: usize,
     pub refused_again: usize,
     pub too_early: usize,
@@ -168,6 +172,8 @@ impl Counts {
         self.stopped += more.stopped;
         self.failed_turns += more.failed_turns;
         self.steered += more.steered;
+        self.overtaken += more.overtaken;
+        self.unanswered += more.unanswered;
         self.refused += more.refused;
         self.refused_again += more.refused_again;
         self.too_early += more.too_early;
@@ -337,6 +343,7 @@ impl Checks {
                 self.counts.approvals += 1;
             }
             Record::CallStarted { call, .. } => {
+                assert!(!self.has_steering(), "a new prompt has to come first");
                 let call = self.open_call(*call);
                 assert!(!call.started, "started twice");
                 assert!(call.approved || !call.asked, "started without approval");
@@ -346,8 +353,10 @@ impl Checks {
                 assert!(!self.has_lost_turn(), "the agent works for a lost device");
             }
             Record::CallEnded(ended) => {
+                let is_overtaken = ended.end == CallEnd::Skipped && self.has_steering();
                 let call = self.open_call(ended.call);
                 call.end = Some(ended.end);
+                let is_unanswered = is_overtaken && call.asked && !call.approved;
                 let ran = matches!(
                     ended.end,
                     CallEnd::Finished | CallEnd::Cancelled | CallEnd::Unknown
@@ -357,6 +366,8 @@ impl Checks {
                 if let Some(state) = &ended.state {
                     self.tool_states.insert(tool, state.clone());
                 }
+                self.counts.overtaken += usize::from(is_overtaken);
+                self.counts.unanswered += usize::from(is_unanswered);
                 self.running.remove(&ended.call);
                 self.turn_by.extend(ended.by);
                 self.counts.lost_calls += usize::from(ended.end == CallEnd::Unknown);
@@ -385,6 +396,13 @@ impl Checks {
             Record::Asked { .. } => assert!(self.turn.is_some()),
             Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
         }
+    }
+
+    /// Whether somebody has something to say that comes before everything else.
+    fn has_steering(&self) -> bool {
+        let waits = |id: &PromptId| !self.started.contains(id) && !self.removed.contains(id);
+        let mut accepted = self.accepted.values();
+        accepted.any(|prompt| prompt.delivery == Delivery::Steer && waits(&prompt.id))
     }
 
     fn is_lost(&self, by: Option<GrantId>) -> bool {

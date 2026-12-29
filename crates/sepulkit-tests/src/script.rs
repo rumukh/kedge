@@ -47,6 +47,8 @@ pub struct Step {
     pub error: Option<Failure>,
     /// It starts, but never comes to an end.
     pub hang: bool,
+    /// Like a command with this name, it doesn't end before the test wants it.
+    pub held: Option<String>,
     pub crash: bool,
     /// Say what the last tool has returned.
     pub repeat_result: bool,
@@ -281,8 +283,10 @@ impl ModelProvider for ScriptedModel {
             *count += 1;
             *count
         };
+        let held = current.held.as_ref();
+        let held = held.map(|name| self.log.with_file_name(format!("{name}.hold")));
         let name = format!("call-{number}-{step}");
-        Ok(write(request.model, current, &name, breaks_off))
+        Ok(write(request.model, current, &name, breaks_off, held))
     }
 }
 
@@ -294,8 +298,15 @@ fn error(kind: ModelErrorKind, message: impl Into<String>) -> ModelError {
     }
 }
 
-/// The reply, piece by piece. If it `breaks_off`, only the first half comes.
-fn write(model: String, step: Step, name: &str, breaks_off: bool) -> ReplyStream {
+/// The reply, piece by piece. If it `breaks_off`, only the first half comes. As long as the file `held`
+/// exists, its end is missing.
+fn write(
+    model: String,
+    step: Step,
+    name: &str,
+    breaks_off: bool,
+    held: Option<PathBuf>,
+) -> ReplyStream {
     let calls = step.calls.iter().zip(0..).map(|(call, index)| ToolCall {
         id: format!("{name}-{index}"),
         name: call.tool.clone(),
@@ -359,7 +370,13 @@ fn write(model: String, step: Step, name: &str, breaks_off: bool) -> ReplyStream
         }
         Ok(event)
     });
-    let pieces = pieces.chain(stream::iter(end));
+    let end = stream::once(async move {
+        while held.as_ref().is_some_and(|file| file.exists()) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        stream::iter(end)
+    });
+    let pieces = pieces.chain(end.flatten());
     match step.hang {
         true => pieces.chain(stream::pending()).boxed(),
         false => pieces.boxed(),
