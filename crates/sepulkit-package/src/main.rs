@@ -8,7 +8,8 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use sepulkit_package::{
-    Build, FOR_THIS_COMPUTER, fill_tools, licences_of_ripgrep, release, this_computer,
+    Build, FOR_THIS_COMPUTER, fill_tools, licences_of_phone, licences_of_ripgrep, release,
+    this_computer,
 };
 use serde_json::json;
 
@@ -60,6 +61,14 @@ enum Step {
         about: Option<String>,
         #[arg(long)]
         commit: Option<String>,
+    },
+    /// Write the licences of everything in the app for Android into a file. Gradle builds the rest.
+    PhoneLicences {
+        /// What Gradle says about the libraries in there: `artifacts.json` of its plugin Licensee.
+        #[arg(long)]
+        libraries: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
     },
     /// Write down what's in a folder with the archives for all systems, for `sepulkit update` and for
     /// people.
@@ -127,6 +136,11 @@ fn run(step: Step) -> Result<String, String> {
         } => {
             release::list(&folder, &number, about.as_deref())?;
             Ok(format!("{} is complete.", folder.display()))
+        }
+        Step::PhoneLicences { libraries, file } => {
+            fs::write(&file, licences_of_phone(&libraries)?)
+                .map_err(|problem| format!("{}: {problem}", file.display()))?;
+            Ok(format!("{} is new.", file.display()))
         }
         Step::RipgrepLicences => {
             let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("ripgrep-licences.txt");

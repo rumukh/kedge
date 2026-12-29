@@ -77,6 +77,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `sepulkit-desktop` | The desktop app: the window with sessions, conversation and prompt |
 | `sepulkit-editor` | The prompt editor of the desktop app |
 | `sepulkit-highlight` | Colours code, line by line. For the transcript and the prompt editor |
+| `sepulkit-mobile` | The half of the [Android app](#android-app) that decides. The other half is in `android`, in Kotlin |
 | `sepulkit-panels` | What extensions add to the desktop app: panels, commands with keys, and the page with all extensions |
 | `sepulkit-easel` | Windows in memory, for pictures of panels without a screen |
 | `sepulkit-transcript` | Everything that shows a conversation in the desktop app |
@@ -595,6 +596,7 @@ The user works with the sessions on another device as if they were here: in the 
 - **The code isn't a part of the command,** because shells remember their commands, and other users of the computer can see them.
 - **Why it isn't shorter:** a short code needs a special key exchange. The one for Rust that was audited, `opaque-ke`, depends on a library whose calculations can [give secrets away through the time that they take](https://rustsec.org/advisories/RUSTSEC-2026-0387), and nobody has audited `spake2`. With enough random bits, ordinary TLS is enough, and most people copy the code anyway.
 - **A server has several addresses,** and they change. It tells its devices all of them, while pairing and whenever there are new ones, and they try them side by side.
+- **Nobody wants to type that on a phone,** so `sepulkit pair` and the window also show the code and the addresses as a QR code. It isn't a link, because any app on a phone can register for a kind of link, and whoever gets the code first has the computer. Only the camera inside of Sepulkit's own app understands it.
 
 **The connection** is TLS 1.3 with raw public keys instead of certificates (RFC 7250). The keys are Ed25519, and the exchange combines X25519 with ML-KEM-768, so that recordings stay secret even if somebody has a quantum computer one day. Each side accepts exactly the one key that it knows. Nobody can come back without a whole handshake, so a removed device can't use an old ticket. The library is `rustls`, which was [audited](https://github.com/rustls/rustls/blob/main/audit/TLS-01-report.pdf), with AWS-LC, which Sepulkit already uses to talk to the models.
 
@@ -643,7 +645,40 @@ If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.
 
 Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `sepulkit-tests/tests/all/speed.rs`.
 
+**A phone in a pocket** can't follow everything, because each message wakes it up. So it has a second connection that only says what needs the user: a question of an agent, a failure, or an answer that nobody has seen yet.
+
+- **It's silent as long as nobody is needed,** whatever the agents do. The host waits two seconds before it says something, so a phone doesn't ring for what the user sees or answers at once at the computer.
+- **The host says all of it each time.** So a client that comes back doesn't need to know what has happened in between. A host that has just started says that it doesn't know everything yet, and until then, no notification disappears.
+- **Nobody notices when it breaks.** Networks forget silent connections and tell nobody. So the phone asks now and then whether the host is still there, and looks for it if there's no answer. If a server is off for the night, that takes four seconds each time.
+- **When a device was there for the last time** is the time of its last word, also for such a connection. For a lost phone, that matters.
+
 What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.
+
+## Android app
+
+It shows what the agents do on the user's computers, and lets them answer, write and stop from their phone. No agent runs on the phone, and nothing goes through Google or any other server. [android.md](android.md) says how to build and test it.
+
+- **Two halves.** Rust decides, with the same code as the desktop app: connections, the list of sessions, the rows of a conversation, when a button counts, and how prompts get to a host. Kotlin with Jetpack Compose draws that. They send each other messages and never wait for each other, so typing and scrolling don't depend on the network.
+- **Android ends apps whenever it likes.** Drafts, prompts that wait, the place in a conversation and what the phone has rung for are on its disk before that can matter.
+- **The key of the phone** is encrypted with one in the Android Keystore, which nobody can copy. None of it is ever in a backup.
+- **Before a computer does something,** the phone makes sure who's there, unless somebody has unlocked it in the last five minutes. The user can change that. Reading, denying and stopping always work.
+- **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that.
+- **Without a connection,** what's on the screen stays there, and says since when it's old. What the user writes waits. An answer to a question doesn't: it would only count later, when nobody expects it any more, so the user learns at once that it doesn't.
+- **Images** are loaded when somebody is about to see them, and Android may delete them again at any time. The user's own pictures are made ready for a model on the phone, and the place where a photo was taken stays there. Like the text, they wait for a connection.
+- **A release of the rest never waits for the app.** The app follows a few minutes later, signed with a key that only the jobs of a tag can use. It looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
+
+**While nobody looks at it,** only the [small connection](#remote-control) stays. The user chooses how they hear from their agents:
+
+| | What Android needs for it |
+|---|---|
+| At once | A service with a small notification that's always there. Then the app also keeps its network while the phone sleeps |
+| Within a quarter of an hour | Only an alarm. Android can take up to 18 minutes |
+| Not at all | Nothing. The user only hears something while the app is open |
+
+- **Each reason rings once,** also if Android has ended the app in between. Of several new ones, only the most urgent one makes a sound.
+- **Nothing rings for whoever sees it already,** in the list or in the conversation. But if nobody has touched the phone for a minute, they may be gone, although the screen is still on.
+- **What's on its way still gets there.** Whoever allows something and puts the phone away at once doesn't have to think about it: the large connection stays until the host has answered. If that takes longer than a minute, the phone asks again.
+- **A locked phone** only says that an agent needs an answer, and not which one or what for, if the user has told Android to hide such things.
 
 ## Speed budgets
 
@@ -665,7 +700,7 @@ Measured with release builds on a 60 Hz display.
 
 ## Not in v1
 
-Other model providers, other import sources, OS sandbox, direct connections without a private network, MCP, sub-agents, mobile app, worktree management and signed installers.
+Other model providers, other import sources, OS sandbox, direct connections without a private network, MCP, sub-agents, worktree management and signed installers. The [Android app](#android-app) comes when it's ready, and v1 doesn't wait for it.
 
 The OS sandbox comes first after v1. Until then, the check for irreversible commands is a seat belt, not a security boundary: a script can get around it.
 

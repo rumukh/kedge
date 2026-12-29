@@ -350,6 +350,10 @@ fn run(
             let host = host.clone();
             move || go_on(&host)
         });
+        work.spawn_blocking({
+            let host = host.clone();
+            move || host.notices.complete(&host)
+        });
         work.spawn({
             let extensions = host.extensions.all.clone();
             async move { extensions.check_again().await }

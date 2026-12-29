@@ -1,0 +1,582 @@
+//! The app for Android as people install it, on an emulator. The tests use it like somebody with a
+//! finger: they look for words on the screen and tap on them.
+//!
+//! They need an emulator where the app is installed, so they only run if somebody wants it, see
+//! `docs/android.md`.
+
+use std::{
+    ffi::OsStr,
+    path::PathBuf,
+    process::Command,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+use sepulkit_link::{
+    devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing},
+    remote::address::Address,
+};
+use sepulkit_tests::script::{call, prompt, say};
+use serde_json::json;
+
+use crate::{
+    pair::{self, Line, Weather},
+    rig::{Follower, Rig, Talk, hide_window},
+};
+
+/// What Android calls the app.
+const APP: &str = "io.github.rumukh.sepulkit";
+
+/// This is how an emulator reaches the computer that it runs on.
+const COMPUTER: &str = "10.0.2.2";
+
+/// An emulator in CI can take its time.
+const PATIENCE: Duration = Duration::from_secs(90);
+
+struct Phone {
+    name: String,
+}
+
+/// Something on the screen that has words.
+#[derive(Clone, Debug)]
+struct Node {
+    /// What it says, or what it says to somebody who can't see it.
+    text: String,
+    middle: (i32, i32),
+    is_enabled: bool,
+}
+
+impl Phone {
+    /// With an app that nobody has used yet.
+    fn with_new_app() -> Self {
+        let name = std::env::var("SEPULKIT_PHONE").expect("SEPULKIT_PHONE says which emulator");
+        // Somebody's own phone may be connected to this computer, too.
+        assert!(name.starts_with("emulator-"), "{name} isn't an emulator");
+        let phone = Self { name };
+        phone.shell(["pm", "clear", APP]);
+        phone.start();
+        phone
+    }
+
+    fn adb<S: AsRef<OsStr>>(&self, arguments: impl IntoIterator<Item = S>) -> String {
+        let folder = std::env::var_os("ANDROID_HOME").map(PathBuf::from);
+        let program = folder.map(|folder| folder.join("platform-tools").join("adb"));
+        let mut command = Command::new(program.unwrap_or_else(|| "adb".into()));
+        command.args(["-s", &self.name]).args(arguments);
+        hide_window(&mut command);
+        let output = command
+            .output()
+            .expect("adb, which is a part of Android's SDK");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn shell<const N: usize>(&self, arguments: [&str; N]) -> String {
+        self.adb(["shell"].into_iter().chain(arguments))
+    }
+
+    fn start(&self) {
+        let activity = format!("{APP}/.MainActivity");
+        self.shell(["am", "start", "-W", "-n", &activity]);
+    }
+
+    /// The user has already said yes to what Android asks when the app wants to work in the
+    /// background.
+    fn allow_everything(&self) {
+        let notifications = "android.permission.POST_NOTIFICATIONS";
+        self.shell(["pm", "grant", APP, notifications]);
+        let app = format!("+{APP}");
+        self.shell(["cmd", "deviceidle", "whitelist", &app]);
+    }
+
+    /// The app doesn't get as much of the battery as it likes any more.
+    fn save_battery(&self) {
+        let app = format!("-{APP}");
+        self.shell(["cmd", "deviceidle", "whitelist", &app]);
+    }
+
+    /// Another version of the app takes its place. For Android, it doesn't matter that it's the same.
+    fn update_app(&self) {
+        let path = self.shell(["pm", "path", APP]);
+        let path = path.trim().strip_prefix("package:").unwrap();
+        let answer = self.shell(["pm", "install", "-r", path]);
+        assert!(answer.contains("Success"), "{answer}");
+    }
+
+    /// The alarm of the app goes off.
+    fn wake_app(&self) {
+        let receiver = format!("{APP}/.WakeUp");
+        self.shell(["su", "0", "am", "broadcast", "-a", "check", "-n", &receiver]);
+    }
+
+    /// Android ends the app from one moment to the next, because it needs the memory for something
+    /// more important.
+    fn kill_app(&self) {
+        let process = self.shell(["pidof", APP]);
+        self.shell(["su", "0", "kill", "-9", process.trim()]);
+    }
+
+    /// The texts of its notifications.
+    fn notices(&self) -> Vec<String> {
+        let all = self.shell(["dumpsys", "notification", "--noredact"]);
+        texts_of(&all, APP)
+    }
+
+    fn wait_for_notice(&self, words: &str) {
+        self.wait_for_notices(|notices| notices.iter().any(|text| text == words));
+    }
+
+    fn wait_for_notices(&self, is_it: impl Fn(&[String]) -> bool) {
+        let start = Instant::now();
+        loop {
+            let notices = self.notices();
+            if is_it(&notices) {
+                return;
+            }
+            assert!(
+                start.elapsed() < PATIENCE,
+                "waited too long. There's only {notices:?}"
+            );
+            sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// The user does something else, and Android needs the memory.
+    fn end_app(&self) {
+        self.shell(["input", "keyevent", "KEYCODE_HOME"]);
+        // Android only does this to apps that nobody looks at.
+        let start = Instant::now();
+        while !self.shell(["pidof", APP]).trim().is_empty() {
+            assert!(start.elapsed() < PATIENCE, "the app doesn't end");
+            sleep(Duration::from_millis(500));
+            self.shell(["am", "kill", APP]);
+        }
+    }
+
+    fn nodes(&self) -> Vec<Node> {
+        let screen = self.adb(["exec-out", "uiautomator", "dump", "/dev/tty"]);
+        screen.split("<node ").skip(1).filter_map(read).collect()
+    }
+
+    fn until<T>(&self, what: &str, look: impl Fn(&[Node]) -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            let nodes = self.nodes();
+            if let Some(found) = look(&nodes) {
+                return found;
+            }
+            let texts: Vec<_> = nodes.iter().map(|node| &node.text).collect();
+            assert!(
+                start.elapsed() < PATIENCE,
+                "waited too long for {what}. There's only {texts:#?}"
+            );
+            sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Something that says exactly this, or else something that has it in it.
+    fn find(&self, words: &str) -> Node {
+        self.until(words, |nodes| {
+            let exact = nodes.iter().find(|node| node.text == words);
+            let part = || nodes.iter().find(|node| node.text.contains(words));
+            exact.or_else(part).cloned()
+        })
+    }
+
+    fn tap(&self, words: &str) {
+        let (x, y) = self.find(words).middle;
+        self.shell(["input", "tap", &x.to_string(), &y.to_string()]);
+    }
+
+    /// Only for text without anything that a shell would understand.
+    fn write(&self, text: &str) {
+        // The keyboard may still be on its way.
+        sleep(Duration::from_secs(1));
+        self.shell(["input", "text", &text.replace(' ', "%s")]);
+    }
+
+    /// Pairs it like somebody who reads the code from the computer's screen. `hears` is what they
+    /// choose for the time when the app is closed.
+    async fn pair(&self, there: &Follower, line: &Line, hears: &str) {
+        let params = StartPairing {
+            channel: DEVICES.into(),
+            rights: Rights::Full,
+        };
+        let code: PairingCode = there.client.request(PAIR, params).await.unwrap();
+        self.tap("Pair with a computer");
+        self.tap("Address");
+        self.write(&at_the_emulator(&line.address));
+        self.tap("Code");
+        self.write(&code.code.to_lowercase());
+        self.tap("Pair");
+        self.tap("Hear when an agent needs you");
+        self.tap(hears);
+        self.tap("Done");
+        self.find("Find a session");
+    }
+}
+
+/// A phone that lies on a table for a while. Android cuts off most apps then.
+struct Asleep<'a>(&'a Phone);
+
+impl<'a> Asleep<'a> {
+    fn new(phone: &'a Phone) -> Self {
+        let asleep = Self(phone);
+        phone.shell(["dumpsys", "battery", "unplug"]);
+        phone.shell(["input", "keyevent", "KEYCODE_SLEEP"]);
+        // Some emulators don't do this by themselves.
+        phone.shell(["dumpsys", "deviceidle", "enable", "all"]);
+        phone.shell(["dumpsys", "deviceidle", "force-idle"]);
+        let state = phone.shell(["dumpsys", "deviceidle", "get", "deep"]);
+        assert_eq!(state.trim(), "IDLE");
+        asleep
+    }
+}
+
+impl Drop for Asleep<'_> {
+    fn drop(&mut self) {
+        self.0.shell(["dumpsys", "deviceidle", "unforce"]);
+        self.0.shell(["dumpsys", "battery", "reset"]);
+        self.0.shell(["input", "keyevent", "KEYCODE_WAKEUP"]);
+        self.0.shell(["wm", "dismiss-keyguard"]);
+    }
+}
+
+/// If a test fails, this says what the phone knows about it.
+impl Drop for Phone {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let words = self.nodes().into_iter().map(|node| node.text);
+            eprintln!("----- on the screen: {:?}", words.collect::<Vec<_>>());
+            let log = self.shell(["logcat", "-d", "-v", "time", "phone:V", "*:S"]);
+            let lines: Vec<_> = log.lines().collect();
+            let last = &lines[lines.len().saturating_sub(100)..];
+            eprintln!("----- the end of the app's log -----\n{}", last.join("\n"));
+        }
+    }
+}
+
+/// The networks of a phone. They're all there again when this is gone.
+struct Networks<'a>(&'a Phone);
+
+impl Networks<'_> {
+    fn turn(&self, name: &str, is_on: bool) {
+        let state = if is_on { "enable" } else { "disable" };
+        self.0.shell(["svc", name, state]);
+    }
+
+    /// Android can take its time until a network works, and the app can do nothing about that.
+    fn wait(&self) {
+        let start = Instant::now();
+        let ping = ["ping", "-c", "1", "-W", "1", COMPUTER];
+        while !self.0.shell(ping).contains(" 0% packet loss") {
+            assert!(start.elapsed() < PATIENCE, "the phone gets no network");
+            sleep(Duration::from_millis(300));
+        }
+    }
+}
+
+impl Drop for Networks<'_> {
+    fn drop(&mut self) {
+        self.turn("wifi", true);
+        self.turn("data", true);
+    }
+}
+
+/// Reads the texts of an app's notifications from what `dumpsys notification` says about all.
+fn texts_of(all: &str, app: &str) -> Vec<String> {
+    let head = format!(": pkg={app} ");
+    let records = all.split("NotificationRecord(").skip(1);
+    let records =
+        records.filter(|record| record.lines().next().unwrap_or_default().contains(&head));
+    let texts = records.filter_map(|record| {
+        let start = "android.text=String (";
+        let line = record
+            .lines()
+            .map(str::trim)
+            .find(|it| it.starts_with(start))?;
+        Some(line[start.len()..].strip_suffix(')')?.to_owned())
+    });
+    texts.collect()
+}
+
+fn at_the_emulator(address: &Address) -> String {
+    format!("{COMPUTER}:{}", address.port)
+}
+
+/// Reads one node from the XML of `uiautomator`. `None` if it has no words.
+fn read(node: &str) -> Option<Node> {
+    let value = |name: &str| {
+        let start = node.find(&format!(" {name}=\""))? + name.len() + 3;
+        let text = &node[start..];
+        Some(&text[..text.find('"')?])
+    };
+    let text = [value("text")?, value("content-desc")?];
+    let text = text.into_iter().find(|text| !text.is_empty())?;
+    let numbers = value("bounds")?.split(['[', ']', ',']);
+    let numbers: Vec<i32> = numbers.filter_map(|number| number.parse().ok()).collect();
+    let &[left, top, right, bottom] = &numbers[..] else {
+        return None;
+    };
+    let text = [("&#10;", "\n"), ("&quot;", "\""), ("&apos;", "'")]
+        .into_iter()
+        .chain([("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")])
+        .fold(text.to_owned(), |text, (from, to)| text.replace(from, to));
+    Some(Node {
+        text,
+        middle: ((left + right) / 2, (top + bottom) / 2),
+        is_enabled: value("enabled") == Some("true"),
+    })
+}
+
+async fn server() -> (Rig, Line, Follower) {
+    let (server, line) = pair::server().await;
+    server.start_host();
+    let there = server.client().await;
+    (server, line, there)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn somebody_pairs_and_answers_and_asks() {
+    let (server, line, mut there) = server().await;
+    let talk = there.new_session(&server).await;
+    let write = call(
+        "write",
+        json!({ "path": "a.txt", "content": "from the phone" }),
+    );
+    let text = prompt("Write it down", &[write, say("It's done.")]);
+    there.prompt(&talk, "first", &text).await.unwrap();
+    there.question(&talk).await;
+
+    let phone = Phone::with_new_app();
+    phone.pair(&there, &line, "Not at all").await;
+    phone.find("Needs you");
+    phone.tap("Write it down");
+    phone.until("a button that counts", |nodes| {
+        let mut nodes = nodes.iter();
+        nodes
+            .find(|node| node.text.starts_with("Allow on") && node.is_enabled)
+            .map(drop)
+    });
+    phone.tap("Allow on");
+    phone.find("It's done.");
+    let written = std::fs::read_to_string(server.project().join("a.txt"));
+    assert_eq!(written.unwrap(), "from the phone");
+
+    phone.tap("What should it do?");
+    phone.write("Thanks a lot");
+    phone.tap("Send");
+    let turns = there.until("the prompt", |it| {
+        let turns = &it.chat(&talk).turns;
+        (turns.len() == 2).then(|| turns[1].message.text.clone())
+    });
+    assert_eq!(turns.await, "Thanks a lot");
+}
+
+/// The user starts a session, and trusts its folder.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn somebody_starts_a_session() {
+    let (server, line, mut there) = server().await;
+    let known = there.new_session(&server).await;
+    there.ask(&known, &prompt("Known", &[say("Hi.")])).await;
+    let phone = Phone::with_new_app();
+    phone.pair(&there, &line, "Not at all").await;
+    phone.tap("New session");
+    let project = server.project();
+    phone.tap(&project.file_name().unwrap().to_string_lossy());
+    phone.tap("Trust this folder");
+    phone.tap("What should it do?");
+    phone.write("Say hello");
+    phone.tap("Send");
+    phone.find("Deterministic echo: Say hello");
+    let all = there.list().await;
+    let new = all.iter().find(|it| it.resource != known.session);
+    let talk = Talk::named(new.unwrap().resource.rsplit('/').next().unwrap());
+    there.open(&talk, None).await;
+    assert_eq!(there.extra(&talk).trusted, Some(true));
+}
+
+/// Somebody writes in the underground, and then looks at something else.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn nothing_gets_lost_if_android_ends_the_app() {
+    let (server, line, mut there) = server().await;
+    let talk = there.new_session(&server).await;
+    there.ask(&talk, &prompt("Hello", &[say("Hi.")])).await;
+    let phone = Phone::with_new_app();
+    phone.pair(&there, &line, "Not at all").await;
+    phone.tap("Hello");
+    phone.find("Hi.");
+
+    line.set(Weather::Gone);
+    line.forget();
+    phone.tap("What should it do?");
+    phone.write("Sent from below");
+    phone.tap("Send");
+    phone.find("Waits for the connection");
+    phone.find(" isn't there. This is from ");
+    phone.tap("What should it do?");
+    phone.write("Half a thou");
+    phone.end_app();
+    phone.start();
+    // It comes back to where it was.
+    phone.find("Half a thou");
+    phone.find("Sent from below");
+    phone.find("You'll see it here as soon as ");
+    phone.tap("Back");
+    phone.find("A prompt waits for the connection");
+    phone.tap("Hello");
+
+    line.set(Weather::Fine);
+    let sent = there.until("the prompt", |it| {
+        let turns = &it.chat(&talk).turns;
+        (turns.len() == 2).then(|| turns[1].message.text.clone())
+    });
+    assert_eq!(sent.await, "Sent from below");
+    phone.find("Half a thou");
+    assert_eq!(server.requests().len(), 2, "nothing was sent twice");
+}
+
+/// Wi-Fi at home, mobile data outside, nothing at all in a lift, and Wi-Fi again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn somebody_goes_out_and_comes_back() {
+    let (server, line, mut there) = server().await;
+    let talk = there.new_session(&server).await;
+    there.ask(&talk, &prompt("Hello", &[say("Hi.")])).await;
+    let phone = Phone::with_new_app();
+    phone.pair(&there, &line, "Not at all").await;
+    phone.tap("Hello");
+    phone.find("Hi.");
+
+    let networks = Networks(&phone);
+    networks.turn("wifi", false);
+    there.ask(&talk, &prompt("Go on", &[say("Outside.")])).await;
+    phone.find("Outside.");
+
+    networks.turn("data", false);
+    phone.tap("What should it do?");
+    phone.write("From a lift");
+    phone.tap("Send");
+    phone.find("Waits for the connection");
+    phone.find(" isn't there. This is from ");
+    networks.turn("wifi", true);
+    networks.wait();
+    let sent = there.until("the prompt", |it| {
+        let turns = &it.chat(&talk).turns;
+        (turns.len() == 3).then(|| turns[2].message.text.clone())
+    });
+    assert_eq!(sent.await, "From a lift");
+    phone.until("the end of the warning", |nodes| {
+        let is_over = |node: &Node| !node.text.contains(" isn't there");
+        nodes.iter().all(is_over).then_some(())
+    });
+}
+
+/// The phone is in a pocket, and an agent needs somebody. Nothing that usually happens to a phone
+/// there may keep it from ringing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn a_phone_in_a_pocket_rings() {
+    let (server, line, mut there) = server().await;
+    let phone = Phone::with_new_app();
+    phone.allow_everything();
+    phone.pair(&there, &line, "At once").await;
+    phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
+    let mut talks = Vec::new();
+    let mut ask = async |name: &str| {
+        let file = format!("{name}.txt");
+        let write = call("write", json!({ "path": file, "content": "x" }));
+        let talk = there.new_session(&server).await;
+        let text = prompt(&format!("Write {name}"), &[write, say("It's done.")]);
+        there.prompt(&talk, name, &text).await.unwrap();
+        talks.push(talk);
+        format!("Needs your answer: Write {file}")
+    };
+    phone.wait_for_notice(&ask("first").await);
+
+    let asleep = Asleep::new(&phone);
+    phone.wait_for_notice(&ask("second").await);
+    // The network has forgotten the connection, and nobody has told the phone.
+    line.forget();
+    let third = ask("third").await;
+    sleep(Duration::from_secs(5));
+    assert!(!phone.notices().contains(&third));
+    phone.wake_app();
+    phone.wait_for_notice(&third);
+    drop(asleep);
+
+    phone.kill_app();
+    let fourth = ask("fourth").await;
+    phone.wait_for_notice(&fourth);
+    for name in ["first", "second", "third"] {
+        let known = format!("Needs your answer: Write {name}.txt");
+        assert!(phone.notices().contains(&known), "{name} is still open");
+    }
+    // Whoever is at the computer has stopped the others. From four on, Android would also bundle
+    // them.
+    for (talk, name) in talks.iter().zip(["first", "second", "third"]) {
+        there.stop(talk, name).await.unwrap();
+    }
+    phone.wait_for_notices(|notices| {
+        let mut questions = notices.iter().filter(|it| it.starts_with("Needs"));
+        questions.next() == Some(&fourth) && questions.next().is_none()
+    });
+
+    phone.shell(["cmd", "statusbar", "expand-notifications"]);
+    phone.tap("Write fourth");
+    phone.find("Allow on");
+    assert!(!phone.notices().contains(&fourth), "they're looking at it");
+    let last = &talks[3];
+    let question = there.question(last).await;
+    there.answer(last, &question, true, None).await.unwrap();
+    phone.find("It's done.");
+}
+
+/// Not everybody allows the app to use the battery as it likes. Android has to let it listen again
+/// after an update anyway, and it only does that at the right moment.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn a_phone_listens_again_after_an_update() {
+    let (_server, line, there) = server().await;
+    let phone = Phone::with_new_app();
+    phone.allow_everything();
+    phone.pair(&there, &line, "At once").await;
+    phone.save_battery();
+    phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
+    let is_listening = |notices: &[String]| notices.iter().any(|it| it.starts_with("Connected to"));
+    phone.wait_for_notices(is_listening);
+    // From now on, Android takes it for an app that nobody looks at.
+    sleep(Duration::from_secs(10));
+    phone.update_app();
+    phone.wait_for_notices(|notices| !is_listening(notices));
+    phone.wait_for_notices(is_listening);
+}
+
+#[test]
+fn a_notification_can_be_read() {
+    let all = "  NotificationRecord(0x06: pkg=other.app user=UserHandle{0} id=1 tag=null
+        extras={
+            android.text=String (Not this one)
+        }
+      NotificationRecord(0x07: pkg=our.app user=UserHandle{0} id=2 tag=a
+        extras={
+            android.title=String (Title)
+            android.text=String (Needs you (now))
+            android.bigText=String (Needs you (now) and more)
+        }";
+    assert_eq!(texts_of(all, "our.app"), ["Needs you (now)"]);
+}
+
+#[test]
+fn a_screen_can_be_read() {
+    let node = r#"index="0" text="It&apos;s &lt;b&gt;" resource-id="" class="a" content-desc="" enabled="false" bounds="[10,20][30,60]" />"#;
+    let read = read(&format!(" {node}")).unwrap();
+    assert_eq!((&*read.text, read.middle), ("It's <b>", (20, 40)));
+    assert!(!read.is_enabled);
+    assert_eq!(
+        at_the_emulator(&Address::new("127.0.0.1", 4750)),
+        "10.0.2.2:4750"
+    );
+}

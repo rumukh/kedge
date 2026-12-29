@@ -7,7 +7,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -216,6 +216,8 @@ pub struct Line {
     weather: watch::Sender<Weather>,
     /// What happens to all connections that exist at that moment.
     fates: watch::Sender<Fate>,
+    /// How often something has gone through it.
+    passed: Arc<AtomicUsize>,
 }
 
 impl Line {
@@ -225,18 +227,27 @@ impl Line {
         let (weather, _) = watch::channel(Weather::Fine);
         let (fates, _) = watch::channel(Fate::Cut);
         let (weather_here, fates_here) = (weather.clone(), fates.clone());
+        let passed = Arc::<AtomicUsize>::default();
+        let passed_here = passed.clone();
         tokio::spawn(async move {
             loop {
                 let (client, _) = listener.accept().await.unwrap();
                 let (weather, fate) = (weather_here.subscribe(), fates_here.subscribe());
-                tokio::spawn(connect(client, port, weather, fate));
+                tokio::spawn(connect(client, port, weather, fate, passed_here.clone()));
             }
         });
         Self {
             address,
             weather,
             fates,
+            passed,
         }
+    }
+
+    /// How often something has gone through it, in one of the two directions. Each time would wake
+    /// up a phone.
+    pub fn passed(&self) -> usize {
+        self.passed.load(Ordering::Relaxed)
     }
 
     pub fn set(&self, weather: Weather) {
@@ -261,6 +272,7 @@ async fn connect(
     port: u16,
     mut weather: watch::Receiver<Weather>,
     mut fate: watch::Receiver<Fate>,
+    passed: Arc<AtomicUsize>,
 ) {
     let _ = weather.wait_for(|it| *it != Weather::Gone).await;
     // If nobody listens there, the client hears it.
@@ -271,8 +283,15 @@ async fn connect(
     let (from_client, to_client) = client.into_split();
     let (from_host, to_host) = host.into_split();
     let garbles = Arc::new(AtomicBool::new(false));
-    let there = pass_on(from_client, to_host, weather.clone(), garbles.clone());
-    let back = pass_on(from_host, to_client, weather, garbles.clone());
+    let passed_back = passed.clone();
+    let there = pass_on(
+        from_client,
+        to_host,
+        weather.clone(),
+        garbles.clone(),
+        passed,
+    );
+    let back = pass_on(from_host, to_client, weather, garbles.clone(), passed_back);
     let mut traffic = pin!(async {
         tokio::select! {
             () = there => {}
@@ -303,6 +322,7 @@ async fn pass_on(
     mut to: OwnedWriteHalf,
     mut weather: watch::Receiver<Weather>,
     garbles: Arc<AtomicBool>,
+    passed: Arc<AtomicUsize>,
 ) {
     let (sender, mut under_way) = mpsc::channel::<(Instant, Vec<u8>)>(64);
     let read = async move {
@@ -326,6 +346,7 @@ async fn pass_on(
                 let middle = bytes.len() / 2;
                 bytes[middle] ^= 1;
             }
+            passed.fetch_add(1, Ordering::Relaxed);
             if to.write_all(&bytes).await.is_err() {
                 return;
             }

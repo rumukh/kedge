@@ -1,5 +1,6 @@
 //! Tests of the whole of Sepulkit. Every test starts a real host, see `rig`.
 
+mod android;
 mod beyond;
 mod boards;
 mod changes;
@@ -16,8 +17,10 @@ mod kills;
 mod lockout;
 #[cfg(target_os = "linux")]
 mod network;
+mod notices;
 mod outbox;
 mod pair;
+mod phone;
 #[path = "../../../sepulkit-extensions/tests/all/programs.rs"]
 mod programs;
 mod published;
