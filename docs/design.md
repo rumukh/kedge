@@ -449,7 +449,7 @@ A release is an archive with all programs of a version, for Windows and for Linu
 
 **How it works:**
 
-- **The view only draws.** What decides is plain Rust that needs no window, such as which rows the list has or what happens to a prompt. It's tested on every system.
+- **The view only draws.** What decides is plain Rust that needs no window, such as which rows the list has or what happens to a prompt. It's tested on every system, and another app can use it as it is. For example, `outbox.rs` has all the rules for prompts that the host doesn't have yet.
 - **The UI thread never waits.** Each host has a connection on other threads. They read what it says and turn a chat into rows, so the UI thread only gets the result. Even letting go of a long chat happens elsewhere, because that alone could take 50 ms.
 - **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same. Those of one session go out one after the other, so they arrive in the order in which they were written. Until the host has one, the user can still change it or take it back. The whole queue is on the disk, not only the texts.
 - **Each open chat has a pane.** The twelve latest ones stay, so going back takes no time. All others come from the host again, their last ten turns first.

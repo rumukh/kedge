@@ -16,6 +16,7 @@ mod kills;
 mod lockout;
 #[cfg(target_os = "linux")]
 mod network;
+mod outbox;
 mod pair;
 #[path = "../../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
