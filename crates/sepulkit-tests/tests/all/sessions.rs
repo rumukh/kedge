@@ -7,7 +7,10 @@ use ahp_types::{
         ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction,
         SessionIsArchivedChangedAction, SessionIsReadChangedAction, StateAction,
     },
-    state::{PendingMessageKind, ResponsePart, SessionStatus, ToolCallState, Turn, TurnState},
+    state::{
+        PendingMessageKind, ResponsePart, SessionStatus, ToolCallCancellationReason, ToolCallState,
+        Turn, TurnState,
+    },
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_link::{
@@ -16,7 +19,7 @@ use sepulkit_link::{
 };
 use sepulkit_tests::{
     KEEP_CONTENT, LINGER,
-    script::{SHORT_CACHE, Step, call, prompt, say},
+    script::{SHORT_CACHE, Step, call, calls, prompt, say},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -24,7 +27,7 @@ use uuid::Uuid;
 use crate::{
     cli,
     copilot::drawn,
-    rig::{Follower, Rig, Talk, calls, eventually, is_complete, text, turn_started},
+    rig::{Follower, Rig, Talk, calls as calls_of, eventually, is_complete, text, turn_started},
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -557,10 +560,8 @@ async fn steering_changes_what_a_running_agent_does() {
     let mut client = rig.client().await;
     let talk = client.new_session(&rig).await;
     rig.hold("first");
-    let script = [
-        call("run", json!({ "id": "first" })),
-        call("run", json!({ "id": "never" })),
-    ];
+    let run = |id: &str| ("run", json!({ "id": id }));
+    let script = [calls([run("first"), run("second")]), calls([run("third")])];
     client
         .prompt(&talk, "old", &prompt("Old", &script))
         .await
@@ -577,8 +578,121 @@ async fn steering_changes_what_a_running_agent_does() {
     assert_eq!(text(&new), "Something else, then.");
     let old = client.end_of(&talk, "old").await;
     assert!(is_complete(&old));
-    assert_eq!(rig.ledger()["first"], (1, 1), "the command came to its end");
-    assert!(!rig.ledger().contains_key("never"));
+    let ledger = rig.ledger();
+    assert_eq!(ledger["first"], (1, 1), "the command came to its end");
+    assert_eq!(ledger.len(), 1, "nothing else has begun: {ledger:?}");
+}
+
+/// The user says no, and the host confirms it. Then nothing happens any more that hasn't begun, not even
+/// if the host dies right after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_the_user_doesnt_want_any_more_isnt_written() {
+    for dies in [false, true] {
+        let rig = Rig::with_host();
+        let mut client = rig.client().await;
+        let talk = client.new_session(&rig).await;
+        let folder = rig.project();
+        let trust = json!({ "channel": extension::HOST, "folder": folder, "trusted": true });
+        let trusted = client
+            .client
+            .request::<Value>(extension::TRUST_FOLDER, trust);
+        trusted.await.unwrap();
+        let write = |file: &str| ("write", json!({ "path": file, "content": "Oh no." }));
+        // The model is still writing the call, or a command from the same reply is running.
+        let writing = Step {
+            held: Some("reply".into()),
+            ..calls([write("a.txt")])
+        };
+        let running = calls([("run", json!({ "id": "command" })), write("b.txt")]);
+        for (held, step) in [("reply", writing), ("command", running)] {
+            rig.hold(held);
+            let old = prompt("Write it", &[step]);
+            client.prompt(&talk, held, &old).await.unwrap();
+            client
+                .until("the call", |it| {
+                    let turn = it.chat(&talk).active_turn.as_ref()?;
+                    calls_of(&turn.response_parts).next().map(drop)
+                })
+                .await;
+            if held == "command" {
+                rig.command(held).await;
+            }
+            let id = format!("after the {held}");
+            let new = prompt("Don't write any files", &[say("All right.")]);
+            let sent = client.pending(&talk, PendingMessageKind::Steering, &id, &new);
+            sent.await.unwrap();
+            if dies {
+                rig.kill_host();
+                rig.start_host();
+                client = rig.client().await;
+                client.open(&talk, None).await;
+            }
+            rig.release(held);
+
+            let turn = client.end_of(&talk, &id).await;
+            assert_eq!(text(&turn), "All right.");
+            let old = client.end_of(&talk, held).await;
+            let last = calls_of(&old.response_parts).last();
+            // If the host dies before the end of a reply, nobody knows the call any more.
+            if !dies || held == "command" {
+                let Some(ToolCallState::Cancelled(last)) = last else {
+                    panic!("{last:?}");
+                };
+                assert_eq!(last.reason, ToolCallCancellationReason::Skipped);
+            }
+        }
+        for file in ["a.txt", "b.txt"] {
+            assert!(!rig.project().join(file).exists(), "{file}, dies: {dies}");
+        }
+    }
+}
+
+/// Whoever writes something new instead of answering has answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_prompt_takes_the_place_of_an_answer() {
+    let rig = Rig::with_host();
+    let mut one = rig.client().await;
+    let mut two = rig.client().await;
+    let talk = one.new_session(&rig).await;
+    two.open(&talk, None).await;
+    rig.hold("reads");
+    let step = calls([
+        ("run", json!({ "id": "reads", "read_only": true })),
+        ("run", json!({ "id": "asks", "ask": true })),
+    ]);
+    let old = prompt("Old", &[step]);
+    one.prompt(&talk, "old", &old).await.unwrap();
+    let question = two.question(&talk).await;
+    rig.command("reads").await;
+    let new = prompt("New", &[say("Something else, then.")]);
+    one.pending(&talk, PendingMessageKind::Steering, "new", &new)
+        .await
+        .unwrap();
+
+    // The question goes away for everybody, although something else still runs.
+    two.until("no question", |it| {
+        let needed = it.session(&talk).input_needed.as_ref();
+        needed.is_none_or(Vec::is_empty).then_some(())
+    })
+    .await;
+    let late = two.answer(&talk, &question, true, None).await;
+    assert_eq!(late.unwrap_err().code(), Some(-32011), "it's too late");
+    // Whoever comes now sees the same.
+    let mut three = rig.client().await;
+    three.open(&talk, None).await;
+    let look = |it: &Follower| {
+        let turn = it.chat(&talk).active_turn.as_ref().expect("it still runs");
+        let calls = calls_of(&turn.response_parts).map(|call| json!(call)["status"].clone());
+        calls.collect::<Vec<_>>()
+    };
+    for client in [&two, &three] {
+        assert_eq!(look(client), ["running", "cancelled"]);
+    }
+    rig.release("reads");
+    let turn = one.end_of(&talk, "new").await;
+    assert_eq!(text(&turn), "Something else, then.");
+    let ledger = rig.ledger();
+    assert_eq!((ledger["reads"], ledger.len()), ((1, 1), 1), "{ledger:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -617,7 +731,7 @@ async fn a_question_is_answered_once() {
 
     let is_next = |it: &crate::rig::Follower| {
         let turn = it.chat(&talk).active_turn.as_ref()?;
-        let pending = calls(&turn.response_parts).find_map(|call| match call {
+        let pending = calls_of(&turn.response_parts).find_map(|call| match call {
             ToolCallState::PendingConfirmation(call) => Some(call.tool_call_id.clone()),
             _ => None,
         });
@@ -629,7 +743,7 @@ async fn a_question_is_answered_once() {
         .await
         .unwrap();
     let turn = one.end_of(&talk, &id).await;
-    let states: Vec<_> = calls(&turn.response_parts).collect();
+    let states: Vec<_> = calls_of(&turn.response_parts).collect();
     let [ToolCallState::Completed(yes), ToolCallState::Cancelled(no)] = states[..] else {
         panic!("{states:?}");
     };

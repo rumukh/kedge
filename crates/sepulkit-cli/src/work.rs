@@ -410,7 +410,7 @@ pub struct Prompt {
     pub text: String,
     /// See [`read_model`].
     pub model: Option<String>,
-    /// Before the queued ones, at the next step of the running turn.
+    /// Before the queued ones, and before the agent starts anything else.
     pub steers: bool,
 }
 
@@ -444,7 +444,7 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
     let is_waiting = waiting(chat).iter().any(|it| it.id == prompt.id);
     Ok(match prompt.steers {
         _ if !is_waiting || chat.active_turn.is_none() => None,
-        true => Some("The agent gets this at its next step."),
+        true => Some("The agent gets this before it starts anything else."),
         false => Some("The agent gets this when it's done."),
     })
 }

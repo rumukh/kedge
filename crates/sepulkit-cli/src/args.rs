@@ -130,8 +130,9 @@ pub enum Command {
     Prompt {
         #[arg(help = SESSION_HELP)]
         session: String,
-        /// Steer the running agent: it gets the prompt at its next step. Otherwise the prompt
-        /// waits until the agent is done.
+        /// Steer the running agent: it gets the prompt before it starts anything else. If it's
+        /// asking for your approval, that's instead of an answer. Otherwise the prompt waits until
+        /// the agent is done.
         #[arg(short, long)]
         steer: bool,
         #[command(flatten)]

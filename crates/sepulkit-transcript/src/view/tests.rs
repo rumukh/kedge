@@ -166,6 +166,19 @@ impl<'a> User<'a> {
         self.wait(20);
     }
 
+    /// The host sends the chat anew, but only the newest turns, as after its restart.
+    fn open_again(&mut self, turns: usize) {
+        self.chat.borrow_mut().forget_older(turns);
+        self.update(Transcript::opened_again);
+        self.wait(20);
+    }
+
+    /// Whether the rows are older than what the host has sent.
+    fn is_behind(&mut self) -> bool {
+        let transcript = self.transcript.clone();
+        self.cx.update(|_, cx| transcript.read(cx).behind.is_some())
+    }
+
     fn update(&mut self, update: impl FnOnce(&mut Transcript, &mut Context<Transcript>)) {
         self.transcript.update(self.cx, update);
         self.cx.run_until_parked();
@@ -1522,6 +1535,80 @@ fn a_restart_keeps_the_place(cx: &mut TestAppContext) {
     assert_eq!(user.load_older(10), 3);
     assert!(user.is_following());
     assert_eq!(user.position(), None);
+}
+
+#[gpui::test]
+fn nothing_moves_when_the_host_comes_back(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| turns(chat, 30));
+    user.keys("home");
+    let text = "Reply 9 line 5.";
+    while user.find(text).is_none() {
+        user.scroll(200.0);
+    }
+    let place = user.place(text);
+    let end = user.place("Reply 9 line 7.");
+    user.drag(place, end);
+    let selected = user.selected();
+    assert!(selected.is_some());
+
+    {
+        let chat = &mut user.chat.borrow_mut();
+        chat.prompt("Later");
+        long(chat, "News", 3);
+        chat.end(10);
+    }
+    user.open_again(10);
+    for _ in 0..4 {
+        assert_eq!(user.place(text), place);
+        let wants = user.wants();
+        assert!(matches!(wants[..], [Want::LoadOlder { .. }]), "{wants:?}");
+        user.change(|chat| chat.load_older(4));
+    }
+    assert!(!user.is_behind());
+    assert_eq!(user.place(text), place);
+    assert_eq!(user.selected(), selected);
+    assert_eq!(user.wants(), []);
+    user.keys("end");
+    assert!(user.find("News 2.").is_some());
+}
+
+/// Otherwise, nothing new would ever come.
+#[gpui::test]
+fn nobody_waits_forever_for_what_they_have_read(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| turns(chat, 30));
+    let ends: [fn(&mut User, &Want); 5] = [
+        |user, want| user.update(|transcript, cx| transcript.failed(want, "No".into(), cx)),
+        |user, _| user.wait(10_000),
+        |user, _| user.keys("end"),
+        // This turn is there already.
+        |user, _| {
+            while user.find("Reply 27 line 5.").is_none() {
+                user.scroll(200.0);
+            }
+        },
+        // The old rows don't even know that the agent is working.
+        |user, _| {
+            user.chat.borrow_mut().prompt("Go");
+            user.update(Transcript::stop);
+            let wants = user.wants();
+            assert!(matches!(wants[..], [Want::Stop { .. }, ..]), "{wants:?}");
+        },
+    ];
+    for (index, end) in ends.into_iter().enumerate() {
+        user.change(|chat| chat.load_older(30));
+        user.keys("home");
+        user.wants();
+        user.open_again(5);
+        let wants = user.wants();
+        let [want] = &wants[..] else {
+            panic!("{wants:?}");
+        };
+        assert!(user.is_behind() && user.find("Reply 0 line 1.").is_some());
+        end(&mut user, want);
+        user.wait(20);
+        assert!(!user.is_behind(), "end {index}");
+        assert_eq!(user.find("Reply 0 line 1."), None);
+    }
 }
 
 #[gpui::test]

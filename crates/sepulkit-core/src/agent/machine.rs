@@ -1090,7 +1090,10 @@ impl Agent {
             return self.wind_down(fx, &turn, since);
         }
         if !self.state.calls.is_empty() {
-            return self.work_on_calls(fx);
+            return match self.state.next_steering() {
+                Some(_) => self.make_way(fx),
+                None => self.work_on_calls(fx),
+            };
         }
         if self.live.held || self.live.asking.is_some() || self.live.consulting.is_some() {
             return Next::Wait(None);
@@ -1210,6 +1213,32 @@ impl Agent {
         }
         self.note(fx, turn.id, words::STOPPED, NoteReason::Stopped);
         self.end_turn(fx, TurnEnd::Stopped);
+        Next::Again
+    }
+
+    /// Somebody has something new to say, and that may be about the very next call. So nothing begins
+    /// any more, and what's running comes to its end.
+    fn make_way(&mut self, fx: &mut Effects) -> Next {
+        let mut runs = false;
+        for planned in self.open_calls() {
+            match planned.phase {
+                Phase::Started { .. } => runs = true,
+                // Whoever writes something new instead of answering has answered.
+                Phase::Asked { .. } => {
+                    let text = words::NOT_ANSWERED.to_owned();
+                    self.end_unrun_call(fx, planned.id, CallEnd::Skipped, text);
+                }
+                _ => {}
+            }
+        }
+        // Until the prompt can start, somebody may take it back. Then the rest is still right.
+        if runs || self.live.held {
+            return Next::Wait(None);
+        }
+        for planned in self.open_calls() {
+            let text = words::OVERTAKEN.to_owned();
+            self.end_unrun_call(fx, planned.id, CallEnd::Skipped, text);
+        }
         Next::Again
     }
 

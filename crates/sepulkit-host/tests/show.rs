@@ -80,6 +80,8 @@ struct Conversation {
     calls: u32,
     /// How many turns there were at the last comparison, and whether one was running.
     compared: (usize, bool),
+    /// How often there was a question that nobody had answered, although its turn went on.
+    unanswered: u32,
 }
 
 fn choice(model: &str) -> ModelChoice {
@@ -91,6 +93,13 @@ fn choice(model: &str) -> ModelChoice {
         ..ModelChoice::unknown(model)
     }
 }
+
+const DELIVERIES: [Delivery; 4] = [
+    Delivery::Queue,
+    Delivery::Queue,
+    Delivery::Steer,
+    Delivery::Note,
+];
 
 impl Conversation {
     fn new(seed: u64) -> Self {
@@ -132,6 +141,7 @@ impl Conversation {
             prompts: Vec::new(),
             calls: 0,
             compared: (0, false),
+            unanswered: 0,
         };
         let consults = conversation.dice.one_in(2);
         conversation.agent.consults(consults);
@@ -213,12 +223,8 @@ impl Conversation {
     fn compare(&mut self, after: &str) {
         let count = (self.chat.turns.len(), self.chat.active_turn.is_some());
         let with_all = count != std::mem::replace(&mut self.compared, count);
-        let (turns, mut active) = self.read_from_disk(with_all);
-        let mut live = self.chat.clone();
-        for turn in [&mut live.active_turn, &mut active].into_iter().flatten() {
-            turn.response_parts.iter_mut().for_each(hide_skipped);
-        }
-
+        let (turns, active) = self.read_from_disk(with_all);
+        let live = &self.chat;
         if with_all {
             let live_turns: Vec<Value> = live.turns.iter().map(|turn| json!(turn)).collect();
             assert_eq!(live_turns.len(), turns.len(), "after {after}");
@@ -226,6 +232,8 @@ impl Conversation {
                 assert_eq!(pretty(live), pretty(read), "after {after}");
             }
         }
+        let shown = live.active_turn.iter().flat_map(|it| &it.response_parts);
+        self.unanswered += u32::from(shown.into_iter().any(is_unanswered));
         let (live_active, active) = (json!(live.active_turn), json!(active));
         assert_eq!(pretty(&live_active), pretty(&active), "after {after}");
 
@@ -249,7 +257,7 @@ impl Conversation {
         let pause = self.dice.roll() % 3_000;
         self.wait(pause);
         match self.dice.below(20) {
-            0 => self.prompt(),
+            0 => self.prompt(&DELIVERIES),
             1 if self.dice.one_in(3) => {
                 if let Some(turn) = self.agent.turn() {
                     self.give(Input::Stop { turn });
@@ -282,18 +290,12 @@ impl Conversation {
         }
     }
 
-    fn prompt(&mut self) {
+    fn prompt(&mut self, deliveries: &[Delivery]) {
         let id = match self.prompts.is_empty() || !self.dice.one_in(5) {
             true => PromptId(self.dice.uuid()),
             false => self.dice.pick(&self.prompts),
         };
-        let deliveries = [
-            Delivery::Queue,
-            Delivery::Queue,
-            Delivery::Steer,
-            Delivery::Note,
-        ];
-        let delivery = self.dice.pick(&deliveries);
+        let delivery = self.dice.pick(deliveries);
         self.prompts.retain(|known| *known != id);
         // Notes come from Sepulkit itself, so no client can send one again.
         if delivery != Delivery::Note {
@@ -328,6 +330,10 @@ impl Conversation {
     /// Whatever the agent waits for happens.
     fn go_on(&mut self) {
         if let Some(call) = self.agent.questions().first() {
+            // They may also write something new instead.
+            if self.dice.one_in(3) {
+                return self.prompt(&[Delivery::Steer]);
+            }
             let decision = match self.dice.below(3) {
                 0 => Decision::Deny { message: None },
                 1 => Decision::Deny {
@@ -381,7 +387,7 @@ impl Conversation {
                 let turn = PromptId(Uuid::parse_str(&turn.id).unwrap());
                 self.give(Input::Resume { turn });
             }
-            _ => self.prompt(),
+            _ => self.prompt(&DELIVERIES),
         }
     }
 
@@ -564,21 +570,12 @@ impl Conversation {
     }
 }
 
-/// As long as its turn runs, AHP can't always say that a call was skipped. Then it looks like one
-/// that was approved and is about to run.
-fn hide_skipped(part: &mut ResponsePart) {
-    if let ResponsePart::ToolCall(part) = part {
-        let id = match &part.tool_call {
-            ToolCallState::Running(call) if call.meta.is_none() => &call.tool_call_id,
-            ToolCallState::Cancelled(call)
-                if call.reason == ToolCallCancellationReason::Skipped =>
-            {
-                &call.tool_call_id
-            }
-            _ => return,
-        };
-        part.tool_call = ToolCallState::Unknown(json!({ "skipped or about to run": id }));
-    }
+fn is_unanswered(part: &ResponsePart) -> bool {
+    let ResponsePart::ToolCall(part) = part else {
+        return false;
+    };
+    let skipped = ToolCallCancellationReason::Skipped;
+    matches!(&part.tool_call, ToolCallState::Cancelled(call) if call.reason == skipped)
 }
 
 fn pretty(value: &Value) -> String {
@@ -589,13 +586,14 @@ fn pretty(value: &Value) -> String {
 fn live_clients_and_newcomers_see_the_same() {
     let count = std::env::var("SEPULKIT_CONVERSATIONS").ok();
     let count = count.and_then(|count| count.parse().ok()).unwrap_or(60);
-    let mut turns = 0;
+    let (mut turns, mut unanswered) = (0, 0);
     let mut kinds = BTreeMap::<String, u32>::new();
     for seed in 0..count {
         let mut conversation = Conversation::new(seed);
         for _ in 0..200 {
             conversation.step();
         }
+        unanswered += conversation.unanswered;
         for turn in &conversation.chat.turns {
             turns += 1;
             for part in json!(turn)["responseParts"].as_array().unwrap() {
@@ -606,8 +604,9 @@ fn live_clients_and_newcomers_see_the_same() {
         }
     }
     // Otherwise this proves less than it says.
-    println!("{turns} turns with {kinds:?}");
+    println!("{turns} turns with {kinds:?}, {unanswered} times without an answer");
     assert!(turns > count * 5, "only {turns} turns");
+    assert!(unanswered > 0, "somebody has answered every question");
     for kind in [
         "markdown ",
         "contentRef ",

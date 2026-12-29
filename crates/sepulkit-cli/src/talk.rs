@@ -46,7 +46,7 @@ use crate::{
 };
 
 const HELP: &str = "\
-Write a prompt and press Enter. If the agent is working, it gets the prompt at its next step.
+Write a prompt and press Enter. If the agent is working, it starts nothing else before it has read it.
 
   /queue TEXT     send a prompt for when the agent is done
   y, n WHY        answer when the agent asks for your approval

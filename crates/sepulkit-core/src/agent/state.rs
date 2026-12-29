@@ -410,6 +410,7 @@ impl State {
                 self.carried.reminders = 0;
                 self.fresh = Fresh {
                     prompt: Some(message.clone()),
+                    calls: std::mem::take(&mut self.fresh.calls),
                     ..Fresh::default()
                 };
                 self.tell(Message::User(message.clone()));
@@ -631,12 +632,13 @@ impl State {
     }
 
     fn end_turn(&mut self, end: &TurnEnd) {
-        self.fresh = Fresh::default();
         let carried = &mut self.carried;
         let turn = carried.turn.take();
-        // Somebody else takes over in the middle, so what went wrong still matters.
+        // The next one takes over in the middle, so what went wrong still matters, and nobody has
+        // heard of the last calls yet.
         if *end != TurnEnd::Steered {
             carried.trouble = Trouble::default();
+            self.fresh = Fresh::default();
         }
         carried.paused =
             !matches!(end, TurnEnd::Completed | TurnEnd::Steered) && carried.next.is_none();

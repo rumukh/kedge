@@ -471,8 +471,13 @@ impl ShowCall<'_> {
             }
             CallState::Approved => self.running(None, true),
             CallState::Running { since, approved } => self.running(Some(*since), *approved),
-            // It looks as if it was running until the turn has ended, see `Show::call_changed`.
-            CallState::Ended(result) if result.end == CallEnd::Skipped && !turn_is_over => {
+            // It looks as if it was running until the turn has ended, see `Show::call_changed`. But a
+            // question that nobody has answered goes away at once, and only that has a title already.
+            CallState::Ended(result)
+                if result.end == CallEnd::Skipped
+                    && !turn_is_over
+                    && (result.approved || call.title.is_none()) =>
+            {
                 self.running(None, result.approved)
             }
             CallState::Ended(result)

@@ -42,13 +42,14 @@ use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SW_MINIMIZE}
 use crate::{
     boards,
     copilot::Copilot,
+    devices,
     driver::{Driver, Part as Process, Test, play as play_with},
     endurance, extensions, pictures,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
 use crate::{
-    desktop, devices,
+    desktop,
     driver::{log, show_failure},
     heavy,
     lists::add_launcher,
@@ -294,6 +295,29 @@ pub const ALL: &[Test] = &[
         "a_window_that_doesnt_work_leads_back",
         versions::a_window_that_doesnt_work_leads_back,
     ),
+    (
+        "a_restart_of_the_host_leaves_the_user_where_they_are",
+        || {
+            devices::in_the_background(async || {
+                let rig = Rig::with_host();
+                let mut client = rig.client().await;
+                let talk = client.new_session(&rig).await;
+                for number in 1..=15 {
+                    let answer = say(&format!("Answer {number}."));
+                    client.ask(&talk, &prompt("Go on", &[answer])).await;
+                }
+                let part = Process::start(&rig, "reading");
+                rig.wait_for_file("reads");
+                rig.kill_host();
+                rig.start_host();
+                let mut client = rig.client().await;
+                client.open(&talk, Some(1)).await;
+                let last = prompt("Go on", &[say("Answer 16.")]);
+                client.ask(&talk, &last).await;
+                part.finish();
+            });
+        },
+    ),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");
@@ -434,6 +458,7 @@ pub fn play(part: &str) {
         "crash/after" => play_with(after_a_crash),
         "gone/before" => play_with(outlive_a_session),
         "gone/after" => play_with(start_over),
+        "reading" => play_with(read_while_the_host_restarts),
         "host" => play_with(while_the_host_restarts),
         #[cfg(windows)]
         "measure" => speed::play_measure(),
@@ -716,13 +741,22 @@ async fn a_whole_task(app: &mut Driver) {
     app.picture("4-done");
 }
 
+/// Before the agent has started its command, a prompt for now would come first.
+async fn until_running(app: &mut Driver) {
+    app.until_chat("a running command", |chat| {
+        let turn = chat.active_turn.as_ref();
+        let runs = |call: &ToolCallState| matches!(call, ToolCallState::Running(_));
+        turn.is_some_and(|turn| calls(&turn.response_parts).any(runs))
+    })
+    .await;
+}
+
 async fn now_or_later(app: &mut Driver) {
     start(app).await;
     hold("first");
     let first = call("run", json!({ "id": "first" }));
     send(app, "Start", &[first, say("Never said")]).await;
-    app.until_chat("work", |chat| chat.active_turn.is_some())
-        .await;
+    until_running(app).await;
 
     app.write(&prompt("Later", &[say("Third")]));
     app.press("alt-enter");
@@ -749,8 +783,7 @@ async fn waiting(app: &mut Driver) {
     hold("first");
     let first = call("run", json!({ "id": "first" }));
     send(app, "Start", &[first, say("Done")]).await;
-    app.until_chat("work", |chat| chat.active_turn.is_some())
-        .await;
+    until_running(app).await;
     for title in ["One", "Two", "Three"] {
         app.write(title);
         app.press("alt-enter");
@@ -1744,7 +1777,7 @@ async fn start_with_windows(app: &mut Driver) {
     app.click(off);
     app.until_chosen(off).await;
     // There's nothing any more that Windows could start.
-    std::fs::remove_file(data().join(r"bin\sepulkit-desktop.exe")).unwrap();
+    std::fs::remove_file(data().join(r"bin\sepulkit-supervisor.exe")).unwrap();
     app.click(on);
     app.until_chosen(off).await;
     app.picture("problem");
@@ -2228,6 +2261,35 @@ async fn look_at_copilot(app: &mut Driver) {
         app.wait(Duration::from_millis(500)).await;
         app.picture(&format!("{number}-b"));
     }
+}
+
+/// After its restart, the host only sends the newest turns.
+async fn read_while_the_host_restarts(app: &mut Driver) {
+    app.until_it("the session", |frame, cx| {
+        state_of(frame, "Go on", cx).is_some()
+    })
+    .await;
+    app.press("ctrl-k");
+    app.write("go on");
+    app.press("enter");
+    app.until_turns(10).await;
+    app.press("f6");
+    app.press("home");
+    app.until_turns(15).await;
+    app.press("home");
+    app.press("down");
+    let place = app.look(|pane, cx| pane.place(cx)).flatten();
+    assert!(place.is_some());
+    tell_the_rig("reads");
+    app.until_pane("what's new", |pane, cx| {
+        assert_eq!(pane.place(cx).flatten(), place);
+        let rows = extensions::transcript(pane, cx);
+        let has = |text: &str| rows.iter().any(|row| row == text);
+        assert!(has("Answer 1."), "it's still there");
+        has("Answer 16.")
+    })
+    .await;
+    app.picture("reading");
 }
 
 async fn while_the_host_restarts(app: &mut Driver) {
