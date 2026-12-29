@@ -4,7 +4,7 @@ A native, open-source agent harness that can extend itself while it runs.
 
 > **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. It's new, so expect rough edges, and tell us about them in the [issues](https://github.com/rumukh/sepulkit/issues).
 
-A sepulkit is a small anchor a boat uses to pull itself forward.
+The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stanisław Lem's *The Star Diaries*. The encyclopedia there only says *see Sepulkaria*, which says *see Sepuling*, which says *see Sepulka*. An app that builds itself seemed to belong in that circle.
 
 ## What it will be
 

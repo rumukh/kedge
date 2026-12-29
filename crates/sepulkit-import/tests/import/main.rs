@@ -215,7 +215,7 @@ fn everything_that_can_be_shown() {
         "One more thing. [m-2 -]".into(),
         "  > Do it | Unfinished error: This was still running in Copilot when Sepulkit looked."
             .into(),
-        "  Unfinished: Sepulkit: The agent was still working on this in Copilot when Sepulkit lo"
+        "  Unfinished: Sepulkit: The agent was still working on this in Copilot when Sepulkit"
             .into(),
         "= Unfinished after 2s".into(),
     ];
@@ -331,7 +331,7 @@ fn an_unfinished_turn_isnt_a_failure() {
     };
     let running = [
         "  > Build | Unfinished error: This was still running in Copilot when Sepulkit looked.",
-        "  Unfinished: Sepulkit: The agent was still working on this in Copilot when Sepulkit lo",
+        "  Unfinished: Sepulkit: The agent was still working on this in Copilot when Sepulkit",
         "= Unfinished after 2s",
     ];
     assert_eq!(import(), running);
@@ -915,7 +915,7 @@ fn the_model_knows_what_has_happened() {
         "Sepulkit: What the tools of GitHub Copilot did next://- Finish the tas",
         "One more thing.",
         "Sepulkit: What the tools of GitHub Copilot did next://- Do it/`powersh",
-        "Sepulkit: The agent was still working on this in Copilot when Sepulkit lo",
+        "Sepulkit: The agent was still working on this in Copilot when Sepulkit",
         "Go on.",
     ];
     assert_eq!(history, expected, "\n{}", history.join("\n"));

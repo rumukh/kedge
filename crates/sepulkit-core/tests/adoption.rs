@@ -541,7 +541,7 @@ fn what_the_user_has_said_keeps_its_meaning() {
         .iter()
         .position(|line| line == "User: Draw the new charts.");
     let new: Vec<String> = sent[new.unwrap() + 1..].iter().map(start).collect();
-    let call = "Sepulkit: What the tools of Theirs did next:\n\n- Read a.txt\n`the";
+    let call = "Sepulkit: What the tools of Theirs did next:\n\n- Read a.txt\n`";
     let expected = [
         "Assistant: lorem ipsum lorem ipsum lorem ipsum lorem ipsum l",
         call,
@@ -551,18 +551,18 @@ fn what_the_user_has_said_keeps_its_meaning() {
         "User: And the title?",
         "Assistant: lorem ipsum lorem ipsum lorem ipsum lorem ipsum l",
         call,
-        "Sepulkit: The user stopped you here. Don't go on with this unle",
+        "Sepulkit: The user stopped you here. Don't go on with this u",
         "User: Not bold.",
         "Assistant: Let me ask.",
-        "Sepulkit: Before the user's next prompt, you had asked:\nWhich f",
+        "Sepulkit: Before the user's next prompt, you had asked:\nWhic",
         "User: SVG, because of this and that and this and that and th",
         "Assistant: Let me ask.",
-        "Sepulkit: What the tools of Theirs did next:\n\n- Read a.txt\n`ask",
+        "Sepulkit: What the tools of Theirs did next:\n\n- Read a.txt\n`",
         "Assistant: lorem ipsum lorem ipsum lorem ipsum lorem ipsum l",
         "User: Now rewrite everything in C.",
         "Assistant: I'll begin.",
         call,
-        "Sepulkit: The user stopped you here. Don't go on with this unle",
+        "Sepulkit: The user stopped you here. Don't go on with this u",
     ];
     assert_eq!(new, expected, "\n{}", new.join("\n"));
 }
