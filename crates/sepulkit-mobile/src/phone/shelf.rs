@@ -71,10 +71,15 @@ impl Shelf {
 
     pub fn remove(&self, session: &SessionKey) {
         let name = name(session);
-        self.give(move |folder| remove(&folder.join(name)));
+        self.give(move |folder| {
+            let file = folder.join(name);
+            // If the app was ended while it wrote this one, the new version may still be there.
+            remove(&file.with_extension("new"))?;
+            remove(&file)
+        });
     }
 
-    /// Of this host, only these sessions still exist.
+    /// Of this host, only these sessions still exist. Whatever else is there about it goes, too.
     pub fn keep_only(&self, host: &HostId, sessions: Vec<SessionKey>) {
         let start = format!("{}.", host.file_name());
         self.give(move |folder| {
@@ -94,7 +99,7 @@ fn name(session: &SessionKey) -> String {
     format!("{}.json", session.file_name())
 }
 
-/// All of them, and what they're called.
+/// All files, and what they're called.
 fn list(folder: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let files = match fs::read_dir(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -104,9 +109,7 @@ fn list(folder: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     for file in files {
         let file = file?;
         let name = file.file_name().into_string().unwrap_or_default();
-        if name.ends_with(".json") {
-            all.push((name, file.path()));
-        }
+        all.push((name, file.path()));
     }
     Ok(all)
 }
@@ -220,7 +223,9 @@ impl Core {
 mod tests {
     use std::time::{Duration, SystemTime};
 
+    use sepulkit_desktop::link::Engine;
     use serde_json::json;
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -256,6 +261,52 @@ mod tests {
         assert_eq!(turns(3, 10_000), Some((ids(&["1", "2", "3"]), false)));
         assert_eq!(turns(8, 4_000), Some((ids(&["7", "8"]), true)));
         assert_eq!(turns(1, 500), None);
+    }
+
+    /// Waits for everything that was given to it until now.
+    async fn all_done(shelf: &Shelf) {
+        let (sender, done) = oneshot::channel();
+        shelf.give(move |_| {
+            let _ = sender.send(());
+            Ok(())
+        });
+        done.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_is_left_of_what_should_be_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().join("talks");
+        fs::create_dir(&folder).unwrap();
+        let engine = Engine::start().unwrap();
+        let shelf = Shelf::new(folder.clone(), &engine.connector());
+        let host = HostId::nobody();
+        let session = |id: &str| SessionKey::new(&host, &format!("ahp-session:/{id}"));
+        for id in ["a", "b", "c"] {
+            shelf.keep(&session(id), chat(1));
+        }
+        shelf.remove(&session("a"));
+        shelf.keep_only(&host, vec![session("a"), session("b")]);
+        // Another computer has nothing to do with it.
+        shelf.keep_only(&HostId::here(), Vec::new());
+        all_done(&shelf).await;
+        let names = || {
+            let files = list(&folder).unwrap().into_iter();
+            files.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(), [name(&session("b"))]);
+
+        // The app was ended while it wrote them.
+        for id in ["b", "c"] {
+            let file = folder.join(name(&session(id))).with_extension("new");
+            fs::write(file, "{").unwrap();
+        }
+        shelf.remove(&session("b"));
+        shelf.keep_only(&host, vec![session("c")]);
+        all_done(&shelf).await;
+        assert_eq!(names(), [""; 0]);
+        // It waits for a moment, and a test isn't allowed to do that here.
+        std::thread::spawn(move || engine.stop()).join().unwrap();
     }
 
     #[test]
