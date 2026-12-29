@@ -828,6 +828,7 @@ impl Sepulkit {
     fn open(&self, id: SessionId) -> Session {
         let setup = Setup {
             system: "You are Sepulkit.".into(),
+            trust: Default::default(),
             tools: Arc::from([]),
             limits: Limits::default(),
         };

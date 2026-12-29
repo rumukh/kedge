@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     args::{Command, ExtensionCommand, How, Origin, QueueChange, Switch},
+    calls::{self, Output},
     choices, devices, editor,
     extensions::{self, asked_by},
     images,
@@ -172,12 +173,28 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 false => work::describe_agents(agents).iter().for_each(|it| line(it)),
             }
         }
-        Command::Output { session, call } => {
-            let talk = open(link, &session).await?;
-            let output = work::output(link, &talk, call.as_deref()).await?;
-            match json {
-                true => print_json(&output),
-                false => print(&output),
+        Command::Output {
+            session,
+            call,
+            list,
+        } => {
+            // An agent doesn't have to name its own session. On other devices, it has none.
+            let own = work::own_session().filter(|_| link.there().is_none());
+            match (session, own.map(|own| Talk::new(&own))) {
+                (None, Some(own)) => list_calls(link, &own, json).await?,
+                (Some(id), Some(own)) if call.is_none() && !list && calls::is_end_of_id(&id) => {
+                    own_output(link, &own, &id, json).await?;
+                }
+                (session, _) => {
+                    // This asks which one if there's no name.
+                    let talk = open(link, &session.unwrap_or_default()).await?;
+                    if list {
+                        list_calls(link, &talk, json).await?;
+                    } else {
+                        let output = calls::output(link, &talk, call.as_deref()).await?;
+                        show_output(link, &talk, &output, json);
+                    }
+                }
             }
         }
         Command::Image { session, image, to } => {
@@ -708,6 +725,62 @@ async fn open(link: &mut Link, session: &str) -> Result<Talk> {
     link.open(&talk, 1).await?;
     link.wait_for_import(&talk).await?;
     Ok(talk)
+}
+
+/// The next ones only come when these are written. So if nobody reads on, this ends early.
+async fn list_calls(link: &mut Link, talk: &Talk, json: bool) -> Result<()> {
+    let mut all = Vec::new();
+    let mut last = None;
+    loop {
+        let calls = calls::page(link, talk, last.as_ref()).await?;
+        let Some(oldest) = calls.last() else { break };
+        last = Some(oldest.clone());
+        match json {
+            true => all.extend(calls),
+            false => print(&calls::describe(&calls)),
+        }
+    }
+    if json {
+        print_json(&all);
+    } else if last.is_none() {
+        Script.note("No call of this session has ended yet.");
+    }
+    Ok(())
+}
+
+/// An agent wants to see a call of its own session again. But it could also mean another session.
+async fn own_output(link: &mut Link, own: &Talk, id: &str, json: bool) -> Result<()> {
+    if let Some(output) = calls::find_output(link, own, id).await? {
+        show_output(link, own, &output, json);
+        return Ok(());
+    }
+    let problem = format!("This session has no call \"{id}\".");
+    let talk = open(link, id).await.map_err(|other| {
+        let program = link.program();
+        format!("{problem} `{program} output` shows all that have ended.\n{other}")
+    })?;
+    let output = calls::output(link, &talk, None).await?;
+    if !json {
+        let session = talk.id();
+        Script.note(&format!(
+            "{problem} This is the last one of the session {session}."
+        ));
+    }
+    show_output(link, &talk, &output, json);
+    Ok(())
+}
+
+fn show_output(link: &Link, talk: &Talk, output: &Output, json: bool) {
+    if json {
+        return print_json(&output.text);
+    }
+    print(&output.text);
+    if let Some(image) = output.image.as_deref().filter(|image| is_word(image)) {
+        let (program, session) = (link.program(), calls::in_command(talk));
+        Script.note(&format!(
+            "`{program} image {session} {image}` saves the image as a file."
+        ));
+    }
 }
 
 async fn prompt_and_wait(

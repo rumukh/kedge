@@ -12,7 +12,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     images::{self, Image},
-    link::program,
+    link::{is_word, program},
+    work::short_id,
 };
 
 /// How long a call may take before it's worth saying that it has ended.
@@ -599,7 +600,8 @@ fn describe(
             *last_call = None;
             // In the other cases, what the model gets to read only says the same again.
             if matches!(extra.end, None | Some(CallEnding::NotRun)) {
-                for line in last_lines(done.content.as_deref().unwrap_or_default()) {
+                let content = done.content.as_deref().unwrap_or_default();
+                for line in last_lines(content, call_id(call)) {
                     screen.note(&format!("  | {line}"));
                 }
             }
@@ -662,13 +664,15 @@ pub fn title(call: &ToolCallState) -> &str {
     }
 }
 
-fn last_lines(content: &[ToolResultContent]) -> Vec<Cow<'_, str>> {
+fn last_lines<'a>(content: &'a [ToolResultContent], id: &str) -> Vec<Cow<'a, str>> {
     let mut lines = Vec::new();
     for part in content {
         match part {
             ToolResultContent::Text(text) => lines.extend(text.text.lines().map(Cow::Borrowed)),
             ToolResultContent::Resource(_) => {
-                let hint = format!("(See `{} output` for what it printed.)", program());
+                let (program, id) = (program(), short_id(id));
+                let id = if is_word(id) { id } else { "ID" };
+                let hint = format!("(See `{program} output SESSION {id}` for what it printed.)");
                 lines.push(hint.into());
             }
             _ => {}

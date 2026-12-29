@@ -1,4 +1,4 @@
-//! Lists that come from the disk: all sessions, and the older turns of one.
+//! Lists that come from the disk: all sessions, and the older turns and the calls of one.
 
 use ahp_types::{
     actions::{ChatTurnsLoadedAction, StateAction},
@@ -6,10 +6,13 @@ use ahp_types::{
     common::JsonObject,
     state::SessionSummary,
 };
-use sepulkit_link::extension::{self, ListExtra};
+use sepulkit_core::id::ExecutionId;
+use sepulkit_link::extension::{self, FindCalls, FoundCall, FoundCalls, ListExtra};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::{
+    content::{Content, Talk},
     history::{self, Limit},
     host::Host,
     hub::ConnectionId,
@@ -17,6 +20,9 @@ use crate::{
     rpc::Fault,
     session::summary,
 };
+
+/// So many calls fit into one answer.
+const MOST_CALLS: usize = 1_000;
 
 /// Answers AHP's `listSessions`. Blocks.
 ///
@@ -83,9 +89,7 @@ pub fn load_turns(
     params: &FetchTurnsParams,
 ) -> Result<FetchTurnsResult, Fault> {
     let channel = &params.channel;
-    let talk = names::talk(channel);
-    let talk =
-        talk.ok_or_else(|| Fault::invalid(format!("This isn't the URI of a chat: {channel}")))?;
+    let talk = talk(channel)?;
     let reader = talk.read(&host.store)?;
     let known = host.hub.oldest_turn(connection, channel);
     let oldest = known.as_ref().map(|known| known.turn.as_ref());
@@ -131,4 +135,35 @@ pub fn load_turns(
         true => Ok(FetchTurnsResult {}),
         false => Err(has_changed()),
     }
+}
+
+/// Answers [`FIND_CALLS`](extension::FIND_CALLS). Blocks.
+pub fn find_calls(host: &Host, params: &FindCalls) -> Result<FoundCalls, Fault> {
+    let talk = talk(&params.channel)?;
+    let end = params.id_ends_with.as_deref().map(str::to_ascii_lowercase);
+    let before = params.before.as_deref().map(|id| {
+        let call = Uuid::try_parse(id).map(ExecutionId);
+        call.map_err(|_| Fault::invalid(format!("This isn't the ID of a call: {id}")))
+    });
+    let most = usize::try_from(params.most).unwrap_or(usize::MAX);
+    let reader = talk.read(&host.store)?;
+    let calls = reader.calls(end.as_deref(), before.transpose()?, most.min(MOST_CALLS))?;
+    let calls = calls.into_iter().map(|call| FoundCall {
+        id: call.id.to_string(),
+        title: call.title,
+        ended_at: names::time(call.ended),
+        output: Content::Output {
+            talk,
+            call: call.id,
+        }
+        .uri(),
+    });
+    Ok(FoundCalls {
+        calls: calls.collect(),
+    })
+}
+
+fn talk(chat: &str) -> Result<Talk, Fault> {
+    let talk = names::talk(chat);
+    talk.ok_or_else(|| Fault::invalid(format!("This isn't the URI of a chat: {chat}")))
 }
