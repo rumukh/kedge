@@ -5,20 +5,19 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    pin::pin,
     process::{self, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use sepulkit_link::{AGENT_MARK, SESSION_MARK, UPDATE_MARK, client::IN_USE, place::Place};
 use tokio::{
     process::{Child, Command},
     sync::{Notify, mpsc::UnboundedSender},
-    task::spawn_blocking,
-    time::sleep,
+    task::{JoinSet, spawn_blocking},
 };
 use uuid::Uuid;
 
@@ -32,9 +31,6 @@ use crate::{
     version::{Versions, program},
 };
 
-/// How often to look at a process that somebody else has started.
-const LOOK_EVERY: Duration = Duration::from_millis(100);
-
 pub type Variables = Vec<(OsString, OsString)>;
 
 pub struct Hosts {
@@ -45,6 +41,8 @@ pub struct Hosts {
     pub variables: Arc<Variables>,
     pub inbox: UnboundedSender<Event>,
     watched: HashMap<Uuid, Arc<Watched>>,
+    /// They watch the hosts that somebody else has started, until this is dropped.
+    watching: JoinSet<()>,
 }
 
 /// What the one has to know that watches a host.
@@ -72,6 +70,7 @@ impl Hosts {
             variables,
             inbox,
             watched: HashMap::new(),
+            watching: JoinSet::new(),
         }
     }
 
@@ -126,14 +125,14 @@ impl Hosts {
         let watched = Arc::<Watched>::default();
         self.watched.insert(instance, watched.clone());
         let (inbox, groups) = (self.inbox.clone(), self.groups.clone());
-        tokio::spawn(async move {
+        // This forgets those that are done.
+        while self.watching.try_join_next().is_some() {}
+        self.watching.spawn(async move {
             let mut is_killed = false;
-            while spawn_blocking(move || platform::lives(&process))
-                .await
-                .unwrap_or(true)
-            {
+            let mut end = pin!(platform::end_of(process));
+            loop {
                 tokio::select! {
-                    () = sleep(LOOK_EVERY) => {}
+                    () = &mut end => break,
                     () = watched.kill.notified() => {
                         is_killed = true;
                         platform::kill(&process);
@@ -257,5 +256,69 @@ fn meaning(status: ExitStatus, problem: &Path) -> End {
             End::CantRunHere(words().unwrap_or_else(|| "It can't run here.".into()))
         }
         _ => End::Crashed(words().unwrap_or_else(|| format!("It crashed with {status}."))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::{
+        sync::mpsc::{UnboundedReceiver, unbounded_channel},
+        time::{sleep, timeout},
+    };
+
+    use super::*;
+    use crate::platform::tests::{idler, looks_at};
+
+    /// They only watch, so there's no such folder.
+    fn hosts() -> (Hosts, UnboundedReceiver<Event>) {
+        let (folder, pipe) = ("nowhere".into(), "nobody".into());
+        let place = Place { folder, pipe };
+        let versions = Versions::of(&place.folder);
+        let (inbox, events) = unbounded_channel();
+        let hosts = Hosts::new(place, versions, Arc::default(), false, inbox);
+        (hosts, events)
+    }
+
+    async fn next(events: &mut UnboundedReceiver<Event>) -> Option<Event> {
+        let next = timeout(Duration::from_secs(30), events.recv()).await;
+        next.expect("nothing happens")
+    }
+
+    /// After an update, the supervisor has such a host for days.
+    #[tokio::test]
+    async fn nobody_looks_again_and_again_whether_a_host_has_ended() {
+        let (mut hosts, mut events) = hosts();
+        let (mut host, process) = idler();
+        let instance = Uuid::new_v4();
+        hosts.watch(instance, process);
+        sleep(Duration::from_secs(1)).await;
+        let looks = looks_at(&process);
+        assert!(looks <= 1, "{looks} looks in a second");
+
+        hosts.kill(instance);
+        let event = next(&mut events).await;
+        let is_end = |event| match event {
+            Event::Input(Input::Exited(it, End::Crashed(_))) => it == instance,
+            _ => false,
+        };
+        assert!(event.is_some_and(is_end));
+        host.wait().unwrap();
+    }
+
+    /// If the next supervisor doesn't work, this one starts afresh, and watches all of them anew. The
+    /// last one wouldn't know what they were told since then.
+    #[tokio::test]
+    async fn nobody_watches_a_host_twice() {
+        let (mut hosts, mut events) = hosts();
+        let (mut host, process) = idler();
+        hosts.watch(Uuid::new_v4(), process);
+        sleep(Duration::from_millis(100)).await;
+        drop(hosts);
+        assert!(next(&mut events).await.is_none());
+        assert!(platform::lives(&process));
+        host.kill().unwrap();
+        host.wait().unwrap();
     }
 }
