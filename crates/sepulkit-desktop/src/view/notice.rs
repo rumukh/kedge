@@ -18,6 +18,10 @@ use sepulkit_link::{
     versions::{Decision, VersionChange},
 };
 use sepulkit_panels::Extensions;
+use sepulkit_transcript::{
+    link::{self, Target},
+    safe,
+};
 use uuid::Uuid;
 
 use super::{commands, files::open_address, icon::Icon, look::Look as _};
@@ -61,6 +65,37 @@ pub enum Notice {
     },
 }
 
+/// Where the user enters a code.
+struct Page {
+    address: String,
+    /// Whose it is.
+    name: String,
+}
+
+/// `None` if it isn't a page in the web. A host on another device can say anything, and for the
+/// system, an address can also be a program or a file on yet another computer.
+fn page(address: &str) -> Option<Page> {
+    const LONGEST_NAME: usize = 40;
+
+    let target = link::target(address)?;
+    let Target::Address(address) = &target else {
+        return None;
+    };
+    let place = target.place();
+    // The end of a name says whose it is.
+    let start = place.char_indices().rev().nth(LONGEST_NAME);
+    let name = if place == "github.com" || place.ends_with(".ghe.com") {
+        "GitHub".into()
+    } else if let Some((start, _)) = start {
+        format!("…{}", &place[start..])
+    } else {
+        place
+    };
+    let address = address.clone();
+    let is_page = address.starts_with("https://");
+    is_page.then_some(Page { address, name })
+}
+
 impl Notice {
     /// The most important one. It's about a moment, so ask again after [`PATIENCE`].
     pub fn of(host: &Host, now: Instant) -> Option<Self> {
@@ -94,7 +129,7 @@ impl Notice {
             SignIn::SignedOut { problem } => Some(Self::SignedOut(problem.clone())),
             SignIn::Waiting { address, code } => Some(Self::EnterCode {
                 address: address.clone(),
-                code: code.clone(),
+                code: safe::title(code),
             }),
             SignIn::NoKeyring => Some(Self::NoKeyring),
         }
@@ -166,10 +201,14 @@ impl Notice {
                     "Sepulkit uses the models of your GitHub Copilot subscription.".into()
                 }),
             ),
-            (Self::EnterCode { address, .. }, _) => (
-                format!("Enter this code to sign in{on}"),
-                format!("Do it at {address}, on this device or any other one."),
-            ),
+            (Self::EnterCode { address, .. }, _) => {
+                let page = page(address);
+                let address = page.as_ref().map_or(address, |page| &page.address);
+                (
+                    format!("Enter this code to sign in{on}"),
+                    format!("Do it at {address}, on this device or any other one."),
+                )
+            }
             (Self::NoKeyring, place) => (
                 format!(
                     "{} has nowhere safe for your sign-in",
@@ -203,7 +242,8 @@ impl Notice {
                 ),
             ),
         };
-        (title, text)
+        // Much of it is what the host has said.
+        (title, safe::message(&text).into_owned())
     }
 
     fn color(&self, host: &Host, cx: &App) -> Hsla {
@@ -328,23 +368,28 @@ impl Notice {
                     .on_click(sign_in(None)),
             ],
             Self::EnterCode { address, code } => {
-                let (address, code) = (address.clone(), code.clone());
+                let code = code.clone();
                 let copy = {
                     let code = code.clone();
                     move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
                         cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
                     }
                 };
-                vec![
-                    button("cancel", "Cancel").ghost().on_click(cancel),
-                    button("copy", "Copy").outline().on_click(copy),
-                    button("open", "Copy and open GitHub")
-                        .primary()
+                let open = page(address).map(|Page { address, name }| {
+                    let button = Button::new("open").small().primary();
+                    button
+                        .label(format!("Copy and open {name}"))
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
                             open_address(&address, cx);
-                        }),
-                ]
+                        })
+                });
+                let mut buttons = vec![
+                    button("cancel", "Cancel").ghost().on_click(cancel),
+                    button("copy", "Copy").outline().on_click(copy),
+                ];
+                buttons.extend(open);
+                buttons
             }
             Self::NoKeyring => vec![
                 button("no", "Don't save it")
@@ -526,6 +571,58 @@ mod tests {
         let loud = json!({ "commands": commands, "asks": true });
         assert_eq!(tell(loud), [changing(true), changing(true)]);
         assert_eq!(tell(json!(null)), [None, None]);
+    }
+
+    /// Another device can say anything.
+    #[test]
+    fn only_a_page_in_the_web_opens_for_a_code() {
+        for (address, expected) in [
+            ("https://github.com/login/device", Some("GitHub")),
+            ("https://octo.ghe.com/login/device", Some("GitHub")),
+            ("https://example.com/login", Some("example.com")),
+            ("https://github.com@example.com/", Some("example.com")),
+            ("https://notghe.com/", Some("notghe.com")),
+            ("http://github.com/login/device", None),
+            ("mailto:me@example.com", None),
+            ("file:///C:/a.exe", None),
+            (r"C:\a.exe", None),
+            (r"\\server\share\a.exe", None),
+            ("some-program:a", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                page(address).map(|page| page.name).as_deref(),
+                expected,
+                "{address}"
+            );
+        }
+        let long = format!("https://github.com.{}.example.com/", "a".repeat(60));
+        let name = page(&long).unwrap().name;
+        assert!(name.ends_with("example.com"), "{name}");
+
+        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        host.take(Update::Connection(Connection::Connected {
+            restarted: false,
+        }));
+        for (address, shown, buttons) in [
+            (
+                "https://github.com/login/device",
+                "https://github.com/login/device",
+                3,
+            ),
+            ("https://me@example.com", "https://example.com/", 3),
+            ("C:/a\u{202E}\nb", "C:/a[U+202E]\nb", 2),
+        ] {
+            let waiting = json!({ "state": "waiting", "address": address, "code": "AB" });
+            tell(&mut host, waiting, None);
+            let notice = after(&host, 0).unwrap();
+            assert!(
+                notice.text(&host).1.contains(shown),
+                "{:?}",
+                notice.text(&host)
+            );
+            assert_eq!(notice.buttons(&host).len(), buttons, "{address}");
+        }
     }
 
     #[test]
