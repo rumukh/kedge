@@ -48,7 +48,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.rumukh.sepulkit.BuildConfig
 import io.github.rumukh.sepulkit.Connection
 import io.github.rumukh.sepulkit.Host
 import io.github.rumukh.sepulkit.Order
@@ -57,17 +56,11 @@ import io.github.rumukh.sepulkit.Section
 import io.github.rumukh.sepulkit.Session
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.State
-import io.github.rumukh.sepulkit.Wishes
-import io.github.rumukh.sepulkit.isLater
 
 /** So many sessions are in the list at first, besides those that need the user. */
 private const val STEP = 60
 
-/**
- * The sessions of all devices. Those that need the user come first. [chooseHow] is there until the user
- * has decided how they want to hear of those while the app is closed. [later] is a device that has a
- * later version of Sepulkit than this app.
- */
+/** The sessions of all devices. Those that need the user come first. */
 @Composable
 fun SessionsScreen(
     phone: Phone,
@@ -75,10 +68,8 @@ fun SessionsScreen(
     showDevices: () -> Unit,
     pair: () -> Unit,
     showSettings: () -> Unit,
-    chooseHow: (() -> Unit)?,
-    later: Host?,
-    skip: (String) -> Unit,
     start: () -> Unit,
+    news: @Composable () -> Unit = {},
 ) {
     val hosts = phone.hosts
     val sessions = phone.sessions
@@ -100,40 +91,39 @@ fun SessionsScreen(
         if (hosts.isEmpty()) return@Column Welcome(pair)
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         Box(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom + 96.dp)) {
-            item("search") { SearchField(search, "Find a session") }
-            if (chooseHow != null) item("how") { HowToHear(chooseHow) }
-            if (later?.version != null) {
-                item("later") { LaterVersion(later.name, later.version, showSettings) { skip(later.version) } }
-            }
-            val missing = setOf(Connection.Away, Connection.LockedOut)
-            items(hosts.filter { it.connection in missing }, { "host ${it.id}" }) {
-                Missing(it, showDevices)
-            }
-            val isSearching = search.text.isNotBlank()
-            val now = System.currentTimeMillis()
-            for ((section, all) in sessions.sessions.groupBy { it.section }) {
-                // If somebody looks for something, how it fits matters more than what it does.
-                if (!isSearching) item("head $section") { Head(section) }
-                items(all, { "${it.key.host} ${it.key.session}" }) { SessionRow(it, now) { open(it.key) } }
-            }
-            if (sessions.sessions.isEmpty()) {
-                val text =
-                    when {
-                        sessions.isComing -> "Loading…"
-                        isSearching -> "Nothing found."
-                        else -> "Your sessions will be here."
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom + 96.dp)) {
+                item("search") { SearchField(search, "Find a session") }
+                item("news") { news() }
+                val missing = setOf(Connection.Away, Connection.LockedOut)
+                items(hosts.filter { it.connection in missing }, { "host ${it.id}" }) {
+                    Missing(it, showDevices)
+                }
+                val isSearching = search.text.isNotBlank()
+                val now = System.currentTimeMillis()
+                for ((section, all) in sessions.sessions.groupBy { it.section }) {
+                    // If somebody looks for something, how it fits matters more than what it does.
+                    if (!isSearching) item("head $section") { Head(section) }
+                    items(all, { "${it.key.host} ${it.key.session}" }) {
+                        SessionRow(it, now) { open(it.key) }
                     }
-                item("empty") { Text(text, Modifier.padding(16.dp), style = look.small) }
-            }
-            if (sessions.more > 0) {
-                item("more") {
-                    TextButton({ most += STEP }, Modifier.padding(horizontal = 4.dp)) {
-                        Text("${sessions.more} more")
+                }
+                if (sessions.sessions.isEmpty()) {
+                    val text =
+                        when {
+                            sessions.isComing -> "Loading…"
+                            isSearching -> "Nothing found."
+                            else -> "Your sessions will be here."
+                        }
+                    item("empty") { Text(text, Modifier.padding(16.dp), style = look.small) }
+                }
+                if (sessions.more > 0) {
+                    item("more") {
+                        TextButton({ most += STEP }, Modifier.padding(horizontal = 4.dp)) {
+                            Text("${sessions.more} more")
+                        }
                     }
                 }
             }
-        }
             if (hosts.any { it.canChange }) {
                 FloatingActionButton(
                     start,
@@ -196,57 +186,6 @@ fun SearchField(search: TextFieldState, hint: String) {
                 Picture(Icon.Cross, "Clear", size = 18.dp)
             }
         }
-    }
-}
-
-/** Without an answer to this, the phone stays silent while the app is closed. */
-@Composable
-private fun HowToHear(choose: () -> Unit) {
-    Row(
-        Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-            .fillMaxWidth()
-            .background(look.surface, RoundedCornerShape(12.dp))
-            .clickable(onClick = choose)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        Arrangement.spacedBy(12.dp),
-        Alignment.CenterVertically,
-    ) {
-        Picture(Icon.Bell, null, size = 22.dp, color = look.accent)
-        Column(Modifier.weight(1f)) {
-            Text("Hear when an agent needs you", style = look.line)
-            Text("Also while this app is closed", style = look.small)
-        }
-        Picture(Icon.Closed, null)
-    }
-}
-
-/** The device with the latest version, if that's later than this app, unless the user knows it already. */
-fun laterThanThis(hosts: List<Host>, wishes: Wishes): Host? {
-    // What isn't a release yet has something behind its number, and nobody can get the app for that.
-    val released = hosts.filter { host -> host.version?.all { it.isDigit() || it == '.' } == true }
-    val best = released.reduceOrNull { a, b -> if (isLater(b.version!!, a.version!!)) b else a }
-    return best?.takeIf { isLater(it.version!!, BuildConfig.VERSION_NAME) && it.version != wishes.skipped }
-}
-
-/** The app doesn't look for updates by itself, but it sees that a computer has got one. */
-@Composable
-private fun LaterVersion(place: String, version: String, look: () -> Unit, skip: () -> Unit) {
-    val colors = LocalLook.current
-    Row(
-        Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-            .fillMaxWidth()
-            .background(colors.surface, RoundedCornerShape(12.dp))
-            .clickable(onClick = look)
-            .padding(start = 14.dp),
-        Arrangement.spacedBy(12.dp),
-        Alignment.CenterVertically,
-    ) {
-        Picture(Icon.Up, null, size = 22.dp, color = colors.accent)
-        Column(Modifier.weight(1f).padding(vertical = 12.dp)) {
-            Text("This app is older than Sepulkit on $place", style = colors.line)
-            Text("There, it's version $version. The settings can update the app.", style = colors.small)
-        }
-        IconButton(skip) { Picture(Icon.Cross, "Hide this", size = 18.dp) }
     }
 }
 

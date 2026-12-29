@@ -666,12 +666,13 @@ It shows what the agents do on the user's computers, and lets them answer, write
 
 | | What Android needs for it |
 |---|---|
-| At once | A service with a small notification that's always there. Then the app also keeps its network while the phone sleeps |
+| At once | A service with a small notification that's always there, and no limits for its battery. Then the app also keeps its network while the phone sleeps |
 | Within a quarter of an hour | Only an alarm. Android can take up to 18 minutes |
 | Not at all | Nothing. The user only hears something while the app is open |
 
 - **Each reason rings once,** also if Android has ended the app in between. Of several new ones, only the most urgent one makes a sound.
 - **Nothing rings for whoever sees it already,** in the list or in the conversation. But if nobody has touched the phone for a minute, they may be gone, although the screen is still on.
+- **Some makers stop every app while the phone is locked,** also one with such a service, and its alarm is gone after that. A vivo X300 Pro with OriginOS 7 does it within three seconds. If the user lets the app use the battery in the background, it rings two seconds after the question, as it should. So the app says what to choose on such a phone. If it wasn't able to work for half an hour, the list says from when to when, and leads to that choice.
 - **What's on its way still gets there.** Whoever allows something and puts the phone away at once doesn't have to think about it: the large connection stays until the host has answered. If that takes longer than a minute, the phone asks again.
 - **A locked phone** only says that an agent needs an answer, and not which one or what for, if the user has told Android to hide such things.
 

@@ -22,7 +22,7 @@ import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
-import io.github.rumukh.sepulkit.Alerts
+
 import io.github.rumukh.sepulkit.Background
 import io.github.rumukh.sepulkit.Hears
 import io.github.rumukh.sepulkit.Phone
@@ -69,6 +69,8 @@ fun Main(
     val places = rememberNavBackStack(*first.toTypedArray())
     val back: () -> Unit = { places.removeLastOrNull() }
     val chooseHow: () -> Unit = { places.add(Screen.Hear) }
+    val showSettings: () -> Unit = { places.add(Screen.Settings) }
+    val hasStopped = { background.pulse.silence != null }
     val hear = { hears: Hears ->
         wishes.hear(hears)
         background.apply()
@@ -100,12 +102,12 @@ fun Main(
                                 open = { places.add(Screen.Conversation(it)) },
                                 showDevices = { places.add(Screen.Devices) },
                                 pair = { places.add(Screen.Pair) },
-                                showSettings = { places.add(Screen.Settings) },
-                                chooseHow = chooseHow.takeIf { canHear(phone, wishes) },
-                                later = laterThanThis(phone.hosts.orEmpty(), wishes),
-                                skip = wishes::skip,
+                                showSettings = showSettings,
                                 start = { places.add(Screen.Folder(null)) },
-                            )
+                            ) {
+                                val hosts = phone.hosts.orEmpty()
+                                News(hosts, wishes, background.pulse, chooseHow, showSettings)
+                            }
                         }
                         entry<Screen.Conversation> { place ->
                             ConversationScreen(phone, place.session, place.folder, back) {
@@ -125,12 +127,14 @@ fun Main(
                             PairScreen(phone, back, back)
                         }
                         entry<Screen.Hear> {
-                            HearScreen(wishes.hears, phone.hosts.orEmpty(), hear, back)
+                            HearScreen(wishes.hears, phone.hosts.orEmpty(), hasStopped(), hear, back)
                         }
                         entry<Screen.Settings> {
                             val hosts = phone.hosts.orEmpty()
                             val showLicences: () -> Unit = { places.add(Screen.Licences) }
-                            SettingsScreen(wishes, updates, hosts, hasLock(), hear, showLicences, back)
+                            SettingsScreen(
+                                wishes, updates, hosts, hasStopped(), hasLock(), hear, showLicences, back,
+                            )
                         }
                         entry<Screen.Licences> { LicencesScreen(back) }
                     },
@@ -140,9 +144,6 @@ fun Main(
     }
 }
 
-/** Whether the user can decide how they want to hear from their agents, and hasn't done it yet. */
-private fun canHear(phone: Phone, wishes: Wishes): Boolean =
-    wishes.hears == null && phone.hosts.orEmpty().any { it.alerts == Alerts.On }
 
 /** Says what didn't work, one thing after the other. */
 @Composable

@@ -26,7 +26,7 @@ class App : Application() {
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
                     core.order(Order.Look(true))
-                    background.apply()
+                    background.open()
                     background.notices.removeUpdate()
                 }
 
@@ -37,6 +37,7 @@ class App : Application() {
             }
         ProcessLifecycleOwner.get().lifecycle.addObserver(look)
         Networks { core.order(Order.NetworkChanged) }.watch(this)
+        InHand(background::wake).watch(this)
     }
 
     /** The less it needs in the background, the longer Android lets it live. */
