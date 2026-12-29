@@ -367,21 +367,21 @@ impl Board {
     }
 
     /// See [`Part::drawing_time`]. Numbers are put together from digits. Every other text has to be laid
-    /// out, as far as it fits into a cell.
+    /// out, as far as it fits into a cell, but only once for all cells that have it.
     fn drawing_time(&self) -> usize {
         const VISIBLE: usize = 60;
-        let time = |text: &str| match text.len() {
-            0 => 0,
-            _ if is_number(text) => 1,
-            length => 20 + length.min(VISIBLE) * 2 / 5,
-        };
-        let kinds = self.kinds.iter().map(|cell| {
-            let notes = cell.notes.iter().map(|note| time(note));
-            time(&cell.text) + time(&cell.corner) + notes.sum::<usize>()
+        let in_cells = self.kinds.iter().flat_map(|cell| {
+            let texts = [&cell.text, &cell.corner];
+            texts.into_iter().chain(&cell.notes)
         });
         let labels = self.row_labels.iter().chain(&self.column_labels);
-        let texts = kinds.sum::<usize>() + labels.map(|label| time(label)).sum::<usize>();
-        100 + self.cells.len() / 2 + texts
+        let mut known = HashSet::new();
+        let texts = in_cells.chain(labels).map(|text| match text.len() {
+            0 => 0,
+            _ if is_number(text) || !known.insert(text) => 1,
+            length => 20 + length.min(VISIBLE) * 2 / 5,
+        });
+        100 + self.cells.len() / 2 + texts.sum::<usize>()
     }
 }
 
@@ -1413,6 +1413,12 @@ Docs <https://a.example>
         assert!(cells(150, |number| format!("Word {number}")).is_ok());
         // Only what fits into a cell is laid out.
         assert!(cells(90, |number| format!("{number} {}", "word ".repeat(100))).is_ok());
+        // Each cell can have a title of its own, and that's nothing to lay out.
+        let titled = |number| json!({ "text": "✓", "title": format!("Test {number}") });
+        let more = json!({
+            "kinds": (0..2_500).map(titled).collect::<Vec<_>>(), "cells": (0..2_500).collect::<Vec<_>>(),
+        });
+        assert!(Part::read(&board(2_500, 1, more).to_string()).is_ok());
         let problem = cells(2_500, |number| format!("Word {number}")).unwrap_err();
         assert!(problem.is_too_much);
         assert!(
