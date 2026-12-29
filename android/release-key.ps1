@@ -130,11 +130,19 @@ function Send-Secret([string] $name, [string] $value) {
     $start.Arguments = "secret set $name --repo $Repo --env $Environment"
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
-    $process = [Diagnostics.Process]::Start($start)
-    $bytes = [Text.Encoding]::ASCII.GetBytes($value)
-    $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-    $process.StandardInput.BaseStream.Flush()
-    $process.StandardInput.Close()
+    # If Windows uses UTF-8 everywhere, the input would begin with a byte order mark, even though this
+    # only writes bytes. The secret would be another one then.
+    $before = [Console]::InputEncoding
+    [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
+    try {
+        $process = [Diagnostics.Process]::Start($start)
+        $bytes = [Text.Encoding]::ASCII.GetBytes($value)
+        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $process.StandardInput.BaseStream.Flush()
+        $process.StandardInput.Close()
+    } finally {
+        [Console]::InputEncoding = $before
+    }
     $process.WaitForExit()
     if ($process.ExitCode -ne 0) { throw "GitHub hasn't taken $name." }
 }
