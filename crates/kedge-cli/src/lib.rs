@@ -11,6 +11,7 @@ mod devices;
 mod editor;
 mod extensions;
 mod handover;
+mod images;
 mod install;
 mod link;
 mod once;

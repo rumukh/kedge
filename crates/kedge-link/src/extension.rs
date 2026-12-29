@@ -623,6 +623,13 @@ impl ImageInText {
         uri
     }
 
+    /// The name of its file, for whoever has nothing better to call it.
+    pub fn name(&self) -> String {
+        let name = self.address.rsplit(['/', '\\']).next().unwrap_or_default();
+        let decoded = files::decode(name).and_then(|name| String::from_utf8(name).ok());
+        decoded.unwrap_or_else(|| name.to_owned())
+    }
+
     /// `None` if it's another content.
     pub fn from_uri(uri: &str) -> Option<Self> {
         let (content, fields) = uri.split_once('?')?;
@@ -639,6 +646,9 @@ impl ImageInText {
         })
     }
 }
+
+/// What the address of an image starts with. The rest is the hash of its content.
+pub const BLOB: &str = "x-kedge-content:/blob/";
 
 /// The address of an image that nobody could find any more when a session of another program was
 /// copied. Reading it says so.
@@ -777,7 +787,13 @@ mod tests {
         let expected = "x-kedge-content:/blob/ab12?address=\
                         out/a%20chart%26width%3D1.png%3F&width=640&height=480";
         assert_eq!(chart.uri(), expected);
-        for image in [chart, image("C:\\é\\%41.png", None), image("", None)] {
+        for (image, name) in [
+            (chart, "a chart&width=1.png?"),
+            (image("C:\\é\\my%20cat.png", None), "my cat.png"),
+            (image("100%.png", None), "100%.png"),
+            (image("", None), ""),
+        ] {
+            assert_eq!(image.name(), name);
             assert_eq!(ImageInText::from_uri(&image.uri()), Some(image));
         }
         for other in [

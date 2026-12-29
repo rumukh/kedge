@@ -104,7 +104,7 @@ impl Content {
             Self::Input { talk, turn, call } => format!("{SCHEME}input/{talk}/{turn}/{call}"),
             Self::Output { talk, call } => format!("{SCHEME}output/{talk}/{call}"),
             Self::Details { talk, call } => format!("{SCHEME}details/{talk}/{call}"),
-            Self::Blob(id) => format!("{SCHEME}blob/{id}"),
+            Self::Blob(id) => format!("{}{id}", extension::BLOB),
             Self::Missing => extension::MISSING.into(),
             Self::NotFound => extension::NOT_FOUND.into(),
         }

@@ -249,12 +249,11 @@ impl Image {
         let is_it = is_image(part.content_type.as_deref()?);
         let uri = about.map_or(&part.uri, |about| &about.content);
         let source = Source::new(uri, part.nonce.as_deref()).filter(|_| is_it)?;
-        let address = about.map_or("", |about| &about.address);
-        let name = address.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = about.map(ImageInText::name).unwrap_or_default();
         let size = about.and_then(|about| about.size);
         Some(Self::new(
             source,
-            name,
+            &name,
             size.map(|it| (it.width, it.height)),
         ))
     }

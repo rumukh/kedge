@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 ahp-types.workspace = true
 anstream.workspace = true
+base64.workspace = true
 clap.workspace = true
 flate2.workspace = true
 jiff.workspace = true

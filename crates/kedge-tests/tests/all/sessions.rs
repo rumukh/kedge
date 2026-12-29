@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    cli,
     copilot::drawn,
     rig::{Follower, Rig, Talk, calls, eventually, is_complete, text, turn_started},
 };
@@ -456,6 +457,22 @@ async fn an_answer_shows_the_images_that_it_names() {
     let problem = read(dog.uri()).await.unwrap_err().to_string();
     let expected = "Kedge didn't find this image.";
     assert_eq!(problem, expected);
+
+    // A terminal says which ones there are, and saves them.
+    let hash = cat.content.rsplit('/').next().unwrap();
+    let (session, id) = (talk.name(), &hash[..8]);
+    let shown = cli::fine(&rig, &["show", session]);
+    let expected = format!(
+        "{start}Image {id}: my cat.png, 40 × 30\n{end}\n\n\
+         Image: dog.png. Kedge doesn't have it.\nTo save an image: kedge image {session} ID\n"
+    );
+    assert!(shown.ends_with(&expected), "{shown}");
+    let mut command = rig.kedge(&["image", session, id]);
+    let saved = cli::end(cli::start(command.current_dir(rig.project())));
+    assert_eq!((saved.code, &*saved.out), (0, "my cat.png\n"), "{saved:?}");
+    assert_eq!(fs::read(&file).unwrap(), content);
+    let refused = cli::kedge(&rig, &["image", session, "--to", file.to_str().unwrap()]);
+    assert!(refused.code == 1 && refused.err.contains("There's already"));
 }
 
 /// Sends a prompt with these attachments, and waits for the end of its turn.

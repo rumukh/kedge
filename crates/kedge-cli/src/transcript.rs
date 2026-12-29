@@ -3,13 +3,16 @@
 use std::borrow::Cow;
 
 use ahp_types::state::{
-    ChatState, ResponsePart, ToolCallCancellationReason, ToolCallState, ToolInput,
+    ChatState, Message, ResponsePart, ToolCallCancellationReason, ToolCallState, ToolInput,
     ToolResultContent, Turn, TurnState,
 };
 use kedge_link::extension::{self, CallEnding, CallExtra, NoteExtra};
 use serde_json::Value;
 
-use crate::link::program;
+use crate::{
+    images::{self, Image},
+    link::program,
+};
 
 /// How long a call may take before it's worth saying that it has ended.
 const QUICK: i64 = 2_000;
@@ -37,8 +40,8 @@ pub trait Screen {
     fn aside(&mut self, line: &str) {
         self.note(line);
     }
-    /// The user's own words, which have started this turn.
-    fn prompt(&mut self, turn: &str, text: &str);
+    /// The user's own words and images, which have started this turn.
+    fn prompt(&mut self, turn: &str, text: &str, images: &[Image]);
     /// The command that shows everything about the open question.
     fn whole_question(&self) -> String {
         format!("`{} question`", program())
@@ -78,7 +81,7 @@ struct Shown {
 /// A turn that has ended or not.
 struct View<'a> {
     id: &'a str,
-    prompt: &'a str,
+    prompt: &'a Message,
     parts: &'a [ResponsePart],
     end: Option<TurnState>,
 }
@@ -87,7 +90,7 @@ impl<'a> View<'a> {
     fn of(turn: &'a Turn) -> Self {
         Self {
             id: &turn.id,
-            prompt: &turn.message.text,
+            prompt: &turn.message,
             parts: &turn.response_parts,
             end: Some(turn.state),
         }
@@ -140,7 +143,7 @@ impl Progress {
         let ended = chat.turns.iter().map(View::of);
         let active = chat.active_turn.iter().map(|turn| View {
             id: &turn.id,
-            prompt: &turn.message.text,
+            prompt: &turn.message,
             parts: &turn.response_parts,
             end: None,
         });
@@ -195,7 +198,8 @@ impl Progress {
             self.turn = turn.id.to_owned();
             self.parts.clear();
             self.end = None;
-            screen.prompt(turn.id, turn.prompt);
+            let images = images::attached(turn.prompt);
+            screen.prompt(turn.id, &turn.prompt.text, &images);
         }
         let parts = turn.parts;
         let ids: Vec<String> = parts.iter().enumerate().map(part_id).collect();
@@ -254,8 +258,18 @@ impl Progress {
                     self.end_text(screen);
                     let is_new = before < Stage::Known as usize;
                     describe(&call.tool_call, stage, is_new, &mut self.last_call, screen);
+                    for line in images::describe(part) {
+                        screen.note(&format!("  {line}"));
+                    }
                 }
                 stage as usize
+            }
+            ResponsePart::ContentRef(_) if before == 0 => {
+                self.end_text(screen);
+                self.last_call = None;
+                let lines = images::describe(part);
+                lines.iter().for_each(|line| screen.note(line));
+                1
             }
             ResponsePart::SystemNotification(note) if before == 0 => {
                 self.end_text(screen);
@@ -313,7 +327,7 @@ struct Nowhere;
 impl Screen for Nowhere {
     fn say(&mut self, _: &str) {}
     fn note(&mut self, _: &str) {}
-    fn prompt(&mut self, _: &str, _: &str) {}
+    fn prompt(&mut self, _: &str, _: &str, _: &[Image]) {}
 }
 
 /// Shows a turn from start to end.
@@ -670,8 +684,9 @@ mod tests {
             self.0.push_str(&format!("[{line}]\n"));
         }
 
-        fn prompt(&mut self, _: &str, text: &str) {
+        fn prompt(&mut self, _: &str, text: &str, images: &[Image]) {
             self.0.push_str(&format!("> {text}\n"));
+            images.iter().for_each(|image| self.note(&image.describe()));
         }
     }
 

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::state::{ResponsePart, Turn, TurnState};
+use ahp_types::state::{Message, ResponsePart, Turn, TurnState};
 use kedge_link::{
     client::Event,
     devices::Rights,
@@ -27,6 +27,7 @@ use crate::{
     args::{Command, ExtensionCommand, How, Origin, QueueChange},
     devices, editor,
     extensions::{self, asked_by},
+    images,
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, gap, question, show_turn},
@@ -177,6 +178,15 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             match json {
                 true => print_json(&output),
                 false => print(&output),
+            }
+        }
+        Command::Image { session, image, to } => {
+            let talk = open(link, &session).await?;
+            let image = images::find(link, &talk, image.as_deref()).await?;
+            let path = images::save(link, &image, to.as_deref()).await?;
+            match json {
+                true => print_json(&json!({ "path": path })),
+                false => line(&path.display().to_string()),
             }
         }
         Command::Question { session } => {
@@ -1027,6 +1037,20 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
     if !waiting.is_empty() {
         page.note("Waiting:");
         waiting.iter().for_each(|it| page.note(it));
+    }
+    let active = chat.active_turn.iter();
+    let active = active.map(|turn| (&turn.message, &turn.response_parts));
+    let ended = turns
+        .iter()
+        .map(|turn| (&turn.message, &turn.response_parts));
+    let has_images = |(message, parts): (&Message, &Vec<ResponsePart>)| {
+        !images::attached(message).is_empty()
+            || parts.iter().any(|part| !images::describe(part).is_empty())
+    };
+    if active.chain(ended).any(has_images) {
+        let (program, session) = (link.program(), talk.id());
+        let session = if is_word(session) { session } else { "SESSION" };
+        page.note(&format!("To save an image: {program} image {session} ID"));
     }
     Ok(())
 }

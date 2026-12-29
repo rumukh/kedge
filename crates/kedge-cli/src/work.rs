@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::{
     args::Origin,
+    images,
     link::{LOOKING, Link, Result, Sessions, Talk},
     screen::Silent,
     transcript::{self, Input, Progress, Question, Screen, call_id, question, title, was_steered},
@@ -882,7 +883,8 @@ pub async fn output(link: &mut Link, talk: &Talk, name: Option<&str>) -> Result<
                     .as_ref()
                     .is_some_and(|it| it.starts_with("image"));
                 if is_image {
-                    text.push_str("[an image]");
+                    let id = images::short_id(&part.uri).unwrap_or("that's gone");
+                    text.push_str(&format!("[image {id}]"));
                     continue;
                 }
                 let params = json!({ "channel": ROOT_RESOURCE_URI, "uri": part.uri });
