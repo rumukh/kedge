@@ -518,6 +518,63 @@ async fn it_wakes_a_session_once_the_agent_has_time() {
     client.until("the end of the automation", is_gone).await;
 }
 
+/// The user has asked for it, and may have archived the session where they did so. What repeats there
+/// is over, because it would cost something again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_brings_its_session_back_from_the_archive() {
+    let rig = Rig::new();
+    rig.file("news.txt", "");
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let mut talks = Vec::new();
+    for (id, when, look) in [
+        ("reminder", "at 9:00", None),
+        ("waits", "every minute, until it has run once", Some(LOOK)),
+        ("repeats", "every hour", None),
+    ] {
+        let talk = client.new_session(&rig).await;
+        let mut definition = define(&rig, id, when, "Say it");
+        definition.session = Default::default();
+        extra(&mut definition, |it| {
+            it.session = Some(talk.session.clone());
+            it.look = look.map(str::to_owned);
+        });
+        add(&client, id, definition).await.unwrap();
+        let archive = json!({ "type": "session/isArchivedChanged", "isArchived": true });
+        let archive: StateAction = serde_json::from_value(archive).unwrap();
+        let sent = client.client.dispatch(&talk.session, &archive).await;
+        sent.unwrap();
+        talks.push(talk);
+    }
+    let archived = async |client: &Follower| {
+        let list = client.list().await;
+        let archived = talks.iter().map(|talk| {
+            let it = list.iter().find(|it| it.resource == talk.session).unwrap();
+            is(it, SessionStatus::IsArchived)
+        });
+        archived.collect::<Vec<_>>()
+    };
+    eventually("the archive", || async {
+        (archived(&client).await == [true; 3]).then_some(())
+    })
+    .await;
+
+    rig.file("news.txt", "passed\n");
+    set_clock(&rig, &at("08:59:59"));
+    let are_over = |it: &Follower| {
+        let problem = EntryExtra::of(find(it, "repeats")?).problem?;
+        let is_gone = |id: &str| find(it, id).is_none();
+        (is_gone("reminder") && is_gone("waits")).then_some(problem)
+    };
+    let problem = client.until("the end of all three", are_over).await;
+    assert_eq!(problem, "Its session is archived.");
+    assert_eq!(archived(&client).await, [false, false, true]);
+    let list = client.list().await;
+    let first = list.iter().find(|it| it.resource == talks[0].session);
+    assert!(!is(first.unwrap(), SessionStatus::IsRead));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_stops_at_its_limit_and_goes_on_with_a_higher_one() {
     let rig = Rig::new();

@@ -323,7 +323,8 @@ The user says what they want in their own words, and an agent sets it up with `s
 | The model can't be reached | The same run goes on later: after ten minutes at first, later once an hour, and for a day at most. Until it's given up, nobody has to hear of it |
 | An agent waits for something that never comes, such as the end of a build that has died | After a week, it starts anyway, finds out why and tells the user |
 | Three runs in a row fail | It stops and says why |
-| Its session was deleted or archived | The same |
+| Its session was deleted | The same |
+| Its session is archived | What repeats stops, too, because whoever has archived it is done with it. A reminder, or whatever else runs only once, comes all the same and brings the session back |
 
 AHP has automations, too, so other clients can see and change these. [ahp.md](ahp.md) says what's different.
 

@@ -108,9 +108,9 @@ pub async fn look_again(
     else {
         return Ok(Ok(String::new()));
     };
-    let (here, place) = (host.clone(), plan.place.clone());
+    let (here, place, once) = (host.clone(), plan.place.clone(), plan.once);
     let folder = spawn_blocking(move || match place {
-        Place::Session(name) => folder_of(&here, &name),
+        Place::Session(name) => folder_of(&here, &name, once),
         Place::New(folder) => Ok(folder.or_else(env::home_dir).unwrap_or_default()),
     });
     let folder = folder.await.map_err(|error| error.to_string())??;
@@ -297,7 +297,7 @@ impl Who {
             Place::Session(name) => {
                 // This also gets it here if another program has recorded it.
                 let about = ask_about(host, &names::session_uri(name)).await?;
-                if about.is_archived {
+                if about.is_archived && !plan.once {
                     return Err(Fault::invalid(super::ARCHIVED));
                 }
                 about.folder

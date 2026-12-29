@@ -50,6 +50,9 @@ pub enum What {
         new: Option<Box<NewSession>>,
         /// See [`Marks::links`](super::summary::Marks::links).
         links: u32,
+        /// Whether the session comes back from the archive for this. A reminder has to come in any
+        /// case. What repeats stops there, because whoever has archived the session is done with it.
+        brings_back: bool,
     },
     HowIsIt,
     /// Goes on after a failure.
@@ -101,7 +104,12 @@ impl Actor {
             reporter,
         } = job;
         let news = match what {
-            What::Start { prompt, new, links } => self.start_run(*prompt, new, links),
+            What::Start {
+                prompt,
+                new,
+                links,
+                brings_back,
+            } => self.start_run(*prompt, new, links, brings_back),
             what => match self.open() {
                 Ok(open) => match what {
                     What::Start { .. } | What::HowIsIt => open.how_is(prompt),
@@ -124,7 +132,13 @@ impl Actor {
         news.into_iter().for_each(|news| reporter.send(news));
     }
 
-    fn start_run(&mut self, prompt: Prompt, new: Option<Box<NewSession>>, links: u32) -> Vec<News> {
+    fn start_run(
+        &mut self,
+        prompt: Prompt,
+        new: Option<Box<NewSession>>,
+        links: u32,
+        brings_back: bool,
+    ) -> Vec<News> {
         let by = self.by;
         if let Some(new) = new {
             let created = self.create(Create {
@@ -151,7 +165,10 @@ impl Actor {
             return open.how_is(prompt.id);
         }
         if open.is_archived() {
-            return vec![News::Gone(ARCHIVED.into())];
+            if !brings_back {
+                return vec![News::Gone(ARCHIVED.into())];
+            }
+            open.set_archived(false);
         }
         if open.waits_for_user() {
             return vec![News::Busy];

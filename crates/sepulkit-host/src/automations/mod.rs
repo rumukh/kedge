@@ -514,6 +514,7 @@ impl Owner {
             prompt: Box::new(prompt),
             new,
             links,
+            brings_back: plan.once,
         };
         self.give(run, what, reporter);
     }
@@ -593,11 +594,12 @@ pub fn first_line(answer: &str) -> String {
     }
 }
 
-/// Where a session works that an automation wakes, or why that isn't possible any more. Blocks.
-fn folder_of(host: &Host, session: &str) -> Result<PathBuf, String> {
+/// Where a session works that an automation wakes, or why that isn't possible any more. If it does so
+/// only once, it may be archived, see [`What::Start`]. Blocks.
+fn folder_of(host: &Host, session: &str, once: bool) -> Result<PathBuf, String> {
     let reader = host.store.read(names::session_id(session));
     match reader.and_then(|reader| reader.info()) {
-        Ok(info) if Marks::of(&info).archived == Some(true) => Err(ARCHIVED.into()),
+        Ok(info) if !once && Marks::of(&info).archived == Some(true) => Err(ARCHIVED.into()),
         Ok(info) => Ok(info.folder),
         Err(StoreError::NotFound) => Err(DELETED.into()),
         Err(error) => Err(error.to_string()),
