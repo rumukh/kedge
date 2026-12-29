@@ -695,7 +695,8 @@ fn nobody_can_hide_what_they_want_to_do() {
     let terminal = Terminal::start(&rig, &["new", &prompt("Write", &[write])]);
     terminal.ends_with(&[
         r"? Write a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
-        r"  path: a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
+        "  ! Some of this has characters that are usually invisible.",
+        "  path: a␛[2K␛[1Gb[U+202E].txt",
         "  content: new",
         "  Needs",
         "  Allow it?",
