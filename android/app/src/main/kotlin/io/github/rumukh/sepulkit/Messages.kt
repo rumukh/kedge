@@ -173,6 +173,62 @@ sealed interface Order {
     @Serializable
     @SerialName("takeBack")
     data class TakeBack(val session: SessionKey, val prompt: String) : Order
+
+    @Serializable @SerialName("openPanel") data class OpenPanel(val panel: PanelKey) : Order
+
+    @Serializable @SerialName("closePanel") data class ClosePanel(val panel: PanelKey) : Order
+
+    @Serializable
+    @SerialName("inPanel")
+    data class InPanel(val panel: PanelKey, val what: Did) : Order
+}
+
+/** A panel of an extension, in one session. */
+@Serializable
+data class PanelKey(val session: SessionKey, val extension: String, val panel: String)
+
+/** What the user does in a panel. */
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface Did {
+    @Serializable @SerialName("tap") data class Tap(val id: String) : Did
+
+    @Serializable
+    @SerialName("check")
+    data class Check(val id: String, val isChecked: Boolean) : Did
+
+    @Serializable @SerialName("choose") data class Choose(val id: String, val value: String) : Did
+
+    /** A row of a list. */
+    @Serializable @SerialName("select") data class Select(val list: String, val key: String) : Did
+
+    /** On a cell of a board, or they've held it. */
+    @Serializable
+    @SerialName("cell")
+    data class Cell(val board: String, val row: Int, val column: Int, val isLong: Boolean) : Did
+
+    @Serializable @SerialName("key") data class Key(val key: String) : Did
+
+    /** This is in a field now. The [number] is another one each time. */
+    @Serializable
+    @SerialName("write")
+    data class Write(val id: String, val text: String, val number: Int) : Did
+
+    @Serializable
+    @SerialName("submit")
+    data class Submit(val id: String, val text: String, val number: Int) : Did
+
+    @Serializable @SerialName("refresh") data object Refresh : Did
+
+    /** To [PanelState.question]. */
+    @Serializable @SerialName("answer") data class Answer(val isYes: Boolean) : Did
+
+    @Serializable @SerialName("hideProblem") data object HideProblem : Did
+
+    /** These rows are on the screen. */
+    @Serializable
+    @SerialName("see")
+    data class See(val first: Int, val last: Int, val isMoved: Boolean) : Did
 }
 
 @Serializable
@@ -261,6 +317,19 @@ sealed interface Show {
 
     @Serializable @SerialName("noticeOver") data class NoticeOver(val session: SessionKey) : Show
 
+    @Serializable
+    @SerialName("panels")
+    data class Panels(val host: String, val panels: kotlin.collections.List<PanelName>) : Show
+
+    @Serializable
+    @SerialName("panel")
+    data class Panel(val panel: PanelKey, val state: PanelState) : Show
+
+    /** An agent has something for the user to look at. */
+    @Serializable
+    @SerialName("suggested")
+    data class Suggested(val panel: PanelKey, val title: String) : Show
+
     @Serializable @SerialName("awake") data class Awake(val isNeeded: Boolean) : Show
 
     @Serializable @SerialName("checked") data object Checked : Show
@@ -271,6 +340,54 @@ sealed interface Show {
 
     @Serializable @SerialName("crashed") data object Crashed : Show
 }
+
+@Serializable
+data class PanelName(
+    val extension: String,
+    val panel: String,
+    val title: String,
+    val canRefresh: Boolean = false,
+)
+
+/** What the user sees of a panel. */
+@Serializable
+data class PanelState(
+    val title: String = "",
+    /** Missing until the extension has drawn it for the first time. */
+    val rows: List<Piece>? = null,
+    val isLate: Boolean = false,
+    /** Why there's nothing new to see. If it [isOld], what's there is from before that. */
+    val problem: String? = null,
+    val isOld: Boolean = false,
+    /** Why the last thing that the user wanted didn't work. */
+    val failed: String? = null,
+    /** The extension wants to know something before it does what the user wants. */
+    val question: String? = null,
+    val isRefreshing: Boolean = false,
+    /** The extension wants to know which keys the user presses. */
+    val hearsKeys: Boolean = false,
+    /** What's in the fields, by their IDs. */
+    val fields: Map<String, Field> = emptyMap(),
+)
+
+/** Some rows of a panel. Those of long lists only come when somebody is about to see them. */
+@Serializable
+@JsonClassDiscriminator("are")
+sealed interface Piece {
+    @Serializable @SerialName("rows") data class Rows(val rows: List<Item>) : Piece
+
+    @Serializable @SerialName("missing") data class Missing(val count: Int) : Piece
+}
+
+/** What a field shows. The user keeps what they've written if it's more than what's [seen]. */
+@Serializable
+data class Field(
+    val text: String,
+    val version: Int,
+    /** The number of the last thing that they've written that this knows about. */
+    val seen: Int,
+    val isSelected: Boolean = false,
+)
 
 /** A picture that the user is about to send. */
 @Serializable data class Attached(val id: String, val name: String?, val file: String)
@@ -536,6 +653,11 @@ data class Item(
     val gap: Int,
     val level: Int = 0,
     val isAsked: Boolean = false,
+    /**
+     * An extension has drawn it, together with rows around it, and whether it's the last one of these.
+     * Nobody should take that for something that Sepulkit says.
+     */
+    val drawn: Boolean? = null,
     val content: Content,
 )
 
@@ -545,7 +667,16 @@ class Rich(
     val text: String = "",
     val styles: IntArray = IntArray(0),
     val links: List<Link> = emptyList(),
-)
+) {
+    override fun equals(other: Any?) =
+        this === other ||
+            other is Rich &&
+                text == other.text &&
+                styles.contentEquals(other.styles) &&
+                links == other.links
+
+    override fun hashCode() = text.hashCode()
+}
 
 @Serializable
 data class Link(
@@ -666,9 +797,13 @@ sealed interface Content {
 
     @Serializable @SerialName("remark") data class Remark(val text: Rich, val sign: Sign) : Content
 
-    @Serializable @SerialName("extension") data class Extension(val name: String) : Content
+    /** If it stands for a block of code, [showsCode] says whether the user sees the code instead. */
+    @Serializable
+    @SerialName("extension")
+    data class Extension(val name: String, val showsCode: Boolean? = null) : Content
 
-    @Serializable @SerialName("drawing") data object Drawing : Content
+    /** Something that an extension has drawn. */
+    @Serializable @SerialName("view") data class View(val root: Node) : Content
 
     @Serializable
     @SerialName("question")
@@ -812,4 +947,208 @@ enum class End {
     @SerialName("failed") Failed,
     @SerialName("steered") Steered,
     @SerialName("unfinished") Unfinished,
+}
+
+/** What extensions draw. `parts.rs` says what each of these means. */
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface Node {
+    @Serializable
+    @SerialName("column")
+    data class Column(val gap: Int, val children: List<Node>) : Node
+
+    @Serializable @SerialName("row") data class Row(val gap: Int, val children: List<Node>) : Node
+
+    /** Takes the rest of a row. */
+    @Serializable @SerialName("spacer") data object Spacer : Node
+
+    @Serializable
+    @SerialName("text")
+    data class Text(val text: Rich, val tone: Tone, val style: Style) : Node
+
+    /** A part of a text in Markdown. */
+    @Serializable @SerialName("block") data class Block(val gap: Int, val block: Content) : Node
+
+    @Serializable @SerialName("code") data class Code(val text: Rich) : Node
+
+    @Serializable
+    @SerialName("diff")
+    data class Diff(val text: Rich, val lines: List<DiffLine>) : Node
+
+    @Serializable @SerialName("picture") data class Picture(val image: Image) : Node
+
+    @Serializable
+    @SerialName("drawing")
+    data class Drawing(
+        val width: Float,
+        val height: Float,
+        val label: String,
+        val shapes: List<Shape>,
+    ) : Node
+
+    /** Equal cells in rows and columns. */
+    @Serializable
+    @SerialName("board")
+    data class Board(
+        val id: String,
+        val label: String,
+        val rows: Int,
+        val columns: Int,
+        val kinds: List<Cell>,
+        /** The kind of each cell, row by row. */
+        val cells: List<Int>,
+        val lines: Lines,
+        val groups: List<Int>? = null,
+        val rowLabels: List<String> = emptyList(),
+        val columnLabels: List<String> = emptyList(),
+        val height: Float,
+        val cursor: List<Int>? = null,
+        val canTap: Boolean = false,
+        val canHold: Boolean = false,
+    ) : Node
+
+    @Serializable
+    @SerialName("button")
+    data class Button(
+        val id: String,
+        val label: String,
+        val tone: Tone,
+        val isDisabled: Boolean,
+        val isBusy: Boolean,
+    ) : Node
+
+    @Serializable
+    @SerialName("checkbox")
+    data class Checkbox(
+        val id: String,
+        val label: String,
+        val isChecked: Boolean,
+        val isDisabled: Boolean,
+    ) : Node
+
+    @Serializable
+    @SerialName("select")
+    data class Select(
+        val id: String,
+        val label: String,
+        val value: String,
+        val choices: List<Choice>,
+        val isDisabled: Boolean,
+    ) : Node {
+        @Serializable data class Choice(val value: String, val label: String)
+    }
+
+    /** What's in it is in [PanelState.fields]. */
+    @Serializable
+    @SerialName("input")
+    data class Input(
+        val id: String,
+        val label: String,
+        val placeholder: String?,
+        val hasLines: Boolean,
+        val isDisabled: Boolean,
+    ) : Node
+
+    /** A row of a table. */
+    @Serializable
+    @SerialName("cells")
+    data class Cells(
+        val columns: List<TableColumn>,
+        val cells: List<Node?>,
+        val isHead: Boolean,
+    ) : Node
+
+    /** A row of a list that the user can choose. */
+    @Serializable
+    @SerialName("entry")
+    data class Entry(val list: String, val key: String, val inside: Node) : Node
+
+    /** The extension is still at it. */
+    @Serializable @SerialName("missing") data object Missing : Node
+}
+
+@Serializable
+enum class Tone {
+    @SerialName("normal") Normal,
+    @SerialName("muted") Muted,
+    @SerialName("accent") Accent,
+    @SerialName("good") Good,
+    @SerialName("warning") Warning,
+    @SerialName("bad") Bad,
+}
+
+@Serializable
+enum class Style {
+    @SerialName("body") Body,
+    @SerialName("heading") Heading,
+    @SerialName("small") Small,
+    @SerialName("code") Code,
+}
+
+/** What's between the cells of a board. */
+@Serializable
+enum class Lines {
+    @SerialName("thin") Thin,
+    @SerialName("none") None,
+    @SerialName("gaps") Gaps,
+}
+
+/** What cells of a board look like. Its colours are as those of a [Shape]. */
+@Serializable
+data class Cell(
+    val text: String = "",
+    val isBold: Boolean = false,
+    val color: String? = null,
+    val fill: String? = null,
+    /** How much of the fill there is, from 0 to 1. */
+    val strength: Float = 0f,
+    /** Up to nine small ones, three in a row. */
+    val notes: List<String> = emptyList(),
+    val corner: String = "",
+    /** What a tap says about it. */
+    val title: String = "",
+)
+
+/** A colour is the name of a [Tone], or red, green, blue and how much of it, such as `#ff8800ff`. */
+@Serializable
+data class Shape(
+    val form: Form,
+    val fill: String? = null,
+    val stroke: String? = null,
+    val strokeWidth: Float,
+)
+
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface Form {
+    @Serializable
+    @SerialName("rectangle")
+    data class Rectangle(
+        val x: Float,
+        val y: Float,
+        val width: Float,
+        val height: Float,
+        val radius: Float,
+    ) : Form
+
+    @Serializable
+    @SerialName("circle")
+    data class Circle(val x: Float, val y: Float, val radius: Float) : Form
+
+    /** Two numbers for each of its points. */
+    @Serializable
+    @SerialName("line")
+    data class Line(val points: List<Float>, val isClosed: Boolean) : Form
+
+    /** [y] is the line on which the letters stand. */
+    @Serializable
+    @SerialName("text")
+    data class Text(
+        val x: Float,
+        val y: Float,
+        val text: String,
+        val size: Float,
+        /** 0 if it starts at [x], 1 if that's its middle, and 2 if it ends there. */
+        val side: Int,
+    ) : Form
 }

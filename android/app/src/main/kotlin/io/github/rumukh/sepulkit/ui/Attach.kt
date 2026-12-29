@@ -148,7 +148,7 @@ private fun AttachedPicture(
     val side = with(LocalDensity.current) { SIZE.roundToPx() }
     val wish = Pictures.Wish(Pictures.Source.Here(picture.file), IntSize(side, side), fills = true)
     Box(Modifier.size(SIZE)) {
-        ImageView(wish, name, conversation.pictures, Modifier.fillMaxSize(), view)
+        ImageView(wish, name, conversation.pictures, Modifier.fillMaxSize(), view = view)
         // The part that a finger can hit is larger than what's visible.
         Box(
             Modifier.align(Alignment.TopEnd)

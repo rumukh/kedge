@@ -51,7 +51,7 @@ class MessagesTest {
             is JsonPrimitive -> {
                 val number = element.doubleOrNull.takeIf { !element.isString }
                 when {
-                    element.content == "false" || number == 0.0 -> null
+                    element.content in listOf("false", "") || number == 0.0 -> null
                     number != null -> JsonPrimitive(number)
                     else -> element
                 }

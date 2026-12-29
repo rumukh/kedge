@@ -545,7 +545,7 @@ impl Panel {
             self.follow(cx);
             self.is_leaving = true;
         }
-        while let Some((number, sending)) = self.outgoing.next() {
+        while let Some((number, sending)) = self.outgoing.take() {
             let request = PanelEvent {
                 id: Uuid::new_v4(),
                 channel: self.channel.clone(),

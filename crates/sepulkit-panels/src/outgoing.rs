@@ -55,7 +55,7 @@ impl Outgoing {
     }
 
     /// The next one that can go out, with a number for [`Self::arrived`].
-    pub fn next(&mut self) -> Option<(u64, Sending)> {
+    pub fn take(&mut self) -> Option<(u64, Sending)> {
         if self.first.is_some() {
             return None;
         }
@@ -74,6 +74,12 @@ impl Outgoing {
         if self.first == Some(number) {
             self.first = None;
         }
+    }
+
+    /// What has this number, as long as the extension isn't done with it.
+    pub fn going(&self, number: u64) -> Option<&Event> {
+        let going = self.going.iter().find(|(it, _)| *it == number);
+        going.map(|(_, event)| event)
     }
 
     /// Whether this was the last change of a control that has gone out.
@@ -172,7 +178,7 @@ mod tests {
     }
 
     fn next(outgoing: &mut Outgoing) -> Option<(u64, Event)> {
-        let (number, sending) = outgoing.next()?;
+        let (number, sending) = outgoing.take()?;
         Some((number, sending.event))
     }
 
@@ -314,7 +320,7 @@ mod tests {
         let mut outgoing = Outgoing::default();
         outgoing.add(change("search", "a").into());
         outgoing.add(click("stop").into());
-        outgoing.next();
+        outgoing.take();
         assert_eq!(next(&mut outgoing), None);
         outgoing.is_slow(1);
         assert_eq!(next(&mut outgoing), Some((2, click("stop"))));

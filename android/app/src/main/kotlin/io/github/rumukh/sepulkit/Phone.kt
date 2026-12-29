@@ -51,8 +51,17 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** What the user should hear, one after the other. */
     val words = mutableStateListOf<Word>()
 
+    /** The panels that extensions have for the sessions of each device, by the ID of the device. */
+    val panels = mutableStateMapOf<String, List<PanelName>>()
+
+    /** What an agent has made for the user to look at. Whoever says so takes it away. */
+    var suggested: Show.Suggested? by mutableStateOf(null)
+
     /** The last one that was looked at is at the end. */
     private val conversations = LinkedHashMap<SessionKey, Conversation>()
+
+    /** Those on the screen. While one comes and another one goes, that's two. */
+    private val opened = HashMap<PanelKey, Panel>()
 
     fun order(order: Order) = send(order)
 
@@ -83,6 +92,22 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
         send(Order.Close(session))
     }
 
+    fun panel(key: PanelKey) = Panel(key, pictures, send)
+
+    /** The user looks at it from now on. */
+    fun open(panel: Panel) {
+        opened[panel.key] = panel
+        send(Order.OpenPanel(panel.key))
+    }
+
+    fun close(panel: Panel) {
+        // It can be there again already.
+        if (opened[panel.key] === panel) {
+            opened.remove(panel.key)
+            send(Order.ClosePanel(panel.key))
+        }
+    }
+
     /** Android can end the app at any time after this. */
     fun save() = conversations.values.forEach(Conversation::save)
 
@@ -101,6 +126,11 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             is Show.Attached -> conversation(show.session).take(show)
             is Show.Image -> pictures.take(show)
             is Show.Returned -> conversations[show.session]?.takeBack(show.text)
+            is Show.Panels -> panels[show.host] = show.panels
+            is Show.Panel -> opened[show.panel]?.take(show.state)
+            // Whoever comes there later sees it in the conversation.
+            is Show.Suggested ->
+                if (conversations[show.panel.session]?.isOpen == true) suggested = show
             is Show.Problem -> say(Word(show.text))
             is Show.NotSaved -> notSaved = show.problem
             // These are for the background, see there.
@@ -298,6 +328,11 @@ class Conversation(
         if (shown.isNotEmpty()) viewed = Viewed(shown, images(start until at).size + index)
     }
 
+    /** The same for one that an extension has drawn. */
+    fun view(image: Image) {
+        viewed = Viewed(image, key)
+    }
+
     /** The places of the first and of the last row of a question that nobody has answered yet. */
     fun openQuestion(): IntRange? {
         // It's always one of the last things that have happened.
@@ -345,5 +380,9 @@ class Conversation(
 
 /** Images that the user looks at in full size, one after the other. */
 class Viewed(val images: List<Shown>, val start: Int) {
+    /** Only this one. */
+    constructor(image: Image, session: SessionKey) :
+        this(listOf(Shown(image.sourceIn(session), image.name)), 0)
+
     class Shown(val source: Pictures.Source, val name: String)
 }

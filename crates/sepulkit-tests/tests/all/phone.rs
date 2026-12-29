@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use sepulkit_desktop::{key::SessionKey, work::When};
 use sepulkit_link::{
     devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing},
@@ -16,9 +17,11 @@ use sepulkit_link::{
 };
 use sepulkit_mobile::{
     message::{
-        self, Alerts, Attached, Choice, Connection, Folders, List, Model, Notice, NoticeKind,
-        Order, Pairing, Picture, Ready, Section, Seen, Show, State, Way,
+        self, Alerts, Attached, Choice, Connection, Did, Folders, List, Model, Notice, NoticeKind,
+        Order, Pairing, PanelKey, PanelName, Picture, Piece, Ready, Section, Seen, Show, State,
+        Way,
     },
+    parts::Node,
     phone::{Phone, Start},
     rows::{Content, Row},
 };
@@ -28,8 +31,9 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::{
+    extensions::{ext, publish, start_on},
     pair::{self, Line, Weather},
-    rig::{PATIENCE, Rig, Talk, wait_until},
+    rig::{Follower, PATIENCE, Rig, Talk, wait_until},
 };
 
 /// What Kotlin knows, and what it would draw.
@@ -52,6 +56,10 @@ struct Screen {
     checks: usize,
     problems: Vec<String>,
     not_saved: Option<String>,
+    panels: Vec<PanelName>,
+    /// The one that's open.
+    panel: message::Panel,
+    suggested: Option<(PanelKey, String)>,
 }
 
 #[derive(Default)]
@@ -139,6 +147,9 @@ impl Screen {
             Show::Checked => self.checks += 1,
             Show::Problem { text } => self.problems.push(text),
             Show::NotSaved { problem } => self.not_saved = problem,
+            Show::Panels { panels, .. } => self.panels = panels,
+            Show::Panel { state, .. } => self.panel = *state,
+            Show::Suggested { panel, title } => self.suggested = Some((panel, title)),
             Show::Crashed => panic!("the core has crashed"),
         }
     }
@@ -255,6 +266,11 @@ impl App {
     /// Before that, what the user has written could still get lost.
     fn wait_until_saved(&self, is_it: impl Fn(&str) -> bool) {
         self.wait_for_file("app/drafts", is_it);
+    }
+
+    /// The same for the state of the app.
+    fn wait_until_state(&self, is_it: impl Fn(&str) -> bool) {
+        self.wait_for_file("app", is_it);
     }
 
     /// The same for what the user knows about.
@@ -375,6 +391,41 @@ impl App {
         });
     }
 
+    /// The user opens the panel of an extension that they see beside a conversation.
+    fn open_panel(&mut self, talk: &Talk, name: &str) -> PanelKey {
+        let (extension, panel) = self.until("the panel", |screen| {
+            let mut panels = screen.panels.iter();
+            let panel = panels.find(|it| it.title == name)?;
+            Some((panel.extension.clone(), panel.panel.clone()))
+        });
+        let panel = PanelKey {
+            session: self.key(talk),
+            extension,
+            panel,
+        };
+        self.order(Order::OpenPanel {
+            panel: panel.clone(),
+        });
+        panel
+    }
+
+    fn does(&self, panel: &PanelKey, what: Did) {
+        self.order(Order::InPanel {
+            panel: panel.clone(),
+            what,
+        });
+    }
+
+    fn wait_for_panel(&mut self, what: &str, is_it: impl Fn(&message::Panel) -> bool) {
+        self.until(what, |screen| is_it(&screen.panel).then_some(()));
+    }
+
+    fn wait_for_panel_words(&mut self, wanted: &str) {
+        self.wait_for_panel(wanted, |panel| {
+            nodes(panel).any(|node| words_of(node).contains(wanted))
+        });
+    }
+
     /// The rows without their numbers.
     fn rows(&self, talk: &Talk) -> Vec<String> {
         let rows = self.screen.talks[&talk.session].rows.iter();
@@ -451,8 +502,56 @@ fn words(content: &Content) -> String {
         | Content::Failure { text, .. } => text.text.clone(),
         Content::Line { title, note, .. } => format!("{} {note}", title.text),
         Content::Question { title, reason, .. } => format!("{title} {}", reason.text),
+        Content::View { root } => words_of(root),
         _ => String::new(),
     }
+}
+
+/// What an extension has drawn.
+fn words_of(node: &Node) -> String {
+    let all = |nodes: &[Node]| {
+        let words = nodes.iter().map(words_of);
+        words.collect::<Vec<_>>().join(" ")
+    };
+    match node {
+        Node::Column { children, .. } | Node::Row { children, .. } => all(children),
+        Node::Text { text, .. } | Node::Code { text } => text.text.clone(),
+        Node::Block { block, .. } => words(block),
+        Node::Button { label, .. } => format!("[{label}]"),
+        Node::Entry { inside, .. } => words_of(inside),
+        Node::Picture { image } => image.name.clone(),
+        Node::Drawing { label, .. } => label.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The node with this ID.
+fn find<'a>(node: &'a Node, wanted: &str) -> Option<&'a Node> {
+    match node {
+        Node::Column { children, .. } | Node::Row { children, .. } => {
+            children.iter().find_map(|child| find(child, wanted))
+        }
+        Node::Entry { inside, .. } => find(inside, wanted),
+        Node::Button { id, .. }
+        | Node::Checkbox { id, .. }
+        | Node::Select { id, .. }
+        | Node::Input { id, .. } => (id == wanted).then_some(node),
+        Node::Board(board) => (board.id == wanted).then_some(node),
+        _ => None,
+    }
+}
+
+/// What's in a panel, without the rows that aren't there yet.
+fn nodes(panel: &message::Panel) -> impl Iterator<Item = &Node> {
+    let pieces = panel.rows.iter().flatten();
+    let rows = pieces.flat_map(|piece| match piece {
+        Piece::Rows { rows } => &rows[..],
+        Piece::Missing { .. } => &[],
+    });
+    rows.filter_map(|row| match &row.content {
+        Content::View { root } => Some(root),
+        _ => None,
+    })
 }
 
 async fn server() -> (Rig, Line) {
@@ -1482,4 +1581,358 @@ async fn a_prompt_that_nobody_wants_comes_back() {
     app.until("the prompt again", |screen| {
         (screen.talks[&talk.session].draft == "Do it").then_some(())
     });
+}
+
+/// One of everything that somebody can do in a panel.
+const KIT: &str = r##"
+import {
+  board, button, checkbox, column, drawing, extension, image, input, list, row, select, spacer, text,
+} from "sepulkit";
+
+const items = Array.from({ length: 500 }, (_, index) => index);
+const bars = (width: number) =>
+  drawing({
+    width: 100,
+    height: 20,
+    label: `${width} %`,
+    shapes: [{ kind: "rectangle", x: 0, y: 0, width, height: 20, fill: "accent" }],
+  });
+
+export default extension({
+  name: "kit",
+  description: "Has one of everything.",
+  sessionState: {
+    did: "nothing",
+    loud: false,
+    size: "small" as "small" | "large",
+    name: "",
+    at: [0, 0] as [number, number],
+  },
+  tools: {
+    bars: { description: "Draws a bar.", run: () => ({ text: "Drawn.", view: bars(42) }) },
+  },
+  renderers: { shout: (code) => text(code.toUpperCase()) },
+  panels: {
+    main: {
+      title: "Kit",
+      view: ({ sessionState: it }) =>
+        column([
+          text(`Last: ${it.did}.`),
+          row([
+            button({ id: "tap", label: "Tap", onClick: () => void (it.did = "a tap") }),
+            spacer(),
+            button({
+              id: "clear",
+              label: "Clear",
+              confirm: "Forget all of it?",
+              onClick: () => void (it.did = "nothing at all"),
+            }),
+          ]),
+          checkbox({
+            id: "loud",
+            label: "Loud",
+            checked: it.loud,
+            onChange: (loud) => void (it.loud = loud),
+          }),
+          select({
+            id: "size",
+            label: "Size",
+            value: it.size,
+            choices: ["small", "large"],
+            onChange: (size) => void (it.size = size),
+          }),
+          input({
+            id: "name",
+            label: "Name",
+            value: it.name,
+            onChange(name) {
+              if (/\d/.test(name)) throw new Error("No digits, please.");
+              it.name = name.toLowerCase();
+            },
+          }),
+          input({ id: "note", label: "Note", onSubmit: (note) => void (it.did = note) }),
+          board({
+            id: "field",
+            label: "Field",
+            rows: 2,
+            columns: 3,
+            selected: it.at,
+            onSelect: (row, column) => void (it.at = [row, column]),
+            cell: (row, column) => row * 3 + column,
+            onClick: (row, column) => void (it.did = `a tap on ${row}/${column}`),
+            onRightClick: (row, column) => void (it.did = `${row}/${column} was held`),
+          }),
+          image({ data: "PICTURE", type: "image/png", label: "A dot", width: 40 }),
+          bars(7),
+          list({
+            id: "items",
+            items,
+            key: (item) => item,
+            row: (item) =>
+              row([
+                text(`Item ${item}`),
+                button({ id: "drop", label: "Drop", onClick: () => void (it.did = `without ${item}`) }),
+              ]),
+            onSelect: (item) => void (it.did = `item ${item}`),
+          }),
+        ]),
+      onKey: (key, { sessionState: it, cell }) =>
+        void (it.did = `${key} at ${cell?.row}/${cell?.column}`),
+    },
+  },
+});
+"##;
+
+fn dot() -> Vec<u8> {
+    let mut content = std::io::Cursor::new(Vec::new());
+    let dot = image::RgbImage::from_pixel(3, 2, image::Rgb([200, 20, 20]));
+    dot.write_to(&mut content, image::ImageFormat::Png).unwrap();
+    content.into_inner()
+}
+
+/// A server with that extension, and a session for the phone.
+pub async fn server_with_kit() -> (Rig, Line, Follower, Talk) {
+    let (server, line) = pair::server().await;
+    let (server, mut there, talk) = start_on(server.and_extensions()).await;
+    let source = KIT.replace("PICTURE", &BASE64_STANDARD.encode(dot()));
+    server.file("kit.ts", &source);
+    let steps = [publish("kit.ts"), say("It's live.")];
+    there.ask(&talk, &prompt("Make a kit", &steps)).await;
+    (server, line, there, talk)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_works_on_the_phone() {
+    let (server, line, _there, talk) = server_with_kit().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let kit = app.open_panel(&talk, "Kit");
+    app.wait_for_panel_words("Last: nothing.");
+    assert_eq!(app.screen.panel.title, "Kit");
+    let tap = |id: &str| Did::Tap { id: id.into() };
+    app.does(&kit, tap("tap"));
+    app.wait_for_panel_words("Last: a tap.");
+
+    // What can't be undone needs a yes, and nothing happens without it.
+    app.does(&kit, tap("clear"));
+    let asks = |panel: &message::Panel| panel.question.is_some();
+    app.wait_for_panel("a question", asks);
+    let question = app.screen.panel.question.clone().unwrap();
+    assert!(question.contains("Forget all of it?"), "{question}");
+    app.does(&kit, Did::Answer { is_yes: false });
+    app.wait_for_panel("no question", |panel| !asks(panel));
+    app.does(&kit, tap("clear"));
+    app.wait_for_panel("a question", asks);
+    app.does(&kit, Did::Answer { is_yes: true });
+    app.wait_for_panel_words("Last: nothing at all.");
+
+    // The user sees at once what they've chosen.
+    app.does(
+        &kit,
+        Did::Check {
+            id: "loud".into(),
+            is_checked: true,
+        },
+    );
+    app.does(
+        &kit,
+        Did::Choose {
+            id: "size".into(),
+            value: "large".into(),
+        },
+    );
+    app.wait_for_panel("both", |panel| {
+        let mut all = nodes(panel);
+        let is_loud = all.any(|node| {
+            matches!(
+                node,
+                Node::Checkbox {
+                    is_checked: true,
+                    ..
+                }
+            )
+        });
+        let is_large = |node: &Node| matches!(node, Node::Select { value, .. } if value == "large");
+        is_loud && nodes(panel).any(is_large)
+    });
+
+    // Long lists come piece by piece.
+    let missing = |panel: &message::Panel| match panel.rows.as_deref() {
+        Some([Piece::Rows { rows }, Piece::Missing { count }]) => (rows.len(), *count),
+        other => panic!("{other:?}"),
+    };
+    let (first, rest) = missing(&app.screen.panel);
+    assert_eq!(rest, 400);
+    let top = first - 100;
+    let see = |first: usize| Did::See {
+        first,
+        last: first + 12,
+        is_moved: true,
+    };
+    app.does(&kit, see(top + 300));
+    app.wait_for_panel_words("Item 312");
+    app.does(
+        &kit,
+        Did::Select {
+            list: "items".into(),
+            key: "305".into(),
+        },
+    );
+    app.wait_for_panel_words("Last: item 305.");
+    app.does(&kit, tap("items/306/drop"));
+    app.wait_for_panel_words("Last: without 306.");
+
+    let cell = |is_long| Did::Cell {
+        board: "field".into(),
+        row: 1,
+        column: 2,
+        is_long,
+    };
+    app.does(&kit, cell(false));
+    app.wait_for_panel_words("Last: a tap on 1/2.");
+    app.does(&kit, cell(true));
+    app.wait_for_panel_words("Last: 1/2 was held.");
+    // A phone has no keys, until somebody wants some.
+    assert!(app.screen.panel.hears_keys);
+    app.does(&kit, Did::Key { key: "7".into() });
+    app.wait_for_panel_words("Last: 7 at 1/2.");
+    app.does(
+        &kit,
+        Did::Key {
+            key: "Enter".into(),
+        },
+    );
+    app.wait_for_panel_words("Last: a tap on 1/2.");
+
+    let image = nodes(&app.screen.panel).find_map(|node| match node {
+        Node::Picture { image } => Some(image.clone()),
+        _ => None,
+    });
+    let image = image.unwrap();
+    assert_eq!((image.name.as_str(), image.size), ("A dot", Some((40, 27))));
+    assert_eq!(app.image(&talk, &image.id, None).unwrap(), dot());
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// Nobody has to wait for an extension while they write, and what they have written stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_was_written_into_a_panel_stays_there() {
+    let (server, line, _there, talk) = server_with_kit().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let kit = app.open_panel(&talk, "Kit");
+    app.wait_for_panel_words("Last: nothing.");
+    let write = |id: &str, text: &str, number: u32| Did::Write {
+        id: id.into(),
+        text: text.into(),
+        number,
+    };
+    let field = |panel: &message::Panel, id: &str| panel.fields.get(id).cloned();
+    let name = |panel: &message::Panel| field(panel, "name").unwrap();
+    assert_eq!((name(&app.screen.panel).text.as_str()), "");
+
+    // The extension makes something else of it.
+    app.does(&kit, write("name", "A", 1));
+    app.does(&kit, write("name", "Ad", 2));
+    app.does(&kit, write("name", "Ada", 3));
+    app.wait_for_panel("the new text", |panel| name(panel).text == "ada");
+    let first = name(&app.screen.panel);
+    assert_eq!(first.seen, 3);
+
+    // It doesn't want this one, but the user does.
+    app.does(&kit, write("name", "ada1", 4));
+    app.wait_for_panel("a refusal", |panel| panel.failed.is_some());
+    let failed = app.screen.panel.failed.clone().unwrap();
+    assert!(failed.contains("No digits, please."), "{failed}");
+    let refused = name(&app.screen.panel);
+    assert_eq!(
+        (refused.text.as_str(), refused.version),
+        ("ada1", first.version)
+    );
+
+    // This one isn't sent before the user is done.
+    app.does(&kit, write("note", "Half a no", 5));
+    app.wait_until_state(|text| text.contains("Half a no") && text.contains("ada1"));
+    app.restart();
+    app.until_there();
+    app.open(&talk);
+    app.open_panel(&talk, "Kit");
+    app.wait_for_panel("both texts", |panel| {
+        let text = |id: &str| field(panel, id).map(|field| field.text);
+        text("name").as_deref() == Some("ada1") && text("note").as_deref() == Some("Half a no")
+    });
+    app.does(&kit, write("name", "bob", 1));
+    app.wait_for_panel("nothing wrong", |panel| panel.failed.is_none());
+    let done = Did::Submit {
+        id: "note".into(),
+        text: "a note".into(),
+        number: 2,
+    };
+    app.does(&kit, done);
+    app.wait_for_panel_words("Last: a note.");
+    // Whoever writes another one starts with an empty field.
+    app.wait_for_panel("a selected text", |panel| {
+        field(panel, "note").unwrap().is_selected
+    });
+    app.wait_until_state(|text| !text.contains("a note") && !text.contains("ada1"));
+
+    // Without a connection, it waits. It counts once.
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    app.does(&kit, Did::Tap { id: "tap".into() });
+    app.wait_for_panel("a sign that it takes long", |panel| {
+        let mut all = nodes(panel).filter_map(|node| find(node, "tap"));
+        all.any(|node| matches!(node, Node::Button { is_busy: true, .. }))
+    });
+    line.set(Weather::Fine);
+    app.wait_for_panel_words("Last: a tap.");
+    app.order(Order::ClosePanel { panel: kit });
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// Blocks of code, and what a tool has for the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn extensions_draw_in_conversations_on_the_phone() {
+    let (server, line, mut there, talk) = server_with_kit().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let show = json!({ "extension": "kit", "panel": "main" });
+    let steps = [
+        ext("kit.bars", json!({})),
+        ext("sepulkit.show", show),
+        say("Listen:\n\n```shout\nhey you\n```\n"),
+    ];
+    there.ask(&talk, &prompt("Draw", &steps)).await;
+    app.wait_for_words(&talk, "HEY YOU");
+    app.wait_for_words(&talk, "42 %");
+    let (panel, title) = app.until("the panel", |screen| screen.suggested.clone());
+    assert_eq!((panel.panel.as_str(), title.as_str()), ("main", "Kit"));
+
+    // It can be wrong, so there's a way to what the model has written.
+    let rows = &app.screen.talks[&talk.session].rows;
+    let head = rows.iter().find_map(|row| match &row.content {
+        Content::Extension {
+            name,
+            shows_code: Some(false),
+        } => Some((row.id, name.clone())),
+        _ => None,
+    });
+    let (head, name) = head.unwrap();
+    assert_eq!(name, "kit");
+    app.order(Order::Toggle {
+        session: app.key(&talk),
+        row: head,
+    });
+    app.wait_for_words(&talk, "hey you");
+    assert!(!app.words(&talk).contains("HEY YOU"));
+
+    // Whoever may only watch can't let an extension work. What a tool has made is there.
+    let mut watching = App::paired(&server, &line, Rights::ViewOnly).await;
+    watching.open(&talk);
+    watching.wait_for_words(&talk, "42 %");
+    watching.wait_for_words(&talk, "hey you");
+    assert_eq!(watching.screen.panels, []);
 }

@@ -26,6 +26,7 @@ import androidx.navigation3.ui.NavDisplay
 
 import io.github.rumukh.sepulkit.Background
 import io.github.rumukh.sepulkit.Hears
+import io.github.rumukh.sepulkit.PanelKey
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.Updates
@@ -40,6 +41,8 @@ sealed interface Screen : NavKey {
     /** If it's new and there's nothing in it, only [folder] says what it is. */
     @Serializable
     data class Conversation(val session: SessionKey, val folder: String? = null) : Screen
+
+    @Serializable data class Panel(val panel: PanelKey) : Screen
 
     /** Where a new session should work, or this one from now on. */
     @Serializable data class Folder(val session: SessionKey?) : Screen
@@ -112,10 +115,16 @@ fun Main(
                             }
                         }
                         entry<Screen.Conversation> { place ->
-                            ConversationScreen(phone, place.session, place.folder, back) {
-                                places.add(Screen.Folder(place.session))
-                            }
+                            ConversationScreen(
+                                phone,
+                                place.session,
+                                place.folder,
+                                back,
+                                chooseFolder = { places.add(Screen.Folder(place.session)) },
+                                showPanel = { places.add(Screen.Panel(it)) },
+                            )
                         }
+                        entry<Screen.Panel> { place -> PanelScreen(phone, place.panel, back) }
                         entry<Screen.Folder> { place ->
                             FolderScreen(phone, place.session, back) { session, folder ->
                                 while (places.size > 1) places.removeAt(places.lastIndex)

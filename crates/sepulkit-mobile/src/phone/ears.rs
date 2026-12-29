@@ -159,7 +159,10 @@ impl Core {
             let desks = self.desks.iter();
             let desks = desks.filter(|desk| desk.session.host == ear.host);
             let mut prompts = desks.flat_map(|desk| desk.outbox.iter());
-            let has_work = ear.work > 0 || prompts.any(|prompt| !prompt.is_stuck);
+            let mut panels = self.panels.iter();
+            let has_work = ear.work > 0
+                || prompts.any(|prompt| !prompt.is_stuck)
+                || panels.any(|it| it.key.session.host == ear.host && it.is_waiting());
             // If the device isn't there, looking for it once is enough.
             let works = can_work && has_work && ear.alerts() == Alerts::On;
             let rests = !is_here && !works;

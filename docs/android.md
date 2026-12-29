@@ -25,6 +25,8 @@ needs for that is in [Sepulkit on a server](server.md).
   what's in the archive.
 - **Without a connection,** you can still write, add pictures and start sessions. That goes out as soon
   as a computer is there again, and only once.
+- **Panels of extensions** are behind the puzzle piece of a conversation. Hold a cell of a board for what a
+  right click does on a computer. If a panel wants keys, it has a button for the keyboard.
 - **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an
   hour, or not at all while the app is closed. "At once" needs a small notification that's always there,
   because Android ends such an app otherwise. No push service of anybody is involved. Some phones, such
@@ -54,9 +56,13 @@ Neither half waits for the other one. What they say to each other is JSON, see `
 What the app does while nobody looks at it is in `phone/ears.rs`, `bell.rs` and `Background.kt`. The
 service, the alarm and the notifications of Android only do what those say.
 
+What extensions draw is in `parts.rs` and `panel.rs`, and in `Parts.kt`, `Board.kt` and `PanelScreen.kt`.
+An extension only says what everything is, so it's up to these how that looks on a phone.
+
 Most of what decides something comes from the desktop app: the connections, the list of sessions, the
-rows of a conversation, when the buttons of a question count, and how prompts get to a host. For that,
-the crates that draw with GPUI have a feature `view`, and the app uses them without it.
+rows of a conversation, when the buttons of a question count, how prompts get to a host, and what
+happens to a text that an extension doesn't like. For that, the crates that draw with GPUI have a
+feature `view`, and the app uses them without it.
 
 ## Build it
 
@@ -81,7 +87,7 @@ On Windows, the build folders have to be on the same drive as the code. To have 
 - `cargo test -p sepulkit-tests --test all phone::` uses the half in Rust with a real host and a network
   that breaks. The test plays the part of Kotlin.
 - `./gradlew -Pabis=x86_64 :app:testDebugUnitTest` draws every screen, light, dark and with large text.
-  With `SEPULKIT_PICTURES=<folder>`, you can look at them. The conversations in there come from
+  With `SEPULKIT_PICTURES=<folder>`, you can look at them. The conversations and panels in there come from
   `cargo run -p sepulkit-mobile --example phone-scenes -- android/app/src/test/resources/scenes`.
 - `SEPULKIT_PHONE=emulator-5554 cargo test -p sepulkit-tests --test all -- --ignored --test-threads=1 android::`
   uses the whole app on an emulator where it's installed: it looks for words on the screen and taps on
