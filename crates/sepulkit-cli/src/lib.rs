@@ -11,6 +11,7 @@ mod devices;
 mod editor;
 mod extensions;
 mod handover;
+mod images;
 mod install;
 mod link;
 mod once;
@@ -25,7 +26,11 @@ mod update;
 mod versions;
 mod work;
 
-use std::{process::ExitCode, time::Duration};
+use std::{
+    process::ExitCode,
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 use sepulkit_link::remote::known;
 use tokio::time::timeout;
@@ -40,7 +45,7 @@ const LONGEST_SAVE: Duration = Duration::from_secs(2);
 
 pub fn main() -> ExitCode {
     let _terminal = terminal::AsBefore;
-    let arguments = Arguments::read();
+    let arguments = read_arguments();
     if let Some(device) = &arguments.on {
         link::work_on(device);
     }
@@ -71,6 +76,15 @@ pub fn main() -> ExitCode {
     // A thread may still wait for the next line of the user.
     runtime.shutdown_background();
     code
+}
+
+/// Without optimisations, the parser needs more stack than the first thread has on Windows.
+fn read_arguments() -> Arguments {
+    let reader = thread::Builder::new().stack_size(8 << 20);
+    match reader.spawn(Arguments::read).map(JoinHandle::join) {
+        Ok(Ok(arguments)) => arguments,
+        _ => Arguments::read(),
+    }
 }
 
 async fn run(arguments: Arguments) -> Result<u8> {

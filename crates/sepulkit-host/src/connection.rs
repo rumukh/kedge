@@ -41,7 +41,7 @@ use sepulkit_link::{
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
         self, AddFile, Dispatched, FindFiles, FoundFiles, ImportSessions, Introduction,
-        MoveSession, Resume, StartSignIn, StopHost, TrustFolder, UseModel, Welcome,
+        MoveSession, ReadImage, Resume, StartSignIn, StopHost, TrustFolder, UseModel, Welcome,
     },
     files::STYLE,
     frugal::Frugal,
@@ -84,7 +84,7 @@ use crate::{
 };
 
 /// What a device can ask that may only watch.
-const FOR_VIEWERS: [&str; 7] = [
+const FOR_VIEWERS: [&str; 8] = [
     "fetchTurns",
     "initialize",
     "listSessions",
@@ -92,6 +92,7 @@ const FOR_VIEWERS: [&str; 7] = [
     "reconnect",
     "resourceRead",
     "subscribe",
+    extension::READ_IMAGE,
 ];
 
 /// The same for the channels it can follow. Panels of extensions aren't among them, because to show
@@ -677,6 +678,31 @@ impl Client {
         }
     }
 
+    /// Reads what's at an address, as soon as the session that it belongs to is here.
+    fn read<R: Serialize + Send + 'static>(
+        &self,
+        uri: &str,
+        reply: &mut Option<Reply>,
+        read: impl FnOnce() -> Result<R, Fault> + Send + 'static,
+    ) {
+        let session = Content::parse(uri).and_then(|content| content.session());
+        let reads = self.who.share().map(|share| share.reads.clone());
+        let work = self.host.work.clone();
+        let Some(reply) = reply.take() else {
+            return;
+        };
+        when_here(&self.host, session, move || {
+            work.clone().spawn(async move {
+                // Others can still ask for something else in the meantime.
+                let _turn = match reads {
+                    Some(reads) => reads.acquire_owned().await.ok(),
+                    None => None,
+                };
+                let _ = work.spawn_blocking(move || reply.send(read())).await;
+            });
+        });
+    }
+
     fn pass_on(
         &mut self,
         method: &str,
@@ -739,22 +765,14 @@ impl Client {
             "resourceRead" => {
                 let params: ResourceReadParams = rpc::params(params)?;
                 let rights = self.who.rights();
-                let session = Content::parse(&params.uri).and_then(|content| content.session());
-                let reads = self.who.share().map(|share| share.reads.clone());
-                let Some(reply) = reply.take() else {
-                    return Ok(());
-                };
-                when_here(&self.host, session, move || {
-                    let work = host.work.clone();
-                    host.work.clone().spawn(async move {
-                        // Others can still ask for something else in the meantime.
-                        let _turn = match reads {
-                            Some(reads) => reads.acquire_owned().await.ok(),
-                            None => None,
-                        };
-                        let read = move || reply.send(content::read(&host, &params, rights));
-                        let _ = work.spawn_blocking(read).await;
-                    });
+                self.read(&params.uri.clone(), reply, move || {
+                    content::read(&host, &params, rights)
+                });
+            }
+            extension::READ_IMAGE => {
+                let params: ReadImage = rpc::params(params)?;
+                self.read(&params.uri.clone(), reply, move || {
+                    content::read_image(&host, &params)
                 });
             }
             "resourceList" => {

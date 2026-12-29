@@ -61,6 +61,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 - **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt at its next step, and Alt+Enter after it's done. Escape, twice, stops it.
+- **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
 - **Trust:** Sepulkit asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments", "Draw CSV as a chart" or "I'd like a dark green theme". It's there a moment later, without a restart. **Ctrl+Shift+E** shows all of them, with their versions and a way back.
 - **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.
@@ -86,6 +87,7 @@ sepulkit --help
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `sepulkit sign-in` shows a code to enter on any device.
 - **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md`. Best do that before the first prompt.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
+- **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
 - **Questions:** in a terminal, `sepulkit` asks you. Everywhere else, it prints what the agent wants to do and the command that allows it. `sepulkit question SESSION` shows all of it, however long it is.
 
 ## Licence

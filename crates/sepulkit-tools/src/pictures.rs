@@ -10,6 +10,7 @@ use std::{fs, io, path::Path, time::SystemTime};
 use image::ImageFormat;
 
 pub use self::named::{Finder, Named};
+pub use crate::image::{Smaller, shrink};
 use crate::{image as format, paths};
 
 /// No image that's larger is read.

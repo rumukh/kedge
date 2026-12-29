@@ -6764,6 +6764,7 @@ version = "0.5.0"
 dependencies = [
  "ahp-types",
  "anstream",
+ "base64",
  "clap",
  "flate2",
  "jiff 0.2.46",

@@ -25,6 +25,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, size, white,
 };
+use sepulkit_link::files::name_of_image;
 use sepulkit_transcript::{
     gallery::{self, Image, Order, Source},
     pixels::{Behind, DAMAGED, Format, Large},
@@ -651,7 +652,7 @@ impl Viewer {
     fn file(&self) -> Option<(Bytes, Format, String)> {
         let loaded = self.loaded()?;
         let format = loaded.format?;
-        let name = image_file::name(&self.image().name, format);
+        let name = name_of_image(&self.image().name, format.ending());
         Some((loaded.content.clone(), format, name))
     }
 
