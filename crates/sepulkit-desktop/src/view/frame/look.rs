@@ -80,7 +80,7 @@ impl Frame {
                     .flex()
                     .items_center()
                     .gap(cx.space(0.4))
-                    .child(Icon::Anchor.show(cx.space(1.3), theme.primary))
+                    .child(Icon::Sepulka.show(cx.space(1.3), theme.primary))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Sepulkit"))
                     .child(div().flex_1())
                     .child(div().occlude().child(menu))
@@ -416,7 +416,7 @@ impl Frame {
             .justify_center()
             .gap(cx.space(1.0))
             .text_color(cx.quiet())
-            .child(Icon::Anchor.show(cx.space(3.0), cx.quiet().opacity(0.6)))
+            .child(Icon::Sepulka.show(cx.space(3.0), cx.quiet().opacity(0.6)))
             .child("Choose a session, or start a new one.")
             .child(
                 Button::new("start")
