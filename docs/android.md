@@ -15,6 +15,9 @@ Neither half waits for the other one. What they say to each other is JSON, see `
 `Messages.kt`. Both test the same examples, so neither can change alone. After a change, run
 `KEDGE_WRITE_EXAMPLES=1 cargo test -p kedge-mobile` and then change `Messages.kt`.
 
+What the app does while nobody looks at it is in `phone/ears.rs`, `bell.rs` and `Background.kt`. The
+service, the alarm and the notifications of Android only do what those say.
+
 Most of what decides something comes from the desktop app: the connections, the list of sessions, the
 rows of a conversation, when the buttons of a question count, and how prompts get to a host. For that,
 the crates that draw with GPUI have a feature `view`, and the app uses them without it.
@@ -44,5 +47,5 @@ On Windows, the build folders have to be on the same drive as the code. To have 
   `cargo run -p kedge-mobile --example phone-scenes -- android/app/src/test/resources/scenes`.
 - `KEDGE_PHONE=emulator-5554 cargo test -p kedge-tests --test all -- --ignored --test-threads=1 android::`
   uses the whole app on an emulator where it's installed: it looks for words on the screen and taps on
-  them. It also lets Android end the app.
+  them. It also lets Android end the app, sends the phone to sleep and waits for notifications.
 - `./gradlew :app:lintRelease :app:licensee` looks for mistakes, and for licences that aren't allowed.
