@@ -68,8 +68,9 @@ pub fn is_in_front(_: isize) -> bool {
     false
 }
 
-pub fn quiet_for() -> Duration {
-    Duration::MAX
+/// Nobody has found out yet how to ask for that here. What happens in the window has to do.
+pub fn quiet_for() -> Option<Duration> {
+    None
 }
 
 pub fn let_come_to_front(_: u32) {}

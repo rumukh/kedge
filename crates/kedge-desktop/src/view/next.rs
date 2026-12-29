@@ -404,7 +404,8 @@ async fn wait_until_unused(
                 .update(cx, |frame, cx| frame.is_in_use(window, cx));
             let is_in_front = system::number(window).is_some_and(system::is_in_front);
             // In a test, the user is doing something else on this computer.
-            let is_typing = is_in_front && system::quiet_for() < QUIET;
+            let quiet = system::quiet_for();
+            let is_typing = is_in_front && quiet.is_some_and(|quiet| quiet < QUIET);
             is_in_use || is_typing && !cx.global::<IsTest>().0
         });
         let is_busy = is_busy(running, cx);

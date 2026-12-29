@@ -584,5 +584,6 @@ impl Render for Frame {
             .children(handle)
             .children(self.picker(cx))
             .children(self.overlay.clone())
+            .child(Self::feel_mouse(cx))
     }
 }

@@ -536,6 +536,10 @@ impl Frame {
             // If it changes while GPUI paints, that doesn't ask for another picture. Without one,
             // there's no cursor, and what the user writes goes nowhere.
             window.refresh();
+        } else if self.focus.is_focused(window) && self.pane().is_some() {
+            // It's back from a dialog, or somebody has clicked on nothing. The frame itself can't do
+            // anything with it.
+            self.find_focus(window, cx);
         } else if self.focus.contains_focused(window, cx) {
             self.extending.had_focus = self.extending.area.read(cx).has_focus(window, cx);
         } else {

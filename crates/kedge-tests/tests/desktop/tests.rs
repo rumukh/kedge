@@ -15,7 +15,7 @@ use std::{
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::size;
-use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
+use gpui_kit::{App, MouseButton, Pixels, Point, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     change::Versioned,
     folder::Folder,
@@ -78,6 +78,15 @@ pub const ALL: &[Test] = &[
         rig.start_host();
         part.finish();
     }),
+    ("the_first_page_takes_the_keys_from_nobody", || {
+        for place in ["page", "commands", "search"] {
+            let rig = Rig::new();
+            let part = Process::start(&rig, &format!("first/{place}"));
+            rig.wait_for_file("elsewhere");
+            rig.start_host();
+            part.finish();
+        }
+    }),
     ("prompts_go_out_in_order_or_not_at_all", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "away");
@@ -103,6 +112,9 @@ pub const ALL: &[Test] = &[
     // Elsewhere, nobody can go to another window without a person.
     #[cfg(windows)]
     ("whoever_looks_away_is_told", || one_part("alerts")),
+    ("what_comes_while_nobody_is_there_stays_new", || {
+        one_part("nobody");
+    }),
     ("settings_count_at_once_and_stay", || {
         let rig = Rig::with_host();
         Process::start(&rig, "settings/before").finish();
@@ -331,12 +343,16 @@ pub fn play(part: &str) {
         "locked/after" => play_with(while_it_is_locked),
         "late/before" => play_with(one_session),
         "late/after" => play_with(without_a_host),
+        "first/page" => play_with(on_a_page_before_the_host),
+        "first/commands" => play_with(in_the_commands_before_the_host),
+        "first/search" => play_with(in_the_search_before_the_host),
         "away" => play_with(send_without_a_host),
         "change" => play_with(change_without_a_host),
         "sessions" => play_with(sessions),
         "suggestions" => play_with(suggestions),
         #[cfg(windows)]
         "alerts" => play_with(alerts),
+        "nobody" => play_with(nobody_is_there),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
         #[cfg(windows)]
@@ -1184,6 +1200,51 @@ async fn without_a_host(app: &mut Driver) {
     app.until_turns(1).await;
 }
 
+/// Whoever has no session yet gets the page for the first one when the host is there. This user is
+/// already somewhere else.
+async fn until_the_first_page(app: &mut Driver) {
+    tell_the_rig("elsewhere");
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+}
+
+async fn on_a_page_before_the_host(app: &mut Driver) {
+    app.press("ctrl-shift-d");
+    app.until_dialog(true).await;
+    until_the_first_page(app).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    choose_folder(app).await;
+}
+
+async fn in_the_commands_before_the_host(app: &mut Driver) {
+    app.press("f1");
+    until_the_first_page(app).await;
+    app.write("settings");
+    app.press("enter");
+    app.until_dialog(true).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    choose_folder(app).await;
+}
+
+async fn in_the_search_before_the_host(app: &mut Driver) {
+    app.press("ctrl-k");
+    until_the_first_page(app).await;
+    app.write("x");
+    app.until_it("search", |frame, cx| {
+        frame.list().read(cx).wish.search == "x"
+    })
+    .await;
+    app.press("escape");
+    choose_folder(app).await;
+    app.click("trust");
+    app.until_editor().await;
+    // A click on nothing doesn't lead the keys away either.
+    app.click_at(point(px(30.0), px(500.0)), MouseButton::Left, 1);
+    app.until_editor().await;
+}
+
 async fn send_without_a_host(app: &mut Driver) {
     start(app).await;
     app.until_it("trust", is_trusted).await;
@@ -1405,6 +1466,30 @@ fn install(app: &mut Driver) -> Runtime {
     };
     app.window(|_, cx| cx.set_global(here));
     runtime
+}
+
+/// The window stays in front, but nobody has touched anything for a while.
+async fn nobody_is_there(app: &mut Driver) {
+    start(app).await;
+    let frame = app.frame.clone();
+    let is = |state| move |frame: &Frame, cx: &App| state_of(frame, "Work", cx) == Some(state);
+    for back in ["mouse", "key"] {
+        hold(back);
+        let work = call("run", json!({ "id": back }));
+        send(app, "Work", &[work, say("Done")]).await;
+        app.until_chat("work", |chat| chat.active_turn.is_some())
+            .await;
+        app.window(|_, cx| frame.update(cx, |frame, _| frame.go_away()));
+        release(back);
+        app.until_it("something new", is(State::New)).await;
+        app.wait(Duration::from_millis(500)).await;
+        assert!(app.frame_now(is(State::New)), "nobody has seen it");
+        match back {
+            "mouse" => app.move_to(point(px(600.0), px(300.0))),
+            _ => app.press("shift-left"),
+        }
+        app.until_it("a quiet list", is(State::Quiet)).await;
+    }
 }
 
 async fn change_settings(app: &mut Driver) {
