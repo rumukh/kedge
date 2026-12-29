@@ -151,6 +151,7 @@ fn ended_in(talk: &Talk, title: &str, turn: bool, prompts: u32, approvals: u32) 
             "approvals": approvals,
         }],
         "signIn": false,
+        "update": false,
         "busy": 0,
     })
 }
@@ -402,7 +403,8 @@ async fn a_lost_device_doesnt_sign_the_host_in() {
     let has_code = |it: &Follower| matches!(sign_in(it)?, SignIn::Waiting { .. }).then_some(());
     scene.owner.until("the code", has_code).await;
     let ended = scene.lose(Loss::LockedOut);
-    assert_eq!(ended, json!({ "sessions": [], "signIn": true, "busy": 0 }));
+    let expected = json!({ "sessions": [], "signIn": true, "update": false, "busy": 0 });
+    assert_eq!(ended, expected);
 
     let signed_out = SignIn::SignedOut { problem: None };
     let is_out = |it: &Follower| (sign_in(it)? == signed_out).then_some(());
@@ -429,8 +431,9 @@ async fn a_lost_device_doesnt_change_kedge_any_more() {
         let (id, expected) = match has_agent {
             false => {
                 let id = from_laptop.want("second", None).await;
-                let change = "second";
-                let ended = json!({ "sessions": [], "signIn": false, "change": change, "busy": 0 });
+                let ended = json!({
+                    "sessions": [], "signIn": false, "change": "second", "update": false, "busy": 0,
+                });
                 (id, ended)
             }
             true => {
@@ -642,7 +645,9 @@ async fn a_viewer_cant_let_too_much_wait_for_a_session() {
     };
     assert_eq!(arrival(&pair.server.log()), None, "the import was too fast");
     viewer.until_imported(&talk).await;
-    let waiting = arrival(&pair.server.log()).unwrap();
+    // A thread of its own writes the log, so clients can hear of it first.
+    let has_arrived = || async { arrival(&pair.server.log()) };
+    let waiting = eventually("the arrival in the log", has_arrived).await;
     println!("{waiting} were waiting");
     assert!((1..=100).contains(&waiting), "{waiting}");
 }

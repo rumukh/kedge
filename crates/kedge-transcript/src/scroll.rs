@@ -143,6 +143,32 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         self.height
     }
 
+    /// The rows that are visible, and all that aren't further away from them than this, as far as the
+    /// heights are right.
+    pub fn near(&self, distance: f32) -> Range<usize> {
+        let (Some(first), Some(last)) = (self.placed.first(), self.placed.last()) else {
+            return 0..0;
+        };
+        let count = |rest: f32, rows: &mut dyn Iterator<Item = &Row<K>>| {
+            let mut rest = rest;
+            let is_near = |row: &&Row<K>| {
+                let is_near = rest > 0.0;
+                rest -= row.item.height;
+                is_near
+            };
+            rows.take_while(is_near).count()
+        };
+        // Some of the first row can be above the view already.
+        let above = count(
+            distance + first.top,
+            &mut self.rows[..first.index].iter().rev(),
+        );
+        let end = last.index + 1;
+        let rest = self.rows.get(end..).unwrap_or_default();
+        let below = count(distance + self.height - last.bottom(), &mut rest.iter());
+        first.index - above..end + below
+    }
+
     /// Takes over changes of the list. `item` says what's in a row after all changes.
     pub fn change(&mut self, changes: &[Change], mut item: impl FnMut(usize) -> Item<K>) {
         // Whoever reads from the start wants to see what comes before it, unless they went on.

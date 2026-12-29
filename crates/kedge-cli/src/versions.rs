@@ -6,7 +6,7 @@ use kedge_link::{
     extension::{HOST, HostState},
     place::Place,
     versions::{
-        CHANGE_VERSION, ChangeEnd, ChangeVersion, ChangeWanted, DECIDE_CHANGE, DecideChange,
+        Asked, CHANGE_VERSION, ChangeEnd, ChangeVersion, ChangeWanted, DECIDE_CHANGE, DecideChange,
         Decision, RunningVersion, VersionChange,
     },
 };
@@ -133,7 +133,9 @@ pub enum Answer {
 
 impl Change<'_> {
     pub async fn ask(&self, link: &mut Link) -> Result<Answer> {
-        let id = Uuid::now_v7();
+        // If it's for another device, that one knows the change by this ID.
+        let asked = Asked::from_env();
+        let id = asked.as_ref().map_or_else(Uuid::now_v7, |asked| asked.id);
         let params = ChangeVersion {
             channel: HOST.into(),
             id,
@@ -141,6 +143,7 @@ impl Change<'_> {
             session: self.session.clone(),
             at_once: self.at_once,
             after: self.after.clone(),
+            by: asked.and_then(|asked| asked.by),
         };
         // Older hosts say nothing.
         let answer = link.request::<Option<ChangeWanted>>(CHANGE_VERSION, params);

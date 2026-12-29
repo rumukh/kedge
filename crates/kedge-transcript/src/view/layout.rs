@@ -16,6 +16,7 @@ use super::{
     Scrolled, Transcript,
     board::Pointed,
     icon::Icon,
+    images,
     mouse::link_at,
     palette::{Class, Palette},
     row::{RowView, State},
@@ -300,6 +301,7 @@ impl Transcript {
             for order in self.document.see(self.visible()) {
                 Self::ask_for(order, cx);
             }
+            self.look_for_images(cx);
         }
         let has_clock = |view: &Entity<RowView>| view.read(cx).has_clock();
         let is_clock_needed = self.views.values().any(has_clock);
@@ -442,6 +444,7 @@ pub fn estimate(row: &Row, width: Pixels, palette: &Palette) -> f32 {
     let columns = (f32::from(width) / (f32::from(look.size) * 0.5)).max(10.0);
     let lines = match &*row.content {
         Content::View(view) => view.lines(),
+        Content::Images(_) => 0.0,
         Content::Block { block, .. } if let Kind::Table(table) = &block.kind => {
             table.rows.len() as f32 * 1.4
         }
@@ -451,7 +454,7 @@ pub fn estimate(row: &Row, width: Pixels, palette: &Palette) -> f32 {
             1.0 + ends as f32 + (text.len() as f32 / columns / 2.0).floor()
         }),
     };
-    lines * line + line * 0.4
+    lines * line + line * 0.4 + images::height(row, width, palette)
 }
 
 /// What the user does at the moment.

@@ -20,7 +20,7 @@ use gpui_kit::{
     EventEmitter, ExternalPaths, FocusHandle, Focusable, HitboxBehavior, InteractiveElement as _,
     IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Task, Window, canvas,
-    component::{Sizable as _, button::Button},
+    component::{Sizable as _, WindowExt as _, button::Button},
     div,
 };
 use kedge_core::id::PromptId;
@@ -212,8 +212,10 @@ impl Pane {
             this.look_for_obstacles(cx);
             let start = this.start.as_ref();
             let is_ready = start.is_some_and(|start| start.read(cx).obstacle(cx).is_none());
+            let is_covered = window.has_active_dialog(cx);
             match event {
-                start::Event::Chosen if is_ready => {
+                // A device may take so long to find the folder that the user is in a dialog by then.
+                start::Event::Chosen if is_ready && !is_covered => {
                     window.focus(&this.editor.focus_handle(cx), cx);
                 }
                 start::Event::Moved(host) => return this.move_to(host, window, cx),
@@ -629,7 +631,10 @@ impl Pane {
         if let Some(transcript) = &self.transcript {
             // It was there before. Taking a long one apart takes a while.
             cx.background_spawn(async move { drop(document) }).detach();
-            transcript.update(cx, |transcript, cx| transcript.changed(cx));
+            transcript.update(cx, |transcript, cx| {
+                transcript.changed(cx);
+                transcript.try_images_again(cx);
+            });
             return self.chat_changed(cx);
         }
         let Some(document) = document else { return };
@@ -789,6 +794,17 @@ impl Pane {
                     let content = content.await.map_err(|problem| problem.to_string());
                     let _ = transcript
                         .update(cx, |transcript, cx| transcript.loaded(&read, content, cx));
+                })
+                .detach();
+            }
+            Want::Image(order) => {
+                let params = order.params(chat);
+                let content = cx.background_spawn(async move { link.read(params).await });
+                cx.spawn(async move |_, cx| {
+                    let content = content.await.map_err(|problem| problem.to_string());
+                    let _ = transcript.update(cx, |transcript, cx| {
+                        transcript.image_loaded(&order, content, cx);
+                    });
                 })
                 .detach();
             }

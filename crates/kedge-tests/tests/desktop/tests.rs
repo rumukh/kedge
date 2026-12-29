@@ -15,7 +15,7 @@ use std::{
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::size;
-use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
+use gpui_kit::{App, MouseButton, Pixels, Point, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     change::Versioned,
     folder::Folder,
@@ -27,16 +27,17 @@ use kedge_editor::Part;
 use kedge_link::{extension, place::Place};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
+use tokio::runtime::Runtime;
 
 use crate::{
     boards,
     copilot::Copilot,
     driver::{Driver, Part as Process, Test, play as play_with},
-    extensions,
+    extensions, pictures,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
-use crate::{desktop, heavy, screen, speed, versions, windows};
+use crate::{desktop, devices, heavy, published, screen, speed, versions, windows};
 #[cfg(not(target_os = "macos"))]
 use crate::{driver::SCALE, wander};
 
@@ -77,6 +78,15 @@ pub const ALL: &[Test] = &[
         rig.start_host();
         part.finish();
     }),
+    ("the_first_page_takes_the_keys_from_nobody", || {
+        for place in ["page", "commands", "search"] {
+            let rig = Rig::new();
+            let part = Process::start(&rig, &format!("first/{place}"));
+            rig.wait_for_file("elsewhere");
+            rig.start_host();
+            part.finish();
+        }
+    }),
     ("prompts_go_out_in_order_or_not_at_all", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "away");
@@ -102,10 +112,23 @@ pub const ALL: &[Test] = &[
     // Elsewhere, nobody can go to another window without a person.
     #[cfg(windows)]
     ("whoever_looks_away_is_told", || one_part("alerts")),
+    ("what_comes_while_nobody_is_there_stays_new", || {
+        one_part("nobody");
+    }),
     ("settings_count_at_once_and_stay", || {
         let rig = Rig::with_host();
         Process::start(&rig, "settings/before").finish();
         Process::start(&rig, "settings/after").finish();
+    }),
+    // For other systems, releases don't have the app.
+    #[cfg(windows)]
+    ("the_settings_lead_to_the_latest_release", || {
+        devices::in_the_background(async || {
+            let (rig, _, releases) = published::server().await;
+            releases.publish(&rig, "0.2.0");
+            let place = (published::PLACE, releases.address.as_ref());
+            Process::start_with(&rig, "settings/update", &[place]).finish();
+        });
     }),
     // Nobody can say on which screen a window of macOS is.
     #[cfg(not(target_os = "macos"))]
@@ -320,14 +343,20 @@ pub fn play(part: &str) {
         "locked/after" => play_with(while_it_is_locked),
         "late/before" => play_with(one_session),
         "late/after" => play_with(without_a_host),
+        "first/page" => play_with(on_a_page_before_the_host),
+        "first/commands" => play_with(in_the_commands_before_the_host),
+        "first/search" => play_with(in_the_search_before_the_host),
         "away" => play_with(send_without_a_host),
         "change" => play_with(change_without_a_host),
         "sessions" => play_with(sessions),
         "suggestions" => play_with(suggestions),
         #[cfg(windows)]
         "alerts" => play_with(alerts),
+        "nobody" => play_with(nobody_is_there),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
+        #[cfg(windows)]
+        "settings/update" => play_with(update_from_settings),
         #[cfg(not(target_os = "macos"))]
         "scales" => play_with(scales),
         "copilot" => play_with(imported),
@@ -1081,6 +1110,8 @@ async fn drops(app: &mut Driver) {
     })
     .await;
     assert!(!is_busy(app));
+    app.until_images(1).await;
+    app.picture("image");
 }
 
 async fn trust(app: &mut Driver) {
@@ -1167,6 +1198,51 @@ async fn without_a_host(app: &mut Driver) {
     assert!(!app.is_there("trust"));
     app.press("enter");
     app.until_turns(1).await;
+}
+
+/// Whoever has no session yet gets the page for the first one when the host is there. This user is
+/// already somewhere else.
+async fn until_the_first_page(app: &mut Driver) {
+    tell_the_rig("elsewhere");
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+}
+
+async fn on_a_page_before_the_host(app: &mut Driver) {
+    app.press("ctrl-shift-d");
+    app.until_dialog(true).await;
+    until_the_first_page(app).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    choose_folder(app).await;
+}
+
+async fn in_the_commands_before_the_host(app: &mut Driver) {
+    app.press("f1");
+    until_the_first_page(app).await;
+    app.write("settings");
+    app.press("enter");
+    app.until_dialog(true).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    choose_folder(app).await;
+}
+
+async fn in_the_search_before_the_host(app: &mut Driver) {
+    app.press("ctrl-k");
+    until_the_first_page(app).await;
+    app.write("x");
+    app.until_it("search", |frame, cx| {
+        frame.list().read(cx).wish.search == "x"
+    })
+    .await;
+    app.press("escape");
+    choose_folder(app).await;
+    app.click("trust");
+    app.until_editor().await;
+    // A click on nothing doesn't lead the keys away either.
+    app.click_at(point(px(30.0), px(500.0)), MouseButton::Left, 1);
+    app.until_editor().await;
 }
 
 async fn send_without_a_host(app: &mut Driver) {
@@ -1380,20 +1456,46 @@ async fn alerts(app: &mut Driver) {
     .await;
 }
 
+/// As if this app was installed, so that the page with the settings has everything.
+fn install(app: &mut Driver) -> Runtime {
+    let runtime = Runtime::new().unwrap();
+    let place = Place::from_env().unwrap();
+    let here = Here {
+        versioned: Versioned::new(place.clone(), &place.folder.join("versions/0.1.0")),
+        runtime: runtime.handle().clone(),
+    };
+    app.window(|_, cx| cx.set_global(here));
+    runtime
+}
+
+/// The window stays in front, but nobody has touched anything for a while.
+async fn nobody_is_there(app: &mut Driver) {
+    start(app).await;
+    let frame = app.frame.clone();
+    let is = |state| move |frame: &Frame, cx: &App| state_of(frame, "Work", cx) == Some(state);
+    for back in ["mouse", "key"] {
+        hold(back);
+        let work = call("run", json!({ "id": back }));
+        send(app, "Work", &[work, say("Done")]).await;
+        app.until_chat("work", |chat| chat.active_turn.is_some())
+            .await;
+        app.window(|_, cx| frame.update(cx, |frame, _| frame.go_away()));
+        release(back);
+        app.until_it("something new", is(State::New)).await;
+        app.wait(Duration::from_millis(500)).await;
+        assert!(app.frame_now(is(State::New)), "nobody has seen it");
+        match back {
+            "mouse" => app.move_to(point(px(600.0), px(300.0))),
+            _ => app.press("shift-left"),
+        }
+        app.until_it("a quiet list", is(State::Quiet)).await;
+    }
+}
+
 async fn change_settings(app: &mut Driver) {
     start(app).await;
     app.write("A prompt that says how large everything is.");
-    // As if this app was installed, so that the page has everything.
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let place = Place::from_env().unwrap();
-    let versioned = Versioned::new(place.clone(), &place.folder.join("versions/0.1.0"));
-    let runtime_of_app = runtime.handle().clone();
-    app.window(|_, cx| {
-        cx.set_global(Here {
-            versioned,
-            runtime: runtime_of_app,
-        });
-    });
+    let _runtime = install(app);
     app.press("ctrl-,");
     app.wait(Duration::from_millis(500)).await;
     if cfg!(windows) {
@@ -1419,6 +1521,32 @@ async fn change_settings(app: &mut Driver) {
     app.until_pane("a new line", |pane, cx| draft(pane, cx).ends_with(".\n"))
         .await;
     app.picture("large");
+}
+
+/// The host changes. Another test looks at what the window does then.
+#[cfg(windows)]
+async fn update_from_settings(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    let _runtime = install(app);
+    app.press("ctrl-,");
+    app.until_there("update").await;
+    app.wait(Duration::from_millis(500)).await;
+    app.click("update");
+    app.until_it("a later release", |frame, cx| {
+        frame.hosts().read(cx).here().update.next().is_some()
+    })
+    .await;
+    app.picture("later");
+    app.click("update");
+    app.until_it("the new version", |frame, cx| {
+        let host = frame.hosts().read(cx).here();
+        let running = host.about.as_ref().and_then(|about| about.running.as_ref());
+        running.is_some_and(|it| it.name == "0.2.0") && !host.update.is_under_way()
+    })
+    .await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("changed");
 }
 
 async fn see_settings(app: &mut Driver) {
@@ -1522,7 +1650,14 @@ fn write_session(copilot: &Copilot, rig: &Rig) {
         folder.display()
     );
     std::fs::write(log.folder.join("workspace.yaml"), about).unwrap();
-    log.prompt("Ask somebody");
+    let image = log.image(&pictures::landscape(1, 900, 600));
+    let ask = json!({ "content": "Ask somebody", "attachments": [image] });
+    log.add("user.message", ask);
+    log.call("0", "view", json!({ "path": "shot.png" }));
+    let image = log.image(&pictures::window(1, 1_200, 800));
+    let seen = json!({ "content": "It's an image.", "binaryResultsForLlm": [image] });
+    let done = json!({ "toolCallId": "0", "success": true, "result": seen });
+    log.add("tool.execution_complete", done);
     log.call("1", "task", json!({ "prompt": "Look." }));
     let started = json!({ "toolCallId": "1", "agentDescription": "The one who looks" });
     log.add_for("a", "subagent.started", started);
@@ -1548,6 +1683,7 @@ async fn imported(app: &mut Driver) {
     })
     .await;
     app.until_turns(1).await;
+    app.until_images(2).await;
     app.picture("notes");
 
     // What a sub-agent did can be read, and that's all.

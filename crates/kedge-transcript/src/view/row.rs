@@ -122,6 +122,9 @@ const INDENT: f32 = 1.5;
 /// The space between a frame and what's in it.
 const INSIDE: f32 = 0.8;
 
+/// The space beside what the user has written, in the box around that.
+pub const BUBBLE: f32 = 0.9;
+
 /// Nothing that covers something else is narrower than this.
 const NARROW: f32 = 24.0;
 
@@ -188,6 +191,14 @@ impl RowView {
 
     pub(super) fn key(&self) -> Key {
         self.row.key
+    }
+
+    pub(super) fn row(&self) -> &Row {
+        &self.row
+    }
+
+    pub(super) fn width(&self) -> Pixels {
+        self.width
     }
 
     /// Does what a spot is for.
@@ -301,15 +312,8 @@ impl RowView {
         self.palette().gap(self.row.gap)
     }
 
-    /// How much of the row's width is for its content.
     fn inside(&self) -> Pixels {
-        let palette = self.palette();
-        let indent = palette.space(INDENT) * f32::from(self.row.level);
-        let frame = match self.row.frame {
-            Frame::None => px(0.0),
-            Frame::Question | Frame::Extension { .. } => palette.space(INSIDE) * 2.0 + px(2.0),
-        };
-        self.width - indent - frame
+        inside(&self.row, self.width, self.palette())
     }
 
     fn content(&self, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -317,12 +321,13 @@ impl RowView {
             Content::View(view) => grown(self.view(view, self.inside(), window, cx)),
             Content::Drawn(drawn) => grown(self.drawn(drawn)),
             Content::Older(older) => grown(self.older(older)),
-            Content::Prompt(prompt) => grown(self.prompt(prompt)),
+            Content::Prompt(prompt) => grown(self.prompt(prompt, self.images(window, cx))),
             Content::Block { block, is_thought } => {
                 grown(self.block(block, 0, *is_thought, self.space(), self.inside()))
             }
             Content::Line(line) => grown(self.line(line)),
             Content::Detail(detail) => grown(self.detail(detail)),
+            Content::Images(_) => grown(self.images(window, cx).unwrap_or_else(div)),
             Content::Question(question) => grown(self.question(question)),
             Content::Choice(choice) => grown(self.choice(choice)),
             Content::Note(note) => grown(self.note(note)),
@@ -386,7 +391,7 @@ impl RowView {
         canvas(insert, remember).absolute().inset_0()
     }
 
-    fn prompt(&self, prompt: &Prompt) -> Div {
+    fn prompt(&self, prompt: &Prompt, images: Option<Div>) -> Div {
         let palette = self.palette();
         let (small, radius) = (palette.space(0.6), palette.radius * 1.5);
         let now = Timestamp::now();
@@ -423,21 +428,30 @@ impl RowView {
             .w_full()
             .relative()
             .bg(palette.prompt)
-            .px(palette.space(0.9))
+            .px(palette.space(BUBBLE))
             .when(prompt.is_first, |row| row.pt(small).rounded_t(radius))
             .when(prompt.is_last, |row| row.pb(small).rounded_b(radius));
-        filled(row, line)
-            .when(!prompt.attachments.is_empty(), |row| {
-                let names = format!("Attached: {}", prompt.attachments.join(", "));
-                row.child(self.label(names, Class::Small).pt(palette.space(0.3)))
-            })
-            .children(prompt.fold.as_ref().map(|fold| {
-                let button = Button::new("fold").label(fold.clone()).small().ghost();
-                div()
-                    .flex()
-                    .pt(palette.space(0.3))
-                    .child(self.button(button, Spot::Toggle, true))
-            }))
+        // Without a text, there's no line for that either.
+        let has_line = has_head || images.is_none() || !prompt.text.is_empty();
+        let row = match has_line {
+            true => filled(row, line),
+            false => row.flex().flex_col(),
+        };
+        row.children(images.map(|images| {
+            let images = div().w_full().pt(palette.space(0.4)).child(images);
+            images.when(!prompt.is_last, |images| images.pb(palette.space(0.4)))
+        }))
+        .when(!prompt.attachments.is_empty(), |row| {
+            let names = format!("Attached: {}", prompt.attachments.join(", "));
+            row.child(self.label(names, Class::Small).pt(palette.space(0.3)))
+        })
+        .children(prompt.fold.as_ref().map(|fold| {
+            let button = Button::new("fold").label(fold.clone()).small().ghost();
+            div()
+                .flex()
+                .pt(palette.space(0.3))
+                .child(self.button(button, Spot::Toggle, true))
+        }))
     }
 
     /// `space` is the one above it.
@@ -1276,6 +1290,16 @@ impl Render for RowView {
             _ => row.child(frame.child(content)),
         }
     }
+}
+
+/// How much of a row's width is for its content.
+pub fn inside(row: &Row, width: Pixels, palette: &Palette) -> Pixels {
+    let indent = palette.space(INDENT) * f32::from(row.level);
+    let frame = match row.frame {
+        Frame::None => px(0.0),
+        Frame::Question | Frame::Extension { .. } => palette.space(INSIDE) * 2.0 + px(2.0),
+    };
+    width - indent - frame
 }
 
 /// Rows have whole pixels of the screen, and what's in them often hasn't. So a row can be a bit

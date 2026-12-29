@@ -1,86 +1,213 @@
-//! Looks for a later release of Kedge, and changes to it. `kedge` does all the work, as in a
-//! terminal, so this only starts it and reads what it says.
+//! The way to the latest release of Kedge, for this computer and for other devices.
 
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use kedge_link::versions::{LatestRelease, no_update};
+#[cfg(feature = "view")]
+use kedge_supervisor::update::{self as own, How};
+use kedge_transcript::safe;
 
-use kedge_link::place::Place;
-use kedge_supervisor::platform::hide_window;
-use serde::Deserialize;
+use crate::{host::Host, link::Link, words};
 
-/// The latest release.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Latest {
-    #[serde(rename = "latest")]
-    pub number: String,
-    /// What's new in it, in the words of whoever has made it.
-    pub about: Option<String>,
-    /// Whether it's later than the version on this computer.
-    pub is_new: bool,
+/// Who looks for the release and gets it.
+#[derive(Clone)]
+pub enum Updater {
+    /// `kedge` on this computer. It works without a host.
+    #[cfg(feature = "view")]
+    Here(own::Updater),
+    /// The host of the device with this name. It does the same over there.
+    There(Link, String),
 }
 
-/// `kedge` in the same version as this app.
-#[derive(Clone, Debug)]
-pub struct Updater {
-    pub kedge: PathBuf,
-    pub place: Place,
+/// How far a host is. The window only looks for a release if the user wants that, because it's on
+/// the internet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Step {
+    #[default]
+    Unknown,
+    Looking,
+    Known(LatestRelease),
+    /// It's on its way to the device.
+    Getting(LatestRelease),
+    /// It takes over as soon as the agents have come to rest.
+    Coming(LatestRelease),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub step: Step,
+    /// Why the last step didn't work, for the user.
+    pub problem: Option<String>,
 }
 
 impl Updater {
-    /// The error is for the user, as below.
-    pub async fn look(&self) -> Result<Latest, String> {
-        let answer = self.run(&["update", "--check", "--json"]).await?;
-        serde_json::from_slice(&answer).map_err(|error| error.to_string())
-    }
-
-    /// Gets the latest release and lets it take over. Returns when that's on its way.
-    pub async fn change(&self) -> Result<(), String> {
-        let done = self.run(&["update", "--no-wait", "--json"]).await;
-        done.map(drop)
-    }
-
-    async fn run(&self, arguments: &[&str]) -> Result<Vec<u8>, String> {
-        let mut command = std::process::Command::new(&self.kedge);
-        command.args(arguments).stdin(Stdio::null());
-        command.env("KEDGE_FOLDER", &self.place.folder);
-        command.env("KEDGE_PIPE", &self.place.pipe);
-        hide_window(&mut command);
-        let output = tokio::process::Command::from(command).output().await;
-        let output = output.map_err(|error| {
-            let program = Path::display(&self.kedge);
-            format!("{program} doesn't start: {error}.")
-        })?;
-        match output.status.success() {
-            true => Ok(output.stdout),
-            false => Err(problem_in(&String::from_utf8_lossy(&output.stderr))),
+    /// Looks for the latest release. If somebody knows it already, this gets it and lets it take
+    /// over. Returns how far that is then. The error is for the user.
+    ///
+    /// Here, it doesn't wait for the end, because this app changes as well.
+    pub async fn go_on(&self, latest: Option<LatestRelease>) -> Result<Step, String> {
+        match (self, latest) {
+            #[cfg(feature = "view")]
+            (Self::Here(kedge), None) => kedge.look().await.map(Step::Known),
+            #[cfg(feature = "view")]
+            (Self::Here(kedge), Some(latest)) => {
+                kedge.change(&How::default()).await?;
+                Ok(Step::Coming(latest))
+            }
+            (Self::There(link, name), None) => {
+                let latest = link.look_for_update().await;
+                let latest = latest.map_err(|failure| no_update(&failure, name))?;
+                Ok(Step::Known(LatestRelease {
+                    // Another device has written this.
+                    number: safe::line(&latest.number),
+                    about: latest.about.as_deref().map(safe::line),
+                    ..latest
+                }))
+            }
+            (Self::There(link, name), Some(latest)) => {
+                let updated = link.update_kedge().await;
+                let updated = updated.map_err(|failure| no_update(&failure, name))?;
+                Ok(Step::Known(LatestRelease {
+                    number: safe::line(&updated.version),
+                    is_new: false,
+                    ..latest
+                }))
+            }
         }
     }
 }
 
-/// The last thing that `kedge` says is why it has failed. Before that, it says what it does.
-fn problem_in(notes: &str) -> String {
-    let last = notes.lines().rfind(|line| !line.trim().is_empty());
-    let last = last.map(|line| line.strip_prefix("kedge: ").unwrap_or(line));
-    last.unwrap_or("Nobody knows why it has failed.").to_owned()
+impl Progress {
+    /// The release that the user can change to now.
+    pub fn next(&self) -> Option<&LatestRelease> {
+        match &self.step {
+            Step::Known(latest) if latest.is_new => Some(latest),
+            _ => None,
+        }
+    }
+
+    /// Whether the host is still busy with that.
+    pub fn is_under_way(&self) -> bool {
+        matches!(
+            self.step,
+            Step::Looking | Step::Getting(_) | Step::Coming(_)
+        )
+    }
+
+    /// What the button for the next step says. `None` if there's nothing left to do.
+    pub fn label(&self) -> Option<String> {
+        Some(match &self.step {
+            Step::Unknown => "Look for a new version".into(),
+            Step::Looking => "Looking…".into(),
+            Step::Known(latest) if latest.is_new => format!("Change to {}", latest.number),
+            Step::Known(_) => "Look again".into(),
+            Step::Getting(_) => "One moment…".into(),
+            Step::Coming(_) => return None,
+        })
+    }
+
+    /// What there's to say about the release.
+    pub fn text(&self, host: &Host) -> Option<String> {
+        let about = host.about.as_ref();
+        let change = about.and_then(|about| about.change.as_ref());
+        let waits = |number: &String| {
+            change.is_some_and(|change| change.to == *number && change.waiting.is_some())
+        };
+        let whose = match host.device {
+            Some(_) => "its",
+            None => "your",
+        };
+        Some(match &self.step {
+            Step::Unknown | Step::Looking => return None,
+            Step::Known(latest) if !latest.is_new => {
+                format!("Version {} is the latest one.", latest.number)
+            }
+            Step::Known(latest) => {
+                let about = latest.about.as_deref().map(words::sentence);
+                let about = about.map(|about| format!(" {about}"));
+                let about = about.unwrap_or_default();
+                format!("Version {} is there.{about}", latest.number)
+            }
+            Step::Getting(latest) if !waits(&latest.number) => {
+                format!("Getting version {}.", latest.number)
+            }
+            Step::Getting(latest) | Step::Coming(latest) => format!(
+                "Version {} comes as soon as {whose} agents have finished what they're doing.",
+                latest.number
+            ),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::{
+        host::Device,
+        key::HostId,
+        link::{Link, Update},
+    };
 
     #[test]
-    fn the_answer_of_kedge_is_understood() {
-        let answer = r#"{ "current": "0.1.0", "latest": "0.2.0", "about": null, "isNew": true }"#;
-        let latest = Latest {
+    fn a_device_says_how_far_it_is() {
+        let device = Device::unknown();
+        let mut host = Host::there(HostId::nobody(), Link::to_nowhere(), device);
+        let mut tell = |step: Step, change: Value| {
+            let about = json!({
+                "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+                "signIn": { "state": "unknown" }, "trustedFolders": [], "change": change,
+            });
+            host.take(Update::About(serde_json::from_value(about).unwrap()));
+            host.update.step = step;
+            host.update.text(&host).unwrap_or_default()
+        };
+        let latest = |is_new| LatestRelease {
+            current: Some("0.1.0".into()),
+            number: "0.2.0".into(),
+            about: Some("A clock".into()),
+            is_new,
+        };
+        assert_eq!(tell(Step::Looking, Value::Null), "");
+        let old = tell(Step::Known(latest(false)), Value::Null);
+        assert_eq!(old, "Version 0.2.0 is the latest one.");
+        let new = tell(Step::Known(latest(true)), Value::Null);
+        assert_eq!(new, "Version 0.2.0 is there. A clock.");
+        let getting = Step::Getting(latest(true));
+        assert_eq!(tell(getting.clone(), Value::Null), "Getting version 0.2.0.");
+        let mut change = json!({ "id": "018f0000-0000-7000-8000-000000000001", "to": "0.2.0" });
+        assert_eq!(
+            tell(getting.clone(), change.clone()),
+            "Getting version 0.2.0."
+        );
+        change["waiting"] = json!({ "commands": [] });
+        let waits = "Version 0.2.0 comes as soon as its agents have finished what they're doing.";
+        assert_eq!(tell(getting.clone(), change.clone()), waits);
+        // Somebody there wants another one before that.
+        change["to"] = json!("own");
+        assert_eq!(tell(getting, change), "Getting version 0.2.0.");
+    }
+
+    #[test]
+    fn a_version_that_doesnt_come_after_all_isnt_waited_for() {
+        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        let about = |change: Value| {
+            let about = json!({
+                "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+                "signIn": { "state": "unknown" }, "trustedFolders": [], "change": change,
+            });
+            Update::About(serde_json::from_value(about).unwrap())
+        };
+        let latest = LatestRelease {
+            current: None,
             number: "0.2.0".into(),
             about: None,
             is_new: true,
         };
-        assert_eq!(serde_json::from_str::<Latest>(answer).unwrap(), latest);
-        let notes = "Downloading Kedge 0.2.0 (50 MB).\nkedge: The disk is full.\n";
-        assert_eq!(problem_in(notes), "The disk is full.");
+        host.update.step = Step::Coming(latest);
+        let change = json!({ "id": "018f0000-0000-7000-8000-000000000001", "to": "0.2.0" });
+        host.take(about(change));
+        assert!(host.update.is_under_way());
+        host.take(about(Value::Null));
+        assert_eq!(host.update, Progress::default());
     }
 }

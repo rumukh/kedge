@@ -46,7 +46,7 @@ use kedge_link::{
     files::STYLE,
     pipe::{self, LONGEST_REQUEST, Lines, Moment, Stream, Traffic},
     remote::key::DeviceId,
-    versions::{self, ChangeVersion, DecideChange, WindowWorks},
+    versions::{self, ChangeVersion, DecideChange, UpdateKedge, WindowWorks},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -79,6 +79,7 @@ use crate::{
     rpc::{self, Fault, Frame, Incoming, RequestId},
     session::{Answer, Job, Part, Subscriber},
     take_back::take_back,
+    updates,
 };
 
 /// What a device can ask that may only watch.
@@ -880,6 +881,8 @@ impl Client {
             }
             versions::CHANGE_VERSION => {
                 let params: ChangeVersion = rpc::params(params)?;
+                // A program on this computer can only say that it has fewer rights than it has.
+                let by = by.or(params.by.map(GrantId));
                 answer_later(&self.host, reply, move || {
                     host.devices.check(by)?;
                     host.handover.want(&host, &params, by)
@@ -891,6 +894,22 @@ impl Client {
                     host.devices.check(by)?;
                     host.handover.decide(&host, params.id, params.decision)
                 });
+            }
+            versions::LOOK_FOR_UPDATE => {
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(updates::look(&host, by).await);
+                    });
+                }
+            }
+            versions::UPDATE => {
+                let params: UpdateKedge = rpc::params(params)?;
+                let device = self.who.device_that_acts();
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(updates::update(&host, &params, device).await);
+                    });
+                }
             }
             versions::WINDOW_WORKS => {
                 let params: WindowWorks = rpc::params(params)?;

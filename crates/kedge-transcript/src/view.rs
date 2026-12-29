@@ -46,9 +46,11 @@ use crate::{
     want::Want,
 };
 
+mod album;
 mod bar;
 mod board;
 pub mod icon;
+mod images;
 mod keys;
 mod layout;
 mod list;
@@ -60,6 +62,7 @@ mod row;
 #[cfg(test)]
 mod tests;
 
+use album::Album;
 use bar::Bar;
 use board::Pointed;
 use layout::{estimate, widest};
@@ -147,6 +150,7 @@ pub struct Transcript {
     shared: Rc<Shared>,
     /// The rows on the screen.
     views: HashMap<Key, Entity<RowView>>,
+    images: images::Queue,
     selection: Option<Selection>,
     /// The same for the rows as they are now.
     selected: Option<Selected>,
@@ -195,6 +199,7 @@ pub struct Transcript {
     is_down: bool,
     auto_scroll: Option<Task<()>>,
     _theme: Subscription,
+    _release: Subscription,
     /// They're there as soon as there's a window.
     window: Option<[Subscription; 2]>,
 }
@@ -243,6 +248,7 @@ impl Transcript {
         let margin = f32::from(shared.palette.space(1.5));
         // Usually, there's enough space for that.
         let width = widest(&shared.palette);
+        let id = cx.entity_id();
         let all = Change {
             old: 0..0,
             new: document.rows().len(),
@@ -254,6 +260,7 @@ impl Transcript {
             scroll: Scroll::new((0.0, margin), width.into()),
             shared,
             views: HashMap::new(),
+            images: images::Queue::default(),
             selection: None,
             selected: None,
             press: None,
@@ -284,6 +291,7 @@ impl Transcript {
             is_down: false,
             auto_scroll: None,
             _theme: cx.observe_global::<Theme>(Self::theme_changed),
+            _release: cx.on_release(move |_, cx| cx.default_global::<Album>().forget(id)),
             window: None,
         };
         transcript.apply(&[all], cx);
@@ -579,6 +587,7 @@ impl Transcript {
                 self.document.older(Older::Failed(problem))
             }
             Want::Read(read) => return self.loaded(read, Err(problem), cx),
+            Want::Image(order) => return self.image_loaded(order, Err(problem), cx),
             Want::Draw(order) => return self.made(order, Err(problem), cx),
             want => match want.wish() {
                 Some((id, wish)) => self.document.sent(id, wish, Some(problem)),

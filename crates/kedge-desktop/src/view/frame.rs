@@ -9,6 +9,7 @@ use gpui_kit::{
     component::{WindowExt as _, button::ButtonVariant, notification::Notification},
 };
 use kedge_link::client::Failure;
+use kedge_transcript::safe;
 
 use super::{
     commands,
@@ -16,6 +17,7 @@ use super::{
     files::{is_choosing, show_in_folder},
     hosts::{Changed, Hosts, Show},
     icon::Icon,
+    latest::Updated,
     list::{List, Unsent, Wanted},
     look::apply,
     next::Here,
@@ -41,6 +43,7 @@ mod extensions;
 mod look;
 mod palette;
 mod picker;
+mod seen;
 mod session;
 mod themes;
 
@@ -83,6 +86,7 @@ pub struct Frame {
     /// The user wants to see this one as new again, so it stays like that until another one is on
     /// the screen.
     stays_new: Option<SessionKey>,
+    presence: seen::Presence,
     /// When the host was asked for new sessions of other programs.
     looked: Instant,
     painter: Option<Painter>,
@@ -123,6 +127,9 @@ impl Frame {
                 window.close_all_dialogs(cx);
                 this.open(key.clone(), window, cx);
             }),
+            cx.subscribe_in(&hosts, window, |this, _, updated, window, cx| {
+                this.tell_updated(updated, window, cx);
+            }),
             cx.subscribe_in(&list, window, |this, _, wanted, window, cx| {
                 this.carry_out(wanted, window, cx);
             }),
@@ -143,7 +150,10 @@ impl Frame {
                 let settings = cx.global::<Settings>().clone();
                 apply(&settings, window.appearance(), cx);
             }),
-            cx.observe_keystrokes(|this, _, _, _| this.paint_soon()),
+            cx.observe_keystrokes(|this, _, window, cx| {
+                this.paint_soon();
+                this.touched(window, cx);
+            }),
             // What had it isn't there any more.
             cx.on_focus_lost(window, |this, window, cx| this.find_focus(window, cx)),
             // The kit draws its short notices outside of this. They go away by themselves, so the
@@ -166,6 +176,7 @@ impl Frame {
             is_taken: false,
             extending,
             stays_new: None,
+            presence: seen::Presence::default(),
             looked: Instant::now(),
             painter: Painter::of(window),
             alerts: Vec::new(),
@@ -311,29 +322,18 @@ impl Frame {
         }
     }
 
-    /// Whoever has no session yet needs one first.
+    /// Whoever has no session yet needs one first. Its page comes by itself, so it doesn't take the
+    /// keys away from somebody who's already somewhere else, such as in a dialog.
     fn start_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sessions = &self.hosts.read(cx).here().sessions;
-        if self.is_empty && sessions.is_complete && sessions.iter().next().is_none() {
-            self.start(&HostId::here(), None, window, cx);
-        }
-    }
-
-    /// The user looks at the session on the screen. As long as the agent works, there's more to
-    /// come.
-    fn mark_seen(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(key) = self.pane().map(|pane| pane.read(cx).key.clone()) else {
-            return;
-        };
-        let hosts = self.hosts.read(cx);
-        let entry = hosts.entry(&key);
-        if entry.is_none_or(|entry| entry.is_read || entry.is_busy())
-            || self.stays_new.as_ref() == Some(&key)
-            || !window.is_window_active()
-        {
+        if !self.is_empty || !sessions.is_complete || sessions.iter().next().is_some() {
             return;
         }
-        self.hosts.update(cx, |hosts, cx| hosts.mark_read(&key, cx));
+        let is_elsewhere = window.focused(cx).is_some_and(|it| it != self.focus);
+        self.start_quietly(&HostId::here(), None, window, cx);
+        if !is_elsewhere {
+            self.focus_pane(window, cx);
+        }
     }
 
     /// The user may have worked in another program in the meantime.
@@ -466,11 +466,24 @@ impl Frame {
             }
         };
         self.show(pane, window, cx);
+        self.focus_pane(window, cx);
     }
 
     /// Shows the page for a new session. An older one that nobody has written anything in goes
     /// away.
     pub fn start(
+        &mut self,
+        host: &HostId,
+        folder: Option<Folder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_quietly(host, folder, window, cx);
+        self.focus_pane(window, cx);
+    }
+
+    /// The same, but the keys go on to where they went before.
+    fn start_quietly(
         &mut self,
         host: &HostId,
         folder: Option<Folder>,
@@ -618,7 +631,6 @@ impl Frame {
         self.with_pane(cx, Pane::try_again);
         self.tell_unsent(cx);
         self.tell_session(window, cx);
-        self.focus_pane(window, cx);
         self.close_old(cx);
         self.mark_seen(window, cx);
         self.save_soon(cx);
@@ -891,6 +903,29 @@ impl Frame {
             };
             window.push_notification(notification, cx);
         }
+    }
+
+    /// The same for another device that the user has updated from here.
+    fn tell_updated(&self, updated: &Updated, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.hosts.read(cx).get(&updated.host);
+        let Some(name) = host.place() else { return };
+        let notification = match &updated.problem {
+            Some(problem) => Notification::error(problem.clone())
+                .title(format!("Kedge on {name} hasn't changed"))
+                .autohide(false),
+            None => {
+                let running = host.about.as_ref().and_then(|about| about.running.as_ref());
+                let about = running.map(|running| match &running.about {
+                    Some(about) => safe::line(about),
+                    None => format!("It's the version {} now.", safe::line(&running.name)),
+                });
+                Notification::new()
+                    .icon(Icon::Anchor.in_button())
+                    .title(format!("Kedge on {name} has changed"))
+                    .message(about.unwrap_or_default())
+            }
+        };
+        window.push_notification(notification, cx);
     }
 
     /// Until this is over, the window doesn't close.

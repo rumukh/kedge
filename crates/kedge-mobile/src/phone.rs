@@ -809,8 +809,8 @@ impl Core {
                     }
                 });
             }
-            // Extensions and links have nothing to do with the host here.
-            Want::Draw(_) | Want::Open(_) => {}
+            // Nothing on this phone asks for these yet.
+            Want::Draw(_) | Want::Image(_) | Want::Open(_) => {}
             want => {
                 let action = want.action();
                 let refusal = host.refusal(Instant::now());

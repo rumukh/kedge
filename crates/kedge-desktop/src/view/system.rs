@@ -276,18 +276,16 @@ pub fn is_in_front(window: isize) -> bool {
     front as isize == window
 }
 
-/// How long the user has neither pressed a key nor moved the mouse, in no program.
-pub fn quiet_for() -> Duration {
+/// How long the user has neither pressed a key nor moved the mouse, in no program. `None` if nobody
+/// knows.
+pub fn quiet_for() -> Option<Duration> {
     let mut last = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
     let is_known = unsafe { GetLastInputInfo(&mut last) } != 0;
-    let time = match is_known {
-        true => unsafe { GetTickCount() }.wrapping_sub(last.dwTime),
-        false => u32::MAX,
-    };
-    Duration::from_millis(time.into())
+    let time = unsafe { GetTickCount() }.wrapping_sub(last.dwTime);
+    is_known.then(|| Duration::from_millis(time.into()))
 }
 
 /// Lets a window of another process take the place in front, if it's ours.

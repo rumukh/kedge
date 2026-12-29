@@ -4,7 +4,7 @@
 //! Two devices get to know each other with a code. One shows it, and the user enters it on the
 //! other one. Nothing listens to the network before the user wants to let somebody in.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, Focusable as _, FontWeight,
@@ -24,12 +24,14 @@ use kedge_link::{
     devices::{DEVICES, PairedDevice, PairingCode, Rights, TakenBack},
     remote::key::DeviceId,
 };
+use kedge_transcript::safe;
 
 use super::{
     commands,
     files::open_address,
     hosts::{Changed, Hosts, Show},
     icon::Icon,
+    latest,
     look::Look as _,
 };
 use crate::{
@@ -119,6 +121,7 @@ struct Renaming {
 
 impl DevicesPage {
     pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
+        hosts.update(cx, |hosts, _| hosts.forget_latest());
         let page = cx.new(|cx| Self::new(hosts.clone(), window, cx));
         let address = page.read(cx).address.focus_handle(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -142,6 +145,7 @@ impl DevicesPage {
                 match changed.news {
                     News::Guests => this.look_at_code(cx),
                     News::Device | News::Connection => this.follow(cx),
+                    News::About => {}
                     _ => return,
                 }
                 cx.notify();
@@ -715,6 +719,7 @@ impl DevicesPage {
                         this.pair_again(&id, window, cx);
                     }))
             });
+            let (update, latest) = self.latest(&id, index, cx);
             let forget = Button::new(("forget", index))
                 .ghost()
                 .xsmall()
@@ -722,10 +727,34 @@ impl DevicesPage {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.ask_to_forget(&id, window, cx);
                 }));
-            let buttons = again.into_iter().chain([forget]).collect();
-            self.row(which, &name, state, buttons, cx)
+            let buttons = again.into_iter().chain(update).chain([forget]).collect();
+            let row = self.row(which, &name, state, buttons, cx);
+            div().w_full().flex().flex_col().child(row).children(latest)
         });
         rows.collect()
+    }
+
+    /// The way to the latest release of Kedge for this device, and what there's to say about it.
+    fn latest(&self, id: &HostId, index: usize, cx: &App) -> (Option<Button>, Option<Div>) {
+        let host = self.hosts.read(cx).get(id);
+        if !host.can_change() || host.is_locked_out() {
+            return (None, None);
+        }
+        let has_button = host.is_there(Instant::now()) || host.update.is_under_way();
+        let button = has_button.then(|| latest::button(&self.hosts, id, ("update", index), cx));
+        let text = host.update.text(host);
+        let problem = host.update.problem.clone();
+        let problem = problem.map(|problem| Err(problem.into()));
+        let lines = (text.is_some() || problem.is_some()).then(|| {
+            div()
+                .w_full()
+                // Below the name.
+                .pl(cx.space(1.7))
+                .pb(cx.space(0.4))
+                .children(text.map(|text| Self::about(text, cx)))
+                .children(Self::result(problem.as_ref(), cx))
+        });
+        (button.flatten().map(|button| button.xsmall()), lines)
     }
 
     /// Those that get in on this host.
@@ -972,7 +1001,12 @@ fn describe(host: &Host, now: &Zoned) -> Option<String> {
     };
     let address = device.address.as_ref();
     let address = address.map_or(String::new(), |address| format!(" · {address}"));
-    Some(format!("{state}{rights}{address}"))
+    let version = host.about.as_ref().map_or(String::new(), |about| {
+        let running = about.running.as_ref();
+        let version = running.map_or(&about.identity.version, |running| &running.name);
+        format!(" · Kedge {}", safe::line(version))
+    });
+    Some(format!("{state}{rights}{address}{version}"))
 }
 
 fn describe_guest(device: &PairedDevice, now: &Zoned) -> String {
@@ -1027,6 +1061,7 @@ impl Render for DevicesPage {
 #[cfg(test)]
 mod tests {
     use kedge_link::client::NOT_WELCOME;
+    use serde_json::json;
 
     use super::*;
     use crate::{
@@ -1060,6 +1095,16 @@ mod tests {
             restarted: false,
         }));
         assert_eq!(now(&host), "is there, you can only watch · 192.168.1.20");
+        let about = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "0.2.0", "process": 1,
+            "signIn": { "state": "unknown" }, "trustedFolders": [],
+            "running": { "name": "0.2.0-ci.7", "isRelease": true },
+        });
+        host.take(Update::About(serde_json::from_value(about).unwrap()));
+        assert_eq!(
+            now(&host),
+            "is there, you can only watch · 192.168.1.20 · Kedge 0.2.0-ci.7"
+        );
     }
 
     #[test]

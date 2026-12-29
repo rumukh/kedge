@@ -54,12 +54,16 @@ impl Read {
 
     /// The parameters of AHP's `resourceRead`. `channel` is the one of the chat.
     pub fn params(&self, channel: Uri) -> ResourceReadParams {
+        self.params_for(channel, ContentEncoding::Utf8)
+    }
+
+    pub(crate) fn params_for(&self, channel: Uri, encoding: ContentEncoding) -> ResourceReadParams {
         let number = |number: Option<u64>| number.and_then(|number| i64::try_from(number).ok());
         ResourceReadParams {
             channel,
             meta: None,
             uri: self.uri.clone(),
-            encoding: Some(ContentEncoding::Utf8),
+            encoding: Some(encoding),
             position: number(self.position),
             length: number(self.length),
         }

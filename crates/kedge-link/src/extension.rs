@@ -19,6 +19,7 @@
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
+//! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, and which privileges an extension wants |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
@@ -573,6 +574,15 @@ pub enum ImportClient {
 pub struct MessageExtra {
     /// The name of the agent, the automation or the extension.
     pub sender: String,
+}
+
+/// Under [`META`] in an attachment that's an image: its size in pixels, if the host knows it. Then a
+/// client can keep a place for it before it's loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageExtra {
+    pub width: u32,
+    pub height: u32,
 }
 
 /// What a model sees of a session, in tokens.

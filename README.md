@@ -32,7 +32,7 @@ tar -xzf kedge-linux-x86_64.tar.gz
 ./kedge-linux-x86_64/kedge install
 ```
 
-- **A later release** comes with `kedge update`, or with a button in the settings of the window. Your agents go on in it. Kedge only looks for one when you ask it to.
+- **A later release** comes with `kedge update`, or with a button in the settings of the window. Your agents go on in it. Kedge only looks for one when you ask it to. For another device, it's `kedge --on NAME update`, or the button next to it under "Other devices".
 - **Back** to the last version, it's `kedge versions back` in any terminal, even if the window doesn't open any more.
 - **To remove Kedge,** use the list of apps in the settings of Windows, or `kedge uninstall`. Your sessions and settings stay, unless you want them to go.
 - **To see that a file really comes from here,** run `gh attestation verify FILE --repo rumukh/kedge`. Each release also has the SHA-256 of all its files.

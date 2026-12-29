@@ -800,7 +800,7 @@ fn no_device() -> Fault {
     Fault::new(NOT_FOUND, "There's no such device any more.")
 }
 
-fn not_any_more() -> Fault {
+pub fn not_any_more() -> Fault {
     Fault::new(PERMISSION_DENIED, "This device may not do that any more.")
 }
 

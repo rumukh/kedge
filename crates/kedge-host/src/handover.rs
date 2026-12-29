@@ -490,6 +490,43 @@ impl Handover {
         called_off.last()
     }
 
+    /// Whether somebody has asked for this change, maybe before this host was there.
+    pub fn knows(&self, host: &Host, id: Uuid) -> bool {
+        let wishes = host.remembered.get().wishes;
+        wishes.iter().any(|wish| wish.request.id == id)
+    }
+
+    /// Waits until this change is over. Returns the name of the version that works then, or why it
+    /// isn't the new one, for the user.
+    pub async fn end_of(&self, host: &Host, id: Uuid) -> Result<String, String> {
+        let end = loop {
+            match self.end_so_far(host, id) {
+                Some(end) => break end,
+                None => self.wait_for_news(ROUND * 5).await,
+            }
+        };
+        end.map_err(|problem| format!("It's still the version {}. {problem}", self.own.name))
+    }
+
+    fn end_so_far(&self, host: &Host, id: Uuid) -> Option<Result<String, String>> {
+        if let Some(ended) = self.lock().ended.get(&id).cloned() {
+            return Some(match ended.problem {
+                Some(problem) => Err(problem),
+                None => Ok(ended.to.name),
+            });
+        }
+        let mut wishes = host.remembered.get().wishes.into_iter();
+        let wish = wishes.find(|wish| wish.request.id == id);
+        let works = |wish: &Wish| {
+            wish.request.to == self.own || matches!(wish.end, Some(WishEnd::Fulfilled))
+        };
+        match wish {
+            Some(wish) if works(&wish) => Some(Ok(wish.request.to.name)),
+            Some(wish) if self.is_open(&wish) => None,
+            _ => Some(Err("Nobody knows any more why.".into())),
+        }
+    }
+
     /// The user wants this host to end, and no other one to start.
     pub fn leave(&self) {
         if let Some(link) = &self.link {
@@ -571,6 +608,7 @@ impl Handover {
         host.about
             .change(&host.hub, |state| state.last_change = last);
         self.show(host, None);
+        self.news.notify_waiters();
     }
 
     /// From now on, agents start nothing new. Or they go on, except for the one that wants the new

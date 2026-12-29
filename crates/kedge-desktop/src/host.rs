@@ -33,6 +33,7 @@ use crate::{
     key::{HostId, SessionKey},
     link::{Connection, Link, Update},
     sessions::{Moment, Sessions},
+    update::{Progress, Step},
 };
 
 /// A host that was restarted is back within this time, and so is a connection that breaks. Nobody
@@ -97,6 +98,8 @@ pub struct Host {
     trusted: Vec<String>,
     /// Since when it has been waiting for its agents, to change to another version of Kedge.
     pub waiting: Option<Instant>,
+    /// How far it is on the way to the latest release.
+    pub update: Progress,
     pub models: Vec<SessionModelInfo>,
     /// The devices that get in there, as long as somebody wants to know that.
     pub guests: Option<DevicesState>,
@@ -150,6 +153,7 @@ impl Host {
             about: None,
             trusted: Vec::new(),
             waiting: None,
+            update: Progress::default(),
             models: Vec::new(),
             guests: None,
             seen: HashSet::new(),
@@ -301,6 +305,10 @@ impl Host {
                     None => is_waiting.then(Instant::now),
                     since => since.filter(|_| is_waiting),
                 };
+                // It's over, however it has ended.
+                if change.is_none() && matches!(self.update.step, Step::Coming(_)) {
+                    self.update = Progress::default();
+                }
                 self.about = Some(*about);
                 vec![News::About]
             }

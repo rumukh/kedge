@@ -30,7 +30,6 @@ pub mod settings;
 pub mod single;
 pub mod store;
 pub mod theme;
-#[cfg(feature = "view")]
 pub mod update;
 #[cfg(feature = "view")]
 pub mod view;
