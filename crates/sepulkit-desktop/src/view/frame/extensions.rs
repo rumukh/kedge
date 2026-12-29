@@ -349,13 +349,12 @@ impl Frame {
             folder.here(&pane.key.host).map(Path::to_owned)
         });
         let window = window.window_handle();
-        let missing = move |path: &Path, cx: &mut App| {
-            let problem = format!("{} isn't there.", path.display());
+        let explain = move |problem: String, cx: &mut App| {
             let _ = window.update(cx, |_, window, cx| {
                 window.push_notification(Notification::error(problem), cx);
             });
         };
-        files::open(target, folder.as_deref(), missing, cx);
+        files::open(target, folder.as_deref(), explain, cx);
     }
 
     /// The panels are about the session on the screen. They come from the extensions of its host.

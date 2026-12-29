@@ -37,6 +37,7 @@ sepulkit-link = { path = "crates/sepulkit-link" }
 sepulkit-models = { path = "crates/sepulkit-models" }
 sepulkit-package = { path = "crates/sepulkit-package" }
 sepulkit-panels = { path = "crates/sepulkit-panels" }
+sepulkit-paths = { path = "crates/sepulkit-paths" }
 sepulkit-store = { path = "crates/sepulkit-store" }
 sepulkit-supervisor = { path = "crates/sepulkit-supervisor" }
 sepulkit-text = { path = "crates/sepulkit-text" }

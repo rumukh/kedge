@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkState;
 
 /// What was read this long ago is still good. Agents create files all the time.
 const FRESH: Duration = Duration::from_secs(4);
@@ -108,10 +108,7 @@ impl Finder {
 /// Reads all files. `None` if `goes_on` said that nobody needs them any more.
 fn read(folder: &Path, mut goes_on: impl FnMut(&Vec<Found>) -> bool) -> Option<Vec<Found>> {
     let (sender, found) = mpsc::sync_channel::<Found>(1_024);
-    let walk = WalkBuilder::new(folder)
-        // Such as `.github`. But nobody writes about what's in `.git`.
-        .hidden(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+    let walk = sepulkit_paths::walk(folder)
         .threads(thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 4)))
         .build_parallel();
     let root = folder.to_owned();

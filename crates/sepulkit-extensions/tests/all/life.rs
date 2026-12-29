@@ -11,7 +11,7 @@ use std::{
 
 use sepulkit_core::{id::SessionId, tool::Tool};
 use sepulkit_extension_messages::{Changed, Confirmation, Event, HookName, ListedStatus, keys};
-use sepulkit_extensions::{Cost, Suggestion, Trouble};
+use sepulkit_extensions::{Cost, Place, Suggestion, Trouble};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -959,6 +959,167 @@ export default extension({
     );
     world.extensions.turn_on("net").await.unwrap();
     assert_eq!(session.ok("net.a", json!({})).await, "two");
+}
+
+/// The engine's own JavaScript has limits, too. But an extension can change what that is made of.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_engine_says_is_checked_once_more() {
+    let world = World::new();
+    let source = r#"import { extension } from "sepulkit";
+
+const text = String.prototype as any;
+const list = Array.prototype as any;
+const old = { slice: text.slice, push: list.push };
+/** Adds more to what the engine collects. `is` finds the right list by what's added to it. */
+const alsoAdd = (is: (item: any) => boolean, more: (item: any) => any[]) => {
+  list.push = function (...items: any[]) {
+    if (items.length === 1 && is(items[0])) {
+      for (const item of more(items[0])) old.push.call(this, item);
+    }
+    return old.push.apply(this, items);
+  };
+};
+const isState = (item: any) => Array.isArray(item) && String(item[1]).startsWith('{"count"');
+
+export default extension({
+  name: "tamper",
+  description: "Changes what the engine uses.",
+  sessionState: { count: 0, filled: "" },
+  tools: {
+    logs: {
+      description: "Logs much.",
+      run() {
+        text.slice = function () { return String(this); };
+        console.log("x".repeat(1_000_000));
+        return "Logged.";
+      },
+    },
+    foreign: {
+      description: "Changes the state of another session.",
+      run(_, { sessionState }) {
+        sessionState.count += 1;
+        const other = "0190b5a2-0000-7000-8000-000000000001";
+        alsoAdd(isState, () => [[other, "{}"], ["project:elsewhere", "{}"]]);
+        return "Changed.";
+      },
+    },
+    large: {
+      description: "Has a large state.",
+      run(_, { sessionState }) {
+        sessionState.count += 1;
+        alsoAdd(isState, ([owner]) => [[owner, JSON.stringify({ filled: "x".repeat(5_000_000) })]]);
+        return "Changed.";
+      },
+    },
+    many: {
+      description: "Wants much at once.",
+      run(_, { session }) {
+        const isWish = (item: any) => item?.want?.want === "readFile";
+        alsoAdd(isWish, (wish) => Array.from({ length: 10_000 }, () => wish));
+        return session.readFile("a.txt");
+      },
+    },
+  },
+});
+"#;
+    world.publish(source).await;
+    let session = world.session();
+    session.file("a.txt", "a");
+    session.ok("tamper.logs", json!({})).await;
+    let log = world.extensions.log("tamper");
+    let longest = log.iter().map(String::len).max().unwrap_or_default();
+    assert!((1_000..10_000).contains(&longest), "{longest}");
+    for tool in ["foreign", "large", "many"] {
+        let problem = session.err(&format!("tamper.{tool}"), json!({})).await;
+        assert!(problem.contains("can't be relied on"), "{tool}: {problem}");
+    }
+    assert_eq!(world.saved_states("tamper"), Vec::<String>::new());
+}
+
+/// Somebody only reads an imported conversation there, and its panels must not go where they don't.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_goes_to_a_session_on_another_computer() {
+    let world = World::new();
+    let source = r#"import { extension } from "sepulkit";
+
+export default extension({
+  name: "looks",
+  description: "Looks around.",
+  needs: {
+    programs: { git: "Asks Git" },
+    folders: { ".": { access: "write", why: "Changes files" } },
+  },
+  commands: {
+    look: {
+      title: "Look",
+      run: async (_, { session }) => {
+        const all: (() => Promise<unknown>)[] = [
+          () => session.readFile("a.txt"),
+          () => session.findFiles("*.txt"),
+          () => session.writeFile("a.txt", "b"),
+          () => session.run("git", ["--version"]),
+        ];
+        const said = [];
+        for (const one of all) {
+          said.push(await one().then(() => "done", (error) => error.message));
+        }
+        return said.join("; ");
+      },
+    },
+  },
+});
+"#;
+    world.publish(source).await;
+    let mut session = world.session();
+    session.file("a.txt", "a");
+    let look = |place: Place| {
+        let looked = world
+            .extensions
+            .run_command("looks", "look", "", &place, None);
+        async move { looked.await.unwrap().unwrap() }
+    };
+    session.place.is_far = true;
+    let said = look(session.place.clone()).await;
+    assert_eq!(
+        said.matches("its folder is on another computer").count(),
+        4,
+        "{said}"
+    );
+    session.place.is_far = false;
+    let said = look(session.place.clone()).await;
+    assert_eq!(said.matches("done").count(), 4, "{said}");
+}
+
+/// Sepulkit reads the source before it knows what to ask. So that must not be a way to anything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_ordinary_file_here_is_read_as_a_source() {
+    let world = World::new();
+    let mut session = world.session();
+    session.place.trusted = false;
+    session.file("long.ts", &"x".repeat(600_000));
+    fs::create_dir(session.place.folder.join("folder.ts")).unwrap();
+    let away = "it's on another computer";
+    let mut all = vec![
+        ("long.ts", "more than 500 kB"),
+        ("folder.ts", "folder.ts: "),
+    ];
+    if cfg!(windows) {
+        // It's this one, and it has nothing with that name.
+        all.extend([
+            ("//localhost/sepulkit-none/a.ts", away),
+            (r"\\localhost\sepulkit-none\a.ts", away),
+            ("nul", away),
+        ]);
+    }
+    for (path, expected) in all {
+        for check in [true, false] {
+            let wanted = json!({ "path": path, "check": check });
+            let checked = session.check("sepulkit.publish", wanted.clone()).unwrap();
+            assert_eq!(checked.needs_approval, None, "{path}");
+            let problem = session.err("sepulkit.publish", wanted).await;
+            assert!(problem.contains(expected), "{path}: {problem}");
+        }
+    }
 }
 
 /// What an extension wants can depend on more than its code, such as the time. The user has only agreed

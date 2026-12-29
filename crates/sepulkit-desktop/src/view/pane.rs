@@ -5,7 +5,6 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -825,8 +824,7 @@ impl Pane {
                     return cx.notify();
                 }
                 let this = cx.weak_entity();
-                let missing = move |path: &Path, cx: &mut App| {
-                    let problem = format!("{} isn't there.", path.display());
+                let explain = move |problem: String, cx: &mut App| {
                     let _ = this.update(cx, |this, cx| {
                         this.problem = Some(problem.into());
                         cx.notify();
@@ -834,7 +832,7 @@ impl Pane {
                 };
                 let folder = self.folder(cx);
                 let folder = folder.as_ref().and_then(|it| it.here(&self.key.host));
-                super::files::open(target, folder, missing, cx);
+                super::files::open(target, folder, explain, cx);
             }
             want => {
                 let action = want.action();

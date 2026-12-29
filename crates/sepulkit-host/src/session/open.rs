@@ -5,7 +5,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
@@ -125,6 +125,9 @@ pub struct Open {
     /// The folder without links, for asking whether it's trusted.
     folder: PathBuf,
     is_folder_missing: bool,
+    /// An import can name any folder, also one on another computer. Windows would sign in there as soon
+    /// as anyone looks, so nobody does before somebody wants to work there.
+    is_far: bool,
     /// Somebody should look at the instructions and skills again when there's time.
     pub has_old_instructions: bool,
     /// The model with which the newest turn has started.
@@ -187,6 +190,10 @@ struct Wake {
     since: Timestamp,
 }
 
+fn real_or_same(folder: &Path) -> PathBuf {
+    files::real_path(folder).unwrap_or_else(|_| folder.into())
+}
+
 impl Open {
     /// Shows a session that was just created or opened. Its agent is on hold and has a blank setup.
     pub fn new(host: Arc<Host>, agent: Session, reports: Inbox) -> Result<Self, StoreError> {
@@ -241,7 +248,15 @@ impl Open {
             draft: marks.draft.clone(),
             ..summary::chat(chat_uri, CHAT_TITLE, status, names::time(changed))
         };
-        let folder = files::real_path(&info.folder).unwrap_or_else(|_| info.folder.clone());
+        let is_only_read = |source: &Source| !summary::has_gone_on(info, source);
+        let has_folder = !info.folder.as_os_str().is_empty();
+        let is_far = source.as_ref().is_some_and(is_only_read)
+            && has_folder
+            && sepulkit_paths::other_computer(&info.folder, &[]).is_some();
+        let folder = match is_far {
+            true => info.folder.clone(),
+            false => real_or_same(&info.folder),
+        };
         let summary = summary::summary(info, &marks, source.as_ref(), None);
         let branches = branches.iter().map(|branch| branches::show(&name, branch));
         let chats = [chat_summary(&chat)].into_iter();
@@ -266,6 +281,7 @@ impl Open {
             clients: HashMap::new(),
             folder,
             is_folder_missing: false,
+            is_far,
             has_old_instructions: false,
             model,
             gauges: Gauges {
@@ -447,7 +463,16 @@ impl Open {
                 _ => return Err(self.refuse_for_now().into()),
             }
         }
-        if self.may_start_stretch(&input) {
+        let begins_work = matches!(
+            input,
+            Input::Prompt(_) | Input::StartPrompt(_) | Input::Resume { .. }
+        );
+        if self.is_far && begins_work {
+            self.is_far = false;
+            self.folder = real_or_same(&self.folder);
+            self.update_instructions();
+            self.host.extensions.all.moved(&self.whereabouts());
+        } else if self.may_start_stretch(&input) {
             self.update_instructions();
         }
         let is_stop = matches!(input, Input::Stop { .. });
@@ -571,6 +596,7 @@ impl Open {
             session: self.id,
             folder: self.folder.clone(),
             trusted: self.is_trusted(),
+            is_far: self.is_far,
         }
     }
 
@@ -697,8 +723,9 @@ impl Open {
     /// starts.
     fn read_instructions(&mut self) -> Vec<Customization> {
         self.has_old_instructions = false;
-        self.is_folder_missing = !self.folder.is_dir();
-        let prompt = self.host.system_prompt(&self.folder);
+        self.is_folder_missing = !self.is_far && !self.folder.is_dir();
+        let folder = (!self.is_far).then_some(&*self.folder);
+        let prompt = self.host.system_prompt(folder);
         let shown = customizations::show(&prompt);
         self.agent.set_setup(self.host.setup(prompt.text));
         shown
@@ -729,7 +756,7 @@ impl Open {
         if self.agent.agent().turn().is_some() {
             return Err(Refusal::Busy.into());
         }
-        let prompt = self.host.system_prompt(&folder);
+        let prompt = self.host.system_prompt(Some(&folder));
         let customizations = customizations::show(&prompt);
         let setup = self.host.setup(prompt.text);
         let output = self.agent.move_to(now(), folder.clone(), setup);
@@ -738,6 +765,7 @@ impl Open {
         self.marks_have_changed();
         self.folder = folder;
         self.is_folder_missing = false;
+        self.is_far = false;
         self.has_old_instructions = false;
         self.show_customizations(customizations);
         let (answer, events) = self.start(output)?;

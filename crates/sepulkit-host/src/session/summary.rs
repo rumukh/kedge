@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -141,17 +140,11 @@ fn named(folder: &Path) -> Project {
 
 /// The main checkout of the repository that has its files in this folder.
 fn repository(folder: &Path) -> Option<PathBuf> {
-    let git = folder.join(".git");
-    if git.is_dir() {
+    let found = sepulkit_paths::repository(folder)?;
+    if !found.is_worktree {
         return Some(folder.to_owned());
     }
-    // In other worktrees and in submodules, it's a file that says where the rest is.
-    let link = fs::read_to_string(&git).ok()?;
-    let own = folder.join(link.strip_prefix("gitdir:")?.trim());
-    let Ok(common) = fs::read_to_string(own.join("commondir")) else {
-        return Some(folder.to_owned());
-    };
-    let common = files::real_path(&own.join(common.trim())).ok()?;
+    let common = files::real_path(&found.common).ok()?;
     match common.file_name() {
         Some(name) if name == ".git" => common.parent().map(Path::to_owned),
         _ => Some(common),
@@ -400,6 +393,8 @@ pub fn chat_summary(chat: &ChatState) -> ChatSummary {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

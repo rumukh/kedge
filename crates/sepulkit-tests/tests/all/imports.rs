@@ -793,6 +793,31 @@ async fn a_session_without_its_model_and_its_folder_can_go_on() {
     }
 }
 
+/// An import can name any folder. Windows would sign in on another computer as soon as anyone looks, so
+/// nobody does before the user wants to work there.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_from_another_computer_can_be_read_without_going_there() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = new_log(&copilot, &rig, 1);
+    // It's this one, and it has nothing with that name.
+    let about = "cwd: \\\\localhost\\sepulkit-none\\shop\nname: Old";
+    fs::write(log.folder.join("workspace.yaml"), about).unwrap();
+    log.prompt("Hi");
+    log.reply("Hello.");
+    rig.start_host();
+    let talk = talk_of(&log);
+    let mut client = rig.client().await;
+    client.open_all(&talk).await;
+    let is_missing = |it: &Follower| extra(it.session(&talk).meta.as_ref()).folder_missing;
+    assert!(!is_missing(&client), "somebody has looked");
+    client.prompt(&talk, "1", "Go on").await.unwrap();
+    client
+        .until("the missing folder", |it| is_missing(it).then_some(()))
+        .await;
+}
+
 async fn go_on_elsewhere(rig: &Rig, talk: &Talk, gone: &Path, was_archived: bool) {
     let mut client = rig.client().await;
     client.open_all(talk).await;

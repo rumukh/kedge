@@ -11,6 +11,31 @@ delete globalThis.sepulkitNative;
 /** The time until the engine stops the code begins again. Only for tests. */
 export { takeBreak };
 
+/**
+ * The user has agreed to the source of an extension, so no text becomes code later. Each function also
+ * leads to its maker, so it isn't enough to take away the names of these.
+ */
+function makeNothing() {
+  throw new EvalError("Extensions can't make code while they run.");
+}
+for (const made of [function () {}, async () => {}, function* () {}, async function* () {}]) {
+  const kind = Object.getPrototypeOf(made);
+  Object.defineProperty(kind, "constructor", {
+    value: makeNothing,
+    writable: false,
+    configurable: false,
+  });
+}
+// So that `instanceof Function` still works.
+makeNothing.prototype = Function.prototype;
+for (const name of ["eval", "Function"]) {
+  Object.defineProperty(globalThis, name, {
+    value: makeNothing,
+    writable: false,
+    configurable: false,
+  });
+}
+
 globalThis.console = {
   debug: write,
   error: write,
