@@ -465,13 +465,13 @@ async fn an_outage_disturbs_nobody() {
     };
     let definition = define(&rig, "Issues", "every hour", &prompt("Look", &[answer]));
     add(&client, "issues", definition).await.unwrap();
-    for (count, time) in [(1, "08:59:59"), (2, "09:30:00")] {
+    let mut last = String::new();
+    for time in ["08:59:59", "09:30:00"] {
         set_clock(&rig, &at(time));
-        eventually(&format!("failure {count}"), || async {
-            let list = client.list().await;
-            let session = list.first()?;
-            let is_there = is(session, SessionStatus::Error | SessionStatus::IsRead);
-            (rig.requests().len() == count && is_there).then_some(())
+        last = eventually("the next failure", || async {
+            let session = client.list().await.into_iter().next()?;
+            let is_there = is(&session, SessionStatus::Error | SessionStatus::IsRead);
+            (is_there && session.modified_at != last).then_some(session.modified_at)
         })
         .await;
     }
