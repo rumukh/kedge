@@ -10,9 +10,10 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-ignore = "0.4"
+ignore.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 sepulkit-core.workspace = true
+sepulkit-paths.workspace = true
 memchr = "2.8.4"
 pulldown-cmark.workspace = true
 serde.workspace = true

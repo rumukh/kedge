@@ -9,7 +9,8 @@
 use std::{
     collections::BTreeMap,
     fmt::Write,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock,
@@ -41,7 +42,7 @@ use crate::{
     manager::{Extensions, Inner, Manner, PanelKey, Place, Suggestion, read},
     news::{Known, in_short},
     pictures,
-    publish::{Look, MOST_LOOKS, Prepared, Published, Unfit},
+    publish::{LARGEST_SOURCE, Look, MOST_LOOKS, Prepared, Published, Unfit},
     runner::{Trouble, Version},
 };
 
@@ -337,6 +338,7 @@ fn place(place: &Workplace) -> Place {
         session: place.session,
         folder: place.folder.clone(),
         trusted: place.trusted,
+        is_far: false,
     }
 }
 
@@ -690,11 +692,12 @@ impl Ext {
         let file = text(input, "path");
         let path = folder.join(file);
         let read = {
-            let path = path.clone();
-            self.inner().block(move || fs::read_to_string(&path)).await
+            let (path, folder) = (path.clone(), folder.to_owned());
+            let read = move || read_source(&path, &folder);
+            self.inner().block(read).await
         };
-        let source = read.map_err(|error| Unfit {
-            problems: vec![format!("{file}: {error}")],
+        let source = read.map_err(|problem| Unfit {
+            problems: vec![format!("{file}: {problem}")],
             is_wrong: false,
             is_only_in_tests: false,
             looks: Vec::new(),
@@ -818,7 +821,8 @@ impl Ext {
                         "The extension wasn't published. Repair this and publish it again:\n\n"
                     }
                 };
-                let outcome = failed(format!("{what}{}", unfit.problems.join("\n\n")));
+                let problems = shorten(unfit.problems.join("\n\n"), context);
+                let outcome = failed(format!("{what}{problems}"));
                 return self.with_pictures(outcome, &unfit.looks, context).await;
             }
         };
@@ -1279,6 +1283,30 @@ impl Ext {
         }
         Ok(())
     }
+}
+
+/// Reads a source, or the start of one that's too long anyway. This already happens to find out what the
+/// user is asked. So they haven't agreed to anything yet, and Windows would sign in on another computer.
+fn read_source(path: &Path, folder: &Path) -> Result<String, String> {
+    if sepulkit_paths::away_from(folder, path).is_some() {
+        return Err("it's on another computer. Make a copy of it in the project first.".into());
+    }
+    let read = || {
+        // Opening a named pipe would wait for someone to write to it.
+        if !fs::metadata(path)?.is_file() {
+            return Err(io::Error::other("it isn't an ordinary file"));
+        }
+        let mut source = Vec::new();
+        let file = fs::File::open(path)?;
+        file.take(LARGEST_SOURCE as u64 + 1)
+            .read_to_end(&mut source)?;
+        Ok(source)
+    };
+    let source = read().map_err(|error| error.to_string())?;
+    if source.len() > LARGEST_SOURCE {
+        return Ok(String::from_utf8_lossy(&source).into_owned());
+    }
+    String::from_utf8(source).map_err(|_| "it isn't text".into())
 }
 
 /// Puts a source where the agent can change it. If there's another file with this name, somebody may

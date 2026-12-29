@@ -31,8 +31,19 @@ fun interface Gate {
  * That includes unlocking the phone. So somebody who finds it unlocked can read, but not run commands
  * on the computers.
  */
-class Lock(private val activity: ComponentActivity, private val wishes: Wishes) : Gate {
+class Lock(
+    private val activity: ComponentActivity,
+    private val wishes: Wishes,
+    private val say: (String) -> Unit,
+) : Gate {
+    /** Something of another app was above this one when somebody touched it the last time. */
+    var isCovered = false
+
     override fun pass(act: () -> Unit) {
+        // Whoever sees something else than what's here can't mean this.
+        if (isCovered) {
+            return say("Another app covers a part of this one, so that didn't count. Close it first.")
+        }
         val asks = wishes.asks
         if (asks == Asks.Never || !hasLock()) return act()
         activity.lifecycleScope.launch {

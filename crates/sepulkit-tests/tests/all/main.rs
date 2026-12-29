@@ -5,6 +5,7 @@ mod automations;
 mod beyond;
 mod boards;
 mod changes;
+mod choices;
 mod cli;
 mod connections;
 #[allow(dead_code)]

@@ -38,7 +38,7 @@ use crate::{
         commands::{self, WINDOW, tip},
         files,
         hosts::{Extended, Hosts},
-        notice::Notice,
+        notice::Bar,
         pane::Pane,
     },
 };
@@ -197,9 +197,9 @@ impl Frame {
         }
     }
 
-    pub(super) fn safe_notice(&self, cx: &App) -> Option<Notice> {
+    pub(super) fn safe_notice(&self, cx: &App) -> Option<Bar> {
         let extensions = self.extending.here();
-        extensions.read(cx).is_safe().then(|| Notice::Safe {
+        extensions.read(cx).is_safe().then(|| Bar::Safe {
             extensions: extensions.clone(),
             has_crashed: self.extending.has_crashed,
         })
@@ -349,13 +349,12 @@ impl Frame {
             folder.here(&pane.key.host).map(Path::to_owned)
         });
         let window = window.window_handle();
-        let missing = move |path: &Path, cx: &mut App| {
-            let problem = format!("{} isn't there.", path.display());
+        let explain = move |problem: String, cx: &mut App| {
             let _ = window.update(cx, |_, window, cx| {
                 window.push_notification(Notification::error(problem), cx);
             });
         };
-        files::open(target, folder.as_deref(), missing, cx);
+        files::open(target, folder.as_deref(), explain, cx);
     }
 
     /// The panels are about the session on the screen. They come from the extensions of its host.

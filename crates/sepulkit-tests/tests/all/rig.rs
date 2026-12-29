@@ -47,7 +47,7 @@ use sepulkit_tests::{
     CLIENT_LOGS, COPILOT, Flavour, PROOF,
     hosts::{self, Hosts},
     ledger,
-    script::Request,
+    script::{CACHE_PRICES, Request},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -183,10 +183,22 @@ impl Rig {
         state.unwrap_or_default()
     }
 
-    /// On a computer with GitHub Copilot, which has its folder here. Without a host yet.
+    /// On a computer with GitHub Copilot, which has its folder here. The user wants a copy of all its
+    /// sessions. Without a host yet.
     pub fn with_copilot(home: &Path) -> Self {
         let mut rig = Self::new();
         rig.copilot = Some(home.to_owned());
+        rig.set(&json!({ "import_in_background": true }));
+        rig
+    }
+
+    /// The same for somebody who has never used Sepulkit. There's an answer to everything that they may
+    /// want to know first.
+    pub fn of_new_user(home: &Path) -> Self {
+        let mut rig = Self::new();
+        rig.copilot = Some(home.to_owned());
+        fs::create_dir_all(&rig.place.folder).unwrap();
+        fs::write(rig.place.folder.join(CACHE_PRICES), "").unwrap();
         rig
     }
 

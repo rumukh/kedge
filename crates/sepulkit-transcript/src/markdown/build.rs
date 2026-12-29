@@ -19,6 +19,13 @@ use crate::{
 /// A row of a table can be tall, so a piece of one has fewer rows than a piece of code has lines.
 const MOST_ROWS: usize = 16;
 
+/// The same goes for one with many columns, because each cell has to be laid out.
+const MOST_CELLS: usize = 400;
+
+/// A table with more columns than this is shown as it's written. Every row has a cell for each of
+/// them, even if nothing is written there. So a short text would take minutes to draw.
+const MOST_COLUMNS: usize = 50;
+
 /// Rows after this don't change how wide the columns are. Otherwise, a long table that's being
 /// written would never come to rest.
 const ROWS_THAT_COUNT: usize = 20;
@@ -283,6 +290,12 @@ impl Builder<'_> {
             Tag::CodeBlock(kind) => {
                 self.end_text(None);
                 self.start_code(&kind, range);
+            }
+            Tag::Table(alignments) if alignments.len() > MOST_COLUMNS => {
+                self.start_text(None, &range);
+                let end = range.end;
+                self.show_literally(range);
+                self.end_text(Some(end));
             }
             Tag::Table(alignments) => {
                 self.end_text(None);
@@ -791,10 +804,11 @@ impl Builder<'_> {
         let head = self.text[start..self.real].lines().take(2);
         let head: Arc<str> = head.collect::<Vec<_>>().join("\n").into();
         let last_text = self.built.last_text;
+        let most = (MOST_CELLS / columns.len().max(1)).clamp(1, MOST_ROWS);
         let mut rows = table.rows.into_iter().peekable();
         let mut is_first = true;
         while rows.peek().is_some() {
-            let part: Vec<_> = rows.by_ref().take(MOST_ROWS).collect();
+            let part: Vec<_> = rows.by_ref().take(most).collect();
             let skip = usize::from(is_first);
             let source = part.iter().skip(skip).map(|(_, range)| lines(range));
             let kind = Kind::Table(Table {

@@ -5,7 +5,7 @@
 
 use std::{
     io::Cursor,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use image::{
@@ -26,6 +26,9 @@ const LARGEST_FILE: usize = 3_000_000;
 /// How much memory the pixels of an image may take. That's more than enough for a photo of 100
 /// megapixels.
 const MEMORY: u64 = 512 << 20;
+
+/// If they take more than this, only one is decoded at a time.
+const LARGE: u64 = 40 << 20;
 
 pub struct Picture {
     pub bytes: Vec<u8>,
@@ -78,6 +81,13 @@ fn is_complete(bytes: &[u8], format: ImageFormat) -> bool {
     }
 }
 
+/// An agent can look at many images at once, and each of them only needs a small file to be as large
+/// as it may be. Together, they would take all memory that there is.
+fn wait_for_turn(needed: u64) -> Option<MutexGuard<'static, ()>> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    (needed > LARGE).then(|| ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 pub fn prepare(bytes: Vec<u8>, format: ImageFormat) -> Result<Picture, String> {
     let media_type = match format {
         ImageFormat::Png => "image/png",
@@ -109,6 +119,7 @@ pub fn prepare(bytes: Vec<u8>, format: ImageFormat) -> Result<Picture, String> {
     let note = format!("Image, {width} x {height} pixels");
     let fits = width <= LARGEST_SIDE && height <= LARGEST_SIDE && bytes.len() <= LARGEST_FILE;
     let orientation = decoder.orientation().map_err(problem)?;
+    let _turn = wait_for_turn(decoder.total_bytes());
     // Also if it stays as it is: that's how to find out whether it's damaged.
     let mut image = DynamicImage::from_decoder(decoder).map_err(problem)?;
     if fits && format != ImageFormat::Gif && is_complete(&bytes, format) {
@@ -156,16 +167,12 @@ pub struct Smaller {
 /// with 50 million pixels.
 const MEMORY_FOR_SCREEN: u64 = 200 << 20;
 
-/// If they need more than this, only one is decoded at a time.
-const LARGE: u64 = 40 << 20;
-
 /// Makes an image so small that it fits into `most`. The result is always a PNG, a JPEG or a WebP,
 /// because every client can show those. If the image is one of them and fits already, it stays as it
 /// is. The error is for the user.
 pub fn shrink(bytes: Vec<u8>, most: (u32, u32)) -> Result<Smaller, &'static str> {
     const UNKNOWN: &str = "Sepulkit can't show this kind of picture.";
     const DAMAGED: &str = "This picture is damaged.";
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     let most = (most.0.max(1), most.1.max(1));
     let format = format(&bytes).ok_or(UNKNOWN)?;
@@ -193,8 +200,7 @@ pub fn shrink(bytes: Vec<u8>, most: (u32, u32)) -> Result<Smaller, &'static str>
     if needed > MEMORY_FOR_SCREEN {
         return Err("This picture is too large.");
     }
-    let _alone =
-        (needed > LARGE).then(|| ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner));
+    let _turn = wait_for_turn(needed);
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder).map_err(|_| DAMAGED)?;
     image.apply_orientation(orientation);
@@ -259,6 +265,8 @@ fn encode(
 
 #[cfg(test)]
 mod tests {
+    use std::{thread, time::Duration};
+
     use image::RgbImage;
 
     use super::*;
@@ -300,6 +308,29 @@ mod tests {
         assert_eq!(format(&result.bytes), Some(ImageFormat::Png));
         assert_eq!(result.media_type, "image/png");
         assert_eq!(result.note, "Image, 20 x 10 pixels");
+    }
+
+    #[test]
+    fn large_images_wait_for_each_other() {
+        // All of it is black, so the file is small.
+        let mut large = Vec::new();
+        let mut file = Cursor::new(&mut large);
+        let black = RgbImage::new(4_000, 4_000);
+        black.write_to(&mut file, ImageFormat::Png).unwrap();
+        let large = &large;
+        assert!(large.len() < 1_000_000);
+        let turn = wait_for_turn(u64::MAX);
+        assert!(prepare(picture(300, 200, ImageFormat::Png), ImageFormat::Png).is_ok());
+        thread::scope(|scope| {
+            let all = [
+                scope.spawn(|| prepare(large.clone(), ImageFormat::Png).is_ok()),
+                scope.spawn(|| shrink(large.clone(), (30, 30)).is_ok()),
+            ];
+            thread::sleep(Duration::from_millis(500));
+            assert!(all.iter().all(|it| !it.is_finished()));
+            drop(turn);
+            assert!(all.into_iter().all(|it| it.join().unwrap()));
+        });
     }
 
     /// Every client can show these, and none of them gets more pixels than it can use.

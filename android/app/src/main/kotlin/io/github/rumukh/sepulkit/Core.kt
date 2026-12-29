@@ -27,20 +27,25 @@ class Core(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val orders = Channel<Order>(Channel.UNLIMITED)
     private val shows = Channel<ByteArray>(Channel.UNLIMITED)
+    private val again = Channel<Unit>(Channel.CONFLATED)
 
-    /** [hear] gets everything first, on another thread, and says whether the screen needs it, too. */
-    fun start(hear: (Show) -> Boolean) {
+    /**
+     * [hear] gets everything first, on another thread, and says whether the screen needs it, too.
+     * [hasLostKey] is called if the devices that know this phone don't know it any more.
+     */
+    fun start(hasLostKey: () -> Unit, hear: (Show) -> Boolean) {
         scope.launch {
-            val problem =
-                try {
-                    open()
-                } catch (error: Exception) {
-                    Log.e(TAG, "couldn't start", error)
-                    error.message ?: error.toString()
-                }
-            if (problem != null) {
+            while (true) {
+                val problem =
+                    try {
+                        open(hasLostKey)
+                    } catch (error: Exception) {
+                        Log.e(TAG, "couldn't start", error)
+                        error.message ?: error.toString()
+                    }
                 withContext(Dispatchers.Main) { phone.problem = problem }
-                return@launch
+                if (problem == null) break
+                again.receive()
             }
             for (order in orders) {
                 Border.order(json.encodeToString(order).encodeToByteArray())
@@ -60,10 +65,17 @@ class Core(private val context: Context) {
         }
     }
 
-    private fun open(): String? {
+    /** The user wants to try it once more after the app couldn't start. */
+    fun tryAgain() {
+        again.trySend(Unit)
+    }
+
+    private fun open(hasLostKey: () -> Unit): String? {
         // None of it is ever in a backup: what's in there is only good for this phone.
         val folder = context.noBackupFilesDir
-        val key = Vault(folder).open(Border::newKey)
+        val vault = Vault(folder)
+        val key = vault.open(Border::newKey)
+        if (vault.hasLostKey) hasLostKey()
         for (old in listOf("new", "shared")) tidy(context.cacheDir.resolve(old))
         val settings =
             Start(

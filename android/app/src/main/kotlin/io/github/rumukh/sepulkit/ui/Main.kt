@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -22,7 +23,7 @@ import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
-import io.github.rumukh.sepulkit.Alerts
+
 import io.github.rumukh.sepulkit.Background
 import io.github.rumukh.sepulkit.Hears
 import io.github.rumukh.sepulkit.Phone
@@ -62,6 +63,7 @@ fun Main(
     updates: Updates,
     background: Background,
     hasLock: () -> Boolean,
+    tryAgain: () -> Unit,
     wanted: SessionKey?,
     hasShown: () -> Unit,
 ) {
@@ -69,6 +71,9 @@ fun Main(
     val places = rememberNavBackStack(*first.toTypedArray())
     val back: () -> Unit = { places.removeLastOrNull() }
     val chooseHow: () -> Unit = { places.add(Screen.Hear) }
+    val showSettings: () -> Unit = { places.add(Screen.Settings) }
+    val showDevices: () -> Unit = { places.add(Screen.Devices) }
+    val hasStopped = { background.pulse.silence != null }
     val hear = { hears: Hears ->
         wishes.hear(hears)
         background.apply()
@@ -87,7 +92,7 @@ fun Main(
     Box(Modifier.fillMaxSize().background(look.background).windowInsetsPadding(sides)) {
         val problem = phone.problem
         if (problem != null) {
-            Hint("The app can't start. $problem")
+            Hint("The app can't start. $problem", "Try again", tryAgain)
         } else {
             NavDisplay(
                 places,
@@ -98,14 +103,13 @@ fun Main(
                             SessionsScreen(
                                 phone,
                                 open = { places.add(Screen.Conversation(it)) },
-                                showDevices = { places.add(Screen.Devices) },
+                                showDevices = showDevices,
                                 pair = { places.add(Screen.Pair) },
-                                showSettings = { places.add(Screen.Settings) },
-                                chooseHow = chooseHow.takeIf { canHear(phone, wishes) },
-                                later = laterThanThis(phone.hosts.orEmpty(), wishes),
-                                skip = wishes::skip,
+                                showSettings = showSettings,
                                 start = { places.add(Screen.Folder(null)) },
-                            )
+                            ) {
+                                News(phone, wishes, background.pulse, chooseHow, showDevices, showSettings)
+                            }
                         }
                         entry<Screen.Conversation> { place ->
                             ConversationScreen(phone, place.session, place.folder, back) {
@@ -125,34 +129,35 @@ fun Main(
                             PairScreen(phone, back, back)
                         }
                         entry<Screen.Hear> {
-                            HearScreen(wishes.hears, phone.hosts.orEmpty(), hear, back)
+                            HearScreen(wishes.hears, phone.hosts.orEmpty(), hasStopped(), hear, back)
                         }
                         entry<Screen.Settings> {
                             val hosts = phone.hosts.orEmpty()
                             val showLicences: () -> Unit = { places.add(Screen.Licences) }
-                            SettingsScreen(wishes, updates, hosts, hasLock(), hear, showLicences, back)
+                            SettingsScreen(
+                                wishes, updates, hosts, hasStopped(), hasLock(), hear, showLicences, back,
+                            )
                         }
                         entry<Screen.Licences> { LicencesScreen(back) }
                     },
             )
         }
-        Problems(phone, Modifier.align(Alignment.BottomCenter))
+        Words(phone, Modifier.align(Alignment.BottomCenter))
     }
 }
 
-/** Whether the user can decide how they want to hear from their agents, and hasn't done it yet. */
-private fun canHear(phone: Phone, wishes: Wishes): Boolean =
-    wishes.hears == null && phone.hosts.orEmpty().any { it.alerts == Alerts.On }
 
-/** Says what didn't work, one thing after the other. */
+/** Says what the user should hear, one thing after the other. */
 @Composable
-private fun Problems(phone: Phone, modifier: Modifier) {
+private fun Words(phone: Phone, modifier: Modifier) {
     val shown = remember { SnackbarHostState() }
-    val problem = phone.problems.firstOrNull()
-    LaunchedEffect(problem) {
-        if (problem != null) {
-            shown.showSnackbar(problem, withDismissAction = true, duration = SnackbarDuration.Long)
-            phone.problems.remove(problem)
+    val word = phone.words.firstOrNull()
+    LaunchedEffect(word) {
+        if (word != null) {
+            val long = SnackbarDuration.Long
+            val answer = shown.showSnackbar(word.text, word.label, withDismissAction = true, long)
+            if (answer == SnackbarResult.ActionPerformed) word.act()
+            phone.words.remove(word)
         }
     }
     SnackbarHost(shown, modifier.navigationBarsPadding().imePadding())

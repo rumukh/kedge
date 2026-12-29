@@ -67,6 +67,9 @@ pub struct Link {
     /// For the browser. Without it, it leads to a file on the other device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// The address only works on the other device itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_only_there: bool,
     /// Where it leads, for the user.
     pub label: String,
 }
@@ -461,6 +464,7 @@ impl From<&Rich> for Text {
                     Target::Address(address) => Some(address.clone()),
                     Target::File { .. } => None,
                 },
+                is_only_there: matches!(&link.target, Target::Address(_) if link.target.is_only_there()),
                 label: link.label(),
             }
         });

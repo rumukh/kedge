@@ -3,9 +3,9 @@
 #![allow(unsafe_code)]
 
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::{OsStr, OsString, c_void},
     fs, io,
-    mem::zeroed,
+    mem::{forget, zeroed},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -13,12 +13,16 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     ptr::{null, null_mut},
+    sync::Arc,
 };
 
+use tokio::sync::Notify;
 use uuid::Uuid;
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_SUCCESS, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT},
+        Foundation::{
+            ERROR_SUCCESS, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT,
+        },
         Storage::FileSystem::GetDiskFreeSpaceExW,
         System::{
             Console::SetConsoleCtrlHandler,
@@ -42,9 +46,10 @@ use windows_sys::{
                 RegOpenKeyExW, RegSetValueExW,
             },
             Threading::{
-                GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
                 PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-                TerminateProcess, WaitForSingleObject,
+                RegisterWaitForSingleObject, TerminateProcess, UnregisterWaitEx,
+                WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE, WaitForSingleObject,
             },
         },
         UI::WindowsAndMessaging::{
@@ -71,6 +76,66 @@ pub fn kill(process: &Process) {
     if let Some(handle) = find(process) {
         // SAFETY: The handle is valid. If this fails, the process is ending already.
         unsafe { TerminateProcess(handle.as_raw_handle(), 1) };
+    }
+}
+
+/// Hears when a process ends. Whoever doesn't need that any more can drop it.
+pub struct End {
+    /// Windows has a pointer to it, as long as it waits.
+    has_ended: Arc<Notify>,
+    wait: HANDLE,
+    /// It has to stay open for that.
+    _process: OwnedHandle,
+}
+
+// SAFETY: Any thread may end the wait, and that's all that's done with its handle.
+unsafe impl Send for End {}
+// SAFETY: See above.
+unsafe impl Sync for End {}
+
+impl End {
+    /// Fails if it has ended already.
+    pub fn of(process: &Process) -> io::Result<Self> {
+        unsafe extern "system" fn tell(has_ended: *mut c_void, _: u8) {
+            // SAFETY: It's the one from below, and `drop` only lets go of it when this is over.
+            unsafe { &*has_ended.cast::<Notify>() }.notify_one();
+        }
+        let process = find(process).ok_or(io::ErrorKind::NotFound)?;
+        let has_ended = Arc::<Notify>::default();
+        let mut wait = null_mut();
+        // SAFETY: A place to write to, a valid handle, and a function with the right signature. The
+        // handle and what the function gets are there until `drop` has ended the wait.
+        check(unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait,
+                process.as_raw_handle(),
+                Some(tell),
+                Arc::as_ptr(&has_ended).cast(),
+                INFINITE,
+                WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
+            )
+        })?;
+        Ok(Self {
+            has_ended,
+            wait,
+            _process: process,
+        })
+    }
+
+    pub async fn wait(&self) {
+        self.has_ended.notified().await;
+    }
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        // SAFETY: Nobody else ends this wait. With the second argument, this only returns when nobody
+        // is in `tell` any more.
+        let is_over = unsafe { UnregisterWaitEx(self.wait, INVALID_HANDLE_VALUE) } != 0;
+        if !is_over {
+            // Windows may still use it, so it stays forever.
+            forget(self.has_ended.clone());
+        }
     }
 }
 

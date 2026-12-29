@@ -41,6 +41,7 @@ fun SettingsScreen(
     wishes: Wishes,
     updates: Updates,
     hosts: List<Host>,
+    hasStopped: Boolean,
     hasLock: Boolean,
     hear: (Hears) -> Unit,
     showLicences: () -> Unit,
@@ -51,7 +52,7 @@ fun SettingsScreen(
         Bar("Settings", "", back)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp)) {
             Head("Hear from your agents when this app is closed")
-            HearOptions(wishes.hears ?: Hears.WhileOpen, hosts, hear)
+            HearOptions(wishes.hears ?: Hears.WhileOpen, hosts, hasStopped, hear)
             Spacer(Modifier.height(20.dp))
             Head("Before a computer does something")
             if (hasLock) {

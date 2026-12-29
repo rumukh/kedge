@@ -30,7 +30,7 @@ use crate::{
     runner::{TO_LOAD, Version},
 };
 
-const LARGEST_SOURCE: usize = 500_000;
+pub const LARGEST_SOURCE: usize = 500_000;
 
 /// How wide a panel is inside if the user hasn't changed that, in pixels.
 const PANEL: f64 = 350.0;

@@ -177,6 +177,15 @@ impl World {
         Self::open(folder)
     }
 
+    /// Whose states of an extension are on the disk.
+    pub fn saved_states(&self, extension: &str) -> Vec<String> {
+        let db = rusqlite::Connection::open(self.folder.path().join("extensions.db")).unwrap();
+        let owners = "SELECT session FROM states WHERE name = ?1";
+        let mut owners = db.prepare(owners).unwrap();
+        let owners = owners.query_map([extension], |row| row.get(0)).unwrap();
+        owners.collect::<Result<_, _>>().unwrap()
+    }
+
     /// Another folder than the one in which sessions usually work.
     pub fn folder(&self, name: &str) -> PathBuf {
         let folder = self.folder.path().join(name);
@@ -195,6 +204,7 @@ impl World {
                 session: id,
                 folder: self.folder.path().join("project"),
                 trusted: true,
+                is_far: false,
             },
             ext: Ext::new(self.extensions.clone()),
         }

@@ -18,6 +18,7 @@
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
+//! | [`CHOOSE`](crate::choices::CHOOSE) | Whether the host does something by itself that costs disk space or credits |
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
@@ -43,6 +44,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::{
+    choices::Choices,
     devices::Rights,
     extensions::Question,
     files,
@@ -382,6 +384,10 @@ pub struct HostState {
     /// Sepulkit is about to change to another version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<VersionChange>,
+    /// Whether the host does what costs something. Missing if it can't be asked, because it's from
+    /// before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Choices>,
     /// How the last change has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<ChangeEnd>,
@@ -882,6 +888,7 @@ mod tests {
             importing: Some(3),
             running: None,
             change: None,
+            choices: None,
             last_change: None,
         };
 

@@ -42,6 +42,7 @@ use futures_util::{
 use sepulkit_core::id::{GrantId, SessionId};
 use sepulkit_link::{
     automations::{CHANGE_AUTOMATION, ChangeAutomation},
+    choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
         self, AddFile, Dispatched, FindFiles, FoundFiles, ImportSessions, Introduction,
@@ -919,6 +920,13 @@ impl Client {
                 answer_later(&self.host, reply, move || {
                     host.devices.check(by)?;
                     host.trust(&params.folder, params.trusted)
+                });
+            }
+            CHOOSE => {
+                let params: Choose = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    host.devices.check(by)?;
+                    host.choices.choose(&host, params.what, params.choice)
                 });
             }
             devices::PAIR => {

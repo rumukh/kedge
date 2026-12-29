@@ -59,6 +59,17 @@ const MOST_PROMPTS: usize = 5;
 /// How many states of sessions and projects are kept in the process.
 const MOST_STATES: usize = 32;
 
+// The engine's own JavaScript has stricter limits and says what's wrong. But the code of an extension
+// can change what that is made of, so these count in any case. Sizes are in bytes.
+
+/// For each reply.
+const MOST_LINES: usize = 250;
+const LONGEST_LINE: usize = 8_000;
+const LONGEST_ERROR: usize = 100_000;
+const LARGEST_STATE: usize = 4_000_000;
+/// How much can be on its way for one extension.
+const MOST_AT_ONCE: usize = 5_000;
+
 /// The rows that somebody wants to see, by the ID of their list.
 pub type Rows = BTreeMap<String, Vec<u32>>;
 
@@ -779,10 +790,14 @@ impl Actor {
             extension: self.version.name.to_string(),
             panel: new.panel,
         };
+        let panel = (session, key.panel.clone());
+        // Nobody sees it any more.
+        if !self.shown.contains_key(&panel) && !self.questions.contains_key(&panel) {
+            return Ok(());
+        }
         let problem = match new.tree {
             Finish::Done(tree) => match Part::read(tree.get()) {
                 Ok(part) => {
-                    let panel = (session, key.panel.clone());
                     self.questions.insert(panel, part.questions());
                     self.owner.panel_changed(&self.version, &key, Ok(tree));
                     return Ok(());
@@ -990,8 +1005,26 @@ impl Actor {
         self.log(std::mem::take(&mut reply.log));
         match reply.failure {
             Some(failure) => Err(End::Failed(self.explain_failure(failure))),
-            None => Ok(reply),
+            None if self.is_possible(&reply) => Ok(reply),
+            None => Err(End::Failed(Failure::new(
+                FailureKind::Died,
+                "It has changed built-in functions that the engine needs, such as \
+                 `Array.prototype.push`. So what it says can't be relied on.",
+            ))),
         }
+    }
+
+    /// Whether the engine can have said this. It only changes states that it was given, for example,
+    /// and never those of another project.
+    fn is_possible(&self, reply: &Reply) -> bool {
+        let is_open = |owner: &str| {
+            let owner = Owner::read(owner);
+            owner.is_some_and(|owner| self.states.contains_key(&owner))
+        };
+        let mut states = reply.states.iter();
+        let is_fine = |it: &NewState| it.state.get().len() <= LARGEST_STATE && is_open(&it.owner);
+        let under_way: usize = self.works.values().map(|work| work.open).sum();
+        states.all(is_fine) && under_way + reply.wishes.len() <= MOST_AT_ONCE
     }
 
     /// Deals with everything in a reply, with at least this much care for the states. If they
@@ -1101,9 +1134,9 @@ impl Actor {
     fn log(&self, lines: Vec<String>) {
         if !lines.is_empty() {
             let file = format!("{}.ts", self.version.name);
-            let lines = lines
-                .iter()
-                .map(|line| self.positions.translate(line, &file));
+            let lines = lines.iter().take(MOST_LINES);
+            let lines = lines.map(|line| start_of(line, LONGEST_LINE));
+            let lines = lines.map(|line| self.positions.translate(line, &file));
             self.owner.log(&self.version.name, lines.collect());
         }
     }
@@ -1111,19 +1144,26 @@ impl Actor {
     /// With positions in the source instead of those in the JavaScript.
     fn explain(&self, thrown: Thrown) -> Thrown {
         let file = format!("{}.ts", self.version.name);
+        let stack = start_of(&thrown.stack, LONGEST_ERROR);
         Thrown {
-            stack: self.positions.translate(&thrown.stack, &file),
-            ..thrown
+            message: start_of(&thrown.message, LONGEST_ERROR).to_owned(),
+            stack: self.positions.translate(stack, &file),
         }
     }
 
     fn explain_failure(&self, failure: Failure) -> Failure {
         let file = format!("{}.ts", self.version.name);
+        let stack = start_of(&failure.stack, LONGEST_ERROR);
         Failure {
-            stack: self.positions.translate(&failure.stack, &file),
-            ..failure
+            kind: failure.kind,
+            message: start_of(&failure.message, LONGEST_ERROR).to_owned(),
+            stack: self.positions.translate(stack, &file),
         }
     }
+}
+
+fn start_of(text: &str, most: usize) -> &str {
+    &text[..text.floor_char_boundary(most)]
 }
 
 /// Whoever wanted it may be gone, and that's fine.

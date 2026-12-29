@@ -7,6 +7,7 @@
 //! - [`extension`]: what Sepulkit adds to the Agent Host Protocol.
 //! - [`extensions`]: the same for the extensions that agents and users write.
 //! - [`client`]: what every client needs. It starts a host, reconnects and never loses a prompt.
+//! - [`choices`]: what a host only does by itself if the user wants to pay for it.
 //! - [`devices`]: what a host says about the devices that may connect to it.
 //! - [`files`]: names of files.
 //! - [`frugal`]: sockets that still work when the system has no memory left for them.
@@ -22,6 +23,7 @@
 
 pub mod attention;
 pub mod automations;
+pub mod choices;
 pub mod client;
 pub mod devices;
 pub mod extension;

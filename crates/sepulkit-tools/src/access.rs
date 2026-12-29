@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use ignore::overrides::OverrideBuilder;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -157,15 +157,10 @@ impl Access {
         let mut wanted = OverrideBuilder::new(&root);
         // The slash makes it start at the folder and not anywhere below it.
         wanted.add(&format!("/{rest}")).map_err(broken)?;
-        let wanted = wanted.build().map_err(broken)?;
-        let mut walk = WalkBuilder::new(&root);
         // Not as `overrides`, because then a file that fits would count although Git ignores it.
-        let walk = walk
-            .hidden(false)
-            .filter_entry(|entry| entry.file_name() != ".git")
-            .build();
+        let wanted = wanted.build().map_err(broken)?;
         let mut found = Vec::new();
-        for entry in walk {
+        for entry in paths::walk(&root).build() {
             if cancel.is_cancelled() {
                 return Err("The search was interrupted.".into());
             }

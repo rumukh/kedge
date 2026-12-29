@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 use crate::{
     Parts, automations,
+    choices::Choices,
     connection::{self, Who},
     devices::Devices,
     handover::{self, Handover},
@@ -262,7 +263,7 @@ fn run(
     let settings = Settings::read(&place.folder).unwrap_or_else(|problem| {
         // The user needs a host to repair it.
         tracing::error!("{problem} The host starts without these settings.");
-        Settings::default()
+        Settings::careful()
     });
     let runtime = |name: &str, threads: Option<usize>| -> io::Result<Runtime> {
         let mut builder = Builder::new_multi_thread();
@@ -303,6 +304,8 @@ fn run(
     begin("getting ready");
     let parts = parts(place, &store).map_err(Problem::Other)?;
     let remembered = Remembered::open(&place.folder).map_err(Problem::Other)?;
+    let is_new = remembered.is_new() && store.list()?.is_empty();
+    let choices = Choices::open(&place.folder, &settings, &remembered, is_new);
     let own = own_folder().map_err(|error| Problem::Other(error.to_string()))?;
     let handover = Handover::new(&place.folder, &own, link.clone(), parts.patience);
     let stop = CancellationToken::new();
@@ -312,6 +315,7 @@ fn run(
     let ends = (work.handle().clone(), stop.clone());
     let found = Found {
         settings,
+        choices,
         store,
         remembered,
         devices,

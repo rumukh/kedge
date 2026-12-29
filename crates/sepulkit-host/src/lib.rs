@@ -24,6 +24,7 @@
 mod automations;
 mod branches;
 mod catalogue;
+mod choices;
 mod connection;
 mod content;
 mod costs;

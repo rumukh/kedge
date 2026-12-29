@@ -816,22 +816,28 @@ fn hold_up_looks(copilot: &Copilot) -> impl FnOnce() {
     move || drop(held)
 }
 
-/// The same. Here, one is enough.
+/// The same with something that's possible everywhere: the database of Copilot's app changes all the
+/// time, so for some seconds, nobody gets a copy of it that fits together.
 #[cfg(unix)]
 fn hold_up_looks(copilot: &Copilot) -> impl FnOnce() {
-    let file = copilot.session(2).folder.join("workspace.yaml");
-    fs::remove_file(&file).unwrap();
-    // Whoever opens this waits until somebody writes into it.
-    let made = Command::new("mkfifo").arg(&file).status();
-    assert!(made.unwrap().success());
-    move || {
-        // This waits for a reader, too. If something is broken, there may never be one.
-        thread::spawn(move || {
-            fs::write(&file, "").unwrap();
-            // The next look would wait again.
-            fs::remove_file(file).unwrap();
-        });
-    }
+    use std::{io::Seek, time::Duration};
+
+    let mut file = fs::File::create_new(copilot.home().join("data.db")).unwrap();
+    // It takes a while to copy that much and to find out that it's different by now.
+    file.set_len(200_000_000).unwrap();
+    let holds = Arc::new(());
+    let is_held = Arc::downgrade(&holds);
+    thread::spawn(move || {
+        for number in 0_u64.. {
+            if is_held.strong_count() == 0 {
+                return;
+            }
+            file.rewind().unwrap();
+            file.write_all(&number.to_le_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    move || drop(holds)
 }
 
 #[test]

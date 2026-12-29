@@ -15,6 +15,7 @@ futures-util.workspace = true
 sepulkit-contain.workspace = true
 sepulkit-core.workspace = true
 sepulkit-extension-messages.workspace = true
+sepulkit-paths.workspace = true
 sepulkit-store.workspace = true
 sepulkit-tools.workspace = true
 memchr.workspace = true
