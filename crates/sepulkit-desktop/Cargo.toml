@@ -8,28 +8,51 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "sepulkit-desktop"
+path = "src/main.rs"
+required-features = ["view"]
+
+[[example]]
+name = "desktop-pictures"
+required-features = ["view"]
+
+[features]
+default = ["view"]
+# The window. Without it, there's only what decides something, which the Android app uses, too.
+view = [
+    "dep:gpui-kit",
+    "dep:ignore",
+    "dep:sepulkit-easel",
+    "dep:sepulkit-supervisor",
+    "dep:tracing-subscriber",
+    "sepulkit-editor/view",
+    "sepulkit-panels/view",
+    "sepulkit-transcript/view",
+]
+
 [dependencies]
 ahp.workspace = true
 ahp-types.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
-gpui-kit.workspace = true
-ignore = "0.4.35"
+gpui-kit = { workspace = true, optional = true }
+ignore = { version = "0.4.35", optional = true }
 jiff.workspace = true
 sepulkit-core.workspace = true
-sepulkit-easel.workspace = true
+sepulkit-easel = { workspace = true, optional = true }
 sepulkit-editor.workspace = true
 sepulkit-link.workspace = true
 sepulkit-panels.workspace = true
-sepulkit-supervisor.workspace = true
+sepulkit-supervisor = { workspace = true, optional = true }
 sepulkit-transcript.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"] }
-uuid.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"], optional = true }
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"

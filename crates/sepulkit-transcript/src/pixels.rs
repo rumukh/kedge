@@ -1,16 +1,21 @@
 //! From the content of an image to its pixels. It can come from anywhere, so nothing in here trusts
 //! it: it can be damaged, claim to be huge, or be something else than an image.
 
+#[cfg(feature = "view")]
+use std::sync::Arc;
 use std::{
     io::Cursor,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Mutex, PoisonError},
 };
 
+#[cfg(feature = "view")]
 use gpui_kit::RenderImage;
 use image::{
-    DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, RgbaImage, imageops::FilterType,
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType,
     metadata::Orientation,
 };
+#[cfg(feature = "view")]
+use image::{Frame, RgbaImage};
 
 /// A small file can claim to be a huge picture, and that mustn't take all of the memory. This is
 /// enough for a photo with 50 million pixels.
@@ -24,7 +29,9 @@ const UNKNOWN: &str = "Sepulkit can't show this kind of picture.";
 
 /// For a closer look, an image has no more pixels than this, and no longer side. Graphics cards don't
 /// take much more.
+#[cfg(feature = "view")]
 const MOST_PIXELS: f32 = 16_000_000.0;
+#[cfg(feature = "view")]
 const LONGEST_SIDE: u32 = 8_192;
 
 /// The kinds of images that Sepulkit shows.
@@ -71,6 +78,7 @@ impl From<Format> for ImageFormat {
 }
 
 /// An image for a closer look.
+#[cfg(feature = "view")]
 #[derive(Clone, Debug)]
 pub struct Large {
     pub image: Arc<RenderImage>,
@@ -80,6 +88,7 @@ pub struct Large {
     pub format: Format,
 }
 
+#[cfg(feature = "view")]
 impl Large {
     pub fn read(content: &[u8]) -> Result<Self, &'static str> {
         let format = Format::of(content).ok_or(UNKNOWN)?;
@@ -147,6 +156,7 @@ pub fn shrink(image: DynamicImage, width: u32, height: u32) -> DynamicImage {
 
 /// What an image needs behind it, because parts of it are transparent and the rest would hardly be
 /// visible otherwise.
+#[cfg(feature = "view")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behind {
     Light,
@@ -154,6 +164,7 @@ pub enum Behind {
 }
 
 /// `None` if it can be seen on everything.
+#[cfg(feature = "view")]
 pub fn behind(pixels: &RgbaImage) -> Option<Behind> {
     /// Up to here, it's dark, and from there on, it's light.
     const DARK: u64 = 90;
@@ -178,6 +189,7 @@ pub fn behind(pixels: &RgbaImage) -> Option<Behind> {
 }
 
 /// Pixels in the way in which GPUI wants them: blue first.
+#[cfg(feature = "view")]
 pub fn for_screen(mut pixels: RgbaImage) -> Arc<RenderImage> {
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -192,6 +204,7 @@ mod tests {
     use super::*;
 
     /// Black writing on nothing can't be read in a dark window, and white writing not in a light one.
+    #[cfg(feature = "view")]
     #[test]
     fn everything_that_is_drawn_can_be_seen() {
         let drawn = |ink: [u8; 4], share: u32| {

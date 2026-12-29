@@ -219,7 +219,7 @@ fn cargo(arguments: &[&str], manifest: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// The folder with all of Sepulkit's code.
-fn root() -> PathBuf {
+pub fn root() -> PathBuf {
     // This program may come from another copy of the code that shares the build folder. Cargo says
     // which copy it's about when it starts it.
     let now = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);

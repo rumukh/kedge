@@ -1,5 +1,6 @@
 //! How Sepulkit programs on one machine find each other and talk.
 //!
+//! - [`attention`]: what needs the user, for a phone in a pocket.
 //! - [`place`]: the folder of a host, and the name of its pipe.
 //! - [`pipe`]: the local connection, which only the current user can open.
 //! - [`extension`]: what Sepulkit adds to the Agent Host Protocol.
@@ -17,6 +18,7 @@
 //!
 //! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
 
+pub mod attention;
 pub mod client;
 pub mod devices;
 pub mod extension;

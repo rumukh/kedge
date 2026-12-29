@@ -6,7 +6,7 @@ use sepulkit_core::{
     time::Timestamp,
 };
 use sepulkit_link::{
-    devices, extension,
+    attention, devices, extension,
     extensions::{EXTENSIONS, Panel},
 };
 use uuid::Uuid;
@@ -30,6 +30,7 @@ const LONGEST_NAME: usize = 256;
 pub enum Channel<'a> {
     Root,
     Host,
+    Attention,
     Devices,
     /// A session with this name.
     Session(&'a str),
@@ -50,6 +51,8 @@ impl<'a> Channel<'a> {
             Some(Self::Root)
         } else if uri == extension::HOST {
             Some(Self::Host)
+        } else if uri == attention::ATTENTION {
+            Some(Self::Attention)
         } else if uri == devices::DEVICES {
             Some(Self::Devices)
         } else if uri == EXTENSIONS {
@@ -83,6 +86,7 @@ pub fn talk(chat: &str) -> Option<Talk> {
         }),
         Channel::Root
         | Channel::Host
+        | Channel::Attention
         | Channel::Devices
         | Channel::Session(_)
         | Channel::Extensions
