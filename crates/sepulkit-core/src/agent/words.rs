@@ -30,6 +30,19 @@ pub(super) fn lost(read_only: bool) -> String {
 
 pub(super) const NO_OUTPUT: &str = "(No output.)";
 
+/// Comes before the output of a command. Otherwise, a test that passes would look like a proof that a
+/// change works that was never made.
+pub(super) fn without_changes(files: &[String]) -> String {
+    match files {
+        [file] => format!("[A change to {file} before this wasn't made, so this ran without it.]"),
+        files => format!(
+            "[{} changes before this weren't made, so this ran without them: {}]",
+            files.len(),
+            files.join(", ")
+        ),
+    }
+}
+
 pub(super) const NOT_STARTED: &str = "Not run: the user stopped you first.";
 
 /// The prompt follows. It may come from another agent.

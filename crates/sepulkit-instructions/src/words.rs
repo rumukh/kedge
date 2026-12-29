@@ -39,7 +39,7 @@ const WORK: [&str; 14] = [
     // changes.
     "What helps the user with their own work, such as a panel with TODO comments or test results, \
      belongs in Sepulkit and not in their project. That's what `ext` is for.",
-    // Sepulkit puts such a prompt between two steps and says nothing about it.
+    // Such a prompt comes between two steps. Only the calls that didn't run because of it say so.
     "If the user writes while you're at work, take it into account, then finish what's left, \
      unless they want something else instead.",
     "Before you change code, read what's around it. Follow the conventions you find, and use what's \

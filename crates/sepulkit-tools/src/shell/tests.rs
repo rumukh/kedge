@@ -15,7 +15,11 @@ use tempfile::TempDir;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::*;
-use crate::testing::{Session, link_folder, text, write_program};
+use crate::{
+    edit::{Edit, Write as WriteFile},
+    read::Read,
+    testing::{Session, link_folder, text, write_program},
+};
 
 /// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
 /// runs.
@@ -83,6 +87,71 @@ async fn output_errors_and_exit_code_come_back() {
             assert_eq!(outcome.details["exit_code"], json!(code), "{command}");
             assert_eq!(outcome.is_error, code != 0, "{command}");
         }
+    }
+}
+
+/// A model that has gone into a subfolder may believe that `read` and the others start there, too.
+#[tokio::test]
+async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
+    let _turn = turn().await;
+    let shell = &shells()[0];
+    let mut session = Session::new();
+    let folder = session.folder().to_owned();
+    fs::create_dir(folder.join("sub")).unwrap();
+    for file in ["a.txt", "sub/a.txt"] {
+        fs::write(folder.join(file), format!("{file}\n")).unwrap();
+    }
+    let (edit, write) = (Edit::new(Arc::default()), WriteFile::new(Arc::default()));
+    let whole = |file: &str| folder.join(file).display().to_string();
+    let (a, b) = (whole("a.txt"), whole("b.txt"));
+    for (command, [read, missing, edited, written]) in [
+        (
+            "echo here",
+            [
+                "a.txt\n",
+                "b.txt: it doesn't exist",
+                "Edited a.txt at line 1.",
+                "Created b.txt with 1 line.",
+            ]
+            .map(str::to_owned),
+        ),
+        (
+            "cd sub",
+            [
+                format!("a.txt\n[From {a}]"),
+                format!("{b}: it doesn't exist"),
+                format!("Edited {a} at line 1."),
+                format!("Created {b} with 1 line."),
+            ],
+        ),
+        (
+            "cd ..",
+            [
+                "a.txt\n",
+                "b.txt: it doesn't exist",
+                "Edited a.txt at line 1.",
+                "Created b.txt with 1 line.",
+            ]
+            .map(str::to_owned),
+        ),
+    ] {
+        run(&mut session, shell, command).await;
+        let change =
+            |from: &str, to: &str| json!({ "path": "a.txt", "old_text": from, "new_text": to });
+        let calls: [(&dyn Tool, Value, String); 5] = [
+            (&Read::new(), json!({ "path": "a.txt" }), read),
+            // Here, the call itself says it.
+            (&Read::new(), json!({ "path": a }), "a.txt\n".into()),
+            (&Read::new(), json!({ "path": "b.txt" }), missing),
+            (&edit, change("a.txt", "b"), edited),
+            (&write, json!({ "path": "b.txt", "content": "b" }), written),
+        ];
+        for (tool, arguments, expected) in calls {
+            let outcome = session.call(tool, arguments).await;
+            assert_eq!(text(&outcome), expected, "after {command}");
+        }
+        session.call(&edit, change("b", "a.txt")).await;
+        fs::remove_file(folder.join("b.txt")).unwrap();
     }
 }
 

@@ -596,6 +596,48 @@ fn a_prompt_that_is_taken_back_in_time_changes_nothing() {
     }
 }
 
+/// Models write a change and its test in one reply. A test that passes on the old file would look like
+/// a proof that the change works.
+#[test]
+fn a_command_says_which_changes_are_missing() {
+    let mut rig = Rig::new();
+    let run = |rig: &mut Rig, text: &str, is_error: bool| {
+        let call = rig.check(false, None);
+        assert_eq!(rig.runs().len(), 1);
+        rig.ran(call, outcome(text, is_error));
+    };
+    let edit = |file: &str| call("edit", &format!("{{\"path\":\"{file}\"}}"));
+    rig.send(say(1, "fix it", Delivery::Queue)).unwrap();
+    rig.reply(vec![edit("a.rs"), call("read", "{}"), call("shell", "{}")]);
+    run(&mut rig, "no match", true);
+    run(&mut rig, "old", false);
+    run(&mut rig, "PASS", false);
+
+    let broken = call("edit", "{\"path\":");
+    let calls = vec![edit("a.rs"), edit("b.rs"), broken, call("shell", "{}")];
+    let sent = rig.reply(calls);
+    let missing =
+        "Result: [A change to a.rs before this wasn't made, so this ran without it.] PASS";
+    assert_eq!(sent[2..], ["Result!: no match", "Result: old", missing]);
+    run(&mut rig, "edited", false);
+    let denied = rig.check(false, Some("It's outside."));
+    rig.send(Input::Decide {
+        call: denied,
+        decision: Decision::Deny { message: None },
+    })
+    .unwrap();
+    run(&mut rig, "FAIL", true);
+
+    // The next reply already knows about it.
+    let sent = rig.reply(vec![call("shell", "{}")]);
+    let missing = "Result!: [2 changes before this weren't made, so this ran without them: b.rs, a \
+                   file] FAIL";
+    assert_eq!(sent.last().unwrap(), missing);
+    run(&mut rig, "PASS", false);
+    let sent = rig.reply(vec![text("done")]);
+    assert_eq!(sent.last().unwrap(), "Result: PASS");
+}
+
 #[test]
 fn a_note_waits_for_a_reason_to_ask() {
     let mut rig = Rig::new();

@@ -121,6 +121,12 @@ struct Snapshot {
     variables: Variables,
 }
 
+/// Where the next command starts, by what the last one has left behind. `None` if none has ever left
+/// the session's folder.
+pub fn folder(state: &Value) -> Option<PathBuf> {
+    State::deserialize(state).ok()?.folder
+}
+
 impl Shell {
     /// Uses PowerShell on Windows and bash everywhere else.
     pub fn new(
