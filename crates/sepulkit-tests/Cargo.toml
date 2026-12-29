@@ -44,7 +44,7 @@ async-trait.workspace = true
 futures-util.workspace = true
 sepulkit-cli.workspace = true
 sepulkit-core.workspace = true
-sepulkit-desktop.workspace = true
+sepulkit-desktop = { workspace = true, features = ["view"] }
 sepulkit-extensions.workspace = true
 sepulkit-host.workspace = true
 sepulkit-instructions.workspace = true
@@ -110,10 +110,11 @@ base64.workspace = true
 flate2.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
-sepulkit-editor.workspace = true
+sepulkit-editor = { workspace = true, features = ["view"] }
+sepulkit-mobile.workspace = true
 sepulkit-package.workspace = true
-sepulkit-panels.workspace = true
-sepulkit-transcript.workspace = true
+sepulkit-panels = { workspace = true, features = ["view"] }
+sepulkit-transcript = { workspace = true, features = ["view"] }
 portable-pty.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -1,9 +1,9 @@
 //! Requests of extensions.
 //!
 //! They only reach servers that the user has approved, also after a redirect. A secret is put in at
-//! the last moment, and only for its own server. If that sends it back, the extension only sees which
-//! one it was. This is against mistakes: a server that changes a secret before it sends it back can
-//! still tell.
+//! the last moment, and only for its own server. If any server sends one back, now or later, the
+//! extension only sees which one it was. This is against mistakes: a server that changes a secret
+//! before it sends it back can still tell.
 
 use std::{cmp::Reverse, collections::BTreeMap, net::IpAddr, time::Duration};
 
@@ -20,6 +20,23 @@ use serde_json::{Map, Value, json};
 const LONGEST: Duration = Duration::from_secs(30);
 const LARGEST: usize = 10 << 20;
 const MOST_REDIRECTS: usize = 5;
+
+/// These are about the connection, and an extension has no say in that. With another `host`, the
+/// request would be for another server than the one that was approved. And nobody could find a secret
+/// in a compressed answer.
+const OF_THE_CONNECTION: [&str; 11] = [
+    "accept-encoding",
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
 
 /// How an extension writes a secret.
 const START: &str = "{{secret:";
@@ -81,7 +98,7 @@ fn is_near(url: &Url) -> bool {
 /// The answer for the engine: `status`, `headers`, and `text` or `base64`.
 pub async fn fetch(client: &Client, request: Request, asker: &Asker<'_>) -> Result<Value, String> {
     let name = shown(&request.url).to_owned();
-    let mut used = Secrets::default();
+    let mut used = Secrets::of(asker);
     let answer = tokio::time::timeout(LONGEST, follow(client, request, asker, &mut used)).await;
     match answer {
         Ok(answer) => answer.map_err(|problem| format!("{name}: {}", used.hide_in(&problem))),
@@ -136,8 +153,8 @@ async fn follow(
             if !is_first && (has_secret || is_private) {
                 continue;
             }
-            // Nobody could find a secret in a compressed answer.
-            if name.eq_ignore_ascii_case("accept-encoding") {
+            let is_it = |known: &&str| name.eq_ignore_ascii_case(known);
+            if OF_THE_CONNECTION.iter().any(is_it) {
                 continue;
             }
             let value = replace(value, &mut |name| used.find(name, &server, asker));
@@ -215,9 +232,11 @@ fn check(url: &str, asker: &Asker) -> Result<Url, String> {
     }
 }
 
-/// The secrets that a request has used.
-#[derive(Default)]
 struct Secrets {
+    /// All that the extension has, with their names. An answer can also have one that an earlier request
+    /// has left there.
+    known: Vec<(String, String)>,
+    /// Those of this request.
     used: Vec<Used>,
     problem: Option<String>,
 }
@@ -230,6 +249,20 @@ struct Used {
 }
 
 impl Secrets {
+    fn of(asker: &Asker) -> Self {
+        let needs = asker.needs.secrets.iter();
+        // The user may not have entered all of them.
+        let known = needs.filter_map(|need| {
+            let value = (asker.secret)(&need.name, &need.server).ok()?;
+            Some((need.name.clone(), value))
+        });
+        Self {
+            known: known.collect(),
+            used: Vec::new(),
+            problem: None,
+        }
+    }
+
     fn find(&mut self, name: &str, server: &str, asker: &Asker) -> Option<String> {
         let need = asker.needs.secrets.iter().find(|need| need.name == name);
         let value = match need {
@@ -274,11 +307,14 @@ impl Secrets {
     /// Takes them out of something that a server has sent, also if they're written as in an address
     /// or in JSON.
     fn hide(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+        let known = self.known.iter().map(|(name, value)| (name, value));
+        let used = self.used.iter().map(|it| (&it.name, &it.value));
         // Something this short isn't a secret, but could be anywhere.
-        let mut used: Vec<_> = self.used.iter().filter(|it| it.value.len() >= 6).collect();
+        let all = known.chain(used).filter(|(_, value)| value.len() >= 6);
+        let mut all: Vec<_> = all.collect();
         // One can be a part of another one.
-        used.sort_by_key(|it| Reverse(it.value.len()));
-        for Used { name, value, .. } in used {
+        all.sort_by_key(|(_, value)| Reverse(value.len()));
+        for (name, value) in all {
             let hidden = format!("{START}{name}{END}");
             let json = serde_json::to_string(value).unwrap_or_default();
             let json = json.strip_prefix('"').and_then(|it| it.strip_suffix('"'));
@@ -538,6 +574,44 @@ mod tests {
         let problem = ask(&format!("http://{}/", other.name), &headers, &needs).await;
         assert!(problem.unwrap_err().contains("the secret KEY is for"));
         assert_eq!(other.asked(), "");
+    }
+
+    /// It can also be there because of an earlier request.
+    #[tokio::test]
+    async fn an_answer_never_has_a_secret_that_this_request_has_not_used() {
+        let server = Server::start(answer("x-note: value/of KEY\r\n", "note: value/of KEY")).await;
+        let needs = needs(&[&server.name], &server.name);
+        let url = format!("http://{}/note", server.name);
+        let answer = ask(&url, &[], &needs).await.unwrap();
+        assert_eq!(answer["text"], "note: {{secret:KEY}}");
+        assert_eq!(answer["headers"]["x-note"], "{{secret:KEY}}");
+        assert!(!server.asked().contains("value"), "{}", server.asked());
+    }
+
+    #[tokio::test]
+    async fn an_extension_has_no_say_about_the_connection() {
+        let server = Server::start(answer("", "")).await;
+        let needs = needs(&[&server.name], &server.name);
+        let headers = [
+            ("Host", "other.example"),
+            ("Content-Length", "3"),
+            ("Transfer-Encoding", "chunked"),
+            ("Connection", "upgrade"),
+            ("Upgrade", "other"),
+            ("X-Own", "1"),
+        ];
+        let url = format!("http://{}/", server.name);
+        ask(&url, &headers, &needs).await.unwrap();
+        let asked = server.asked();
+        let lines: Vec<_> = asked.lines().collect();
+        let host = format!("host: {}", server.name);
+        assert!(
+            lines.contains(&&*host) && lines.contains(&"x-own: 1"),
+            "{asked}"
+        );
+        for gone in ["other", "content-length", "chunked", "upgrade"] {
+            assert!(!asked.contains(gone), "{gone}\n{asked}");
+        }
     }
 
     #[tokio::test]

@@ -7,6 +7,8 @@ use std::{
     time::Duration,
 };
 
+use tokio::{task::spawn_blocking, time::sleep};
+
 use crate::state::Process;
 
 #[cfg(unix)]
@@ -21,6 +23,9 @@ use windows as system;
 
 pub use system::Groups;
 
+/// How often to look at a process if the system doesn't say when it ends.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
 /// The process that calls this.
 pub fn this() -> io::Result<Process> {
     identify(std::process::id())
@@ -33,7 +38,44 @@ pub fn identify(number: u32) -> io::Result<Process> {
 
 /// Whether this process is still there.
 pub fn lives(process: &Process) -> bool {
+    #[cfg(test)]
+    tests::note_look(process);
     system::lives(process)
+}
+
+/// Returns when a process has ended, also if somebody else has started it. That can take days, so
+/// nobody looks at it in the meantime: the system says when it's time.
+pub async fn end_of(process: Process) {
+    until_gone(process, system::End::of(&process)).await;
+}
+
+/// `end` is an error if the system can't say it, such as Linux before 5.3.
+async fn until_gone(process: Process, end: io::Result<system::End>) {
+    // Only after somebody listens, so that it's the end of this process. Its number could belong to
+    // another one by now.
+    if is_there(process).await {
+        match end {
+            Ok(end) => end.wait().await,
+            Err(error) => {
+                tracing::warn!(
+                    ?process,
+                    %error,
+                    "the system can't say when this process ends, so this looks once a second"
+                );
+            }
+        }
+    }
+    // Some systems say it a moment too early.
+    let mut pause = Duration::from_millis(5);
+    while is_there(process).await {
+        sleep(pause).await;
+        pause = LOOK_EVERY.min(pause * 2);
+    }
+}
+
+async fn is_there(process: Process) -> bool {
+    let look = spawn_blocking(move || lives(&process));
+    look.await.unwrap_or(true)
 }
 
 /// A program that's running.
@@ -130,10 +172,41 @@ pub fn free_space(folder: &Path) -> io::Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::process::Stdio;
+pub(crate) mod tests {
+    use std::{
+        pin::pin,
+        process::{Child, Stdio},
+        sync::Mutex,
+    };
+
+    use tokio::time::timeout;
 
     use super::*;
+
+    /// Each time that somebody has looked whether a process is still there.
+    static LOOKS: Mutex<Vec<Process>> = Mutex::new(Vec::new());
+
+    pub fn note_look(process: &Process) {
+        LOOKS.lock().unwrap().push(*process);
+    }
+
+    pub fn looks_at(process: &Process) -> usize {
+        let looks = LOOKS.lock().unwrap();
+        looks.iter().filter(|it| *it == process).count()
+    }
+
+    /// A process that does nothing for a minute.
+    pub fn idler() -> (Child, Process) {
+        let (program, arguments): (_, &[&str]) = match cfg!(windows) {
+            true => ("ping", &["-n", "60", "127.0.0.1"]),
+            false => ("sleep", &["60"]),
+        };
+        let mut command = Command::new(program);
+        hide_window(command.args(arguments).stdout(Stdio::null()));
+        let child = command.spawn().unwrap();
+        let process = identify(child.id()).unwrap();
+        (child, process)
+    }
 
     #[test]
     fn a_process_is_recognised_until_it_has_ended() {
@@ -148,23 +221,27 @@ mod tests {
         // Nothing happens to us.
         kill(&other);
 
-        let mut sleep = match cfg!(windows) {
-            true => Command::new("ping"),
-            false => Command::new("sleep"),
-        };
-        let arguments: &[&str] = match cfg!(windows) {
-            true => &["-n", "60", "127.0.0.1"],
-            false => &["60"],
-        };
-        sleep.args(arguments).stdout(Stdio::null());
-        let mut child = sleep.spawn().unwrap();
-        let process = identify(child.id()).unwrap();
+        let (mut child, process) = idler();
         assert!(lives(&process));
         assert!(!wait(&process, Duration::ZERO));
         kill(&process);
         child.wait().unwrap();
         assert!(wait(&process, Duration::from_secs(5)));
         kill(&process);
+    }
+
+    #[tokio::test]
+    async fn an_end_is_noticed_if_the_system_cant_say_it() {
+        let (mut child, process) = idler();
+        let cant = Err(io::ErrorKind::Unsupported.into());
+        let mut end = pin!(until_gone(process, cant));
+        let early = timeout(Duration::from_millis(100), &mut end).await;
+        assert!(early.is_err(), "it's still there");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        end.await;
+        // It's gone, so nobody waits for anything.
+        end_of(process).await;
     }
 
     #[test]

@@ -11,7 +11,7 @@ The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stan
 - **Native and fast.** One Rust codebase, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui). No Electron and no browser engine.
 - **Self-extending.** The agent can add tools, panels, commands and themes to the running app. Broken extensions roll back on their own.
 - **Reliable.** Agents run in a background host that saves every step before acting on it. Closing or crashing the window doesn't stop them.
-- **Remote.** The desktop app can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
+- **Remote.** The desktop app and your phone can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
 - **Small.** Four agent tools: shell, read, edit and write.
 
 The first version uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
@@ -31,6 +31,8 @@ curl -fsSLO https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit
 tar -xzf sepulkit-linux-x86_64.tar.gz
 ./sepulkit-linux-x86_64/sepulkit install
 ```
+
+**Android 10 and later,** to see and answer your agents from your phone: [the app](https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit-android.apk). [docs/android.md](docs/android.md) says how to pair it with a computer.
 
 - **A later release** comes with `sepulkit update`, or with a button in the settings of the window. Your agents go on in it. Sepulkit only looks for one when you ask it to. For another device, it's `sepulkit --on NAME update`, or the button next to it under "Other devices".
 - **Back** to the last version, it's `sepulkit versions back` in any terminal, even if the window doesn't open any more.
@@ -55,7 +57,8 @@ The tests are `cargo test`. They also build what extensions need, and download [
 
 It's made for Windows. On Linux and macOS, it's a preview that nobody has worked with yet, and you only get it [from the code](#from-the-code), with `handover --desktop`. Your agents work in a program of their own, so they go on when you close the window.
 
-- **Your Copilot sessions are already in the list,** and you can go on with them. Sepulkit makes a copy in the background and never changes Copilot's files.
+- **Your Copilot sessions are already in the list,** and you can go on with them. Sepulkit makes a copy of each that you open, and never changes Copilot's files.
+- **Two things are up to you,** because they cost something while you do nothing: copying all of Copilot's sessions at once, which needs disk space, and keeping long conversations ready while you're away, which takes a few credits but saves many more when you come back. The first start asks for both and says what they cost. Until you answer, both are off. The settings (**Ctrl+,**) have them, too.
 - **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt at its next step, and Alt+Enter after it's done. Escape, twice, stops it.
@@ -80,7 +83,8 @@ sepulkit --help
 
 - **The agents run in the background,** in `sepulkit-host`. They go on when `sepulkit` ends, and also when the host was restarted.
 - **Scripts** get JSON with `--json` and can tell from the exit code how it ended. With `--id`, a command can be repeated and the prompt still runs only once.
-- **Sessions of the Copilot app and CLI** are there, too, and you can go on with them. Sepulkit makes a copy in the background and never changes Copilot's files. If you don't want a copy of everything, `sepulkit import --help` says how to turn that off.
+- **Sessions of the Copilot app and CLI** are there, too, and you can go on with them. Sepulkit makes a copy of each that you open, and never changes Copilot's files.
+- **What costs something is up to you:** copying all of Copilot's sessions, and keeping long conversations ready while you're away. The first time that you talk to an agent, `sepulkit` asks for both, one after the other, or you just write your prompt. `sepulkit settings` shows what they cost and changes them. Until you say yes, both are off.
 - **On other devices:** `sepulkit pair` shows a command to run on your PC or laptop, and a code to enter there. From then on, each command there also works with `--on NAME`. The first time, Windows asks whether others may connect to Sepulkit. Everything is encrypted. If the network is down, what you've asked for waits, and then happens once. [docs/server.md](docs/server.md) explains how to have your agents on a server.
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `sepulkit sign-in` shows a code to enter on any device.
 - **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md`. Best do that before the first prompt.

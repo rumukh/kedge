@@ -135,6 +135,8 @@ struct Connection {
     since: Timestamp,
     traffic: Traffic,
     end: CancellationToken,
+    /// See [`Devices::rest`].
+    rests: bool,
 }
 
 /// Somebody is pairing a device.
@@ -383,6 +385,7 @@ impl Devices {
                 since: now(),
                 traffic,
                 end: end.clone(),
+                rests: false,
             });
             known.saved.last_seen = Some(now());
             known.saved.address = Some(address.to_owned());
@@ -405,8 +408,13 @@ impl Devices {
 
     fn leave(self: Arc<Self>, visit: &Visit) {
         if let Some(known) = self.lock().find(&visit.key.id()) {
-            known.connections.retain(|it| it.number != visit.number);
-            known.saved.last_seen = Some(now());
+            let is_it = |it: &mut Connection| it.number == visit.number;
+            for gone in known.connections.extract_if(.., is_it) {
+                // It may have been silent for long before anybody noticed that nobody is there.
+                let silence = gone.traffic.arrivals.last().elapsed();
+                let seen = Timestamp(now().0.saturating_sub(silence.as_millis() as u64));
+                known.saved.last_seen = known.saved.last_seen.max(Some(seen));
+            }
         }
         self.tell(&visit.hub);
         // It's only for information, so it doesn't matter if this doesn't work. After an outage, many
@@ -414,6 +422,22 @@ impl Devices {
         if !self.will_save.swap(true, Ordering::Relaxed) {
             let work = self.work.clone();
             work.spawn_blocking(move || self.save());
+        }
+    }
+
+    /// This connection stays although nothing comes from it for long, because its device sleeps. If
+    /// the device is back, nobody is at the other end of the last one any more. So that one ends.
+    pub fn rest(&self, visit: &Visit) {
+        let mut inner = self.lock();
+        let Some(known) = inner.find(&visit.key.id()) else {
+            return;
+        };
+        for connection in &mut known.connections {
+            if connection.number == visit.number {
+                connection.rests = true;
+            } else if connection.rests {
+                connection.end.cancel();
+            }
         }
     }
 

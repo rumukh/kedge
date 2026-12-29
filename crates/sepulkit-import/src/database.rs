@@ -5,15 +5,17 @@
 //! to see it. We read the files like any others, and let SQLite open a copy.
 
 use std::{
-    collections::HashMap,
+    array,
+    collections::{HashMap, HashSet},
+    error::Error,
     fs::File,
     io::{self, Write},
     path::Path,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, OpenFlags, Row, Statement, config::DbConfig};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, limits::Limit};
 use sepulkit_core::time::Timestamp;
 use sha2::{Digest, Sha256};
 
@@ -25,6 +27,15 @@ const LOGS: [&str; 2] = ["-wal", "-journal"];
 
 /// Larger ones aren't worth the time.
 const LARGEST: u64 = 1024 * 1024 * 1024;
+
+/// How long all questions to it may take. For a real one, it's some milliseconds.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The longest text in bytes, and what all of them may take together.
+const LONGEST: i32 = 10_000_000;
+const MOST: usize = 200_000_000;
+/// What a row takes, even if there's nothing in it.
+const ROW: usize = 200;
 
 const ATTEMPTS: usize = 20;
 const PAUSE: Duration = Duration::from_millis(50);
@@ -131,9 +142,13 @@ fn hash_of(path: &Path, length: u64, mut copy: Option<&mut File>) -> io::Result<
     Ok(hash.finalize().into())
 }
 
-fn query(path: &Path) -> rusqlite::Result<App> {
+/// It could be from anyone, for example in a folder that somebody has copied from another computer.
+fn query(path: &Path) -> Result<App, Box<dyn Error + Send + Sync>> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let db = Connection::open_with_flags(path, flags)?;
+    let mut db = Connection::open_with_flags(path, flags)?;
+    let begun = Instant::now();
+    db.progress_handler(10_000, Some(move || begun.elapsed() > PATIENCE))?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, LONGEST)?;
     // Nobody needs this copy any more in a moment, so SQLite doesn't have to tidy it up.
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     db.execute_batch(
@@ -141,104 +156,105 @@ fn query(path: &Path) -> rusqlite::Result<App> {
          PRAGMA temp_store = MEMORY;
          PRAGMA trusted_schema = OFF;",
     )?;
-    let mut sessions = HashMap::new();
-    let mut statement = db.prepare("SELECT * FROM sessions")?;
-    let columns = Columns::of(
-        &statement,
-        [
-            "id",
-            "title",
-            "archived_at",
-            "created_at",
-            "updated_at",
-            "forked_from_session_id",
-        ],
-    );
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let [id, title, archived, created, changed, copy_of] = columns.values(row);
-        let Some(id) = id else { continue };
+    let mut left = MOST;
+    let mut app = App::default();
+    let names = [
+        "id",
+        "title",
+        "archived_at",
+        "created_at",
+        "updated_at",
+        "forked_from_session_id",
+    ];
+    let has_sessions = read_table(&db, "sessions", names, &mut left, |row| {
+        let [id, title, archived, created, changed, copy_of] = row;
+        let Some(id) = id else { return };
         let time = |text: Option<String>| parse_time(&text?);
-        sessions.insert(
-            id,
-            Details {
-                title,
-                is_archived: archived.is_some(),
-                created: time(created),
-                changed: time(changed),
-                copy_of,
-                project: None,
-            },
-        );
+        let details = Details {
+            title,
+            is_archived: archived.is_some(),
+            created: time(created),
+            changed: time(changed),
+            copy_of,
+            project: None,
+        };
+        app.sessions.insert(id, details);
+    })?;
+    if !has_sessions {
+        return Err("it has no sessions".into());
     }
-    drop(rows);
 
     // Older versions of the app may not have the other tables.
-    let mut app = App {
-        sessions,
-        projects: HashMap::new(),
-    };
     let mut projects = HashMap::new();
-    if let Ok(mut statement) = db.prepare("SELECT * FROM projects") {
-        let names = [
-            "id",
-            "name",
-            "main_repo_path",
-            "github_owner",
-            "github_repo",
-        ];
-        let columns = Columns::of(&statement, names);
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let [id, name, folder, owner, repository] = columns.values(row);
-            let (Some(id), Some(name), Some(folder)) = (id, name, folder) else {
-                continue;
-            };
-            let folder = plain(&folder).into();
-            let project = Project { folder, name };
-            if let Some((owner, repository)) = owner.zip(repository) {
-                let name = format!("{owner}/{repository}").to_lowercase();
-                app.projects.insert(name, project.clone());
-            }
-            projects.insert(id, project);
+    let names = [
+        "id",
+        "name",
+        "main_repo_path",
+        "github_owner",
+        "github_repo",
+    ];
+    read_table(&db, "projects", names, &mut left, |row| {
+        let [id, name, folder, owner, repository] = row;
+        let (Some(id), Some(name), Some(folder)) = (id, name, folder) else {
+            return;
+        };
+        let folder = plain(&folder).into();
+        let project = Project { folder, name };
+        if let Some((owner, repository)) = owner.zip(repository) {
+            let name = format!("{owner}/{repository}").to_lowercase();
+            app.projects.insert(name, project.clone());
         }
-    }
+        projects.insert(id, project);
+    })?;
 
     // Most sessions belong to a workspace. Then the app shows its name instead of the title, and
     // it's the workspace that gets archived.
-    let Ok(mut statement) = db.prepare("SELECT * FROM workspaces") else {
-        return Ok(app);
-    };
     let names = ["session_id", "name", "archived_at", "project_id"];
-    let columns = Columns::of(&statement, names);
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let [id, name, archived, project] = columns.values(row);
+    read_table(&db, "workspaces", names, &mut left, |row| {
+        let [id, name, archived, project] = row;
         let Some(details) = id.and_then(|id| app.sessions.get_mut(&id)) else {
-            continue;
+            return;
         };
         details.title = name.or(details.title.take());
         details.is_archived |= archived.is_some();
         details.project = project.and_then(|id| projects.get(&id).cloned());
-    }
+    })?;
     Ok(app)
 }
 
-/// Where some columns are. Other versions of the app may not have all of them.
-struct Columns<const N: usize>([Option<usize>; N]);
-
-impl<const N: usize> Columns<N> {
-    fn of(statement: &Statement<'_>, names: [&str; N]) -> Self {
-        Self(names.map(|name| statement.column_index(name).ok()))
+/// Passes on the texts in some columns of a table, row by row. Those that are empty are missing, and so
+/// are the columns that this version of the app doesn't have. Returns whether there's such a table.
+///
+/// Only an ordinary one counts. Whatever a view or a computed column has in it comes from a question to
+/// the database, and that could be about anything, without an end. `left` is what may still be read.
+fn read_table<const N: usize>(
+    db: &Connection,
+    table: &str,
+    names: [&str; N],
+    left: &mut usize,
+    mut take: impl FnMut([Option<String>; N]),
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let kind = "SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?1";
+    let kind = db.query_row(kind, [table], |row| row.get::<_, String>(0));
+    if kind.optional()?.as_deref() != Some("table") {
+        return Ok(false);
     }
-
-    /// The texts that aren't empty.
-    fn values(&self, row: &Row<'_>) -> [Option<String>; N] {
-        self.0.map(|column| {
-            let text = row.get::<_, Option<String>>(column?).ok()??;
+    let mut columns = db.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let columns = columns.query_map([table], |row| row.get(0))?;
+    let columns: HashSet<String> = columns.collect::<Result<_, _>>()?;
+    let wanted = names.map(|name| if columns.contains(name) { name } else { "NULL" });
+    let mut statement = db.prepare(&format!("SELECT {} FROM {table}", wanted.join(", ")))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let texts = array::from_fn(|column| {
+            let text = row.get::<_, Option<String>>(column).ok()??;
             Some(text).filter(|text| !text.trim().is_empty())
-        })
+        });
+        let size: usize = texts.iter().flatten().map(String::len).sum();
+        *left = left.checked_sub(ROW + size).ok_or("it's too large")?;
+        take(texts);
     }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -313,6 +329,44 @@ mod tests {
         assert_eq!(titles(&details)[1], ("b", Some("Title"), false));
         drop(app);
         fs::write(home.path().join(NAME), "nonsense").unwrap();
+        assert!(read(home.path(), scratch.path()).is_err());
+    }
+
+    #[test]
+    fn only_ordinary_tables_count() {
+        let (home, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let app = Connection::open(home.path().join(NAME)).unwrap();
+        app.execute_batch(SCHEMA).unwrap();
+        // Without the limit, this one would never end.
+        app.execute_batch(
+            "DROP TABLE workspaces;
+             CREATE VIEW workspaces AS
+                 WITH RECURSIVE all_of_them(number) AS
+                     (SELECT 1 UNION ALL SELECT number + 1 FROM all_of_them LIMIT 1000)
+                 SELECT 'b' AS session_id, 'Name ' || number AS name FROM all_of_them;
+             ALTER TABLE sessions ADD COLUMN computed TEXT AS (printf('%.*c', 1000, 'x'));",
+        )
+        .unwrap();
+        let details = read(home.path(), scratch.path()).unwrap().sessions;
+        assert_eq!(titles(&details)[1], ("b", Some("Title"), false));
+
+        let read_some = |left: &mut usize| {
+            let names = ["computed", "unknown", "title"];
+            read_table(&app, "sessions", names, left, |[computed, unknown, _]| {
+                assert_eq!((computed, unknown), (None, None));
+            })
+        };
+        let problem = read_some(&mut (3 * ROW)).unwrap_err();
+        assert_eq!(problem.to_string(), "it's too large");
+        let mut left = 4 * ROW;
+        assert!(read_some(&mut left).unwrap());
+        assert_eq!(left, ROW - "ChatTitle".len());
+
+        app.execute_batch(
+            "ALTER TABLE sessions RENAME TO others;
+             CREATE VIEW sessions AS SELECT * FROM others;",
+        )
+        .unwrap();
         assert!(read(home.path(), scratch.path()).is_err());
     }
 

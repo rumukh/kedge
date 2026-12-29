@@ -12,7 +12,8 @@
 //! the one before, and says which rows have changed. [`scroll`] finds out which of them are
 //! visible and where, [`select`] what a selection copies, and [`guard`] when an approval counts.
 //! All of that needs no window. The view draws, and turns what the user does into a
-//! [`Want`](want::Want) for the app.
+//! [`Want`](want::Want) for the app. Without the feature `view`, everything else is still there, for
+//! programs that draw it in another way.
 //!
 //! What extensions draw comes as a tree of [`parts`], and becomes rows, too: the views of their tools
 //! and code that they draw, see [`drawings`], but also whole panels, which have nothing to do with a
@@ -37,6 +38,7 @@ pub mod rich;
 pub mod scroll;
 pub mod select;
 pub mod spot;
+#[cfg(feature = "view")]
 pub mod view;
 pub mod want;
 pub mod words;

@@ -1,0 +1,2060 @@
+{
+  "orders": [
+    {
+      "do": "look",
+      "isVisible": true
+    },
+    {
+      "do": "touched"
+    },
+    {
+      "do": "listen",
+      "always": true
+    },
+    {
+      "do": "check"
+    },
+    {
+      "do": "putAway",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
+      "do": "networkChanged"
+    },
+    {
+      "do": "pair",
+      "address": "server.example:4750",
+      "code": "abcd-efgh"
+    },
+    {
+      "do": "pairWith",
+      "invitation": "SEPULKIT PAIR/K7QF-3M9T-XW2B-8HNJ/192.0.2.7/SERVER.EXAMPLE:4750"
+    },
+    {
+      "do": "forget",
+      "host": "3k9q-example"
+    },
+    {
+      "do": "rename",
+      "host": "3k9q-example",
+      "name": "Server"
+    },
+    {
+      "do": "settle",
+      "host": "3k9q-example",
+      "way": {
+        "is": "signIn",
+        "plainText": null
+      }
+    },
+    {
+      "do": "retitle",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "title": "Another title"
+    },
+    {
+      "do": "archive",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isArchived": true
+    },
+    {
+      "do": "markRead",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isRead": false
+    },
+    {
+      "do": "delete",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
+      "do": "list",
+      "search": "two words",
+      "most": 50
+    },
+    {
+      "do": "lookInto",
+      "host": "3k9q-example",
+      "folder": null
+    },
+    {
+      "do": "lookInto",
+      "host": "3k9q-example",
+      "folder": "/srv/"
+    },
+    {
+      "do": "workIn",
+      "host": "3k9q-example",
+      "folder": "/srv/site",
+      "session": null
+    },
+    {
+      "do": "workIn",
+      "host": "3k9q-example",
+      "folder": "/srv/site",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
+      "do": "open",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "folder": null
+    },
+    {
+      "do": "open",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "folder": "/srv/site"
+    },
+    {
+      "do": "close",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
+      "do": "see",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "first": 3,
+      "last": 9,
+      "share": 0.25,
+      "isEnd": false,
+      "isMoved": true
+    },
+    {
+      "do": "toggle",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "row": 4
+    },
+    {
+      "do": "tryAgain",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "row": 4
+    },
+    {
+      "do": "watch",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "buttons": [
+        16.0,
+        480.5
+      ],
+      "rows": [
+        {
+          "row": 8,
+          "height": 40.0,
+          "space": 4.0,
+          "start": 0.0,
+          "end": 40.0
+        }
+      ],
+      "isWatched": true
+    },
+    {
+      "do": "watch",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "buttons": null,
+      "rows": [],
+      "isWatched": false
+    },
+    {
+      "do": "answer",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "ticket": 2,
+      "allow": true
+    },
+    {
+      "do": "stop",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
+      "do": "resume",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "turn": "turn-1"
+    },
+    {
+      "do": "trust",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isTrusted": true
+    },
+    {
+      "do": "useModel",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "choice": {
+        "model": "example-large",
+        "level": "high",
+        "context": "long"
+      }
+    },
+    {
+      "do": "useModel",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "choice": {
+        "model": "example-large",
+        "level": null,
+        "context": null
+      }
+    },
+    {
+      "do": "hideNote",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "An image is missing."
+    },
+    {
+      "do": "again",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
+      "do": "loadImage",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "image": "ab12",
+      "most": 512
+    },
+    {
+      "do": "loadImage",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "image": "ab12",
+      "most": null
+    },
+    {
+      "do": "attach",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "file": "/data/new/1.jpg",
+      "name": "holiday.jpg",
+      "mediaType": "image/jpeg",
+      "width": 2048,
+      "height": 1536
+    },
+    {
+      "do": "attach",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "file": "/data/new/2.png",
+      "name": null,
+      "mediaType": "image/png",
+      "width": 40,
+      "height": 30
+    },
+    {
+      "do": "detach",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "image": "cd34"
+    },
+    {
+      "do": "write",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "Half a thou"
+    },
+    {
+      "do": "send",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "Hello 🎉",
+      "when": "now"
+    },
+    {
+      "do": "send",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "And then?",
+      "when": "later"
+    },
+    {
+      "do": "takeBack",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "prompt": "prompt-1"
+    }
+  ],
+  "shows": [
+    {
+      "show": "hosts",
+      "hosts": [
+        {
+          "id": "3k9q-example",
+          "name": "Server",
+          "address": "server.example:4750",
+          "canChange": true,
+          "connection": "connecting",
+          "problem": null,
+          "seen": 1798500000000,
+          "version": "0.3.0",
+          "alerts": "looking",
+          "need": {
+            "title": "Server is almost ready",
+            "text": "It says why.",
+            "isUrgent": false,
+            "code": null,
+            "page": null,
+            "ways": []
+          }
+        },
+        {
+          "id": "3k9q-example",
+          "name": "Server",
+          "address": "server.example:4750",
+          "canChange": true,
+          "connection": "there",
+          "problem": null,
+          "seen": 1798500000000,
+          "version": "0.3.0",
+          "alerts": "on",
+          "need": {
+            "title": "Everything that somebody can do",
+            "text": "It says why.",
+            "isUrgent": true,
+            "code": null,
+            "page": null,
+            "ways": [
+              {
+                "label": "Sign in with GitHub",
+                "way": {
+                  "is": "signIn",
+                  "plainText": null
+                }
+              },
+              {
+                "label": "Don't save it",
+                "way": {
+                  "is": "signIn",
+                  "plainText": false
+                }
+              },
+              {
+                "label": "Save as plain text",
+                "way": {
+                  "is": "signIn",
+                  "plainText": true
+                }
+              },
+              {
+                "label": "Cancel",
+                "way": {
+                  "is": "signOut"
+                }
+              },
+              {
+                "label": "Not now",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "callOff"
+                }
+              },
+              {
+                "label": "Stop them and change",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "interrupt"
+                }
+              },
+              {
+                "label": "Keep waiting",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "wait"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "3k9q-example",
+          "name": "Server",
+          "address": "server.example:4750",
+          "canChange": true,
+          "connection": "there",
+          "problem": null,
+          "seen": 1798500000000,
+          "version": "0.3.0",
+          "alerts": "tooOld",
+          "need": {
+            "title": "Enter this code",
+            "text": "It says why.",
+            "isUrgent": true,
+            "code": "ABCD-1234",
+            "page": {
+              "address": "https://example.com/device",
+              "name": "example.com"
+            },
+            "ways": [
+              {
+                "label": "Cancel",
+                "way": {
+                  "is": "signOut"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "3k9q-example",
+          "name": "Server",
+          "address": "server.example:4750",
+          "canChange": true,
+          "connection": "away",
+          "problem": "Nobody answers.",
+          "seen": 1798500000000,
+          "version": "0.3.0",
+          "alerts": "away",
+          "need": null
+        },
+        {
+          "id": "3k9q-example",
+          "name": "Server",
+          "address": "server.example:4750",
+          "canChange": true,
+          "connection": "away",
+          "problem": "Nobody answers.",
+          "seen": 1798500000000,
+          "version": "0.3.0",
+          "alerts": "off",
+          "need": null
+        },
+        {
+          "id": "3k9q-example",
+          "name": "Server",
+          "address": "server.example:4750",
+          "canChange": true,
+          "connection": "lockedOut",
+          "problem": null,
+          "seen": 1798500000000,
+          "version": "0.3.0",
+          "alerts": "lockedOut",
+          "need": null
+        }
+      ]
+    },
+    {
+      "show": "hosts",
+      "hosts": []
+    },
+    {
+      "show": "list",
+      "list": {
+        "sessions": [
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "unsent",
+            "state": "draft",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "unsent",
+            "state": "waits",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "needsYou",
+            "state": "asks",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "working",
+            "state": "works",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "needsYou",
+            "state": "failed",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "new",
+            "state": "new",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "unsent": 1,
+            "isRead": false,
+            "isArchived": false,
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "rest",
+            "state": "quiet",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "unsent": 1,
+            "isRead": true,
+            "isArchived": true,
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": null
+          },
+          {
+            "key": {
+              "host": "3k9q-example",
+              "session": "ahp-session:/example"
+            },
+            "title": "Fix the build",
+            "section": "rest",
+            "state": "damaged",
+            "project": "example",
+            "place": "Server",
+            "isThere": true,
+            "activity": "Running cargo test",
+            "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
+            "changed": 1798500000000,
+            "started": 1798400000000,
+            "damage": "The file is damaged."
+          }
+        ],
+        "more": 12,
+        "isComing": true
+      }
+    },
+    {
+      "show": "models",
+      "host": "3k9q-example",
+      "models": [
+        {
+          "id": "example-large",
+          "name": "Example Large",
+          "size": "200k tokens",
+          "levels": [
+            "low",
+            "high"
+          ],
+          "contexts": [
+            {
+              "tier": "long",
+              "label": "Long",
+              "about": "Up to 1M tokens. It costs twice as much.",
+              "isDefault": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "show": "folders",
+      "host": "3k9q-example",
+      "folders": {
+        "are": "recent",
+        "folders": [
+          {
+            "path": "/srv/site/",
+            "name": "site",
+            "shown": "/srv/site"
+          },
+          {
+            "path": "/srv/app/",
+            "name": "app",
+            "shown": "/srv/app"
+          }
+        ]
+      }
+    },
+    {
+      "show": "folders",
+      "host": "3k9q-example",
+      "folders": {
+        "are": "inside",
+        "folder": {
+          "path": "/srv/site/",
+          "name": "site",
+          "shown": "/srv/site"
+        },
+        "canWork": true,
+        "above": "/srv/",
+        "folders": [
+          {
+            "path": "/srv/site/a/",
+            "name": "site/a",
+            "shown": "/srv/site/a"
+          }
+        ],
+        "isComing": false,
+        "problem": "There's no such folder."
+      }
+    },
+    {
+      "show": "begun",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "folder": "/srv/site"
+    },
+    {
+      "show": "talk",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "talk": {
+        "title": "Fix the build",
+        "project": "example",
+        "place": "Server",
+        "folder": "/home/example/code",
+        "isTrusted": true,
+        "isNew": true,
+        "isArchived": true,
+        "model": "Example Large, high",
+        "choice": {
+          "model": "example-large",
+          "level": "high",
+          "context": "long"
+        },
+        "price": "Another level costs about 2 credits.",
+        "turn": "turn-1",
+        "isAsking": true,
+        "isStopping": false,
+        "isThere": true,
+        "onlyWatched": "This phone may only watch.",
+        "trouble": "The session can't be shown.",
+        "isGone": false,
+        "isComing": true,
+        "notes": [
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "none"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": true,
+            "way": "trust"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "model"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "folder"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "again"
+          },
+          {
+            "text": "The folder isn't trusted.",
+            "isObstacle": false,
+            "way": "hide"
+          }
+        ],
+        "waiting": [
+          {
+            "id": "prompt-1",
+            "line": "And then?",
+            "pictures": 2,
+            "when": "later",
+            "isThere": false,
+            "problem": "Nobody answers."
+          }
+        ]
+      }
+    },
+    {
+      "show": "talk",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "talk": {
+        "title": "",
+        "project": null,
+        "place": "",
+        "folder": null,
+        "isTrusted": null,
+        "isNew": false,
+        "isArchived": false,
+        "model": null,
+        "choice": null,
+        "price": null,
+        "turn": null,
+        "isAsking": false,
+        "isStopping": false,
+        "isThere": false,
+        "onlyWatched": null,
+        "trouble": null,
+        "isGone": false,
+        "isComing": false,
+        "notes": [],
+        "waiting": []
+      }
+    },
+    {
+      "show": "rows",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isNew": true,
+      "changes": [
+        {
+          "at": 0,
+          "remove": 0,
+          "rows": [
+            {
+              "id": 0,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "older",
+                "problem": null
+              }
+            },
+            {
+              "id": 1,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "older",
+                "problem": "Nobody answers."
+              }
+            },
+            {
+              "id": 2,
+              "gap": 2,
+              "content": {
+                "is": "prompt",
+                "text": {
+                  "text": "Look at main.rs and example.com",
+                  "styles": [
+                    8,
+                    15,
+                    24,
+                    20,
+                    31,
+                    16
+                  ],
+                  "links": [
+                    {
+                      "start": 8,
+                      "end": 15,
+                      "label": "src/main.rs:12"
+                    },
+                    {
+                      "start": 20,
+                      "end": 31,
+                      "address": "https://example.com",
+                      "isOnlyThere": true,
+                      "label": "https://example.com"
+                    }
+                  ]
+                },
+                "author": "Laptop",
+                "at": 1798500000000,
+                "isFirst": true,
+                "isLast": true,
+                "isCode": false,
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "before.png",
+                    "size": [
+                      1200,
+                      800
+                    ]
+                  },
+                  {
+                    "id": "ab12",
+                    "name": "after"
+                  }
+                ],
+                "attachments": [
+                  "notes.txt"
+                ],
+                "fold": "Show all 120 lines"
+              }
+            },
+            {
+              "id": 3,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "text",
+                "text": {
+                  "text": "Look at main.rs and example.com",
+                  "styles": [
+                    8,
+                    15,
+                    24,
+                    20,
+                    31,
+                    16
+                  ],
+                  "links": [
+                    {
+                      "start": 8,
+                      "end": 15,
+                      "label": "src/main.rs:12"
+                    },
+                    {
+                      "start": 20,
+                      "end": 31,
+                      "address": "https://example.com",
+                      "isOnlyThere": true,
+                      "label": "https://example.com"
+                    }
+                  ]
+                },
+                "heading": 2,
+                "isThought": false,
+                "nest": {
+                  "inside": "ql",
+                  "shared": 1,
+                  "markers": [
+                    "2.",
+                    "[x]"
+                  ]
+                },
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "chart.png",
+                    "size": [
+                      640,
+                      480
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": 4,
+              "gap": 4,
+              "content": {
+                "is": "text",
+                "text": {
+                  "text": "Plain."
+                },
+                "heading": 0,
+                "isThought": true,
+                "nest": {
+                  "inside": "",
+                  "shared": 0,
+                  "markers": []
+                }
+              }
+            },
+            {
+              "id": 5,
+              "gap": 5,
+              "level": 1,
+              "content": {
+                "is": "code",
+                "text": {
+                  "text": "fn main() {}"
+                },
+                "info": "rust",
+                "isFirst": true,
+                "isLast": false,
+                "nest": {
+                  "inside": "",
+                  "shared": 0,
+                  "markers": []
+                }
+              }
+            },
+            {
+              "id": 6,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "table",
+                "columns": [
+                  {
+                    "side": 2,
+                    "least": 3.5,
+                    "most": 12.0
+                  }
+                ],
+                "rows": [
+                  [
+                    {
+                      "text": "Head"
+                    }
+                  ],
+                  [
+                    {
+                      "text": "Look at main.rs and example.com",
+                      "styles": [
+                        8,
+                        15,
+                        24,
+                        20,
+                        31,
+                        16
+                      ],
+                      "links": [
+                        {
+                          "start": 8,
+                          "end": 15,
+                          "label": "src/main.rs:12"
+                        },
+                        {
+                          "start": 20,
+                          "end": 31,
+                          "address": "https://example.com",
+                          "isOnlyThere": true,
+                          "label": "https://example.com"
+                        }
+                      ]
+                    }
+                  ]
+                ],
+                "hasHead": true,
+                "nest": {
+                  "inside": "",
+                  "shared": 0,
+                  "markers": []
+                },
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "cell"
+                  }
+                ]
+              }
+            },
+            {
+              "id": 7,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "rule",
+                "nest": {
+                  "inside": "ql",
+                  "shared": 1,
+                  "markers": [
+                    "2.",
+                    "[x]"
+                  ]
+                }
+              }
+            },
+            {
+              "id": 8,
+              "gap": 2,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "thought",
+                  "isOver": true
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 9,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "group",
+                  "isLive": true,
+                  "hasProblem": false
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 10,
+              "gap": 4,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "group",
+                  "isLive": false,
+                  "hasProblem": true
+                },
+                "title": {
+                  "text": "4 calls"
+                },
+                "code": null,
+                "note": "",
+                "took": null,
+                "since": 1798500000000,
+                "isOpen": null
+              }
+            },
+            {
+              "id": 11,
+              "gap": 5,
+              "level": 1,
+              "content": {
+                "is": "caption",
+                "text": {
+                  "text": "Output"
+                }
+              }
+            },
+            {
+              "id": 12,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "images",
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "chart.png",
+                    "size": [
+                      640,
+                      480
+                    ]
+                  }
+                ],
+                "isStrip": false
+              }
+            },
+            {
+              "id": 13,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "images",
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "shot.png"
+                  },
+                  {
+                    "id": "ab12",
+                    "name": "shot.png"
+                  },
+                  {
+                    "id": "ab12",
+                    "name": "shot.png"
+                  }
+                ],
+                "isStrip": true
+              }
+            },
+            {
+              "id": 14,
+              "gap": 2,
+              "content": {
+                "is": "images",
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "old.png",
+                    "isMissing": true
+                  }
+                ],
+                "isStrip": false
+              }
+            },
+            {
+              "id": 15,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "box",
+                "text": {
+                  "text": "cargo test"
+                },
+                "isCommand": true,
+                "isFirst": true,
+                "isLast": true
+              }
+            },
+            {
+              "id": 16,
+              "gap": 4,
+              "content": {
+                "is": "diff",
+                "text": {
+                  "text": "old\nnew"
+                },
+                "lines": [
+                  {
+                    "sign": "-",
+                    "number": 3,
+                    "start": 0,
+                    "end": 3,
+                    "changed": [
+                      0,
+                      3
+                    ]
+                  },
+                  {
+                    "sign": "+",
+                    "goesOn": true,
+                    "start": 4,
+                    "end": 7
+                  }
+                ],
+                "isFirst": true,
+                "isLast": false
+              }
+            },
+            {
+              "id": 17,
+              "gap": 5,
+              "level": 1,
+              "content": {
+                "is": "fold",
+                "text": "120 more lines"
+              }
+            },
+            {
+              "id": 18,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "toggle",
+                "text": "What that means",
+                "isOpen": true
+              }
+            },
+            {
+              "id": 19,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "extension",
+                "name": "charts"
+              }
+            },
+            {
+              "id": 20,
+              "gap": 2,
+              "content": {
+                "is": "drawing"
+              }
+            },
+            {
+              "id": 21,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "question",
+                "title": "The agent wants to run a command",
+                "device": "Server",
+                "reason": {
+                  "text": "Look at main.rs and example.com",
+                  "styles": [
+                    8,
+                    15,
+                    24,
+                    20,
+                    31,
+                    16
+                  ],
+                  "links": [
+                    {
+                      "start": 8,
+                      "end": 15,
+                      "label": "src/main.rs:12"
+                    },
+                    {
+                      "start": 20,
+                      "end": 31,
+                      "address": "https://example.com",
+                      "isOnlyThere": true,
+                      "label": "https://example.com"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "id": 22,
+              "gap": 4,
+              "content": {
+                "is": "footer",
+                "end": "done",
+                "parts": [
+                  "12 s",
+                  "0.3 credits"
+                ]
+              }
+            },
+            {
+              "id": 23,
+              "gap": 5,
+              "level": 1,
+              "content": {
+                "is": "working",
+                "activity": "Running cargo test",
+                "since": 1798500000000,
+                "asks": false,
+                "isViewOnly": false,
+                "isStopping": true,
+                "problem": "Nobody answers."
+              }
+            },
+            {
+              "id": 24,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "done"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 25,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "edit",
+                  "status": "done"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 26,
+              "gap": 2,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "read",
+                  "status": "done"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 27,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "other",
+                  "status": "done"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 28,
+              "gap": 4,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "active"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 29,
+              "gap": 5,
+              "level": 1,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "asks"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 30,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "done"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 31,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "failed"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 32,
+              "gap": 2,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "unclear"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 33,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "over"
+                },
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
+              }
+            },
+            {
+              "id": 34,
+              "gap": 4,
+              "content": {
+                "is": "remark",
+                "text": {
+                  "text": "The network"
+                },
+                "sign": "info"
+              }
+            },
+            {
+              "id": 35,
+              "gap": 5,
+              "level": 1,
+              "content": {
+                "is": "remark",
+                "text": {
+                  "text": "The network"
+                },
+                "sign": "warning"
+              }
+            },
+            {
+              "id": 36,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "remark",
+                "text": {
+                  "text": "The network"
+                },
+                "sign": "want"
+              }
+            },
+            {
+              "id": 37,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "remark",
+                "text": {
+                  "text": "The network"
+                },
+                "sign": "change"
+              }
+            },
+            {
+              "id": 38,
+              "gap": 2,
+              "content": {
+                "is": "remark",
+                "text": {
+                  "text": "The network"
+                },
+                "sign": "quote"
+              }
+            },
+            {
+              "id": 39,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "choice",
+                "device": "Server",
+                "isViewOnly": false,
+                "known": "all",
+                "answer": true,
+                "problem": null
+              }
+            },
+            {
+              "id": 40,
+              "gap": 4,
+              "content": {
+                "is": "choice",
+                "device": "Server",
+                "isViewOnly": false,
+                "known": "coming",
+                "answer": null,
+                "problem": null
+              }
+            },
+            {
+              "id": 41,
+              "gap": 5,
+              "level": 1,
+              "content": {
+                "is": "choice",
+                "device": "Server",
+                "isViewOnly": false,
+                "known": "failed",
+                "answer": null,
+                "problem": "Nobody answers."
+              }
+            },
+            {
+              "id": 42,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "choice",
+                "device": "Server",
+                "isViewOnly": true,
+                "known": "hidden",
+                "answer": null,
+                "problem": null
+              }
+            },
+            {
+              "id": 43,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "failure",
+                "turn": "turn-1",
+                "text": {
+                  "text": "The model couldn't be reached."
+                },
+                "way": "over",
+                "isResuming": false,
+                "problem": null
+              }
+            },
+            {
+              "id": 44,
+              "gap": 2,
+              "content": {
+                "is": "failure",
+                "turn": "turn-1",
+                "text": {
+                  "text": "The model couldn't be reached."
+                },
+                "way": "prompt",
+                "isResuming": false,
+                "problem": null
+              }
+            },
+            {
+              "id": 45,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "failure",
+                "turn": "turn-1",
+                "text": {
+                  "text": "The model couldn't be reached."
+                },
+                "way": "elsewhere",
+                "isResuming": false,
+                "problem": null
+              }
+            },
+            {
+              "id": 46,
+              "gap": 4,
+              "content": {
+                "is": "failure",
+                "turn": "turn-1",
+                "text": {
+                  "text": "The model couldn't be reached."
+                },
+                "way": "resume",
+                "isResuming": true,
+                "problem": null
+              }
+            },
+            {
+              "id": 47,
+              "gap": 5,
+              "level": 1,
+              "content": {
+                "is": "failure",
+                "turn": "turn-1",
+                "text": {
+                  "text": "The model couldn't be reached."
+                },
+                "way": "signIn",
+                "isResuming": false,
+                "problem": null
+              }
+            },
+            {
+              "id": 48,
+              "gap": 0,
+              "isAsked": true,
+              "content": {
+                "is": "footer",
+                "end": "stopped",
+                "parts": []
+              }
+            },
+            {
+              "id": 49,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "footer",
+                "end": "failed",
+                "parts": []
+              }
+            },
+            {
+              "id": 50,
+              "gap": 2,
+              "content": {
+                "is": "footer",
+                "end": "steered",
+                "parts": []
+              }
+            },
+            {
+              "id": 51,
+              "gap": 3,
+              "level": 1,
+              "isAsked": true,
+              "content": {
+                "is": "footer",
+                "end": "unfinished",
+                "parts": []
+              }
+            }
+          ]
+        }
+      ],
+      "place": {
+        "row": 3,
+        "share": 0.5
+      }
+    },
+    {
+      "show": "rows",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isNew": false,
+      "changes": [
+        {
+          "at": 7,
+          "remove": 2,
+          "rows": []
+        }
+      ],
+      "place": null
+    },
+    {
+      "show": "draft",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "Half a thou"
+    },
+    {
+      "show": "returned",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "And then?"
+    },
+    {
+      "show": "attached",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "images": [
+        {
+          "id": "cd34",
+          "name": "holiday.jpg",
+          "file": "/data/images/cd34"
+        },
+        {
+          "id": "ef56",
+          "name": null,
+          "file": "/data/images/ef56"
+        }
+      ],
+      "done": "/data/new/2.png"
+    },
+    {
+      "show": "attached",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "images": [],
+      "done": null
+    },
+    {
+      "show": "image",
+      "image": "ab12",
+      "most": 512,
+      "picture": {
+        "is": "there",
+        "file": "/cache/images/ab12-512"
+      }
+    },
+    {
+      "show": "image",
+      "image": "ab12",
+      "most": null,
+      "picture": {
+        "is": "failed",
+        "problem": "This picture is damaged."
+      }
+    },
+    {
+      "show": "noticeOver",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
+      "show": "awake",
+      "isNeeded": true
+    },
+    {
+      "show": "checked"
+    },
+    {
+      "show": "problem",
+      "text": "That didn't work."
+    },
+    {
+      "show": "notSaved",
+      "problem": null
+    },
+    {
+      "show": "notSaved",
+      "problem": "The disk is full."
+    },
+    {
+      "show": "crashed"
+    },
+    {
+      "show": "pairing",
+      "state": {
+        "is": "trying"
+      }
+    },
+    {
+      "show": "pairing",
+      "state": {
+        "is": "done",
+        "host": "3k9q-example",
+        "name": "Server"
+      }
+    },
+    {
+      "show": "pairing",
+      "state": {
+        "is": "failed",
+        "problem": "The code is wrong."
+      }
+    },
+    {
+      "show": "ready",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "ready": {
+        "is": "unseen"
+      }
+    },
+    {
+      "show": "ready",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "ready": {
+        "is": "soon"
+      }
+    },
+    {
+      "show": "ready",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "ready": {
+        "is": "now",
+        "ticket": 2
+      }
+    },
+    {
+      "show": "notice",
+      "notice": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "kind": "asks",
+        "title": "Fix the build",
+        "place": "Server",
+        "text": "Needs your answer: Run cargo test",
+        "at": 1798500000000,
+        "rings": true
+      }
+    },
+    {
+      "show": "notice",
+      "notice": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "kind": "failed",
+        "title": "Fix the build",
+        "place": "Server",
+        "text": "Needs your answer: Run cargo test",
+        "at": 1798500000000,
+        "rings": false
+      }
+    },
+    {
+      "show": "notice",
+      "notice": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "kind": "done",
+        "title": "Fix the build",
+        "place": "Server",
+        "text": "Needs your answer: Run cargo test",
+        "at": 1798500000000,
+        "rings": false
+      }
+    }
+  ],
+  "squares": [
+    "#######.#..###......#.#######",
+    "#.....#.###.#.#.#.....#.....#",
+    "#.###.#...###..####.#.#.###.#",
+    "#.###.#...#...#..#.#..#.###.#",
+    "#.###.#.####.....####.#.###.#",
+    "#.....#.#..#.###...##.#.....#",
+    "#######.#.#.#.#.#.#.#.#######",
+    "........#.#######...#........",
+    "###..##.###...#....#.####..##",
+    "..#.##.####..##..#.###.....##",
+    "......#....#..##.#..#..#..#..",
+    "..#.#....#...##.....#.#.##..#",
+    "##...#####.##.#.#.#...###.#.#",
+    "..##.#..##..####...#.####.#..",
+    "#..##.#...#.#..#.##.###.##.##",
+    "###.....#.#######.#.#..#...#.",
+    "##.##.#...#.....###.#..##..#.",
+    ".##....#..#..####....######.#",
+    "##....#.####.#######.#..##.#.",
+    "..#......##....#..#.##..##.##",
+    "##.####.#.#####.##..######...",
+    "........#.#.#..##.#.#...###..",
+    "#######.....##...##.#.#.#.#..",
+    "#.....#.#..##.##.#.##...#..##",
+    "#.###.#..#..####.##.#####....",
+    "#.###.#..#......#..#.##.#.##.",
+    "#.###.#.##.####.##..##.#.#.##",
+    "#.....#.##......#..#..###.#.#",
+    "#######.#.#####.#.####.##.###"
+  ]
+}

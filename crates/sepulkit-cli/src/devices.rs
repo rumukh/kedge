@@ -17,6 +17,7 @@ use sepulkit_link::{
     remote::{
         address::Address,
         code::Code,
+        invitation::Invitation,
         key::DeviceKey,
         known::{Device, Known},
         pairing::{own_name, pair},
@@ -36,7 +37,7 @@ use crate::{
     editor,
     link::{self, Link, Result, Talk},
     once::{DONE, INTERRUPTED, line, print_json},
-    screen::{has_user, note},
+    screen::{has_user, note, print_squares},
     work::{ago, clock, only_for_users, short_id},
 };
 
@@ -120,6 +121,7 @@ fn explain(link: &Link, shown: &PairingCode, rights: Rights) -> Result<()> {
     let code: Code = shown.code.parse()?;
     let addresses = shown.addresses.iter().map(|it| it.parse());
     let addresses = addresses.collect::<Result<Vec<Address>>>()?;
+    let invitation = Invitation::new(code.clone(), addresses.clone());
     let addresses: Vec<String> = addresses.iter().map(Address::to_string).collect();
     let (here, everything) = match link.there() {
         Some(name) => (format!("on {name}"), "everything"),
@@ -129,7 +131,13 @@ fn explain(link: &Link, shown: &PairingCode, rights: Rights) -> Result<()> {
         [best, others @ ..] => (best.as_str(), others),
         [] => ("ADDRESS", &[][..]),
     };
-    line("Run this on the other device:\n");
+    // Without a network, there's nothing to scan.
+    let squares = invitation.squares().filter(|_| !addresses.is_empty());
+    let is_shown = squares.is_some_and(|squares| print_squares(&squares));
+    line(match is_shown {
+        true => "\nOn a phone, open Sepulkit and scan this. On a computer, run:\n",
+        false => "Run this on the other device:\n",
+    });
     line(&format!("  sepulkit pair {best}\n"));
     line("It asks for this code:\n");
     line(&format!("  {code}\n"));

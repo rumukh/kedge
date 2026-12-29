@@ -2,7 +2,7 @@
 
 use sepulkit_core::{
     message::{Cost, CostUnit},
-    model::{ModelError, ModelErrorKind, ModelInfo, PriceStep},
+    model::{CachePrices, ModelError, ModelErrorKind, ModelInfo, PriceStep},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -105,20 +105,29 @@ impl Prices {
         (input > 1.0 || output > 1.0).then_some(step)
     }
 
-    /// How much more a token costs that the server doesn't find in its cache. Our requests put it
-    /// there again, and with many models, that costs more than only reading it.
-    fn of_forgetting(&self) -> Option<Cost> {
+    /// If a server doesn't find something in its cache, our requests put it there again. With many
+    /// models, that costs more than only reading it.
+    fn of_cache(&self) -> Option<CachePrices> {
         let writes = [self.cache_write_price, self.cache_write_1h_price];
         let new = writes
             .into_iter()
             .flatten()
             .fold(self.input_price?, f64::max);
-        let more = new - self.cache_read_price?;
-        let nanos = more * 1e9 / self.batch_size.filter(|size| *size > 0.0)?;
-        (nanos > 0.0).then_some(Cost {
-            nanos: nanos.round() as u64,
+        let size = self.batch_size.filter(|size| *size > 0.0)?;
+        let of_token = |price: f64| Cost {
+            nanos: (price * 1e9 / size).round() as u64,
             unit: CostUnit::CopilotAiCredit,
-        })
+        };
+        let (found, forgotten) = (of_token(self.cache_read_price?), of_token(new));
+        (forgotten.nanos > found.nanos).then_some(CachePrices { found, forgotten })
+    }
+}
+
+/// How much more a token costs that the server doesn't find in its cache.
+fn of_forgetting(prices: CachePrices) -> Cost {
+    Cost {
+        nanos: prices.forgotten.nanos - prices.found.nanos,
+        ..prices.found
     }
 }
 
@@ -189,6 +198,7 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
         let prices = prices(&entry.id, entry.billing).unwrap_or_default();
         let efforts = entry.supported_reasoning_efforts.unwrap_or_default();
         let forgets = !efforts.is_empty() && !can_change_effort(&entry.id);
+        let cache_prices = prices.of_cache();
         Some(Candidate {
             adaptive_thinking: supports.adaptive_thinking,
             default_effort: entry.default_reasoning_effort,
@@ -199,7 +209,8 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 cache_minutes: None,
                 cache_minutes_from_start: None,
                 cache_renews: false,
-                new_effort_price: prices.of_forgetting().filter(|_| forgets),
+                new_effort_price: cache_prices.filter(|_| forgets).map(of_forgetting),
+                cache_prices,
                 id: entry.id,
                 name: entry.name,
                 vendor: entry.vendor.unwrap_or_default(),
@@ -329,8 +340,15 @@ mod tests {
                     "batchSize": 1_000_000,
                 } },
             }] });
-            let price = candidates(list).unwrap()[0].info.new_effort_price;
-            assert_eq!(price.map(|price| price.nanos), expected, "{id}");
+            let info = &candidates(list).unwrap()[0].info;
+            let price = info.new_effort_price.map(|price| price.nanos);
+            assert_eq!(price, expected, "{id}");
+            let prices = info.cache_prices;
+            let prices = prices.map(|it| (it.found.nanos, it.forgotten.nanos));
+            // A token costs a millionth of these, and the user pays for the cache as well.
+            let new = input.max(write).max(write_1h);
+            let expected = (new > 0).then_some((read * 1_000, new * 1_000));
+            assert_eq!(prices, expected, "{id}");
         }
     }
 }

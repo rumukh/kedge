@@ -27,7 +27,10 @@ use sepulkit_import::{
     Background, Found, FoundState, ImportError, Importer, List, News, Progress, Recent, Source,
     What,
 };
-use sepulkit_link::extension::{ImportProblem, ImportReport};
+use sepulkit_link::{
+    choices::NotCopied,
+    extension::{ImportProblem, ImportReport},
+};
 use sepulkit_store::{Listed, Store, StoreError};
 
 use crate::{
@@ -48,11 +51,13 @@ const SHORT_FIRST_LOOK: Duration = Duration::from_millis(300);
 /// The command line connects each time that somebody uses it, so not every client gets a new look.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 
+/// How large the copy of a session is, compared with Copilot's log. With 303 sessions, 14.5 GB
+/// became 8.9 GB, and with every fifth of them, it was a bit more than two thirds.
+const SIZE_OF_COPY: f64 = 0.65;
+
 pub struct Imports {
     /// `None` if there's nothing to import from.
     importer: Option<Importer>,
-    /// Whether everything gets imported, or only what the user opens.
-    imports_all: bool,
     background: Mutex<Option<Background>>,
     state: Mutex<State>,
     /// Somebody may be waiting for a change of `state`.
@@ -80,8 +85,6 @@ struct State {
     problems: Vec<String>,
     /// How many of this round are left. `None` if nothing is being imported.
     left: Option<u32>,
-    /// Whether this round imports everything that it has found.
-    imports: bool,
     /// The number of the last round that was finished.
     finished: u64,
     /// Everything that was imported, in this order.
@@ -97,13 +100,7 @@ struct Known {
 
 impl Imports {
     /// `folder` is Sepulkit's own, and `copilot` the one of GitHub Copilot's programs.
-    pub fn new(
-        store: &Store,
-        folder: &Path,
-        copilot: Option<&Path>,
-        imports_all: bool,
-        models: &[ModelInfo],
-    ) -> Self {
+    pub fn new(store: &Store, folder: &Path, copilot: Option<&Path>, models: &[ModelInfo]) -> Self {
         let importer = copilot.and_then(|copilot| {
             let importer = Importer::with_home(store.clone(), &folder.join("import"), copilot);
             // Everything else works without it.
@@ -117,7 +114,6 @@ impl Imports {
         }
         Self {
             importer,
-            imports_all,
             background: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -131,11 +127,19 @@ impl Imports {
             return;
         };
         self.lock().looked = Some(Instant::now());
+        let imports_all = host.choices.imports_all();
         let host = host.clone();
-        let background = importer.start(self.imports_all, move |news| {
+        let background = importer.start(imports_all, move |news| {
             host.imports.hear(&host, news);
         });
         *self.background() = Some(background);
+    }
+
+    /// Whether everything gets imported, or only what the user opens. Counts at once.
+    pub fn set_all(&self, imports_all: bool) {
+        if let Some(background) = &*self.background() {
+            background.set_imports_all(imports_all);
+        }
     }
 
     /// Blocks for a moment, until nothing happens in the background any more.
@@ -197,6 +201,23 @@ impl Imports {
         (summaries.collect(), is_looking)
     }
 
+    /// What there's still to copy, for whoever wants to know what that costs. `None` if there's
+    /// nothing, or before the first look.
+    pub fn not_copied(&self) -> Option<NotCopied> {
+        let state = self.lock();
+        let known = state.known.iter();
+        let missing = known.filter(|(id, it)| !it.is_in_store && !state.failed.contains_key(id));
+        let (mut sessions, mut bytes) = (0, 0);
+        for (_, known) in missing {
+            sessions += 1;
+            bytes += known.found.size;
+        }
+        (sessions > 0).then_some(NotCopied {
+            sessions,
+            bytes: (bytes as f64 * SIZE_OF_COPY) as u64,
+        })
+    }
+
     fn hear(&self, host: &Host, news: News) {
         match news {
             News::Found { list, imports } => {
@@ -205,7 +226,6 @@ impl Imports {
                 self.compare(host, list);
                 let mut state = self.lock();
                 state.left = Some(left).filter(|left| imports && *left > 0);
-                state.imports = imports;
             }
             News::Progress { .. } => return,
             News::LongContext(is_wanted) => return host.follow_copilot(is_wanted),
@@ -230,14 +250,12 @@ impl Imports {
                 tracing::error!("couldn't look for sessions: {problem}");
                 let mut state = self.lock();
                 state.has_looked = true;
-                state.imports = false;
                 state.problems = vec![problem];
             }
-            News::Finished { round } => {
+            News::Finished { round, has_all } => {
                 let mut state = self.lock();
                 state.finished = round;
                 state.left = None;
-                let has_all = state.imports;
                 drop(state);
                 if has_all {
                     let change = |memory: &mut Memory| memory.has_imported = true;
@@ -248,8 +266,11 @@ impl Imports {
                 }
             }
         }
-        let left = self.lock().left;
-        host.about.change(&host.hub, |state| state.importing = left);
+        host.about.change(&host.hub, |state| {
+            state.importing = self.lock().left;
+            let memory = host.remembered.get();
+            state.choices = Some(host.choices.show(&memory, self.not_copied()));
+        });
         self.changed.notify_all();
     }
 
@@ -524,6 +545,7 @@ impl Imports {
         match importer.import(id, watch) {
             Ok(imported) => {
                 self.has_imported(host, id, imported.session, imported.what);
+                host.show_choices();
                 Ok(())
             }
             Err(ImportError::Stopped) => Err(ImportError::Stopped),

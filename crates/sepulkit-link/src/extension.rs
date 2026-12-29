@@ -8,6 +8,7 @@
 //! | [`Identity`] in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
 //! | [`Welcome`], in the same place | What a client on another device may do, and where the device can be reached |
 //! | [`ADDRESSES_CHANGED`] and [`LISTENING`], for other devices | Where the host can be reached from now on, and that it's still receiving a long message |
+//! | [`Introduction`] in the parameters of `initialize` | A phone in a pocket doesn't say anything for long, and it isn't gone |
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
@@ -17,12 +18,14 @@
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
+//! | [`CHOOSE`](crate::choices::CHOOSE) | Whether the host does something by itself that costs disk space or credits |
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
 //! | [`ImageInText`] in the `contentRef`s of answers | Where in the text an image belongs, and how large it is |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
+//! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Sepulkit runs |
 //! | Everything in [`versions`](crate::versions) | Changing Sepulkit itself while it runs |
@@ -40,6 +43,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::{
+    choices::Choices,
     devices::Rights,
     extensions::Question,
     files,
@@ -89,6 +93,10 @@ pub struct Welcome {
     /// Only for clients on other devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<AboutDevice>,
+    /// Only for clients that [rest](Introduction::rests): for so many seconds, they don't have to say
+    /// anything. If it's missing, the host doesn't know that some do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence: Option<u32>,
 }
 
 /// Hosts that don't say anything about rights don't know any devices either.
@@ -104,8 +112,20 @@ impl From<Identity> for Welcome {
             home: None,
             path_style: None,
             device: None,
+            silence: None,
         }
     }
+}
+
+/// What a client on another device can say about itself when it says hello for the first time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Introduction {
+    /// Whether it sleeps most of the time and still wants to hear of something. Then the host waits
+    /// much longer until it takes the connection for dead, see [`Welcome::silence`]. Each device has
+    /// one of these connections at most: a new one ends the last one.
+    #[serde(default)]
+    pub rests: bool,
 }
 
 /// The device that a host is on.
@@ -118,8 +138,9 @@ pub struct AboutDevice {
     pub addresses: Vec<Address>,
 }
 
-/// A notification for everyone who follows [`HOST`], with [`AddressesChanged`]. The device can be
-/// reached at other addresses now. It's better to know them before the old ones stop working.
+/// A notification for everyone who follows [`HOST`] or [`ATTENTION`](crate::attention::ATTENTION),
+/// with [`AddressesChanged`]. The device can be reached at other addresses now. It's better to know
+/// them before the old ones stop working.
 pub const ADDRESSES_CHANGED: &str = "x-sepulkit/addressesChanged";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -355,6 +376,10 @@ pub struct HostState {
     /// Sepulkit is about to change to another version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<VersionChange>,
+    /// Whether the host does what costs something. Missing if it can't be asked, because it's from
+    /// before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Choices>,
     /// How the last change has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<ChangeEnd>,
@@ -851,6 +876,7 @@ mod tests {
             importing: Some(3),
             running: None,
             change: None,
+            choices: None,
             last_change: None,
         };
 

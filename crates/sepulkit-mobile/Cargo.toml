@@ -1,0 +1,39 @@
+[package]
+name = "sepulkit-mobile"
+description = "The half of the Android app that decides"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahp-types.workspace = true
+jiff.workspace = true
+sepulkit-core.workspace = true
+sepulkit-desktop.workspace = true
+sepulkit-editor.workspace = true
+sepulkit-highlight.workspace = true
+sepulkit-link.workspace = true
+sepulkit-transcript.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+# `cargo rustc --crate-type cdylib` makes the library for the phone. Everything else only needs a crate
+# like any other.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.5"
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+
+[dev-dependencies]
+ahp.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+tempfile.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

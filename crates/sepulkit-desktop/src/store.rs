@@ -20,7 +20,7 @@ use ahp_types::{common::Uri, state::ModelSelection};
 use bytes::Bytes;
 use sepulkit_core::{blob::BlobId, id::PromptId};
 use sepulkit_editor::{Draft, Image};
-use sepulkit_panels::area::{Tabs, Written};
+use sepulkit_panels::names::{Tabs, Written};
 use sepulkit_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
@@ -465,7 +465,8 @@ pub fn load_images(folder: &Path, draft: &mut Draft) {
     }
 }
 
-fn image_path(folder: &Path, blob: &BlobId) -> Option<PathBuf> {
+/// Where the content of an image is. `None` if this can't be its name.
+pub fn image_path(folder: &Path, blob: &BlobId) -> Option<PathBuf> {
     let is_plain = !blob.0.is_empty() && blob.0.bytes().all(|byte| byte.is_ascii_alphanumeric());
     is_plain.then(|| folder.join(IMAGES).join(&blob.0))
 }

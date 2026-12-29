@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ahp_types::common::Uri;
 use gpui_kit::{
     AnyView, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
-    InteractiveElement, SharedString, Subscription, Task, Window, WindowBounds,
+    InteractiveElement, ScrollHandle, SharedString, Subscription, Task, Window, WindowBounds,
     component::{WindowExt as _, button::ButtonVariant, notification::Notification},
 };
 use sepulkit_link::client::Failure;
@@ -15,6 +15,7 @@ use super::{
     commands,
     devices::DevicesPage,
     files::{is_choosing, show_in_folder},
+    first_run::FirstRun,
     hosts::{Changed, Hosts, Show},
     icon::Icon,
     latest::Updated,
@@ -92,6 +93,10 @@ pub struct Frame {
     looked: Instant,
     painter: Option<Painter>,
     alerts: Vec<alerts::Alert>,
+    /// On the page without a session.
+    first_run: Entity<FirstRun>,
+    /// For that page.
+    scroll: ScrollHandle,
     picker: Option<picker::Picker>,
     viewer: Option<viewer::Open>,
     renaming: Option<session::Renaming>,
@@ -120,6 +125,7 @@ impl Frame {
         rest::watch(window);
         let list = cx.new(|cx| List::new(hosts.clone(), window, cx));
         let extending = extensions::Extending::new(&hosts, window, cx);
+        let first_run = cx.new(|cx| FirstRun::new(hosts.clone(), HostId::here(), cx));
         let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.subscribe_in(&hosts, window, |this, _, changed, window, cx| {
@@ -187,6 +193,8 @@ impl Frame {
             looked: Instant::now(),
             painter: Painter::of(window),
             alerts: Vec::new(),
+            first_run,
+            scroll: ScrollHandle::new(),
             picker: None,
             viewer: None,
             renaming: None,

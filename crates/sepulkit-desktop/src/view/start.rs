@@ -17,6 +17,7 @@ use gpui_kit::{
 
 use super::{
     commands::{self, tip},
+    first_run::FirstRun,
     folder_picker::{self, FolderPicker, Picked},
     hosts::{Changed, Hosts},
     icon::Icon,
@@ -64,6 +65,7 @@ pub struct Start {
     is_locked: bool,
     /// Why the host doesn't trust it.
     problem: Option<SharedString>,
+    first_run: Entity<FirstRun>,
     scroll: ScrollHandle,
     /// The step that's on the screen.
     step: Option<Step>,
@@ -87,6 +89,8 @@ impl Start {
                     News::About if changed.host == this.host => this.leave_it_to_the_host(cx),
                     // Which devices there are, and which of them are there.
                     News::Device | News::Connection => {}
+                    // Whether it's the first one.
+                    News::List if changed.host == this.host => {}
                     _ => return,
                 }
                 cx.notify();
@@ -99,6 +103,7 @@ impl Start {
                 cx.notify();
             }),
         ];
+        let first_run = cx.new(|cx| FirstRun::new(hosts.clone(), host.clone(), cx));
         Self {
             hosts,
             host,
@@ -108,6 +113,7 @@ impl Start {
             has_trusted: false,
             is_locked: false,
             problem: None,
+            first_run,
             scroll: ScrollHandle::new(),
             step: None,
             _subscriptions: subscriptions,
@@ -141,6 +147,7 @@ impl Start {
     /// From now on, it's about the folders of this one.
     pub fn set_host(&mut self, host: HostId, window: &mut Window, cx: &mut Context<Self>) {
         self.host = host.clone();
+        self.first_run = cx.new(|cx| FirstRun::new(self.hosts.clone(), host.clone(), cx));
         self.picker
             .update(cx, |picker, cx| picker.set_host(host, window, cx));
         self.change_folder(window, cx);
@@ -439,11 +446,18 @@ impl Render for Start {
                 (step, self.chosen(&folder, cx))
             }
         };
+        let sessions = &self.host(cx).sessions;
+        let is_first = sessions.is_complete && !sessions.has_own();
         // It gets longer and shorter while the user types, so it isn't in the middle.
-        let above = div().h(relative(0.14)).flex_shrink(FIRST);
+        let above = div().h(relative(0.14));
+        let above = match is_first {
+            // What a new user is asked comes a moment later than the rest, which stays where it is.
+            true => above.flex_none(),
+            false => above.flex_shrink(FIRST),
+        };
         let parts = [Some(title), devices, Some(div().child(body))];
         let parts = parts.into_iter().flatten().map(|part| part.flex_none());
-        let parts: Vec<_> = [above].into_iter().chain(parts).collect();
+        let mut parts: Vec<_> = [above].into_iter().chain(parts).collect();
         if self.step.replace(step) != Some(step) {
             // In a low window, only a part of it is on the screen.
             match step {
@@ -451,6 +465,11 @@ impl Render for Start {
                 // The buttons are at the end.
                 Step::Trust => self.scroll.scroll_to_bottom(),
             }
+        }
+        // One question at a time is enough.
+        if is_first && step != Step::Trust {
+            let first_run = div().pt(cx.space(1.5)).child(self.first_run.clone());
+            parts.extend([div().flex_1(), first_run.flex_none()]);
         }
         let parts = parts.into_iter();
         let parts = parts.map(|part| part.w_full().max_w(cx.space(WIDEST)));

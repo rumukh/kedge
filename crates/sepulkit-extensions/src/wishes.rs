@@ -34,6 +34,8 @@ pub struct Asking {
     pub needs: Arc<Needs>,
     /// The one of the session.
     pub folder: PathBuf,
+    /// See [`Place`](crate::Place).
+    pub is_far: bool,
     /// This only finds out what the user is asked. Before they have answered, nothing may happen.
     pub only_asks: bool,
     /// Whether it may change files and run programs: the folder is trusted, or the user has approved
@@ -47,6 +49,8 @@ const ONLY_ASKS: &str = "`confirm` only says what the user is asked, and they ha
                          it can't use servers and programs or change files. `run` can do that.";
 const UNTRUSTED: &str = "This folder isn't trusted. So only a tool can do this here, after the \
                          user has approved the call.";
+const FAR: &str = "This session was imported, and its folder is on another computer. So files and \
+                   programs can't be used before the user goes on with it.";
 
 impl Asking {
     fn reach(&self) -> Reach {
@@ -101,6 +105,14 @@ impl Outside {
         match want {
             Want::Fetch { .. } | Want::WriteFile { .. } | Want::Run { .. } if asking.only_asks => {
                 Err(ONLY_ASKS.into())
+            }
+            Want::ReadFile { .. }
+            | Want::WriteFile { .. }
+            | Want::FindFiles { .. }
+            | Want::Run { .. }
+                if asking.is_far =>
+            {
+                Err(FAR.into())
             }
             Want::Sleep { ms } => tokio::select! {
                 () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(json!(null)),

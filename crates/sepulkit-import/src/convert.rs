@@ -1216,7 +1216,7 @@ impl<O: Output> Speaker<'_, O> {
         &mut self,
         tool: &str,
         text: &str,
-        structured: &Value,
+        structured: &event::Json,
     ) -> Result<Vec<Picture>, ImportError> {
         let mut pictures = Vec::new();
         for (number, image) in published::images(tool, text, structured)

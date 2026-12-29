@@ -16,6 +16,7 @@ pub mod choices;
 pub mod commands;
 pub mod devices;
 pub mod files;
+pub mod first_run;
 pub mod folder_picker;
 pub mod frame;
 pub mod hosts;
@@ -29,6 +30,7 @@ pub mod pane;
 pub mod preferences;
 #[cfg(windows)]
 mod rest;
+mod squares;
 pub mod start;
 #[cfg(not(windows))]
 #[path = "others.rs"]

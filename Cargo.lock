@@ -5868,6 +5868,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6768,6 +6774,7 @@ dependencies = [
  "semver",
  "sepulkit-link",
  "sepulkit-supervisor",
+ "sepulkit-text",
  "serde",
  "serde_json",
  "similar 3.3.0",
@@ -6821,6 +6828,7 @@ dependencies = [
  "sepulkit-editor",
  "sepulkit-link",
  "sepulkit-panels",
+ "sepulkit-paths",
  "sepulkit-supervisor",
  "sepulkit-transcript",
  "serde",
@@ -6907,6 +6915,7 @@ dependencies = [
  "sepulkit-contain",
  "sepulkit-core",
  "sepulkit-extension-messages",
+ "sepulkit-paths",
  "sepulkit-store",
  "sepulkit-tools",
  "serde",
@@ -6947,6 +6956,7 @@ dependencies = [
  "sepulkit-instructions",
  "sepulkit-link",
  "sepulkit-models",
+ "sepulkit-paths",
  "sepulkit-store",
  "sepulkit-supervisor",
  "sepulkit-tools",
@@ -7010,6 +7020,7 @@ dependencies = [
  "ahp-types",
  "aws-lc-rs",
  "base64",
+ "qrcodegen",
  "rustix",
  "rustls",
  "same-file",
@@ -7024,6 +7035,31 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "sepulkit-mobile"
+version = "0.5.0"
+dependencies = [
+ "ahp",
+ "ahp-types",
+ "image",
+ "jiff 0.2.46",
+ "jni",
+ "sepulkit-core",
+ "sepulkit-desktop",
+ "sepulkit-editor",
+ "sepulkit-highlight",
+ "sepulkit-link",
+ "sepulkit-transcript",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -7078,6 +7114,14 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "sepulkit-paths"
+version = "0.5.0"
+dependencies = [
+ "ignore",
+ "tempfile",
 ]
 
 [[package]]
@@ -7140,6 +7184,7 @@ dependencies = [
  "sepulkit-host",
  "sepulkit-instructions",
  "sepulkit-link",
+ "sepulkit-mobile",
  "sepulkit-package",
  "sepulkit-panels",
  "sepulkit-supervisor",
@@ -7176,6 +7221,7 @@ dependencies = [
  "pulldown-cmark",
  "rustix",
  "sepulkit-core",
+ "sepulkit-paths",
  "serde",
  "serde_json",
  "similar 3.3.0",

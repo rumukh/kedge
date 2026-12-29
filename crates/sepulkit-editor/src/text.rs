@@ -2,8 +2,7 @@
 
 use std::ops::Range;
 
-/// Stands for a chip. Nothing else in the text has it, see [`clean`](crate::clean::clean).
-pub const CHIP: char = '\u{fffc}';
+pub use crate::content::CHIP;
 
 /// Positions are bytes and always lie between two characters. Lines end with `\n` and nothing else.
 #[derive(Clone, Debug)]

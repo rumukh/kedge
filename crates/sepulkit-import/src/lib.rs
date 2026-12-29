@@ -35,6 +35,7 @@
 //! See the modules `convert` for what becomes what, `import` for what happens the second time, and
 //! `journal` and `files` for how the logs are read.
 
+mod attempts;
 mod background;
 mod calls;
 mod choice;
@@ -320,6 +321,11 @@ pub enum ImportError {
     Newer,
     #[error("The import was stopped.")]
     Stopped,
+    #[error(
+        "Sepulkit has ended several times while it was importing this session. So it only tries that \
+         again when you want it to, for example when you open it."
+    )]
+    TooManyAttempts,
     #[error("Copilot's files can't be read: {0}")]
     Read(#[source] io::Error),
     #[error("An image can't be saved: {0}")]
