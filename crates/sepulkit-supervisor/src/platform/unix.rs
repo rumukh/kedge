@@ -9,6 +9,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Read},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -16,6 +17,7 @@ use std::{
 };
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+use tokio::io::{Interest, unix::AsyncFd};
 use uuid::Uuid;
 
 use super::Program;
@@ -44,6 +46,49 @@ pub fn kill(process: &Process) {
     if let Some(id) = id(process).filter(|_| lives(process)) {
         let _ = kill_process(id, Signal::KILL);
     }
+}
+
+/// Hears when a process ends. Whoever doesn't need that any more can drop it.
+pub struct End(AsyncFd<OwnedFd>);
+
+impl End {
+    /// Fails if it has ended already, or if this system can't do that.
+    pub fn of(process: &Process) -> io::Result<Self> {
+        let id = id(process).ok_or(io::ErrorKind::NotFound)?;
+        let signal = signal_at_end(id)?;
+        // SAFETY: It's open, and stays so until its only owner drops it.
+        #[allow(unsafe_code)]
+        let signal = unsafe { AsyncFd::register_with_interest(signal, Interest::READABLE) };
+        Ok(Self(signal?))
+    }
+
+    pub async fn wait(&self) {
+        // If this fails, somebody has to look.
+        let _ = self.0.readable().await;
+    }
+}
+
+/// It can be read when the process has ended. Linux has this since 5.3.
+#[cfg(target_os = "linux")]
+fn signal_at_end(id: Pid) -> io::Result<OwnedFd> {
+    use rustix::process::{PidfdFlags, pidfd_open};
+    Ok(pidfd_open(id, PidfdFlags::empty())?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_at_end(id: Pid) -> io::Result<OwnedFd> {
+    use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
+    let flags = ProcessEvents::EXIT;
+    let end = EventFilter::Proc { pid: id, flags };
+    let end = Event::new(end, EventFlags::ADD, std::ptr::null_mut());
+    let queue = kqueue()?;
+    let mut nothing: [Event; 0] = [];
+    // SAFETY: Only a file could be closed too early, and this is about a process.
+    #[allow(unsafe_code)]
+    unsafe {
+        kevent(&queue, &[end], &mut nothing, Some(Duration::ZERO))?;
+    }
+    Ok(queue)
 }
 
 pub fn programs_in(folder: &Path) -> io::Result<Vec<Program>> {
