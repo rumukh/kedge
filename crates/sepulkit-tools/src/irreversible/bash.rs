@@ -1,14 +1,14 @@
 //! Takes bash scripts apart.
 
-use super::{Command, DEEPEST, Piece, Reader, Step, Word};
+use super::{Command, DEEPEST, NO_END, Piece, Reader, Step, TOO_LONG, Word};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
     // On Windows, bash mostly comes with Git, and that one drops them wherever they are. Elsewhere
     // they're characters like any other.
     if cfg!(windows) && script.contains('\r') {
-        return Parser::new(&script.replace('\r', ""), depth).steps(End::Script);
+        return Parser::new(&script.replace('\r', ""), depth).script();
     }
-    Parser::new(script, depth).steps(End::Script)
+    Parser::new(script, depth).script()
 }
 
 /// Words that are only there to tell the parts of a structure apart, and those that end one. The
@@ -22,6 +22,8 @@ struct Parser<'a> {
     reader: Reader<'a>,
     /// If the current line has here documents: where the line ends, and where they end.
     documents: Option<(usize, usize)>,
+    /// How many brackets are open.
+    brackets: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -63,7 +65,22 @@ impl<'a> Parser<'a> {
         Self {
             reader,
             documents: None,
+            brackets: 0,
         }
+    }
+
+    fn script(&mut self) -> Vec<Step> {
+        let mut steps = self.steps(End::Script);
+        self.reader.admit(&mut steps);
+        steps
+    }
+
+    /// What's in round brackets, after the first one.
+    fn in_brackets(&mut self) -> Vec<Step> {
+        self.brackets += 1;
+        let steps = self.steps(End::Bracket);
+        self.brackets -= 1;
+        steps
     }
 
     fn steps(&mut self, end: End) -> Vec<Step> {
@@ -201,16 +218,35 @@ impl<'a> Parser<'a> {
             return Some(self.steps(End::Word("}")));
         }
         if self.eat_word("[[") {
-            self.reader.eat_until("]]");
-            return Some(Vec::new());
+            return Some(self.test());
         }
-        if self.reader.eat("((") {
-            return Some(self.arithmetic());
+        if let Some(steps) = self.arithmetic() {
+            return Some(steps);
         }
         if self.reader.eat("(") {
-            return Some(vec![Step::Scope(self.steps(End::Bracket))]);
+            return Some(vec![Step::Scope(self.in_brackets())]);
         }
         None
+    }
+
+    /// The rest of `[[ ... ]]`. It only matters if commands run in there.
+    fn test(&mut self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        loop {
+            self.reader.eat_while(|char| char.is_ascii_whitespace());
+            let start = self.reader.at;
+            if self.reader.peek().is_none() || self.eat_word("]]") {
+                return steps;
+            }
+            let word = self.word();
+            if self.reader.at == start {
+                self.reader.next();
+            }
+            let text = &self.reader.text[start..self.reader.at];
+            if text.contains("$(") || text.contains('`') {
+                steps.push(Step::Assign(String::new(), vec![word]));
+            }
+        }
     }
 
     /// The body of a function comes next.
@@ -224,8 +260,7 @@ impl<'a> Parser<'a> {
     /// `for name in words; do ...; done`, after the first word.
     fn each(&mut self) -> Vec<Step> {
         self.skip_spaces();
-        if self.reader.eat("((") {
-            let mut steps = self.arithmetic();
+        if let Some(mut steps) = self.arithmetic() {
             steps.extend(self.steps(End::Word("done")));
             return steps;
         }
@@ -250,11 +285,65 @@ impl<'a> Parser<'a> {
         vec![Step::For(name, words, self.steps(End::Word("done")))]
     }
 
-    /// What's in `((...))`. Only running it would tell what the variables get.
-    fn arithmetic(&mut self) -> Vec<Step> {
-        let names = set_by_arithmetic(self.reader.eat_until("))"));
+    /// `((...))`, if that's what comes next. Only running it would tell what the variables get.
+    fn arithmetic(&mut self) -> Option<Vec<Step>> {
+        let text = self.calculation("((")?;
         let assign = |name| Step::Assign(name, vec![unknown()]);
-        names.into_iter().map(assign).collect()
+        let mut steps: Vec<Step> = set_by_arithmetic(text).into_iter().map(assign).collect();
+        let commands = self.commands_in(text);
+        if !commands.is_empty() {
+            steps.push(Step::Assign(String::new(), commands));
+        }
+        Some(steps)
+    }
+
+    /// Skips something that's calculated, up to `))`, and returns it. If the brackets don't end
+    /// together, they're about commands, as in `((a; b) && c)`.
+    fn calculation(&mut self, start: &str) -> Option<&'a str> {
+        let rest = self.reader.rest().strip_prefix(start)?;
+        let mut open = 0_usize;
+        let end = rest.find(|char| {
+            let is_end = char == ')' && open == 0;
+            match char {
+                '(' => open += 1,
+                ')' => open = open.saturating_sub(1),
+                _ => {}
+            }
+            is_end
+        });
+        // Without an end, nothing of it runs.
+        let end = end.unwrap_or(rest.len());
+        let text = &rest[..end];
+        if end < rest.len() && !rest[end..].starts_with("))") {
+            return None;
+        }
+        self.reader.at += start.len() + (end + 2).min(rest.len());
+        Some(text)
+    }
+
+    /// The commands in a text in which only `$` and backticks are special.
+    fn commands_in(&mut self, text: &str) -> Vec<Word> {
+        if !text.contains("$(") && !text.contains('`') {
+            return Vec::new();
+        }
+        vec![self.expanded(text)]
+    }
+
+    fn expanded(&mut self, text: &str) -> Word {
+        if self.reader.depth >= DEEPEST {
+            self.reader.problem = Some(TOO_LONG);
+            return unknown();
+        }
+        let mut parser = Parser::new(text, self.reader.depth + 1);
+        let mut word = Word {
+            is_quoted: true,
+            ..Word::default()
+        };
+        while parser.reader.peek().is_some() {
+            parser.quoted(&mut word, None);
+        }
+        self.reader.problem = self.reader.problem.or(parser.reader.problem);
+        word
     }
 
     /// `case word in pattern) ...;; esac`, after the first word.
@@ -449,7 +538,7 @@ impl<'a> Parser<'a> {
                     return true;
                 }
                 if self.reader.eat("<(") {
-                    let steps = self.steps(End::Bracket);
+                    let steps = self.in_brackets();
                     Word {
                         pieces: vec![Piece::Output(steps)],
                         is_quoted: true,
@@ -466,7 +555,7 @@ impl<'a> Parser<'a> {
                 command.blocks.push(steps.clone());
             }
         } else if self.reader.eat("<(") || self.reader.eat(">(") {
-            command.blocks.push(self.steps(End::Bracket));
+            command.blocks.push(self.in_brackets());
             command.words.push(unknown());
         } else {
             self.reader.eat("&");
@@ -513,7 +602,7 @@ impl<'a> Parser<'a> {
             (line_end, (line_end + 1).min(text.len()))
         });
         let mut at = start;
-        let mut resume = text.len();
+        let mut resume = None;
         for line in text[start..].split_inclusive('\n') {
             let content = line.trim_end_matches('\n');
             let content = if has_tabs {
@@ -522,28 +611,36 @@ impl<'a> Parser<'a> {
                 content
             };
             if content == end {
-                resume = at + line.len();
+                resume = Some(at + line.len());
+                break;
+            }
+            // Within brackets, their end can be in the same line.
+            if self.brackets > 0
+                && let Some(after) = content.strip_prefix(&*end)
+                && after.starts_with(')')
+            {
+                resume = Some(at + line.trim_end_matches('\n').len() - after.len());
                 break;
             }
             at += line.len();
         }
-        self.documents = Some((line_end, resume));
+        if resume.is_none() {
+            self.reader.problem = Some(NO_END);
+        }
+        self.documents = Some((line_end, resume.unwrap_or(text.len())));
         let content = &text[start..at];
         if is_literal {
             return Word::text(content);
         }
-        let mut parser = Parser::new(content, self.reader.depth);
-        let mut word = Word {
-            is_quoted: true,
-            ..Word::default()
-        };
-        while parser.reader.peek().is_some() {
-            parser.quoted(&mut word, None);
-        }
-        word
+        self.expanded(content)
     }
 
     fn word(&mut self) -> Word {
+        self.word_until(|_| false)
+    }
+
+    /// Besides everything that ends a word anyway, it also ends at these characters.
+    fn word_until(&mut self, ends: fn(char) -> bool) -> Word {
         let mut word = Word::default();
         loop {
             // Also in `name=~/x`, and only if nothing is in quotes so far.
@@ -563,14 +660,36 @@ impl<'a> Parser<'a> {
             }
             match self.reader.peek() {
                 None => return word,
-                Some(next) if ends_word(next) => return word,
+                Some(next) if ends_word(next) || ends(next) => return word,
                 Some('$' | '`') => self.expansion(&mut word, false),
+                Some('{') if has_alternatives(self.reader.rest()) => {
+                    let alternatives = self.alternatives();
+                    word.pieces.push(Piece::List(alternatives));
+                }
                 Some(next) => {
                     self.reader.next();
                     self.quotable(next, &mut word);
                 }
             }
         }
+    }
+
+    /// `{a,b}` stands for several words.
+    fn alternatives(&mut self) -> Vec<Word> {
+        let mut words = Vec::new();
+        self.reader.depth += 1;
+        if self.reader.depth > DEEPEST {
+            self.reader.give_up();
+        }
+        self.reader.next();
+        while self.reader.peek().is_some() {
+            words.push(self.word_until(|char| matches!(char, ',' | '}')));
+            if self.reader.next() != Some(',') {
+                break;
+            }
+        }
+        self.reader.depth -= 1;
+        words
     }
 
     /// Takes in one character that was just read, or the quotes that it opens.
@@ -640,11 +759,10 @@ impl<'a> Parser<'a> {
         }
         self.reader.next();
         let next = self.reader.peek().unwrap_or_default();
-        let piece = if self.reader.eat("((") {
-            self.reader.eat_until("))");
-            Piece::Unknown(Vec::new())
+        let piece = if let Some(text) = self.calculation("((") {
+            Piece::Unknown(self.commands_in(text))
         } else if self.reader.eat("(") {
-            Piece::Output(self.steps(End::Bracket))
+            Piece::Output(self.in_brackets())
         } else if self.reader.eat("{") {
             self.braces()
         } else if !is_quoted && self.reader.eat("'") {
@@ -799,10 +917,38 @@ impl<'a> Parser<'a> {
 /// Behind the name of a variable, this means all of its values in one text: `${name[*]}`.
 pub const JOINED: &str = "[*]";
 
+/// Whether the curly bracket at the start of a text begins something like `{a,b}`.
+fn has_alternatives(text: &str) -> bool {
+    /// Nobody writes a longer one, and looking for its end shouldn't take long.
+    const LONGEST: usize = 2_000;
+    let mut chars = text.chars().take(LONGEST);
+    let mut open = 0;
+    let mut has_comma = false;
+    while let Some(char) = chars.next() {
+        match char {
+            '\\' => drop(chars.next()),
+            '\'' | '"' => {
+                if !chars.any(|end| end == char) {
+                    return false;
+                }
+            }
+            '{' => open += 1,
+            ',' if open == 1 => has_comma = true,
+            '}' if open == 1 => return has_comma,
+            '}' => open -= 1,
+            char if ends_word(char) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether a step only tests something.
 fn is_test(step: &Step) -> bool {
-    let Step::Pipeline(commands) = step else {
-        return false;
+    let commands = match step {
+        Step::Pipeline(commands) => commands,
+        Step::Assign(name, _) => return name.is_empty(),
+        _ => return false,
     };
     let program = commands.first().and_then(|command| command.words.first());
     let program = program.and_then(Word::as_text);
@@ -984,7 +1130,11 @@ mod tests {
         check("cat <<'EOF' | d\nrm $A\nEOF\nc", "cat < rm $A\\n | d\nc");
         check("a <<-X <<Y\n\tb\n\tX\nc\nY\nd", "a < c\\n\nd");
         check("a <<< 'b c'", "a < b c");
-        check("a <<EOF\nnever ends", "a < never ends");
+        check(
+            "a <<EOF\nnever ends",
+            &format!("a < never ends\nunclear: {NO_END}"),
+        );
+        check("(a <<B\nc\nB) | d\ne", "{(a < c\\n)} | d\ne");
     }
 
     #[test]

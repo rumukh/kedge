@@ -98,6 +98,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("rm del erase rd rmdir ri", "remove-item"),
     ("cp copy cpi", "copy-item"),
     ("mv move mi", "move-item"),
+    ("ren rni", "rename-item"),
     ("cat gc type", "get-content"),
     ("ls dir gci", "get-childitem"),
     ("cd chdir sl", "set-location"),
@@ -147,6 +148,26 @@ pub fn only_reads(name: &str, arguments: &[String]) -> bool {
             && words(name, arguments)
                 .first()
                 .is_some_and(|word| READING_GIT.split(' ').any(|reading| reading == *word))
+}
+
+/// Whether there's certainly nothing new after a program has run.
+pub fn makes_nothing(name: &str, arguments: &[String]) -> bool {
+    const NOTHING: &str = "rm rmdir unlink remove-item sleep start-sleep kill stop-process clear \
+         cls clear-host true false exit out-null foreach-object where-object select-object \
+         sort-object";
+    only_reads(name, arguments) || NOTHING.split_whitespace().any(|it| it == name)
+}
+
+/// Whether a program puts files into the current folder without saying which ones.
+pub fn unpacks(name: &str, arguments: &[String]) -> bool {
+    match name {
+        "tar" | "bsdtar" => {
+            let first = arguments.first().map(String::as_str).unwrap_or_default();
+            !first.contains(['c', 't']) && first != "--create" && first != "--list"
+        }
+        "unzip" | "7z" | "expand-archive" | "git" => true,
+        _ => false,
+    }
 }
 
 /// Programs that run another one: their names, the word that has to follow, if any, the options that

@@ -20,7 +20,7 @@ use crate::{
     arguments, blocking, call_check,
     diff::Diff,
     failure, files,
-    irreversible::{Found, Language, Situation, may_change},
+    irreversible::{Found, Language, Situation, Start, may_change},
     paths,
     text::{self, Encoding},
     trust::{CurrentSettings, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away, quote},
@@ -260,6 +260,7 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
         project: &project,
         scratch: scratch.as_deref(),
         variable: &|name| env::var(name).ok(),
+        start: &Start::of(&|name| env::var(name).ok()),
         own_settings,
         look: &Found::at,
         // Only commands need these two.

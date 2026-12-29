@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 use super::{Command, DEEPEST, Parameter, Piece, Reader, Step, Word, programs::split, walk::MOST};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
-    Parser::new(script, depth).steps(None)
+    let mut parser = Parser::new(script, depth);
+    let mut steps = parser.steps(None);
+    parser.reader.admit(&mut steps);
+    steps
 }
 
 /// What a value in front of a pipe stands for.
@@ -851,7 +854,9 @@ impl<'a> Parser<'a> {
         if let Some(quote @ ('\'' | '"')) = self.peek() {
             let text = self.lines_until(quote);
             if quote == '"' {
-                Parser::new(text, self.reader.depth).quoted(&mut word, None);
+                let mut inner = Parser::new(text, self.reader.depth);
+                inner.quoted(&mut word, None);
+                self.reader.problem = self.reader.problem.or(inner.reader.problem);
             } else {
                 word.pieces.push(Piece::Text(text.into()));
             }

@@ -40,6 +40,8 @@ type Asks<T = ()> = Result<T, String>;
 
 /// Stands for a part of a value that only running the command would tell.
 const UNKNOWN: char = '\0';
+/// Stands for the name of something that's in a folder. It isn't known what that is, but it's there.
+const SOME: &str = "\0*";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -58,8 +60,47 @@ pub struct Situation<'a> {
     pub folder: &'a Path,
     /// The environment variables of the shell.
     pub variable: &'a dyn Fn(&str) -> Option<String>,
+    pub start: &'a Start,
     pub own_settings: &'a OwnSettings,
     pub look: &'a dyn Fn(&Path) -> Found,
+}
+
+/// What Sepulkit itself was started with. A command can change the variables for all that follow it, but
+/// that moves neither the folder for temporary files nor the one of the user.
+#[derive(Default)]
+pub struct Start {
+    temporary: Vec<PathBuf>,
+    home: Option<String>,
+}
+
+impl Start {
+    pub fn of(variable: &dyn Fn(&str) -> Option<String>) -> Self {
+        let names = match cfg!(windows) {
+            true => ["USERPROFILE", "HOME"],
+            false => ["HOME", "USERPROFILE"],
+        };
+        let home = names.iter().find_map(|name| variable(name));
+        let local = variable("LOCALAPPDATA").map(|folder| format!("{folder}\\Temp"));
+        let usual = ["/tmp", "/var/tmp"].iter().filter(|_| cfg!(unix));
+        let folders = ["TMPDIR", "TEMP", "TMP"]
+            .iter()
+            .filter_map(|name| variable(name));
+        let folders = folders.chain(local).chain(usual.map(ToString::to_string));
+        // Everything in there can go without a question, so it can't be a folder that has more in it.
+        let is_only_for_that = |folder: &PathBuf| {
+            let has_home = home
+                .as_ref()
+                .is_some_and(|home| Path::new(home).starts_with(folder));
+            folder.is_absolute() && folder.parent().is_some() && !has_home
+        };
+        Self {
+            temporary: folders
+                .map(PathBuf::from)
+                .filter(is_only_for_that)
+                .collect(),
+            home,
+        }
+    }
 }
 
 /// What's at a path.
@@ -143,7 +184,12 @@ enum Step {
     Function(String, Rc<[Step]>),
     /// Names for the arguments of the current function.
     Parameters(Vec<Parameter>),
+    /// Something is missing here, and this says why.
+    Unclear(&'static str),
 }
+
+const TOO_LONG: &str = "This is too long for Sepulkit to check.";
+const NO_END: &str = "A text in this has no end, so Sepulkit can't tell what else would run.";
 
 #[derive(Clone, Debug, PartialEq)]
 struct Parameter {
@@ -248,6 +294,8 @@ struct Reader<'a> {
     at: usize,
     /// How many scripts there are around this one. Nobody writes more than a few.
     depth: usize,
+    /// Why something isn't in the result.
+    problem: Option<&'static str>,
 }
 
 const DEEPEST: usize = 30;
@@ -258,6 +306,7 @@ impl<'a> Reader<'a> {
             text,
             at: 0,
             depth: 0,
+            problem: None,
         }
     }
 
@@ -306,6 +355,12 @@ impl<'a> Reader<'a> {
     /// Goes to the end. That's better than to go on in a script that nobody understands.
     fn give_up(&mut self) {
         self.at = self.text.len();
+        self.problem = Some(TOO_LONG);
+    }
+
+    /// Says at the end of a script that something is missing in there.
+    fn admit(&self, steps: &mut Vec<Step>) {
+        steps.extend(self.problem.map(Step::Unclear));
     }
 }
 
@@ -331,6 +386,7 @@ fn show(steps: &[Step]) -> String {
             Step::While(body) => lines.push(format!("while {{{}}}", inside(body))),
             Step::Maybe(body) => lines.push(format!("maybe {{{}}}", inside(body))),
             Step::Function(name, body) => lines.push(format!("{name}() {{{}}}", inside(body))),
+            Step::Unclear(why) => lines.push(format!("unclear: {why}")),
             Step::Parameters(parameters) => {
                 let parameters = parameters.iter().map(|parameter| {
                     let switch = if parameter.is_switch { "!" } else { "" };

@@ -1,7 +1,7 @@
 //! Which files a program deletes or replaces.
 
 use super::{
-    UNKNOWN,
+    SOME, UNKNOWN,
     places::Harm,
     programs::{find_option, is_option},
     rules::{RSYNC_VALUES, words},
@@ -22,7 +22,7 @@ pub fn one_of(path: &str) -> String {
         return path.into();
     }
     let folder = if folder.is_empty() { "./" } else { folder };
-    format!("{folder}{UNKNOWN}")
+    format!("{folder}{SOME}")
 }
 
 /// What `New-Item` creates.
@@ -65,11 +65,16 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         "find" if has("-delete") => (Deletes, found(arguments)),
         "rsync" if arguments.iter().any(|it| it.starts_with("--del")) => {
             let to = plain(arguments, RSYNC_VALUES).pop();
-            (Deletes, to.iter().map(|to| inside(to)).collect())
+            (Deletes, all_that_isnt_new(to, arguments))
         }
         "robocopy" if flag("/mir").or(flag("/purge")).is_some() => {
-            let to = arguments.get(1);
-            (Deletes, to.iter().map(|to| inside(to)).collect())
+            // Only its options start like this.
+            let mut paths = arguments.iter().filter(|it| !it.starts_with('/'));
+            (Deletes, all_that_isnt_new(paths.nth(1).cloned(), arguments))
+        }
+        "unzip" if has("-o") => {
+            let to = value(arguments, &["-d"]);
+            (Replaces, vec![within(to.as_deref().unwrap_or("."), "*")])
         }
         "tee" if !has("-a") && !has("--append") => (Replaces, plain(arguments, "")),
         "truncate" => (Replaces, plain(arguments, "-s -r --size --reference")),
@@ -112,7 +117,8 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             let is_switch = |part: &str| part.len() == 1 || part.chars().nth(1) == Some(':');
             paths.retain(|path| !path.starts_with('/') || !path.split('/').skip(1).all(is_switch));
             if parameters.are_filtered() {
-                paths = paths.iter().map(|path| one_of(path)).collect();
+                let some = paths.iter().flat_map(|path| parameters.filtered(path));
+                paths = some.collect();
             }
             (Deletes, paths)
         }
@@ -143,7 +149,17 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         }
         "copy-item" | "move-item" => {
             let to = parameters.get("destination").map(Into::into);
-            (Replaces, replaced_by(parameters.paths(), to))
+            let from = if to.is_some() {
+                paths_or_input()
+            } else {
+                parameters.paths()
+            };
+            (Replaces, replaced_by(from, to))
+        }
+        "expand-archive" if parameters.has("force") => {
+            let to = parameters.get("destination").map(Into::into);
+            let to = to.or_else(|| parameters.paths().into_iter().nth(1));
+            (Replaces, vec![within(to.as_deref().unwrap_or("."), "*")])
         }
         "invoke-webrequest" | "invoke-restmethod" => {
             let to = parameters.get("outfile").map(Into::into);
@@ -159,6 +175,95 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         _ => return Vec::new(),
     };
     paths.into_iter().map(|path| (harm, path)).collect()
+}
+
+/// What a program moves or links.
+pub struct Moved {
+    pub from: Vec<String>,
+    pub to: String,
+    pub is_link: bool,
+}
+
+/// Returns that if the program does so. `input` is what comes through the pipe.
+pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved> {
+    let has = |option| find_option(arguments, option).is_some();
+    let parameters = Parameters::new(arguments);
+    let mut is_link = false;
+    let (mut from, to) = match name {
+        "mv" | "ln" => {
+            is_link = name == "ln";
+            if is_link && !has("-s") && !has("--symbolic") {
+                return None;
+            }
+            let to = value(arguments, &["-t", "--target-directory"]);
+            let values = "-t -S -m -o -g --target-directory --mode --suffix";
+            (plain(arguments, values), to)
+        }
+        "move-item" => {
+            let from = parameters.paths();
+            let from = if from.is_empty() {
+                input.to_vec()
+            } else {
+                from
+            };
+            (from, parameters.get("destination").map(Into::into))
+        }
+        "rename-item" => {
+            let mut from = parameters.paths();
+            let new = parameters.get("newname").map(Into::into);
+            let new = new.or_else(|| (from.len() > 1).then(|| from.pop()).flatten())?;
+            let folder = from
+                .first()?
+                .rfind(['/', '\\'])
+                .map_or("", |at| &from[0][..at]);
+            let to = if folder.is_empty() {
+                new
+            } else {
+                within(folder, &new)
+            };
+            (from, Some(to))
+        }
+        "new-item" => {
+            is_link = true;
+            let kind = parameters.get("itemtype")?.to_lowercase();
+            if !["symboliclink", "junction"].contains(&&*kind) {
+                return None;
+            }
+            let from = parameters.get("target").or(parameters.get("value"))?;
+            (vec![from.into()], new_items(&parameters).pop())
+        }
+        // The new one comes first.
+        "mklink" => {
+            is_link = true;
+            let mut paths = arguments.iter().filter(|it| !it.starts_with('/'));
+            let to = paths.next().cloned();
+            (paths.cloned().collect(), to)
+        }
+        "[io.file]::move" | "[io.directory]::move" => (
+            arguments.iter().take(1).cloned().collect(),
+            arguments.get(1).cloned(),
+        ),
+        _ => return None,
+    };
+    let to = match to {
+        Some(to) => to,
+        None if from.len() > 1 => from.pop()?,
+        None => return None,
+    };
+    Some(Moved { from, to, is_link })
+}
+
+/// Everything in a folder that isn't in the one it's made equal to. That goes for the history of a
+/// repository, too, unless it's left out.
+fn all_that_isnt_new(folder: Option<String>, arguments: &[String]) -> Vec<String> {
+    let Some(folder) = folder else {
+        return Vec::new();
+    };
+    let mut all = vec![within(&folder, SOME)];
+    if !arguments.iter().any(|argument| argument.contains(".git")) {
+        all.push(within(&folder, ".git"));
+    }
+    all
 }
 
 /// What git does to a folder that isn't saved in the repository.
@@ -256,7 +361,15 @@ pub fn found(arguments: &[String]) -> Vec<String> {
         .iter()
         .filter(|argument| is_option(argument) && !["-H", "-L", "-P"].contains(&&***argument))
         .all(|option| ALL.split_whitespace().any(|it| it == option));
-    let end = if is_all { '*' } else { UNKNOWN };
+    let mut ends = vec![if is_all { "*" } else { SOME }.to_owned()];
+    // Something with this name may be right there.
+    for at in 1..arguments.len() {
+        let is_name = ["-name", "-iname"].contains(&&*arguments[at - 1]);
+        let is_not = at > 1 && ["!", "-not"].contains(&&*arguments[at - 2]);
+        if is_name && !is_not && ends.len() < MOST {
+            ends.push(arguments[at].clone());
+        }
+    }
     let starts = arguments
         .iter()
         .skip_while(|argument| ["-H", "-L", "-P"].contains(&&***argument))
@@ -265,8 +378,9 @@ pub fn found(arguments: &[String]) -> Vec<String> {
     if starts.is_empty() {
         starts.push(".");
     }
-    let end = end.to_string();
-    starts.iter().map(|start| within(start, &end)).collect()
+    let starts = starts.iter();
+    let all = starts.flat_map(|start| ends.iter().map(move |end| within(start, end)));
+    all.take(MOST).collect()
 }
 
 /// The files that `sed -i` or `perl -i` changes.
@@ -298,7 +412,7 @@ fn inside(folder: &str) -> String {
     within(folder, &UNKNOWN.to_string())
 }
 
-fn within(folder: &str, name: &str) -> String {
+pub fn within(folder: &str, name: &str) -> String {
     format!("{}/{name}", folder.trim_end_matches(['/', '\\']))
 }
 
@@ -313,7 +427,7 @@ fn join(folder: &str, path: &str) -> String {
 }
 
 /// What copying or moving something may replace. Without a destination, it's the last one. If
-/// that's a folder, something in it is replaced.
+/// that's a folder, something in it is replaced. If there are many, it could be anything in there.
 fn replaced_by(mut sources: Vec<String>, to: Option<String>) -> Vec<String> {
     let to = to.or_else(|| {
         if sources.len() > 1 {
@@ -327,9 +441,12 @@ fn replaced_by(mut sources: Vec<String>, to: Option<String>) -> Vec<String> {
     };
     let names = sources
         .iter()
-        .filter_map(|source| source.rsplit(['/', '\\']).find(|name| !name.is_empty()))
-        .filter(|name| !name.contains([UNKNOWN, '*', '?']));
+        .filter_map(|source| source.rsplit(['/', '\\']).find(|name| !name.is_empty()));
+    let (many, names): (Vec<&str>, Vec<&str>) =
+        names.partition(|name| *name == "." || name.contains(['*', '?', '[']));
+    let names = names.into_iter().filter(|name| !name.contains(UNKNOWN));
     let mut paths: Vec<String> = names.take(MOST).map(|name| within(&to, name)).collect();
+    paths.extend((!many.is_empty()).then(|| within(&to, "*")));
     paths.push(to);
     paths
 }
@@ -351,8 +468,8 @@ const SWITCHES: &str = "recurse force verbose debug whatif confirm append noclob
 const WITH_VALUES: &str = "path literalpath lp filepath destination destinationpath filter \
      include exclude erroraction ea errorvariable ev warningaction wa informationaction infa \
      progressaction outvariable ov outbuffer pipelinevariable variable stream credential encoding \
-     value itemtype type name target childpath additionalchildpath depth outfile uri method \
-     headers body contenttype delimiter inputobject command";
+     value itemtype type name newname target childpath additionalchildpath depth outfile uri \
+     method headers body contenttype delimiter inputobject command";
 
 impl<'a> Parameters<'a> {
     pub fn new(arguments: &'a [String]) -> Self {
@@ -403,6 +520,17 @@ impl<'a> Parameters<'a> {
     pub fn are_filtered(&self) -> bool {
         let mut names = ["filter", "include"].iter();
         names.any(|name| self.get(name).is_some())
+    }
+
+    /// What's meant then.
+    pub fn filtered(&self, path: &str) -> Vec<String> {
+        let some = one_of(path);
+        let folder = some.strip_suffix(SOME).unwrap_or(path);
+        let names = ["filter", "include"]
+            .iter()
+            .filter_map(|name| self.get(name));
+        let named = names.map(|name| within(folder, name)).collect::<Vec<_>>();
+        [vec![some.clone()], named].concat()
     }
 
     /// Whether a switch is on.

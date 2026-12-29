@@ -27,7 +27,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     SESSION_MARK, arguments, call_check, failure,
-    irreversible::{Found, Situation, why_ask},
+    irreversible::{Found, Situation, Start, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
     trust::{CurrentSettings, UNTRUSTED},
@@ -180,6 +180,7 @@ impl Shell {
             return Some(UNTRUSTED.into());
         }
         let mut variables = self.interpreter.variables().clone();
+        let start = Start::of(&|name| variables.get(name)?.to_str().map(Into::into));
         variables.change(&call.state.variables);
         let scratch = paths::scratch(&place.scratch);
         why_ask(
@@ -190,6 +191,7 @@ impl Shell {
                 scratch: scratch.as_deref(),
                 folder: call.folder(),
                 variable: &|name| variables.get(name)?.to_str().map(Into::into),
+                start: &start,
                 own_settings: &self.own_settings.get(),
                 look: &Found::at,
             },

@@ -10,8 +10,9 @@ use std::{
 };
 
 use super::{
-    Asks, Command, DEEPEST, Language, Parameter, Piece, Situation, Step, UNKNOWN, Word, bash, cmd,
-    files::{Parameters, found, harms, one_of, plain, value},
+    Asks, Command, DEEPEST, Kind, Language, Parameter, Piece, SOME, Situation, Step, TOO_LONG,
+    UNKNOWN, Word, bash, cmd,
+    files::{Moved, Parameters, found, harms, moved, one_of, plain, value, within},
     places::{Harm, Places},
     powershell,
     programs::{self, Script, find_option, is_option},
@@ -38,8 +39,6 @@ const SPLIT: char = '\u{1}';
 /// Where that is. Bash has no others.
 const SPACES: [char; 3] = [' ', '\t', '\n'];
 
-const TOO_LONG: &str = "This is too long for Sepulkit to check.";
-
 /// Among the names of exported variables, this stands for all of them.
 const ALL: &str = "*";
 
@@ -55,11 +54,25 @@ pub struct Walker<'a> {
     has_conditions: bool,
     /// Whether such a variable gets its old value back afterwards.
     forgets: bool,
+    /// What the script has moved or linked so far.
+    origins: Vec<Origin>,
+    /// Whether it may have made folders or files that aren't there yet.
+    makes_things: bool,
+    /// Why nobody can say what all of it does.
+    unclear: Option<&'static str>,
     /// How many scripts, blocks and programs there are around the current one.
     depth: usize,
     /// How many more characters to look at, so that this always ends soon and doesn't take much
     /// memory.
     left: usize,
+}
+
+/// Something that's at another place for the rest of the script.
+struct Origin {
+    new: String,
+    /// Where it is now, while nothing has run yet.
+    old: String,
+    is_link: bool,
 }
 
 /// What a script can change for the commands that follow.
@@ -151,6 +164,9 @@ impl<'a> Walker<'a> {
             functions: Vec::new(),
             has_conditions: false,
             forgets: false,
+            origins: Vec::new(),
+            makes_things: false,
+            unclear: None,
             depth: 0,
             left: LONGEST,
         }
@@ -170,12 +186,15 @@ impl<'a> Walker<'a> {
         if reason.is_none() && self.has_conditions {
             // And once more for the case that none of the conditions holds.
             self.state = start;
+            self.origins.clear();
+            self.makes_things = false;
             self.forgets = true;
             reason = self.whole(language, command).err();
         }
         // Nobody has looked at the rest then.
         let is_over = self.left == 0 || self.places.are_enough();
-        reason.or_else(|| is_over.then(|| TOO_LONG.into()))
+        let unclear = self.unclear.or(is_over.then_some(TOO_LONG));
+        reason.or(unclear.map(Into::into))
     }
 
     /// Follows a script up to its end, and what happens then.
@@ -337,6 +356,7 @@ impl<'a> Walker<'a> {
                     self.state.functions.insert(name.clone(), function);
                 }
                 Step::Parameters(parameters) => self.bind(parameters)?,
+                Step::Unclear(why) => self.unclear = Some(why),
                 Step::Pipeline(commands) => {
                     // In bash, whatever reads first gets it.
                     let mut flow = Input::default();
@@ -670,7 +690,7 @@ impl<'a> Walker<'a> {
                     unknown()
                 }
             };
-            if splits && !matches!(piece, Piece::Home) {
+            if splits && !matches!(piece, Piece::Home | Piece::List(_)) {
                 for value in &mut next {
                     if value.contains(SPACES) {
                         *value = value.replace(SPACES, &SPLIT.to_string());
@@ -813,9 +833,13 @@ impl<'a> Walker<'a> {
         } else {
             ["HOME", "USERPROFILE"]
         };
-        let home = names
+        let mut home = names
             .iter()
             .find_map(|name| (self.situation.variable)(name));
+        if cfg!(windows) && self.state.language == Language::PowerShell {
+            // It asks the system, whatever the variables say.
+            home = self.situation.start.home.clone().or(home);
+        }
         let home = home.unwrap_or_else(|| UNKNOWN.into());
         if cfg!(windows) {
             home.replace('\\', "/")
@@ -878,7 +902,10 @@ impl<'a> Walker<'a> {
         {
             path = format!("{}/{path}", self.state.folder.trim_end_matches('/'));
         }
-        path = path.replace("/\0/..", "").replace("/./", "/");
+        for unknown in [UNKNOWN.to_string().as_str(), SOME] {
+            path = path.replace(&format!("/{unknown}/.."), "");
+        }
+        path = path.replace("/./", "/");
         path.strip_suffix("/.").map(Into::into).unwrap_or(path)
     }
 
@@ -1006,7 +1033,11 @@ impl<'a> Walker<'a> {
             for (harm, path) in harms(&name, &line, input) {
                 self.judge(harm, shown, &path)?;
             }
+            if let Some(moved) = moved(&name, &line, input) {
+                self.follow_moved(shown, &moved)?;
+            }
         }
+        self.makes_things |= !programs::makes_nothing(&name, &line);
         if from_blocks.is_empty() || name == "where-object" {
             Ok(self.written(&name, &line, input))
         } else {
@@ -1016,8 +1047,81 @@ impl<'a> Walker<'a> {
 
     fn judge(&self, harm: Harm, program: &str, path: &str) -> Asks {
         let path = self.absolute(path);
-        self.places
-            .judge(harm, program, &path, self.state.is_remote)
+        let is_remote = self.state.is_remote;
+        self.places.judge(harm, program, &path, is_remote)?;
+        if !is_remote {
+            for path in self.origins_of(path) {
+                self.places.judge(harm, program, &path, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where everything that will be at a path is now.
+    fn origins_of(&self, path: String) -> Vec<String> {
+        let inside = |path: &str, folder: &str| -> Option<String> {
+            let rest = path.strip_prefix(folder)?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| rest.into())
+        };
+        let mut found = Vec::new();
+        let mut open = vec![path];
+        while let Some(path) = open.pop().filter(|_| found.len() < MOST) {
+            // `x/*` is also about what was moved to `x/a`.
+            let folder = match path.rsplit_once('/') {
+                Some((folder, name)) if name.contains([UNKNOWN, '*', '?', '[']) => folder,
+                _ => &path,
+            };
+            for Origin { new, old, is_link } in &self.origins {
+                let origin = match inside(&path, new) {
+                    // Whatever happens to a link doesn't happen to what it leads to.
+                    Some(rest) if !is_link || !rest.is_empty() => format!("{old}{rest}"),
+                    _ if !is_link && inside(new, folder).is_some() => old.clone(),
+                    _ => continue,
+                };
+                if !found.contains(&origin) {
+                    found.push(origin.clone());
+                    open.push(origin);
+                }
+            }
+        }
+        found
+    }
+
+    /// Takes note of what's at another place from now on.
+    fn follow_moved(&mut self, program: &str, moved: &Moved) -> Asks {
+        let to = self.absolute(&moved.to);
+        if self.state.is_remote || to.contains(UNKNOWN) {
+            return Ok(());
+        }
+        let to = to.trim_end_matches('/');
+        let discards = !moved.is_link && self.places.are_temporary_in(to);
+        let is_folder = self.places.look(Path::new(to)).kind == Kind::Folder;
+        for from in moved.from.iter().take(MOST) {
+            if discards {
+                self.judge(Harm::Discards, program, from)?;
+            }
+            let from = self.absolute(from);
+            let old = from.trim_end_matches('/');
+            let Some((folder, name)) = old.rsplit_once('/') else {
+                continue;
+            };
+            let is_link = moved.is_link;
+            let mut note = |new: String, old: &str| {
+                let old = old.to_owned();
+                self.origins.push(Origin { new, old, is_link });
+            };
+            if name.contains([UNKNOWN, '*', '?', '[']) {
+                // All of it goes there.
+                note(to.into(), folder);
+                continue;
+            }
+            note(within(to, name), old);
+            // A folder that isn't there yet may only get another name.
+            if !is_folder {
+                note(to.into(), old);
+            }
+        }
+        Ok(())
     }
 
     /// Asks if a program gets a path to Sepulkit's own settings, unless it's known what it does with
@@ -1025,6 +1129,10 @@ impl<'a> Walker<'a> {
     fn look_for_own_settings(&self, name: &str, arguments: &[String]) -> Asks {
         if programs::only_reads(name, arguments) {
             return Ok(());
+        }
+        // These don't say which files they change in the current folder.
+        if programs::unpacks(name, arguments) && self.is_own_setting(".") {
+            return Err(trust::OWN.into());
         }
         for argument in arguments {
             // `of=path`, `--file=path` and `-Path:path`
@@ -1049,12 +1157,16 @@ impl<'a> Walker<'a> {
         path.starts_with(['/', '\\', '~']) || path.chars().nth(1) == Some(':')
     }
 
+    /// The same goes for a folder that has hardly anything else in it.
     fn is_own_setting(&self, path: &str) -> bool {
         let own = self.situation.own_settings;
         let path = self.absolute(path);
-        !self.state.is_remote
-            && own.may_contain(&path)
-            && own.contain(&self.places.look(Path::new(&path)).path)
+        if self.state.is_remote || !own.may_contain(&path) {
+            return false;
+        }
+        let path = self.places.look(Path::new(&path)).path;
+        let home = self.situation.start.home.as_deref().map(Path::new);
+        own.contain(&path) || own.are_right_in(&path) && home != Some(&path)
     }
 
     /// Handles commands that change the folder or variables. Returns whether it was one.
@@ -1076,14 +1188,14 @@ impl<'a> Walker<'a> {
         match name {
             "cd" | "set-location" => match target().as_deref() {
                 Some("-") => mem::swap(&mut self.state.folder, &mut self.state.previous_folder),
-                Some(folder) => self.go_to(self.absolute(folder)),
+                Some(folder) => self.try_to_go_to(self.absolute(folder)),
                 None => self.go_to(self.home()),
             },
             "pushd" | "push-location" => {
                 self.spend(self.state.folder.len());
                 self.state.pushed_folders.push(self.state.folder.clone());
                 if let Some(folder) = target() {
-                    self.go_to(self.absolute(&folder));
+                    self.try_to_go_to(self.absolute(&folder));
                 }
             }
             "popd" | "pop-location" => {
@@ -1250,6 +1362,18 @@ impl<'a> Walker<'a> {
         fields.resize(names.len(), missing);
         for (name, field) in names.iter().zip(fields) {
             self.set(name, vec![one_of(&field)]);
+        }
+    }
+
+    /// A shell stays where it is if there's no such folder, and goes on with the next command.
+    fn try_to_go_to(&mut self, folder: String) {
+        let is_known = !self.state.is_remote && !folder.contains(UNKNOWN);
+        let is_missing = is_known
+            && !self.makes_things
+            && folder.starts_with('/') != cfg!(windows)
+            && self.places.look(Path::new(&folder)).kind == Kind::Nothing;
+        if !is_missing {
+            self.go_to(folder);
         }
     }
 

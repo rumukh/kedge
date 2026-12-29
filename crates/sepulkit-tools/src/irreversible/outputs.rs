@@ -132,11 +132,15 @@ impl Walker<'_> {
                 }
                 absolute(paths)
                     .into_iter()
-                    .map(|mut path| {
+                    .flat_map(|mut path| {
                         if !file_name(&path).contains(['*', '?']) {
                             path.push_str("/*");
                         }
-                        if are_filtered { one_of(&path) } else { path }
+                        if are_filtered {
+                            parameters.filtered(&path)
+                        } else {
+                            vec![path]
+                        }
                     })
                     .collect()
             }
