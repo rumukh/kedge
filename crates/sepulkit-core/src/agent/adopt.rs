@@ -16,7 +16,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    Limits,
+    Limits, Trust,
     context::{LARGEST_WHOLE, cut, message_tokens, shorten, tokens, whole},
     input::ModelChoice,
     record::{CallEnd, CallEnded, Entry, Record, Stretch, StretchReason, TurnEnd},
@@ -308,6 +308,7 @@ impl<'a> Adoption<'a> {
             // instructions and the tools of the agent.
             why: StretchReason::First,
             system: "".into(),
+            trust: Trust::new(),
             tools: Arc::from([]),
             history,
             cleared: 0,
@@ -488,6 +489,7 @@ impl Stretch {
         Self {
             why: StretchReason::Full,
             system: "".into(),
+            trust: Trust::new(),
             tools: Arc::from([]),
             history: vec![Arc::new(Message::User(words::note(summary)))],
             cleared: 0,

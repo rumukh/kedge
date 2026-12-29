@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use super::{
-    Setup,
+    Setup, Trust,
     context::{self, Plan},
     state::State,
 };
@@ -36,8 +36,8 @@ pub(super) struct Due {
     pub end: Timestamp,
 }
 
-/// `None` if it doesn't pay off, or if it's too late.
-pub(super) fn due(state: &State, setup: &Setup, now: Timestamp) -> Option<Due> {
+/// `None` if it doesn't pay off, or if it's too late. For `trust`, see [`context::plan`].
+pub(super) fn due(state: &State, setup: &Setup, trust: &Trust, now: Timestamp) -> Option<Due> {
     let carried = &state.carried;
     let (model, keeping) = (&carried.model, &carried.keeping);
     let minutes = model.cache_minutes.filter(|_| model.cache_renews)?;
@@ -52,7 +52,7 @@ pub(super) fn due(state: &State, setup: &Setup, now: Timestamp) -> Option<Due> {
     }
     let is_long = context::size(state) >= setup.limits.kept_from;
     // Otherwise, the next request has another beginning.
-    let is_useful = is_long && matches!(context::plan(state, setup, now), Plan::Ask);
+    let is_useful = is_long && matches!(context::plan(state, setup, trust, now), Plan::Ask);
     is_useful.then(|| Due {
         at: after(minutes.saturating_sub(EARLY)),
         end: after(minutes),

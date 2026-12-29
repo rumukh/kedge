@@ -44,6 +44,7 @@ Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a
 | `x-sepulkit/import` | Sepulkit looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
 | `x-sepulkit/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 | `x-sepulkit/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
+| `x-sepulkit/findCalls` | A call by the end of its ID, or all calls of a chat in pages, the latest first, each with the address of its output. In AHP, a client only knows the calls of the turns that it has loaded, and a session can have thousands of turns |
 | `x-sepulkit/readImage` | An image of a conversation with as many pixels as the client can use, always as PNG, JPEG or WebP. `resourceRead` has all of it, and a screenshot can take seconds on a slow line |
 | The channel `x-sepulkit-extensions://`, and one for each open panel that starts with `x-sepulkit-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
 | The channel `x-sepulkit-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, what the host may do by itself, which version of Sepulkit runs, and restarting the host |

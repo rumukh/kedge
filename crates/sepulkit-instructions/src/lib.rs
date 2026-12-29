@@ -46,12 +46,14 @@
 //! there at that moment. One that's added later is only in a new list.
 //!
 //! Call [`SystemPrompt::new`] whenever a fresh stretch may start: when a session opens, before each
-//! turn, and when the user trusts a folder. It takes a few milliseconds, on a thread that may
-//! block. The agent takes the text from its setup when a stretch starts, and changes don't affect
-//! the current one. So if the user trusts a folder in the middle of a stretch, the agent only gets
-//! its instructions with the next one. It's better to ask before the first prompt.
+//! turn, and when the user trusts other folders. It takes a few milliseconds, on a thread that may
+//! block. The agent takes the text from its setup when a stretch starts, and a change in a file
+//! doesn't affect the current one. A change of [trust](SystemPrompt::trust) does: before its next
+//! request, the agent starts a fresh stretch.
 
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     env, fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -155,6 +157,9 @@ pub struct Situation<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemPrompt {
     pub text: Arc<str>,
+    /// Every folder that this has asked about, and whether the user trusts it. With another answer,
+    /// the text could be another one, too.
+    pub trust: BTreeMap<String, bool>,
     /// The files whose content is in the text, in the same order.
     pub instructions: Vec<PathBuf>,
     /// Sorted by name.
@@ -207,6 +212,17 @@ impl fmt::Display for Reason {
 impl SystemPrompt {
     /// Blocks until all files are read.
     pub fn new(user: &UserFolders, situation: &Situation) -> Self {
+        let trust = RefCell::new(BTreeMap::new());
+        let is_trusted = |folder: &Path| {
+            let is_trusted = (situation.is_trusted)(folder);
+            let folder = folder.to_string_lossy().into_owned();
+            trust.borrow_mut().insert(folder, is_trusted);
+            is_trusted
+        };
+        let situation = &Situation {
+            is_trusted: &is_trusted,
+            ..*situation
+        };
         let project = Project::new(situation);
         let files = Files::new(project.trusted(), situation.is_trusted);
         let mut left_out = Vec::new();
@@ -215,6 +231,7 @@ impl SystemPrompt {
         let text = words::system_prompt(situation, &project, &instructions, &skills);
         Self {
             text: text.into(),
+            trust: trust.take(),
             instructions: instructions.into_iter().map(|it| it.path).collect(),
             skills,
             left_out,

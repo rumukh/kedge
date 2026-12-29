@@ -743,7 +743,7 @@ impl Actor {
             return Ok(());
         }
         let host = &self.host;
-        let blank = host.setup("".into());
+        let blank = host.setup(None);
         let (agent, output) = host.store.session(self.id, blank, now())?;
         tracing::debug!(session = %self.id, lost = output.events.len(), "opened a session");
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
@@ -781,7 +781,7 @@ impl Actor {
             folder: folder.clone(),
             model: host.default_model()?,
         };
-        let created = host.store.create(new, host.setup("".into()), now());
+        let created = host.store.create(new, host.setup(None), now());
         if matches!(created, Err(StoreError::AlreadyExists)) {
             self.name_again(&name)?;
         }

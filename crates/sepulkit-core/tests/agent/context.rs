@@ -485,6 +485,109 @@ fn new_tools_are_no_reason_to_clear_anything() {
     }
 }
 
+/// Whoever changes their mind about a folder has decided whether its instructions count.
+#[test]
+fn a_change_of_trust_counts_with_the_next_request() {
+    let setup = |is_trusted, rules: &str| Setup {
+        system: rules.into(),
+        trust: [("/work".into(), is_trusted), ("/other".into(), true)].into(),
+        ..setup()
+    };
+    let decide = |rig: &mut Rig, setup: Setup| {
+        rig.setup = setup.clone();
+        rig.agent.set_setup(setup);
+    };
+    let mut rig = Rig::with(setup(false, "Nothing in there counts."));
+    rig.send(say(1, "Fix it.", Delivery::Queue)).unwrap();
+    let mut history = rig.step(
+        "{}",
+        ToolOutcome {
+            state: Some(json!({ "folder": "src" })),
+            ..outcome("ok", false)
+        },
+    );
+    let (request, sent) = rig.ask();
+    assert_eq!(&*sent.system, "Nothing in there counts.");
+    rig.answer(request, vec![call("shell", "{}")], StopReason::ToolCalls);
+
+    // In the middle of a turn, for example when the agent has asked something. The conversation
+    // goes on as it was, and so do the tools.
+    let running = rig.check(false, Some("The user doesn't trust the folder."));
+    decide(&mut rig, setup(true, "Use tabs."));
+    let decision = Decision::Approve;
+    let approval = Input::Decide {
+        call: running,
+        decision,
+    };
+    rig.send(approval).unwrap();
+    assert_eq!(rig.runs()[0].state, Some(json!({ "folder": "src" })));
+    rig.ran(running, outcome("fixed", false));
+    let (request, sent) = rig.ask();
+    assert_eq!(&*sent.system, "Use tabs.");
+    history.extend(["Model: shell{}", "Result: ok"].map(str::to_owned));
+    history.extend(["Model: shell{}", "Result: fixed"].map(str::to_owned));
+    assert_eq!(readable(&sent), history);
+    assert_eq!(rig.stretches(), [(StretchReason::NewTrust, 0, 0, false)]);
+    rig.answer(request, vec![text("Fixed.")], StopReason::EndTurn);
+
+    // Nobody asks the model just because of that, and whatever else is new still waits.
+    decide(&mut rig, setup(true, "Use spaces."));
+    rig.send(say(2, "And this?", Delivery::Queue)).unwrap();
+    let (request, sent) = rig.ask();
+    assert_eq!(&*sent.system, "Use tabs.");
+    rig.answer(request, vec![text("That, too.")], StopReason::EndTurn);
+    decide(&mut rig, setup(false, "Nothing in there counts any more."));
+    rig.send(Input::Wake).unwrap();
+    assert!(rig.asks_nothing());
+
+    // It also counts if somebody has restarted Sepulkit in the meantime.
+    rig.crash();
+    assert!(rig.asks_nothing());
+    rig.send(say(3, "Go on.", Delivery::Queue)).unwrap();
+    let (request, sent) = rig.ask();
+    assert_eq!(&*sent.system, "Nothing in there counts any more.");
+    assert_eq!(readable(&sent).len(), history.len() + 4);
+    rig.answer(request, vec![text("Done.")], StopReason::EndTurn);
+
+    // These say nothing about the folders that the instructions are from.
+    let mut others = setup(false, "Something new.");
+    others.trust.remove("/other");
+    others.trust.insert("/linked".into(), true);
+    decide(&mut rig, others);
+    rig.send(say(4, "Go on.", Delivery::Queue)).unwrap();
+    assert_eq!(&*rig.ask().1.system, "Nothing in there counts any more.");
+}
+
+/// Earlier versions didn't save what the user trusted. After an update, that's no reason to lose the
+/// server's cache.
+#[test]
+fn a_stretch_from_an_earlier_version_goes_on() {
+    let setup = |is_trusted, rules: &str| Setup {
+        system: rules.into(),
+        trust: [("/work".into(), is_trusted)].into(),
+        ..setup()
+    };
+    let mut rig = Rig::new();
+    rig.send(say(1, "Fix it.", Delivery::Queue)).unwrap();
+    rig.step("{}", outcome("ok", false));
+    assert!(!rig.log.concat().contains("\"trust\""));
+
+    let (agent, _) = rig.restored();
+    rig.agent = agent;
+    rig.agent.set_setup(setup(true, "Use tabs."));
+    rig.compares = false;
+    rig.actions.clear();
+    rig.send(Input::Release).unwrap();
+    let (request, sent) = rig.ask();
+    assert_eq!(&*sent.system, "You are Sepulkit.");
+    rig.answer(request, vec![text("Fixed.")], StopReason::EndTurn);
+
+    // But from then on, the user can change their mind.
+    rig.agent.set_setup(setup(false, "Nothing counts."));
+    rig.send(say(2, "Go on.", Delivery::Queue)).unwrap();
+    assert_eq!(&*rig.ask().1.system, "Nothing counts.");
+}
+
 /// The server knows how large a conversation is, and no estimate can be better.
 #[test]
 fn what_was_counted_isnt_questioned_because_of_new_tools() {

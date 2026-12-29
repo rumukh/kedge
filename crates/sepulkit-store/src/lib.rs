@@ -34,7 +34,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use sepulkit_core::{
     agent::{ModelChoice, Status},
-    id::{GrantId, SessionId},
+    id::{ExecutionId, GrantId, SessionId},
     message::Cost,
     time::Timestamp,
 };
@@ -84,6 +84,16 @@ pub struct Spent {
     /// The part of it that only [kept](sepulkit_core::agent::Record::Refreshed) the conversation in the
     /// server's cache, while nobody asked anything.
     pub kept: Option<Cost>,
+}
+
+/// A call that has ended, without what it has returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallHead {
+    pub id: ExecutionId,
+    /// The [title](sepulkit_core::agent::Call::title) of the call. If its tool has never checked it,
+    /// this is the name of the tool.
+    pub title: String,
+    pub ended: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq)]
