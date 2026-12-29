@@ -19,8 +19,10 @@
 //! - [`rows`]: the rows of a conversation, the way in which Kotlin gets them.
 //! - [`talk`]: one conversation.
 //! - [`list`]: the list of sessions.
+//! - [`bell`]: what's worth a notification.
 //! - [`phone`]: the task that has all of it.
 
+pub mod bell;
 mod desk;
 pub mod list;
 pub mod message;

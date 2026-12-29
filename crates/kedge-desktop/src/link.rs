@@ -268,6 +268,13 @@ impl Link {
         }
     }
 
+    /// See [`Client::pause`].
+    pub fn pause(&self, is_paused: bool) {
+        if let Some(there) = &self.0 {
+            there.client.pause(is_paused);
+        }
+    }
+
     /// Waits until the window has everything that the host has said so far. An answer takes another
     /// way than what's different because of it, so it can overtake that.
     pub async fn arrived(&self) {

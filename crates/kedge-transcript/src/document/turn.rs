@@ -391,7 +391,7 @@ impl Turn {
         let images = self.items[items].iter().flat_map(Item::images);
         let images: Vec<Image> = images.cloned().collect();
         let kind = gallery::Kind::Strip;
-        (!images.is_empty()).then(|| Content::Images(Gallery { kind, images }))
+        (!images.is_empty()).then_some(Content::Images(Gallery { kind, images }))
     }
 
     /// The rows of several steps in a row, below what stands for their group, if they are one.

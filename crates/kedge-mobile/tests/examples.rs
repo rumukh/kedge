@@ -12,8 +12,8 @@ use kedge_desktop::{
 };
 use kedge_mobile::{
     message::{
-        Change, Connection, Host, List, Note, Notice, NoticeKind, Order, Pairing, Place, Ready,
-        Section, Seen, Session, Show, State, Talk, Waiting,
+        Alerts, Change, Connection, Host, List, Note, Notice, NoticeKind, Order, Pairing, Place,
+        Ready, Section, Seen, Session, Show, State, Talk, Waiting,
     },
     rows::{
         Column, Content, DiffLine, Doing, End, Forward, Known, Link, Nested, Row, Sign, Status,
@@ -41,6 +41,12 @@ fn orders() -> Vec<Order> {
     let session = session();
     vec![
         Order::Look { is_visible: true },
+        Order::Touched,
+        Order::Listen { always: true },
+        Order::Check,
+        Order::PutAway {
+            session: session.clone(),
+        },
         Order::NetworkChanged,
         Order::Pair {
             address: "server.example:4750".into(),
@@ -153,18 +159,24 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Write { .. } => 15,
         Order::Send { .. } => 16,
         Order::TakeBack { .. } => 17,
+        Order::Touched => 18,
+        Order::Listen { .. } => 19,
+        Order::Check => 20,
+        Order::PutAway { .. } => 21,
     }
 }
 
 fn shows() -> Vec<Show> {
     let session = session();
     let connections = [
-        Connection::Connecting,
-        Connection::There,
-        Connection::Away,
-        Connection::LockedOut,
+        (Connection::Connecting, Alerts::Looking),
+        (Connection::There, Alerts::On),
+        (Connection::There, Alerts::TooOld),
+        (Connection::Away, Alerts::Away),
+        (Connection::Away, Alerts::Off),
+        (Connection::LockedOut, Alerts::LockedOut),
     ];
-    let hosts = connections.map(|connection| Host {
+    let hosts = connections.map(|(connection, alerts)| Host {
         id: host(),
         name: "Server".into(),
         address: some("server.example:4750"),
@@ -173,6 +185,7 @@ fn shows() -> Vec<Show> {
         problem: (connection == Connection::Away).then(|| "Nobody answers.".into()),
         seen: Some(1_798_500_000_000),
         version: some("0.3.0"),
+        alerts,
     });
     let states = [
         (Section::NeedsYou, State::Asks),
@@ -245,7 +258,9 @@ fn shows() -> Vec<Show> {
             kind,
             title: "Fix the build".into(),
             place: "Server".into(),
-            text: "The agent needs your answer.".into(),
+            text: "Needs your answer: Run cargo test".into(),
+            at: 1_798_500_000_000,
+            rings: kind == NoticeKind::Asks,
         },
     });
     let pairings = [
@@ -307,6 +322,8 @@ fn shows() -> Vec<Show> {
             text: "And then?".into(),
         },
         Show::NoticeOver { session },
+        Show::Awake { is_needed: true },
+        Show::Checked,
         Show::Problem {
             text: "That didn't work.".into(),
         },
@@ -332,6 +349,8 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Problem { .. } => 9,
         Show::Crashed => 10,
         Show::Returned { .. } => 11,
+        Show::Awake { .. } => 12,
+        Show::Checked => 13,
     }
 }
 
@@ -593,8 +612,8 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 17));
-    assert!(has_all(shows.iter().map(kind_of_show), 11));
+    assert!(has_all(orders.iter().map(kind_of_order), 21));
+    assert!(has_all(shows.iter().map(kind_of_show), 13));
     assert!(has_all(contents().iter().map(kind_of_content), 19));
     come_back(&orders);
     come_back(&shows);

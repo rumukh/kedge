@@ -17,6 +17,16 @@ use crate::rows::Row;
 pub enum Order {
     /// Somebody looks at the app now, or doesn't any more.
     Look { is_visible: bool },
+    /// Somebody has touched the phone, so they're still there. Once every few seconds is enough.
+    Touched,
+    /// Whether the user wants to hear from their agents while the app is closed. Without this, they
+    /// only do while it's open.
+    Listen { always: bool },
+    /// The phone has woken up to find out whether the devices can still reach it. When it can sleep
+    /// again, [`Show::Checked`] comes.
+    Check,
+    /// The user has put this notification away.
+    PutAway { session: SessionKey },
     /// The phone is in another network, or it has one again.
     NetworkChanged,
     /// Makes this phone and another device know each other.
@@ -135,10 +145,15 @@ pub enum Show {
     Draft { session: SessionKey, text: String },
     /// The host didn't want this prompt. So it's a part of the draft again, before the rest of it.
     Returned { session: SessionKey, text: String },
-    /// Something that the user may want to know, wherever they are.
+    /// Something that the user may want to know, wherever they are. It can take the place of what was
+    /// said about this session before.
     Notice { notice: Notice },
-    /// That isn't so any more.
+    /// That isn't so any more, or they know it.
     NoticeOver { session: SessionKey },
+    /// Whether the phone has to stay awake, because something is on its way. That's for a moment.
+    Awake { is_needed: bool },
+    /// The phone has done what an [`Order::Check`] was for.
+    Checked,
     /// Something didn't work. It's a sentence for the user.
     Problem { text: String },
     /// This half has a bug and is gone, so the app has to end. After that, it can start again.
@@ -161,6 +176,24 @@ pub struct Host {
     pub seen: Option<i64>,
     /// Its version of Kedge.
     pub version: Option<String>,
+    pub alerts: Alerts,
+}
+
+/// Whether this phone hears when somebody is needed there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Alerts {
+    /// It isn't listening at the moment.
+    Off,
+    /// It's looking for the device.
+    Looking,
+    On,
+    /// The device can't be reached. From time to time, the phone looks for it again.
+    Away,
+    /// The device doesn't let this phone in any more.
+    LockedOut,
+    /// Kedge there is too old for that.
+    TooOld,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,9 +364,16 @@ pub enum Ready {
 pub struct Notice {
     pub session: SessionKey,
     pub kind: NoticeKind,
+    /// What the session is called.
     pub title: String,
+    /// The device that it's on.
     pub place: String,
+    /// What it's about. It can have several lines.
     pub text: String,
+    /// When that was, in milliseconds since 1970.
+    pub at: i64,
+    /// Whether it's worth a sound. If not, it's only there when the user looks.
+    pub rings: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

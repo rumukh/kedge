@@ -13,7 +13,8 @@ use kedge_desktop::{key::SessionKey, work::When};
 use kedge_link::devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing};
 use kedge_mobile::{
     message::{
-        self, Connection, List, Notice, NoticeKind, Order, Pairing, Ready, Section, Seen, Show,
+        self, Alerts, Connection, List, Notice, NoticeKind, Order, Pairing, Ready, Section, Seen,
+        Show,
     },
     phone::{Phone, Start},
     rows::{Content, Row},
@@ -35,6 +36,10 @@ struct Screen {
     list: List,
     talks: HashMap<String, Conversation>,
     notices: Vec<Notice>,
+    /// What it has rung for.
+    rings: Vec<(NoticeKind, String)>,
+    is_awake: bool,
+    checks: usize,
     problems: Vec<String>,
 }
 
@@ -90,10 +95,15 @@ impl Screen {
                 talk.draft = text;
             }
             Show::Notice { notice } => {
+                if notice.rings {
+                    self.rings.push((notice.kind, notice.title.clone()));
+                }
                 self.notices.retain(|it| it.session != notice.session);
                 self.notices.push(notice);
             }
             Show::NoticeOver { session } => self.notices.retain(|it| it.session != session),
+            Show::Awake { is_needed } => self.is_awake = is_needed,
+            Show::Checked => self.checks += 1,
             Show::Problem { text } => self.problems.push(text),
             Show::Crashed => panic!("the core has crashed"),
         }
@@ -150,10 +160,7 @@ impl App {
         app.until("the other device", |screen| {
             matches!(screen.pairing, Some(Pairing::Done { .. })).then_some(())
         });
-        app.until("a connection", |screen| {
-            let host = screen.hosts.first()?;
-            (host.connection == Connection::There).then_some(())
-        });
+        app.until_there();
         app
     }
 
@@ -163,23 +170,55 @@ impl App {
         let _ = std::thread::spawn(move || drop(phone)).join();
     }
 
-    /// Android ends the app, and the user starts it again. Only what's on the disk at that moment is
-    /// still there, whatever the old one does while it ends.
+    /// Android ends the app, and the user starts it again.
     fn restart(&mut self) {
+        self.restart_in_the_pocket();
+        self.order(Order::Look { is_visible: true });
+    }
+
+    /// Android ends the app and starts it again, and nobody looks. Only what's on the disk at that
+    /// moment is still there, whatever the old one does while it ends.
+    fn restart_in_the_pocket(&mut self) {
         let folder = tempfile::tempdir().unwrap();
         copy(self.folder.path(), folder.path());
         self.end();
         let (phone, shows) = start(folder.path().to_owned());
         (self.phone, self.shows, self.screen) = (Some(phone), shows, Screen::default());
         self.folder = folder;
-        self.order(Order::Look { is_visible: true });
+    }
+
+    /// The user puts the phone away, and it falls asleep.
+    fn put_into_the_pocket(&mut self) {
+        self.order(Order::Listen { always: true });
+        self.order(Order::Look { is_visible: false });
+        self.until("sleep", |screen| {
+            let host = screen.hosts.first()?;
+            let is_silent = host.connection != Connection::There && !screen.is_awake;
+            (is_silent && host.alerts == Alerts::On).then_some(())
+        });
+    }
+
+    fn until_there(&mut self) {
+        self.until("a connection", |screen| {
+            let host = screen.hosts.first()?;
+            (host.connection == Connection::There).then_some(())
+        });
     }
 
     /// Before that, what the user has written could still get lost.
     fn wait_until_saved(&self, is_it: impl Fn(&str) -> bool) {
-        let drafts = self.folder.path().join("app/drafts");
+        self.wait_for_file("app/drafts", is_it);
+    }
+
+    /// The same for what the user knows about.
+    fn wait_until_heard(&self, is_it: impl Fn(&str) -> bool) {
+        self.wait_for_file("app/heard", is_it);
+    }
+
+    fn wait_for_file(&self, folder: &str, is_it: impl Fn(&str) -> bool) {
+        let folder = self.folder.path().join(folder);
         wait_until("the disk", || {
-            let files = fs::read_dir(&drafts).into_iter().flatten().flatten();
+            let files = fs::read_dir(&folder).into_iter().flatten().flatten();
             // It doesn't count before it has its final name.
             let files = files.filter(|file| file.path().extension().is_some_and(|it| it == "json"));
             let mut texts = files.filter_map(|file| fs::read_to_string(file.path()).ok());
@@ -475,36 +514,203 @@ async fn nothing_is_allowed_that_nobody_has_read() {
     wait_until("the file", || server.project().join("a.txt").exists());
 }
 
-/// The user looks at something else, and hears when an agent needs them.
+/// The phone is in a pocket, and the agents work. It only wakes up when somebody is needed, and
+/// whoever takes it out then sees everything at once.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_phone_says_when_an_agent_needs_somebody() {
+async fn a_phone_in_a_pocket_rings_when_somebody_is_needed() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let (talk, other) = (
+        there.new_session(&server).await,
+        there.new_session(&server).await,
+    );
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.put_into_the_pocket();
+    let before = line.passed();
+    let run = call("run", json!({ "id": "a", "lines": 100, "ms": 200 }));
+    let write = Step {
+        say: "Words. ".repeat(500),
+        ..call("write", json!({ "path": "a.txt", "content": "x" }))
+    };
+    let text = prompt("Write it", &[run, write, say("**Finished**.")]);
+    there.prompt(&talk, "p", &text).await.unwrap();
+    let notice = app.until("a notification", |screen| screen.notices.first().cloned());
+    assert_eq!(
+        (notice.kind, &*notice.title, &*notice.text, notice.rings),
+        (
+            NoticeKind::Asks,
+            "Write it",
+            "Needs your answer: Write a.txt",
+            true
+        )
+    );
+    let passed = line.passed() - before;
+    assert!(passed < 2_000, "{passed} bytes for one question");
+    // The host has just started a session there, too. Nobody needs to hear of that.
+    there.ask(&other, &prompt("Hello", &[say("Hi.")])).await;
+    app.until("the next one", |screen| screen.notices.get(1).cloned());
+
+    let question = there.question(&talk).await;
+    there.answer(&talk, &question, true, None).await.unwrap();
+    app.until("the end", |screen| {
+        let mut notices = screen.notices.iter();
+        notices.find(|it| it.kind == NoticeKind::Done && it.text == "Finished.")?;
+        (!screen.is_awake).then_some(())
+    });
+    let title = |kind, title: &str| (kind, title.to_owned());
+    let rings = [
+        title(NoticeKind::Asks, "Write it"),
+        title(NoticeKind::Done, "Hello"),
+        title(NoticeKind::Done, "Write it"),
+    ];
+    assert_eq!(app.screen.rings, rings);
+
+    // Whoever looks at it doesn't need the notification any more.
+    let start = Instant::now();
+    app.order(Order::Look { is_visible: true });
+    app.wait_for_words(&talk, "Finished.");
+    let time = start.elapsed();
+    assert!(time < Duration::from_secs(2), "{time:?}");
+    app.until("only the other one", |screen| {
+        let [notice] = &screen.notices[..] else {
+            return None;
+        };
+        (notice.title == "Hello").then_some(())
+    });
+    assert_eq!(app.screen.rings, rings);
+}
+
+/// Android ends the app now and then, and starts it again to have a look. The host says everything
+/// again then.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_rings_twice() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let mut app = App::paired(&server, &line, Rights::ViewOnly).await;
+    let old = there.new_session(&server).await;
+    there.ask(&old, &prompt("Old", &[say("Hi.")])).await;
+    // The user sees it in the list.
+    app.wait_until_heard(|text| text.contains(&old.session));
+    app.put_into_the_pocket();
+    for name in ["One", "Two"] {
+        let talk = there.new_session(&server).await;
+        there.ask(&talk, &prompt(name, &[say("Done.")])).await;
+        app.until(name, |screen| {
+            let mut notices = screen.notices.iter();
+            notices.find(|it| it.title == name).map(drop)
+        });
+    }
+    let notices = app.screen.notices.iter();
+    let [one, two] = &notices.map(|it| it.session.clone()).collect::<Vec<_>>()[..] else {
+        panic!("{:?}", app.screen.notices);
+    };
+    app.order(Order::PutAway {
+        session: one.clone(),
+    });
+    app.wait_until_heard(|text| {
+        text.contains(&two.session) && text.matches(r#""isShown":true"#).count() == 1
+    });
+
+    app.restart_in_the_pocket();
+    app.order(Order::Listen { always: true });
+    app.order(Order::Check);
+    app.until("the end of the check", |screen| {
+        (screen.checks == 1).then_some(())
+    });
+    assert!(!app.screen.is_awake);
+    let host = &app.screen.hosts[0];
+    assert!(host.connection != Connection::There && host.alerts == Alerts::On);
+    let titles = |screen: &Screen| -> Vec<String> {
+        let notices = screen.notices.iter();
+        notices.map(|notice| notice.title.clone()).collect()
+    };
+    assert_eq!(titles(&app.screen), ["Two"]);
+    assert_eq!(app.screen.rings, []);
+    let talk = there.new_session(&server).await;
+    there.ask(&talk, &prompt("Three", &[say("Done.")])).await;
+    app.until("the next one", |screen| screen.rings.first().map(drop));
+    assert_eq!(titles(&app.screen), ["Two", "Three"]);
+}
+
+/// Somebody allows something and puts the phone away at once. In a dead spot, they send a prompt, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_wants_gets_there_from_the_pocket() {
     let (server, line) = server().await;
     let mut there = server.client().await;
     let talk = there.new_session(&server).await;
     let mut app = App::paired(&server, &line, Rights::Full).await;
-    app.order(Order::Look { is_visible: false });
-    let write = call("write", json!({ "path": "a.txt", "content": "x" }));
-    let text = prompt("Write it", &[write, say("Finished.")]);
-    there.prompt(&talk, "p", &text).await.unwrap();
-    let notice = app.until("a notification", |screen| screen.notices.first().cloned());
-    assert_eq!(
-        (notice.kind, &*notice.title),
-        (NoticeKind::Asks, "Write it")
-    );
-    let question = there.question(&talk).await;
-    there.answer(&talk, &question, true, None).await.unwrap();
-    app.until("the next one", |screen| {
-        let notice = screen.notices.first()?;
-        (notice.kind == NoticeKind::Done).then_some(())
-    });
-    // Whoever looks at it doesn't need the notification any more.
-    app.order(Order::Look { is_visible: true });
     app.open(&talk);
-    app.until("no notification", |screen| {
+    app.order(Order::Listen { always: true });
+    let write = call("write", json!({ "path": "a.txt", "content": "x" }));
+    app.send(&talk, &prompt("Write it", &[write]), When::Now);
+    let (question, ticket) = app.read_question(&talk);
+    let session = app.key(&talk);
+    app.order(Order::Answer {
+        session: session.clone(),
+        question,
+        ticket,
+        allow: true,
+    });
+    app.order(Order::Look { is_visible: false });
+    wait_until("the file", || server.project().join("a.txt").exists());
+
+    app.order(Order::Look { is_visible: true });
+    app.until_there();
+    line.set(Weather::Gone);
+    line.forget();
+    app.send(&talk, &prompt("Later", &[say("It's later.")]), When::Later);
+    app.wait_until_saved(|text| text.contains("It's later."));
+    app.order(Order::Look { is_visible: false });
+    app.until("sleep", |screen| (!screen.is_awake).then_some(()));
+    line.set(Weather::Fine);
+    app.order(Order::Check);
+    there
+        .until("the prompt", |it| {
+            (it.chat(&talk).turns.len() == 2).then_some(())
+        })
+        .await;
+    app.until("the end of the check", |screen| {
+        (screen.checks == 1 && !screen.is_awake).then_some(())
+    });
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// Without a background connection, the phone only says something while the app is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_wants_no_connection_in_the_background_has_none() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let (talk, other) = (
+        there.new_session(&server).await,
+        there.new_session(&server).await,
+    );
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.order(Order::Look { is_visible: false });
+    app.until("sleep", |screen| {
+        let host = screen.hosts.first()?;
+        let is_silent = host.connection != Connection::There && host.alerts == Alerts::Off;
+        (is_silent && !screen.is_awake).then_some(())
+    });
+    let before = line.passed();
+    there.ask(&talk, &prompt("Missed", &[say("One.")])).await;
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(line.passed(), before);
+
+    // It's in the list, so nobody has to hear of it.
+    app.order(Order::Look { is_visible: true });
+    app.wait_for_words(&talk, "One.");
+    there.ask(&other, &prompt("Heard", &[say("Two.")])).await;
+    app.until("another one", |screen| screen.rings.first().map(drop));
+    assert_eq!(app.screen.rings, [(NoticeKind::Done, "Heard".to_owned())]);
+    app.order(Order::Close {
+        session: app.key(&talk),
+    });
+    app.until("nothing new", |screen| {
         screen.notices.is_empty().then_some(())
     });
 }
-
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_was_written_is_there_after_a_restart() {
     let (server, line) = server().await;

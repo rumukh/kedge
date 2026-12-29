@@ -110,12 +110,12 @@ impl Watcher {
     }
 
     /// Finds out whether the connection still works. If it doesn't, or if there's none, this looks
-    /// for a new one. Returns whether there's one in the end. That takes 20 seconds at most, and the
-    /// device has to stay awake for so long.
-    pub async fn check(&self) -> bool {
+    /// for a new one. That begins at once. Returns whether there's one in the end, which takes 20
+    /// seconds at most, and the device has to stay awake for so long.
+    pub fn check(&self) -> impl Future<Output = bool> + Send + use<> {
         let (sender, answer) = oneshot::channel();
         let _ = self.0.send(Wish::Check(sender));
-        answer.await.unwrap_or(false)
+        async move { answer.await.unwrap_or(false) }
     }
 
     /// The same without waiting for it, because the network is another one now.

@@ -5,6 +5,23 @@
       "isVisible": true
     },
     {
+      "do": "touched"
+    },
+    {
+      "do": "listen",
+      "always": true
+    },
+    {
+      "do": "check"
+    },
+    {
+      "do": "putAway",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
       "do": "networkChanged"
     },
     {
@@ -173,7 +190,8 @@
           "connection": "connecting",
           "problem": null,
           "seen": 1798500000000,
-          "version": "0.3.0"
+          "version": "0.3.0",
+          "alerts": "looking"
         },
         {
           "id": "3k9q-example",
@@ -183,7 +201,19 @@
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
-          "version": "0.3.0"
+          "version": "0.3.0",
+          "alerts": "on"
+        },
+        {
+          "id": "3k9q-example",
+          "name": "Server",
+          "address": "server.example:4750",
+          "canChange": true,
+          "connection": "there",
+          "problem": null,
+          "seen": 1798500000000,
+          "version": "0.3.0",
+          "alerts": "tooOld"
         },
         {
           "id": "3k9q-example",
@@ -193,7 +223,19 @@
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
-          "version": "0.3.0"
+          "version": "0.3.0",
+          "alerts": "away"
+        },
+        {
+          "id": "3k9q-example",
+          "name": "Server",
+          "address": "server.example:4750",
+          "canChange": true,
+          "connection": "away",
+          "problem": "Nobody answers.",
+          "seen": 1798500000000,
+          "version": "0.3.0",
+          "alerts": "off"
         },
         {
           "id": "3k9q-example",
@@ -203,7 +245,8 @@
           "connection": "lockedOut",
           "problem": null,
           "seen": 1798500000000,
-          "version": "0.3.0"
+          "version": "0.3.0",
+          "alerts": "lockedOut"
         }
       ]
     },
@@ -1291,6 +1334,13 @@
       }
     },
     {
+      "show": "awake",
+      "isNeeded": true
+    },
+    {
+      "show": "checked"
+    },
+    {
       "show": "problem",
       "text": "That didn't work."
     },
@@ -1362,7 +1412,9 @@
         "kind": "asks",
         "title": "Fix the build",
         "place": "Server",
-        "text": "The agent needs your answer."
+        "text": "Needs your answer: Run cargo test",
+        "at": 1798500000000,
+        "rings": true
       }
     },
     {
@@ -1375,7 +1427,9 @@
         "kind": "failed",
         "title": "Fix the build",
         "place": "Server",
-        "text": "The agent needs your answer."
+        "text": "Needs your answer: Run cargo test",
+        "at": 1798500000000,
+        "rings": false
       }
     },
     {
@@ -1388,7 +1442,9 @@
         "kind": "done",
         "title": "Fix the build",
         "place": "Server",
-        "text": "The agent needs your answer."
+        "text": "Needs your answer: Run cargo test",
+        "at": 1798500000000,
+        "rings": false
       }
     }
   ]

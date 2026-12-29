@@ -4,7 +4,10 @@
 //! anything in between. Work that takes a while happens in other tasks, and comes back as an event
 //! with what follows from it.
 
+mod ears;
+
 use std::{
+    collections::HashMap,
     fs, io,
     path::PathBuf,
     sync::Arc,
@@ -23,12 +26,11 @@ use kedge_desktop::{
     message as prompts,
     note::Note,
     outbox::{self, Destination, Ended, Outcome},
-    sessions::{Moment, State as SessionState},
     store::{self, State, Store},
     work::When,
 };
 use kedge_link::{
-    client::{Failure, Options, Patience, Target},
+    client::{Failure, Options, Patience, Target, Watched},
     remote::{
         address::Address,
         code::Code,
@@ -45,13 +47,17 @@ use tokio::{
     time::{sleep, sleep_until, timeout},
 };
 
+use self::ears::Ear;
 use crate::{
     desk::Desk,
     list::{self, Wanted},
-    message::{self, Connection, Notice, NoticeKind, Order, Pairing, Show},
+    message::{self, Alerts, Connection, Notice, Order, Pairing, Show},
     pace::Pace,
     talk::{Talk, Trouble},
 };
+
+/// What the app is called when it says hello to a host.
+const NAME: &str = "kedge-android";
 
 /// How many turns come at first. Older ones follow when the user gets there.
 const TURNS: u32 = 10;
@@ -68,10 +74,6 @@ const LONGEST_SAVE: Duration = Duration::from_secs(1);
 
 /// Where the user is in a conversation is saved this often at most.
 const SAVE_PAUSE: Duration = Duration::from_secs(1);
-
-/// Only what's still so after this time is worth a notification. The next prompt may have been
-/// waiting, so the agent goes on.
-const NOTICE_PAUSE: Duration = Duration::from_secs(1);
 
 /// So many events are taken before something is shown again.
 const AT_ONCE: usize = 200;
@@ -112,10 +114,19 @@ impl Phone {
             state: State::default(),
             desks: Vec::new(),
             hosts: Vec::new(),
+            ears: Vec::new(),
             talks: Vec::new(),
             is_visible: false,
+            leaves: None,
+            touched: None,
+            listens: false,
+            works: None,
+            checks: 0,
+            has_checked: false,
+            is_awake: false,
+            watches: 0,
             wanted: Wanted::default(),
-            notices: Vec::new(),
+            notices: HashMap::new(),
             hosts_news: Pace::new(HOSTS_PAUSE),
             list_news: Pace::new(LIST_PAUSE),
             state_news: Pace::new(SAVE_PAUSE),
@@ -154,6 +165,8 @@ impl Drop for Phone {
 enum Event {
     Order(Order),
     Host(HostId, Box<Update>),
+    /// What a device needs the user for. The number says who has heard it.
+    Watched(HostId, u64, Watched),
     /// Some work is done, and this is what follows from it.
     Then(Box<dyn FnOnce(&mut Core) + Send>),
 }
@@ -169,12 +182,30 @@ struct Core {
     desks: Vec<Desk>,
     known: Known,
     hosts: Vec<Host>,
+    /// One for each of them.
+    ears: Vec<Ear>,
     /// The ones that were open lately. The last one comes first.
     talks: Vec<Talk>,
     is_visible: bool,
+    /// Whoever has left the app a moment ago may be back until then.
+    leaves: Option<Instant>,
+    /// When somebody has touched the phone for the last time.
+    touched: Option<Instant>,
+    /// Whether the user wants to hear from their agents while the app is closed.
+    listens: bool,
+    /// Until then, the phone works for what has to get to a device, although nobody looks.
+    works: Option<Instant>,
+    /// So many times, it's finding out whether the devices are still there.
+    checks: usize,
+    /// It has done that, and Kotlin doesn't know it yet.
+    has_checked: bool,
+    /// Whether the phone has to stay awake, as far as Kotlin knows.
+    is_awake: bool,
+    /// How many have listened to devices since the start.
+    watches: u64,
     wanted: Wanted,
-    /// The sessions about which the user got a notification that's still true.
-    notices: Vec<SessionKey>,
+    /// The notifications that are there, as Kotlin knows them.
+    notices: HashMap<SessionKey, Notice>,
     hosts_news: Pace,
     list_news: Pace,
     state_news: Pace,
@@ -187,7 +218,9 @@ impl Core {
         self.load();
         loop {
             let now = Instant::now();
-            let due = self.show_news(now);
+            let due = [self.rest(now), self.show_news(now)];
+            let due = due.into_iter().flatten().min();
+            self.tell_awake(now);
             let first = tokio::select! {
                 biased;
                 event = queue.recv() => match event {
@@ -207,6 +240,7 @@ impl Core {
         match event {
             Event::Order(order) => self.obey(order),
             Event::Host(id, update) => self.hear(&id, *update),
+            Event::Watched(id, number, news) => self.hear_watched(&id, number, news),
             Event::Then(then) => then(self),
         }
     }
@@ -231,7 +265,10 @@ impl Core {
     /// Shows everything that's new and due. Returns when something is due the next time.
     fn show_news(&mut self, now: Instant) -> Option<Instant> {
         if self.hosts_news.take(now) {
-            let hosts: Vec<_> = self.hosts.iter().map(|host| show_host(host, now)).collect();
+            let hosts = self.hosts.iter();
+            let hosts: Vec<_> = hosts
+                .map(|host| show_host(host, self.alerts(&host.id), now))
+                .collect();
             if self.told_hosts.as_ref() != Some(&hosts) {
                 self.told_hosts = Some(hosts.clone());
                 self.tell(Show::Hosts { hosts });
@@ -307,11 +344,15 @@ impl Core {
 
     fn obey(&mut self, order: Order) {
         match order {
-            Order::Look { is_visible } => {
-                self.is_visible = is_visible;
-                self.mark_open_as_read();
+            Order::Look { is_visible } => self.look(is_visible),
+            Order::Touched => self.touch(),
+            Order::Listen { always } => self.listens = always,
+            Order::Check => self.check(),
+            Order::PutAway { session } => drop(self.put_away(&session)),
+            Order::NetworkChanged => {
+                self.hosts.iter().for_each(|host| host.link.look_again());
+                self.ears.iter().for_each(Ear::look_again);
             }
-            Order::NetworkChanged => self.hosts.iter().for_each(|host| host.link.look_again()),
             Order::Pair { address, code } => self.pair(&address, &code),
             Order::Forget { host } => self.change_known(move |known| {
                 let device = host.device().ok_or("There's no such device.")?;
@@ -330,6 +371,7 @@ impl Core {
                 if let Some(talk) = self.talk(&session) {
                     talk.is_open = false;
                 }
+                self.has_seen();
                 self.tidy_up();
             }
             Order::See {
@@ -496,17 +538,16 @@ impl Core {
             desk.outbox.give_back();
             self.store.remove_draft(&desk.session, &desk.chat);
         }
-        let memory = self.memory(id);
+        let memory = self.memory(id, "devices");
         self.spawn(blocking(move || fs::remove_file(memory)), |_, _| {});
-        for session in self.notices.extract_if(.., |it| it.host == *id) {
-            (self.show)(Show::NoticeOver { session });
-        }
+        self.forget_ear(id);
     }
 
-    /// Where the app remembers which sessions a device has.
-    fn memory(&self, id: &HostId) -> PathBuf {
+    /// Where the app remembers something about a device: in `devices` which sessions it has, and in
+    /// `heard` what the user knows of them.
+    fn memory(&self, id: &HostId, kind: &str) -> PathBuf {
         let name = format!("{}.json", id.file_name());
-        self.store.folder().join("devices").join(name)
+        self.store.folder().join(kind).join(name)
     }
 
     fn connect(&mut self, id: HostId, device: Device) {
@@ -516,12 +557,17 @@ impl Core {
                 folder: self.start.folder.clone(),
                 device: there,
             }),
-            name: "kedge-android".into(),
+            name: NAME.into(),
             version: self.start.version.clone(),
             patience: Patience::THERE,
         };
-        let notebook = Notebook::new(self.memory(&id), self.store.clone());
+        let notebook = Notebook::new(self.memory(&id, "devices"), self.store.clone());
         let (link, mut updates) = self.connector.connect(options, Some(notebook));
+        // Android may only have started the app to find out whether somebody is needed.
+        let rests = !self.is_here(Instant::now());
+        link.pause(rests);
+        let ear = Ear::new(id.clone(), self.memory(&id, "heard"), rests);
+        self.ears.push(ear);
         self.hosts.push(Host::there(id.clone(), link, device));
         let events = self.events.clone();
         self.connector.spawn(async move {
@@ -599,6 +645,7 @@ impl Core {
                     self.look_again();
                     if self.host(id).is_some_and(Host::is_connected) {
                         self.follow_again(id);
+                        self.listen_again(id);
                     }
                 }
                 News::Device => {
@@ -621,9 +668,8 @@ impl Core {
                     self.note_talks(id);
                     self.mark_open_as_read();
                 }
-                News::Moment(session, moment) => {
-                    self.heard_of(SessionKey::new(id, &session), moment);
-                }
+                // The device says that in another way, see `ears`.
+                News::Moment(..) => {}
                 News::Session(session) => {
                     if let Some(talk) = self.talk(&SessionKey::new(id, &session)) {
                         talk.about.note();
@@ -663,18 +709,6 @@ impl Core {
         }
     }
 
-    /// Whether a device is there also depends on the time since something has happened.
-    fn look_again(&self) {
-        let pause = host::PATIENCE + Duration::from_millis(20);
-        self.spawn(async move { sleep(pause).await }, |core, ()| {
-            core.hosts_news.note();
-            core.list_news.note();
-            for talk in &mut core.talks {
-                talk.about.note();
-            }
-        });
-    }
-
     fn tell_around(&mut self, id: &HostId) {
         let Some(host) = self.hosts.iter().find(|host| host.id == *id) else {
             return;
@@ -709,7 +743,10 @@ impl Core {
             text: text.unwrap_or_default(),
         });
         self.follow(&session);
-        self.mark_open_as_read();
+        self.has_seen();
+        if self.put_away(&session) {
+            self.tell(Show::NoticeOver { session });
+        }
         self.tidy_up();
     }
 
@@ -813,8 +850,9 @@ impl Core {
             Want::Draw(_) | Want::Image(_) | Want::Open(_) => {}
             want => {
                 let action = want.action();
+                let is_change = action.is_some();
                 let refusal = host.refusal(Instant::now());
-                if let Some(refusal) = refusal.filter(|_| action.is_some()) {
+                if let Some(refusal) = refusal.filter(|_| is_change) {
                     return talk.failed(&want, refusal);
                 }
                 let cursor = match &want {
@@ -828,7 +866,13 @@ impl Core {
                         (None, None) => link.sign_in(None).await,
                     }
                 };
+                if is_change {
+                    self.begin_work(&session, &want);
+                }
                 self.spawn(work, move |core, done| {
+                    if is_change {
+                        core.end_work(&session, &want, done.is_ok());
+                    }
                     if let (Err(problem), Some(talk)) = (done, core.talk(&session)) {
                         talk.failed(&want, problem.to_string());
                     }
@@ -984,115 +1028,6 @@ impl Core {
             .collect();
         waiting.iter().for_each(|session| self.deliver(session));
     }
-    // What the user has seen, and what they should know.
-
-    /// Somebody who looks at a conversation has seen what's new in it.
-    fn mark_open_as_read(&mut self) {
-        if !self.is_visible {
-            return;
-        }
-        let open = self.talks.iter().filter(|talk| talk.is_open);
-        let open: Vec<SessionKey> = open.map(|talk| talk.key.clone()).collect();
-        for key in open {
-            self.end_notice(&key);
-            let Some(host) = self.host_mut(&key.host) else {
-                continue;
-            };
-            let entry = host.sessions.get(&key.session);
-            if entry.is_none_or(|entry| entry.is_read || entry.is_busy()) {
-                continue;
-            }
-            let news = host.mark_read(&key.session);
-            // It isn't news for whoever has done it.
-            for news in news {
-                if let News::List = news {
-                    self.list_news.note();
-                }
-            }
-            self.tell_seen(&key.host);
-        }
-    }
-
-    /// Lets a host know what the user has seen there, unless they may only watch.
-    fn tell_seen(&mut self, id: &HostId) {
-        let Some(host) = self.host_mut(id) else {
-            return;
-        };
-        let link = host.link.clone();
-        for session in host.take_seen() {
-            let (link, id) = (link.clone(), id.clone());
-            let mark = {
-                let session = session.clone();
-                async move { link.mark_read(&session, true).await }
-            };
-            self.spawn(mark, move |core, done| {
-                if let Err(problem) = done {
-                    tracing::warn!("can't mark a session as read: {problem}");
-                    // It may be that the user has just lost the right to do that.
-                    if let Some(host) = core.host_mut(&id) {
-                        host.keep_seen(session);
-                    }
-                }
-            });
-        }
-    }
-
-    fn heard_of(&mut self, key: SessionKey, moment: Moment) {
-        if moment == Moment::Over {
-            return self.end_notice(&key);
-        }
-        self.spawn(async { sleep(NOTICE_PAUSE).await }, move |core, ()| {
-            core.give_notice(key, moment);
-        });
-    }
-
-    fn end_notice(&mut self, key: &SessionKey) {
-        for session in self.notices.extract_if(.., |it| it == key) {
-            (self.show)(Show::NoticeOver { session });
-        }
-    }
-
-    fn give_notice(&mut self, key: SessionKey, moment: Moment) {
-        let is_open = self.talks.iter().any(|it| it.is_open && it.key == key);
-        if self.is_visible && is_open {
-            return;
-        }
-        let Some(host) = self.host(&key.host) else {
-            return;
-        };
-        let Some(entry) = host.sessions.get(&key.session) else {
-            return;
-        };
-        let (kind, text) = match (moment, entry.state) {
-            (Moment::Asks, SessionState::Asks) if host.can_change() => {
-                (NoticeKind::Asks, "The agent needs your answer.".to_owned())
-            }
-            (Moment::Asks, SessionState::Asks) => {
-                (NoticeKind::Asks, "The agent needs an answer.".to_owned())
-            }
-            (Moment::Failed, SessionState::Failed) if !entry.is_read => {
-                (NoticeKind::Failed, "The agent couldn't go on.".to_owned())
-            }
-            (Moment::Done, SessionState::New) => {
-                let words = host.chat(&key.chat()).and_then(prompts::last_words);
-                let words = words.unwrap_or_else(|| "The agent is done.".into());
-                (NoticeKind::Done, words)
-            }
-            // It isn't like that any more, or somebody has seen it.
-            _ => return,
-        };
-        let notice = Notice {
-            session: key.clone(),
-            kind,
-            title: entry.title.clone(),
-            place: host.place().unwrap_or_default().to_owned(),
-            text,
-        };
-        if !self.notices.contains(&key) {
-            self.notices.push(key);
-        }
-        self.tell(Show::Notice { notice });
-    }
 }
 
 async fn at(time: Option<Instant>) {
@@ -1113,7 +1048,7 @@ fn set_around(talk: &mut Talk, host: &Host) {
     talk.set_around(host.place(), !host.can_change(), models.collect());
 }
 
-fn show_host(host: &Host, now: Instant) -> message::Host {
+fn show_host(host: &Host, alerts: Alerts, now: Instant) -> message::Host {
     use kedge_desktop::link::Connection as State;
     let device = host.device.as_ref();
     let (connection, problem) = match &host.connection {
@@ -1135,6 +1070,7 @@ fn show_host(host: &Host, now: Instant) -> message::Host {
         problem,
         seen: seen.map(|seen| seen.as_millisecond()),
         version: about.map(|about| about.identity.version.clone()),
+        alerts,
     }
 }
 
