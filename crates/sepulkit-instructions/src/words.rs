@@ -65,11 +65,13 @@ const WORK: [&str; 15] = [
     // Saves a request each time. The order is a promise of the agent loop.
     "If you don't need the result of one call to write the next, make them in the same reply, for \
      example a change and then its test. They all run in that order, even if one fails.",
-    // Otherwise they wait in a command for hours, or promise to look again later and never do.
+    // Otherwise they wait in a command for hours, or promise to look again later and never do. And with
+    // "I don't need the warning about drive D any more", a small model searched the user's project.
     "If you should go on later, or once something is over that takes more than a few minutes, such as \
      a build on a server, don't wait in a command. Set up an automation and end your turn, and it \
-     starts you again. The same goes for what the user wants regularly. `sepulkit automation add \
-     --help` says how.",
+     starts you again. The same goes for what should happen by itself, such as a daily report, a \
+     reminder or a warning. `sepulkit automation` lists them, and `sepulkit automation add --help` says \
+     how to set one up.",
     // Some models watch how full their context is, and hurry when it gets full.
     "When the conversation gets too long, Sepulkit shortens its older part, and you can go on. So its \
      length is no reason to stop early.",

@@ -146,7 +146,7 @@ impl World<'_> {
                     "This lets the automation {} go on, and it starts an agent by itself",
                     quote(&it.definition.title)
                 );
-                let folder = self.folder(call, &Details::default(), Some(&it.definition));
+                let folder = self.folder(call, &Details::default(), false, Some(&it.definition));
                 self.of_repeating(&start, &it.definition)
                     .with(self.of_look(&it.definition, folder))
             }),
@@ -206,7 +206,10 @@ impl World<'_> {
         }
         let folder = match there {
             Some(there) => Folder::Elsewhere(format!("on {there}")),
-            None => self.folder(call, details, known),
+            None => {
+                let is_here = known.is_none() && call.session.is_some() && details.is_here(&new);
+                self.folder(call, details, is_here, known)
+            }
         };
         effect.with(self.of_look(&new, folder))
     }
@@ -258,13 +261,14 @@ impl World<'_> {
         &self,
         call: &AutomationCall,
         details: &Details,
+        is_here: bool,
         known: Option<&AutomationDefinition>,
     ) -> Folder {
         let of_session = |session: &str| match is_own(call, session) {
             true => Folder::Here(call.project.to_owned()),
             false => Folder::Elsewhere("in the folder of another session".into()),
         };
-        if details.here {
+        if details.here || is_here {
             return Folder::Here(call.project.to_owned());
         }
         if let Some(session) = &details.session {
@@ -381,12 +385,21 @@ mod tests {
                 "automation|add|CI|--when|every 2 minutes|--once|--here|--if|gh x|Go on",
                 "|: gh x",
             ),
+            // It goes on in the same session, also without `--here`.
             (
-                "automation|add|CI|--when|in 5 minutes|--if|gh x|--folder|/other|x",
+                "automation|add|CI|--when|every 2 minutes|--once|--if|gh x|Go on",
+                "|: gh x",
+            ),
+            (
+                "automation|add|CI|--when|every 2 minutes|--once|--if|gh x|--model|gpt|x",
+                "|/sub: gh x",
+            ),
+            (
+                "automation|add|CI|--when|every 2 minutes|--once|--if|gh x|--folder|/other|x",
                 "The command that looks first would run in `/other`, and you don't trust that folder.",
             ),
             (
-                "automation|add|CI|--when|in 5 minutes|--if|gh x|--session|other|x",
+                "automation|add|CI|--when|every 2 minutes|--once|--if|gh x|--session|other|x",
                 "The command that looks first would run in the folder of another session, so Sepulkit \
                  can't check it from here.",
             ),

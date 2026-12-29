@@ -55,6 +55,10 @@ const PATIENCE: SignedDuration = SignedDuration::from_hours(24);
 const PAUSES_OF_LOOK: [SignedDuration; 2] =
     [SignedDuration::from_mins(1), SignedDuration::from_mins(5)];
 
+/// If a command has looked for so long for something that starts the agent once, and has found nothing,
+/// then the agent starts anyway. Otherwise nobody would ever hear why it hasn't come.
+const LONGEST_WAIT: SignedDuration = SignedDuration::from_hours(7 * 24);
+
 /// See the [module documentation](self).
 const FAR_BACK: SignedDuration = SignedDuration::from_hours(24);
 const UNTIL_BELIEVED: SignedDuration = SignedDuration::from_mins(10);
@@ -744,15 +748,16 @@ impl Automation {
             return;
         };
         let is_by_hand = matches!(look.cause, Cause::Hand(_));
+        let once = self.plan.as_ref().is_some_and(|plan| plan.once);
+        let is_in_vain = once && now.duration_since(self.modified) >= LONGEST_WAIT;
         let printed = match printed {
             Ok(text) => {
                 let lines = lines(&text);
                 self.looked = Some(now);
-                if !is_by_hand && !has_news(&lines, &self.known) {
+                if !is_by_hand && !is_in_vain && !has_news(&lines, &self.known) {
                     self.known = lines;
                     self.failures = 0;
                     self.left_out = None;
-                    self.is_over = self.plan.as_ref().is_some_and(Plan::is_single);
                     return;
                 }
                 Ok(lines)
@@ -963,7 +968,7 @@ impl Automation {
             self.known = lines;
             return;
         }
-        let is_wanted = self.definition.enabled && !plan.is_single() && !self.is_busy();
+        let is_wanted = self.definition.enabled && !self.is_busy();
         if let Some(times) = plan.times.first()
             && is_wanted
             && !lines.is_empty()

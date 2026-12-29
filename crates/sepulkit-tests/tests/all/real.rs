@@ -363,21 +363,26 @@ fn an_agent_sets_up_automations() {
     };
     real.fine(&["new", "--id", "agent", &prompt("Hello", &[say("Hi.")])]);
 
-    // It wants to go on in this session once the build is through. It's through already.
+    // It wants to go on once the build is through. It's through already.
     let (code, _, notes) = run(
         "agent",
-        "cat later.txt | sepulkit automation add Build --when 'every minute' --once --here --if 'cat \
+        "cat later.txt | sepulkit automation add Build --when 'every minute' --once --if 'cat \
          build.txt' -",
     );
     assert_eq!(code, 0, "{notes}");
     let results = real.results();
     let expected = "Build: every minute, until it has run once\n  Looks first: cat build.txt\n";
     assert!(results[0].starts_with(expected), "{results:?}");
+    assert!(
+        results[0].contains("\n  Goes on in this session\n"),
+        "{results:?}"
+    );
     wait_until("the automation", || {
         real.fine(&["show", "agent"]).contains("It has passed.")
     });
     let asked = real.requests.lock().unwrap().last().unwrap()["messages"].to_string();
     assert!(asked.contains("+ passed"), "{asked}");
+    assert!(asked.contains("You have set this up yourself."), "{asked}");
     wait_until("its end", || {
         let all = real.fine(&["automation"]);
         all.starts_with("There are no automations yet")

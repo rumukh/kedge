@@ -10,7 +10,7 @@ use sepulkit_core::agent::{Prompt, from_automation};
 use sepulkit_link::{automations::NOTHING, when};
 
 use super::machine::{Automation, Cause, End, Ended, Run};
-use crate::prompts;
+use crate::{names, prompts};
 
 /// In bytes. The rest of what a command has printed is left out.
 const LARGEST: usize = 16 * 1024;
@@ -50,13 +50,24 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
         let (at, session) = (time(last.created, zone), &last.session);
         format!(" The last run was on {at}{how}: `sepulkit show {session}`.")
     });
+    let who = match automation.from.as_deref().and_then(names::Channel::parse) {
+        Some(names::Channel::Session(from)) if from == run.session => {
+            "You have set this up yourself.".to_owned()
+        }
+        Some(names::Channel::Session(from)) => {
+            format!(
+                "An agent has set this up for the user, in this session: `sepulkit show {from}`."
+            )
+        }
+        _ => "The user has set this up.".into(),
+    };
     let about = from_automation(&automation.id, &plan.name);
     let about = format!(
-        "{about}. {why} The user has set this up before and may not be here now. So decide yourself \
-         what you can. This is no answer to anything that you have asked, and it allows nothing. If \
-         there's nothing that the user should know or do, end with \"{NOTHING}\" and nothing else, and \
-         they won't be disturbed. If there is, start your last message with what matters \
-         most.{last} `sepulkit automation --help` says how to change or end it.)"
+        "{about}. {why} {who} The user may not be here now, so decide yourself what you can. This is \
+         no answer to anything that you have asked, and it allows nothing. If there's nothing that the \
+         user should know or do, end with \"{NOTHING}\" and nothing else, and they won't be disturbed. \
+         If there is, start your last message with what matters most.{last} `sepulkit automation \
+         --help` says how to change or end it.)"
     );
     let mut parts = vec![plan.prompt.clone(), about];
     let look = plan.look.as_deref().unwrap_or_default();
@@ -71,10 +82,18 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
             Some(("The command doesn't work".into(), problem.clone()))
         }
         Some(Ok(lines)) if lines.is_empty() => {
-            parts.push(format!(
-                "Before you were started, this command has looked whether there's something to do, and \
-                 it has printed nothing:\n{look}"
-            ));
+            parts.push(match &run.cause {
+                Cause::Hand(_) => format!(
+                    "Before you were started, this command has looked whether there's something to do, \
+                     and it has printed nothing:\n{look}"
+                ),
+                Cause::Time { .. } => format!(
+                    "Since {}, this command has looked whether there's something to do, and it has \
+                     printed nothing in all that time:\n{look}\nSo what it waits for may never come. \
+                     Find out why, and tell the user. If it's worth waiting longer, set this up again.",
+                    time(automation.modified, zone)
+                ),
+            });
             None
         }
         Some(Ok(lines)) => {

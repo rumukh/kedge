@@ -31,6 +31,11 @@ const MOST_COUNTED: u32 = 1000;
 
 const NANOS: u64 = 1_000_000_000;
 
+/// An agent that waits for a build easily says "in 5 minutes" and means "from then on".
+const ONE_LOOK: &str = "At a single time, the command could only look once. If it finds nothing then, \
+                        the agent never starts. So say how often it should look, such as `every 2 \
+                        minutes, until it has run once`.";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub name: String,
@@ -179,7 +184,7 @@ impl Plan {
             return Err("With a limit of 0 credits, it would never run. Pause it instead.".into());
         }
         let look = extra.look.filter(|look| !look.trim().is_empty());
-        Ok(Self {
+        let plan = Self {
             name: name.to_owned(),
             prompt: prompt.clone(),
             times,
@@ -191,7 +196,11 @@ impl Plan {
             look,
             limit: extra.limit.map(|credits| u64::from(credits) * NANOS),
             once: extra.once,
-        })
+        };
+        match plan.look.is_some() && plan.is_single() {
+            true => Err(ONE_LOOK.into()),
+            false => Ok(plan),
+        }
     }
 
     /// The last time that it was due after `since` and up to now, and how many there were.

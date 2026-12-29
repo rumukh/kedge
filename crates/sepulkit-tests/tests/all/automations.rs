@@ -679,11 +679,14 @@ async fn what_cannot_work_is_refused_or_says_so() {
     });
     let mut no_prompt = definition();
     no_prompt.message = automations::message(" ");
+    let mut one_look = define(&rig, "A", "in 5 minutes", "Work");
+    extra(&mut one_look, |it| it.look = Some(LOOK.into()));
     for (definition, problem) in [
         (nowhere, "There's no folder"),
         (no_model, "There's no model called \"gpt-0\""),
         (no_session, "There's no such session"),
         (no_prompt, "needs a prompt"),
+        (one_look, "So say how often it should look"),
     ] {
         let error = add(&client, "a", definition).await.unwrap_err();
         assert!(error.to_string().contains(problem), "{error}");

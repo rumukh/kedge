@@ -7,7 +7,7 @@
 use ahp_types::state::AutomationDefinition;
 use jiff::Zoned;
 
-use super::{DefinitionExtra, LIMIT, set_once, set_when};
+use super::{DefinitionExtra, LIMIT, repeats, set_once, set_when};
 use crate::when::{self, When};
 
 /// Stands for a part of an argument that only running the command would tell.
@@ -46,6 +46,8 @@ pub struct Details {
     pub here: bool,
     pub session: Option<String>,
     pub folder: Option<String>,
+    /// Only new sessions can have one.
+    pub model: Option<String>,
     pub zone: Option<String>,
     pub limit: Option<String>,
 }
@@ -94,10 +96,11 @@ impl Arguments {
                 "--if" => &mut details.look,
                 "--session" => &mut details.session,
                 "-f" | "--folder" => &mut details.folder,
+                "-m" | "--model" => &mut details.model,
                 "--zone" => &mut details.zone,
                 "--limit" => &mut details.limit,
-                // The user doesn't have to know these in advance.
-                "-m" | "--model" | "--name" => &mut ignored,
+                // The user doesn't have to know this in advance.
+                "--name" => &mut ignored,
                 _ => return Err(UNCLEAR.into()),
             };
             let value = given.or_else(|| arguments.next());
@@ -141,6 +144,14 @@ impl Details {
         Ok(())
     }
 
+    /// Whether an agent that sets this up means its own session. What runs only once is nearly always
+    /// something that it waits for, or that it wants to do later. In a new session, nobody would know
+    /// what that's about, and small models forget to say `--here`.
+    pub fn is_here(&self, new: &AutomationDefinition) -> bool {
+        let is_elsewhere = self.session.is_some() || self.folder.is_some() || self.model.is_some();
+        self.here || !is_elsewhere && !repeats(new)
+    }
+
     /// Whether a part of what matters is only known once the command runs.
     pub fn is_unclear(&self) -> bool {
         let texts = [&self.when, &self.folder, &self.zone, &self.limit];
@@ -180,11 +191,13 @@ mod tests {
             Wish::Add(details) => details,
             wish => panic!("{line}: {wish:?}"),
         };
-        let news = add("automation|add|News|--when|every day at 9|Look|at|--if=gh x|it|-fa/b");
+        let news = "automation|add|News|--when|every day at 9|Look|at|--if=gh x|it|-fa/b|-mgpt";
+        let news = add(news);
         let expected = Details {
             when: Some("every day at 9".into()),
             look: Some("gh x".into()),
             folder: Some("a/b".into()),
+            model: Some("gpt".into()),
             ..Details::default()
         };
         assert_eq!(news, expected);
@@ -200,6 +213,7 @@ mod tests {
         assert_eq!(on, expected);
         for harmless in [
             "automation",
+            "automation|list",
             "automation|run|News|--no-wait",
             "automation|pause|News",
             "automation|add",
@@ -217,6 +231,29 @@ mod tests {
         }
         assert!(add("automation|add|News|--when|every \0 minutes|--|\0").is_unclear());
         assert!(!add("automation|add|News|--when|in 5 minutes|--|\0").is_unclear());
+    }
+
+    #[test]
+    fn what_runs_once_goes_on_where_it_was_set_up() {
+        let now: Zoned = "2026-12-29T18:53:36+01:00[Europe/Berlin]".parse().unwrap();
+        for (line, expected) in [
+            ("--when|tomorrow at 9:00", true),
+            ("--when|every minute|--once", true),
+            ("--when|every minute, until it has run once", true),
+            ("--when|every minute", false),
+            ("--when|every minute|--here", true),
+            ("--when|tomorrow at 9:00|--folder|.", false),
+            ("--when|tomorrow at 9:00|--session|other", false),
+            ("--when|tomorrow at 9:00|--model|gpt", false),
+        ] {
+            let read = read(&format!("automation|add|A|{line}|Look")).unwrap();
+            let Wish::Add(details) = read.wish else {
+                panic!("{line}");
+            };
+            let mut new = define("A", "Look");
+            details.apply(&mut new, &now).unwrap();
+            assert_eq!(details.is_here(&new), expected, "{line}");
+        }
     }
 
     #[test]

@@ -66,6 +66,7 @@ fn the_user_can_do_everything_with_automations() {
     let shown = automation(&rig, &[]);
     let expected = "\n  Last run: now, \"Two new issues.\", 0.02 credits\n";
     assert!(shown.contains(expected), "{shown}");
+    assert_eq!(automation(&rig, &["list"]), shown);
     let shown = automation(&rig, &["show", "New issues"]);
     for expected in [
         "  A new session each time, in ",
@@ -158,7 +159,8 @@ fn an_automation_says_what_its_command_has_found() {
     assert!(!changed.contains("Looks first"), "{changed}");
 }
 
-/// It can go on in a session that knows everything about it. An agent means its own.
+/// It can go on in a session that knows everything about it. An agent means its own, unless it says
+/// something else or it repeats.
 #[test]
 fn an_automation_can_go_on_in_a_session() {
     let rig = Rig::with_host();
@@ -170,17 +172,53 @@ fn an_automation_can_go_on_in_a_session() {
     let model = refused(&rig, &model);
     assert!(model.contains("its own model counts"), "{model}");
 
-    let mut agent = rig.sepulkit(&[&["automation"], &add[..], &["--here"]].concat());
-    agent
-        .env("SEPULKIT_AGENT", "1")
-        .env("SEPULKIT_SESSION", &session);
-    assert!(agent.output().unwrap().status.success());
-    let [entry] = &all(&rig)[..] else {
-        panic!("it should be one");
+    let agent = |name: &str, when: &str, more: &[&str]| {
+        let add = ["automation", "add", name, "--when", when, "Go on"];
+        let mut agent = rig.sepulkit(&[&add[..], more].concat());
+        agent
+            .env("SEPULKIT_AGENT", "1")
+            .env("SEPULKIT_SESSION", &session);
+        let done = end(start(&mut agent));
+        assert_eq!(done.code, 0, "{done:?}");
+        done.out
     };
-    let uri = Some(format!("ahp-session:/{session}"));
-    assert_eq!(DefinitionExtra::of(&entry.definition).session, uri);
-    assert_eq!(EntryExtra::of(entry).set_up_in, uri);
+    for (name, when, more, expected) in [
+        (
+            "Later",
+            "tomorrow at 18:00",
+            &[][..],
+            "Goes on in this session",
+        ),
+        (
+            "Daily",
+            "every day at 9:00",
+            &["--here"],
+            "Goes on in this session",
+        ),
+        (
+            "News",
+            "every day at 9:00",
+            &[],
+            "A new session each time, in ",
+        ),
+        (
+            "Review",
+            "in 2 hours",
+            &["--folder", "."],
+            "A new session, in ",
+        ),
+    ] {
+        let said = agent(name, when, more);
+        assert!(said.contains(&format!("\n  {expected}")), "{name}: {said}");
+        let entries = all(&rig);
+        let entry = entries.iter().find(|it| it.definition.title == name);
+        let entry = entry.unwrap();
+        let uri = Some(format!("ahp-session:/{session}"));
+        let is_here = expected.starts_with("Goes on");
+        let place = DefinitionExtra::of(&entry.definition).session;
+        assert_eq!(place, uri.clone().filter(|_| is_here), "{name}");
+        assert_eq!(EntryExtra::of(entry).set_up_in, uri, "{name}");
+    }
     let shown = automation(&rig, &["show", "Later"]);
     let short = &session[session.len() - 8..];
     for expected in [

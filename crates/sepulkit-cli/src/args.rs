@@ -585,30 +585,38 @@ pub enum DeviceRights {
 /// What a command gets to name an automation.
 const AUTOMATION_HELP: &str = "An automation: its name, or a part of it that no other one has. `sepulkit automation` shows all.";
 
-const AUTOMATION_EXAMPLES: &str = "\
+/// The examples come first, because many agents only read the start of it.
+const ADD_AUTOMATION: &str = "\
+Set one up.
+
 Examples:
   Look at new issues in the morning, each time in a new session:
     sepulkit automation add \"New issues\" --when \"every weekday at 9:00\" \"Look at the new issues.\"
   The same as soon as there's a new one. The command costs nothing, and the agent only starts if it
   prints something new:
-    sepulkit automation add \"New issues\" --when \"every 10 minutes\" --if \"gh issue list\" \"Look at it.\"
-  Go on in this session as soon as a build is through:
+    sepulkit automation add \"New issues\" --when \"every 10 minutes\" \\
+        --if \"gh issue list --json number --jq '.[].number'\" \"Look at the new issue.\"
+  Go on in this session as soon as a build on a server is through:
     sepulkit automation add \"Build 12\" --when \"every 2 minutes\" --once --here \\
         --if \"gh run view 12 --json conclusion --jq .conclusion\" \"The build is through. Go on.\"
   Go on in this session tomorrow:
-    sepulkit automation add \"Merge\" --when \"tomorrow at 18:00\" --here \"Merge it if nobody objects.\"";
+    sepulkit automation add \"Merge\" --when \"tomorrow at 18:00\" --here \"Merge it if nobody objects.\"
+
+What repeats goes on until somebody ends it. So if an agent sets it up, the user is asked once. Each \
+run gets a new session, because in a long conversation, each one would read all of it again, and that \
+costs more. What runs only once goes on in the session of the agent that sets it up. `--here`, \
+`--session` and `--folder` change that.
+
+An agent with nothing to report disturbs nobody. If a run is due while the last one isn't over, it's \
+left out, and after a break there's only one for all that were missed.";
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum AutomationCommand {
+    /// List all. That's the same as without a command.
+    #[command(visible_alias = "ls")]
+    List,
     /// Set one up.
-    ///
-    /// If it repeats, it goes on until somebody ends it. So if an agent sets one up, the user is asked
-    /// once. Each run gets a session of its own, unless you say `--here` or `--session`. In a long
-    /// conversation, each run reads all of it again, and that costs more.
-    ///
-    /// An agent with nothing to report disturbs nobody. If a run is due while the last one isn't over,
-    /// it's left out, and after a break there's only one for all that were missed.
-    #[command(after_long_help = AUTOMATION_EXAMPLES)]
+    #[command(long_about = ADD_AUTOMATION)]
     Add {
         /// What it's called. Its sessions have the same title.
         #[arg(value_name = "NAME")]
@@ -681,11 +689,12 @@ pub struct AutomationHow {
     /// Only until it has run once. After that, it's gone.
     #[arg(long)]
     pub once: bool,
-    /// A command that looks first, such as `gh issue list`. The agent only starts if this prints a line
-    /// that it didn't print the last time, and gets to see it. What it prints right now counts as known.
-    /// With `--once`, the agent starts as soon as this prints anything, maybe right now. It runs in the
-    /// folder of the session, for 2 minutes at most. An empty one means that nothing looks first any
-    /// more.
+    /// A command that looks first. It runs in the same shell as the commands of agents and in the folder
+    /// of the session, for 2 minutes at most. The agent only starts if this prints a line that it didn't
+    /// print the last time, and gets to see it. So leave out what's different each time, such as a size
+    /// or an age. What it prints right now counts as known. With `--once`, the agent starts as soon as
+    /// this prints anything, maybe right now. If that takes more than a week, it starts anyway, to find
+    /// out why. An empty command means that nothing looks first any more.
     #[arg(long = "if", value_name = "COMMAND")]
     pub look: Option<String>,
     /// Each run goes on in the session of the agent that runs this command.
@@ -693,7 +702,7 @@ pub struct AutomationHow {
     pub here: bool,
     #[arg(long, conflicts_with = "folder", help = session_help!("Each run goes on in this session. "))]
     pub session: Option<String>,
-    /// Each run gets a new session in this folder. If you leave it out, that's the current one. On
+    /// Each run gets a new session in this folder. Without it, new sessions are in the current one. On
     /// another device, you have to say it, and it starts in your home folder there.
     #[arg(short, long)]
     pub folder: Option<PathBuf>,

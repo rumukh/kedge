@@ -35,25 +35,24 @@ use crate::{
 };
 
 pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -> Result<u8> {
-    let Some(what) = what else {
-        let now = Zoned::now();
-        let program = link.program();
-        let all = follow(link).await?;
-        match json {
-            true => print_json(&in_order(all)),
-            false => show(&describe_all(all, &now, &program)),
+    match what.unwrap_or(AutomationCommand::List) {
+        AutomationCommand::List => {
+            let now = Zoned::now();
+            let program = link.program();
+            let all = follow(link).await?;
+            match json {
+                true => print_json(&in_order(all)),
+                false => show(&describe_all(all, &now, &program)),
+            }
         }
-        return Ok(DONE);
-    };
-    match what {
         AutomationCommand::Add {
             name,
             when,
             how,
             prompt,
         } => {
-            let changed = add(link, &name, when, &how, &prompt).await?;
-            say(&changed, &link.program(), json);
+            let (changed, is_here) = add(link, &name, when, &how, &prompt).await?;
+            say(link, &changed, Some(is_here), json);
         }
         AutomationCommand::Show { automation } => {
             let entry = find(link, &automation).await?;
@@ -71,15 +70,16 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
         } => {
             let entry = find(link, &automation).await?;
             let changed = change(link, &entry, name, when, &how, &prompt).await?;
-            say(&changed, &link.program(), json);
+            let has_place = how.here || how.session.is_some() || how.folder.is_some();
+            say(link, &changed, has_place.then_some(how.here), json);
         }
         AutomationCommand::Pause { automation } => {
             let changed = set_enabled(link, &automation, false).await?;
-            say(&changed, &link.program(), json);
+            say(link, &changed, None, json);
         }
         AutomationCommand::Resume { automation } => {
             let changed = set_enabled(link, &automation, true).await?;
-            say(&changed, &link.program(), json);
+            say(link, &changed, None, json);
         }
         AutomationCommand::Remove { automation } => {
             let entry = find(link, &automation).await?;
@@ -138,13 +138,14 @@ async fn ask(link: &mut Link, action: StateAction) -> Result<ChangedAutomation> 
     link.request(CHANGE_AUTOMATION, params).await
 }
 
+/// Also returns whether it goes on in the session of the agent that runs this.
 async fn add(
     link: &mut Link,
     name: &str,
     when: String,
     how: &AutomationHow,
     prompt: &[String],
-) -> Result<ChangedAutomation> {
+) -> Result<(ChangedAutomation, bool)> {
     let name = name.trim();
     if name.is_empty() {
         return Err("An automation needs a name.".into());
@@ -159,13 +160,17 @@ async fn add(
     }
     let mut definition = automations::define(name, &read_task(prompt).await?);
     let now = now_of_user(link, how.zone.as_deref()).await?;
-    details(how, Some(when)).apply(&mut definition, &now)?;
-    set_place(link, how, &mut definition, true).await?;
+    let details = details(how, Some(when));
+    details.apply(&mut definition, &now)?;
+    let is_agent = own_session().is_some() && link.there().is_none();
+    let is_here = how.here || is_agent && details.is_here(&definition);
+    set_place(link, how, &mut definition, is_here, true).await?;
     let new = AutomationCreateRequestedAction {
         resource: format!("{AUTOMATION}{}", Uuid::now_v7()),
         definition,
     };
-    ask(link, StateAction::AutomationCreateRequested(Box::new(new))).await
+    let new = StateAction::AutomationCreateRequested(Box::new(new));
+    Ok((ask(link, new).await?, is_here))
 }
 
 async fn change(
@@ -186,7 +191,7 @@ async fn change(
     }
     let now = now_of_user(link, how.zone.as_deref()).await?;
     details(how, when).apply(&mut new, &now)?;
-    set_place(link, how, &mut new, false).await?;
+    set_place(link, how, &mut new, how.here, false).await?;
     if new == *old {
         return Err("Say what should be different, for example with `--when`.".into());
     }
@@ -228,6 +233,7 @@ fn details(how: &AutomationHow, when: Option<String>) -> Details {
             .folder
             .as_ref()
             .map(|it| it.to_string_lossy().into_owned()),
+        model: how.model.clone(),
         zone: how.zone.clone(),
         limit: how.limit.clone(),
     }
@@ -266,12 +272,13 @@ async fn set_place(
     link: &mut Link,
     how: &AutomationHow,
     definition: &mut AutomationDefinition,
+    is_here: bool,
     is_new: bool,
 ) -> Result<()> {
     let mut extra = DefinitionExtra::of(definition);
     let session = match &how.session {
         Some(session) => Some(work::find_session(link, session).await?.session),
-        None if how.here => Some(session_here(link)?),
+        None if is_here => Some(session_here(link)?),
         None => None,
     };
     if session.is_some() {
@@ -342,13 +349,20 @@ async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Resu
     follow_turn(link, &talk, Some(&turn), false, Progress::of(&turn), json).await
 }
 
-/// What has come of a change.
-fn say(changed: &ChangedAutomation, program: &str, json: bool) {
+/// What has come of a change. If its place is new, `is_here` says whether that's the session of the
+/// agent that runs this. It doesn't know what others call that.
+fn say(link: &Link, changed: &ChangedAutomation, is_here: Option<bool>, json: bool) {
     match (&changed.automation, json) {
         (_, true) => print_json(changed),
         (Some(entry), false) => {
             let printed = changed.printed.as_deref();
-            show(&describe_change(entry, printed, &Zoned::now(), program));
+            let now = Zoned::now();
+            show(&describe_change(entry, printed, &now, &link.program()));
+            match is_here {
+                Some(true) => line("  Goes on in this session"),
+                Some(false) => line(&describe_place(link, &entry.definition)),
+                None => {}
+            }
         }
         (None, false) => {}
     }
@@ -469,6 +483,30 @@ fn describe_run(run: &AutomationRunSummary) -> String {
     )
 }
 
+fn short_name(session: &str) -> String {
+    short_id(Talk::new(session).id()).to_owned()
+}
+
+/// Where its runs are.
+fn describe_place(link: &Link, definition: &AutomationDefinition) -> String {
+    if let Some(session) = DefinitionExtra::of(definition).session {
+        return format!("  Goes on in the session {}", short_name(&session));
+    }
+    let folders = definition.session.working_directories.iter().flatten();
+    let folder = folders.map(|uri| link.path(uri)).next();
+    let folder = folder.unwrap_or_else(|| "your home folder".into());
+    let model = definition.session.model.as_ref();
+    let model = model.map(|model| format!(", with {}", model.id));
+    let each_time = match repeats(definition) {
+        true => " each time",
+        false => "",
+    };
+    format!(
+        "  A new session{each_time}, in {folder}{}",
+        model.unwrap_or_default()
+    )
+}
+
 /// Everything about one.
 fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String> {
     let definition = &entry.definition;
@@ -477,21 +515,7 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
     let program = link.program();
     let mut lines = describe_short(entry, now, &program);
     lines.retain(|line| !line.starts_with("  Last run"));
-    let session = |uri: &str| short_id(Talk::new(uri).id()).to_owned();
-    lines.push(match &about.session {
-        Some(uri) => format!("  Goes on in the session {}", session(uri)),
-        None => {
-            let folders = definition.session.working_directories.iter().flatten();
-            let folder = folders.map(|uri| link.path(uri)).next();
-            let folder = folder.unwrap_or_else(|| "your home folder".into());
-            let model = definition.session.model.as_ref();
-            let model = model.map(|model| format!(", with {}", model.id));
-            format!(
-                "  A new session each time, in {folder}{}",
-                model.unwrap_or_default()
-            )
-        }
-    });
+    lines.push(describe_place(link, definition));
     let cost = |cost: &Option<_>| {
         let cost: Option<&sepulkit_link::extension::Cost> = cost.as_ref();
         cost.map_or_else(|| "nothing".into(), sepulkit_link::extension::Cost::words)
@@ -520,7 +544,7 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
         });
     }
     lines.push(match &extra.set_up_in {
-        Some(uri) => format!("  Set up by the agent of the session {}", session(uri)),
+        Some(uri) => format!("  Set up by the agent of the session {}", short_name(uri)),
         None => "  Set up by you".into(),
     });
     lines.push("Prompt:".into());
@@ -536,7 +560,7 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
     }
     for run in &entry.runs {
         let show = run.primary_session.as_ref();
-        let show = show.map(|uri| format!("  ({program} show {})", session(uri)));
+        let show = show.map(|uri| format!("  ({program} show {})", short_name(uri)));
         lines.push(format!(
             "  {}{}",
             describe_run(run),

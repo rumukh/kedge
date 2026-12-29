@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 
 use jiff::{ToSpan as _, Zoned, tz::TimeZone};
+use sepulkit_core::message::Part;
 use sepulkit_link::{
     automations::{self as shared, DefinitionExtra},
     when::When,
 };
 
 use super::*;
+use crate::automations::prompt;
 
 const CREDIT: u64 = 1_000_000_000;
 
@@ -678,19 +680,64 @@ fn whoever_waits_for_something_does_not_miss_it() {
     }
 }
 
+/// The agent that waited may have told the user that they'll hear of it.
 #[test]
-fn a_single_time_with_nothing_to_do_is_over() {
+fn whoever_waits_in_vain_hears_of_it_after_a_week() {
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
-    world.prints = Ok("something".into());
-    world.add_with("a", "tomorrow at 9:00", |extra| {
-        extra.look = Some("list-issues".into());
-    });
-    world.go_on(SignedDuration::from_hours(2));
-    assert_eq!(world.looks, 0, "it isn't time yet");
-    world.prints = Ok(String::new());
+    for (id, once) in [("a", true), ("b", false)] {
+        world.add_with(id, "every 2 hours", |extra| {
+            extra.look = Some("is-it-through".into());
+            extra.once = once;
+        });
+    }
+    world.go_on_until(world.at("2027-01-11T11:59:00"));
+    assert_eq!(world.talks.len(), 0);
+    world.go_on(SignedDuration::from_mins(2));
+    let it = world.host.find("a").unwrap();
+    let prompt = prompt::of(it, &it.runs[0]).unwrap().message;
+    let Some(Part::Text(why)) = prompt.parts.last() else {
+        panic!("{prompt:?}");
+    };
+    let expected = "Since Monday, 4 January 2027 at 12:00 (Europe/Berlin), this command has looked";
+    assert!(why.starts_with(expected), "{why}");
     world.go_on(SignedDuration::from_hours(24));
-    assert_eq!((world.looks, world.talks.len()), (1, 0));
+    assert_eq!(world.talks.len(), 1);
     assert_eq!(world.host.find("a"), None);
+    assert!(world.host.find("b").unwrap().runs.is_empty());
+}
+
+#[test]
+fn a_run_says_who_has_set_it_up() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    let agent = "ahp-session:/one";
+    for (id, from, session, expected) in [
+        ("a", None, None, "The user has set this up."),
+        (
+            "b",
+            Some(agent),
+            Some(agent),
+            "You have set this up yourself.",
+        ),
+        (
+            "c",
+            Some(agent),
+            None,
+            "An agent has set this up for the user, in this session: `sepulkit show one`.",
+        ),
+    ] {
+        let mut new = world.new_one(id, "in 5 minutes", |extra| {
+            extra.session = session.map(str::to_owned);
+        });
+        new.from = from.map(str::to_owned);
+        world.tell(Event::Add(Box::new(new))).unwrap();
+        world.go_on(SignedDuration::from_mins(5));
+        let it = world.host.find(id).unwrap();
+        let prompt = prompt::of(it, &it.runs[0]).unwrap().message;
+        let Some(Part::Text(about)) = prompt.parts.get(1) else {
+            panic!("{prompt:?}");
+        };
+        assert!(about.contains(expected), "{about}");
+    }
 }
 
 #[test]
