@@ -36,6 +36,7 @@ kedge-host = { path = "crates/kedge-host" }
 kedge-import = { path = "crates/kedge-import" }
 kedge-instructions = { path = "crates/kedge-instructions" }
 kedge-link = { path = "crates/kedge-link" }
+kedge-mobile = { path = "crates/kedge-mobile" }
 kedge-models = { path = "crates/kedge-models" }
 kedge-package = { path = "crates/kedge-package" }
 kedge-panels = { path = "crates/kedge-panels", default-features = false }

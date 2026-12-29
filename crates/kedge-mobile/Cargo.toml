@@ -1,0 +1,33 @@
+[package]
+name = "kedge-mobile"
+description = "The half of the Android app that decides"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahp-types.workspace = true
+jiff.workspace = true
+kedge-core.workspace = true
+kedge-desktop.workspace = true
+kedge-editor.workspace = true
+kedge-highlight.workspace = true
+kedge-link.workspace = true
+kedge-transcript.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.5"
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

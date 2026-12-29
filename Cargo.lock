@@ -4433,6 +4433,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-mobile"
+version = "0.3.0"
+dependencies = [
+ "ahp-types",
+ "jiff 0.2.46",
+ "jni",
+ "kedge-core",
+ "kedge-desktop",
+ "kedge-editor",
+ "kedge-highlight",
+ "kedge-link",
+ "kedge-transcript",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "kedge-models"
 version = "0.3.0"
 dependencies = [
@@ -4540,6 +4561,7 @@ dependencies = [
  "kedge-host",
  "kedge-instructions",
  "kedge-link",
+ "kedge-mobile",
  "kedge-package",
  "kedge-panels",
  "kedge-supervisor",

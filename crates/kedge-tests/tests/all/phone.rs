@@ -1,0 +1,493 @@
+//! The Android app without its screen. The test plays the part of Kotlin: it knows nothing but what
+//! comes over the border as JSON, and does what a user would do with it.
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::mpsc::{Receiver, RecvTimeoutError, channel},
+    time::Instant,
+};
+
+use kedge_core::id::PromptId;
+use kedge_desktop::{key::SessionKey, work::When};
+use kedge_link::devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing};
+use kedge_mobile::{
+    message::{
+        self, Connection, List, Notice, NoticeKind, Order, Pairing, Ready, Section, Seen, Show,
+    },
+    phone::{Phone, Start},
+    rows::{Content, Row},
+};
+use kedge_tests::script::{Step, call, prompt, say};
+use serde_json::json;
+use tempfile::TempDir;
+
+use crate::{
+    pair::{self, Line},
+    rig::{PATIENCE, Rig, Talk, wait_until},
+};
+
+/// What Kotlin knows, and what it would draw.
+#[derive(Default)]
+struct Screen {
+    hosts: Vec<message::Host>,
+    pairing: Option<Pairing>,
+    list: List,
+    talks: HashMap<String, Conversation>,
+    notices: Vec<Notice>,
+    problems: Vec<String>,
+}
+
+#[derive(Default)]
+struct Conversation {
+    about: message::Talk,
+    rows: Vec<Row>,
+    ready: HashMap<u32, Ready>,
+    draft: String,
+    /// Where it was told to go.
+    place: Option<message::Place>,
+}
+
+impl Screen {
+    fn take(&mut self, show: Show) {
+        let name = |session: &SessionKey| session.session.clone();
+        match show {
+            Show::Hosts { hosts } => self.hosts = hosts,
+            Show::Pairing { state } => self.pairing = Some(state),
+            Show::List { list } => self.list = list,
+            Show::Talk { session, talk } => {
+                self.talks.entry(name(&session)).or_default().about = talk;
+            }
+            Show::Rows {
+                session,
+                is_new,
+                changes,
+                place,
+            } => {
+                let talk = self.talks.entry(name(&session)).or_default();
+                if is_new {
+                    talk.rows.clear();
+                }
+                for change in changes {
+                    let old = change.at..change.at + change.remove;
+                    talk.rows.splice(old, change.rows);
+                }
+                talk.place = place.or(talk.place);
+            }
+            Show::Ready {
+                session,
+                question,
+                ready,
+            } => {
+                let talk = self.talks.entry(name(&session)).or_default();
+                talk.ready.insert(question, ready);
+            }
+            Show::Draft { session, text } => {
+                self.talks.entry(name(&session)).or_default().draft = text;
+            }
+            Show::Notice { notice } => {
+                self.notices.retain(|it| it.session != notice.session);
+                self.notices.push(notice);
+            }
+            Show::NoticeOver { session } => self.notices.retain(|it| it.session != session),
+            Show::Problem { text } => self.problems.push(text),
+        }
+    }
+}
+
+struct App {
+    phone: Option<Phone>,
+    shows: Receiver<String>,
+    screen: Screen,
+    folder: TempDir,
+}
+
+fn start(folder: PathBuf) -> (Phone, Receiver<String>) {
+    let (sender, shows) = channel();
+    let start = Start {
+        folder,
+        name: "phone".into(),
+        version: "1".into(),
+    };
+    let show = move |show: Show| {
+        let _ = sender.send(serde_json::to_string(&show).unwrap());
+    };
+    (Phone::start(start, show).unwrap(), shows)
+}
+
+impl App {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let (phone, shows) = start(folder.path().to_owned());
+        let app = Self {
+            phone: Some(phone),
+            shows,
+            screen: Screen::default(),
+            folder,
+        };
+        app.order(Order::Look { is_visible: true });
+        app
+    }
+
+    /// Paired with a server, whose user has shown it a code.
+    async fn paired(server: &Rig, line: &Line, rights: Rights) -> Self {
+        let mut app = Self::new();
+        let there = server.client().await;
+        let params = StartPairing {
+            channel: DEVICES.into(),
+            rights,
+        };
+        let code: PairingCode = there.client.request(PAIR, params).await.unwrap();
+        app.order(Order::Pair {
+            address: line.address.to_string(),
+            code: code.code.to_lowercase(),
+        });
+        app.until("the other device", |screen| {
+            matches!(screen.pairing, Some(Pairing::Done { .. })).then_some(())
+        });
+        app.until("a connection", |screen| {
+            let host = screen.hosts.first()?;
+            (host.connection == Connection::There).then_some(())
+        });
+        app
+    }
+
+    /// Android has ended the app.
+    fn end(&mut self) {
+        // It waits for a moment, and a test isn't allowed to do that.
+        let phone = self.phone.take();
+        let _ = std::thread::spawn(move || drop(phone)).join();
+    }
+
+    /// The user starts it again.
+    fn restart(&mut self) {
+        self.end();
+        let (phone, shows) = start(self.folder.path().to_owned());
+        (self.phone, self.shows, self.screen) = (Some(phone), shows, Screen::default());
+        self.order(Order::Look { is_visible: true });
+    }
+
+    fn order(&self, order: Order) {
+        // This is how it comes from Kotlin.
+        let json = serde_json::to_string(&order).unwrap();
+        let order = serde_json::from_str(&json).unwrap();
+        self.phone.as_ref().unwrap().order(order);
+    }
+
+    fn until<T>(&mut self, what: &str, look: impl Fn(&Screen) -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(found) = look(&self.screen) {
+                return found;
+            }
+            let rest = PATIENCE.saturating_sub(start.elapsed());
+            match self.shows.recv_timeout(rest) {
+                Ok(json) => self.screen.take(serde_json::from_str(&json).unwrap()),
+                Err(RecvTimeoutError::Timeout) => panic!("waited too long for {what}"),
+                Err(RecvTimeoutError::Disconnected) => panic!("it has ended before {what}"),
+            }
+        }
+    }
+
+    fn key(&self, talk: &Talk) -> SessionKey {
+        SessionKey::new(&self.screen.hosts[0].id, &talk.session)
+    }
+
+    fn open(&mut self, talk: &Talk) {
+        self.order(Order::Open {
+            session: self.key(talk),
+        });
+        self.until("the conversation", |screen| {
+            let talk = screen.talks.get(&talk.session)?;
+            (!talk.rows.is_empty() || !talk.about.is_coming).then_some(())
+        });
+    }
+
+    fn send(&self, talk: &Talk, text: &str, when: When) {
+        self.order(Order::Send {
+            session: self.key(talk),
+            id: PromptId::new(),
+            text: text.into(),
+            when,
+        });
+    }
+
+    /// Everything that a conversation says.
+    fn words(&self, talk: &Talk) -> String {
+        let rows = &self.screen.talks[&talk.session].rows;
+        let words = rows.iter().map(|row| words(&row.content));
+        words.collect::<Vec<_>>().join("\n")
+    }
+
+    /// The agent has said this. The script of a prompt has the same words, so prompts don't count.
+    fn wait_for_words(&mut self, talk: &Talk, wanted: &str) {
+        self.until(wanted, |screen| {
+            let rows = &screen.talks.get(&talk.session)?.rows;
+            let mut said = rows
+                .iter()
+                .filter(|row| !matches!(row.content, Content::Prompt { .. }));
+            said.any(|row| words(&row.content).contains(wanted))
+                .then_some(())
+        });
+    }
+
+    /// The rows without their numbers.
+    fn rows(&self, talk: &Talk) -> Vec<String> {
+        let rows = self.screen.talks[&talk.session].rows.iter();
+        let rows = rows.map(|row| format!("{} {} {:?}", row.gap, row.level, row.content));
+        rows.collect()
+    }
+    /// The user looks at all of a question, and then at its buttons until they count.
+    fn read_question(&mut self, talk: &Talk) -> (u32, u32) {
+        let (question, rows) = self.until("a question", |screen| {
+            let rows = &screen.talks.get(&talk.session)?.rows;
+            let last = rows.iter().rposition(|row| {
+                matches!(&row.content, Content::Choice { known, answer: None, .. }
+                    if *known == kedge_mobile::rows::Known::All)
+            })?;
+            let first = rows[..last]
+                .iter()
+                .rposition(|row| matches!(row.content, Content::Question { .. }))?;
+            let ids = rows[first..=last].iter().map(|row| row.id);
+            Some((rows[last].id, ids.collect::<Vec<_>>()))
+        });
+        let seen = rows.into_iter().map(|row| Seen {
+            row,
+            height: 40.0,
+            space: 0.0,
+            start: 0.0,
+            end: 40.0,
+        });
+        self.order(Order::Watch {
+            session: self.key(talk),
+            question,
+            buttons: Some((10.0, 500.0)),
+            rows: seen.collect(),
+            is_watched: true,
+        });
+        let ticket = self.until("buttons that count", |screen| {
+            match screen.talks[&talk.session].ready.get(&question)? {
+                Ready::Now { ticket } => Some(*ticket),
+                _ => None,
+            }
+        });
+        (question, ticket)
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+fn words(content: &Content) -> String {
+    match content {
+        Content::Prompt { text, .. }
+        | Content::Text { text, .. }
+        | Content::Code { text, .. }
+        | Content::Caption { text }
+        | Content::Box { text, .. }
+        | Content::Diff { text, .. }
+        | Content::Remark { text, .. }
+        | Content::Failure { text, .. } => text.text.clone(),
+        Content::Line { title, note, .. } => format!("{} {note}", title.text),
+        Content::Question { title, reason, .. } => format!("{title} {}", reason.text),
+        _ => String::new(),
+    }
+}
+
+async fn server() -> (Rig, Line) {
+    let (server, line) = pair::server().await;
+    server.start_host();
+    (server, line)
+}
+
+/// The first thing that somebody does with the app: they pair the phone, see their sessions, read
+/// one, answer, and allow something.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_can_do_what_matters_most() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    there
+        .ask(&talk, &prompt("Hello", &[say("**Hi**, `you`.")]))
+        .await;
+
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    assert!(app.screen.hosts[0].can_change);
+    let session = app.until("the session", |screen| {
+        screen.list.sessions.first().cloned()
+    });
+    assert_eq!((&*session.title, session.section), ("Hello", Section::New));
+    app.open(&talk);
+    app.wait_for_words(&talk, "Hi, you.");
+    // Whoever has it on the screen has seen it.
+    app.until("that it isn't new any more", |screen| {
+        (screen.list.sessions[0].section == Section::Rest).then_some(())
+    });
+
+    let write = call(
+        "write",
+        json!({ "path": "a.txt", "content": "from the phone" }),
+    );
+    app.send(
+        &talk,
+        &prompt("Write it", &[write, say("It's done.")]),
+        When::Now,
+    );
+    app.wait_for_words(&talk, "The agent wants to do this: Write a.txt");
+    app.until("that it needs the user", |screen| {
+        (screen.list.sessions[0].section == Section::NeedsYou).then_some(())
+    });
+    assert!(
+        app.words(&talk).contains("from the phone"),
+        "all of it is there"
+    );
+    let (question, ticket) = app.read_question(&talk);
+    app.order(Order::Answer {
+        session: app.key(&talk),
+        question,
+        ticket,
+        allow: true,
+    });
+    app.wait_for_words(&talk, "It's done.");
+    let written = fs::read_to_string(server.project().join("a.txt"));
+    assert_eq!(written.unwrap(), "from the phone");
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// The phone gets changes and not whole conversations. In the end, it has to show the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn following_a_conversation_is_the_same_as_opening_it() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let run = |id: &str| call("run", json!({ "id": id, "lines": 30, "ms": 50 }));
+    let long = Step {
+        think: "Let me think about it.".into(),
+        say: "# Title\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+            .repeat(20),
+        pieces: 60,
+        pause: 5,
+        ..run("e")
+    };
+    let broken = Step {
+        fail: 1,
+        ..long.clone()
+    };
+    let steps = [
+        run("a"),
+        run("b"),
+        run("c"),
+        run("d"),
+        long,
+        say("The end."),
+    ];
+    app.send(&talk, &prompt("Work", &steps), When::Now);
+    app.send(
+        &talk,
+        &prompt("More", &[broken, say("Really.")]),
+        When::Later,
+    );
+    app.wait_for_words(&talk, "Really.");
+    app.until("the end", |screen| {
+        let talk = &screen.talks[&talk.session];
+        talk.about.turn.is_none().then_some(())
+    });
+    let followed = app.rows(&talk);
+    app.restart();
+    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.open(&talk);
+    app.wait_for_words(&talk, "Really.");
+    let opened = app.rows(&talk);
+    for (followed, opened) in followed.iter().zip(&opened) {
+        assert_eq!(followed, opened);
+    }
+    assert_eq!(followed.len(), opened.len());
+}
+/// A finger can be faster than the eye.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_allowed_that_nobody_has_read() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let write = call("write", json!({ "path": "a.txt", "content": "x" }));
+    app.send(&talk, &prompt("Write it", &[write]), When::Now);
+    let question = app.until("a question", |screen| {
+        let rows = &screen.talks.get(&talk.session)?.rows;
+        let mut rows = rows.iter();
+        rows.find(|row| matches!(row.content, Content::Choice { .. }))
+            .map(|row| row.id)
+    });
+    let session = app.key(&talk);
+    let answer = |ticket| Order::Answer {
+        session: session.clone(),
+        question,
+        ticket,
+        allow: true,
+    };
+    app.order(answer(0));
+    app.until("a reason", |screen| screen.problems.first().cloned());
+    assert!(!server.project().join("a.txt").exists());
+    let (_, ticket) = app.read_question(&talk);
+    app.order(answer(ticket + 1));
+    app.until("another reason", |screen| screen.problems.get(1).cloned());
+    app.order(answer(ticket));
+    wait_until("the file", || server.project().join("a.txt").exists());
+}
+
+/// The user looks at something else, and hears when an agent needs them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_says_when_an_agent_needs_somebody() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.order(Order::Look { is_visible: false });
+    let write = call("write", json!({ "path": "a.txt", "content": "x" }));
+    let text = prompt("Write it", &[write, say("Finished.")]);
+    there.prompt(&talk, "p", &text).await.unwrap();
+    let notice = app.until("a notification", |screen| screen.notices.first().cloned());
+    assert_eq!(
+        (notice.kind, &*notice.title),
+        (NoticeKind::Asks, "Write it")
+    );
+    let question = there.question(&talk).await;
+    there.answer(&talk, &question, true, None).await.unwrap();
+    app.until("the next one", |screen| {
+        let notice = screen.notices.first()?;
+        (notice.kind == NoticeKind::Done).then_some(())
+    });
+    // Whoever looks at it doesn't need the notification any more.
+    app.order(Order::Look { is_visible: true });
+    app.open(&talk);
+    app.until("no notification", |screen| {
+        screen.notices.is_empty().then_some(())
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_was_written_is_there_after_a_restart() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.order(Order::Write {
+        session: app.key(&talk),
+        text: "Half a thou".into(),
+    });
+    app.restart();
+    // The device isn't there yet, and the list is.
+    app.until("the list", |screen| {
+        (!screen.list.sessions.is_empty() && !screen.hosts.is_empty()).then_some(())
+    });
+    app.open(&talk);
+    assert_eq!(app.screen.talks[&talk.session].draft, "Half a thou");
+}

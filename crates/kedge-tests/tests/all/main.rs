@@ -17,6 +17,7 @@ mod lockout;
 #[cfg(target_os = "linux")]
 mod network;
 mod pair;
+mod phone;
 #[path = "../../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
 mod raw;

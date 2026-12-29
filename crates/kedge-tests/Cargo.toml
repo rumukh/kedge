@@ -100,6 +100,7 @@ base64.workspace = true
 flate2.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 kedge-editor = { workspace = true, features = ["view"] }
+kedge-mobile.workspace = true
 kedge-package.workspace = true
 kedge-panels = { workspace = true, features = ["view"] }
 kedge-transcript = { workspace = true, features = ["view"] }
