@@ -55,6 +55,11 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
             ])
         }),
         look,
+        automation: &|folder, is_remote, arguments| {
+            let place = if is_remote { "far away" } else { folder };
+            let place = place.replace(&HOME.replace('\\', "/"), "~");
+            Some(format!("{place}: {}", arguments.join("|")))
+        },
     })
 }
 
@@ -132,11 +137,7 @@ fn the_scratch_folder_of_the_session() {
         let it = Situation {
             project: &project,
             scratch: Some(&scratch),
-            folder: it.folder,
-            variable: it.variable,
-            own_settings: it.own_settings,
-            look: it.look,
-            language: it.language,
+            ..*it
         };
         why_ask("rm -r ~/work", &it)
     });
@@ -1394,6 +1395,37 @@ fn deciding_for_the_user() {
         Start-Process sepulkit -ArgumentList 'trust', '.' -Wait    ## lets agents do more
         '/wait', 'y' | sepulkit open last                          ## lets agents do more
         ",
+    );
+}
+
+/// What the user has to know about these, only the host can say. So this only says what gets there.
+#[test]
+fn changing_automations() {
+    let commands = r#"
+        sepulkit automation add News --when "every day at 9" Look  ## ~/project: automation|add|News|--when|every day at 9|Look
+        sepulkit --on server automations remove News               ## ~/project: --on|server|automations|remove|News
+        cd sub; sepulkit --json automation                         ## ~/project/sub: --json|automation
+        cargo run -q -p sepulkit-cli -- automation resume News     ## ~/project: automation|resume|News
+        ssh server 'sepulkit automation add News Look'             ## far away: automation|add|News|Look
+    "#;
+    for language in [Language::Bash, Language::PowerShell] {
+        must_ask(language, commands);
+        must_not_ask(
+            language,
+            "sepulkit show automation; sepulkit new 'an automation'",
+        );
+    }
+    must_ask(
+        Language::Bash,
+        r#"
+        W='every hour'; ./sepulkit automation add X --when "$W" "$(cat x)"  ## automation|add|X|--when|every hour|
+        "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        $w = 'every hour'; & C:\x\sepulkit.exe automation add X --when $w y  ## automation|add|X|--when|every hour|y
+        "#,
     );
 }
 

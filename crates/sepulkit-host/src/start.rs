@@ -323,6 +323,7 @@ fn run(
     };
     let host = Arc::new(Host::new(&place.folder, found, parts, ends)?);
     host.extensions.connect(&host);
+    host.automations.tell_check(automations::Check::new(&host));
     begin("opening the pipe for clients");
     let listener = front.block_on(Listener::bind(&place.pipe));
     let listener = listener.map_err(|error| {

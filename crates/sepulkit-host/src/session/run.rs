@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use ahp_types::{
     actions::{ChatIsReadChangedAction, StateAction},
+    common::Uri,
     errors::ahp_error_codes as ahp,
     state::{MessageKind, ResponsePart, SessionStatus, Turn},
 };
@@ -77,6 +78,8 @@ pub struct NewSession {
 
 /// What an automation has to know about a session, or about the agent that sets it up.
 pub struct About {
+    /// Its URI. Agents only know its ID, and that's not always its name.
+    pub session: Uri,
     pub folder: PathBuf,
     pub is_archived: bool,
     /// See [`Marks`](super::summary::Marks) for these two.
@@ -196,6 +199,7 @@ impl Open {
         let agent = self.agent.agent();
         let mut grants = agent.grants().into_iter();
         About {
+            session: self.session_uri.clone(),
             folder: self.agent.info().folder.clone(),
             is_archived: self.is_archived(),
             zone: self.marks.zone.clone(),

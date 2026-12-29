@@ -233,6 +233,16 @@ impl Link {
         followed.map_err(|failure| failure.to_string())
     }
 
+    /// The same for one that earlier versions of the host don't have. Returns whether this one has it.
+    pub async fn follow_if_there(&mut self, channel: &str) -> Result<bool> {
+        let client = self.client.clone();
+        match self.hear(client.subscribe(channel, None)).await? {
+            Ok(()) => Ok(true),
+            Err(failure) if failure.code() == Some(NOT_FOUND) => Ok(false),
+            Err(failure) => Err(failure.to_string()),
+        }
+    }
+
     pub fn leave(&mut self, channel: &str) {
         self.client.unsubscribe(channel);
         self.mirror.panels.remove(channel);

@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 mod access;
+mod automations;
 mod diff;
 mod edit;
 mod files;
@@ -28,6 +29,8 @@ mod text;
 mod trust;
 
 pub use access::{Access, Ended, Program, Reach};
+use automations::KnownAutomations;
+pub use automations::{AutomationCall, AutomationEffect, Automations};
 use edit::{Edit, Write};
 use files::Permit;
 use read::Read;
@@ -85,7 +88,8 @@ impl Tools {
 
     /// For the code of extensions. The same own settings and programs count for it.
     pub fn access(&self) -> Access {
-        Access::new(self.own_settings.clone(), &self.own_programs)
+        let automations = self.shell.automations().clone();
+        Access::new(self.own_settings.clone(), &self.own_programs, automations)
     }
 
     /// For commands that the host runs by itself.

@@ -16,8 +16,9 @@ use ahp_types::{
     common::{JsonObject, Uri},
     state::{
         AutomationAfterRunsCondition, AutomationDefinition, AutomationDisableCondition,
-        AutomationEntry, AutomationSchedule, AutomationScheduleTrigger, AutomationSessionTemplate,
-        AutomationTrigger, Message, MessageKind, MessageOrigin,
+        AutomationEntry, AutomationRunLifecycle, AutomationRunSummary, AutomationSchedule,
+        AutomationScheduleTrigger, AutomationSessionTemplate, AutomationTrigger, Message,
+        MessageKind, MessageOrigin,
     },
 };
 use jiff::{Timestamp, Zoned};
@@ -28,6 +29,9 @@ use crate::{
     extension::{Cost, from_meta, to_meta},
     when::{self, Cron, When},
 };
+
+mod arguments;
+pub use arguments::{Arguments, Details, Wish};
 
 /// AHP's channel for the list of all automations.
 pub const AUTOMATIONS: &str = "ahp-automations://";
@@ -100,6 +104,9 @@ impl DefinitionExtra {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryExtra {
+    /// The session whose agent has set it up. Missing if it was the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_up_in: Option<Uri>,
     /// Why it has stopped by itself, in words for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -152,6 +159,9 @@ pub enum LeaveReason {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunExtra {
+    /// Its turn in the session.
+    #[serde(default)]
+    pub turn: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
     /// How the last answer of the agent starts. Empty as long as there's none.
@@ -239,7 +249,11 @@ pub fn set_when(definition: &mut AutomationDefinition, when: &When, once: bool) 
         })
     });
     definition.triggers = triggers.collect();
-    let once = once || when.once;
+    set_once(definition, once || when.once);
+}
+
+/// Whether it's gone once it has run.
+pub fn set_once(definition: &mut AutomationDefinition, once: bool) {
     // Other clients understand this one.
     let only_once = AutomationDisableCondition::AfterRuns(AutomationAfterRunsCondition {
         max: 1,
@@ -251,6 +265,91 @@ pub fn set_when(definition: &mut AutomationDefinition, when: &When, once: bool) 
         ..DefinitionExtra::of(definition)
     };
     extra.put_into(definition);
+}
+
+/// The shortest part of an ID that counts.
+const SHORTEST_PART: usize = 4;
+
+/// The automation that somebody means: with its title, its ID, or a part of these that no other one has.
+/// The error is for them.
+pub fn find<'a>(entries: &'a [AutomationEntry], name: &str) -> Result<&'a AutomationEntry, String> {
+    let wanted = name.trim().to_lowercase();
+    let id = |it: &AutomationEntry| {
+        let id = it.resource.strip_prefix(AUTOMATION);
+        id.unwrap_or(&it.resource).to_lowercase()
+    };
+    let title = |it: &AutomationEntry| it.definition.title.trim().to_lowercase();
+    let is_it = |it: &&AutomationEntry| id(it) == wanted || title(it) == wanted;
+    let is_part = |it: &&AutomationEntry| {
+        let is_id = wanted.len() >= SHORTEST_PART && id(it).contains(&wanted);
+        is_id || !wanted.is_empty() && title(it).contains(&wanted)
+    };
+    let mut found: Vec<_> = entries.iter().filter(is_it).collect();
+    if found.is_empty() {
+        found = entries.iter().filter(is_part).collect();
+    }
+    match found[..] {
+        [it] => Ok(it),
+        [] => Err(format!("There's no automation \"{}\".", name.trim())),
+        _ => {
+            let names = found.iter().take(5);
+            let names = names.map(|it| format!("\"{}\" ({})", it.definition.title, id(it)));
+            let names = names.collect::<Vec<_>>().join(", ");
+            Err(format!(
+                "\"{}\" fits several automations: {names}.",
+                name.trim()
+            ))
+        }
+    }
+}
+
+/// How an automation is doing, in the order in which people want to know.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Standing<'a> {
+    /// It has stopped by itself, for this reason.
+    Stopped(String),
+    /// A run isn't over yet.
+    Works(&'a AutomationRunSummary),
+    /// It doesn't run any more today, because it has used up what it may use in a day.
+    AtLimit,
+    /// It waits for its time.
+    Waits,
+    /// Somebody has paused it, or its last time is over.
+    Paused,
+}
+
+pub fn standing(entry: &AutomationEntry) -> Standing<'_> {
+    let extra = EntryExtra::of(entry);
+    let is_running = |run: &&AutomationRunSummary| {
+        use AutomationRunLifecycle::{Pending, Running};
+        matches!(run.lifecycle, Pending(_) | Running(_))
+    };
+    if let Some(problem) = extra.problem {
+        return Standing::Stopped(problem);
+    }
+    match entry.runs.first().filter(is_running) {
+        Some(run) => Standing::Works(run),
+        None if !entry.definition.enabled => Standing::Paused,
+        None if extra.is_at_limit => Standing::AtLimit,
+        None => Standing::Waits,
+    }
+}
+
+/// The automations in the order in which people want to see them: first those that have stopped, then
+/// those that come next.
+pub fn in_order(entries: &[AutomationEntry]) -> Vec<&AutomationEntry> {
+    let mut entries: Vec<_> = entries.iter().collect();
+    entries.sort_by_cached_key(|entry| {
+        let place = match standing(entry) {
+            Standing::Stopped(_) => 0,
+            Standing::Works(_) => 1,
+            Standing::AtLimit | Standing::Waits => 2,
+            Standing::Paused => 3,
+        };
+        let title = entry.definition.title.to_lowercase();
+        (place, entry.next_run_at.clone(), title)
+    });
+    entries
 }
 
 /// Whether it can run more than once by itself. The user has to know about these.
@@ -271,27 +370,43 @@ pub fn describe_when(
     next: Option<Timestamp>,
     now: &Zoned,
 ) -> String {
+    let is_single = |it: &AutomationSchedule| {
+        let cron = it.expression.parse::<Cron>();
+        cron.is_ok_and(|cron| cron.is_on_one_day())
+    };
+    if let [only] = schedules(definition)[..]
+        && is_single(only)
+        && !repeats(definition)
+    {
+        // It's saved in UTC, but nobody has said it like that.
+        return next.map_or_else(|| "once".into(), |next| when::moment(next, now));
+    }
+    describe_times(definition, Some(when::name_of(now.time_zone())))
+}
+
+/// The same for whoever may be anywhere. It always says which time zone it means, if that matters.
+pub fn describe_fully(definition: &AutomationDefinition) -> String {
+    describe_times(definition, None)
+}
+
+fn schedules(definition: &AutomationDefinition) -> Vec<&AutomationSchedule> {
     let schedules = definition.triggers.iter().filter_map(|it| match it {
         AutomationTrigger::Schedule(it) => Some(&it.schedule),
         _ => None,
     });
-    let schedules: Vec<&AutomationSchedule> = schedules.collect();
-    let is_single = |it: &&AutomationSchedule| {
-        let cron = it.expression.parse::<Cron>();
-        cron.is_ok_and(|cron| cron.is_on_one_day())
-    };
-    let once = !repeats(definition);
-    if once && schedules.len() == 1 && schedules.iter().all(is_single) {
-        // It's saved in UTC, but nobody has said it like that.
-        return next.map_or_else(|| "once".into(), |next| when::moment(next, now));
-    }
+    schedules.collect()
+}
+
+/// `here` is the time zone that nobody has to name.
+fn describe_times(definition: &AutomationDefinition, here: Option<&str>) -> String {
+    let (schedules, once) = (schedules(definition), !repeats(definition));
     let mut words: Vec<String> = Vec::new();
     let mut rest = &schedules[..];
     while let Some(first) = rest.first() {
         let is_same = |it: &&&AutomationSchedule| it.time_zone == first.time_zone;
         let (same, others) = rest.split_at(rest.iter().take_while(is_same).count());
         let expressions: Vec<&str> = same.iter().map(|it| it.expression.as_str()).collect();
-        let is_here = when::name_of(now.time_zone()) == first.time_zone;
+        let is_here = here == Some(&first.time_zone);
         let zone = match is_here || !when::has_times(&expressions) {
             true => String::new(),
             false => format!(" ({})", first.time_zone),

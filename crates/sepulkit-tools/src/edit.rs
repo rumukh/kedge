@@ -262,9 +262,10 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
         variable: &|name| env::var(name).ok(),
         own_settings,
         look: &Found::at,
-        // Only commands need these two.
+        // Only commands need these.
         language: Language::Bash,
         folder: &project,
+        automation: &|_, _, _| None,
     };
     (!may_change(target, &situation)).then(|| {
         let target = quote(&target.display().to_string());

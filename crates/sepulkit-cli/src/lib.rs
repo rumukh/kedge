@@ -5,6 +5,7 @@
 //! things and ends, [`talk`] stays.
 
 mod args;
+mod automations;
 mod choices;
 #[cfg(windows)]
 mod console;
@@ -27,11 +28,7 @@ mod update;
 mod versions;
 mod work;
 
-use std::{
-    process::ExitCode,
-    thread::{self, JoinHandle},
-    time::Duration,
-};
+use std::{panic::resume_unwind, process::ExitCode, thread, time::Duration};
 
 use sepulkit_link::remote::known;
 use tokio::time::timeout;
@@ -46,7 +43,7 @@ const LONGEST_SAVE: Duration = Duration::from_secs(2);
 
 pub fn main() -> ExitCode {
     let _terminal = terminal::AsBefore;
-    let arguments = read_arguments();
+    let arguments = with_large_stack(Arguments::read);
     if let Some(device) = &arguments.on {
         link::work_on(device);
     }
@@ -61,7 +58,7 @@ pub fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(run(arguments));
+    let result = with_large_stack(|| runtime.block_on(run(arguments)));
     let code = match result {
         Ok(code) => ExitCode::from(code),
         Err(problem) => {
@@ -79,13 +76,15 @@ pub fn main() -> ExitCode {
     code
 }
 
-/// Without optimisations, the parser needs more stack than the first thread has on Windows.
-fn read_arguments() -> Arguments {
-    let reader = thread::Builder::new().stack_size(8 << 20);
-    match reader.spawn(Arguments::read).map(JoinHandle::join) {
-        Ok(Ok(arguments)) => arguments,
-        _ => Arguments::read(),
-    }
+/// Without optimisations, the parser and most commands need more stack than the first thread has on
+/// Windows.
+fn with_large_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|scope| {
+        let thread = thread::Builder::new().stack_size(8 << 20);
+        let thread = thread.spawn_scoped(scope, work);
+        let done = thread.expect("there's room for a thread").join();
+        done.unwrap_or_else(|crash| resume_unwind(crash))
+    })
 }
 
 async fn run(arguments: Arguments) -> Result<u8> {

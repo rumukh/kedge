@@ -76,6 +76,7 @@ sepulkit                          # talk to an agent in this folder
 sepulkit new "Fix the tests"      # start a session, print the answer
 sepulkit prompt last "And now?"   # go on with it
 sepulkit list                     # also has the sessions of GitHub Copilot
+sepulkit automation               # what starts by itself, and what has come of it
 sepulkit pair                     # let another device work with the sessions here
 sepulkit --on server list         # do the same with the sessions on another device
 sepulkit --help
@@ -89,6 +90,7 @@ sepulkit --help
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `sepulkit sign-in` shows a code to enter on any device.
 - **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md`. Best do that before the first prompt.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
+- **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. An agent with nothing to report doesn't disturb you.
 - **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
 - **Questions:** in a terminal, `sepulkit` asks you. Everywhere else, it prints what the agent wants to do and the command that allows it. `sepulkit question SESSION` shows all of it, however long it is.
 

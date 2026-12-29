@@ -17,7 +17,6 @@ use sepulkit_desktop::{
     work::NoFolder,
 };
 use sepulkit_link::extension::{SessionExtra, select_model, with_context};
-use sepulkit_transcript::words::cost;
 use tokio::time::sleep;
 
 use super::Core;
@@ -379,7 +378,7 @@ pub(super) fn describe_choice(choice: &ModelSelection, host: &Host) -> Choice {
 pub(super) fn price(extra: &SessionExtra) -> Option<String> {
     let price = extra.cost_of_new_level.as_ref()?;
     (price.nanos >= LITTLE).then(|| {
-        let price = cost(price);
+        let price = price.words();
         format!("Another level costs about {price}, because the model reads everything again.")
     })
 }

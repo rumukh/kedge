@@ -16,7 +16,10 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::testing::{Session, link_folder, text, write_program};
+use crate::{
+    AutomationEffect, Automations,
+    testing::{Session, link_folder, text, write_program},
+};
 
 /// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
 /// runs.
@@ -213,6 +216,54 @@ fn irreversible_commands_need_approval() {
 
         place.trusted = false;
         assert_eq!(ask("echo a", &place).unwrap(), "This folder isn't trusted.");
+    }
+}
+
+/// Whatever is after the fourth word looks first, in the folder where the command runs.
+struct Fake;
+
+impl Automations for Fake {
+    fn look_at(&self, call: &AutomationCall) -> AutomationEffect {
+        let look = call.arguments.get(3).cloned();
+        AutomationEffect {
+            why_ask: (call.arguments[1] == "add").then(|| "It goes on for ever.".into()),
+            look: look.map(|look| (look, call.folder.into())),
+        }
+    }
+}
+
+/// The host runs it again and again, and nobody checks it any more.
+#[test]
+fn a_command_that_looks_first_is_checked_like_all_others() {
+    for shell in shells() {
+        let session = Session::new();
+        let mut place = session.place(&shell);
+        let ask = |command: &str, place: &Workplace| {
+            let checked = shell.check(&json!({ "command": command }), place).unwrap();
+            checked.needs_approval.unwrap_or_default()
+        };
+        let add = "sepulkit automation add News";
+        let unknown = "This is about automations, and Sepulkit can't check it.";
+        assert_eq!(ask(add, &place), unknown);
+        Commands::new(&shell).tell_check(Arc::new(Fake));
+        for (command, expected) in [
+            (add, "It goes on for ever."),
+            ("sepulkit automation change News 'echo a'", ""),
+            (
+                "sepulkit automation change News 'git push --force'",
+                "The command that looks first: `git push --force` can remove commits from the server.",
+            ),
+            (
+                "sepulkit automation add News 'sepulkit automation add More; echo a'",
+                "It goes on for ever. The command that looks first: It goes on for ever.",
+            ),
+        ] {
+            assert_eq!(ask(command, &place), expected, "{command}");
+        }
+        // Whoever allows it there has to know that it isn't only for once.
+        place.trusted = false;
+        let expected = "This folder isn't trusted. It goes on for ever.";
+        assert_eq!(ask(add, &place), expected);
     }
 }
 

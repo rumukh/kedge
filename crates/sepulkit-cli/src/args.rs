@@ -325,6 +325,16 @@ pub enum Command {
         #[command(subcommand)]
         what: Option<ExtensionCommand>,
     },
+    /// List the automations, or do something with one. They start an agent by themselves: at a time, or
+    /// when a command has found something to do.
+    ///
+    /// Just tell an agent what you want, such as "Look at the new issues every weekday at 9", and it sets
+    /// this up for you.
+    #[command(visible_alias = "automations")]
+    Automation {
+        #[command(subcommand)]
+        what: Option<AutomationCommand>,
+    },
     /// Copy all sessions of the GitHub Copilot app and the Copilot CLI into Sepulkit now. Copilot's own
     /// files always stay as they are.
     ///
@@ -558,6 +568,133 @@ pub enum ServiceChange {
 pub enum DeviceRights {
     Full,
     ViewOnly,
+}
+
+/// What a command gets to name an automation.
+const AUTOMATION_HELP: &str = "An automation: its name, or a part of it that no other one has. `sepulkit automation` shows all.";
+
+const AUTOMATION_EXAMPLES: &str = "\
+Examples:
+  Look at new issues in the morning, each time in a new session:
+    sepulkit automation add \"New issues\" --when \"every weekday at 9:00\" \"Look at the new issues.\"
+  The same as soon as there's a new one. The command costs nothing, and the agent only starts if it
+  prints something new:
+    sepulkit automation add \"New issues\" --when \"every 10 minutes\" --if \"gh issue list\" \"Look at it.\"
+  Go on in this session as soon as a build is through:
+    sepulkit automation add \"Build 12\" --when \"every 2 minutes\" --once --here \\
+        --if \"gh run view 12 --json conclusion --jq .conclusion\" \"The build is through. Go on.\"
+  Go on in this session tomorrow:
+    sepulkit automation add \"Merge\" --when \"tomorrow at 18:00\" --here \"Merge it if nobody objects.\"";
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum AutomationCommand {
+    /// Set one up.
+    ///
+    /// If it repeats, it goes on until somebody ends it. So if an agent sets one up, the user is asked
+    /// once. Each run gets a session of its own, unless you say `--here` or `--session`. In a long
+    /// conversation, each run reads all of it again, and that costs more.
+    ///
+    /// An agent with nothing to report disturbs nobody. If a run is due while the last one isn't over,
+    /// it's left out, and after a break there's only one for all that were missed.
+    #[command(after_long_help = AUTOMATION_EXAMPLES)]
+    Add {
+        /// What it's called. Its sessions have the same title.
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// When it runs: `every weekday at 9:00`, `every 20 minutes`, `every Monday and Friday at 8:00 and
+        /// 17:00`, `on the 1st of every month at 7:00`, `in 2 hours`, `tomorrow at 18:00`, or a cron
+        /// expression such as `*/15 9-17 * * 1-5`.
+        #[arg(long)]
+        when: String,
+        #[command(flatten)]
+        how: AutomationHow,
+        /// What the agent should do. In a new session, this is all that it knows. `-` reads it from the
+        /// standard input.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Show everything about one: when it runs, what it has cost, and what has come of its last runs.
+    Show {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+    },
+    /// Change something about one. The rest stays as it is.
+    ///
+    /// If it has stopped by itself, it goes on after that. The same goes for a run that has reached the
+    /// limit, if there's a higher one now.
+    Change {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+        /// Give it another name.
+        #[arg(long)]
+        name: Option<String>,
+        /// When it runs from now on. `sepulkit automation add --help` says what you can write.
+        #[arg(long)]
+        when: Option<String>,
+        #[command(flatten)]
+        how: AutomationHow,
+        /// What the agent should do instead. `-` reads it from the standard input.
+        prompt: Vec<String>,
+    },
+    /// Let one run now, and print the answer.
+    Run {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+        /// Return at once. Prints the ID of the session.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Pause one. A run that has begun goes on.
+    Pause {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+    },
+    /// Let one go on that was paused or has stopped.
+    Resume {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+    },
+    /// Remove one. The sessions of its runs stay.
+    #[command(visible_alias = "rm")]
+    Remove {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+    },
+}
+
+/// How an automation works. `sepulkit_link::automations::Arguments` reads the same for the check of
+/// commands, so whatever is added here has to be there, too.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct AutomationHow {
+    /// Only until it has run once. After that, it's gone.
+    #[arg(long)]
+    pub once: bool,
+    /// A command that looks first, such as `gh issue list`. The agent only starts if this prints a line
+    /// that it didn't print the last time, and gets to see it. What it prints right now counts as known.
+    /// With `--once`, the agent starts as soon as this prints anything, maybe right now. It runs in the
+    /// folder of the session, for 2 minutes at most. An empty one means that nothing looks first any
+    /// more.
+    #[arg(long = "if", value_name = "COMMAND")]
+    pub look: Option<String>,
+    /// Each run goes on in the session of the agent that runs this command.
+    #[arg(long, conflicts_with_all = ["session", "folder"])]
+    pub here: bool,
+    #[arg(long, conflicts_with = "folder", help = session_help!("Each run goes on in this session. "))]
+    pub session: Option<String>,
+    /// Each run gets a new session in this folder. If you leave it out, that's the current one. On
+    /// another device, you have to say it, and it starts in your home folder there.
+    #[arg(short, long)]
+    pub folder: Option<PathBuf>,
+    /// The model for new sessions, for example `name` or `name:high`. Otherwise it's the one that you've
+    /// chosen last.
+    #[arg(short, long)]
+    pub model: Option<String>,
+    /// How many credits it may use in a day: a number, or `none`. 200 if nobody says anything else.
+    #[arg(long, value_name = "CREDITS")]
+    pub limit: Option<String>,
+    /// The time zone of `--when`, such as `Europe/Berlin`. Otherwise it's yours.
+    #[arg(long, requires = "when")]
+    pub zone: Option<String>,
 }
 
 /// What a command gets to name an extension.

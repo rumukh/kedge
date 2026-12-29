@@ -979,6 +979,14 @@ impl<'a> Walker<'a> {
 
         let name = programs::name(&program, self.state.language);
         let shown = programs::shown(&program);
+        if name == "sepulkit" && rules::is_about_automations(&line) {
+            let State {
+                folder, is_remote, ..
+            } = &self.state;
+            if let Some(reason) = (self.situation.automation)(folder, *is_remote, &line) {
+                return Err(reason);
+            }
+        }
         let is_only_a_test = rules::is_only_a_test(&name, &line);
         let around = Around {
             variable: &|name| self.environment(name),

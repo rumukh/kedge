@@ -759,7 +759,7 @@ const CONTEXTS: [(&str, &str); 2] = [("normal", DEFAULT_CONTEXT), ("long", LONG_
 
 /// Finds a model by its name or a unique part of it. What comes after a colon is how hard it thinks,
 /// or how long the conversation may get.
-fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
+pub fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
     let models = link.models();
     let find = |name: &str| {
         let lower = name.to_lowercase();

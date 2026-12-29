@@ -199,13 +199,9 @@ async fn an_automation_starts_an_agent_by_itself() {
 
     set_clock(&rig, &at("08:59:59"));
     let run = ran(&mut client, "issues", 1).await;
-    let RunExtra {
-        cost,
-        said,
-        is_quiet,
-    } = about(&run);
-    assert_eq!((said.as_str(), is_quiet), ("Two new issues", false));
-    assert_eq!(cost.unwrap().nanos, 20_000_000);
+    let extra = about(&run);
+    assert_eq!((&*extra.said, extra.is_quiet), ("Two new issues", false));
+    assert_eq!(extra.cost.unwrap().nanos, 20_000_000);
     let AutomationRunOrigin::Trigger(origin) = &run.origin else {
         panic!("{run:?}");
     };
@@ -236,6 +232,7 @@ async fn an_automation_starts_an_agent_by_itself() {
     let [turn] = &client.chat(&talk).turns[..] else {
         panic!("it should be one turn");
     };
+    assert_eq!(turn.id, about(&run).turn);
     assert_eq!(turn.message.text, look);
     assert_eq!(turn.message.origin.kind, MessageKind::Automation);
     let sender: MessageExtra = from_meta(turn.message.meta.as_ref()).unwrap();
@@ -856,6 +853,65 @@ async fn what_a_lost_device_has_set_up_never_starts_again() {
     set_clock(server, &at("09:59:59"));
     ran(&mut owner, "theirs", 1).await;
     ran(&mut owner, "own", 3).await;
+}
+
+/// What runs a single time starts without a question. So an agent could set up the next one each time,
+/// and nobody would ever hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_does_not_go_on_for_ever_by_itself() {
+    let rig = Rig::new();
+    let mut time: Zoned = at("08:00:00").parse().unwrap();
+    set_clock(&rig, &time.to_string());
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    client.ask(&talk, "Go on until it's done").await;
+
+    let add = async |client: &Follower, number: usize, session: &str| {
+        let new = AutomationCreateRequestedAction {
+            resource: format!("{AUTOMATION}{number}"),
+            definition: define(&rig, "Next", "in 5 minutes", "Go on"),
+        };
+        let params = ChangeAutomation {
+            channel: AUTOMATIONS.into(),
+            action: StateAction::AutomationCreateRequested(Box::new(new)),
+            session: Some(session.to_owned()),
+        };
+        let added = client
+            .client
+            .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
+        added.await
+    };
+    let (mut count, mut session) = (0, talk.session);
+    let refused = loop {
+        if let Err(refused) = add(&client, count, &session).await {
+            break refused.to_string();
+        }
+        time = &time + SignedDuration::from_mins(10);
+        set_clock(&rig, &time.to_string());
+        let automation = format!("{AUTOMATION}{count}");
+        let is_it = |it: &SessionSummary| match &it.origin {
+            Some(SessionOrigin::Automation(origin)) => origin.automation == automation,
+            _ => false,
+        };
+        session = eventually(&format!("run {count}"), || async {
+            let list = client.list().await;
+            let it = list.into_iter().find(&is_it)?;
+            (!is(&it, SessionStatus::InProgress)).then_some(it.resource)
+        })
+        .await;
+        count += 1;
+    };
+    assert_eq!(count, 50);
+    assert!(
+        refused.contains("50 automations have led to each other"),
+        "{refused}"
+    );
+    // One word of the user is enough.
+    let talk = Talk::named(session.strip_prefix("ahp-session:/").unwrap());
+    client.open(&talk, None).await;
+    client.ask(&talk, "Yes, go on").await;
+    add(&client, count, &session).await.unwrap();
 }
 
 /// Other programs that speak AHP know nothing of what Sepulkit adds.

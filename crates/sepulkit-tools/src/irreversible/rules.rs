@@ -580,6 +580,13 @@ pub fn look_up(
     }
 }
 
+/// Whether `sepulkit` does something with automations. What that is depends on much more than words.
+pub fn is_about_automations(arguments: &[String]) -> bool {
+    let words = words("sepulkit", arguments);
+    let mut names = ["automation", "automations"].into_iter();
+    names.any(|name| words.first() == Some(&name))
+}
+
 /// Finds what only the user should decide in the lines that a conversation with an agent gets.
 fn decision(said: &[String]) -> Option<(String, &'static str)> {
     const DECISIONS: [(&str, &str); 8] = [

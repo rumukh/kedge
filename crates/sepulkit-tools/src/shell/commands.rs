@@ -10,7 +10,10 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Command, FireOnDrop, Interpreter, LANGUAGE, OwnPrograms, Shell, Trouble, meaning, output,
 };
-use crate::process::{End, Stop};
+use crate::{
+    Automations, KnownAutomations,
+    process::{End, Stop},
+};
 
 /// In bytes. Whoever only looks for news doesn't need more.
 const LARGEST: usize = 64 * 1024;
@@ -23,6 +26,7 @@ const LARGEST_REASON: usize = 1_000;
 pub struct Commands {
     interpreter: Arc<Interpreter>,
     own_programs: OwnPrograms,
+    automations: KnownAutomations,
 }
 
 impl Commands {
@@ -30,7 +34,14 @@ impl Commands {
         Self {
             interpreter: shell.interpreter.clone(),
             own_programs: shell.own_programs.clone(),
+            automations: shell.automations.clone(),
         }
+    }
+
+    /// From now on, whoever checks a command asks this about automations. Before that, each of those
+    /// leads to a question. Only the first call counts.
+    pub fn tell_check(&self, automations: Arc<dyn Automations>) {
+        self.automations.set(automations);
     }
 
     /// Runs a command and returns all that it has printed, without colours and the like. The error

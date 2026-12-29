@@ -831,6 +831,42 @@ pub struct Cost {
     pub unit: String,
 }
 
+impl Cost {
+    /// `1.3 credits`
+    pub fn words(&self) -> String {
+        let (one, many) = match &*self.unit {
+            "copilot_ai_credit" => ("credit", "credits"),
+            other => (other, other),
+        };
+        let amount = self.nanos as f64 / 1e9;
+        let amount = match amount {
+            0.0 => "0".to_owned(),
+            ..0.01 => return format!("less than 0.01 {many}"),
+            ..10.0 => format!("{amount:.2}"),
+            _ => grouped(amount.round() as usize),
+        };
+        let amount = match amount.contains('.') {
+            true => amount.trim_end_matches('0').trim_end_matches('.'),
+            false => &amount,
+        };
+        let unit = if amount == "1" { one } else { many };
+        format!("{amount} {unit}")
+    }
+}
+
+/// `15,400`
+pub fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.char_indices() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

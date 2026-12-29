@@ -60,7 +60,12 @@ pub struct Situation<'a> {
     pub variable: &'a dyn Fn(&str) -> Option<String>,
     pub own_settings: &'a OwnSettings,
     pub look: &'a dyn Fn(&Path) -> Found,
+    pub automation: &'a AboutAutomation<'a>,
 }
+
+/// Says why the user has to agree to `sepulkit automation`. It gets the folder, whether that's on
+/// another computer, and the arguments.
+pub type AboutAutomation<'a> = dyn Fn(&str, bool, &[String]) -> Option<String> + 'a;
 
 /// What's at a path.
 #[derive(Clone)]
@@ -111,6 +116,15 @@ impl Found {
             path,
             kind,
             is_recent,
+        }
+    }
+
+    /// For whoever mustn't look.
+    pub fn nothing(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            kind: Kind::Nothing,
+            is_recent: false,
         }
     }
 }

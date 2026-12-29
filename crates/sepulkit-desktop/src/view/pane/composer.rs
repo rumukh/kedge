@@ -299,7 +299,7 @@ impl Pane {
                 .flex_none()
                 .pl(cx.space(0.6))
                 .tooltip(explain(explain_cost(extra.cost_of_keeping.as_ref())))
-                .child(sepulkit_transcript::words::cost(cost))
+                .child(cost.words())
         });
         div()
             .w_full()
@@ -357,7 +357,7 @@ impl Pane {
 fn explain_cost(kept: Option<&Cost>) -> String {
     let mut text = "What this session has cost so far.".to_owned();
     if let Some(kept) = kept {
-        let kept = sepulkit_transcript::words::cost(kept);
+        let kept = kept.words();
         text.push_str(&format!(
             " {kept} of that kept the conversation in the model's cache while you were away, so that \
              your next question costs less."

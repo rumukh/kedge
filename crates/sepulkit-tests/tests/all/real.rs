@@ -3,6 +3,7 @@
 //! script in the prompt says.
 
 use std::{
+    env,
     ffi::OsString,
     fs,
     io::{Read, Write},
@@ -20,7 +21,7 @@ use sepulkit_tests::{
 use serde_json::{Value, json};
 
 use crate::{
-    rig::{PATIENCE, Rig, output_within, wait_until},
+    rig::{CLI, PATIENCE, Rig, output_within, wait_until},
     versions::Code,
 };
 
@@ -177,6 +178,19 @@ impl Real {
         }
     }
 
+    /// For users, `sepulkit` is next to the host, so agents find it. Cargo doesn't put it there.
+    fn and_sepulkit(mut self) -> Self {
+        let folder = self.rig.project().with_file_name("bin");
+        fs::create_dir(&folder).unwrap();
+        let program = format!("sepulkit{}", env::consts::EXE_SUFFIX);
+        fs::copy(CLI, folder.join(program)).unwrap();
+        let path = env::var_os("PATH").unwrap_or_default();
+        let folders = [folder].into_iter().chain(env::split_paths(&path));
+        let path = env::join_paths(folders).unwrap();
+        self.variables.push(("PATH", path));
+        self
+    }
+
     fn user_folder(&self) -> PathBuf {
         self.rig.project().with_file_name("copilot")
     }
@@ -329,6 +343,80 @@ fn an_agent_cleans_up_after_itself() {
     let (code, _, asked) = real.sepulkit(&["prompt", "clean", &delete(&others)]);
     assert_eq!(code, 3, "{asked}");
     assert!(others.exists());
+}
+
+/// Agents have no tool for it, only a command. What ends by itself needs no question. What goes on for
+/// ever needs one.
+#[test]
+fn an_agent_sets_up_automations() {
+    let real = Real::new().and_sepulkit();
+    real.fine(&["trust"]);
+    real.rig.file("build.txt", "passed\n");
+    let later = prompt("The build is through", &[say("It has passed.")]);
+    real.rig.file("later.txt", &later);
+    let run = |id: &str, command: &str| {
+        let steps = [
+            call("shell", json!({ "command": command })),
+            say("I've done it."),
+        ];
+        real.sepulkit(&["prompt", id, &prompt("Do it", &steps)])
+    };
+    real.fine(&["new", "--id", "agent", &prompt("Hello", &[say("Hi.")])]);
+
+    // It wants to go on in this session once the build is through. It's through already.
+    let (code, _, notes) = run(
+        "agent",
+        "cat later.txt | sepulkit automation add Build --when 'every minute' --once --here --if 'cat \
+         build.txt' -",
+    );
+    assert_eq!(code, 0, "{notes}");
+    let results = real.results();
+    let expected = "Build: every minute, until it has run once\n  Looks first: cat build.txt\n";
+    assert!(results[0].starts_with(expected), "{results:?}");
+    wait_until("the automation", || {
+        real.fine(&["show", "agent"]).contains("It has passed.")
+    });
+    let asked = real.requests.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(asked.contains("+ passed"), "{asked}");
+    wait_until("its end", || {
+        let all = real.fine(&["automation"]);
+        all.starts_with("There are no automations yet")
+    });
+
+    let add = "sepulkit automation add News --when 'every weekday at 9:00' 'Look at the issues'";
+    let (code, _, asked) = run("agent", add);
+    assert_eq!(code, 3, "{asked}");
+    let reason = "This starts an agent by itself every weekday at 9:00 (";
+    assert!(asked.contains(reason), "{asked}");
+    assert!(
+        asked.contains("until somebody ends it. It can use up to 200 credits a day."),
+        "{asked}"
+    );
+    assert!(
+        real.fine(&["automation"])
+            .starts_with("There are no automations yet")
+    );
+    let question: Value =
+        serde_json::from_str(&real.fine(&["question", "agent", "--json"])).unwrap();
+    real.fine(&[
+        "approve",
+        "agent",
+        "--call",
+        question["call"].as_str().unwrap(),
+    ]);
+    real.fine(&["wait", "agent"]);
+    assert!(
+        real.fine(&["automation"])
+            .starts_with("News: every weekday at 9:00\n")
+    );
+
+    // It may remove its own ones, but not those of the user.
+    let (code, _, notes) = run("agent", "sepulkit automation remove News");
+    assert_eq!(code, 0, "{notes}");
+    real.fine(&["automation", "add", "Mine", "--when", "every hour", "Look"]);
+    let (code, _, asked) = run("agent", "sepulkit automation remove Mine");
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("`Mine`, which you have set up."), "{asked}");
 }
 
 /// Models try `rg` before anything else, but not every computer has it. So Sepulkit brings it along.

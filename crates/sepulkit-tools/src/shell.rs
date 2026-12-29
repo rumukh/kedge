@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    SESSION_MARK, arguments, call_check, failure,
+    AutomationCall, KnownAutomations, SESSION_MARK, arguments, call_check, failure,
     irreversible::{Found, Situation, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
@@ -44,7 +44,8 @@ pub use own_programs::OwnPrograms;
 #[cfg_attr(windows, path = "shell/powershell.rs")]
 #[cfg_attr(unix, path = "shell/bash.rs")]
 mod interpreter;
-use interpreter::{Interpreter, LANGUAGE};
+use interpreter::Interpreter;
+pub use interpreter::LANGUAGE;
 #[cfg(test)]
 mod tests;
 
@@ -64,6 +65,17 @@ pub struct Shell {
     interpreter: Arc<Interpreter>,
     own_programs: OwnPrograms,
     own_settings: Arc<CurrentSettings>,
+    automations: KnownAutomations,
+}
+
+/// Where a command would run, for the check.
+struct At<'a> {
+    session: SessionId,
+    project: &'a Path,
+    scratch: Option<&'a Path>,
+    folder: &'a Path,
+    variables: &'a Variables,
+    look: &'a dyn Fn(&Path) -> Found,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +182,7 @@ impl Shell {
             interpreter: Arc::new(interpreter),
             own_programs,
             own_settings,
+            automations: KnownAutomations::default(),
         }
     }
 
@@ -178,24 +191,74 @@ impl Shell {
     }
 
     fn why_ask(&self, call: &Call, place: &Workplace) -> Option<String> {
-        if !place.trusted {
-            return Some(UNTRUSTED.into());
-        }
         let mut variables = self.interpreter.variables().clone();
         variables.change(&call.state.variables);
+        let at = At {
+            session: place.session,
+            project: &place.folder,
+            scratch: None,
+            folder: call.folder(),
+            variables: &variables,
+            look: &|path| Found::nothing(path),
+        };
+        if !place.trusted {
+            // Whoever allows this has to know what goes on after it. For that, nobody has to look at
+            // the folder, and nobody should.
+            let is_about_automations = call.command.contains("automation");
+            let more = is_about_automations.then(|| self.check_at(&call.command, &at));
+            let more = more.flatten().map(|more| format!(" {more}"));
+            return Some(format!("{UNTRUSTED}{}", more.unwrap_or_default()));
+        }
         let scratch = paths::scratch(&place.scratch);
+        let at = At {
+            project: &paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone()),
+            scratch: scratch.as_deref(),
+            look: &Found::at,
+            ..at
+        };
+        self.check_at(&call.command, &at)
+    }
+
+    fn check_at(&self, command: &str, at: &At) -> Option<String> {
         why_ask(
-            &call.command,
+            command,
             &Situation {
                 language: LANGUAGE,
-                project: &paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone()),
-                scratch: scratch.as_deref(),
-                folder: call.folder(),
-                variable: &|name| variables.get(name)?.to_str().map(Into::into),
+                project: at.project,
+                scratch: at.scratch,
+                folder: at.folder,
+                variable: &|name| at.variables.get(name)?.to_str().map(Into::into),
                 own_settings: &self.own_settings.get(),
-                look: &Found::at,
+                look: at.look,
+                automation: &|folder, is_remote, arguments| {
+                    let call = AutomationCall {
+                        session: Some(at.session),
+                        project: at.project,
+                        folder,
+                        is_remote,
+                        arguments,
+                    };
+                    // The host will run it, so it doesn't have the variables of the agent.
+                    self.automations.why_ask(&call, |command, folder| {
+                        self.check_at(
+                            command,
+                            &At {
+                                session: at.session,
+                                project: &paths::real(folder).unwrap_or_else(|_| folder.into()),
+                                scratch: None,
+                                folder,
+                                variables: self.interpreter.variables(),
+                                look: &Found::at,
+                            },
+                        )
+                    })
+                },
             },
         )
+    }
+
+    pub fn automations(&self) -> &KnownAutomations {
+        &self.automations
     }
 
     /// Makes the next command start faster. Call this when one is likely to come soon.

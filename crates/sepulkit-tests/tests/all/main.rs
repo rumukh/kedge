@@ -7,6 +7,7 @@ mod boards;
 mod changes;
 mod choices;
 mod cli;
+mod cli_automations;
 mod connections;
 #[allow(dead_code)]
 #[path = "../../../sepulkit-import/tests/import/copilot.rs"]

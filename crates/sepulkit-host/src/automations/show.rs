@@ -76,6 +76,10 @@ impl Catalogue {
         Ok(attach(hub, connection, &uri, state))
     }
 
+    pub fn all(&self) -> Vec<AutomationEntry> {
+        self.lock().iter().map(|it| it.entry.clone()).collect()
+    }
+
     pub fn find(&self, id: &str) -> Option<AutomationEntry> {
         let uri = names::automation_uri(id);
         let shown = self.lock();
@@ -199,6 +203,7 @@ fn entry(it: &Automation, now: Timestamp) -> AutomationEntry {
         created_at: time(it.created),
         modified_at: time(it.modified),
         meta: to_meta(&EntryExtra {
+            set_up_in: it.from.clone(),
             problem: it.problem.clone(),
             looked_at: it.looked.map(time),
             left_out,
@@ -255,6 +260,7 @@ fn summary(it: &Automation, run: &Run) -> AutomationRunSummary {
         session_count: i64::from(session.is_some()),
         primary_session: session,
         meta: to_meta(&RunExtra {
+            turn: run.prompt.to_string(),
             cost: cost(run.cost),
             said: ended.map(|it| it.said.clone()).unwrap_or_default(),
             is_quiet: ended.is_some_and(|it| it.is_quiet),

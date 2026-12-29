@@ -11,6 +11,7 @@
 //!
 //! What a run does in its session is in [`session::run`](crate::session::run).
 
+mod check;
 mod machine;
 mod plan;
 mod prompt;
@@ -47,14 +48,15 @@ use tokio::{
 };
 use uuid::Uuid;
 
+pub use self::{
+    check::Check,
+    machine::{End, News, Why},
+    wish::{change, run_now},
+};
 use self::{
     machine::{Action, Automation, Event, MOST_RUNS, Machine, Run},
     plan::Place,
     show::Catalogue,
-};
-pub use self::{
-    machine::{End, News, Why},
-    wish::{change, run_now},
 };
 use crate::{
     Clock,
@@ -153,6 +155,11 @@ impl Automations {
 
     pub fn now(&self) -> Timestamp {
         (self.clock)()
+    }
+
+    /// From now on, agents can work with automations, because their commands can be checked.
+    pub fn tell_check(&self, check: Check) {
+        self.commands.tell_check(Arc::new(check));
     }
 
     fn active(&self) -> MutexGuard<'_, HashMap<PromptId, Uuid>> {

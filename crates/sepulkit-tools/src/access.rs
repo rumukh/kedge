@@ -18,12 +18,12 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    blocking,
+    AutomationCall, KnownAutomations, blocking,
     files::{self, explain},
     irreversible::{Found, Language, Situation, why_ask},
     paths,
     process::{End, Launch, Running, Stop, Variables, no_error_dialogs},
-    shell::{OwnPrograms, variables},
+    shell::{LANGUAGE, OwnPrograms, variables},
     text::Encoding,
     trust::CurrentSettings,
 };
@@ -39,6 +39,7 @@ pub struct Access {
     own_settings: Arc<CurrentSettings>,
     /// Those that programs start with.
     variables: Arc<Variables>,
+    automations: KnownAutomations,
 }
 
 /// The folders that an extension may use.
@@ -69,11 +70,16 @@ pub struct Ended {
 }
 
 impl Access {
-    pub(crate) fn new(own_settings: Arc<CurrentSettings>, own_programs: &OwnPrograms) -> Self {
+    pub(crate) fn new(
+        own_settings: Arc<CurrentSettings>,
+        own_programs: &OwnPrograms,
+        automations: KnownAutomations,
+    ) -> Self {
         no_error_dialogs();
         Self {
             own_settings,
             variables: Arc::new(variables(own_programs)),
+            automations,
         }
     }
 
@@ -256,18 +262,35 @@ impl Access {
             command.push(' ');
             command.push_str(&quote(argument));
         }
+        // It's only about the words, and bash has the simplest way to write them.
+        self.check(Language::Bash, &command, folder)
+    }
+
+    fn check(&self, language: Language, command: &str, folder: &Path) -> Option<String> {
         let project = paths::real(folder).unwrap_or_else(|_| folder.into());
         why_ask(
-            &command,
+            command,
             &Situation {
-                // It's only about the words, and bash has the simplest way to write them.
-                language: Language::Bash,
+                language,
                 project: &project,
                 scratch: None,
                 folder: &project,
                 variable: &|name| self.variables.get(name)?.to_str().map(Into::into),
                 own_settings: &self.own_settings.get(),
                 look: &Found::at,
+                automation: &|folder, is_remote, arguments| {
+                    let call = AutomationCall {
+                        session: None,
+                        project: &project,
+                        folder,
+                        is_remote,
+                        arguments,
+                    };
+                    // The host runs that one in the shell.
+                    self.automations.why_ask(&call, |command, folder| {
+                        self.check(LANGUAGE, command, folder)
+                    })
+                },
             },
         )
     }
@@ -413,7 +436,7 @@ mod tests {
             let own = own_settings.iter().map(|name| folder.path().join(name));
             let own = Arc::new(CurrentSettings::new(own.collect()));
             Self {
-                access: Access::new(own, &OwnPrograms::default()),
+                access: Access::new(own, &OwnPrograms::default(), KnownAutomations::default()),
                 folder,
                 cancel: CancellationToken::new(),
             }
@@ -662,7 +685,11 @@ mod tests {
         let own = it.folder.path().join("own");
         crate::testing::write_program(&own, "sepulkit-own", "echo own");
         assert!(!it.access.has_program("sepulkit-own"));
-        it.access = Access::new(Arc::default(), &OwnPrograms::new([&own]));
+        it.access = Access::new(
+            Arc::default(),
+            &OwnPrograms::new([&own]),
+            KnownAutomations::default(),
+        );
         assert!(it.access.has_program("sepulkit-own"));
         let ended = it.run("sepulkit-own", &[], "").await.unwrap();
         assert_eq!(ended.output.trim(), "own");

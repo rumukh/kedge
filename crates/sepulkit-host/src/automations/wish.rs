@@ -33,6 +33,10 @@ use crate::{
     session::{Job, run::About},
 };
 
+/// What runs a single time starts without a question. So an agent could set up the next one in each run,
+/// and that would never end. Nobody needs so many in a row, except by mistake.
+const MOST_LINKS: u32 = 50;
+
 /// Adds, changes or removes an automation. `session` is the one of the agent that wants this, if it's
 /// one.
 pub async fn change(
@@ -49,7 +53,6 @@ pub async fn change(
         // Whoever has started the agent answers for it.
         by: by.or(about.as_ref().and_then(|it| it.by)),
         about,
-        session: session.map(str::to_owned),
     };
     host.devices.check(who.by)?;
     match action {
@@ -145,7 +148,7 @@ async fn is_trusted(host: &Arc<Host>, folder: PathBuf) -> bool {
 /// Whoever wants a change.
 struct Who {
     by: Option<GrantId>,
-    session: Option<String>,
+    /// About the session of the agent, if it's one.
     about: Option<About>,
 }
 
@@ -159,6 +162,7 @@ impl Who {
         let mut definition = new.definition.clone();
         definition.message = message(&definition.message.text);
         self.add_zone(&mut definition);
+        name_session(host, &mut definition).await?;
         let plan = Plan::read(&definition).map_err(Fault::invalid)?;
         let folder = self.check(host, &plan).await?;
         // Once more after a lost connection, there's no need to look again.
@@ -171,14 +175,23 @@ impl Who {
             }
             _ => (None, false),
         };
-        let links = self.about.as_ref().map_or(0, |it| it.links);
+        let links = match repeats(&definition) {
+            true => 0,
+            false => self.about.as_ref().map_or(0, |it| it.links),
+        };
+        if links >= MOST_LINKS {
+            return Err(Fault::invalid(format!(
+                "{links} automations have led to each other by now, and the user has said nothing in \
+                 between. So ask them whether this should go on."
+            )));
+        }
         let event = Event::Add(Box::new(New {
             id: id.to_owned(),
-            links: if repeats(&definition) { 0 } else { links },
+            links,
             definition,
             plan,
             by: self.by,
-            from: self.session.clone(),
+            from: self.about.as_ref().map(|it| it.session.clone()),
             needs_trust,
             printed: printed.clone(),
         }));
@@ -204,6 +217,10 @@ impl Who {
             let mut definition = base.clone();
             apply(&mut definition, &update.changes);
             self.add_zone(&mut definition);
+            let session = |it| DefinitionExtra::of(it).session;
+            if session(&definition) != session(&base) {
+                name_session(host, &mut definition).await?;
+            }
             let plan = Plan::read(&definition).map_err(Fault::invalid)?;
             let before = known.plan.as_ref();
             let is_elsewhere = before.is_none_or(|it| it.place != plan.place);
@@ -296,6 +313,19 @@ impl Who {
             }
         }
     }
+}
+
+/// If it goes on in a session, whoever wants that may only know the ID. All others look for the name.
+async fn name_session(
+    host: &Arc<Host>,
+    definition: &mut AutomationDefinition,
+) -> Result<(), Fault> {
+    let mut extra = DefinitionExtra::of(definition);
+    if let Some(session) = &extra.session {
+        extra.session = Some(ask_about(host, session).await?.session);
+        extra.put_into(definition);
+    }
+    Ok(())
 }
 
 fn apply(definition: &mut AutomationDefinition, changes: &AutomationDefinitionPatch) {
