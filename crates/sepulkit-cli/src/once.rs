@@ -332,7 +332,8 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         } => devices::change(link, change, json).await?,
         Command::Status => status(link, json).await?,
         // These are handled before this.
-        Command::Open { .. }
+        Command::Autostart { .. }
+        | Command::Open { .. }
         | Command::Pair { .. }
         | Command::Service { .. }
         | Command::Handover(_)

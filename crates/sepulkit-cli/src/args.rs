@@ -62,7 +62,8 @@ impl Arguments {
         let is_only_here = matches!(
             arguments.command,
             Some(
-                Command::Service { .. }
+                Command::Autostart { .. }
+                    | Command::Service { .. }
                     | Command::Handover(_)
                     | Command::Install(_)
                     | Command::Uninstall(_)
@@ -311,6 +312,16 @@ pub enum Command {
         #[command(subcommand)]
         change: Option<DevicesChange>,
     },
+    /// Start with Windows, or say whether Sepulkit does that. After you've signed in, it works in the
+    /// background, without a window: agents go on, and your other devices reach this computer.
+    ///
+    /// It's off until you turn it on. If you switch Sepulkit off in the Task Manager or in the settings of
+    /// Windows, that counts, and `sepulkit autostart` says so. On Linux, use `sepulkit service`.
+    Autostart {
+        /// `on` or `off`.
+        #[arg(value_enum, hide_possible_values = true)]
+        wish: Option<Switch>,
+    },
     /// Start the host with the computer, and again whenever it ends. That's for Linux, and for
     /// computers that nobody has to log in to.
     Service {
@@ -506,6 +517,12 @@ pub enum DevicesChange {
         #[arg(help = DEVICE_HELP)]
         device: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, Subcommand)]

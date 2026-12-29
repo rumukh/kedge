@@ -23,6 +23,8 @@ needs for that is in [Sepulkit on a server](server.md).
   question. "Allow" only works once you've seen all of it.
 - **Without a connection,** you can still write, add pictures and start sessions. That goes out as soon
   as a computer is there again, and only once.
+- **After a restart of a PC,** the phone only reaches it once Sepulkit is open there. With "Start with
+  Windows" in its settings, signing in is enough.
 - **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an
   hour, or not at all while the app is closed. "At once" needs a small notification that's always there,
   because Android ends such an app otherwise. No push service of anybody is involved.

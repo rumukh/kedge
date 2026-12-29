@@ -40,7 +40,9 @@ use crate::{
     rig::{Rig, calls},
 };
 #[cfg(windows)]
-use crate::{desktop, devices, heavy, published, screen, speed, versions, windows};
+use crate::{
+    desktop, devices, heavy, lists::add_launcher, published, screen, speed, versions, windows,
+};
 #[cfg(not(target_os = "macos"))]
 use crate::{driver::SCALE, wander};
 
@@ -127,6 +129,26 @@ pub const ALL: &[Test] = &[
         let rig = Rig::with_host();
         Process::start(&rig, "settings/before").finish();
         Process::start(&rig, "settings/after").finish();
+    }),
+    #[cfg(windows)]
+    ("a_switch_makes_sepulkit_start_with_windows", || {
+        let rig = Rig::with_host();
+        let command = add_launcher(&rig.place.folder);
+        let say = |file: &str| std::fs::write(rig.place.folder.join(file), "").unwrap();
+        let part = Process::start(&rig, "settings/autostart");
+        rig.wait_for_file("on");
+        assert_eq!(rig.lists.command(), Some(command));
+        // As the Task Manager does it.
+        rig.lists.mark(3);
+        say("switched-off");
+        rig.wait_for_file("on-again");
+        assert!(rig.lists.command().is_some() && !rig.lists.has_mark());
+        say("seen");
+        rig.wait_for_file("off");
+        assert_eq!(rig.lists.command(), None);
+        rig.lists.forbid();
+        say("forbidden");
+        part.finish();
     }),
     // For other systems, releases don't have the app.
     #[cfg(windows)]
@@ -367,6 +389,8 @@ pub fn play(part: &str) {
         "nobody" => play_with(nobody_is_there),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
+        #[cfg(windows)]
+        "settings/autostart" => play_with(start_with_windows),
         #[cfg(windows)]
         "settings/update" => play_with(update_from_settings),
         #[cfg(not(target_os = "macos"))]
@@ -1520,7 +1544,7 @@ async fn alerts(app: &mut Driver) {
 }
 
 /// As if this app was installed, so that the page with the settings has everything.
-fn install(app: &mut Driver) -> Runtime {
+pub fn install(app: &mut Driver) -> Runtime {
     let runtime = Runtime::new().unwrap();
     let place = Place::from_env().unwrap();
     let here = Here {
@@ -1584,6 +1608,41 @@ async fn change_settings(app: &mut Driver) {
     app.until_pane("a new line", |pane, cx| draft(pane, cx).ends_with(".\n"))
         .await;
     app.picture("large");
+}
+
+/// Somebody also uses the Task Manager.
+#[cfg(windows)]
+async fn start_with_windows(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    let _runtime = install(app);
+    let switch = "start-with-windows";
+    app.press("ctrl-,");
+    app.until_switch(switch, false).await;
+    app.picture("off");
+    app.click(switch);
+    app.until_switch(switch, true).await;
+    app.picture("on");
+    app.leave().await;
+    tell_the_rig("on");
+    until_told(app, "switched-off").await;
+    app.come_back().await;
+    app.until_switch(switch, false).await;
+    app.picture("off-in-windows");
+    app.click(switch);
+    app.until_switch(switch, true).await;
+    tell_the_rig("on-again");
+    until_told(app, "seen").await;
+    app.click(switch);
+    app.until_switch(switch, false).await;
+    app.leave().await;
+    tell_the_rig("off");
+    until_told(app, "forbidden").await;
+    app.come_back().await;
+    app.wait(Duration::from_millis(400)).await;
+    app.click(switch);
+    app.until_switch(switch, false).await;
+    app.picture("forbidden");
 }
 
 /// The host changes. Another test looks at what the window does then.

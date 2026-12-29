@@ -1658,6 +1658,13 @@ const OTHER_VERSION: &str = "This is another version of Sepulkit, and the two do
 pub const NOT_WELCOME: &str = "The other device doesn't let this one in any more. If that's a \
                                mistake, pair the two again.";
 
+/// Makes sure that there's a host on this computer, for whoever wants nothing from it. The error is for
+/// the user.
+pub async fn wake_host(place: &Place, host: &HostProgram) -> Result<(), String> {
+    let reached = here::reach(place, Some(host)).await;
+    reached.map(drop).map_err(|problem| problem.text)
+}
+
 /// Why there's no connection.
 struct Problem {
     kind: Kind,

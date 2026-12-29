@@ -36,6 +36,7 @@ tar -xzf sepulkit-linux-x86_64.tar.gz
 
 - **A later release** comes with `sepulkit update`, or with a button in the settings of the window. Your agents go on in it. Sepulkit only looks for one when you ask it to. For another device, it's `sepulkit --on NAME update`, or the button next to it under "Other devices".
 - **Back** to the last version, it's `sepulkit versions back` in any terminal, even if the window doesn't open any more.
+- **After a restart of Windows,** nothing of Sepulkit runs until you open it. With "Start with Windows" in the settings, or `sepulkit autostart on`, it works in the background once you've signed in. Then your agents go on, and your phone reaches the computer.
 - **To remove Sepulkit,** use the list of apps in the settings of Windows, or `sepulkit uninstall`. Your sessions and settings stay, unless you want them to go.
 - **To see that a file really comes from here,** run `gh attestation verify FILE --repo rumukh/sepulkit`. Each release also has the SHA-256 of all its files.
 

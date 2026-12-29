@@ -38,6 +38,8 @@ use sepulkit_link::{
     pipe,
     place::Place,
 };
+#[cfg(windows)]
+use sepulkit_supervisor::platform::registry::OTHER_LISTS;
 use sepulkit_supervisor::{
     platform,
     state::{State, Version},
@@ -59,6 +61,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[cfg(windows)]
+use crate::lists::{Lists, check_the_real_ones};
 use crate::programs;
 
 pub const APP: &str = env!("CARGO_BIN_EXE_sepulkit-test-desktop");
@@ -87,6 +91,9 @@ pub struct Rig {
     /// Those that clients have started.
     started: Mutex<Hosts>,
     client_logs: PathBuf,
+    /// Which programs start with Windows, and which are installed.
+    #[cfg(windows)]
+    pub lists: Lists,
     /// Goes last.
     folder: TempDir,
 }
@@ -112,6 +119,8 @@ impl Rig {
             host: Mutex::new(None),
             started: Mutex::default(),
             client_logs,
+            #[cfg(windows)]
+            lists: Lists::of_a_test(),
             folder,
         }
     }
@@ -233,6 +242,8 @@ impl Rig {
             ("SEPULKIT_LOG", "debug".as_ref()),
             (CLIENT_LOGS, self.client_logs.as_os_str()),
         ];
+        #[cfg(windows)]
+        variables.push((OTHER_LISTS, self.lists.path().as_ref()));
         if !self.is_supervised {
             variables.push(("SEPULKIT_HOST", HOST.as_ref()));
         }
@@ -530,6 +541,9 @@ impl Drop for Rig {
             if let Ok(log) = fs::read_to_string(log) {
                 println!("----- the supervisor's log -----\n{log}");
             }
+        } else {
+            #[cfg(windows)]
+            check_the_real_ones(self.folder.path());
         }
     }
 }

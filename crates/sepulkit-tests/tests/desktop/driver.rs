@@ -467,6 +467,20 @@ impl Driver {
         })
     }
 
+    /// Waits until this switch is on or off.
+    #[cfg(windows)]
+    pub async fn until_switch(&mut self, id: &'static str, is_on: bool) {
+        self.until_there(id).await;
+        let start = Instant::now();
+        while self.window(|window, _| window.find(id).checked()) != Some(is_on) {
+            assert!(start.elapsed() < self.patience, "{id} isn't {is_on}");
+            self.wait(Duration::from_millis(5)).await;
+            self.window(Window::render_frame);
+        }
+        // It moves for a moment.
+        self.wait(Duration::from_millis(400)).await;
+    }
+
     /// Waits until the keys go to the prompt.
     pub async fn until_editor(&mut self) {
         let start = Instant::now();

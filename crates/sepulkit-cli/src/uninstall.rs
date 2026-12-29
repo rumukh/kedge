@@ -71,6 +71,13 @@ pub async fn run(wish: Uninstall) -> Result<()> {
     let locks = end_all(&place).await?;
     #[cfg(unix)]
     remove_link(&place);
+    #[cfg(windows)]
+    if let Err(error) = sepulkit_supervisor::autostart::remove(&place) {
+        note(&format!(
+            "! Windows still wants to start Sepulkit when you sign in: {error}. You can switch that off \
+             in the settings of Windows."
+        ));
+    }
     let removed = spawn_blocking(move || remove(&place, with_data, locks)).await;
     let removed = removed.map_err(|error| error.to_string())?;
 

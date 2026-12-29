@@ -37,6 +37,9 @@ mod extensions;
 #[path = "desktop/heavy.rs"]
 mod heavy;
 #[cfg(windows)]
+#[path = "../../sepulkit-supervisor/tests/support/lists.rs"]
+mod lists;
+#[cfg(windows)]
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;
