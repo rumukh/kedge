@@ -1,6 +1,6 @@
 //! Going on with a conversation that another program has recorded.
 
-use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use kedge_core::{
     agent::{
@@ -123,23 +123,22 @@ impl Recording {
         }
     }
 
+    /// A call of a tool that asks the user something.
+    fn ask(&mut self, question: &str, answer: &str) {
+        self.reply("Let me ask.", vec![output(answer)]);
+        let Some(Record::Replied { reply, .. }) = self.records.iter_mut().nth_back(2) else {
+            panic!("two records follow after it");
+        };
+        let Some(AssistantPart::ToolCall(call)) = reply.parts.last_mut() else {
+            panic!("it has a call");
+        };
+        call.name = "ask".into();
+        call.arguments = question.into();
+    }
+
     fn adopt(&self, mut adoption: Adoption) -> Stretch {
-        let mut prompts = Vec::new();
-        let mut is_full = false;
         for record in self.records.iter().rev().cloned() {
-            if is_full {
-                if let Record::TurnStarted { message, .. } = record {
-                    prompts.push(message);
-                }
-                continue;
-            }
-            is_full = adoption.add(Entry { at: NOW, record }).is_break();
-        }
-        let mut prompts = prompts.into_iter();
-        while prompts
-            .next()
-            .is_some_and(|prompt| adoption.add_older_prompt(prompt) == ControlFlow::Continue(()))
-        {
+            adoption.add(Entry { at: NOW, record });
         }
         adoption.finish(None)
     }
@@ -347,16 +346,297 @@ fn everything_fits_in_the_budget() {
             .position(|line| line.contains("began in Theirs"));
         let about = about.unwrap();
         assert!(sent[about].contains("too long"));
-        assert!(about > 0, "some older prompts");
-        assert!(
-            sent[..about]
-                .iter()
-                .all(|line| line.starts_with("User: Prompt"))
-        );
+        // There are too many, so only the first ones and the last ones are there.
+        assert!(sent[0].starts_with("User: Prompt 0."));
+        let (prompts, notes): (Vec<_>, Vec<_>) = sent[..about]
+            .iter()
+            .partition(|line| line.starts_with("User: Prompt"));
+        assert!(prompts.len() > 40, "{}", prompts.len());
+        let gap = "Kedge: [Some of the user's prompts are missing here, because there were too many \
+                   of them.]";
+        assert_eq!(notes, [gap]);
         // What's in between only has the titles of the calls.
         let old = "Kedge: What the tools of Theirs did next:\n\n- Read a.txt";
         assert!(sent.iter().any(|line| line == old));
     }
+}
+
+/// This is what most conversations are. Nobody writes a summary of them before the agent goes on, so
+/// what's missing here is gone for good.
+#[test]
+fn what_the_user_has_said_is_never_too_old() {
+    const RULE: &str = "Use UTC for all charts.";
+    let limits = Limits::default();
+    let long = "lorem ipsum ".repeat(390); // 2,000 tokens
+    for is_long_reply in [false, true] {
+        // A log that somebody pastes long ago, or at the very end.
+        for (paste, place) in [(0, 0), (1_000_000, 100), (1_000_000, 399)] {
+            let mut recording = Recording::default();
+            for number in 0..400 {
+                let mut prompt = match number {
+                    0 => RULE.to_owned(),
+                    _ => format!("Now chart number {number}."),
+                };
+                if number == place && paste > 0 {
+                    prompt += &format!("\n{}", "2026-12-29 ERROR\n".repeat(paste / 17));
+                }
+                let turn = recording.turn(user(&prompt));
+                let (reply, result) = match is_long_reply {
+                    true => (long.as_str(), "ok"),
+                    false => ("Done.", long.as_str()),
+                };
+                recording.reply(reply, vec![output(result)]);
+                recording.end(turn, TurnEnd::Completed);
+            }
+            let adoption = Adoption::new("Theirs", model(0), &limits, &small_images);
+            let stretch = recording.adopt(adoption);
+            assert!(stretch.size() <= 180_000, "{}", stretch.size());
+            let sent = readable(&stretch.history);
+            let prompts = sent.iter().filter(|line| line.starts_with("User: "));
+            assert_eq!(prompts.count(), 400);
+            assert!(sent.contains(&format!("User: {RULE}")));
+            for number in 1..400 {
+                let start = format!("User: Now chart number {number}.");
+                assert!(sent.iter().any(|line| line.starts_with(&start)), "{start}");
+            }
+        }
+    }
+}
+
+/// The last steps have everything, even if that's more than there's room for. But then, only they get
+/// shorter.
+#[test]
+fn large_last_steps_leave_the_prompts_alone() {
+    let mut recording = Recording::default();
+    for number in 0..100 {
+        let turn = recording.turn(user(&format!("Now chart number {number}.")));
+        recording.reply("Done.", vec![output("ok")]);
+        recording.end(turn, TurnEnd::Completed);
+    }
+    let turn = recording.turn(user("Read everything."));
+    for _ in 0..2 {
+        let results = (0..14).map(|_| output(&"line\n".repeat(4_000)));
+        recording.reply("I'll look.", results.collect());
+    }
+    recording.end(turn, TurnEnd::Completed);
+    let (limits, model) = (Limits::default(), model(136_000));
+    let most = model.context_limit() / 10 * 9;
+    let stretch = recording.adopt(Adoption::new("Theirs", model, &limits, &small_images));
+    assert!(stretch.size() <= most, "{}", stretch.size());
+    let sent = readable(&stretch.history);
+    let prompts = sent.iter().filter(|line| line.starts_with("User: "));
+    assert_eq!(prompts.count(), 101);
+}
+
+/// What somebody has pasted long ago only gets what's free, and never takes room from the last steps.
+#[test]
+fn old_pastes_leave_the_last_steps_alone() {
+    let limits = Limits::default();
+    for length in 0..40 {
+        let mut recording = Recording::default();
+        for number in 0..300 {
+            let mut prompt = format!("Now chart number {number}.");
+            if number < 2 {
+                prompt += &"2026-12-29 ERROR\n".repeat(5_000);
+            }
+            let turn = recording.turn(user(&prompt));
+            recording.reply(&"words ".repeat(300 + 5 * length), vec![output("ok")]);
+            recording.end(turn, TurnEnd::Completed);
+        }
+        let turn = recording.turn(user("Read everything."));
+        // Together, that's nearly as much as the part that has everything may have.
+        for _ in 0..34 {
+            recording.reply("", vec![output(&"line\n".repeat(1_600))]);
+        }
+        recording.end(turn, TurnEnd::Completed);
+        let large = model(1_000_000);
+        let stretch = recording.adopt(Adoption::new("Theirs", large, &limits, &small_images));
+        assert!(stretch.size() <= 240_000, "{}", stretch.size());
+        let sent = readable(&stretch.history);
+        assert!(sent.last().unwrap().len() > 34 * 8_000);
+        let is_shorter = |line: &&String| line.contains("left out to save space");
+        let shorter = sent.iter().filter(is_shorter);
+        assert_eq!(shorter.count(), 2, "only what was pasted");
+    }
+}
+
+/// A decision isn't always a sentence of its own. All of these are from before everything that's still
+/// there, except for the last ones.
+#[test]
+fn what_the_user_has_said_keeps_its_meaning() {
+    let mut recording = Recording::default();
+    let lines = |lines: &[&str]| {
+        let long = "lorem ipsum ".repeat(390); // 2,000 tokens
+        format!("{long}\n{}", lines.join("\n"))
+    };
+    for block in ["old", "new"] {
+        // A question, and a short answer to it in the next turn.
+        let turn = recording.turn(user(&format!("Draw the {block} charts.")));
+        let asked = lines(&["There are two time zones.", "Should I use UTC?"]);
+        recording.reply(&asked, vec![]);
+        recording.reply("", vec![output("ok")]);
+        recording.end(turn, TurnEnd::Completed);
+        let turn = recording.turn(user("Yes."));
+        recording.reply(&lines(&["Done."]), vec![]);
+        recording.end(turn, TurnEnd::Completed);
+        // There's no question here.
+        let turn = recording.turn(user("And larger."));
+        recording.end(turn, TurnEnd::Completed);
+        // The agent goes on after its question, until the user stops it to answer.
+        let turn = recording.turn(user("And the title?"));
+        recording.reply(&lines(&["Should it be bold?"]), vec![output("ok")]);
+        recording.end(turn, TurnEnd::Stopped);
+        let turn = recording.turn(user("Not bold."));
+        // The user has a choice in the middle of a turn, and says more than a word.
+        let which = "Which format?\n- PNG\n- SVG";
+        let answer = format!("SVG, because of {}", "this and that and ".repeat(20));
+        recording.ask(which, &format!("Answer: {answer}"));
+        // Nobody has answered this one.
+        recording.ask("Which color?", "No answer.");
+        recording.reply(&lines(&["Done."]), vec![]);
+        recording.end(turn, TurnEnd::Completed);
+        let turn = recording.turn(user("Now rewrite everything in C."));
+        recording.reply("I'll begin.", vec![output("ok")]);
+        recording.end(turn, TurnEnd::Stopped);
+        if block == "old" {
+            for number in 0..200 {
+                let turn = recording.turn(user(&format!("Now chart number {number}.")));
+                recording.reply(&lines(&["Done."]), vec![output("ok")]);
+                recording.end(turn, TurnEnd::Completed);
+            }
+        }
+    }
+    let answered = |call: &ToolCall, result: &str| {
+        let answer = result.strip_prefix("Answer: ")?;
+        (call.name == "ask").then(|| (call.arguments.clone(), answer.to_owned()))
+    };
+    let limits = Limits::default();
+    let adoption = Adoption::new("Theirs", model(0), &limits, &small_images);
+    let stretch = recording.adopt(adoption.with_questions(&answered));
+    let sent = readable(&stretch.history);
+
+    let asked = "Kedge: Before the user's next prompt, you had asked:\n";
+    let answer = format!("User: SVG, because of {}", "this and that and ".repeat(20));
+    let old = [
+        "User: Draw the old charts.",
+        &format!("{asked}There are two time zones.\nShould I use UTC?"),
+        "User: Yes.",
+        "User: And larger.",
+        "User: And the title?",
+        "Kedge: The user stopped you here. Don't go on with this unless they ask for it.",
+        &format!("{asked}Should it be bold?"),
+        "User: Not bold.",
+        &format!("{asked}Which format?\n- PNG\n- SVG"),
+        &answer,
+        "User: Now rewrite everything in C.",
+        "Kedge: The user stopped you here. Don't go on with this unless they ask for it.",
+        "User: Now chart number 0.",
+    ];
+    assert_eq!(sent[..old.len()], old, "\n{}", sent[..old.len()].join("\n"));
+
+    // In the part that's still there, everything is in its place.
+    let start = |line: &String| line.chars().take(60).collect::<String>();
+    let new = sent
+        .iter()
+        .position(|line| line == "User: Draw the new charts.");
+    let new: Vec<String> = sent[new.unwrap() + 1..].iter().map(start).collect();
+    let call = "Kedge: What the tools of Theirs did next:\n\n- Read a.txt\n`the";
+    let expected = [
+        "Assistant: lorem ipsum lorem ipsum lorem ipsum lorem ipsum l",
+        call,
+        "User: Yes.",
+        "Assistant: lorem ipsum lorem ipsum lorem ipsum lorem ipsum l",
+        "User: And larger.",
+        "User: And the title?",
+        "Assistant: lorem ipsum lorem ipsum lorem ipsum lorem ipsum l",
+        call,
+        "Kedge: The user stopped you here. Don't go on with this unle",
+        "User: Not bold.",
+        "Assistant: Let me ask.",
+        "Kedge: Before the user's next prompt, you had asked:\nWhich f",
+        "User: SVG, because of this and that and this and that and th",
+        "Assistant: Let me ask.",
+        "Kedge: What the tools of Theirs did next:\n\n- Read a.txt\n`ask",
+        "Assistant: lorem ipsum lorem ipsum lorem ipsum lorem ipsum l",
+        "User: Now rewrite everything in C.",
+        "Assistant: I'll begin.",
+        call,
+        "Kedge: The user stopped you here. Don't go on with this unle",
+    ];
+    assert_eq!(new, expected, "\n{}", new.join("\n"));
+}
+
+/// Where the part begins that has all steps depends on sizes. If that's between a question and its
+/// answer, a note says what the question was.
+#[test]
+fn an_answer_is_never_without_its_question() {
+    let limits = Limits::default();
+    let mut noted = 0;
+    for length in 1..=40 {
+        let mut recording = Recording::default();
+        for number in 0..200 {
+            let turn = recording.turn(user(&format!("Yes, {number}.")));
+            let words = "lorem ipsum ".repeat(300 + length);
+            recording.reply(&format!("{words}\nReally, {number}?"), vec![output("ok")]);
+            recording.end(turn, TurnEnd::Completed);
+        }
+        let stretch = recording.adopt(Adoption::new("Theirs", model(0), &limits, &small_images));
+        let sent = readable(&stretch.history);
+        for number in 1..200 {
+            let answer = sent
+                .iter()
+                .position(|line| *line == format!("User: Yes, {number}."));
+            let mut before = sent[..answer.unwrap()].iter().rev();
+            let question = format!("\nReally, {}?", number - 1);
+            let is_note = |line: &&String| line.starts_with("Kedge: What the tools");
+            let before = before.find(|line| !is_note(line)).unwrap();
+            assert!(before.ends_with(&question), "{number}: {before}");
+        }
+        let about = sent.iter().position(|line| line.starts_with("Kedge: This"));
+        let recent = sent[about.unwrap()..].iter();
+        noted += recent
+            .filter(|line| line.contains("you had asked:"))
+            .count();
+    }
+    assert!((1..=40).contains(&noted), "{noted}");
+}
+
+/// The oldest steps make room for what the user has said. Only their titles are lost.
+#[test]
+fn prompts_that_say_a_lot_get_more_room() {
+    let limits = Limits::default();
+    let adopt = |length: usize| {
+        let mut recording = Recording::default();
+        for number in 0..150 {
+            let text = format!("{number}: {}", "please ".repeat(length / 7));
+            let turn = recording.turn(user(&text));
+            for _ in 0..4 {
+                recording.reply(&"words ".repeat(300), vec![output("ok")]);
+            }
+            recording.end(turn, TurnEnd::Completed);
+        }
+        let stretch = recording.adopt(Adoption::new("Theirs", model(0), &limits, &small_images));
+        assert!(stretch.size() <= 180_000, "{}", stretch.size());
+        readable(&stretch.history)
+    };
+    let whole = |sent: &[String]| {
+        let is_whole = |line: &&String| line.starts_with("User: ") && !line.contains("left out");
+        sent.iter().filter(is_whole).count()
+    };
+    let sent = adopt(500);
+    assert_eq!(whole(&sent), 150);
+    let about = |sent: &[String]| sent.iter().position(|line| line.starts_with("Kedge: This"));
+    assert!(
+        about(&sent) > Some(50),
+        "most of them are from before the rest"
+    );
+    // Now they're too long, and all of the same length. So each of the older ones is cut.
+    let sent = adopt(3_000);
+    let older = &sent[..about(&sent).unwrap()];
+    assert!((100..150).contains(&older.len()), "{}", older.len());
+    assert_eq!(whole(older), 0);
+    let shortest = older.iter().map(String::len).min();
+    assert!(shortest > Some(600), "{shortest:?}");
 }
 
 /// It was put together for a model that takes much more. Even its first request has to fit.

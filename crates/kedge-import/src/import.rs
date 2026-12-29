@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ImportError, Imported, Models, Progress, Source, What,
+    calls::answered,
     choice::Choice,
     convert::{About, Converter, Copied, Ending, ImageFile, Output, State},
     copilot::{self, Listed},
@@ -49,7 +50,10 @@ pub(crate) const VERSION: u32 = 4;
 /// The same for what only concerns how the agent goes on, and what earlier versions didn't look at.
 /// If it was a lower one, nothing is imported once more, but the end of the session is brought up to
 /// date. Never lower than [`VERSION`].
-pub(crate) const REVISION: u32 = 4;
+pub(crate) const REVISION: u32 = 5;
+
+/// The first [revision](REVISION) that knew whether the user had wanted a long context.
+const KNOWS_CONTEXT: u32 = 3;
 
 /// The first version whose [`State`] still means the same. So this one can tell whether anything is
 /// new since then, although it would import the session from the start.
@@ -295,7 +299,7 @@ impl Task<'_> {
             if let Some((lines, mut state)) = lines.zip(state).filter(|_| !import.is_torn()) {
                 let before = before.clone();
                 let source = Source::of(&before.info);
-                if source.is_none_or(|source| source.version < REVISION) {
+                if source.is_none_or(|source| source.version < KNOWS_CONTEXT) {
                     let patience = Duration::from_secs(10);
                     let choice = Choice::last_of(&journal, patience)?;
                     state.main.long_context = choice.and_then(|choice| choice.long_context);
@@ -707,6 +711,7 @@ impl Task<'_> {
         let blobs = self.store.blobs();
         let image_size = |blob: &BlobId| Some(blobs.read(blob).ok()?.len() as u64);
         let mut adoption = Adoption::new(words::COPILOT, model, &self.limits, &image_size);
+        adoption = adoption.with_questions(&answered);
         let summarised = session.newest_stretch()?;
         let summary = summarised.as_ref().and_then(Stretch::summary_text);
         if let Some(summary) = summary {
@@ -716,48 +721,26 @@ impl Task<'_> {
         if !files.is_empty() {
             adoption = adoption.with_files(&self.listed.place.to_string_lossy(), &files);
         }
-        let is_cleared = summary.is_some_and(|summary| summary.starts_with(words::CLEARED));
+        let is_clear = |stretch: &Stretch| {
+            let text = stretch.summary_text();
+            text.is_some_and(|text| text.starts_with(words::CLEARED))
+        };
         // It's added later, because it has to be the last record of the turn.
         if let Some(end) = &ending.end {
-            let _ = adoption.add(end.clone());
+            adoption.add(end.clone());
         }
-        let mut oldest = None;
         session.go_back(|mut entry| {
-            let mut turn = None;
             match &mut entry.record {
-                Record::StretchStarted(_) => return ControlFlow::Break(()),
-                Record::TurnStarted {
-                    turn: id,
-                    message,
-                    extra,
-                    ..
-                } => {
-                    turn = Some(*id);
-                    name_sender(message, extra);
+                // The user doesn't want anything from before that any more.
+                Record::StretchStarted(stretch) if is_clear(stretch) => {
+                    return ControlFlow::Break(());
                 }
+                Record::TurnStarted { message, extra, .. } => name_sender(message, extra),
                 _ => {}
             }
-            adoption.add(entry)?;
-            oldest = turn.or(oldest);
+            adoption.add(entry);
             ControlFlow::Continue(())
         })?;
-
-        /// How many prompts are read at once.
-        const PAGE: usize = 50;
-        let mut before = oldest;
-        let mut has_more = !is_cleared;
-        while has_more {
-            let heads = session.heads(before, PAGE)?;
-            has_more = heads.len() == PAGE;
-            before = heads.first().map(|head| head.id);
-            for mut head in heads.into_iter().rev() {
-                name_sender(&mut head.message, &head.extra);
-                if adoption.add_older_prompt(head.message).is_break() {
-                    has_more = false;
-                    break;
-                }
-            }
-        }
         Ok(adoption.finish(ending.turn))
     }
 }

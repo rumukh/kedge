@@ -219,11 +219,11 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 
 1. The most recent part stays as it is: up to 30%, but at least two steps.
 2. Older tool outputs are cleared if they have more than 1 KB or an image. Older thinking goes out, too.
-3. If that still leaves more than 60%, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10%.
+3. If that still leaves more than 60%, the model writes a summary of the older part. If that fails, the previous summary stays. [What the user has said](#what-the-user-has-said) stays in any case.
 
 **A fresh stretch starts small,** however much the model accepts, because nothing of it is in the cache. So these shares are of 400,000 tokens at most, and never of a long context. That way, it has up to 240,000 tokens and always starts at the normal price. In the same replay, twice as much would have cost 12% more, and half as much only 6% less.
 
-- **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: what was said, each call, and the start and the end of its output, which get shorter the less room there is. So already its first request fits.
+- **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: first everything that the user has said, then the agent's replies, each call, and the start and the end of its output. These get shorter the less room there is. So already its first request fits.
 - **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most, unless this conversation has already shown how that family of models counts.
 - **A note says what was cleared and why,** without any alarm, because it's normal upkeep.
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
@@ -232,6 +232,18 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 - **Other tools,** for example after an update, or another folder also start a fresh stretch. A new system prompt waits for the next one.
 
 Extension hooks can add to a request but never rewrite what was already sent.
+
+### What the user has said
+
+An output can be looked up again, and work can be summarised. But only the user knows what they have decided, and that may be a single sentence from weeks ago. So neither the age of a prompt nor the length of anything else can push it out of the conversation:
+
+- **Short prompts stay word for word.** All prompts together get 10% of a fresh stretch, or up to 20% if there are many. If that isn't enough, the longest ones are cut in the middle, all to the same length.
+- **If there are too many even for that,** some in the middle of the conversation are missing, and a note says so. Whoever writes the summary still gets them.
+- **It isn't always a prompt.** What the user says when they don't allow a call stays as well, and so do their answers to Copilot's questions in imported sessions.
+- **Some of it means little alone.** A "Yes" keeps the question that it answers, and a prompt that the user has stopped keeps the note about that.
+- **A later decision often changes only a part of an earlier one.** So a summary has to say what counts now, and for what. The agent knows that everything else still counts, and that the work in old prompts may be done already.
+
+In a replay of 302 real sessions, an agent that only keeps the newest prompts had lost 234 of 4,834 in the end. Now it has all of them, and that costs 0.1% more.
 
 ## Storage
 
@@ -560,7 +572,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 - **Nobody notices it.** An import works for 10 ms and then rests for as long, unless somebody waits for it. A thread with a low priority would never get on while the computer is busy.
 - **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more. If that only matters for how the agent goes on, it just brings the end up to date. What the user has gone on with stays as it is. So an image that was missing there is still missing.
 
-**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, with the same share as in any [fresh stretch](#context). Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by the user's own prompts. This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
+**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, with the same share as in any [fresh stretch](#context). Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by [what the user has said](#what-the-user-has-said). This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
 
 **What gets lost:** encrypted thinking, which only its own server can read, Copilot's system prompts and hooks, and who approved what.
 
