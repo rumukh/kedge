@@ -37,8 +37,8 @@ use crate::{
     pictures, published,
     rig::{Follower, Rig, calls, eventually, options},
     tests::{
-        asked, beside_the_text, change_first_line, data, draft, into_the_text, is_called, project,
-        send, start, state_of, tell_the_rig, until_told,
+        asked, beside_the_text, change_first_line, data, draft, install, into_the_text, is_called,
+        project, send, start, state_of, tell_the_rig, until_told,
     },
 };
 
@@ -178,6 +178,8 @@ pub const ALL: &[Test] = &[
             let code = make_code(&owner).await;
             // The laptop also has something to offer, but nobody outside of this computer sees it.
             let laptop = Rig::new();
+            #[cfg(windows)]
+            crate::lists::add_launcher(&laptop.place.folder);
             let way = pair::only_way_to(&laptop, json!({})).await;
             laptop.start_host();
             let shown = format!("{}\n{code}", line.address);
@@ -849,6 +851,7 @@ async fn pair_by_hand(app: &mut Driver) {
         .await;
     let shown = fs::read_to_string(data().join("server.txt")).unwrap();
     let (address, code) = shown.split_once('\n').unwrap();
+    let _runtime = install(app);
     // There's no other device yet, so this leads to where the user can pair one.
     app.press("ctrl-shift-n");
     app.until_there("pair").await;
@@ -892,6 +895,15 @@ async fn pair_by_hand(app: &mut Driver) {
     app.until_gone("Code").await;
     app.picture("let-in");
     tell_the_rig("let-in");
+    #[cfg(windows)]
+    {
+        // After a restart of the computer, the phone only gets in if Sepulkit runs.
+        let [off, on] = [0_usize, 1].map(|button| ("start-with-windows", button));
+        app.until_chosen(off).await;
+        app.click(on);
+        app.until_chosen(on).await;
+        app.picture("starts-with-windows");
+    }
     until_told(app, "works").await;
     // First comes the server, and then the phone. Both of these would end what it has started, so
     // they ask first.

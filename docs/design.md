@@ -262,6 +262,7 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 
 - **Clients start it** when there's none, and it outlives them. To be exact, they start a supervisor, and that one starts the host. A folder can have only one of each. When several start at once, one wins and the others end.
 - **On a Linux server, it can be a service** (`sepulkit service install`), so that it starts with the computer and nobody has to log in. The service is the supervisor. It asks the user's shell for its environment, because otherwise agents wouldn't find what `.profile` and `.bashrc` set, and starts the host with it. If the host dies, the next one is there after a moment. Clients leave it to the service then to start hosts.
+- **On Windows, it can start when the user signs in,** with a switch in the settings or `sepulkit autostart on`. Then agents go on after a restart of the computer, and other devices reach it. It's off until the user wants it, and an agent can't decide that. Windows starts the launcher of the window with `--background`. That one shows nothing. It makes sure that there's a host, like every client, and ends. Only what Windows has written down counts, and Sepulkit doesn't keep a setting of its own that could say something else. So the switch is right even if the user has changed it in the Task Manager. If the entry leads nowhere, the next supervisor repairs it. Only the installed Sepulkit may write there, and not a copy that somebody tries out or tests.
 - **Each open session has a thread of its own** with its agent. A slow disk holds up only that session, and so does a crash: the session is opened again from the disk. After a minute without work and without anyone watching, it's closed.
 - **Clients never wait for work.** Threads that do nothing else serve them. Models, tools and files use others.
 - **Each step has the same order:** save, start what follows, tell all clients, answer the one that asked. So a client that has an answer has already seen everything that led to it.
@@ -302,7 +303,7 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 `tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two.
 
-**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Sepulkit's own such as `sepulkit.publish`. `sepulkit.guide` returns a short guide, the types and two examples, in 9,500 to 14,500 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
+**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Sepulkit's own such as `sepulkit.publish`. `sepulkit.guide` returns a short guide, the types and two examples, in 9,500 to 14,500 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`, and a sentence in the system prompt that says what belongs in Sepulkit and not in the project. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
 
 **From a wish to a panel.** The first thing that somebody wanted from an installed Sepulkit was a sudoku. It took the agent 31 minutes and seven versions. Boards had to be made of 81 buttons, which were too many. Nobody said what the limits are, so it tried them out. It couldn't see its panel, so it took pictures of the user's screen. And it tested in Node how fast its code is. In a trial with the same model, effort and words, there was now a sudoku to play after two minutes, and it was finished after three and a half, with one version. Nearly all of that is the model's own time, so what counts is how little it has to find out and to plan:
 
@@ -453,7 +454,7 @@ This is only about the host on this computer. A session on another device goes o
 A release is an archive with all programs of a version, for Windows and for Linux without a screen. Everything goes into Sepulkit's folder and belongs to one user, so nobody needs an administrator.
 
 - **One command does it.** `sepulkit install` runs from the unpacked folder. It checks every file, puts the version next to the others, and lets it take over like any other, also while agents work. So a first installation, an update and a repair are the same thing.
-- **The installer for Windows** is Inno Setup around that. It only adds what belongs to Windows: the Start menu, the PATH and the list of apps. To remove Sepulkit, it runs a copy of `sepulkit uninstall`, because a program can't delete itself. It isn't signed in the first version.
+- **The installer for Windows** is Inno Setup around that. It only adds what belongs to Windows: the Start menu, the PATH and the list of apps. To remove Sepulkit, it runs a copy of `sepulkit uninstall`, because a program can't delete itself. Even if none of Sepulkit's programs works any more, it takes it out of everything that Windows remembers, such as the programs that start with Windows. It isn't signed in the first version.
 - **`sepulkit update`** downloads the latest release and calls its `sepulkit install`. The settings of the window have a button for it. Sepulkit never looks for updates by itself.
 - **Another device gets its release itself,** with `sepulkit --on NAME update` or a button in the window. Its host runs `sepulkit update`, and a device with full control could have had an agent do that anyway. The change belongs to the right of the device that wants it. So a lockout calls it off at any moment, also during the download. The device hears how it went when everything is over. If there was another host in the meantime, it asks that one, and each host knows: the new version, but also the old one that had to come back.
 - **Nothing takes the place of something better by accident.** A release doesn't replace a later one, or a version that was built on this computer. The user can still say that they want that.
@@ -487,7 +488,7 @@ A release is an archive with all programs of a version, for Windows and for Linu
 - **Extensions** have their place next to the conversation, not around it, see [In the window](#in-the-window).
 - **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
 - **Small windows** still show what the user needs now. Menus stay inside, what people miss the least gets shorter first, and the page for a new session moves to its field or its buttons. Tests go through everything with screens at 125, 150 and 200 %, also in the smallest window.
-- **One app for each folder of Sepulkit.** Another start only shows the window that's already there.
+- **One app for each folder of Sepulkit.** Another start only shows the window that's already there. Once that window is closed and everything is saved, the next one can come at once. It doesn't wait until the old process is gone, because Windows can take many seconds for that, for example while the PC is busy.
 - **Starting** takes about 290 ms until the first picture, 330 ms at p95, and 30 to 50 ms more until the conversation is there. That was with the PC 67 % busy. With 84 %, it's 440 and 620 ms, and with 99 %, 610 and 920 ms. More than half of that is the graphics driver. NVIDIA's checks the signature of its own 100 MB in every new process, and nothing can be drawn before. After that come GPUI's own device (30 ms), the window (25 to 70 ms) and the first picture (20 ms). So the driver starts before everything else. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need. What's left could only be saved by an app that stays in memory after its window was closed.
 - **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. GPUI 0.3 also wakes the window at every refresh of the screen, whether or not anything has changed. On a real screen, that took 2.6 % of a core all day. So its thread for that sleeps after six quiet seconds, and whatever happens to the window wakes it at once (`view/rest.rs`). The next version of GPUI does that by itself ([gpui#740](https://github.com/zed-industries/gpui/issues/740)), so this can go then. An idle app needs about 50 MB and 0.2 % of a core.
 - **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 18 to 34 ms, 29 to 66 ms at p95. The large one takes 44 to 78 ms, 57 to 166 ms at p95. Switching takes 5 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 3 to 6 ms, 7 to 26 ms at p99. After the host was killed, everything works again after 0.3 to 0.7 s, 1.1 s at worst. With another device that's gone, it's the same. All of this ends when the window has painted. Windows shows it one or two refreshes later.
@@ -711,6 +712,26 @@ Measured with release builds on a 60 Hz display.
 | Controls usable after a host restart or network return | p95 ≤ 2 s |
 | Idle memory of UI, host and extension process | ≤ 250 MB, with Copilot runtime and GPU memory reported separately |
 | Accepted prompts lost or run twice | 0 in 10,000 runs with injected failures |
+
+## Hours of work
+
+Sepulkit has to be as good after hours as it was at the start. A test checks that every week, for almost five hours on each of the three systems. If you don't want to wait for it, start the workflow `endurance` on GitHub. See `sepulkit-tests/tests/desktop/endurance.rs`.
+
+- **Everything happens at once,** on two devices with a bad network in between. One has a supervisor, like the PC of a user, and on the other one, the host is alone. There are long conversations, large outputs, pictures, questions, stops, prompts that wait, failures of the model, extensions that break and are rolled back, sessions of Copilot that grow while they're imported, `sepulkit` in a terminal, and somebody who uses the window without a break. Only the model is scripted.
+- **It goes in rounds.** Each has the same work in another order. Then nobody does anything for a minute and a half, and the test looks at what every process needs, how long people wait, and what's on the disk. Sessions are deleted after two rounds, so all rounds should end with the same numbers.
+- **It fails if something grows.** The first 40% of the rounds don't count, because everything needs to warm up. After that, a trend has to be certain, large enough to matter, and more than a single step. And at the end, the app, its host and an extension may still need no more than the 250 MB from above. The summary of a run has a table with all numbers.
+- **It also fails if something is lost or done twice,** if a process ends that should stay, if a process or a temporary file is left behind, if there's an error in one of the logs, or if a session looks different after a restart.
+- **The test itself is tested, too:** it can make the hosts lose memory, handles, threads, processes, files or time on purpose, and has to find each of them. It did so after 75 minutes, and each time, only the lines about that were red.
+
+The first complete run, after the warm-up and at the end:
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Time and prompts | 4 h 43 min, 8,284 | 4 h 42 min, 8,284 | 4 h 44 min, 8,066 |
+| Memory of the app, its host and an extension | 182 → 185 MB | 133 → 133 MB | 107 → 107 MB |
+| Open a session in the window | 34 → 33 ms | 22 → 22 ms | 31 → 30 ms |
+| Send a prompt | 1.5 → 1.5 ms | 2.4 → 2.4 ms | 4.0 → 3.1 ms |
+| The host's use of a processor at rest | 0.4 → 0.4% | 0.4 → 0.4% | 0.5 → 0.5% |
 
 ## Not in v1
 

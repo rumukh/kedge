@@ -4,7 +4,7 @@
 
 use std::{
     ffi::{OsStr, OsString, c_void},
-    fs, io,
+    io,
     mem::{forget, zeroed},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
@@ -20,9 +20,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 use windows_sys::{
     Win32::{
-        Foundation::{
-            ERROR_SUCCESS, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT,
-        },
+        Foundation::{FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT},
         Storage::FileSystem::GetDiskFreeSpaceExW,
         System::{
             Console::SetConsoleCtrlHandler,
@@ -40,10 +38,6 @@ use windows_sys::{
                 AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JobObjectExtendedLimitInformation, SetInformationJobObject,
-            },
-            Registry::{
-                HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW,
-                RegOpenKeyExW, RegSetValueExW,
             },
             Threading::{
                 GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -294,65 +288,6 @@ pub fn no_error_dialogs() {
     let mode = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
     // SAFETY: Only sets a flag of this process.
     unsafe { SetErrorMode(mode) };
-}
-
-pub fn set_listed_version(sepulkit: &Path, number: &str) -> io::Result<()> {
-    // Inno Setup names it after the ID in `installer/sepulkit.iss`.
-    const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Sepulkit_is1";
-    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
-    let done = |error: u32| match error {
-        ERROR_SUCCESS => Ok(()),
-        error => Err(io::Error::from_raw_os_error(error as i32)),
-    };
-    let (entry, name, number) = (wide(ENTRY), wide("DisplayVersion"), wide(number));
-
-    // There can be another Sepulkit on this computer, and the entry only belongs to one.
-    let icon_name = wide("DisplayIcon");
-    let mut icon = vec![0_u16; 32 * 1024];
-    let mut size = size_of_val(&icon[..]) as u32;
-    // SAFETY: Both names end in a zero, and the place to write to is as large as it says. Whatever
-    // is written there ends in a zero, too.
-    let found = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            entry.as_ptr(),
-            icon_name.as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            icon.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    let length = icon.iter().position(|unit| *unit == 0).unwrap_or(0);
-    let icon = fs::canonicalize(OsString::from_wide(&icon[..length]));
-    let is_ours = icon.is_ok_and(|icon| {
-        let sepulkit = fs::canonicalize(sepulkit);
-        sepulkit.is_ok_and(|sepulkit| icon.starts_with(sepulkit))
-    });
-    if found != ERROR_SUCCESS || !is_ours {
-        return Ok(());
-    }
-
-    let mut key = null_mut();
-    // SAFETY: The name ends in a zero, and the place to write to is valid.
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            entry.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut key,
-        )
-    };
-    done(opened)?;
-    // SAFETY: The key is open. Both texts end in a zero, and the size is that of the number.
-    let set = unsafe {
-        let size = size_of_val(&number[..]) as u32;
-        let set = RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, number.as_ptr().cast(), size);
-        RegCloseKey(key);
-        set
-    };
-    done(set)
 }
 
 pub fn free_space(folder: &Path) -> io::Result<u64> {

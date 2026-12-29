@@ -24,12 +24,12 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::{
     copilot::{Copilot, Log},
     desktop,
-    driver::{Driver, Part, play as play_with},
+    driver::{Driver, Part, Times, play as play_with},
     extensions::{CHARTS, rows, until_panel},
     pictures,
     rig::Rig,
     speed::{
-        Load, Times, host, new_log, opening, print_head, sum_up, type_during, type_during_reply,
+        Load, host, new_log, opening, print_head, sum_up, type_during, type_during_reply,
         write_turns,
     },
     tests::start,

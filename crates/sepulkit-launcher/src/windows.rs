@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::{
-    env,
+    env, fs,
     path::Path,
     process::{Command, ExitCode},
     ptr::null_mut,
@@ -12,8 +12,12 @@ use std::{
 
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::{
+    autostart::BACKGROUND,
     by_hand::{self, Wish},
     launch::{CHECK, Launcher},
+    start::in_background,
+    state,
+    version::LAUNCHERS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK,
@@ -31,9 +35,10 @@ const GUARD: Duration = Duration::from_secs(60);
 pub fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     // Then it isn't the user who has started this, and nobody wants to see a window.
-    let is_check = arguments.first().is_some_and(|it| it == CHECK);
+    let is = |wanted: &str| arguments.first().is_some_and(|it| it == wanted);
+    let (is_check, is_background) = (is(CHECK), is(BACKGROUND));
     let fail = |problem: &str| {
-        if !is_check {
+        if !is_check && !is_background {
             show(problem, MB_OK | MB_ICONERROR);
         }
         ExitCode::FAILURE
@@ -46,6 +51,9 @@ pub fn main() -> ExitCode {
         Ok(place) => place,
         Err(error) => return fail(&error.to_string()),
     };
+    if is_background {
+        return background(&launcher, &place);
+    }
     loop {
         let programs = launcher.programs();
         let Some(program) = programs.first() else {
@@ -101,6 +109,23 @@ pub fn main() -> ExitCode {
                 log.display()
             ));
         }
+    }
+}
+
+/// Windows has started this, because the user has signed in. If something is wrong, the window says so
+/// when they open it. Until then, only the log knows.
+fn background(launcher: &Launcher, place: &Place) -> ExitCode {
+    let started = in_background(place, &launcher.folder.join(LAUNCHERS));
+    let words = match &started {
+        Ok(()) => "Sepulkit works in the background.",
+        Err(problem) => problem,
+    };
+    let time = by_hand::time(state::now());
+    let log = place.logs().join("started-with-windows.log");
+    let _ = fs::write(log, format!("{time} {words}\n"));
+    match started {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
     }
 }
 

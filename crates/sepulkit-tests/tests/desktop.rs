@@ -22,6 +22,9 @@ mod changes;
 #[path = "../../sepulkit-import/tests/import/copilot.rs"]
 mod copilot;
 #[cfg(windows)]
+#[path = "desktop/demo.rs"]
+mod demo;
+#[cfg(windows)]
 #[path = "../../sepulkit-editor/examples/support/desktop.rs"]
 mod desktop;
 #[cfg(not(windows))]
@@ -31,11 +34,16 @@ mod desktop;
 mod devices;
 #[path = "desktop/driver.rs"]
 mod driver;
+#[path = "desktop/endurance.rs"]
+mod endurance;
 #[path = "desktop/extensions.rs"]
 mod extensions;
 #[cfg(windows)]
 #[path = "desktop/heavy.rs"]
 mod heavy;
+#[cfg(windows)]
+#[path = "../../sepulkit-supervisor/tests/support/lists.rs"]
+mod lists;
 #[cfg(windows)]
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]

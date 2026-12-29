@@ -5,7 +5,7 @@ fn main() -> std::process::ExitCode {
 
     use sepulkit_desktop::{change::NEXT, program};
     use sepulkit_supervisor::{platform::no_error_dialogs, run::CHECK};
-    use sepulkit_tests::Flavour;
+    use sepulkit_tests::{Flavour, STAYS};
 
     no_error_dialogs();
     let flavour = Flavour::own();
@@ -19,7 +19,7 @@ fn main() -> std::process::ExitCode {
         Flavour::WindowNeverComes if is_told(NEXT) => return process::ExitCode::SUCCESS,
         _ => {}
     }
-    program::run_with(true, move |_, cx| {
+    let end = program::run_with(true, move |_, cx| {
         cx.spawn(async move |cx| {
             let moment = Duration::from_millis(300);
             cx.background_executor().timer(moment).await;
@@ -30,5 +30,8 @@ fn main() -> std::process::ExitCode {
             }
         })
         .detach();
-    })
+    });
+    let stay = env::var(STAYS).ok().and_then(|time| time.parse().ok());
+    thread::sleep(Duration::from_millis(stay.unwrap_or(0)));
+    end
 }
