@@ -145,6 +145,13 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             )
         }
 
+        /** Everything at once that the app can say about itself. */
+        private fun phoneWithNews(): Phone {
+            val phone = phone(listOf(Show.NotSaved("There's no space left on the disk.")))
+            val hosts = phone.hosts!!.map { it.copy(version = "99.0.0", alerts = Alerts.On) }
+            return phone.apply { take(Show.Hosts(hosts)) }
+        }
+
         /** The phone was locked twice today, and has stopped the app each time. */
         private fun stoppedTwice(context: Context): Pulse {
             val pulse = Pulse(context.getSharedPreferences("pulse", Context.MODE_PRIVATE))
@@ -215,11 +222,10 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
                     "scanner" to Screen({ phone() }) { Scanner({}, {}) },
                     "news" to
-                        Screen({ phone() }) { phone ->
-                            val hosts = phone.hosts!!.map { it.copy(version = "99.0.0", alerts = Alerts.On) }
-                            val wishes = Wishes(LocalContext.current)
+                        Screen(::phoneWithNews) { phone ->
+                            val wishes = Wishes(LocalContext.current).apply { noteLostKey(true) }
                             SessionsScreen(phone, {}, {}, {}, {}, {}) {
-                                News(hosts, wishes, stoppedTwice(LocalContext.current), {}, {})
+                                News(phone, wishes, stoppedTwice(LocalContext.current), {}, {}, {})
                             }
                         },
                     "menu" to

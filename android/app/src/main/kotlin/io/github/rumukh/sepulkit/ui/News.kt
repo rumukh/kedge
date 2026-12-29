@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.Alerts
 import io.github.rumukh.sepulkit.BuildConfig
 import io.github.rumukh.sepulkit.Host
+import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.Pulse
 import io.github.rumukh.sepulkit.Silence
 import io.github.rumukh.sepulkit.Wishes
@@ -26,13 +27,26 @@ import io.github.rumukh.sepulkit.isLater
 /** What the user should know about the app itself, above the sessions. Mostly, that's nothing. */
 @Composable
 fun News(
-    hosts: List<Host>,
+    phone: Phone,
     wishes: Wishes,
     pulse: Pulse,
     chooseHow: () -> Unit,
+    showDevices: () -> Unit,
     showSettings: () -> Unit,
 ) {
+    val hosts = phone.hosts.orEmpty()
     Column {
+        phone.notSaved?.let { NotSaved(it) }
+        if (wishes.hasLostKey) {
+            Card(
+                Icon.Warning,
+                "Your computers don't know this phone any more",
+                "Android has lost the key that they know it by. Pair it with each of them again.",
+                showDevices,
+                { wishes.noteLostKey(false) },
+                look.warning,
+            )
+        }
         pulse.silence?.let { Silent(it, chooseHow, pulse::putAway) }
         // Without an answer to this, the phone stays silent while the app is closed.
         if (wishes.hears == null && hosts.any { it.alerts == Alerts.On }) {
@@ -48,6 +62,17 @@ fun News(
         }
     }
 }
+
+/** Android can end the app at any time, and then all of that would be gone. */
+@Composable
+fun NotSaved(problem: String) =
+    Card(
+        Icon.Warning,
+        "The app can't save what you write",
+        "$problem As long as that's so, it only stays while the app is open.",
+        act = null,
+        color = look.danger,
+    )
 
 @Composable
 fun Silent(silence: Silence, chooseHow: () -> Unit, hide: () -> Unit) {
@@ -88,13 +113,15 @@ private fun laterThanThis(hosts: List<Host>, wishes: Wishes): Host? {
     return best?.takeIf { isLater(it.version!!, BuildConfig.VERSION_NAME) && it.version != wishes.skipped }
 }
 
-/** Leads to where the user can do something about it. Without [hide], it stays until they have. */
+/**
+ * [act] leads to where the user can do something about it. Without [hide], it stays until they have.
+ */
 @Composable
 private fun Card(
     icon: Icon,
     title: String,
     text: String,
-    act: () -> Unit,
+    act: (() -> Unit)?,
     hide: (() -> Unit)? = null,
     color: Color = look.accent,
 ) {
@@ -102,7 +129,7 @@ private fun Card(
         Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
             .fillMaxWidth()
             .background(look.surface, RoundedCornerShape(12.dp))
-            .clickable(onClick = act)
+            .then(if (act == null) Modifier else Modifier.clickable(onClick = act))
             .padding(start = 14.dp, end = if (hide == null) 14.dp else 0.dp),
         Arrangement.spacedBy(12.dp),
         Alignment.CenterVertically,
@@ -112,7 +139,9 @@ private fun Card(
             Text(title, style = look.line)
             Text(text, style = look.small)
         }
-        if (hide == null) Picture(Icon.Closed, null)
-        else IconButton(hide) { Picture(Icon.Cross, "Hide this", size = 18.dp) }
+        when {
+            hide != null -> IconButton(hide) { Picture(Icon.Cross, "Hide this", size = 18.dp) }
+            act != null -> Picture(Icon.Closed, null)
+        }
     }
 }

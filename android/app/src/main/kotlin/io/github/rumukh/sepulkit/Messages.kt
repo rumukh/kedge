@@ -267,6 +267,8 @@ sealed interface Show {
 
     @Serializable @SerialName("problem") data class Problem(val text: String) : Show
 
+    @Serializable @SerialName("notSaved") data class NotSaved(val problem: String?) : Show
+
     @Serializable @SerialName("crashed") data object Crashed : Show
 }
 

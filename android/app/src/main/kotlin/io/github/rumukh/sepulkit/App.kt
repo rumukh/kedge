@@ -1,6 +1,8 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -20,7 +22,8 @@ class App : Application() {
         super.onCreate()
         core = Core(this)
         background = Background(this, core, wishes)
-        core.start(background::take)
+        val main = Handler(Looper.getMainLooper())
+        core.start({ main.post { wishes.noteLostKey(true) } }, background::take)
         background.apply()
         val look =
             object : DefaultLifecycleObserver {

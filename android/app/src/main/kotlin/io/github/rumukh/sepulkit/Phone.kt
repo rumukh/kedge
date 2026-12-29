@@ -44,6 +44,10 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** Why the app can't do anything at all. */
     var problem: String? by mutableStateOf(null)
 
+    /** Why nothing that the user writes gets to the disk at the moment. */
+    var notSaved: String? by mutableStateOf(null)
+        private set
+
     /** What the user should hear, one after the other. */
     val words = mutableStateListOf<Word>()
 
@@ -98,6 +102,7 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             is Show.Image -> pictures.take(show)
             is Show.Returned -> conversations[show.session]?.takeBack(show.text)
             is Show.Problem -> say(Word(show.text))
+            is Show.NotSaved -> notSaved = show.problem
             // These are for the background, see there.
             is Show.Notice,
             is Show.NoticeOver,

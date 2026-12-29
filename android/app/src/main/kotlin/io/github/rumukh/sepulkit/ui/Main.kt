@@ -63,6 +63,7 @@ fun Main(
     updates: Updates,
     background: Background,
     hasLock: () -> Boolean,
+    tryAgain: () -> Unit,
     wanted: SessionKey?,
     hasShown: () -> Unit,
 ) {
@@ -71,6 +72,7 @@ fun Main(
     val back: () -> Unit = { places.removeLastOrNull() }
     val chooseHow: () -> Unit = { places.add(Screen.Hear) }
     val showSettings: () -> Unit = { places.add(Screen.Settings) }
+    val showDevices: () -> Unit = { places.add(Screen.Devices) }
     val hasStopped = { background.pulse.silence != null }
     val hear = { hears: Hears ->
         wishes.hear(hears)
@@ -90,7 +92,7 @@ fun Main(
     Box(Modifier.fillMaxSize().background(look.background).windowInsetsPadding(sides)) {
         val problem = phone.problem
         if (problem != null) {
-            Hint("The app can't start. $problem")
+            Hint("The app can't start. $problem", "Try again", tryAgain)
         } else {
             NavDisplay(
                 places,
@@ -101,13 +103,12 @@ fun Main(
                             SessionsScreen(
                                 phone,
                                 open = { places.add(Screen.Conversation(it)) },
-                                showDevices = { places.add(Screen.Devices) },
+                                showDevices = showDevices,
                                 pair = { places.add(Screen.Pair) },
                                 showSettings = showSettings,
                                 start = { places.add(Screen.Folder(null)) },
                             ) {
-                                val hosts = phone.hosts.orEmpty()
-                                News(hosts, wishes, background.pulse, chooseHow, showSettings)
+                                News(phone, wishes, background.pulse, chooseHow, showDevices, showSettings)
                             }
                         }
                         entry<Screen.Conversation> { place ->

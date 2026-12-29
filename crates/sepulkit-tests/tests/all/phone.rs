@@ -51,6 +51,7 @@ struct Screen {
     is_awake: bool,
     checks: usize,
     problems: Vec<String>,
+    not_saved: Option<String>,
 }
 
 #[derive(Default)]
@@ -137,6 +138,7 @@ impl Screen {
             Show::Awake { is_needed } => self.is_awake = is_needed,
             Show::Checked => self.checks += 1,
             Show::Problem { text } => self.problems.push(text),
+            Show::NotSaved { problem } => self.not_saved = problem,
             Show::Crashed => panic!("the core has crashed"),
         }
     }
@@ -1292,6 +1294,35 @@ async fn a_new_session_without_a_connection_starts_once() {
     });
     assert_eq!(there.list().await.len(), 2);
     assert_eq!(server.requests().len(), 2, "each prompt was sent once");
+}
+
+/// The disk is full, for example. Android can end the app at any time, and then all of it is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_hears_if_nothing_can_be_saved() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let write = |text: &str| Order::Write {
+        session: SessionKey::new(&app.screen.hosts[0].id, &talk.session),
+        text: text.into(),
+    };
+    let (first, second) = (write("One"), write("One, two"));
+    app.order(first);
+    app.wait_until_saved(|text| text.contains("One"));
+    assert_eq!(app.screen.not_saved, None);
+    // Something is in the way.
+    let drafts = app.folder.path().join("app/drafts");
+    fs::remove_dir_all(&drafts).unwrap();
+    fs::write(&drafts, "").unwrap();
+    app.order(second);
+    app.until("a warning", |screen| screen.not_saved.clone());
+    fs::remove_file(&drafts).unwrap();
+    app.until("that it's over", |screen| {
+        screen.not_saved.is_none().then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("One, two"));
 }
 
 /// The user thinks better of it before anybody else knows about the session.

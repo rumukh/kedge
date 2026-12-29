@@ -603,6 +603,10 @@ fn shows() -> Vec<Show> {
         Show::Problem {
             text: "That didn't work.".into(),
         },
+        Show::NotSaved { problem: None },
+        Show::NotSaved {
+            problem: some("The disk is full."),
+        },
         Show::Crashed,
     ];
     shows.extend(pairings.map(|state| Show::Pairing { state }));
@@ -624,6 +628,7 @@ fn kind_of_show(show: &Show) -> usize {
         Show::NoticeOver { .. } => 8,
         Show::Problem { .. } => 9,
         Show::Crashed => 10,
+        Show::NotSaved { .. } => 19,
         Show::Returned { .. } => 11,
         Show::Awake { .. } => 12,
         Show::Checked => 13,
@@ -925,7 +930,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
     assert!(has_all(orders.iter().map(kind_of_order), 36));
-    assert!(has_all(shows.iter().map(kind_of_show), 18));
+    assert!(has_all(shows.iter().map(kind_of_show), 19));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     come_back(&orders);
     come_back(&shows);

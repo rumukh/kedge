@@ -1915,6 +1915,14 @@
       "text": "That didn't work."
     },
     {
+      "show": "notSaved",
+      "problem": null
+    },
+    {
+      "show": "notSaved",
+      "problem": "The disk is full."
+    },
+    {
       "show": "crashed"
     },
     {

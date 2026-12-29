@@ -14,6 +14,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -118,6 +120,7 @@ fun DiffText(diff: Content.Diff, padding: Dp) {
         onTextLayout = { layout = it },
         modifier =
             Modifier.fillMaxWidth()
+                .semantics { contentDescription = spoken(diff) }
                 .drawBehind {
                     val lines = layout ?: return@drawBehind
                     for (line in diff.lines) {
@@ -141,4 +144,23 @@ fun DiffText(diff: Content.Diff, padding: Dp) {
                 }
                 .padding(start = padding + gutter, end = padding),
     )
+}
+
+/** The same in words, for whoever can't see the signs and the colours. */
+fun spoken(diff: Content.Diff): String {
+    var last = ' '
+    val lines =
+        diff.lines.map { line ->
+            val text = diff.text.text.substring(line.start, line.end)
+            val isSame = line.sign == last
+            last = line.sign
+            when {
+                line.sign == '.' -> "Further down:"
+                isSame -> text
+                line.sign == '+' -> "Added: $text"
+                line.sign == '-' -> "Removed: $text"
+                else -> "Unchanged: $text"
+            }
+        }
+    return lines.joinToString("\n")
 }

@@ -92,6 +92,7 @@ fun ConversationScreen(
                 IconButton({ isChosen = true }) { Picture(Icon.More, "More", size = 24.dp, color = look.text) }
             }
         }
+        phone.notSaved?.let { NotSaved(it) }
         host?.need?.let { NeedView(host, it, phone, Modifier.padding(top = 4.dp)) }
         val trouble = about.trouble
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -200,12 +201,17 @@ fun Bar(
     }
 }
 
-/** A sentence in the middle of an empty screen. */
+/** A sentence in the middle of an empty screen, and maybe what the user can do about it. */
 @Composable
-fun Hint(text: String) {
-    Box(Modifier.fillMaxSize().padding(32.dp), Alignment.Center) {
+fun Hint(text: String, label: String? = null, act: () -> Unit = {}) {
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        Alignment.CenterHorizontally,
+    ) {
         val style = look.body.copy(color = look.quiet, textAlign = TextAlign.Center)
         Text(text, Modifier.widthIn(max = 360.dp), style = style)
+        if (label != null) Outlined(act, Modifier.heightIn(min = 48.dp)) { Text(label) }
     }
 }
 

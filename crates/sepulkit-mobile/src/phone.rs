@@ -230,6 +230,7 @@ struct Core {
 impl Core {
     async fn run(mut self, mut queue: UnboundedReceiver<Event>) {
         self.load();
+        let mut trouble = self.store.problem();
         loop {
             let now = Instant::now();
             let due = [self.rest(now), self.show_news(now)];
@@ -242,6 +243,11 @@ impl Core {
                     None => return,
                 },
                 () = at(due) => None,
+                Ok(()) = trouble.changed() => {
+                    let problem = trouble.borrow_and_update().clone();
+                    self.tell(Show::NotSaved { problem });
+                    None
+                }
             };
             let rest = std::iter::from_fn(|| queue.try_recv().ok());
             for event in first.into_iter().chain(rest).take(AT_ONCE) {

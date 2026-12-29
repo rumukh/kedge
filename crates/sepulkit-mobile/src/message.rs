@@ -247,6 +247,8 @@ pub enum Show {
     Checked,
     /// Something didn't work. It's a sentence for the user.
     Problem { text: String },
+    /// Why nothing that the user writes gets to the disk at the moment, or that it does again.
+    NotSaved { problem: Option<String> },
     /// This half has a bug and is gone, so the app has to end. After that, it can start again.
     Crashed,
 }
