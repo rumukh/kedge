@@ -7,6 +7,7 @@ use gpui_kit::{
     Action, App, KeyBinding, Keystroke, OperatingSystem, SharedString, Window, actions,
     component::kbd::Kbd,
 };
+use kedge_panels::keys;
 
 actions!(
     kedge,
@@ -61,6 +62,25 @@ actions!(
         NextLevel,
         PreviousLevel,
         NextContext,
+        // For a large image.
+        PreviousImage,
+        NextImage,
+        FirstImage,
+        LastImage,
+        GoLeft,
+        GoRight,
+        GoUp,
+        GoDown,
+        ZoomIn,
+        ZoomOut,
+        /// So that all of it is visible.
+        ZoomToFit,
+        /// So that it's as sharp as it can be.
+        ZoomToPixels,
+        CopyImage,
+        SaveImage,
+        /// In another program.
+        OpenImage,
     ]
 );
 
@@ -84,6 +104,8 @@ pub const MODELS: &str = "Models";
 pub const TITLE: &str = "Title";
 /// A chat in which nobody can write.
 pub const READ_ONLY: &str = "ReadOnly";
+/// An image over the whole window.
+pub const VIEWER: &str = keys::COVER;
 
 /// A command that the user can find in the list of all commands.
 pub struct Command {
@@ -221,7 +243,25 @@ pub const HINTS: &[Hint] = &[
     ),
     hint("Press it", "In the conversation", "Enter"),
     hint("Copy what's selected", "In the conversation", "Ctrl+C"),
+    hint("Go to another image", "In a large image", "Left, Right"),
+    hint(
+        "Larger, or smaller",
+        "In a large image",
+        "+, -, or the wheel of the mouse",
+    ),
+    hint("All of it, or every pixel", "In a large image", "0, 1"),
+    hint("Copy it", "In a large image", "Ctrl+C"),
+    hint("Save it as a file", "In a large image", "Ctrl+S"),
+    hint("Open it in another program", "In a large image", "Ctrl+O"),
+    hint("Back to the conversation", "In a large image", "Escape"),
 ];
+
+/// What these do is only possible with an image over the window.
+macro_rules! in_viewer {
+    ($($keys:literal $action:ident),* $(,)?) => {
+        [$(KeyBinding::new(lasting($keys), $action, Some(VIEWER))),*]
+    };
+}
 
 pub fn bind(cx: &mut App) {
     for command in COMMANDS {
@@ -252,13 +292,55 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-down", MoveDown, Some(WAITING)),
         KeyBinding::new("delete", Remove, Some(WAITING)),
     ]);
+    cx.bind_keys(in_viewer![
+        "escape" Leave,
+        "left" GoLeft,
+        "right" GoRight,
+        "up" GoUp,
+        "down" GoDown,
+        "pageup" PreviousImage,
+        "pagedown" NextImage,
+        "home" FirstImage,
+        "end" LastImage,
+        "+" ZoomIn,
+        "=" ZoomIn,
+        "ctrl-+" ZoomIn,
+        "ctrl-=" ZoomIn,
+        "-" ZoomOut,
+        "ctrl--" ZoomOut,
+        "0" ZoomToFit,
+        "ctrl-0" ZoomToFit,
+        "1" ZoomToPixels,
+        "ctrl-1" ZoomToPixels,
+        "ctrl-c" CopyImage,
+        "ctrl-s" SaveImage,
+        "ctrl-o" OpenImage,
+    ]);
 }
 
 /// The keys of an action, in words, such as `Ctrl+N`. Empty if it has none.
 pub fn keys(action: &dyn Action) -> String {
     let command = COMMANDS.iter().find(|it| (it.action)().partial_eq(action));
     let keys = command.and_then(|command| command.keys.first());
-    keys.map_or(String::new(), |keys| describe(keys))
+    keys.map_or_else(|| describe(keys_in_viewer(action)), |keys| describe(keys))
+}
+
+/// Those that the buttons above a large image tell about.
+fn keys_in_viewer(action: &dyn Action) -> &'static str {
+    let keys: [(Box<dyn Action>, &str); 9] = [
+        (Box::new(PreviousImage), "left"),
+        (Box::new(NextImage), "right"),
+        (Box::new(ZoomIn), "+"),
+        (Box::new(ZoomOut), "-"),
+        (Box::new(ZoomToFit), "0"),
+        (Box::new(ZoomToPixels), "1"),
+        (Box::new(CopyImage), "ctrl-c"),
+        (Box::new(SaveImage), "ctrl-s"),
+        (Box::new(OpenImage), "ctrl-o"),
+    ];
+    let mut keys = keys.into_iter();
+    let found = keys.find(|(it, _)| it.partial_eq(action));
+    found.map_or("", |(_, keys)| keys)
 }
 
 /// The keys of a [`Hint`] on this system.

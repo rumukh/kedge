@@ -513,7 +513,7 @@ impl Frame {
     /// Without the focus, no key would do anything.
     pub(super) fn find_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Dialogs see to that themselves.
-        if window.has_active_dialog(cx) {
+        if window.has_active_dialog(cx) || self.focus_viewer(window, cx) {
             return;
         }
         // Whoever was in a panel stays there. What they write isn't for the agent.
@@ -536,6 +536,9 @@ impl Frame {
             // If it changes while GPUI paints, that doesn't ask for another picture. Without one,
             // there's no cursor, and what the user writes goes nowhere.
             window.refresh();
+        } else if self.viewer_lacks_focus(window, cx) {
+            // It would go to something that nobody sees.
+            self.find_focus(window, cx);
         } else if self.focus.contains_focused(window, cx) {
             self.extending.had_focus = self.extending.area.read(cx).has_focus(window, cx);
         } else {

@@ -66,10 +66,10 @@ windows-sys = { version = "0.101.0", features = [
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

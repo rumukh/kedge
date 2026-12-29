@@ -32,6 +32,8 @@ use tokio::runtime::Runtime;
 use crate::{desktop, world};
 
 const WIDTH: f32 = 1_280.0;
+/// For scenes with that in their name.
+const NARROW: f32 = 560.0;
 const HEIGHT: f32 = 860.0;
 /// So that the pictures are also sharp on screens with small pixels. With more, the window would
 /// be larger than most screens, and Windows doesn't allow that.
@@ -98,6 +100,17 @@ fn finished_with(details: Value) -> Vec<Update> {
         [
             world::session(title, details),
             world::chat(&world::conversation()),
+        ],
+    )
+}
+
+fn images() -> Vec<Update> {
+    let title = "A picture for the start page";
+    with(
+        host(),
+        [
+            world::session(title, world::details(true, 61_000)),
+            world::chat(&world::images()),
         ],
     )
 }
@@ -266,6 +279,54 @@ const SCENES: &[Scene] = &[
         then: open,
         typed: "",
         keys: &[],
+    },
+    Scene {
+        name: "images",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "image",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter"],
+    },
+    Scene {
+        name: "image-zoomed",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter", "pagedown", "1", "right"],
+    },
+    Scene {
+        name: "image-narrow",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter"],
+    },
+    Scene {
+        name: "image-transparent",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "end", "tab", "tab", "enter"],
+    },
+    Scene {
+        name: "image-damaged",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "end", "tab", "tab", "tab", "enter"],
     },
     Scene {
         name: "models",
@@ -494,7 +555,11 @@ async fn take(scene: &'static Scene, appearance: Appearance, cx: &mut AsyncApp) 
         })
     });
     let (window, frame) = opened.await.expect("the window can be opened");
-    enlarge(window, cx).await;
+    let width = match scene.name.contains("narrow") {
+        true => NARROW,
+        false => WIDTH,
+    };
+    enlarge(window, width, cx).await;
     prepare(scene, window, &frame, cx).await;
     let picture = window.update(cx, |_, window, cx| {
         window.draw(cx).clear(cx);
@@ -509,8 +574,8 @@ async fn take(scene: &'static Scene, appearance: Appearance, cx: &mut AsyncApp) 
 
 /// Brings the window to a screen where everything is larger. It only gets a size when it's shown, and
 /// that never happens.
-async fn enlarge(window: AnyWindowHandle, cx: &mut AsyncApp) {
-    let wanted = size(px(WIDTH), px(HEIGHT));
+async fn enlarge(window: AnyWindowHandle, width: f32, cx: &mut AsyncApp) {
+    let wanted = size(px(width), px(HEIGHT));
     let _ = window.update(cx, |_, window, _| desktop::set_scale(window, SCALE));
     let is_done = |_, window: &mut Window, _: &mut App| {
         let has_scale = window.scale_factor() == SCALE;

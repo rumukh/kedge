@@ -216,3 +216,62 @@ fn images_go_with_their_conversation(cx: &mut TestAppContext) {
     user.restart(1, &position);
     assert_eq!(memory(&mut user), 0);
 }
+
+#[track_caller]
+fn look(user: &mut User) -> (Vec<String>, usize) {
+    match &user.wants()[..] {
+        [Want::Look(look)] => {
+            let names = look.images.iter().map(|image| image.name.clone());
+            (names.collect(), look.at)
+        }
+        wants => panic!("{wants:?}"),
+    }
+}
+
+#[gpui::test]
+fn a_click_shows_an_image_large(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        let known = Some((90, 60));
+        let images = [("a.png", known), ("b.png", known), ("c.png", known)];
+        send_prompt(chat, "See [a.png]\nand [b.png]\n\nBye", &images);
+        for number in 0..20 {
+            chat.look_at(&format!("{number}.png"), &format!("x:/{number}"));
+        }
+    });
+    send_all(&mut user);
+    // The other images of the prompt come with it. Three rows have an image with this number here,
+    // and the last one is drawn last.
+    let prompt = ["a.png", "b.png", "c.png"].map(str::to_owned).to_vec();
+    let place = user.middle("image 0");
+    user.click(place);
+    assert_eq!(look(&mut user), (prompt.clone(), 2));
+    // It isn't the start of a selection.
+    assert_eq!(user.selected(), None);
+
+    // The last one before those that are visible.
+    user.press("16 more");
+    let (names, at) = look(&mut user);
+    assert_eq!((names.len(), at), (20, 15));
+    user.press("image 17");
+    assert_eq!(look(&mut user).1, 17);
+
+    // The keyboard gets to each large image, but only once to all of the small ones.
+    user.keys("home");
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        user.keys("tab");
+        user.wait(100);
+        user.keys("enter");
+        if user
+            .current()
+            .is_some_and(|(_, spot)| matches!(spot, Spot::Image(_)))
+        {
+            seen.push(look(&mut user));
+        }
+    }
+    let ats: Vec<(usize, usize)> = seen.iter().map(|(names, at)| (names.len(), *at)).collect();
+    assert_eq!(ats, [(3, 0), (3, 1), (3, 2), (20, 19)]);
+    // It stays with the newest one.
+    user.change(|chat| drop(chat.look_at("20.png", "x:/20")));
+    assert_eq!(user.current().map(|(_, spot)| spot), Some(Spot::Image(20)));
+}

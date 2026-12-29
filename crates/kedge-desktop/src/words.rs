@@ -73,6 +73,15 @@ pub fn tokens(count: u64) -> String {
     }
 }
 
+/// `340 KB` or `1.2 MB`, for a file.
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        1_000..999_500 => format!("{} KB", (bytes + 500) / 1_000),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
 /// Leaves out folders in the middle of a long path. What's at its end says the most.
 pub fn short_path(path: String, most: usize) -> String {
     let is_separator = |it: char| it == '/' || it == '\\';

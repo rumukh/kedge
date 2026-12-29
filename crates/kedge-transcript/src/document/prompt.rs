@@ -85,6 +85,8 @@ pub fn rows(turn: u32, message: &Message, at: Option<Timestamp>, is_open: bool) 
 /// An image of a prompt.
 struct Placed {
     image: Image,
+    /// What the message calls it.
+    name: String,
     /// What stands for it in the text, if anything does. Otherwise, it comes after the text.
     label: Option<Range<usize>>,
 }
@@ -94,7 +96,7 @@ struct Placed {
 fn share_out(placed: Vec<Placed>, pieces: &mut [prompt::Piece]) -> Vec<Vec<Image>> {
     let mut images = vec![Vec::new(); pieces.len()];
     let last = pieces.len() - 1;
-    for Placed { image, label } in placed {
+    for Placed { image, label, .. } in placed {
         let below = label.and_then(|label| {
             let at = pieces.iter().position(|it| label.end <= it.range.end)?;
             let prompt::Piece {
@@ -132,13 +134,13 @@ fn attachments(message: &Message, shown: &str) -> (Vec<Placed>, Vec<String>) {
         };
         let chip = chips.iter().position(|chip| chip.is_about(attachment));
         let chip = chip.map(|chip| chips.remove(chip));
-        let before = placed.iter().filter(|it| it.image.name == image.name);
+        let before = placed.iter().filter(|it| it.name == name);
         let before = before.filter_map(|it| it.label.clone()).next_back();
-        if let Some(Chip { image: known, .. }) = &chip
-            && known.width > 0
-            && known.height > 0
-        {
-            image.size = Some((known.width, known.height));
+        if let Some(Chip { image: known, .. }) = &chip {
+            // Not with the number that it has in the text.
+            let own = known.name.as_deref().unwrap_or(&name);
+            let size = Some((known.width, known.height));
+            image = Image::new(image.source, own, size);
         }
         let label = chip.and_then(|chip| chip.shown(message, shown));
         let label = label.or_else(|| {
@@ -146,7 +148,7 @@ fn attachments(message: &Message, shown: &str) -> (Vec<Placed>, Vec<String>) {
             // One text can stand for several images.
             find_label(shown, &name, after).or(before)
         });
-        placed.push(Placed { image, label });
+        placed.push(Placed { image, name, label });
     }
     // Those without a place in the text come last.
     placed.sort_by_key(|it| it.label.as_ref().map_or(usize::MAX, |label| label.start));
@@ -182,6 +184,8 @@ struct ImageChip {
     blob: String,
     width: u32,
     height: u32,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 fn chips(message: &Message) -> Vec<Chip> {

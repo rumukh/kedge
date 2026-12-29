@@ -57,4 +57,4 @@ mod view;
 pub use content::{Draft, File, Image, Outgoing, Part, Prompt, Session};
 pub use field::Event;
 pub use suggest::{Choice, Query, Suggestion, Trigger};
-pub use view::{Editor, init, init_for_tests};
+pub use view::{Editor, IN_USE, copy_image, init, init_for_tests};

@@ -56,17 +56,18 @@ fn an_image_is_where_the_user_has_put_it() {
         json!({ "type": "simple", "label": "notes" }),
         attached("Image 3", "cc"),
     ];
-    let chips = [
+    let mut chips = [
         json!({ "start": 0, "end": 3, "pasted": null }),
         chip(text, "[Image 1: a.png]", "aa"),
         chip(text, "[Image 2]", "bb"),
         chip(text, "[Image 3]", "cc"),
     ];
+    chips[1]["image"]["name"] = "a.png".into();
     let first = "=> [U+202E]Look at [Image 1: a.png] and [Image 2],";
     check(
         &prompt(text, &images, &chips),
         &[
-            &format!("{first} <Image 1: a.png 400x300> <Image 2 400x300>"),
+            &format!("{first} <a.png 400x300> <Image 2 400x300>"),
             "> or at this:\n\n[Image 3] <Image 3 400x300>",
             "> \nBye [notes]",
         ],

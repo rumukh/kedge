@@ -1,9 +1,9 @@
 //! The images of a conversation. Each one has its place before it's there, so nothing moves when it
 //! arrives. Only those are loaded that somebody sees, or is about to see.
 
-use std::{collections::VecDeque, ops::Range};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 
-use ahp_types::commands::{ContentEncoding, ResourceReadResult};
+use ahp_types::commands::ResourceReadResult;
 use gpui_kit::{prelude::*, *};
 
 use super::{
@@ -18,6 +18,7 @@ use crate::{
     gallery::{self, Image, Kind, Order, Place, Source, fit},
     pixels::Behind,
     safe,
+    spot::Spot,
     want::Want,
     words,
 };
@@ -81,6 +82,29 @@ impl Transcript {
         (names.len(), names.iter().filter(is_there).count())
     }
 
+    /// Call this when an image isn't large any more, see [`Want::Look`].
+    pub fn has_come_back(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.comes_back = false;
+        // The user may have closed it by going somewhere else, and that only happens after this.
+        cx.defer_in(window, |_, window, cx| {
+            cx.defer_in(window, |this, window, cx| {
+                if !this.focus.contains_focused(window, cx) && !this.comes_back {
+                    this.set_current(None, cx);
+                }
+            });
+        });
+    }
+
+    /// What there is of an image already, until all of it is there.
+    pub fn small_image(
+        this: &Entity<Self>,
+        source: &Source,
+        cx: &App,
+    ) -> Option<(Arc<RenderImage>, (u32, u32))> {
+        let picture = Album::any_size(cx, this.entity_id(), source)?;
+        Some((picture.image.clone(), picture.size))
+    }
+
     /// The images of these rows. Those that are visible come first, and then those that are close to
     /// them.
     fn images_in(&self, near: Range<usize>) -> Vec<Name> {
@@ -123,7 +147,8 @@ impl Transcript {
             match name.source.clone() {
                 Source::Far(read) => cx.emit(Want::Image(Order { read, most })),
                 Source::Here(data) => {
-                    self.make_image(name, move || State::read(&data.base64, most), cx);
+                    let read = move || State::read(data.content().as_deref(), most);
+                    self.make_image(name, read, cx);
                 }
             }
         }
@@ -141,10 +166,7 @@ impl Transcript {
         let name = Name { source, most };
         match result {
             Ok(result) => {
-                let read = move || match result.encoding {
-                    ContentEncoding::Utf8 => State::decode(result.data.as_bytes(), most),
-                    _ => State::read(&result.data, most),
-                };
+                let read = move || State::read(gallery::content(&result).as_deref(), most);
                 self.make_image(name, read, cx);
             }
             Err(why) => {
@@ -215,7 +237,12 @@ impl RowView {
             let image = &images[number];
             let source = image.source.clone();
             let state = Album::get(cx, owner, &Name { source, most });
+            let spot = Spot::Image(number);
             let frame = at(place, window).id(("image", number));
+            let ring = self.is_at(spot).then(|| {
+                let ring = div().absolute().inset_0().rounded(palette.radius);
+                ring.border_2().border_color(palette.ring)
+            });
             match state {
                 Some(State::There(picture)) => self.picture(frame, &picture, kind, place, window),
                 Some(State::Failed(failure)) => self.no_picture(frame, &failure, image, place),
@@ -224,20 +251,30 @@ impl RowView {
                     centered(frame).bg(palette.chip).child(icon)
                 }
             }
+            .children(ring)
             .debug_selector(|| format!("image {number}"))
             .role(accesskit::Role::Image)
             .aria_label(image.name.clone())
             .rounded(palette.radius)
+            .cursor_pointer()
+            // Otherwise, a selection would start here.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(self.act(spot))
         });
         let shown: Vec<Stateful<Div>> = shown.collect();
         let hidden = places.hidden.map(|(count, place)| {
             centered(at(place, window))
                 .id("more")
                 .debug_selector(|| format!("{count} more"))
-                .role(accesskit::Role::Label)
+                .role(accesskit::Role::Button)
                 .aria_label(words::count(count, "more image", "more images"))
                 .rounded(palette.radius)
                 .bg(palette.surface)
+                .hover(|style| style.bg(palette.hover))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // The one right before those that are visible.
+                .on_click(self.act(Spot::Image(count - 1)))
                 .child(sized(&palette.look(Class::Small)).child(format!("+{count}")))
         });
         let row = div().relative().flex_none().w_full().h(px(places.height));

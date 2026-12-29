@@ -157,6 +157,8 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
                 "LoadOlder",
                 "Toggle",
                 "Toggle",
+                "image 0",
+                "1 more",
                 "end",
             ];
             let name = name[random.below(name.len())];
@@ -301,7 +303,7 @@ fn follow(
             answers += 1;
         }
         let fails = random.below(4) == 0;
-        if fails && !matches!(want, Want::Open(_) | Want::SignIn) {
+        if fails && !matches!(want, Want::Open(_) | Want::Look(_) | Want::SignIn) {
             user.update(|transcript, cx| transcript.failed(&want, "Lost".into(), cx));
             continue;
         }
@@ -337,6 +339,7 @@ fn follow(
                 let tree = (random.below(4) > 0).then(|| any_view(random).to_string());
                 user.update(|transcript, cx| transcript.drawn(&order, tree, cx));
             }
+            Want::Look(look) => assert!(look.at < look.images.len(), "{look:?}"),
             Want::Open(_) | Want::SignIn => {}
         }
     }

@@ -8,7 +8,6 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use base64::{Engine, prelude::BASE64_STANDARD};
 use gpui_kit::{App, EntityId, Global, RenderImage, SharedString};
 
 use crate::{
@@ -94,6 +93,18 @@ impl Album {
             .known
             .get(name)?;
         Some(known.state.clone())
+    }
+
+    /// An image that's there in any size, until a larger one has been loaded. `owner` is a view of the
+    /// same host.
+    pub fn any_size(cx: &App, owner: EntityId, source: &Source) -> Option<Arc<Picture>> {
+        let known = &cx.try_global::<Self>()?.owners.get(&owner)?.known;
+        let same = known.iter().filter(|(name, _)| name.source == *source);
+        let pictures = same.filter_map(|(_, known)| match &known.state {
+            State::There(picture) => Some(picture),
+            _ => None,
+        });
+        pictures.max_by_key(|it| it.image.size(0).width.0).cloned()
     }
 
     /// This is what a view needs now, and nothing else. Returns those of them that have to be loaded.
@@ -186,17 +197,10 @@ impl State {
         Self::Failed(Failure { why, can_change })
     }
 
-    /// Decodes the content of an image, which is in Base64. This takes a while.
-    pub fn read(base64: &str, most: (u32, u32)) -> Self {
-        match BASE64_STANDARD.decode(base64.trim()) {
-            Ok(content) => Self::decode(&content, most),
-            Err(_) => Self::failed("This picture is damaged.", false),
-        }
-    }
-
-    /// The same without Base64.
-    pub fn decode(content: &[u8], most: (u32, u32)) -> Self {
-        match Picture::new(content, most) {
+    /// Decodes the content of an image, which is `None` if even that can't be read. This takes a while.
+    pub fn read(content: Option<&[u8]>, most: (u32, u32)) -> Self {
+        let content = content.ok_or(pixels::DAMAGED);
+        match content.and_then(|content| Picture::new(content, most)) {
             Ok(picture) => Self::There(Arc::new(picture)),
             Err(why) => Self::failed(why, false),
         }
@@ -220,10 +224,16 @@ impl Picture {
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine, prelude::BASE64_STANDARD};
     use image::ImageFormat;
 
     use super::*;
     use crate::{contents::Read, pixels::samples};
+
+    fn read(base64: &str, most: (u32, u32)) -> State {
+        let content = BASE64_STANDARD.decode(base64).ok();
+        State::read(content.as_deref(), most)
+    }
 
     fn name(number: usize) -> Name {
         Name {
@@ -234,7 +244,7 @@ mod tests {
 
     fn picture() -> State {
         let png = samples::encoded(1_000, 1_000, ImageFormat::Png);
-        State::read(&png, (1_000, 1_000))
+        read(&png, (1_000, 1_000))
     }
 
     #[test]
@@ -299,7 +309,7 @@ mod tests {
     #[test]
     fn an_image_has_no_more_pixels_than_somebody_can_see() {
         let png = samples::encoded(400, 200, ImageFormat::Png);
-        let State::There(picture) = State::read(&png, (100, 100)) else {
+        let State::There(picture) = read(&png, (100, 100)) else {
             panic!();
         };
         let pixels = picture.image.size(0);
@@ -312,7 +322,7 @@ mod tests {
             // Only its first part has arrived.
             (&png[..png.len() / 8 * 4], "damaged"),
         ] {
-            let State::Failed(failure) = State::read(data, (100, 100)) else {
+            let State::Failed(failure) = read(data, (100, 100)) else {
                 panic!("{expected}");
             };
             assert!(failure.why.contains(expected), "{failure:?}");
