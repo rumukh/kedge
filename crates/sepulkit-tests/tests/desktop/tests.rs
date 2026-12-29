@@ -1648,7 +1648,7 @@ async fn start_with_windows(app: &mut Driver) {
     app.click(off);
     app.until_chosen(off).await;
     // There's nothing any more that Windows could start.
-    std::fs::remove_file(data().join(r"bin\sepulkit-desktop.exe")).unwrap();
+    std::fs::remove_file(data().join(r"bin\sepulkit-supervisor.exe")).unwrap();
     app.click(on);
     app.until_chosen(off).await;
     app.picture("problem");

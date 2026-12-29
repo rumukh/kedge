@@ -219,8 +219,8 @@ mod tests {
     #[test]
     fn a_command_leads_to_a_program() {
         let folder = Path::new(r"C:\Users\Ada B\Sepulkit");
-        let program = r"C:\Users\Ada B\Sepulkit\bin\sepulkit-desktop.exe";
-        let command = format!("\"{program}\" --background");
+        let program = r"C:\Users\Ada B\Sepulkit\bin\sepulkit-supervisor.exe";
+        let command = format!("\"{program}\"");
         assert_eq!(program_in(&command), Path::new(program));
         assert!(leads_into(&command, folder));
         assert!(leads_into(&command.to_uppercase(), folder));
