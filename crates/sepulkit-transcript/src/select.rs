@@ -7,7 +7,10 @@
 //! A part of a single text is copied as that text, and a part of some code as code. Everything
 //! larger becomes Markdown, and as far as possible it's exactly what was written.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -301,8 +304,52 @@ fn word(text: &str, at: usize, is_code: bool) -> Range<usize> {
 
 type Part<'a> = (&'a Row, Range<usize>);
 
+/// All of a piece of code, of what a command has printed or of a diff, by its first row.
+pub fn whole_box(document: &Document, first: usize) -> String {
+    if let Some((_, code)) = document.written(first) {
+        return whole_code(&code);
+    }
+    let last = document.end_of_box(first);
+    whole(document, first..=last)
+}
+
+/// The last thing that the agent has said in a turn, without what it has done before that. `end` is a
+/// row below it.
+pub fn whole_answer(document: &Document, end: usize) -> String {
+    let rows = document.rows();
+    let is_said = |index: &usize| match &*rows[*index].content {
+        Content::Block { is_thought, .. } => !is_thought,
+        // An extension can draw code that's in there. What tools have drawn is something else.
+        Content::Drawn(drawn) => drawn.shows_code.is_some(),
+        Content::View(_) => document.written(*index).is_some(),
+        _ => false,
+    };
+    let is_other_turn = |index: &usize| {
+        let content = &*rows[*index].content;
+        matches!(content, Content::Prompt(_) | Content::Footer(_))
+    };
+    let of_turn = (0..end).rev().take_while(|index| !is_other_turn(index));
+    let mut said = of_turn
+        .skip_while(|index| !is_said(index))
+        .take_while(is_said);
+    let Some(last) = said.next() else {
+        return String::new();
+    };
+    let first = said.last().unwrap_or(last);
+    whole(document, first..=last)
+}
+
+fn whole(document: &Document, rows: RangeInclusive<usize>) -> String {
+    let (first, last) = rows.into_inner();
+    let selected = Selected {
+        start: (first, 0),
+        end: (last, length(&document.rows()[last].content)),
+    };
+    selected.copy(document)
+}
+
 /// All of some code, by its rows.
-pub fn whole_code(rows: &[Row]) -> String {
+fn whole_code(rows: &[Row]) -> String {
     let parts = rows.iter().map(|row| (row, 0..length(&row.content)));
     join_code(&parts.collect::<Vec<Part>>())
 }

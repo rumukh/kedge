@@ -165,6 +165,10 @@ fn orders() -> Vec<Order> {
             session: session.clone(),
             row: 4,
         },
+        Order::Copy {
+            session: session.clone(),
+            row: 4,
+        },
         Order::Watch {
             session: session.clone(),
             question: 9,
@@ -390,6 +394,7 @@ fn kind_of_order(order: &Order) -> usize {
         },
         Order::Confirm { .. } => 51,
         Order::MoveDraft { .. } => 52,
+        Order::Copy { .. } => 53,
     }
 }
 
@@ -723,6 +728,9 @@ fn shows() -> Vec<Show> {
         },
         Show::Awake { is_needed: true },
         Show::Checked,
+        Show::Copied {
+            text: "cargo test".into(),
+        },
         Show::Problem {
             text: "That didn't work.".into(),
         },
@@ -765,6 +773,7 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Suggested { .. } => 22,
         Show::Said { .. } => 23,
         Show::Asks { .. } => 24,
+        Show::Copied { .. } => 25,
     }
 }
 
@@ -1337,8 +1346,8 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 52));
-    assert!(has_all(shows.iter().map(kind_of_show), 24));
+    assert!(has_all(orders.iter().map(kind_of_order), 53));
+    assert!(has_all(shows.iter().map(kind_of_show), 25));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.
     let nodes = nodes().iter().map(kind_of_node).collect::<Vec<_>>();

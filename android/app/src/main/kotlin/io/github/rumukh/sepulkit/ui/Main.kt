@@ -1,5 +1,6 @@
 package io.github.rumukh.sepulkit.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -24,6 +25,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
@@ -38,6 +41,7 @@ import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.Shared
 import io.github.rumukh.sepulkit.Updates
 import io.github.rumukh.sepulkit.Wishes
+import io.github.rumukh.sepulkit.Word
 import io.github.rumukh.sepulkit.json
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -195,11 +199,28 @@ fun Main(
         Words(phone, Modifier.align(Alignment.BottomCenter))
     }
     CommandDialogs(phone)
+    Copying(phone)
 }
 
 /** Android can end the app while the user chooses. */
 private val Carried =
     Saver<Shared?, String>({ it?.let { json.encodeToString(it) } }, { json.decodeFromString(it) })
+
+/** In characters. Android can't pass on much more at once. */
+private const val LONGEST_COPY = 300_000
+
+/** Brings what the user has copied to where other apps find it. */
+@Composable
+private fun Copying(phone: Phone) {
+    val clipboard = LocalClipboard.current
+    val text = phone.copied
+    LaunchedEffect(text) {
+        if (text == null) return@LaunchedEffect
+        if (text.length > LONGEST_COPY) phone.say(Word("This is too long to copy."))
+        else clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(null, text)))
+        phone.copied = null
+    }
+}
 
 /** Says what the user should hear, one thing after the other. */
 @Composable

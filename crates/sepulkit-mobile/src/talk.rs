@@ -19,6 +19,7 @@ use sepulkit_transcript::{
     gallery::Source,
     guard::{self, Guard, Visible},
     parts::{Picture, Sheet},
+    select,
     want::Want,
 };
 
@@ -568,6 +569,16 @@ impl Talk {
         }
         let changes = self.document.try_again(key);
         self.apply(&changes);
+    }
+
+    /// What somebody wants to have from this row, see [`message::Order::Copy`]. `None` if that's nothing.
+    pub fn copy(&self, row: u32) -> Option<String> {
+        let index = self.document.find(self.names.key(row)?)?;
+        let text = match &*self.document.rows()[index].content {
+            Content::Footer(_) => select::whole_answer(&self.document, index),
+            _ => select::whole_box(&self.document, index),
+        };
+        Some(text).filter(|text| !text.is_empty())
     }
 
     /// Takes what the host has answered.

@@ -60,6 +60,8 @@ struct Screen {
     commands: Vec<message::Command>,
     /// What commands have answered.
     said: Vec<String>,
+    /// What's in the clipboard.
+    copied: Option<String>,
     /// What one of them wants to know first, and its number.
     asked: Option<(u64, String)>,
     /// The one that's open.
@@ -150,6 +152,7 @@ impl Screen {
             Show::NoticeOver { session } => self.notices.retain(|it| it.session != session),
             Show::Awake { is_needed } => self.is_awake = is_needed,
             Show::Checked => self.checks += 1,
+            Show::Copied { text } => self.copied = Some(text),
             Show::Problem { text } => self.problems.push(text),
             Show::NotSaved { problem } => self.not_saved = problem,
             Show::Extensions {
@@ -675,6 +678,41 @@ async fn a_phone_can_do_what_matters_most() {
     app.wait_for_words(&talk, "It's done.");
     let written = fs::read_to_string(server.project().join("a.txt"));
     assert_eq!(written.unwrap(), "from the phone");
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// A phone can only select what's on its screen, and an answer can be longer than that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_and_its_code_can_be_copied() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let answer = "Run **this**:\n\n```sh\ncargo test\n```\n\nThat's all.";
+    let steps = [
+        call("run", json!({ "id": "a", "lines": 3, "ms": 5 })),
+        say(answer),
+    ];
+    app.send(&talk, &prompt("Work", &steps), When::Now);
+    let find = |screen: &Screen, is_it: fn(&Content) -> bool| {
+        let rows = &screen.talks.get(&talk.session)?.rows;
+        Some(rows.iter().find(|row| is_it(&row.content))?.id)
+    };
+    let end = app.until("the end", |screen| {
+        find(screen, |content| matches!(content, Content::Footer { .. }))
+    });
+    let is_code = |content: &Content| matches!(content, Content::Code { .. });
+    let code = find(&app.screen, is_code).unwrap();
+    for (row, expected) in [(code, "cargo test"), (end, answer)] {
+        app.order(Order::Copy {
+            session: app.key(&talk),
+            row,
+        });
+        app.until(expected, |screen| {
+            (screen.copied.as_deref() == Some(expected)).then_some(())
+        });
+    }
     assert_eq!(app.screen.problems, [""; 0]);
 }
 

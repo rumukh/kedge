@@ -68,6 +68,30 @@ fn a_part_of_one_text_is_only_text() {
 }
 
 #[test]
+fn a_whole_answer_is_what_was_said_last() {
+    let mut chat = Chat::default();
+    chat.prompt("Prompt");
+    chat.say("Let me look.");
+    chat.command("ls", "a.txt", 0, 20);
+    chat.say("There's **one** file:\n\n```sh\ncat a.txt\n```\n\n- That's all.");
+    chat.end(1_000);
+    let document = Document::new(&chat.state);
+    let end = document.rows().len() - 1;
+    assert!(matches!(*document.rows()[end].content, Content::Footer(_)));
+    let expected = "There's **one** file:\n\n```sh\ncat a.txt\n```\n\n- That's all.";
+    assert_eq!(whole_answer(&document, end), expected);
+    let is_code = |row: &Row| matches!(&*row.content, Content::Block { block, .. } if matches!(block.kind, Kind::Code(_)));
+    let code = document.rows().iter().position(is_code).unwrap();
+    assert_eq!(whole_box(&document, code), "cat a.txt");
+
+    let mut chat = Chat::default();
+    chat.prompt("Prompt");
+    chat.end(1_000);
+    let document = Document::new(&chat.state);
+    assert_eq!(whole_answer(&document, document.rows().len() - 1), "");
+}
+
+#[test]
 fn a_part_of_a_sentence_keeps_its_markdown() {
     for (text, from, to, expected) in [
         // In code, spaces count.

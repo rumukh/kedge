@@ -490,6 +490,15 @@ impl Core {
                     talk.try_again(row);
                 }
             }
+            Order::Copy { session, row } => {
+                let text = self.talk(&session).and_then(|talk| talk.copy(row));
+                self.tell(match text {
+                    Some(text) => Show::Copied { text },
+                    None => Show::Problem {
+                        text: "There's nothing to copy.".into(),
+                    },
+                });
+            }
             Order::Watch {
                 session,
                 question,

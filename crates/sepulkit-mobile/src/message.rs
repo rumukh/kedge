@@ -97,6 +97,9 @@ pub enum Order {
     Toggle { session: SessionKey, row: u32 },
     /// Loads once more what a row is about.
     TryAgain { session: SessionKey, row: u32 },
+    /// The user wants to have all of the code that starts with this row. If the row is the last one of a
+    /// turn, it's what the agent has said there. [`Show::Copied`] follows.
+    Copy { session: SessionKey, row: u32 },
     /// What can be seen of a question at the moment.
     Watch {
         session: SessionKey,
@@ -342,6 +345,8 @@ pub enum Show {
     },
     /// Everything about a panel that's open.
     Panel { panel: PanelKey, state: Box<Panel> },
+    /// This is for the clipboard.
+    Copied { text: String },
     /// An agent has something for the user to look at.
     Suggested { panel: PanelKey, title: String },
     /// Something didn't work. It's a sentence for the user.

@@ -23,12 +23,15 @@ needs for that is in [Sepulkit on a server](server.md).
   question. "Allow" only works once you've seen all of it.
 - **Hold a session** to rename it, to mark it as new, to put it away or to delete it. A search also finds
   what's in the archive.
-- **Without a connection,** you can still write, add pictures and start sessions. That goes out as soon
-  as a computer is there again, and only once.
+- **Without a connection,** you can still read the last ten conversations that you've opened, write, add
+  pictures and start sessions. What you've sent goes out as soon as a computer is there again, and only
+  once.
 - **After a restart of a PC,** the phone only reaches it once Sepulkit is open there. With "Start with
   Windows" in its settings, signing in is enough.
 - **Share a link, a text or a screenshot** from another app with Sepulkit, and choose the session it's
   for. It's in what you're writing there then, and nothing is sent before you do that.
+- **Copy** code with the button above it, and all of an answer with the one below it. By selecting, you only
+  get what's on the screen.
 - **If somebody deletes a session** while you write in it, your text is still there. It's in the list as not
   sent, and can go to another session.
 - **Panels of extensions** are behind the puzzle piece of a conversation, and so are their commands, such
@@ -43,7 +46,8 @@ needs for that is in [Sepulkit on a server](server.md).
   unlocked in the last five minutes. That's in the settings, too.
 - **A later version:** the settings can look for one, and only do that when you want it. If a computer
   has a later version than the app, the list says so.
-- **A lost phone** is locked out with `sepulkit devices revoke NAME` on the computer. If it wasn't
+- **A lost phone** is locked out with `sepulkit devices revoke NAME` on the computer. As soon as the phone
+  notices that, it forgets the conversations of that computer. If it wasn't
   locked, read [A lost device](server.md#a-lost-device).
 
 The rest of this page is for whoever works on the app.

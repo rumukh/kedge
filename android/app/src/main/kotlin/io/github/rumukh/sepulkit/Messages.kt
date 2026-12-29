@@ -103,6 +103,14 @@ sealed interface Order {
     @SerialName("tryAgain")
     data class TryAgain(val session: SessionKey, val row: Int) : Order
 
+    /**
+     * The user wants to have all of the code that starts with this row. If the row is the last one of a
+     * turn, it's what the agent has said there.
+     */
+    @Serializable
+    @SerialName("copy")
+    data class Copy(val session: SessionKey, val row: Int) : Order
+
     @Serializable
     @SerialName("watch")
     data class Watch(
@@ -357,6 +365,9 @@ sealed interface Show {
     @Serializable @SerialName("awake") data class Awake(val isNeeded: Boolean) : Show
 
     @Serializable @SerialName("checked") data object Checked : Show
+
+    /** This is for the clipboard. */
+    @Serializable @SerialName("copied") data class Copied(val text: String) : Show
 
     @Serializable @SerialName("problem") data class Problem(val text: String) : Show
 

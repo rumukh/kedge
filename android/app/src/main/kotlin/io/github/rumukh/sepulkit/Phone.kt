@@ -54,6 +54,9 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** What extensions have for the sessions of each device, by the ID of the device. */
     val extensions = mutableStateMapOf<String, Show.Extensions>()
 
+    /** The user wants to paste this somewhere else. */
+    var copied: String? by mutableStateOf(null)
+
     /** What an extension has said that's too long for a [Word]. */
     var said: Show.Said? by mutableStateOf(null)
 
@@ -154,6 +157,7 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             // Whoever comes there later sees it in the conversation.
             is Show.Suggested ->
                 if (conversations[show.panel.session]?.isOpen == true) suggested = show
+            is Show.Copied -> copied = show.text
             is Show.Problem -> say(Word(show.text))
             is Show.NotSaved -> notSaved = show.problem
             // These are for the background, see there.
@@ -327,6 +331,8 @@ class Conversation(
     }
 
     fun tryAgain(row: Int) = send(Order.TryAgain(key, row))
+
+    fun copy(row: Int) = send(Order.Copy(key, row))
 
     fun resume(turn: String) = send(Order.Resume(key, turn))
 

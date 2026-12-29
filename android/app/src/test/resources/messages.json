@@ -163,6 +163,14 @@
       "row": 4
     },
     {
+      "do": "copy",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "row": 4
+    },
+    {
       "do": "watch",
       "session": {
         "host": "3k9q-example",
@@ -2843,6 +2851,10 @@
     },
     {
       "show": "checked"
+    },
+    {
+      "show": "copied",
+      "text": "cargo test"
     },
     {
       "show": "problem",
