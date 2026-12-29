@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::{
     args::PanelAction,
-    choices, editor, extensions, images,
+    calls, choices, editor, extensions, images,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
@@ -57,7 +57,7 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /start N        start one of them now
   /remove N       take one of them back
   /model [NAME]   show the models, or choose one: name, name:high or name:high:long
-  /output         show everything that the last call has printed
+  /output [ID]    show everything that the last call has returned, or another one
   /image [ID]     save an image as a file in the current folder, or the last one
   /more           show older turns
   /sessions       list the latest sessions
@@ -649,8 +649,8 @@ impl Chatting {
             }
             "output" => {
                 let name = Some(rest).filter(|name| !name.is_empty());
-                let output = work::output(link, talk, name).await?;
-                self.console.say(&output);
+                let output = calls::output(link, talk, name).await?;
+                self.console.say(&output.text);
                 // The output may look like a question of its own.
                 self.progress.ask_again();
                 self.asked = None;
