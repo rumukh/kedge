@@ -1628,35 +1628,39 @@ async fn start_with_windows(app: &mut Driver) {
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
     let _runtime = install(app);
-    let switch = "start-with-windows";
+    let [off, on] = [0_usize, 1].map(|button| ("start-with-windows", button));
     app.press("ctrl-,");
-    app.until_switch(switch, false).await;
+    app.until_chosen(off).await;
     app.picture("off");
-    app.click(switch);
-    app.until_switch(switch, true).await;
+    app.click(on);
+    app.until_chosen(on).await;
     app.picture("on");
     app.leave().await;
     tell_the_rig("on");
     until_told(app, "switched-off").await;
     app.come_back().await;
-    app.until_switch(switch, false).await;
+    app.until_chosen(off).await;
     app.picture("off-in-windows");
-    app.click(switch);
-    app.until_switch(switch, true).await;
+    app.click(on);
+    app.until_chosen(on).await;
     tell_the_rig("on-again");
     until_told(app, "seen").await;
-    app.click(switch);
-    app.until_switch(switch, false).await;
+    app.click(off);
+    app.until_chosen(off).await;
+    // There's nothing any more that Windows could start.
+    std::fs::remove_file(data().join(r"bin\sepulkit-desktop.exe")).unwrap();
+    app.click(on);
+    app.until_chosen(off).await;
+    app.picture("problem");
     app.leave().await;
     tell_the_rig("off");
     until_told(app, "forbidden").await;
     app.come_back().await;
     app.wait(Duration::from_millis(400)).await;
-    app.click(switch);
-    app.until_switch(switch, false).await;
+    app.click(on);
+    app.until_chosen(off).await;
     app.picture("forbidden");
 }
-
 /// The host changes. Another test looks at what the window does then.
 #[cfg(windows)]
 async fn update_from_settings(app: &mut Driver) {

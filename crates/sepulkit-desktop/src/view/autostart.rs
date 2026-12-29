@@ -7,7 +7,10 @@
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, ParentElement as _, SharedString, Styled as _,
     Subscription, Task, Window,
-    component::{ActiveTheme as _, Disableable as _, Sizable as _, switch::Switch},
+    component::{
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+        button::{Button, ButtonGroup},
+    },
     div,
 };
 use sepulkit_supervisor::autostart::{self, Autostart, FORBIDDEN};
@@ -15,12 +18,14 @@ use sepulkit_supervisor::autostart::{self, Autostart, FORBIDDEN};
 use super::{look::Look as _, next::Here};
 
 const NAME: &str = "Start with Windows";
+const ID: &str = "start-with-windows";
 
 pub struct StartWithWindows {
     /// `None` until it's known, and if there's no such switch here.
     state: Option<Autostart>,
     /// What the user has just chosen. Windows needs a moment for it.
     wanted: Option<bool>,
+    /// Why the last change didn't work.
     problem: Option<SharedString>,
     /// It wasn't always on since the user came to this page.
     was_off: bool,
@@ -81,11 +86,12 @@ impl StartWithWindows {
             let (done, state) = asked.await;
             let _ = this.update(cx, |this, cx| {
                 this.was_off |= state != Some(Autostart::On);
+                // If something else has changed it, the last problem is over.
+                if done.is_err() || this.state != state {
+                    this.problem = done.err().map(Into::into);
+                }
                 this.state = state;
                 this.wanted = None;
-                if let Err(problem) = done {
-                    this.problem = Some(problem.into());
-                }
                 cx.notify();
             });
         })
@@ -96,15 +102,14 @@ impl StartWithWindows {
         self.wanted.unwrap_or(is_on)
     }
 
-    /// Why the last change didn't work.
-    pub fn problem(&self) -> Option<SharedString> {
-        self.problem.clone()
-    }
-
     /// For the settings: what it's called, what there's to say about it, and the switch. `None` if
     /// there's none here.
-    pub fn setting(this: &Entity<Self>, cx: &App) -> Option<(&'static str, &'static str, Switch)> {
-        let about = match this.read(cx).state? {
+    pub fn setting(
+        this: &Entity<Self>,
+        cx: &App,
+    ) -> Option<(&'static str, SharedString, ButtonGroup)> {
+        let it = this.read(cx);
+        let about = match it.state? {
             Autostart::On | Autostart::Off => {
                 "Once you've signed in, Sepulkit works in the background without a window: agents go \
                  on, and your other devices reach this computer."
@@ -115,6 +120,7 @@ impl StartWithWindows {
             }
             Autostart::Forbidden => FORBIDDEN,
         };
+        let about = it.problem.clone().unwrap_or(about.into());
         Some((NAME, about, Self::switch(this, cx)))
     }
 
@@ -129,8 +135,12 @@ impl StartWithWindows {
             (false, Autostart::Forbidden) => format!("{off} {FORBIDDEN}"),
             (false, _) => off.to_owned(),
         };
-        let switch = (state != Autostart::Forbidden).then(|| Self::switch(this, cx).label(NAME));
-        let problem = it.problem().map(|problem| {
+        let switch = (state != Autostart::Forbidden).then(|| {
+            let switch = div().flex_none().flex().items_center();
+            let switch = switch.gap(cx.space(0.5)).text_size(cx.small());
+            switch.child(NAME).child(Self::switch(this, cx))
+        });
+        let problem = it.problem.clone().map(|problem| {
             div()
                 .text_size(cx.small())
                 .text_color(cx.theme().danger)
@@ -148,18 +158,22 @@ impl StartWithWindows {
             .items_center()
             .gap(cx.space(1.2))
             .child(words)
-            .children(switch.map(|switch| div().flex_none().child(switch)));
+            .children(switch);
         Some(div().w_full().child(line).children(problem))
     }
 
-    fn switch(this: &Entity<Self>, cx: &App) -> Switch {
+    fn switch(this: &Entity<Self>, cx: &App) -> ButtonGroup {
         let it = this.read(cx);
-        let this = this.clone();
-        Switch::new("start-with-windows")
-            .small()
-            .checked(it.is_on())
-            .disabled(it.state == Some(Autostart::Forbidden))
-            .accessibility_label(NAME)
-            .on_click(move |is_on, _, cx| this.update(cx, |this, cx| this.turn(*is_on, cx)))
+        let buttons = [(true, "On"), (false, "Off")].map(|(is_on, name)| {
+            let (this, is_so) = (this.clone(), is_on == it.is_on());
+            Button::new((ID, usize::from(is_on)))
+                .label(name)
+                .selected(is_so)
+                .toggled(is_so)
+                .on_click(move |_, _, cx| this.update(cx, |this, cx| this.turn(is_on, cx)))
+        });
+        let is_forbidden = it.state == Some(Autostart::Forbidden);
+        let group = ButtonGroup::new(ID).outline().small();
+        group.disabled(is_forbidden).children(buttons)
     }
 }

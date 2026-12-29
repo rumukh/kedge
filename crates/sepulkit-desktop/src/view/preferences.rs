@@ -500,7 +500,7 @@ impl Preferences {
 
     fn autostart(&self, cx: &App) -> Option<Div> {
         let (name, about, switch) = StartWithWindows::setting(&self.autostart, cx)?;
-        Some(row(name, Some(about.into()), switch, cx))
+        Some(row(name, Some(about), switch, cx))
     }
 
     fn host(&self, cx: &mut Context<Self>) -> Div {
@@ -551,9 +551,7 @@ impl Render for Preferences {
         let line = || div().w_full().h_px().bg(color);
         let update = &self.hosts.read(cx).here().update;
         let update = update.problem.clone().map(SharedString::from);
-        let problem = self.problem.clone().or(update);
-        let problem = problem.or(self.autostart.read(cx).problem());
-        let problem = problem.map(|problem| {
+        let problem = self.problem.clone().or(update).map(|problem| {
             div()
                 .py(cx.space(0.5))
                 .text_size(cx.small())

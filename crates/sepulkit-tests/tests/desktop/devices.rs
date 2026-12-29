@@ -898,10 +898,10 @@ async fn pair_by_hand(app: &mut Driver) {
     #[cfg(windows)]
     {
         // After a restart of the computer, the phone only gets in if Sepulkit runs.
-        let switch = "start-with-windows";
-        app.until_switch(switch, false).await;
-        app.click(switch);
-        app.until_switch(switch, true).await;
+        let [off, on] = [0_usize, 1].map(|button| ("start-with-windows", button));
+        app.until_chosen(off).await;
+        app.click(on);
+        app.until_chosen(on).await;
         app.picture("starts-with-windows");
     }
     until_told(app, "works").await;

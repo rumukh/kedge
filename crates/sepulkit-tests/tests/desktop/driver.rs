@@ -516,17 +516,17 @@ impl Driver {
         })
     }
 
-    /// Waits until this switch is on or off.
+    /// Waits until this one of several buttons is the chosen one.
     #[cfg(windows)]
-    pub async fn until_switch(&mut self, id: &'static str, is_on: bool) {
-        self.until_there(id).await;
-        let start = Instant::now();
-        while self.window(|window, _| window.find(id).checked()) != Some(is_on) {
-            assert!(start.elapsed() < self.patience, "{id} isn't {is_on}");
+    pub async fn until_chosen(&mut self, id: impl Into<ElementId>) {
+        let (id, start) = (id.into(), Instant::now());
+        self.until_there(id.clone()).await;
+        while self.window(|window, _| window.find(id.clone()).checked()) != Some(true) {
+            assert!(start.elapsed() < self.patience, "{id} isn't chosen");
             self.wait(Duration::from_millis(5)).await;
             self.window(Window::render_frame);
         }
-        // It moves for a moment.
+        // The page may still be opening.
         self.wait(Duration::from_millis(400)).await;
     }
 
