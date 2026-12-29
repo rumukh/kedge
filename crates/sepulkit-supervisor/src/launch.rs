@@ -14,11 +14,17 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
+    sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
 
-use sepulkit_link::{AGENT_MARK, SESSION_MARK, place::Place};
+use sepulkit_link::{
+    AGENT_MARK, SESSION_MARK,
+    client::{HostProgram, wake_host},
+    place::Place,
+};
+use tokio::runtime::Builder;
 
 use crate::{
     by_hand,
@@ -136,6 +142,33 @@ impl Launcher {
             }
         }
         programs
+    }
+
+    /// What the launcher of the supervisor does on Windows: like every client, it makes sure that there's
+    /// a host. It also works with versions that don't know this launcher yet. Or it only finds out
+    /// whether it could do that, see [`CHECK`]. Blocks.
+    pub fn wake(&self, is_check: bool) -> Result<(), String> {
+        let programs = self.programs();
+        let Some(first) = programs.first() else {
+            let folder = self.folder.display();
+            return Err(format!("There's no version of Sepulkit in {folder}."));
+        };
+        if is_check {
+            return check(first).map_err(|error| format!("{}: {error}.", first.display()));
+        }
+        let place = self.place().map_err(|error| error.to_string())?;
+        let find = move |failures: usize| programs[failures % programs.len()].clone();
+        let host = HostProgram::Supervisor(Arc::new(find));
+        let runtime = Builder::new_current_thread().enable_all().build();
+        let runtime = runtime.map_err(|error| error.to_string())?;
+        let done = runtime.block_on(wake_host(&place, &host));
+        let words = match &done {
+            Ok(()) => "Sepulkit works in the background.",
+            Err(problem) => problem,
+        };
+        let log = place.logs().join("started-with-windows.log");
+        let _ = fs::write(log, format!("{} {words}\n", by_hand::time(state::now())));
+        done
     }
 }
 

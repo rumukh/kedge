@@ -66,7 +66,7 @@ fn a_command_makes_sepulkit_start_with_windows() {
 fn a_lost_entry_is_repaired_at_the_next_start() {
     let (rig, command) = with_a_launcher();
     rig.lists
-        .start(r#""C:\nowhere\bin\sepulkit-desktop.exe" --background"#);
+        .start(r#""C:\nowhere\bin\sepulkit-supervisor.exe""#);
     fine(&rig, &["list"]);
     wait_until("the right entry", || {
         rig.lists.command().as_ref() == Some(&command)

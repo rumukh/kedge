@@ -301,6 +301,41 @@ fn what_the_user_has_said_keeps_its_meaning() {
     }
 }
 
+/// Whoever writes "No." while a call waits for their approval means that call, whatever the agent has
+/// said before it.
+#[test]
+fn what_takes_the_place_of_an_answer_keeps_its_question() {
+    let mut rig = Rig::long_talk();
+    rig.send(say(1, "Tidy up.", Delivery::Queue)).unwrap();
+    let parts = vec![
+        text("Should it be quick?"),
+        call("read", "{}"),
+        call("shell", "{\"rm\":\"charts\"}"),
+        call("shell", "{\"rm\":\"logs\"}"),
+    ];
+    rig.says(parts, StopReason::ToolCalls);
+    let read = rig.check(true, None);
+    rig.check(false, Some("It deletes files."));
+    rig.send(say(2, "No.", Delivery::Steer)).unwrap();
+    rig.ran(read, outcome("two charts", false));
+    rig.says(vec![text("All right.")], StopReason::EndTurn);
+    let expected = [
+        "User: Tidy up.",
+        "Sepulkit: Before the user's next prompt, you had asked:\nMay I call `shell` with \
+         {\"rm\":\"charts\"}?",
+        "User: No.",
+        "User: Now chart number 3.",
+    ];
+    for night in 0..2 {
+        let first = 201 * night + 3;
+        for number in first..first + 200 {
+            rig.work(number, &prompt(number), Long::Replies);
+        }
+        let morning = rig.next_morning(first + 200, "Which charts are there?");
+        assert_eq!(morning.sent[..expected.len()], expected);
+    }
+}
+
 /// A model that takes little takes over, and not even one line for each step fits. Whoever writes the
 /// summary still has to know what the user meant.
 #[test]

@@ -794,6 +794,10 @@ impl<D: Disk> World<D> {
     // The clients.
 
     fn answer_question(&mut self, call: ExecutionId) {
+        if self.rng.percent(15) {
+            // Somebody writes something new instead.
+            return self.wish(3_000, WishKind::Prompt(Delivery::Steer));
+        }
         let decision = match self.rng.below(10) {
             0..3 => Decision::Deny {
                 message: self.rng.percent(50).then(|| "Don't.".into()),

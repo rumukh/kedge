@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -94,7 +93,7 @@ private val HostWay.Decide.stops
 /** Somebody may want to type it on another device. */
 @Composable
 private fun Code(code: String) {
-    SelectionContainer(Modifier.padding(start = 34.dp, top = 10.dp)) {
+    Selectable(Modifier.padding(start = 34.dp, top = 10.dp)) {
         val style = look.mono.copy(fontSize = 22.sp, lineHeight = 28.sp)
         val shape = RoundedCornerShape(8.dp)
         Text(code, Modifier.border(1.dp, look.border, shape).padding(horizontal = 12.dp, vertical = 6.dp), style = style)

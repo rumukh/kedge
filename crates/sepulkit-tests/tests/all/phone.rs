@@ -721,6 +721,62 @@ async fn following_a_conversation_is_the_same_as_opening_it() {
     assert_eq!(followed.len(), opened.len());
 }
 
+/// After a long break, a host sends only the newest turns. Whoever was reading an older one is still
+/// there, and doesn't see anything move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_break_leaves_everybody_where_they_were() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    for number in 1..=25 {
+        let answer = say(&format!("Answer {number}."));
+        there.ask(&talk, &prompt("Go on", &[answer])).await;
+    }
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.wait_for_words(&talk, "Answer 25.");
+    let session = app.key(&talk);
+    let find = |screen: &Screen, wanted: &str| {
+        let rows = &screen.talks[&talk.session].rows;
+        let row = rows.iter().find(|row| words(&row.content) == wanted)?;
+        Some(row.id)
+    };
+    let look_at = |app: &App, row: u32| {
+        app.order(Order::See {
+            session: session.clone(),
+            first: row,
+            last: row,
+            share: 0.0,
+            is_end: false,
+            is_moved: true,
+        });
+    };
+    let mut first = 16;
+    while find(&app.screen, "Answer 3.").is_none() {
+        let row = app.until("older turns", |screen| {
+            find(screen, &format!("Answer {first}."))
+        });
+        look_at(&app, row);
+        first -= 1;
+    }
+    let reads = find(&app.screen, "Answer 3.").unwrap();
+    look_at(&app, reads);
+    app.wait_until_state(|text| text.contains("\"places\""));
+
+    server.kill_host();
+    server.start_host();
+    let mut there = server.client().await;
+    there.open(&talk, Some(1)).await;
+    there
+        .ask(&talk, &prompt("Go on", &[say("Answer 26.")]))
+        .await;
+    app.until("what's new", |screen| {
+        assert_eq!(find(screen, "Answer 3."), Some(reads), "it's still there");
+        find(screen, "Answer 26.")
+    });
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
 /// A finger can be faster than the eye.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_allowed_that_nobody_has_read() {

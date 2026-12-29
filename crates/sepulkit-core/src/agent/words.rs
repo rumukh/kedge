@@ -1,9 +1,9 @@
 //! Everything Sepulkit itself says to a model.
 //!
 //! What was already sent is saved word for word and stays as it was. So changing a text is safe, except
-//! for those that [`said`](super::said) looks for: [`NOT_ALLOWED`], [`STOPPED`], [`ASKED`],
-//! [`PROMPTS_MISSING`] and [`AUTOMATION`]. It wouldn't recognise the old ones any more, and then the
-//! next fresh stretch wouldn't have what they say.
+//! for those that [`said`](super::said) looks for: [`NOT_ALLOWED`], [`NOT_ANSWERED`], [`STOPPED`],
+//! [`ASKED`], [`PROMPTS_MISSING`] and [`AUTOMATION`]. It wouldn't recognise the old ones any more, and
+//! then the next fresh stretch wouldn't have what they say.
 
 use std::path::Path;
 
@@ -31,6 +31,14 @@ pub(super) fn lost(read_only: bool) -> String {
 pub(super) const NO_OUTPUT: &str = "(No output.)";
 
 pub(super) const NOT_STARTED: &str = "Not run: the user stopped you first.";
+
+/// The prompt follows. It may come from another agent.
+pub(super) const OVERTAKEN: &str = "Not run: a new prompt came before this had begun. If it's still \
+     right after that, make the call again.";
+
+/// The same for a call that was waiting for the user's permission.
+pub(super) const NOT_ANSWERED: &str = "Not run: a new prompt came before anybody had allowed this. \
+     If it's still right after that, make the call again.";
 
 pub(super) const CANCELLED_BY_USER: &str =
     "The user stopped this before it was finished. What's above may be incomplete.";
@@ -84,12 +92,19 @@ pub(super) fn denied(message: Option<&str>) -> String {
 /// an output. `None` if they haven't said anything.
 pub(super) fn said_against(call: Option<&ToolCall>, result: &str) -> Option<String> {
     let said = result.strip_prefix(NOT_ALLOWED)?;
-    let call = call.map_or("something".into(), |call| {
-        format!("`{}` with {}", call.name, shorten(&call.arguments, 200))
-    });
+    let call = call.map_or("something".into(), describe);
     Some(format!(
         "When you wanted to call {call}, I didn't allow it: {said}"
     ))
+}
+
+/// The question that a call was, for a user who has written something new instead of an answer.
+pub(super) fn may_i(call: &ToolCall) -> String {
+    format!("May I call {}?", describe(call))
+}
+
+fn describe(call: &ToolCall) -> String {
+    format!("`{}` with {}", call.name, shorten(&call.arguments, 200))
 }
 
 pub(super) fn broken_arguments(problem: &str) -> String {

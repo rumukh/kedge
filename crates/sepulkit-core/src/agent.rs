@@ -17,9 +17,14 @@
 //!
 //! # Turns
 //!
-//! Every prompt that gets to the model starts a turn, and the turn has the ID of the prompt. If
-//! the user steers a running agent, its turn ends as [`TurnEnd::Steered`] at the end of the
-//! step, and the next one takes over. So the conversation is a plain list of turns.
+//! Every prompt that gets to the model starts a turn, and the turn has the ID of the prompt. So the
+//! conversation is a plain list of turns.
+//!
+//! If somebody [steers](Delivery::Steer) a running agent, nothing begins any more from the moment on
+//! that the prompt is saved. It may say that the next call would be wrong. What's running comes to
+//! its end, and a reply that the model is writing does, too. Then the calls that haven't begun get a
+//! result that says so, the turn ends as [`TurnEnd::Steered`], and the next one takes over, all in one
+//! step. The agent decides then which of these calls are still right.
 //!
 //! A turn that completes is followed by the next waiting prompt. After any other end the waiting
 //! prompts stay where they are: the user may want to change them first. A prompt that arrives
