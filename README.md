@@ -15,7 +15,7 @@ A native, open-source agent harness that can extend itself while it runs.
 
 The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stanisław Lem's *The Star Diaries*. The encyclopedia there only says *see Sepulkaria*, which says *see Sepuling*, which says *see Sepulka*. An app that builds itself seemed to belong in that circle.
 
-## What it will be
+## What it is
 
 - **Native and fast.** One Rust codebase, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui). No Electron and no browser engine.
 - **Self-extending.** The agent can add tools, panels, commands and themes to the running app. Broken extensions roll back on their own.
@@ -23,7 +23,7 @@ The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stan
 - **Remote.** The desktop app and your phone can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
 - **Small.** Four agent tools: shell, read, edit and write.
 
-The first version uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
+So far, it uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
 
 The full design is in [docs/design.md](docs/design.md).
 
