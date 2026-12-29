@@ -714,13 +714,22 @@ async fn a_whole_task(app: &mut Driver) {
     app.picture("4-done");
 }
 
+/// Before the agent has started its command, a prompt for now would come first.
+async fn until_running(app: &mut Driver) {
+    app.until_chat("a running command", |chat| {
+        let turn = chat.active_turn.as_ref();
+        let runs = |call: &ToolCallState| matches!(call, ToolCallState::Running(_));
+        turn.is_some_and(|turn| calls(&turn.response_parts).any(runs))
+    })
+    .await;
+}
+
 async fn now_or_later(app: &mut Driver) {
     start(app).await;
     hold("first");
     let first = call("run", json!({ "id": "first" }));
     send(app, "Start", &[first, say("Never said")]).await;
-    app.until_chat("work", |chat| chat.active_turn.is_some())
-        .await;
+    until_running(app).await;
 
     app.write(&prompt("Later", &[say("Third")]));
     app.press("alt-enter");
@@ -747,8 +756,7 @@ async fn waiting(app: &mut Driver) {
     hold("first");
     let first = call("run", json!({ "id": "first" }));
     send(app, "Start", &[first, say("Done")]).await;
-    app.until_chat("work", |chat| chat.active_turn.is_some())
-        .await;
+    until_running(app).await;
     for title in ["One", "Two", "Three"] {
         app.write(title);
         app.press("alt-enter");

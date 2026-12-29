@@ -262,6 +262,7 @@ pub(super) fn is_prompt(message: &Message) -> bool {
 /// What the agent had asked before this prompt, and where, if the user's words mean little without it.
 /// `before` is the history up to there.
 fn question_before(prompt: &UserMessage, before: &[Arc<Message>]) -> Option<(usize, String)> {
+    let mut unanswered = None;
     for (at, before) in before.iter().enumerate().rev() {
         match &**before {
             Message::User(before) if before.author == Author::User => return None,
@@ -271,12 +272,21 @@ fn question_before(prompt: &UserMessage, before: &[Arc<Message>]) -> Option<(usi
                 }
             }
             Message::Assistant(reply) => {
-                if let Some(said) = said_last(reply) {
-                    let question = question_in(said).filter(|_| may_be_answer(prompt));
-                    return question.map(|question| (at, question));
+                // The results follow in the order of the calls.
+                let call = unanswered.and_then(|result| tool_calls(reply).nth(result - at - 1));
+                let question = match (call, said_last(reply)) {
+                    (Some(call), _) => Some(words::may_i(call)),
+                    (None, Some(said)) => question_in(said),
+                    (None, None) => continue,
+                };
+                let question = question.filter(|_| may_be_answer(prompt));
+                return question.map(|question| (at, question));
+            }
+            Message::ToolResult(result) => {
+                if result.parts == [Part::Text(words::NOT_ANSWERED.into())] {
+                    unanswered = Some(at);
                 }
             }
-            Message::ToolResult(_) => {}
         }
     }
     None

@@ -44,8 +44,7 @@ impl Pane {
             format!("What's next{on}?")
         } else if self.is_asking(cx) {
             format!(
-                "Alt+Y allows it{on}, Alt+N denies it. The agent gets what you write here after \
-                 that."
+                "Alt+Y allows it{on}, Alt+N denies it. Or write what the agent should do instead."
             )
         } else {
             "Enter tells the agent now, Alt+Enter after this turn".into()
@@ -178,9 +177,9 @@ impl Pane {
         if let Some(change) = change {
             return vec![stop, change];
         }
-        let label = match self.is_asking(cx) {
-            true => "Send after the answer",
-            false => "Send now",
+        let when = match self.is_asking(cx) {
+            true => "Instead of your answer. The agent won't do what it asks for  Enter",
+            false => "The agent gets it before it starts anything else  Enter",
         };
         vec![
             stop,
@@ -188,8 +187,7 @@ impl Pane {
                 "The agent gets it when it's done",
                 &commands::SendLater,
             )),
-            now.label(label)
-                .tooltip("The agent gets it at its next step  Enter"),
+            now.label("Send now").tooltip(when),
         ]
     }
 

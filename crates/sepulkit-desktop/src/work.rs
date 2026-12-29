@@ -62,7 +62,7 @@ const PAUSES: [Duration; 4] = [
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum When {
-    /// At its next step.
+    /// Before it starts anything else.
     #[default]
     Now,
     /// When it's done.
