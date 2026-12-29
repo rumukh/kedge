@@ -7,7 +7,8 @@ use gpui_kit::{AssetSource, Hsla, Pixels, SharedString, Styled as _, Svg, compon
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
-    Anchor,
+    /// Sepulkit itself.
+    Sepulka,
     Sidebar,
     New,
     Less,
@@ -47,9 +48,10 @@ pub enum Icon {
 impl Icon {
     fn lines(self) -> &'static str {
         match self {
-            Self::Anchor => {
-                "<circle cx='8' cy='3.4' r='1.6'/><path d='M8 5v9M5.4 7.4h5.2M2.6 9.6c.3 2.7 2.4 4.4 \
-                 5.4 4.4s5.1-1.7 5.4-4.4M2.6 9.6l-.9 1.5M2.6 9.6l1.7.8M13.4 9.6l.9 1.5M13.4 9.6l-1.7.8'/>"
+            Self::Sepulka => {
+                "<path d='M6.3 3.4a1.7 1.7 0 1 1 2.6 1.4C8.2 5.2 8 5.6 8 6.6M2.5 11.2c0-2.7 2.3-4.6 \
+                 5.5-4.6s5.5 1.9 5.5 4.6c0 1.9-1.7 2.7-5.5 2.7s-5.5-.8-5.5-2.7z'/><g fill='black' \
+                 stroke='none'><circle cx='5.9' cy='10.4' r='1'/><circle cx='10.1' cy='10.4' r='1'/></g>"
             }
             Self::Sidebar => {
                 "<rect x='2.2' y='3' width='11.6' height='10' rx='1.8'/><path d='M6.3 3v10'/>"
