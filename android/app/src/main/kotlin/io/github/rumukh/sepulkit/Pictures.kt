@@ -31,8 +31,8 @@ class Pictures(
 ) {
     /** Where an image is. */
     sealed interface Source {
-        /** It's in a conversation, so the device has it. */
-        data class There(val session: SessionKey, val id: String) : Source
+        /** It's in a conversation, so the device has it. [size] is only there if somebody knows it. */
+        data class There(val session: SessionKey, val id: String, val size: IntSize?) : Source
 
         /** The user is about to send it. */
         data class Here(val file: String) : Source
@@ -58,10 +58,13 @@ class Pictures(
                 picture.image.width * picture.image.height * BYTES_PER_PIXEL
         }
 
-    private val files = HashMap<String, String>()
+    /** A file with an image. Its longer side has [most] pixels, or all that there are. */
+    private data class Version(val id: String, val most: Int?)
+
+    private val files = HashMap<Version, String>()
 
     /** What Rust is asked for, and who waits for it. */
-    private val asked = HashMap<String, CompletableDeferred<Loaded>>()
+    private val asked = HashMap<Version, CompletableDeferred<Loaded>>()
 
     /** If somebody has looked at it lately, it's there at once. */
     fun known(wish: Wish): Picture? = ready[wish]
@@ -71,14 +74,15 @@ class Pictures(
         ready[wish]?.let {
             return it
         }
+        val most = most(wish)
         val picture =
             try {
-                decode(wish, find(wish.source))
+                decode(wish, find(wish.source, most))
             } catch (_: FileNotFoundException) {
                 // Android deletes some of them when it needs the space.
-                (wish.source as? Source.There)?.let { files.remove(it.id) }
+                (wish.source as? Source.There)?.let { files.remove(Version(it.id, most)) }
                 try {
-                    decode(wish, find(wish.source))
+                    decode(wish, find(wish.source, most))
                 } catch (_: FileNotFoundException) {
                     throw Unshowable("There's no space for it on this phone.")
                 }
@@ -87,19 +91,23 @@ class Pictures(
         return picture
     }
 
-    /** The file of an image. It may be gone at any time. */
-    suspend fun find(source: Source): String =
+    /**
+     * The file of an image. It may be gone at any time. Its longer side has at least [most] pixels, or
+     * all that there are.
+     */
+    suspend fun find(source: Source, most: Int?): String =
         when (source) {
             is Source.Here -> source.file
-            is Source.There -> files[source.id] ?: ask(source)
+            is Source.There -> files[Version(source.id, most)] ?: ask(source, most)
         }
 
-    private suspend fun ask(source: Source.There): String {
+    private suspend fun ask(source: Source.There, most: Int?): String {
+        val version = Version(source.id, most)
         val answer =
-            asked[source.id]
+            asked[version]
                 ?: CompletableDeferred<Loaded>().also {
-                    asked[source.id] = it
-                    send(Order.LoadImage(source.session, source.id))
+                    asked[version] = it
+                    send(Order.LoadImage(source.session, source.id, most))
                 }
         return when (val loaded = answer.await()) {
             is Loaded.There -> loaded.file
@@ -108,8 +116,9 @@ class Pictures(
     }
 
     fun take(show: Show.Image) {
-        (show.picture as? Loaded.There)?.let { files[show.image] = it.file }
-        asked.remove(show.image)?.complete(show.picture)
+        val version = Version(show.image, show.most)
+        (show.picture as? Loaded.There)?.let { files[version] = it.file }
+        asked.remove(version)?.complete(show.picture)
     }
 
     /** Nobody looks at the app. The files are still there. */
@@ -136,6 +145,31 @@ class Pictures(
         /** More than that is slow to draw, and Android refuses a hundred megabytes. */
         private const val MOST_SHOWN = 16_000_000f
         private const val LONGEST_SIDE = 8_192f
+
+        /** With this space, all of an image is there. */
+        val ALL = IntSize(Int.MAX_VALUE, Int.MAX_VALUE)
+
+        /** Most images are at most so many times as long as they're wide. */
+        private const val USUAL = 3
+
+        /** The same as in `pictures.rs`. */
+        private val SIZES = listOf(256, 512, 1_024, 2_048)
+
+        /** How many pixels the longer side of an image needs. `null` if it's all of them. */
+        fun most(wish: Wish): Int? {
+            val (across, down) = wish.space.run { width to height }
+            val size = (wish.source as? Source.There)?.size
+            val needed =
+                when {
+                    size != null ->
+                        fit(size.width, size.height, wish.space, wish.fills).run { max(width, height) }
+                    wish.space == ALL -> return null
+                    // Its edges are cut off, but nobody knows how much of it that is.
+                    wish.fills -> max(across, down) * USUAL
+                    else -> max(across, down)
+                }
+            return SIZES.firstOrNull { it >= needed }
+        }
 
         private fun show(file: File, space: IntSize, fills: Boolean): Picture {
             // Nobody can take it away in the middle.
@@ -200,3 +234,7 @@ class Pictures(
         private const val LIGHT = 165L
     }
 }
+
+/** Where to get this image, if it's in the conversation of this session. */
+fun Image.sourceIn(session: SessionKey) =
+    Pictures.Source.There(session, id, size?.let { (width, height) -> IntSize(width, height) })

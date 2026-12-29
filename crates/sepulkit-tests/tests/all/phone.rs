@@ -43,7 +43,8 @@ struct Screen {
     /// A new session, and its folder.
     begun: Option<(SessionKey, String)>,
     talks: HashMap<String, Conversation>,
-    pictures: HashMap<String, Picture>,
+    /// With the most pixels that they were asked for.
+    pictures: HashMap<(String, Option<u32>), Picture>,
     notices: Vec<Notice>,
     /// What it has rung for.
     rings: Vec<(NoticeKind, String)>,
@@ -114,8 +115,12 @@ impl Screen {
                 talk.attached = images;
                 talk.done = done.or(talk.done.take());
             }
-            Show::Image { image, picture } => {
-                self.pictures.insert(image, picture);
+            Show::Image {
+                image,
+                most,
+                picture,
+            } => {
+                self.pictures.insert((image, most), picture);
             }
             Show::Returned { session, text } => {
                 let talk = self.talks.entry(name(&session)).or_default();
@@ -334,13 +339,15 @@ impl App {
     }
 
     /// The user sees this image, so it gets loaded.
-    fn image(&mut self, talk: &Talk, image: &str) -> Result<Vec<u8>, String> {
-        self.screen.pictures.remove(image);
+    fn image(&mut self, talk: &Talk, image: &str, most: Option<u32>) -> Result<Vec<u8>, String> {
+        let wish = (image.to_owned(), most);
+        self.screen.pictures.remove(&wish);
         self.order(Order::LoadImage {
             session: self.key(talk),
             image: image.into(),
+            most,
         });
-        let picture = self.until("an image", |screen| screen.pictures.get(image).cloned());
+        let picture = self.until("an image", |screen| screen.pictures.get(&wish).cloned());
         match picture {
             Picture::There { file } => Ok(fs::read(file).unwrap()),
             Picture::Failed { problem } => Err(problem),
@@ -950,26 +957,35 @@ async fn pictures_arrive_with_their_prompt() {
 
     // The phone had them already. And when Android has deleted them, the host still has them.
     let before = line.passed();
-    assert_eq!(app.image(&talk, &shown[0].1).unwrap(), picture(1));
+    assert_eq!(
+        app.image(&talk, &shown[0].1, Some(256)).unwrap(),
+        picture(1)
+    );
     assert!(line.passed() - before < 20_000);
     fs::remove_dir_all(app.folder.path().join(PICTURES)).unwrap();
     for (number, (_, image)) in [1, 3].into_iter().zip(&shown) {
-        assert_eq!(app.image(&talk, image).unwrap(), picture(number));
+        assert_eq!(app.image(&talk, image, None).unwrap(), picture(number));
     }
     assert_eq!(app.screen.problems, [""; 0]);
 }
 
-/// What the agent has looked at can be seen, too, and only that gets loaded.
+/// What the agent has looked at can be seen, too. A small picture only costs as much as a small one,
+/// and all of it comes when somebody looks closer.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_sees_what_the_agent_has_seen() {
     let (server, line) = server().await;
     let mut there = server.client().await;
     let talk = there.new_session(&server).await;
     let mut content = std::io::Cursor::new(Vec::new());
-    let blue = image::RgbaImage::from_pixel(60, 40, image::Rgba([20, 40, 200, 255]));
+    let blue = image::RgbImage::from_fn(900, 600, |x, y| {
+        // With so much noise, a PNG is large.
+        let noise = (x + 1_000 * y).wrapping_mul(2_654_435_761) >> 26;
+        image::Rgb([20, noise as u8, 200])
+    });
     blue.write_to(&mut content, image::ImageFormat::Png)
         .unwrap();
     let content = content.into_inner();
+    assert!(content.len() > 300_000, "{}", content.len());
     fs::write(server.project().join("blue.png"), &content).unwrap();
     let mut app = App::paired(&server, &line, Rights::Full).await;
     app.open(&talk);
@@ -980,7 +996,19 @@ async fn the_user_sees_what_the_agent_has_seen() {
     let [(_, image)] = &shown[..] else {
         panic!("{:?}", app.rows(&talk));
     };
-    assert_eq!(app.image(&talk, image).unwrap(), content);
+    let before = line.passed();
+    for _ in 0..2 {
+        let small = app.image(&talk, image, Some(256)).unwrap();
+        let small = image::load_from_memory(&small).unwrap();
+        assert_eq!((small.width(), small.height()), (256, 171));
+    }
+    let passed = line.passed() - before;
+    assert!(passed < 100_000, "{passed} bytes for a small picture");
+    assert_eq!(app.image(&talk, image, None).unwrap(), content);
+    // It's there already, and Kotlin makes it as small as it wants.
+    let before = line.passed();
+    assert_eq!(app.image(&talk, image, Some(512)).unwrap(), content);
+    assert!(line.passed() - before < 20_000);
 
     fs::remove_dir_all(app.folder.path().join(PICTURES)).unwrap();
     line.set(Weather::Gone);
@@ -988,12 +1016,17 @@ async fn the_user_sees_what_the_agent_has_seen() {
     app.until("the end of the connection", |screen| {
         (screen.hosts[0].connection != Connection::There).then_some(())
     });
+    app.screen.pictures.clear();
     app.order(Order::LoadImage {
         session: app.key(&talk),
         image: image.clone(),
+        most: Some(512),
     });
     line.set(Weather::Fine);
-    let picture = app.until("the image", |screen| screen.pictures.get(image).cloned());
+    let picture = app.until("the image", |screen| {
+        let wish = (image.clone(), Some(512));
+        screen.pictures.get(&wish).cloned()
+    });
     assert!(matches!(picture, Picture::There { .. }), "{picture:?}");
 }
 

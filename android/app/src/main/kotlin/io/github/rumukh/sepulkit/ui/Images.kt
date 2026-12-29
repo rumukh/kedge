@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.sp
 import io.github.rumukh.sepulkit.Conversation
 import io.github.rumukh.sepulkit.Image
 import io.github.rumukh.sepulkit.Pictures
+import io.github.rumukh.sepulkit.sourceIn
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -137,7 +138,6 @@ fun strip(room: Float, font: Float): Pair<Int, Float> {
     return max(2, floor((room + gap) / (cell + gap) + 0.001f).toInt()) to cell
 }
 
-private fun Conversation.sourceOf(image: Image) = Pictures.Source.There(key, image.id)
 
 /** Images for the user. They're as large as there's space, up to a limit. */
 @Composable
@@ -159,7 +159,7 @@ fun Album(
                 val start = IntOffset(spot.x.roundToInt(), spot.y.roundToInt())
                 val size = with(density) { Modifier.size(space.width.toDp(), space.height.toDp()) }
                 ImageView(
-                    Pictures.Wish(conversation.sourceOf(image), space),
+                    Pictures.Wish(image.sourceIn(conversation.key), space),
                     image.name,
                     conversation.pictures,
                     Modifier.offset { start }.then(size),
@@ -206,7 +206,7 @@ fun Strip(images: List<Image>, conversation: Conversation, view: (Int) -> Unit) 
         for (index in hidden until images.size) {
             val image = images[index]
             ImageView(
-                Pictures.Wish(conversation.sourceOf(image), space, fills = true),
+                Pictures.Wish(image.sourceIn(conversation.key), space, fills = true),
                 image.name,
                 conversation.pictures,
                 place(first + index - hidden),

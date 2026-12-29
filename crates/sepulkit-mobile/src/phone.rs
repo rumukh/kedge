@@ -212,7 +212,7 @@ struct Core {
     /// How often the user has asked for folders, and how often they've got an answer.
     looks: u64,
     /// The images that are on their way here.
-    loading: HashSet<String>,
+    loading: HashSet<(String, Option<u32>)>,
     /// How many have arrived since the app has looked last whether they need too much space.
     loaded: usize,
     wanted: Wanted,
@@ -484,7 +484,11 @@ impl Core {
                     talk.resume(turn);
                 }
             }
-            Order::LoadImage { session, image } => self.load_image(&session, image),
+            Order::LoadImage {
+                session,
+                image,
+                most,
+            } => self.load_image(&session, image, most),
             Order::Attach {
                 session,
                 file,

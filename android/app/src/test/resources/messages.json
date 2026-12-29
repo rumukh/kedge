@@ -234,7 +234,17 @@
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       },
-      "image": "ab12"
+      "image": "ab12",
+      "most": 512
+    },
+    {
+      "do": "loadImage",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "image": "ab12",
+      "most": null
     },
     {
       "do": "attach",
@@ -1704,14 +1714,16 @@
     {
       "show": "image",
       "image": "ab12",
+      "most": 512,
       "picture": {
         "is": "there",
-        "file": "/cache/images/ab12"
+        "file": "/cache/images/ab12-512"
       }
     },
     {
       "show": "image",
       "image": "ab12",
+      "most": null,
       "picture": {
         "is": "failed",
         "problem": "This picture is damaged."

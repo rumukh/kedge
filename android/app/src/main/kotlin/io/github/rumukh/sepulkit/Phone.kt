@@ -272,7 +272,7 @@ class Conversation(
         while ((rows.getOrNull(last)?.content as? Content.Prompt)?.isLast == false) last++
         val all = (first..last).flatMap(images)
         val before = (first until at).sumOf { images(it).size }
-        val shown = all.map { Viewed.Shown(Pictures.Source.There(key, it.id), it.name) }
+        val shown = all.map { Viewed.Shown(it.sourceIn(key), it.name) }
         if (shown.isNotEmpty()) viewed = Viewed(shown, before + index)
     }
 

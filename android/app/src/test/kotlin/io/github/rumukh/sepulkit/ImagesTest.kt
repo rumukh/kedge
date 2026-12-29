@@ -83,6 +83,26 @@ class ImagesTest {
     }
 
     @Test
+    fun `only as many pixels are loaded as anybody can see`() {
+        val session = SessionKey("", "")
+        val most = { size: IntSize?, space: IntSize, fills: Boolean ->
+            Pictures.most(Pictures.Wish(Pictures.Source.There(session, "", size), space, fills))
+        }
+        val screenshot = IntSize(2_560, 1_440)
+        assertEquals(1_024, most(screenshot, IntSize(1_000, 900), false))
+        assertEquals(2_048, most(screenshot, IntSize(1_080, 2_400), false))
+        // As a small one with its edges cut off, it's 341 pixels wide.
+        assertEquals(512, most(screenshot, IntSize(192, 192), true))
+        assertEquals(256, most(IntSize(40, 30), IntSize(1_000, 900), false))
+        assertEquals(null, most(screenshot, Pictures.ALL, false))
+        // This one has no more than that anyway.
+        assertEquals(1_024, most(IntSize(900, 600), Pictures.ALL, false))
+        assertEquals(1_024, most(null, IntSize(1_000, 900), false))
+        assertEquals(1_024, most(null, IntSize(192, 192), true))
+        assertEquals(null, most(null, Pictures.ALL, false))
+    }
+
+    @Test
     fun `what's between the fingers stays there`() {
         val zoom = Zoom(Size(400f, 800f), Size(400f, 800f))
         zoom.change(2f, Offset.Zero, Offset(100f, 200f))

@@ -45,7 +45,7 @@ fun phone(shows: List<Show> = emptyList(), orders: MutableList<Order> = mutableL
             val image = rows.flatMap { it.content.images() }.first { it.id == order.image }
             val (width, height) = image.size ?: listOf(900, 1_600)
             val picture = Loaded.There(drawing(order.image, width, height))
-            phone.take(Show.Image(order.image, picture))
+            phone.take(Show.Image(order.image, order.most, picture))
         }
     }
     phone = Phone(send, Pictures(send, Dispatchers.Unconfined))

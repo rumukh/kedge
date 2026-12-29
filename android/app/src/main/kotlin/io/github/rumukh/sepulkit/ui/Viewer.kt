@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -57,6 +58,7 @@ import io.github.rumukh.sepulkit.Viewed
 import io.github.rumukh.sepulkit.share
 import kotlin.math.max
 import kotlin.math.min
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** So much larger is an image that somebody has tapped twice. */
@@ -118,7 +120,7 @@ private fun Top(shown: Viewed.Shown, place: String?, pictures: Pictures, close: 
         val send: () -> Unit = {
             scope.launch {
                 try {
-                    share(context, pictures.find(shown.source), shown.name)
+                    share(context, pictures.find(shown.source, null), shown.name)
                 } catch (_: Pictures.Unshowable) {
                     // Then it isn't shown either, and says why.
                 }
@@ -132,18 +134,27 @@ private fun Top(shown: Viewed.Shown, place: String?, pictures: Pictures, close: 
 @Composable
 private fun Large(shown: Viewed.Shown, pictures: Pictures, isCurrent: Boolean, tap: () -> Unit) {
     var tries by remember { mutableIntStateOf(0) }
-    // Whoever looks closer sees everything that's there.
-    val all = IntSize(Int.MAX_VALUE, Int.MAX_VALUE)
-    val (picture, problem, isLate) = loaded(Pictures.Wish(shown.source, all), pictures, tries)
     BoxWithConstraints(Modifier.fillMaxSize(), Alignment.Center) {
-        val space = Size(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat())
+        val screen = IntSize(constraints.maxWidth, constraints.maxHeight)
+        val (picture, problem, isLate) = loaded(Pictures.Wish(shown.source, screen), pictures, tries)
         when {
             picture != null -> {
-                val image = picture.image
-                val fits = min(space.width / image.width, space.height / image.height)
-                val size = Size(image.width * fits, image.height * fits)
-                val zoom = remember(space, image) { Zoom(space, size) }
+                val space = Size(screen.width.toFloat(), screen.height.toFloat())
+                val (width, height) = picture.image.run { width.toFloat() to height.toFloat() }
+                val fits = min(space.width / width, space.height / height)
+                val size = Size(width * fits, height * fits)
+                val zoom = remember(space, size) { Zoom(space, size) }
                 LaunchedEffect(isCurrent) { if (!isCurrent) zoom.reset() }
+                // All of it can be large, so it only comes if somebody looks closer. Until then, they see
+                // the one for the screen.
+                var isClose by remember { mutableStateOf(false) }
+                LaunchedEffect(zoom) {
+                    snapshotFlow { zoom.scale > 1f }.first { it }
+                    isClose = true
+                }
+                val all =
+                    if (isClose) loaded(Pictures.Wish(shown.source, Pictures.ALL), pictures, tries) else null
+                val image = all?.picture?.image ?: picture.image
                 val middle = Offset(space.width / 2, space.height / 2)
                 val fingers = rememberTransformableState { at, factor, move, _ ->
                     zoom.change(factor, move, at - middle)
@@ -172,6 +183,10 @@ private fun Large(shown: Viewed.Shown, pictures: Pictures, isCurrent: Boolean, t
                     val place =
                         with(LocalDensity.current) { Modifier.size(size.width.toDp(), size.height.toDp()) }
                     Image(image, shown.name, place.background(color))
+                }
+                if (all?.isLate == true) {
+                    val corner = Modifier.align(Alignment.BottomCenter).padding(32.dp)
+                    CircularProgressIndicator(corner.size(24.dp), Color.White, 2.dp)
                 }
             }
             problem != null ->

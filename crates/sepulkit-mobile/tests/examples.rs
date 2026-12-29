@@ -193,6 +193,12 @@ fn orders() -> Vec<Order> {
         Order::LoadImage {
             session: session.clone(),
             image: "ab12".into(),
+            most: Some(512),
+        },
+        Order::LoadImage {
+            session: session.clone(),
+            image: "ab12".into(),
+            most: None,
         },
         Order::Attach {
             session: session.clone(),
@@ -505,12 +511,14 @@ fn shows() -> Vec<Show> {
         },
         Show::Image {
             image: "ab12".into(),
+            most: Some(512),
             picture: Picture::There {
-                file: "/cache/images/ab12".into(),
+                file: "/cache/images/ab12-512".into(),
             },
         },
         Show::Image {
             image: "ab12".into(),
+            most: None,
             picture: Picture::Failed {
                 problem: "This picture is damaged.".into(),
             },

@@ -116,8 +116,13 @@ pub enum Order {
     HideNote { session: SessionKey, text: String },
     /// Asks the host once more for a conversation that it couldn't show.
     Again { session: SessionKey },
-    /// An image of this conversation is about to be seen. There's always a [`Show::Image`] for it.
-    LoadImage { session: SessionKey, image: String },
+    /// An image of this conversation is about to be seen. `most` is how many pixels its longer side
+    /// needs at most. Without it, it's all of them. There's always a [`Show::Image`] for it.
+    LoadImage {
+        session: SessionKey,
+        image: String,
+        most: Option<u32>,
+    },
     /// The user adds a picture to what they're writing. Kotlin has made it ready for a model. This
     /// takes the file away. [`Show::Attached`] says when it's there.
     Attach {
@@ -210,8 +215,13 @@ pub enum Show {
     /// The host didn't want this prompt. So it's a part of the draft again, before the rest of it.
     /// If there were pictures in it, [`Self::Attached`] follows.
     Returned { session: SessionKey, text: String },
-    /// An image that was [asked for](Order::LoadImage), whichever conversation it's in.
-    Image { image: String, picture: Picture },
+    /// An image that was [asked for](Order::LoadImage), whichever conversation it's in. It may have
+    /// more pixels than that.
+    Image {
+        image: String,
+        most: Option<u32>,
+        picture: Picture,
+    },
     /// Something that the user may want to know, wherever they are. It can take the place of what was
     /// said about this session before.
     Notice { notice: Notice },

@@ -19,6 +19,10 @@ use sha2::{Digest, Sha256};
 /// If all of them need more than this, in bytes, the oldest ones go.
 pub const MOST: u64 = 200 << 20;
 
+/// Kotlin only asks for images whose longer side has at most so many pixels, or for all of them. With
+/// more steps, the same image would be loaded and saved more often.
+pub const SIZES: [u32; 4] = [256, 512, 1024, 2048];
+
 /// An image for Kotlin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +53,21 @@ pub fn id(host: &HostId, source: &Source) -> String {
         Source::Here(data) => data.base64.to_string(),
     };
     hash(format!("{} {content}", host.file_name()).as_bytes())
+}
+
+/// What the file of an image is called, if its longer side has at most so many pixels.
+pub fn file_name(id: &str, most: Option<u32>) -> String {
+    most.map_or_else(|| id.to_owned(), |most| format!("{id}-{most}"))
+}
+
+/// The names of all files that have enough pixels, the smallest one first.
+pub fn names_of_larger(id: &str, most: Option<u32>) -> Vec<String> {
+    let sizes = most.into_iter().flat_map(|most| {
+        let larger = SIZES.into_iter().filter(move |size| *size > most);
+        [most].into_iter().chain(larger)
+    });
+    let sizes = sizes.map(Some).chain([None]);
+    sizes.map(|size| file_name(id, size)).collect()
 }
 
 /// Sepulkit's host calls an image by its [`hash`]. So the phone knows its own ones again, and doesn't
@@ -131,6 +150,16 @@ mod tests {
         assert_ne!(first, id(&b, &far("sepulkit-blob:/1", None)));
         assert_ne!(first, id(&a, &far("sepulkit-blob:/1", Some("2"))));
         assert!(first.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn a_larger_one_is_good_enough() {
+        assert_eq!(names_of_larger("ab", None), ["ab"]);
+        assert_eq!(
+            names_of_larger("ab", Some(512)),
+            ["ab-512", "ab-1024", "ab-2048", "ab"]
+        );
+        assert_eq!(names_of_larger("ab", Some(3000)), ["ab-3000", "ab"]);
     }
 
     #[test]

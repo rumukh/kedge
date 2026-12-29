@@ -127,7 +127,7 @@ sealed interface Order {
 
     @Serializable
     @SerialName("loadImage")
-    data class LoadImage(val session: SessionKey, val image: String) : Order
+    data class LoadImage(val session: SessionKey, val image: String, val most: Int?) : Order
 
     @Serializable
     @SerialName("attach")
@@ -235,7 +235,7 @@ sealed interface Show {
 
     @Serializable
     @SerialName("image")
-    data class Image(val image: String, val picture: Loaded) : Show
+    data class Image(val image: String, val most: Int?, val picture: Loaded) : Show
 
     @Serializable
     @SerialName("notice")

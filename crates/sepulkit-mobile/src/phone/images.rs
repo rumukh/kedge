@@ -29,8 +29,8 @@ pub(super) struct Added {
 }
 
 impl Core {
-    /// Kotlin is about to show this image.
-    pub(super) fn load_image(&mut self, session: &SessionKey, name: String) {
+    /// Kotlin is about to show this image, with so many pixels at most on its longer side.
+    pub(super) fn load_image(&mut self, session: &SessionKey, name: String, most: Option<u32>) {
         let source = self.talk(session).and_then(|talk| talk.image(&name));
         let source = source.cloned();
         let link = self.host(&session.host).map(|host| host.link.clone());
@@ -38,27 +38,35 @@ impl Core {
             let problem = "It isn't there any more.".to_owned();
             return self.tell(Show::Image {
                 image: name,
+                most,
                 picture: Picture::Failed { problem },
             });
         };
+        let wish = (name.clone(), most);
         // It's on its way already.
-        if !self.loading.insert(name.clone()) {
+        if !self.loading.insert(wish.clone()) {
             return;
         }
         let chat = session.chat();
         let folder = self.start.pictures.clone();
-        let file = folder.join(&name);
-        let own = pictures::own(&source).map(|own| folder.join(own));
+        let file = folder.join(pictures::file_name(&name, most));
+        let own = pictures::own(&source).map(str::to_owned);
+        let larger = pictures::names_of_larger(&name, most);
+        let known: Vec<_> = own.into_iter().chain(larger).collect();
         let work = async move {
-            let known: Vec<_> = own.into_iter().chain([file.clone()]).collect();
-            let find = move || known.into_iter().find(|file| pictures::use_again(file));
+            let mut known = known.into_iter().map(move |name| folder.join(name));
+            let find = move || known.find(|file| pictures::use_again(file));
             if let Some(file) = blocking(find).await.flatten() {
                 return Ok((file, false));
             }
             let content = match source {
                 Source::Far(read) => {
-                    let order = gallery::Order { read, most: (0, 0) };
-                    let answer = link.read(order.params(chat)).await;
+                    let side = most.unwrap_or_default();
+                    let order = gallery::Order {
+                        read,
+                        most: (side, side),
+                    };
+                    let answer = link.read_image(order, chat, most.is_some()).await;
                     gallery::content(&answer.map_err(|problem| problem.to_string())?)
                 }
                 Source::Here(data) => data.content(),
@@ -70,7 +78,7 @@ impl Core {
             Ok((file, true))
         };
         self.spawn(work, move |core, done: Result<_, String>| {
-            core.loading.remove(&name);
+            core.loading.remove(&wish);
             let picture = match done {
                 Ok((file, is_new)) => {
                     core.loaded += usize::from(is_new);
@@ -84,6 +92,7 @@ impl Core {
             };
             core.tell(Show::Image {
                 image: name,
+                most,
                 picture,
             });
         });
