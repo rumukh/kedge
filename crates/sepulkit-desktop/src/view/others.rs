@@ -50,6 +50,8 @@ pub fn warm_up() {
 
 pub fn raise_priority() {}
 
+pub fn end_soon() {}
+
 /// Only Windows has one. So nobody ever calls what needs it, and the window stays the version that it
 /// is, see [`Changer`](super::next::Changer).
 pub fn number(_: &Window) -> Option<isize> {

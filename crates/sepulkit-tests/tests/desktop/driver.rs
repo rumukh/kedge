@@ -179,27 +179,35 @@ pub fn play_on_screen(part: impl AsyncFnOnce(&mut Driver) + 'static) {
     play_with(|window, _| window.activate_window(), part);
 }
 
+/// What the app has written into its log.
+pub fn log() -> String {
+    let log = Place::from_env().unwrap().logs().join("desktop.log");
+    std::fs::read_to_string(log).unwrap_or_default()
+}
+
+/// Says why a part of a test has failed, with the end of the app's log.
+pub fn show_failure(problem: &panic::PanicHookInfo) {
+    eprintln!("{problem}\n----- the end of the app's log -----");
+    let log = log();
+    // Next to the pictures, there's all of it.
+    if let Some(folder) = pictures() {
+        let part = env::var(PART).unwrap_or_default().replace('/', "-");
+        let _ = std::fs::write(folder.join(format!("{part}.log")), &log);
+    }
+    let lines: Vec<&str> = log.lines().collect();
+    for line in &lines[lines.len().saturating_sub(30)..] {
+        eprintln!("{line}");
+    }
+}
+
 fn play_with(
     activate: impl FnOnce(&mut Window, &mut App) + 'static,
     part: impl AsyncFnOnce(&mut Driver) + 'static,
 ) {
     let place = Place::from_env().unwrap();
     program::start_log(&place.logs());
-    let log = place.logs().join("desktop.log");
-    let log = move || std::fs::read_to_string(&log).unwrap_or_default();
-    let all_of_it = log.clone();
-    panic::set_hook(Box::new(move |problem| {
-        eprintln!("{problem}\n----- the end of the app's log -----");
-        let log = log();
-        // Next to the pictures, there's all of it.
-        if let Some(folder) = pictures() {
-            let part = env::var(PART).unwrap_or_default().replace('/', "-");
-            let _ = std::fs::write(folder.join(format!("{part}.log")), &log);
-        }
-        let lines: Vec<&str> = log.lines().collect();
-        for line in &lines[lines.len().saturating_sub(30)..] {
-            eprintln!("{line}");
-        }
+    panic::set_hook(Box::new(|problem| {
+        show_failure(problem);
         std::process::exit(101);
     }));
     let host = HostProgram::Host(env::var_os("SEPULKIT_HOST").unwrap().into());
@@ -225,7 +233,7 @@ fn play_with(
             driver.find_screen().await;
             part(&mut driver).await;
             // There's nothing where an icon should be, and nobody else would notice.
-            let log = all_of_it();
+            let log = log();
             let blank = log.lines().find(|line| line.contains("renders blank"));
             assert_eq!(blank, None);
             driver.may_end.set(true);

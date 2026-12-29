@@ -309,9 +309,22 @@ impl Client {
     /// [`Event::NoHost`] why there's none yet. Whatever the client is asked for in the meantime
     /// waits, and is then done once.
     pub fn start(options: Options) -> (Client, UnboundedReceiver<Event>) {
-        let (client, received, driver) = Self::new(options);
-        tokio::spawn(driver.run(None));
+        let (client, received, work) = Self::prepare(options);
+        tokio::spawn(work);
         (client, received)
+    }
+
+    /// The same, but nothing happens until the caller runs the last part of it. If that's dropped,
+    /// the connection ends, even if somebody still has the client.
+    pub fn prepare(
+        options: Options,
+    ) -> (
+        Client,
+        UnboundedReceiver<Event>,
+        impl Future<Output = ()> + Send + use<>,
+    ) {
+        let (client, received, driver) = Self::new(options);
+        (client, received, driver.run(None))
     }
 
     fn new(options: Options) -> (Self, UnboundedReceiver<Event>, Driver) {
