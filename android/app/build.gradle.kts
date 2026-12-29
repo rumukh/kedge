@@ -123,7 +123,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
 
-
     debugImplementation(libs.compose.test.manifest)
 }
 
