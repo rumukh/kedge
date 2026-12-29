@@ -467,6 +467,29 @@ pub fn images() -> Chat {
     chat
 }
 
+/// The agent shows what it has made, in the middle of its answer.
+pub fn answer_with_images() -> Chat {
+    let mut chat = Chat::starting(Timestamp::now() - Duration::from_secs(4 * 60));
+    chat.prompt("Make the start page wider, please, and show me how it looks.");
+    chat.command("npm run shots", "3 pages in 3 sizes\n", 0, 4_200);
+    let show = |chat: &mut Chat, address: &str, number: usize, size: (u32, u32)| {
+        let content = image(&pictures::window(number, size.0, size.1));
+        chat.find_image(address, &content, Some(size));
+    };
+    chat.say("It has 200 pixels more now:\n\n![The start page](shots/start.png)\n\n");
+    show(&mut chat, "shots/start.png", 3, (1_600, 900));
+    chat.say(
+        "On small screens, nothing changes, because it was as wide as they are already:\n\n\
+         ![On a tablet](shots/tablet.png) ![On a phone](shots/phone.png)\n\n",
+    );
+    show(&mut chat, "shots/tablet.png", 5, (1_180, 820));
+    show(&mut chat, "shots/phone.png", 8, (390, 844));
+    chat.say("Shall I do the same with the settings?");
+    chat.usage(310_000_000);
+    chat.end(52_000);
+    chat
+}
+
 /// The agent is at work, and two more prompts wait.
 pub fn at_work() -> Chat {
     let mut chat = conversation();
