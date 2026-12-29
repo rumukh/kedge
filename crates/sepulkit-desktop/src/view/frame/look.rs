@@ -22,13 +22,14 @@ use sepulkit_link::extension::SignIn;
 use super::{Drag, Frame};
 use crate::{
     key::HostId,
+    notice::Notice,
     sessions::{By, State},
     view::{
         commands::{self, Quit, tip},
         icon::Icon,
         list,
         look::{FIRST, Look as _},
-        notice::Notice,
+        notice::Bar,
         rest,
     },
 };
@@ -528,15 +529,15 @@ impl Render for Frame {
             this.look_after_focus(focused, window, cx)
         });
         let (here, now) = (self.hosts.read(cx).here(), Instant::now());
-        let not_saved = self.not_saved.clone().map(Notice::NotSaved);
+        let not_saved = self.not_saved.clone().map(Bar::NotSaved);
         let own = [not_saved, self.safe_notice(cx)].into_iter().flatten();
-        let own = own.map(|notice| notice.show(here, cx).into_any_element());
+        let own = own.map(|bar| bar.show(here, cx).into_any_element());
         let shown = self.pane().map(|pane| pane.read(cx).host(cx));
         let shown = shown.filter(|host| !host.id.is_here());
         let hosts = [here].into_iter().chain(shown);
         let notices = hosts.filter_map(|host| {
-            let notice = Notice::of(host, now)?;
-            Some(notice.show(host, cx).into_any_element())
+            let bar = Bar::Host(Notice::of(host, now)?);
+            Some(bar.show(host, cx).into_any_element())
         });
         let notices: Vec<AnyElement> = own.chain(notices).collect();
         let side = self.state.list.is_open.then(|| self.side(cx));

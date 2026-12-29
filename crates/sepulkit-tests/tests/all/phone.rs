@@ -51,6 +51,7 @@ struct Screen {
     is_awake: bool,
     checks: usize,
     problems: Vec<String>,
+    not_saved: Option<String>,
 }
 
 #[derive(Default)]
@@ -137,6 +138,7 @@ impl Screen {
             Show::Awake { is_needed } => self.is_awake = is_needed,
             Show::Checked => self.checks += 1,
             Show::Problem { text } => self.problems.push(text),
+            Show::NotSaved { problem } => self.not_saved = problem,
             Show::Crashed => panic!("the core has crashed"),
         }
     }
@@ -482,6 +484,36 @@ async fn a_phone_pairs_with_what_its_camera_reads() {
     app.until_paired();
 }
 
+/// Agents can't work on a computer where nobody is signed in, and maybe nobody is there to do it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_signs_its_computer_in() {
+    let (server, line) = server().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let need = |app: &mut App, has_code: bool| {
+        app.until("what the computer needs", |screen| {
+            let need = screen.hosts[0].need.clone();
+            need.filter(|need| need.code.is_some() == has_code)
+        })
+    };
+    let missing = need(&mut app, false);
+    assert!(missing.title.contains("aren't signed in on"), "{missing:?}");
+    let [sign_in] = &missing.ways[..] else {
+        panic!("{missing:?}");
+    };
+    let host = app.screen.hosts[0].id.clone();
+    app.order(Order::Settle {
+        host,
+        way: sign_in.way,
+    });
+    let code = need(&mut app, true);
+    assert_eq!(code.code.as_deref(), Some("ABCD-1234"));
+    assert_eq!(code.page.unwrap().address, "https://example.com/device");
+    app.until("that all is well", |screen| {
+        screen.hosts[0].need.is_none().then_some(())
+    });
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
 /// The first thing that somebody does with the app: they pair the phone, see their sessions, read
 /// one, answer, and allow something.
 #[tokio::test(flavor = "multi_thread")]
@@ -572,9 +604,11 @@ async fn following_a_conversation_is_the_same_as_opening_it() {
         When::Later,
     );
     app.wait_for_words(&talk, "Really.");
+    // The phone knows that the turn is over before it has the last rows.
     app.until("the end", |screen| {
         let talk = &screen.talks[&talk.session];
-        talk.about.turn.is_none().then_some(())
+        let is_last = matches!(talk.rows.last()?.content, Content::Footer { .. });
+        (is_last && talk.about.turn.is_none()).then_some(())
     });
     let followed = app.rows(&talk);
     app.restart();
@@ -1262,6 +1296,150 @@ async fn a_new_session_without_a_connection_starts_once() {
     });
     assert_eq!(there.list().await.len(), 2);
     assert_eq!(server.requests().len(), 2, "each prompt was sent once");
+}
+
+/// The disk is full, for example. Android can end the app at any time, and then all of it is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_hears_if_nothing_can_be_saved() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let write = |text: &str| Order::Write {
+        session: SessionKey::new(&app.screen.hosts[0].id, &talk.session),
+        text: text.into(),
+    };
+    let (first, second) = (write("One"), write("One, two"));
+    app.order(first);
+    app.wait_until_saved(|text| text.contains("One"));
+    assert_eq!(app.screen.not_saved, None);
+    // Something is in the way.
+    let drafts = app.folder.path().join("app/drafts");
+    fs::remove_dir_all(&drafts).unwrap();
+    fs::write(&drafts, "").unwrap();
+    app.order(second);
+    app.until("a warning", |screen| screen.not_saved.clone());
+    fs::remove_file(&drafts).unwrap();
+    app.until("that it's over", |screen| {
+        screen.not_saved.is_none().then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("One, two"));
+}
+
+/// The user thinks better of it before anybody else knows about the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_can_be_thrown_away() {
+    let (server, line) = server().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the outage", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    app.order(Order::WorkIn {
+        host: app.screen.hosts[0].id.clone(),
+        folder: server.project().to_str().unwrap().into(),
+        session: None,
+    });
+    let (session, folder) = app.until("a new session", |screen| screen.begun.clone());
+    app.order(Order::Open {
+        session: session.clone(),
+        folder: Some(folder),
+    });
+    app.order(Order::Send {
+        session: session.clone(),
+        text: "A bad idea".into(),
+        when: When::Now,
+    });
+    app.until("that it waits", |screen| {
+        (screen.list.sessions.first()?.state == State::Waits).then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("A bad idea"));
+    app.order(Order::Delete { session });
+    app.until("an empty list", |screen| {
+        screen.list.sessions.is_empty().then_some(())
+    });
+    let drafts = app.folder.path().join("app/drafts");
+    wait_until("that it isn't on the disk any more", || {
+        fs::read_dir(&drafts).unwrap().count() == 0
+    });
+    line.set(Weather::Fine);
+    app.until_there();
+    // If it was still on its way somewhere, it would arrive now.
+    app.order(Order::NetworkChanged);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(server.client().await.list().await.len(), 0);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// Everything that helps to keep the list short.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_can_be_tidied_up_from_the_phone() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    there.ask(&talk, &prompt("Hello", &[say("Hi.")])).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let session = app.key(&talk);
+    let first = |app: &mut App, what: &str, is_it: &dyn Fn(&message::Session) -> bool| {
+        app.until(what, |screen| {
+            is_it(screen.list.sessions.first()?).then_some(())
+        });
+    };
+    first(&mut app, "a new one", &|it| it.section == Section::New);
+    app.order(Order::Retitle {
+        session: session.clone(),
+        title: " Greetings ".into(),
+    });
+    first(&mut app, "its title", &|it| it.title == "Greetings");
+
+    app.open(&talk);
+    first(&mut app, "that it's read", &|it| it.is_read);
+    // It's still open, but whoever wants it to be new knows what's in it.
+    app.order(Order::MarkRead {
+        session: session.clone(),
+        is_read: false,
+    });
+    first(&mut app, "that it's new", &|it| it.section == Section::New);
+    app.order(Order::Retitle {
+        session: session.clone(),
+        title: "Greetings again".into(),
+    });
+    first(&mut app, "another title", &|it| it.title.contains("again"));
+    assert!(!app.screen.list.sessions[0].is_read, "it stays new");
+
+    let archive = |is_archived| Order::Archive {
+        session: session.clone(),
+        is_archived,
+    };
+    let search = |words: &str| Order::List {
+        search: words.into(),
+        most: 50,
+    };
+    app.order(archive(true));
+    app.until("an empty list", |screen| {
+        screen.list.sessions.is_empty().then_some(())
+    });
+    app.order(search("greet"));
+    first(&mut app, "the archived one", &|it| it.is_archived);
+    app.order(archive(false));
+    app.order(search(""));
+    first(&mut app, "that it's back", &|it| !it.is_archived);
+
+    app.order(Order::Write {
+        session: session.clone(),
+        text: "Not finished".into(),
+    });
+    app.wait_until_saved(|text| text.contains("Not finished"));
+    app.order(Order::Delete { session });
+    app.until("that it's gone", |screen| {
+        screen.list.sessions.is_empty().then_some(())
+    });
+    assert_eq!(there.list().await.len(), 0);
+    let drafts = app.folder.path().join("app/drafts");
+    assert_eq!(fs::read_dir(drafts).unwrap().count(), 0);
+    assert_eq!(app.screen.problems, [""; 0]);
 }
 
 /// Nobody tells a phone that its old way to the host is gone. Without the hint, it would only notice

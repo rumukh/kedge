@@ -1,6 +1,7 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
@@ -16,13 +17,16 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.Density
+import io.github.rumukh.sepulkit.ui.Chosen
 import io.github.rumukh.sepulkit.ui.ConversationScreen
 import io.github.rumukh.sepulkit.ui.DevicesScreen
 import io.github.rumukh.sepulkit.ui.FolderScreen
 import io.github.rumukh.sepulkit.ui.HearScreen
 import io.github.rumukh.sepulkit.ui.Models
+import io.github.rumukh.sepulkit.ui.News
 import io.github.rumukh.sepulkit.ui.PairScreen
 import io.github.rumukh.sepulkit.ui.Scanner
+import io.github.rumukh.sepulkit.ui.SessionActions
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.SettingsScreen
 import io.github.rumukh.sepulkit.ui.Theme
@@ -30,6 +34,9 @@ import io.github.rumukh.sepulkit.ui.ThisApp
 import io.github.rumukh.sepulkit.ui.ViewerContent
 import io.github.rumukh.sepulkit.ui.look
 import java.io.File
+import java.time.LocalDate
+import java.time.ZoneId
+import kotlin.time.Duration.Companion.minutes
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -39,6 +46,7 @@ import org.robolectric.RuntimeEnvironment.getApplication
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowBuild
 
 /**
  * Draws all screens into the folder that `SEPULKIT_PICTURES` names, so that somebody can look at them
@@ -103,6 +111,58 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             return phone.apply { take(Show.Hosts(hosts)) }
         }
 
+        /** The computers of [phone] need this. */
+        private fun withNeed(phone: Phone, need: Need): Phone {
+            val hosts = phone.hosts!!.map { it.copy(need = need.takeIf { _ -> it.canChange }) }
+            return phone.apply { take(Show.Hosts(hosts)) }
+        }
+
+        private val code =
+            Need(
+                "Enter this code to sign in on server",
+                "Do it at https://github.com/login/device, on this device or any other one.",
+                isUrgent = true,
+                "ABCD-1234",
+                Need.Page("https://github.com/login/device", "GitHub"),
+                listOf(Need.WayOut("Cancel", HostWay.SignOut)),
+            )
+
+        private fun change(): Need {
+            val way = { label: String, decision: HostWay.Decision ->
+                Need.WayOut(label, HostWay.Decide("1", decision))
+            }
+            return Need(
+                "Sepulkit on server wants to change to another version of itself",
+                "Still running: cargo test. Agents start nothing new before that, and go on after it.",
+                isUrgent = true,
+                code = null,
+                page = null,
+                listOf(
+                    way("Not now", HostWay.Decision.CallOff),
+                    way("Stop them and change", HostWay.Decision.Interrupt),
+                    way("Keep waiting", HostWay.Decision.Wait),
+                ),
+            )
+        }
+
+        /** Everything at once that the app can say about itself. */
+        private fun phoneWithNews(): Phone {
+            val phone = phone(listOf(Show.NotSaved("There's no space left on the disk.")))
+            val hosts = phone.hosts!!.map { it.copy(version = "99.0.0", alerts = Alerts.On) }
+            return phone.apply { take(Show.Hosts(hosts)) }
+        }
+
+        /** The phone was locked twice today, and has stopped the app each time. */
+        private fun stoppedTwice(context: Context): Pulse {
+            val pulse = Pulse(context.getSharedPreferences("pulse", Context.MODE_PRIVATE))
+            val noon = LocalDate.now().atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            for (minute in listOf(1, 45, 55, 100)) {
+                val passed = minute.minutes.inWholeMilliseconds
+                pulse.beat(Moment(1, passed, noon + passed))
+            }
+            return pulse
+        }
+
         private fun viewed(): Viewed {
             val shown = { name: String ->
                 Viewed.Shown(Pictures.Source.Here(drawing(name, 900, 1_600)), name)
@@ -136,10 +196,10 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                 }
             val others =
                 listOf(
-                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, null, null, {}, {}) },
+                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}) },
                     "welcome" to
                         Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
-                            SessionsScreen(it, {}, {}, {}, {}, null, null, {}, {})
+                            SessionsScreen(it, {}, {}, {}, {}, {})
                         },
                     "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
                     "folders" to Screen({ phone() }) { FolderScreen(it, recentFolders) },
@@ -161,14 +221,42 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
                     "scanner" to Screen({ phone() }) { Scanner({}, {}) },
-                    "undecided" to
-                        Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}, it.hosts!!.first(), {}, {}) },
+                    "news" to
+                        Screen(::phoneWithNews) { phone ->
+                            val wishes = Wishes(LocalContext.current).apply { noteLostKey(true) }
+                            SessionsScreen(phone, {}, {}, {}, {}, {}) {
+                                News(phone, wishes, stoppedTwice(LocalContext.current), {}, {}, {})
+                            }
+                        },
+                    "menu" to
+                        Screen({ phone() }) {
+                            val key = SessionKey("server", "1")
+                            val title = "Make the cache faster, and add a test for a damaged index"
+                            val chosen = Chosen(key, title, "server", false, false, false, null)
+                            Column(Modifier.background(look.background)) {
+                                SessionActions(chosen, {}, {}) {}
+                                val away = "laptop isn't there, so nothing about this can be changed."
+                                SessionActions(chosen.copy(refusal = away), {}, {}) {}
+                            }
+                        },
+                    "sign-in" to
+                        Screen({ withNeed(phone(), code) }) { SessionsScreen(it, {}, {}, {}, {}, {}) },
+                    "change" to
+                        Screen({ withNeed(phone(scene("work")), change()) }) {
+                            val session = (scene("work").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {})
+                        },
                     "hear" to
-                        Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, {}, {}) },
+                        Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, false, {}, {}) },
+                    "hear-vivo" to
+                        Screen({ phone() }) {
+                            ShadowBuild.setManufacturer("vivo")
+                            HearScreen(Hears.NowAndThen, it.hosts!!, true, {}, {})
+                        },
                     "settings" to
                         Screen({ phone() }) {
                             val context = LocalContext.current
-                            SettingsScreen(Wishes(context), Updates(context), it.hosts!!, true, {}, {}, {})
+                            SettingsScreen(Wishes(context), Updates(context), it.hosts!!, false, true, {}, {}, {})
                         },
                     "this-app" to
                         Screen({ phone() }) {

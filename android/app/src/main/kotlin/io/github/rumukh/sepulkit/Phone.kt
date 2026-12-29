@@ -12,6 +12,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
 /**
+ * Something that's said for a moment, wherever the user is. Mostly, it's what didn't work. With a
+ * [label], they can do something about it.
+ */
+class Word(val text: String, val label: String? = null, val act: () -> Unit = {})
+
+/**
  * Everything that the screens show. Rust decides about it, and this only remembers what it has said
  * last. All of it belongs to the main thread.
  */
@@ -38,13 +44,21 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** Why the app can't do anything at all. */
     var problem: String? by mutableStateOf(null)
 
-    /** What didn't work, for the user. The first one is shown. */
-    val problems = mutableStateListOf<String>()
+    /** Why nothing that the user writes gets to the disk at the moment. */
+    var notSaved: String? by mutableStateOf(null)
+        private set
+
+    /** What the user should hear, one after the other. */
+    val words = mutableStateListOf<Word>()
 
     /** The last one that was looked at is at the end. */
     private val conversations = LinkedHashMap<SessionKey, Conversation>()
 
     fun order(order: Order) = send(order)
+
+    fun say(word: Word) {
+        if (words.none { it.text == word.text }) words += word
+    }
 
     /** It's empty until Rust has said something about it. */
     fun conversation(session: SessionKey): Conversation =
@@ -87,7 +101,8 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             is Show.Attached -> conversation(show.session).take(show)
             is Show.Image -> pictures.take(show)
             is Show.Returned -> conversations[show.session]?.takeBack(show.text)
-            is Show.Problem -> if (show.text !in problems) problems += show.text
+            is Show.Problem -> say(Word(show.text))
+            is Show.NotSaved -> notSaved = show.problem
             // These are for the background, see there.
             is Show.Notice,
             is Show.NoticeOver,

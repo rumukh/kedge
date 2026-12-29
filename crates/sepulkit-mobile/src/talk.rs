@@ -124,6 +124,8 @@ pub struct Talk {
     /// What Kotlin knows about that.
     pub told: Option<message::Talk>,
     pub is_open: bool,
+    /// The user has marked it as new, so it stays that until they open it again.
+    pub stays_new: bool,
     /// The turn that the user has just stopped.
     pub stopping: Option<String>,
     /// Why there's nothing to see.
@@ -164,6 +166,7 @@ impl Talk {
             about: Pace::new(ABOUT_PAUSE),
             told: None,
             is_open: false,
+            stays_new: false,
             stopping: None,
             trouble: None,
             is_followed: false,

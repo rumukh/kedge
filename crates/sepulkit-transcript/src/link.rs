@@ -1,6 +1,6 @@
 //! Where links lead, and what they may say about it.
 
-use std::ops::Range;
+use std::{net::IpAddr, ops::Range};
 
 use url::{Host, Position, Url};
 
@@ -79,6 +79,28 @@ impl Target {
             _ => url.host_str(),
         });
         place.map_or_else(|| self.short(), str::to_owned)
+    }
+
+    /// Whether it only works on the computer that the chat is on. That goes for its files, and for
+    /// addresses such as `localhost`: everywhere else, they'd lead to another computer.
+    pub fn is_only_there(&self) -> bool {
+        let is_here = |ip: IpAddr| {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || ip.is_unspecified()
+        };
+        let url = match self {
+            Self::Address(address) => Url::parse(address).ok(),
+            Self::File { .. } => return true,
+        };
+        match url.as_ref().and_then(Url::host) {
+            Some(Host::Domain(name)) => {
+                let name = name.trim_end_matches('.');
+                name == "localhost" || name.ends_with(".localhost")
+            }
+            Some(Host::Ipv4(ip)) => is_here(ip.into()),
+            Some(Host::Ipv6(ip)) => is_here(ip.into()),
+            None => false,
+        }
     }
 }
 
@@ -497,6 +519,32 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(target(link), expected, "{link}");
+        }
+    }
+
+    #[test]
+    fn some_things_only_work_where_the_chat_is() {
+        for link in [
+            "http://localhost:3000/a",
+            "https://LOCALHOST",
+            "https://localhost./",
+            "http://127.0.0.1:8080?a",
+            "http://127.1/",
+            "http://me@app.localhost/",
+            "http://[::1]:80/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://0.0.0.0:5173",
+            "/etc/hosts",
+        ] {
+            assert!(target(link).unwrap().is_only_there(), "{link}");
+        }
+        for link in [
+            "https://example.com/?to=localhost",
+            "https://localhost.example.com",
+            "http://192.168.1.7:3000",
+            "mailto:me@localhost",
+        ] {
+            assert!(!target(link).unwrap().is_only_there(), "{link}");
         }
     }
 

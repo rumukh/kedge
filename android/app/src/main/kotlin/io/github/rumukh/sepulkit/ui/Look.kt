@@ -196,6 +196,8 @@ fun space(factor: Float): Dp = with(LocalDensity.current) { (16.sp * factor).toD
 @Composable
 fun Theme(isDark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
     val look = if (isDark) Look.dark else Look.light
+    // What's said for a moment at the bottom of the screen stands out from everything else.
+    val opposite = if (isDark) Look.light else Look.dark
     val soft = if (isDark) Color(0xff2c3a41) else Color(0xffe6eef2)
     val raised = if (isDark) Color(0xff25272b) else Color(0xffffffff)
     val empty = if (isDark) darkColorScheme() else lightColorScheme()
@@ -213,6 +215,9 @@ fun Theme(isDark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Un
             onTertiary = look.onAccent,
             tertiaryContainer = soft,
             onTertiaryContainer = look.text,
+            inverseSurface = opposite.background,
+            inverseOnSurface = opposite.text,
+            inversePrimary = opposite.accent,
             background = look.background,
             onBackground = look.text,
             surface = look.background,

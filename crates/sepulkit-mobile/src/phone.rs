@@ -6,6 +6,7 @@
 
 mod ears;
 mod images;
+mod manage;
 mod start;
 
 use std::{
@@ -27,6 +28,7 @@ use sepulkit_desktop::{
     memory::Notebook,
     message as prompts,
     note::Note,
+    notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
     store::{self, Start as NewStart, State, Store},
     work::When,
@@ -228,6 +230,7 @@ struct Core {
 impl Core {
     async fn run(mut self, mut queue: UnboundedReceiver<Event>) {
         self.load();
+        let mut trouble = self.store.problem();
         loop {
             let now = Instant::now();
             let due = [self.rest(now), self.show_news(now)];
@@ -240,6 +243,11 @@ impl Core {
                     None => return,
                 },
                 () = at(due) => None,
+                Ok(()) = trouble.changed() => {
+                    let problem = trouble.borrow_and_update().clone();
+                    self.tell(Show::NotSaved { problem });
+                    None
+                }
             };
             let rest = std::iter::from_fn(|| queue.try_recv().ok());
             for event in first.into_iter().chain(rest).take(AT_ONCE) {
@@ -380,6 +388,20 @@ impl Core {
                 let device = host.device().ok_or("There's no such device.")?;
                 known.rename(&device, &name).map(drop)
             }),
+            Order::Settle { host, way } => {
+                let Some(host) = self.host(&host) else { return };
+                match host.refusal(Instant::now()) {
+                    Some(text) => self.tell(Show::Problem { text }),
+                    None => self.try_to(way.go(host.link.clone())),
+                }
+            }
+            Order::Retitle { session, title } => self.retitle(&session, &title),
+            Order::Archive {
+                session,
+                is_archived,
+            } => self.archive(&session, is_archived),
+            Order::MarkRead { session, is_read } => self.mark_read(&session, is_read),
+            Order::Delete { session } => self.delete(&session),
             Order::List { search, most } => {
                 self.wanted = Wanted { search, most };
                 self.list_news.note();
@@ -742,6 +764,10 @@ impl Core {
                     self.hosts_news.note();
                     self.note_talks(id);
                     self.settle(id);
+                    if self.host(id).is_some_and(|host| host.waiting.is_some()) {
+                        // Another version is ready. It's only worth a word if that takes a while.
+                        self.look_again();
+                    }
                 }
                 News::Models => {
                     self.tell_models(id);
@@ -820,6 +846,7 @@ impl Core {
         self.talks.insert(0, talk);
         let talk = &mut self.talks[0];
         talk.is_open = true;
+        talk.stays_new = false;
         talk.told = None;
         talk.about.note();
         talk.show_from_start();
@@ -1178,7 +1205,35 @@ fn show_host(host: &Host, alerts: Alerts, now: Instant) -> message::Host {
         seen: seen.map(|seen| seen.as_millisecond()),
         version: about.map(|about| about.identity.version.clone()),
         alerts,
+        need: need(host, now),
     }
+}
+
+/// `None` if it's about the connection, because that's said in another way.
+fn need(host: &Host, now: Instant) -> Option<message::Need> {
+    let hurdle = Hurdle::of(host, now)?;
+    let (code, page) = match &hurdle {
+        Hurdle::Connecting { .. } | Hurdle::NoHost(_) | Hurdle::NotPaired => return None,
+        Hurdle::EnterCode { address, code } => (Some(code.clone()), notice::page(address)),
+        _ => (None, None),
+    };
+    let (title, text) = hurdle.text(host);
+    let ways = hurdle.ways(host).into_iter();
+    let ways = ways.map(|way| message::WayOut {
+        label: way.label().into(),
+        way,
+    });
+    Some(message::Need {
+        title,
+        text,
+        is_urgent: hurdle.is_urgent(),
+        code,
+        page: page.map(|page| message::Page {
+            address: page.address,
+            name: page.name,
+        }),
+        ways: ways.collect(),
+    })
 }
 
 /// Everything about a conversation, except for its rows.
@@ -1228,6 +1283,7 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,
         is_new: false,
+        is_archived: entry.is_some_and(|entry| entry.is_archived),
         model: choice.map(|choice| describe(choice, host)),
         price: start::price(&extra),
         choice: choice.map(|choice| start::describe_choice(choice, host)),

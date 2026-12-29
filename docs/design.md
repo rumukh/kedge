@@ -654,11 +654,12 @@ What an attacker in the same network can still do: see that two devices talk to 
 It shows what the agents do on the user's computers, and lets them answer, write and stop from their phone. No agent runs on the phone, and nothing goes through Google or any other server. [android.md](android.md) says how to build and test it.
 
 - **Two halves.** Rust decides, with the same code as the desktop app: connections, the list of sessions, the rows of a conversation, when a button counts, and how prompts get to a host. Kotlin with Jetpack Compose draws that. They send each other messages and never wait for each other, so typing and scrolling don't depend on the network.
-- **Android ends apps whenever it likes.** Drafts, prompts that wait, the place in a conversation and what the phone has rung for are on its disk before that can matter.
+- **Android ends apps whenever it likes.** Drafts, prompts that wait, the place in a conversation and what the phone has rung for are on its disk before that can matter. If nothing gets there, for example because the disk is full, the app says so.
 - **The key of the phone** is encrypted with one in the Android Keystore, which nobody can copy. None of it is ever in a backup.
 - **Before a computer does something,** the phone makes sure who's there, unless somebody has unlocked it in the last five minutes. The user can change that. Reading, denying and stopping always work.
-- **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that.
+- **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that. Nothing of another app can be above it either: Android takes that away, and before Android 12, such an answer doesn't count. TalkBack says what a diff adds and removes.
 - **Without a connection,** what's on the screen stays there, and says since when it's old. What the user writes waits. An answer to a question doesn't: it would only count later, when nobody expects it any more, so the user learns at once that it doesn't.
+- **What a computer needs** is said in the list and in its conversations: a sign-in, or a decision about commands that keep it from changing to another version. The user can do that from here, because maybe nobody is there. The words and the rules for it are the same as in the window.
 - **Images** are loaded when somebody is about to see them, and Android may delete them again at any time. The user's own pictures are made ready for a model on the phone, and the place where a photo was taken stays there. Like the text, they wait for a connection.
 - **A release of the rest never waits for the app.** The app follows a few minutes later, signed with a key that only the jobs of a tag can use. It looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
 
@@ -666,12 +667,13 @@ It shows what the agents do on the user's computers, and lets them answer, write
 
 | | What Android needs for it |
 |---|---|
-| At once | A service with a small notification that's always there. Then the app also keeps its network while the phone sleeps |
+| At once | A service with a small notification that's always there, and no limits for its battery. Then the app also keeps its network while the phone sleeps |
 | Within a quarter of an hour | Only an alarm. Android can take up to 18 minutes |
 | Not at all | Nothing. The user only hears something while the app is open |
 
 - **Each reason rings once,** also if Android has ended the app in between. Of several new ones, only the most urgent one makes a sound.
 - **Nothing rings for whoever sees it already,** in the list or in the conversation. But if nobody has touched the phone for a minute, they may be gone, although the screen is still on.
+- **Some makers stop every app while the phone is locked,** also one with such a service, and its alarm is gone after that. A vivo X300 Pro with OriginOS 7 does it within three seconds. If the user lets the app use the battery in the background, it rings two seconds after the question, as it should. So the app says what to choose on such a phone. If it wasn't able to work for half an hour, the list says from when to when, and leads to that choice.
 - **What's on its way still gets there.** Whoever allows something and puts the phone away at once doesn't have to think about it: the large connection stays until the host has answered. If that takes longer than a minute, the phone asks again.
 - **A locked phone** only says that an agent needs an answer, and not which one or what for, if the user has told Android to hide such things.
 

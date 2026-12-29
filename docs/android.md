@@ -21,11 +21,15 @@ needs for that is in [Sepulkit on a server](server.md).
 
 - **What needs you comes first,** in the list and in the notifications. A tap leads straight to the
   question. "Allow" only works once you've seen all of it.
+- **Hold a session** to rename it, to mark it as new, to put it away or to delete it. A search also finds
+  what's in the archive.
 - **Without a connection,** you can still write, add pictures and start sessions. That goes out as soon
   as a computer is there again, and only once.
 - **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an
   hour, or not at all while the app is closed. "At once" needs a small notification that's always there,
-  because Android ends such an app otherwise. No push service of anybody is involved.
+  because Android ends such an app otherwise. No push service of anybody is involved. Some phones, such
+  as those from vivo, stop all apps while they're locked, until you allow this one to use the battery in
+  the background. The app says what to choose there, and tells you if it was stopped.
 - **Your fingerprint** or your PIN is needed before a computer does something, unless the phone was
   unlocked in the last five minutes. That's in the settings, too.
 - **A later version:** the settings can look for one, and only do that when you want it. If a computer

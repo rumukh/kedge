@@ -319,7 +319,8 @@ impl Core {
         if !self.is_attentive(Instant::now()) {
             return;
         }
-        let open = self.talks.iter().filter(|talk| talk.is_open);
+        let open = self.talks.iter();
+        let open = open.filter(|talk| talk.is_open && !talk.stays_new);
         let open: Vec<SessionKey> = open.map(|talk| talk.key.clone()).collect();
         for key in open {
             let Some(host) = self.host_mut(&key.host) else {

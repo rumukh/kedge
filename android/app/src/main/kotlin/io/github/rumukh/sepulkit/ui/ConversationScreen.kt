@@ -82,11 +82,18 @@ fun ConversationScreen(
     }
     var choosesModel by rememberSaveable { mutableStateOf(false) }
     val chooseModel = { choosesModel = true }
+    var isChosen by remember { mutableStateOf(false) }
     val about = conversation.about ?: About()
     Column(Modifier.fillMaxSize().background(look.background).navigationBarsPadding().imePadding()) {
         val host = phone.hosts?.find { it.id == session.host }
         val isMissing = host?.connection == Connection.Away || host?.connection == Connection.LockedOut
-        Bar(about.title, whereItIs(host, about, conversation.rows.isNotEmpty()), back, isMissing)
+        Bar(about.title, whereItIs(host, about, conversation.rows.isNotEmpty()), back, isMissing) {
+            if (conversation.about != null && !about.isGone) {
+                IconButton({ isChosen = true }) { Picture(Icon.More, "More", size = 24.dp, color = look.text) }
+            }
+        }
+        phone.notSaved?.let { NotSaved(it) }
+        host?.need?.let { NeedView(host, it, phone, Modifier.padding(top = 4.dp)) }
         val trouble = about.trouble
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
@@ -108,7 +115,19 @@ fun ConversationScreen(
         val models = phone.models[session.host].orEmpty()
         ModelSheet(models, about, conversation::use) { choosesModel = false }
     }
+    if (isChosen) SessionMenu(chosen(session, about), phone, back) { isChosen = false }
     conversation.viewed?.let { Viewer(it, phone.pictures) { conversation.viewed = null } }
+}
+
+private fun chosen(session: SessionKey, about: About): Chosen {
+    val refusal =
+        when {
+            about.isNew -> null
+            !about.isThere -> "${about.place} isn't there, so nothing about this can be changed."
+            else -> about.onlyWatched
+        }
+    // Whoever looks at it has seen it.
+    return Chosen(session, about.title, about.place, about.isNew, isRead = true, about.isArchived, refusal)
 }
 
 /** Where a session is, or why what the user sees of it isn't the latest. */
@@ -182,12 +201,17 @@ fun Bar(
     }
 }
 
-/** A sentence in the middle of an empty screen. */
+/** A sentence in the middle of an empty screen, and maybe what the user can do about it. */
 @Composable
-fun Hint(text: String) {
-    Box(Modifier.fillMaxSize().padding(32.dp), Alignment.Center) {
+fun Hint(text: String, label: String? = null, act: () -> Unit = {}) {
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        Alignment.CenterHorizontally,
+    ) {
         val style = look.body.copy(color = look.quiet, textAlign = TextAlign.Center)
         Text(text, Modifier.widthIn(max = 360.dp), style = style)
+        if (label != null) Outlined(act, Modifier.heightIn(min = 48.dp)) { Text(label) }
     }
 }
 

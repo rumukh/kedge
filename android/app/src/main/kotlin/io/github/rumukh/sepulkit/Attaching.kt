@@ -39,7 +39,7 @@ class Attaching(private val context: Context, private val phone: Phone) {
         add(conversation) { photo.readBytes().also { photo.delete() } to null }
 
     fun fails(problem: String) {
-        phone.problems += problem
+        phone.say(Word(problem))
     }
 
     private fun add(conversation: Conversation, read: () -> Pair<ByteArray, String?>) {

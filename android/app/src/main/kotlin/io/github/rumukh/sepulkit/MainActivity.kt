@@ -1,8 +1,10 @@
 package io.github.rumukh.sepulkit
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -18,6 +20,8 @@ class MainActivity : ComponentActivity() {
     /** The user has tapped on a notification, so they want to see this. */
     private var wanted: SessionKey? by mutableStateOf(null)
 
+    private lateinit var lock: Lock
+
     /** When somebody has touched the screen for the last time, as far as Rust knows. */
     private var touched = 0L
 
@@ -27,8 +31,10 @@ class MainActivity : ComponentActivity() {
         // Android gives an app its first intent again whenever it comes back from the past.
         val isOld = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         if (savedInstanceState == null && !isOld) wanted = sessionOf(intent)
+        // Older versions of Android only say whether there's something, see `Lock`.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) window.setHideOverlayWindows(true)
         val app = application as App
-        val lock = Lock(this, app.wishes)
+        lock = Lock(this, app.wishes) { app.core.phone.say(Word(it)) }
         setContent {
             CompositionLocalProvider(LocalGate provides lock) {
                 Theme {
@@ -38,6 +44,7 @@ class MainActivity : ComponentActivity() {
                         app.updates,
                         app.background,
                         lock::hasLock,
+                        app.core::tryAgain,
                         wanted,
                     ) {
                         wanted = null
@@ -52,6 +59,11 @@ class MainActivity : ComponentActivity() {
         wanted = sessionOf(intent)
     }
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        lock.isCovered = event.flags and COVERED != 0
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun onUserInteraction() {
         super.onUserInteraction()
         val now = SystemClock.uptimeMillis()
@@ -62,6 +74,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
+        const val COVERED =
+            MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+
         const val OFTEN = 5_000L
     }
 }
