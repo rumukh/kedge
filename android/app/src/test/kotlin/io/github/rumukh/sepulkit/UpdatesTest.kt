@@ -1,6 +1,8 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.os.Looper
 import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
@@ -25,7 +27,7 @@ class UpdatesTest {
     private val context = ApplicationProvider.getApplicationContext<Application>()
     private val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
     private val address = "http://127.0.0.1:${server.address.port}"
-    private val updates = Updates(context, "$address/latest", "0.5.0")
+    private var updates = Updates(context, "$address/latest", "0.5.0")
 
     /** What the server says for each path. */
     private val answers = mutableMapOf<String, Pair<Int, ByteArray>>()
@@ -106,7 +108,7 @@ class UpdatesTest {
             listOf(
                 release("v0.5.0", app(1_000, hash)),
                 release("v0.4.9", app(1_000, null)),
-                // The app comes a few minutes after everything else.
+                // The one of 0.6.0 has never come.
                 release("v0.6.0", """{ "name": "SHA256SUMS", "size": 1, "browser_download_url": "x" }"""),
             )) {
             answer("/latest", other)
@@ -140,6 +142,23 @@ class UpdatesTest {
         }
         assertEquals(context.packageName, installer.mySessions.single().appPackageName)
         waitForAnswer()
+    }
+
+    @Test
+    fun `only a version for tests gives way to one with another key`() {
+        answer("/latest", release("v0.6.0", app(1_000, null)))
+        for ((version, page) in listOf("0.6.0-ci.6" to "$address/about", "0.5.0" to null)) {
+            updates = Updates(context, "$address/latest", version)
+            later()
+            // What Android says about it.
+            val answer = Intent("installed").setPackage(context.packageName)
+            context.sendBroadcast(
+                answer.putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE_CONFLICT)
+            )
+            val state = waitFor<Updates.State.Failed>() as Updates.State.Failed
+            assertEquals(page, state.page)
+            assertEquals(page != null, "remove this app" in state.problem)
+        }
     }
 
     @Test

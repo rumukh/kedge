@@ -65,7 +65,8 @@ class Updates(
         /** Android wants to know from the user whether that's all right. */
         data class Asks(val release: Release, val question: Intent) : State
 
-        data class Failed(val problem: String) : State
+        /** [page] helps with it. */
+        data class Failed(val problem: String, val page: String? = null) : State
     }
 
     var state: State by mutableStateOf(State.Unknown)
@@ -154,7 +155,7 @@ class Updates(
             } catch (_: SerializationException) {
                 throw IOException("GitHub has said something that this app doesn't understand.")
             }
-        // The app comes a few minutes after everything else, and maybe not with every release.
+        // Maybe there's no app in it.
         val file = latest.files.find { it.name == NAME }
         return Release(
             version = if (file == null) "" else latest.tag.removePrefix("v"),
@@ -243,12 +244,27 @@ class Updates(
             PackageInstaller.STATUS_SUCCESS -> {}
             // The user doesn't want it now.
             PackageInstaller.STATUS_FAILURE_ABORTED -> state = State.Later(release)
+            PackageInstaller.STATUS_FAILURE_CONFLICT -> state = hasOtherKey(release)
             else -> {
                 val why = answer.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                 state = State.Failed("Android doesn't install it: ${why ?: "it doesn't say why"}")
             }
         }
     }
+
+    private fun hasOtherKey(release: Release) =
+        if ("-ci." in current) {
+            State.Failed(
+                "This version was only for tests, so the real one can't replace it. Open its page, remove " +
+                    "this app, and install the one from there. Then pair this phone again.",
+                release.about,
+            )
+        } else {
+            State.Failed(
+                "Somebody else has signed version ${release.version}, so Android doesn't install it. " +
+                    "Please don't do it by hand either, and tell us on GitHub."
+            )
+        }
 
     companion object {
         private const val ANSWER = "installed"

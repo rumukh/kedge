@@ -71,7 +71,11 @@ fun ThisApp(updates: Updates, showLicences: () -> Unit) {
                     TextButton({ browser.openUri(state.release.about) }) { Text("What's new?") }
                 }
                 is State.Asks -> TextButton({ updates.ask(state.question) }) { Text("Go on") }
-                is State.Failed -> TextButton(updates::look) { Text("Try again") }
+                is State.Failed -> {
+                    val page = state.page
+                    if (page == null) TextButton(updates::look) { Text("Try again") }
+                    else TextButton({ browser.openUri(page) }) { Text("Open its page") }
+                }
                 State.Looking,
                 is State.Coming -> {}
             }
