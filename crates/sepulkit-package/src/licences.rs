@@ -339,13 +339,14 @@ impl Package {
         if UNDER_APACHE.contains(&&*self.name) {
             texts.extend(apache()?);
         }
-        find_texts(folder, &mut texts).map_err(failed)?;
+        find_texts(folder, true, &mut texts).map_err(failed)?;
         if let Some(file) = &self.license_file {
             texts.extend(read(&folder.join(file)).map_err(failed)?);
         }
         if texts.is_empty() && self.source.is_none() {
-            // Those of a workspace have their licence at its top.
-            find_texts(root, &mut texts).map_err(failed)?;
+            // Those of a workspace have their licence at its top. Below that can be what earlier builds
+            // have made, also the very list that this is for. With each build, it would get longer.
+            find_texts(root, false, &mut texts).map_err(failed)?;
         }
         let place = match self.source {
             Some(_) => format!("https://crates.io/crates/{}/{}", self.name, self.version),
@@ -360,9 +361,9 @@ impl Package {
     }
 }
 
-/// Looks for licences and notices in a folder and everything below it. If a package has something
-/// from others in it, their licence is mostly there, too.
-fn find_texts(folder: &Path, texts: &mut BTreeSet<String>) -> io::Result<()> {
+/// Looks for licences and notices in a folder, and maybe in everything below it. If a package has
+/// something from others in it, their licence is mostly there, too.
+fn find_texts(folder: &Path, goes_deeper: bool, texts: &mut BTreeSet<String>) -> io::Result<()> {
     let lower = |path: &Path| {
         let name = path.file_name().unwrap_or_default();
         name.to_string_lossy().to_lowercase()
@@ -375,8 +376,8 @@ fn find_texts(folder: &Path, texts: &mut BTreeSet<String>) -> io::Result<()> {
             // Another package, or something that doesn't belong to this one.
             let is_foreign = path.join("Cargo.toml").exists()
                 || [".git", "node_modules", "target"].contains(&&*name);
-            if !is_foreign {
-                find_texts(&path, texts)?;
+            if goes_deeper && !is_foreign {
+                find_texts(&path, goes_deeper, texts)?;
             }
         } else if (is_for_licences || is_name_of_text(&name)) && !is_name_of_code(&name) {
             texts.extend(read(&path)?);
@@ -509,6 +510,7 @@ mod tests {
             folder,
             &[
                 ("LICENSE", "for the whole workspace"),
+                ("phone/build/licences.txt", "from an earlier build"),
                 ("used/LICENSE-MIT", "\r\nthe same text  \r\n\r\nby a\r\n"),
                 ("used/vendor/zlib/NOTICE.txt", "a notice"),
                 ("used/src/licenses/BSD.txt", "text in a folder"),
@@ -533,6 +535,7 @@ mod tests {
             "fn code",
             "no licence",
             "only for tests",
+            "from an earlier build",
             "other-system",
             "makes",
             "musl",

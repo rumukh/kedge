@@ -19,11 +19,19 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Everything that makes a computer do something goes through here. */
+/** Everything that makes a computer do something goes through here, one thing after the other. */
 fun interface Gate {
-    fun pass(act: () -> Unit)
+    /**
+     * In a [place] where somebody does many things in a row, such as a game, they're only asked once,
+     * until they leave it.
+     */
+    fun pass(place: Any?, act: () -> Unit)
+
+    fun pass(act: () -> Unit) = pass(null, act)
 }
 
 /**
@@ -39,17 +47,38 @@ class Lock(
     /** Something of another app was above this one when somebody touched it the last time. */
     var isCovered = false
 
-    override fun pass(act: () -> Unit) {
+    /** Where somebody is who doesn't have to say again who they are. */
+    private var inside: Any? = null
+
+    private val line = Mutex()
+
+    private var isAsking = false
+
+    override fun pass(place: Any?, act: () -> Unit) {
         // Whoever sees something else than what's here can't mean this.
         if (isCovered) {
             return say("Another app covers a part of this one, so that didn't count. Close it first.")
         }
         val asks = wishes.asks
         if (asks == Asks.Never || !hasLock()) return act()
-        activity.lifecycleScope.launch {
-            val isKnown = asks == Asks.AfterAWhile && withContext(Dispatchers.Default) { isFresh() }
-            if (isKnown) act() else ask(act)
+        if (place != null && place === inside) return act()
+        val enter = {
+            if (place != null) inside = place
+            act()
         }
+        activity.lifecycleScope.launch {
+            // A tap that comes later can't be the first one.
+            val isKnown =
+                line.withLock {
+                    asks == Asks.AfterAWhile && withContext(Dispatchers.Default) { isFresh() }
+                }
+            if (isKnown) enter() else ask(enter)
+        }
+    }
+
+    /** Nobody looks at the app any more. */
+    fun leave() {
+        inside = null
     }
 
     /** Without a lock screen, there's nothing that the phone could ask for. */
@@ -95,6 +124,8 @@ class Lock(
     }
 
     private fun ask(act: () -> Unit) {
+        if (isAsking) return
+        isAsking = true
         val prompt =
             BiometricPrompt.Builder(activity)
                 .setTitle("Is it you?")
@@ -107,8 +138,14 @@ class Lock(
         }
         val answer =
             object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) =
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    isAsking = false
                     act()
+                }
+
+                override fun onAuthenticationError(code: Int, message: CharSequence) {
+                    isAsking = false
+                }
             }
         prompt.build().authenticate(CancellationSignal(), activity.mainExecutor, answer)
     }

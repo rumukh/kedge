@@ -7043,6 +7043,7 @@ version = "0.5.0"
 dependencies = [
  "ahp",
  "ahp-types",
+ "base64",
  "image",
  "jiff 0.2.46",
  "jni",
@@ -7051,6 +7052,7 @@ dependencies = [
  "sepulkit-editor",
  "sepulkit-highlight",
  "sepulkit-link",
+ "sepulkit-panels",
  "sepulkit-transcript",
  "serde",
  "serde_json",

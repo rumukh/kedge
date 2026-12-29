@@ -3,7 +3,7 @@
 //! `Messages.kt` has the same types. The tests of both sides read the same examples, so neither can
 //! change without the other one.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use sepulkit_desktop::{
     key::{HostId, SessionKey},
@@ -160,6 +160,83 @@ pub enum Order {
     /// The user doesn't want to send this any more, wherever it waits. `prompt` is the ID from
     /// [`Waiting`].
     TakeBack { session: SessionKey, prompt: String },
+    /// The user looks at this panel now, and [`Show::Panel`] has what's in it.
+    OpenPanel { panel: PanelKey },
+    /// They have left it.
+    ClosePanel { panel: PanelKey },
+    /// They do something in it.
+    InPanel { panel: PanelKey, what: Did },
+}
+
+/// A panel of an extension, in one session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelKey {
+    pub session: SessionKey,
+    pub extension: String,
+    pub panel: String,
+}
+
+/// What the user does in a panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Did {
+    /// On a button.
+    Tap {
+        id: String,
+    },
+    Check {
+        id: String,
+        is_checked: bool,
+    },
+    Choose {
+        id: String,
+        value: String,
+    },
+    /// A row of a list.
+    Select {
+        list: String,
+        key: String,
+    },
+    /// On a cell of a board, or they've held it.
+    Cell {
+        board: String,
+        row: u32,
+        column: u32,
+        is_long: bool,
+    },
+    /// They have pressed a key while no field was there to take it. It's called as in a browser, such
+    /// as `5`, `Enter` or `Backspace`.
+    Key {
+        key: String,
+    },
+    /// This is in a field now. The `number` is another one each time.
+    Write {
+        id: String,
+        text: String,
+        number: u32,
+    },
+    /// They have finished it.
+    Submit {
+        id: String,
+        text: String,
+        number: u32,
+    },
+    /// They want to see what's new.
+    Refresh,
+    /// Whether they say yes to [`Panel::question`].
+    Answer {
+        is_yes: bool,
+    },
+    /// They have read [`Panel::failed`].
+    HideProblem,
+    /// These rows are on the screen, counted from the first one of the panel.
+    See {
+        first: usize,
+        last: usize,
+        /// They have moved it. Otherwise, the rows have changed.
+        is_moved: bool,
+    },
 }
 
 /// A row of a question that's on the screen, or a part of it.
@@ -245,12 +322,77 @@ pub enum Show {
     Awake { is_needed: bool },
     /// The phone has done what an [`Order::Check`] was for.
     Checked,
+    /// The panels that extensions of this device have for each of its sessions.
+    Panels {
+        host: HostId,
+        panels: Vec<PanelName>,
+    },
+    /// Everything about a panel that's open.
+    Panel { panel: PanelKey, state: Box<Panel> },
+    /// An agent has something for the user to look at.
+    Suggested { panel: PanelKey, title: String },
     /// Something didn't work. It's a sentence for the user.
     Problem { text: String },
     /// Why nothing that the user writes gets to the disk at the moment, or that it does again.
     NotSaved { problem: Option<String> },
     /// This half has a bug and is gone, so the app has to end. After that, it can start again.
     Crashed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelName {
+    pub extension: String,
+    pub panel: String,
+    pub title: String,
+    /// The user can have it load what's new.
+    pub can_refresh: bool,
+}
+
+/// What the user sees of a panel.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Panel {
+    pub title: String,
+    /// Missing until the extension has drawn it for the first time.
+    pub rows: Option<Vec<Piece>>,
+    /// That takes a while now.
+    pub is_late: bool,
+    /// Why there's nothing new to see.
+    pub problem: Option<String>,
+    /// So what's in it is from before that.
+    pub is_old: bool,
+    /// Why the last thing that the user wanted didn't work.
+    pub failed: Option<String>,
+    /// The extension wants to know something before it does what the user wants.
+    pub question: Option<String>,
+    pub is_refreshing: bool,
+    /// The extension wants to know which keys the user presses.
+    pub hears_keys: bool,
+    /// What's in the fields, by their IDs.
+    pub fields: BTreeMap<String, Field>,
+}
+
+/// Some rows of a panel. Those of long lists only come when somebody is about to see them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "are", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Piece {
+    Rows { rows: Vec<Row> },
+    Missing { count: usize },
+}
+
+/// What a field shows. If the `version` is the same as before, whatever the user has written there
+/// stays. It also does if they've written more than what's `seen`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Field {
+    pub text: String,
+    pub version: u32,
+    /// The number of the last [`Did::Write`] or [`Did::Submit`] that this knows about.
+    pub seen: u32,
+    /// All of it is selected, so that whoever writes on starts with an empty field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_selected: bool,
 }
 
 /// A picture that the user is about to send.

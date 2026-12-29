@@ -7,6 +7,7 @@
 mod ears;
 mod images;
 mod manage;
+mod panels;
 mod start;
 
 use std::{
@@ -42,7 +43,7 @@ use sepulkit_link::{
         reach::Way,
     },
 };
-use sepulkit_transcript::want::Want;
+use sepulkit_transcript::{drawings::Painters, want::Want};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -54,8 +55,9 @@ use self::{ears::Ear, images::Added};
 use crate::{
     desk::Desk,
     list::{self, Wanted},
-    message::{self, Alerts, Connection, Notice, Order, Pairing, Show},
+    message::{self, Alerts, Connection, Notice, Order, Pairing, PanelName, Show},
     pace::Pace,
+    panel::Panel,
     talk::{Talk, Trouble},
 };
 
@@ -133,6 +135,10 @@ impl Phone {
             looks: 0,
             loading: HashSet::new(),
             loaded: 0,
+            with_extensions: HashSet::new(),
+            painters: HashMap::new(),
+            panel_names: HashMap::new(),
+            panels: Vec::new(),
             wanted: Wanted::default(),
             notices: HashMap::new(),
             hosts_news: Pace::new(HOSTS_PAUSE),
@@ -217,6 +223,12 @@ struct Core {
     loading: HashSet<(String, Option<u32>)>,
     /// How many have arrived since the app has looked last whether they need too much space.
     loaded: usize,
+    /// The devices whose extensions this follows, what those draw, and which panels they have.
+    with_extensions: HashSet<HostId>,
+    painters: HashMap<HostId, Painters>,
+    panel_names: HashMap<HostId, Vec<PanelName>>,
+    /// The panels that were open lately. The last one comes first.
+    panels: Vec<Panel>,
     wanted: Wanted,
     /// The notifications that are there, as Kotlin knows them.
     notices: HashMap<SessionKey, Notice>,
@@ -312,7 +324,8 @@ impl Core {
             let next = self.show_talk(index, now);
             due = [due, next].into_iter().flatten().min();
         }
-        due
+        let next = self.show_panels(now);
+        [due, next].into_iter().flatten().min()
     }
 
     fn show_talk(&mut self, index: usize, now: Instant) -> Option<Instant> {
@@ -446,15 +459,15 @@ impl Core {
             Order::See {
                 session,
                 first,
+                last,
                 share,
                 is_end,
                 is_moved,
-                ..
             } => {
                 let Some(talk) = self.talk(&session) else {
                     return;
                 };
-                if talk.see(first, share, is_end, is_moved) {
+                if talk.see((first, last), share, is_end, is_moved) {
                     let (chat, place) = (talk.chat.clone(), talk.place().cloned());
                     self.state.remember_place(&session, &chat, place);
                     self.state_news.note();
@@ -536,6 +549,9 @@ impl Core {
                 when,
             } => self.send(&session, &text, when),
             Order::TakeBack { session, prompt } => self.take_back(&session, &prompt),
+            Order::OpenPanel { panel } => self.open_panel(panel),
+            Order::ClosePanel { panel } => self.close_panel(&panel),
+            Order::InPanel { panel, what } => self.in_panel(&panel, what),
         }
     }
 
@@ -648,6 +664,7 @@ impl Core {
         let memory = self.memory(id, "devices");
         self.spawn(blocking(move || fs::remove_file(memory)), |_, _| {});
         self.forget_ear(id);
+        self.forget_extensions(id);
     }
 
     /// Where the app remembers something about a device: in `devices` which sessions it has, and in
@@ -728,6 +745,9 @@ impl Core {
             let _ = arrived.send(());
             return;
         }
+        if let Update::Extensions(update) = update {
+            return self.hear_extensions(id, update);
+        }
         let is_welcome = matches!(update, Update::Welcome(_));
         let Some(host) = self.host_mut(id) else {
             return;
@@ -759,6 +779,7 @@ impl Core {
                     self.list_news.note();
                     self.tell_around(id);
                     self.note_talks(id);
+                    self.look_at_extensions(id);
                 }
                 News::About => {
                     self.hosts_news.note();
@@ -844,7 +865,11 @@ impl Core {
             }
         };
         self.talks.insert(0, talk);
+        let painters = self.painters.get(&session.host);
         let talk = &mut self.talks[0];
+        if index.is_none() {
+            talk.set_painters(painters.cloned().unwrap_or_default());
+        }
         talk.is_open = true;
         talk.stays_new = false;
         talk.told = None;
@@ -857,6 +882,7 @@ impl Core {
             text: text.unwrap_or_default(),
         });
         self.tell_attached(&session, None);
+        self.follow_extensions(&session.host);
         self.follow(&session);
         self.has_seen();
         if self.put_away(&session) {
@@ -965,8 +991,9 @@ impl Core {
                     }
                 });
             }
-            // Nothing on this phone asks for these yet.
-            Want::Draw(_) | Want::Image(_) | Want::Open(_) => {}
+            Want::Draw(order) => self.draw(&session, order),
+            // Kotlin asks for images, and it opens links by itself.
+            Want::Image(_) | Want::Open(_) | Want::Look(_) => {}
             want => {
                 let action = want.action();
                 let is_change = action.is_some();
