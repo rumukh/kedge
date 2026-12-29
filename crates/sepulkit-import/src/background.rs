@@ -9,7 +9,7 @@ use std::{
 
 use sepulkit_core::id::SessionId;
 
-use crate::{Found, FoundState, ImportError, Imported, Importer, List, Progress};
+use crate::{Found, FoundState, ImportError, Imported, Importer, List, Progress, importer::Who};
 
 /// What happens in the background.
 #[derive(Clone, Debug)]
@@ -242,7 +242,12 @@ fn do_round(importer: &Importer, wishes: &Wishes, round: &Round, news: &mut impl
                 false => ControlFlow::Continue(()),
             }
         };
-        let import = || importer.import_if_wanted(session, false, &mut watch);
+        let who = if round.is_asked {
+            Who::User
+        } else {
+            Who::Nobody
+        };
+        let import = || importer.import_if_wanted(session, who, &mut watch);
         // A mistake of ours shouldn't keep all other sessions away.
         let result = catch_unwind(AssertUnwindSafe(import));
         news(match result {

@@ -1,8 +1,18 @@
 //! Where things really are.
+//!
+//! Windows contacts another computer as soon as anyone looks at a path that leads there, and signs in
+//! with the account of the user. So [`other_computer`] has to come before anything else that's done
+//! with a path from a model, from a project or from another device.
 
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
+};
+
+use ignore::{
+    WalkBuilder,
+    gitignore::{Gitignore, GitignoreBuilder},
 };
 
 /// Makes a path from a model absolute. Relative ones start at `folder`, and `~` is the user's
@@ -28,6 +38,9 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn find_target(path: &Path, real: &dyn Fn(&Path) -> io::Result<PathBuf>) -> io::Result<PathBuf> {
+    if without_streams(path) != path {
+        return Err(io::Error::other("a name can't have a colon in it"));
+    }
     // The parts that don't exist, starting with the last one.
     let mut missing = Vec::new();
     let mut start = path;
@@ -83,6 +96,23 @@ fn find_target(path: &Path, real: &dyn Fn(&Path) -> io::Result<PathBuf>) -> io::
     Ok(target)
 }
 
+/// Windows can keep something else inside of a file, as in `a.txt:note`, and `a.txt::$DATA` is `a.txt`
+/// itself. Whoever compares names would take that for another file. So this leaves out what comes after
+/// the colon.
+pub fn without_streams(path: &Path) -> PathBuf {
+    let is_colon = |byte: &u8| *byte == b':';
+    let parts = path.components().map(|part| match part {
+        Component::Normal(name) if cfg!(windows) => {
+            let has_stream = name.as_encoded_bytes().iter().any(is_colon);
+            let name = has_stream.then(|| name.to_string_lossy());
+            let plain = name.as_deref().and_then(|name| name.split(':').next());
+            plain.map_or_else(|| part.as_os_str().to_owned(), Into::into)
+        }
+        part => part.as_os_str().to_owned(),
+    });
+    parts.collect()
+}
+
 /// The real name of a session's scratch folder, whether it exists or not. If there's a link in its
 /// place, this isn't where the link leads. Otherwise that would be the agent's to delete, too.
 pub fn scratch(path: &Path) -> Option<PathBuf> {
@@ -133,8 +163,9 @@ fn leads_to(
     let mut parts = path.components();
     while let Some(part) = parts.next() {
         let next = here.join(part);
+        // `link::$INDEX_ALLOCATION` is the link, too.
         if let Component::Normal(_) = part
-            && let Some(target) = link(&next)
+            && let Some(target) = link(&without_streams(&next))
         {
             let target = here.join(target).join(parts.as_path());
             return match links {
@@ -166,6 +197,92 @@ fn computer(path: &Path) -> Option<String> {
         Prefix::Verbatim(name) if lower(name).starts_with("volume{") => None,
         Prefix::Verbatim(_) | Prefix::DeviceNS(_) => Some(String::new()),
     }
+}
+
+/// Where Git keeps a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    /// What all of its worktrees share, such as `/shop/.git`. It can still have links and `..` in it.
+    pub common: PathBuf,
+    /// Whether this is another worktree than the main one.
+    pub is_worktree: bool,
+}
+
+/// The repository whose checkout starts in a folder. In other worktrees and in submodules, `.git` is a
+/// file that says where the rest is. It may come from anywhere, so if that's on another computer than
+/// the folder, nobody looks there, and there's no repository.
+pub fn repository(folder: &Path) -> Option<Repository> {
+    let git = folder.join(".git");
+    fs::symlink_metadata(&git).ok()?;
+    let is_away = |path: &Path| away_from(folder, path).is_some();
+    if is_away(&git) {
+        return None;
+    }
+    if git.is_dir() {
+        return Some(Repository {
+            common: git,
+            is_worktree: false,
+        });
+    }
+    let own = folder.join(short_text(&git)?.strip_prefix("gitdir:")?.trim());
+    if is_away(&own) || is_away(&own.join("commondir")) {
+        return None;
+    }
+    let Some(common) = short_text(&own.join("commondir")) else {
+        return Some(Repository {
+            common: own,
+            is_worktree: false,
+        });
+    };
+    let common = own.join(common.trim());
+    (!is_away(&common)).then_some(Repository {
+        common,
+        is_worktree: true,
+    })
+}
+
+/// What's in a file with a path in it. Longer ones are something else.
+fn short_text(path: &Path) -> Option<String> {
+    const LONGEST: u64 = 64 << 10;
+    // Opening a named pipe would wait for someone to write to it.
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    let file = fs::File::open(path).ok()?;
+    let length = file.take(LONGEST).read_to_string(&mut text).ok()?;
+    ((length as u64) < LONGEST).then_some(text)
+}
+
+/// Goes through everything in a folder that Git would show, and nothing that's in a `.git`. Whoever uses
+/// it can change everything about it but the filter.
+pub fn walk(folder: &Path) -> WalkBuilder {
+    let excluded = excluded(folder);
+    let mut walk = WalkBuilder::new(folder);
+    // Such as `.github`.
+    walk.hidden(false)
+        // It would go wherever the `.git` files on the way say, see `repository`.
+        .git_exclude(false)
+        .filter_entry(move |entry| {
+            let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+            let hides = |it: &Gitignore| it.matched(entry.path(), is_folder).is_ignore();
+            entry.file_name() != ".git" && !excluded.as_ref().is_some_and(hides)
+        });
+    walk
+}
+
+/// What the user has written into `.git/info/exclude`, if there's something in it.
+fn excluded(folder: &Path) -> Option<Gitignore> {
+    let find = |top: &Path| Some((top.to_owned(), repository(top)?));
+    let (top, repository) = folder.ancestors().find_map(find)?;
+    let list = repository.common.join("info").join("exclude");
+    if away_from(&top, &list).is_some() {
+        return None;
+    }
+    let mut excluded = GitignoreBuilder::new(top);
+    // A line that nobody understands doesn't keep the others from counting.
+    let _ = excluded.add(list);
+    excluded.build().ok().filter(|it| !it.is_empty())
 }
 
 /// Whether a path is a folder or in it. Both have to be real, but parts that don't exist yet can be
@@ -253,6 +370,143 @@ fn without_prefix(path: PathBuf) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Makes `link` lead to a folder.
+    fn link_folder(folder: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(folder, link).unwrap();
+        #[cfg(windows)]
+        {
+            // Unlike other links, this kind needs no special rights.
+            let made = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/j"])
+                .args([link, folder])
+                .output();
+            assert!(made.unwrap().status.success());
+        }
+    }
+
+    fn write(path: PathBuf, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let found = walk(folder).build().map(|entry| {
+            let path = entry.unwrap().into_path();
+            let path = path.strip_prefix(folder).unwrap().to_string_lossy();
+            path.replace('\\', "/")
+        });
+        let mut names: Vec<_> = found.filter(|name| !name.is_empty()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_checkout_says_where_its_repository_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        write(
+            root.join("shop/.git/info/exclude"),
+            "# Mine\n/notes\nsecret-*\n",
+        );
+        write(root.join("shop/.git/worktrees/fix/commondir"), "../..\n");
+        let own = root.join("shop/.git/worktrees/fix");
+        write(
+            root.join("fix/.git"),
+            &format!("gitdir: {}\n", own.display()),
+        );
+        write(
+            root.join("shop/.git/modules/part/HEAD"),
+            "ref: refs/heads/main",
+        );
+        write(
+            root.join("shop/part/.git"),
+            "gitdir: ../.git/modules/part\n",
+        );
+        write(root.join("text/.git"), "It's about git.");
+        write(
+            root.join("long/.git"),
+            &format!("gitdir: {}", "a".repeat(100_000)),
+        );
+
+        let find = |name: &str| {
+            let found = repository(&root.join(name))?;
+            Some((real(&found.common).unwrap(), found.is_worktree))
+        };
+        let git = real(&root.join("shop/.git")).unwrap();
+        assert_eq!(find("shop"), Some((git.clone(), false)));
+        assert_eq!(find("fix"), Some((git.clone(), true)));
+        assert_eq!(
+            find("shop/part"),
+            Some((git.join("modules").join("part"), false))
+        );
+        for name in ["", "text", "long", "missing"] {
+            assert_eq!(repository(&root.join(name)), None, "{name}");
+        }
+        #[cfg(windows)]
+        for away in [
+            r"\\server\share\x",
+            "//server/share/x",
+            r"\\?\UNC\server\share\x",
+        ] {
+            write(root.join("away/.git"), &format!("gitdir: {away}\n"));
+            assert_eq!(repository(&root.join("away")), None, "{away}");
+        }
+
+        // The same is hidden in each of them, wherever somebody starts.
+        for top in ["shop", "fix"] {
+            write(root.join(top).join(".gitignore"), "target\n");
+            for name in [
+                "target/a",
+                "notes/a",
+                "src/notes/a",
+                "src/secret-1",
+                "src/a",
+                ".github/a",
+            ] {
+                write(root.join(top).join(name), "");
+            }
+        }
+        let expected = [
+            ".github",
+            ".github/a",
+            ".gitignore",
+            "src",
+            "src/a",
+            "src/notes",
+            "src/notes/a",
+        ];
+        assert_eq!(names(&root.join("fix")), expected);
+        assert_eq!(names(&root.join("fix/src")), ["a", "notes", "notes/a"]);
+        assert_eq!(names(&root.join("fix/notes")), ["a"]);
+        let mut expected = expected.to_vec();
+        expected.insert(3, "part");
+        assert_eq!(names(&root.join("shop")), expected);
+    }
+
+    #[test]
+    fn a_colon_never_makes_another_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = real(folder.path()).unwrap();
+        write(root.join("own/a.txt"), "a");
+        for name in ["a.txt::$DATA", "a.txt:note", "a.txt:note:$DATA"] {
+            let path = root.join("own").join(name);
+            let plain = if cfg!(windows) {
+                root.join("own").join("a.txt")
+            } else {
+                path.clone()
+            };
+            assert_eq!(without_streams(&path), plain);
+            assert_eq!(target(&path).is_err(), cfg!(windows), "{name}");
+        }
+        #[cfg(windows)]
+        for name in ["own/a.txt::$DATA", "own::$INDEX_ALLOCATION/a.txt"] {
+            let mut long = std::ffi::OsString::from(r"\\?\");
+            long.push(root.join(name.replace('/', "\\")));
+            assert!(target(Path::new(&long)).is_err(), "{name}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_link_to_another_computer_is_never_followed() {
@@ -278,6 +532,7 @@ mod tests {
             (r"C:\p\AWAY\a.txt", "server"),
             (r"C:\p\verbatim\a.txt", "server"),
             (r"C:\p\further\a.txt", "server"),
+            (r"C:\p\away::$INDEX_ALLOCATION\a.txt", "server"),
             (r"C:\p\near\back\a.txt", "server"),
             (r"C:\p\circle", ""),
             (r"\\nas\work\out\a.txt", "server"),
@@ -359,7 +614,7 @@ mod tests {
         let root = real(folder.path()).unwrap();
         let gone = root.join("gone");
         fs::create_dir(&gone).unwrap();
-        crate::testing::link_folder(&gone, &root.join("link"));
+        link_folder(&gone, &root.join("link"));
         fs::remove_dir(&gone).unwrap();
         for path in ["link", "link/new"] {
             assert!(target(&root.join(path)).is_err(), "{path}");
@@ -414,7 +669,7 @@ mod tests {
         fs::create_dir(root.join("inside")).unwrap();
         fs::create_dir(root.join("outside")).unwrap();
         let link = root.join("inside").join("link");
-        crate::testing::link_folder(&root.join("outside"), &link);
+        link_folder(&root.join("outside"), &link);
         let expected = root.join("outside").join("new");
         assert_eq!(target(&link.join("new")).unwrap(), expected);
         // Windows takes `..` out before it looks at links.

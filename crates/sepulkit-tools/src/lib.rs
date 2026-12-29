@@ -7,6 +7,7 @@ use sepulkit_core::{
     message::Part,
     tool::{CallCheck, Tool, ToolOutcome},
 };
+use sepulkit_paths as paths;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -17,7 +18,6 @@ mod edit;
 mod files;
 mod image;
 mod irreversible;
-mod paths;
 pub mod pictures;
 mod process;
 mod read;

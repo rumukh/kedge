@@ -317,27 +317,50 @@ data! {
     }
 }
 
-/// JSON as the model wrote it, usually an object.
+/// JSON that stays as it is until somebody needs its values.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct Arguments(Box<RawValue>);
+pub(crate) struct Json(Box<RawValue>);
 
-impl Default for Arguments {
+/// In bytes. The values of a longer one could take more memory than there is: with nothing but
+/// zeros, it's sixteen times as much as the text.
+const LONGEST_JSON: usize = 16 * 1024 * 1024;
+
+impl Default for Json {
     fn default() -> Self {
         Self(RawValue::NULL.to_owned())
     }
 }
 
+impl Json {
+    pub fn text(&self) -> &str {
+        self.0.get()
+    }
+
+    /// Nothing if it's too long.
+    pub fn value(&self) -> Value {
+        match self.0.get() {
+            text if text.len() <= LONGEST_JSON => serde_json::from_str(text).unwrap_or_default(),
+            _ => Value::Null,
+        }
+    }
+}
+
+/// What the model has written for a call, usually an object.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Arguments(Json);
+
 impl Arguments {
     pub fn text(&self) -> &str {
-        match self.0.get() {
+        match self.0.text() {
             "null" => "{}",
             text => text,
         }
     }
 
     pub fn value(&self) -> Value {
-        serde_json::from_str(self.0.get()).unwrap_or_default()
+        self.0.value()
     }
 }
 
@@ -364,7 +387,7 @@ pub(crate) struct ToolResult {
     pub detailed_content: Option<String>,
     /// The same as `content`, if the tool has something with a structure.
     #[serde(deserialize_with = "lenient")]
-    pub structured_content: Value,
+    pub structured_content: Json,
     #[serde(deserialize_with = "lenient_list")]
     pub binary_results_for_llm: Vec<Binary>,
 }
@@ -601,5 +624,23 @@ mod tests {
         assert_eq!(start.arguments.text(), r#"{"b":1.0, "a":"\u00e9"}"#);
         assert_eq!(start.arguments.value()["a"], "é");
         assert_eq!(ToolStart::default().arguments.text(), "{}");
+    }
+
+    /// Any server of tools can send such a result, and Copilot keeps it.
+    #[test]
+    fn a_long_result_isnt_taken_apart() {
+        let read = |count: usize| -> ToolComplete {
+            let zeros = format!("[{}0]", "0,".repeat(count));
+            let event = format!(
+                r#"{{"type":"t","data":{{"result":{{"content":"c","structuredContent":{zeros}}}}}}}"#
+            );
+            Event::read(event.as_bytes()).unwrap().data()
+        };
+        for (count, expected) in [(2, 3), (10_000_000, 0)] {
+            let result = read(count).result.unwrap();
+            assert_eq!(result.content, "c");
+            let value = result.structured_content.value();
+            assert_eq!(value.as_array().map_or(0, Vec::len), expected);
+        }
     }
 }

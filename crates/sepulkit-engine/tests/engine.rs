@@ -639,6 +639,70 @@ fn a_file_that_cannot_be_loaded_says_why() {
     }
 }
 
+/// The user has agreed to the source, so nothing else may become code.
+#[test]
+fn a_text_never_becomes_code() {
+    let mut host = Host::load(
+        r#"
+    tools: {
+      try: {
+        description: "Tries one of them.",
+        parameters: { how: { type: "string" } },
+        async run({ how }) {
+          const makers = {
+            eval: () => globalThis.eval("6 * 7"),
+            direct: () => eval("6 * 7"),
+            name: () => Function("return 6 * 7")(),
+            fresh: () => new Function("return 6 * 7")(),
+            heir: () => new (class extends Function {})("return 6 * 7")(),
+            plain: () => (() => {}).constructor("return 6 * 7")(),
+            method: () => console.log.constructor("return 6 * 7")(),
+            built: () => Array.prototype.map.constructor("return 6 * 7")(),
+            imported: () => text.constructor("return 6 * 7")(),
+            later: () => (async () => {}).constructor("return 6 * 7")(),
+            steps: () => (function* () {}).constructor("yield 6 * 7")().next().value,
+            laterSteps: async () => (await (async function* () {}).constructor("yield 6 * 7")().next()).value,
+            restored: () => {
+              Object.defineProperty(Function.prototype, "constructor", { value: undefined });
+              return "it was changed";
+            },
+          };
+          return String(await makers[how]());
+        },
+      },
+      fine: {
+        description: "What still works.",
+        run: () => `${(() => {}) instanceof Function} ${typeof Function} ${[1, 2].map((it) => it * 2)}`,
+      },
+    },"#,
+    );
+    for how in [
+        "eval",
+        "direct",
+        "name",
+        "fresh",
+        "heir",
+        "plain",
+        "method",
+        "built",
+        "imported",
+        "later",
+        "steps",
+        "laterSteps",
+    ] {
+        let reply = host.call("try", json!({ "how": how }));
+        let threw = reply["ended"][0]["result"]["threw"]["message"].as_str();
+        let problem = "EvalError: Extensions can't make code while they run.";
+        assert_eq!(threw, Some(problem), "{how}: {reply}");
+    }
+    let reply = host.call("try", json!({ "how": "restored" }));
+    let threw = reply["ended"][0]["result"]["threw"]["message"].as_str();
+    assert!(threw.unwrap().contains("TypeError"), "{reply}");
+    let reply = host.call("fine", json!({}));
+    let done = &reply["ended"][0]["result"]["done"]["text"];
+    assert_eq!(done, "true function 2,4");
+}
+
 #[test]
 fn an_error_that_nobody_handles_is_in_the_log() {
     let mut host = Host::load(

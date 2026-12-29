@@ -57,11 +57,9 @@ pub fn list(sepulkit: &Path, params: &ResourceListParams) -> Result<ResourceList
     let entries = found.filter_map(|found| {
         // Other names can't be written as text, so nobody could ask for them.
         let name = found.file_name().into_string().ok()?;
-        let is_folder = match found.file_type() {
-            // Where the link leads is what counts.
-            Ok(kind) if kind.is_symlink() => fs::metadata(found.path()).is_ok_and(|it| it.is_dir()),
-            kind => kind.is_ok_and(|it| it.is_dir()),
-        };
+        let is_folder = found
+            .file_type()
+            .is_ok_and(|kind| is_folder(kind, &found.path()));
         Some((!is_folder, name.to_lowercase(), name))
     });
     let (first, count) = first_of(entries, MOST_ENTRIES);
@@ -73,6 +71,20 @@ pub fn list(sepulkit: &Path, params: &ResourceListParams) -> Result<ResourceList
     Ok(ResourceListResult {
         entries: entries.collect(),
     })
+}
+
+/// Whether somebody can go on from there, also through a link.
+fn is_folder(kind: fs::FileType, path: &Path) -> bool {
+    // On Windows, the link itself says so. It may lead to another computer, and nobody has decided to
+    // go there yet.
+    #[cfg(windows)]
+    let leads_to_one = {
+        let _ = path;
+        std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind)
+    };
+    #[cfg(unix)]
+    let leads_to_one = kind.is_symlink() && fs::metadata(path).is_ok_and(|it| it.is_dir());
+    kind.is_dir() || leads_to_one
 }
 
 /// The first ones in order, and how many there are of all. It never needs more memory than for
@@ -506,6 +518,24 @@ mod tests {
         }
         let list = list(&sepulkit, &params(&files::uri(&sepulkit), json!({})));
         assert_eq!(list.unwrap_err().code, ahp::PERMISSION_DENIED);
+    }
+
+    /// Wherever it leads, nobody looks there before somebody wants to.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_doesnt_follow_its_links() {
+        let folder = tempfile::tempdir().unwrap();
+        let (gone, link) = (folder.path().join("gone"), folder.path().join("link"));
+        fs::create_dir(&gone).unwrap();
+        let mut mklink = std::process::Command::new("cmd");
+        let mklink = mklink.args(["/d", "/c", "mklink", "/j"]);
+        let made = mklink.args([&link, &gone]).output().unwrap();
+        assert!(made.status.success());
+        fs::remove_dir(&gone).unwrap();
+        let folder = files::uri(folder.path());
+        let list = list(Path::new("elsewhere"), &params(&folder, json!({}))).unwrap();
+        let entries = list.entries.iter().map(|it| (&*it.name, &*it.r#type));
+        assert_eq!(entries.collect::<Vec<_>>(), [("link", "directory")]);
     }
 
     #[cfg(unix)]

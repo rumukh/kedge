@@ -83,7 +83,8 @@ impl Found {
     pub fn at(path: &Path) -> Self {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-        let path = paths::target(path).unwrap_or_else(|_| path.into());
+        let path = paths::without_streams(path);
+        let path = paths::target(&path).unwrap_or(path);
         let mut is_recent = false;
         let kind = match fs::metadata(&path) {
             Ok(metadata) => {

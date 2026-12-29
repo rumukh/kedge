@@ -6774,6 +6774,7 @@ dependencies = [
  "semver",
  "sepulkit-link",
  "sepulkit-supervisor",
+ "sepulkit-text",
  "serde",
  "serde_json",
  "similar 3.3.0",
@@ -6827,6 +6828,7 @@ dependencies = [
  "sepulkit-editor",
  "sepulkit-link",
  "sepulkit-panels",
+ "sepulkit-paths",
  "sepulkit-supervisor",
  "sepulkit-transcript",
  "serde",
@@ -6913,6 +6915,7 @@ dependencies = [
  "sepulkit-contain",
  "sepulkit-core",
  "sepulkit-extension-messages",
+ "sepulkit-paths",
  "sepulkit-store",
  "sepulkit-tools",
  "serde",
@@ -6953,6 +6956,7 @@ dependencies = [
  "sepulkit-instructions",
  "sepulkit-link",
  "sepulkit-models",
+ "sepulkit-paths",
  "sepulkit-store",
  "sepulkit-supervisor",
  "sepulkit-tools",
@@ -7113,6 +7117,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sepulkit-paths"
+version = "0.5.0"
+dependencies = [
+ "ignore",
+ "tempfile",
+]
+
+[[package]]
 name = "sepulkit-store"
 version = "0.5.0"
 dependencies = [
@@ -7208,6 +7220,7 @@ dependencies = [
  "pulldown-cmark",
  "rustix",
  "sepulkit-core",
+ "sepulkit-paths",
  "serde",
  "serde_json",
  "similar 3.3.0",

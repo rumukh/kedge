@@ -253,11 +253,12 @@ impl Host {
     }
 
     /// What an agent in this folder is told first. The folder has to be one from
-    /// [`real_path`](files::real_path). Blocks for some milliseconds.
-    pub fn system_prompt(&self, folder: &Path) -> SystemPrompt {
+    /// [`real_path`](files::real_path). Without one, it's only what doesn't depend on that. Blocks for
+    /// some milliseconds.
+    pub fn system_prompt(&self, folder: Option<&Path>) -> SystemPrompt {
         let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
         let situation = Situation {
-            folder,
+            folder: folder.unwrap_or(&self.user_folders.sepulkit),
             is_trusted: &|folder| self.remembered.is_trusted(folder),
             shell: self.shell,
             date: &date,
