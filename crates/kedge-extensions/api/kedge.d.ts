@@ -210,8 +210,9 @@ declare module "kedge" {
     /** Such as `Remove what's done`. */
     title: string;
     /**
-     * Such as `ctrl-shift-t` or `alt-t`. On a Mac, `ctrl` is the command key. Don't use `ctrl` with
-     * `alt`: on many keyboards, that types a character. Without effect if the key is already taken.
+     * Such as `ctrl-shift-t`. On a Mac, `ctrl` is the command key. Don't use `alt` with a character,
+     * because that types something on a Mac, and together with `ctrl` on many other keyboards.
+     * Without effect if the key is already taken.
      */
     key?: string;
     /** What the user is asked first. For everything that can't be undone. */

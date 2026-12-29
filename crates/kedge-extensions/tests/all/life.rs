@@ -10,7 +10,7 @@ use std::{
 };
 
 use kedge_core::{id::SessionId, tool::Tool};
-use kedge_extension_messages::{Changed, Confirmation, Event, HookName, ListedStatus};
+use kedge_extension_messages::{Changed, Confirmation, Event, HookName, ListedStatus, keys};
 use kedge_extensions::{Cost, Suggestion, Trouble};
 use serde_json::json;
 use tokio::{
@@ -131,7 +131,13 @@ async fn every_example_passes_its_own_tests() {
         world.publish(source).await;
         let listed = world.extensions.list();
         let listed = listed.iter().find(|it| it.manifest.name == name);
-        assert!(listed.unwrap().manifest.tests > 0, "{name}");
+        let manifest = &listed.unwrap().manifest;
+        assert!(manifest.tests > 0, "{name}");
+        // Or an agent that follows it has to publish twice.
+        assert!(
+            manifest.keys().all(|(_, key)| !keys::is_taken(key)),
+            "{name}"
+        );
     }
     let session = world.session();
     let example = session
@@ -1616,7 +1622,7 @@ export default extension({
   panels: {
     main: {
       title: "Main",
-      key: "alt-j",
+      key: "ctrl-shift-j",
       view: ({ sessionState }) =>
         board({
           id: "grid", label: "Grid", rows: 2, columns: 2, cell: () => "a",
@@ -1632,13 +1638,13 @@ export default extension({
     let first = session.ok("kedge.publish", free.clone()).await;
     for expected in [
         "In the panel `main`, the arrows do nothing, because the board `grid` has `selected`",
-        "if the user has a window. `alt-j` shows and hides it.",
+        "if the user has a window. `ctrl-shift-j` shows and hides it.",
     ] {
         assert!(first.contains(expected), "{expected}\n---\n{first}");
     }
     session.file("free.ts", &source.replace("Another", "One more"));
     let again = session.ok("kedge.publish", free).await;
-    let expected = "The user can open the panel main, also with `alt-j`.";
+    let expected = "The user can open the panel main, also with `ctrl-shift-j`.";
     assert!(again.contains(expected), "{again}");
 }
 

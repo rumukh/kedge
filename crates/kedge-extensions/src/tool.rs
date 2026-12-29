@@ -735,23 +735,28 @@ impl Ext {
             }
             Err(problem) => Err(problem),
         };
-        let mut parts = outcome.parts;
-        match written {
-            Ok(pictures) if pictures.is_empty() => {}
+        let (words, pictures) = match written {
+            Ok(pictures) if pictures.is_empty() => return outcome,
             Ok(pictures) => {
                 let abouts = pictures.iter().map(|(about, _)| format!("- {about}"));
                 let abouts: Vec<String> = abouts.collect();
-                parts.push(Part::Text(format!(
+                let words = format!(
                     "Pictures, about as the user would see them, in this order:\n{}",
                     abouts.join("\n")
-                )));
-                parts.extend(pictures.into_iter().map(|(_, blob)| Part::Image {
-                    blob,
-                    media_type: "image/png".into(),
-                }));
+                );
+                (words, pictures)
             }
-            Err(problem) => parts.push(Part::Text(problem)),
+            Err(problem) => (problem, Vec::new()),
+        };
+        let mut parts = outcome.parts;
+        // Not as a text of its own, because some put nothing between two of them.
+        if let Some(Part::Text(text)) = parts.last_mut() {
+            let _ = write!(text, "\n\n{words}");
         }
+        parts.extend(pictures.into_iter().map(|(_, blob)| Part::Image {
+            blob,
+            media_type: "image/png".into(),
+        }));
         ToolOutcome { parts, ..outcome }
     }
 
