@@ -59,6 +59,8 @@ android {
                 .gradleProperty("appReleases")
                 .getOrElse("https://api.github.com/repos/rumukh/sepulkit/releases/latest")
         buildConfigField("String", "RELEASES", "\"$releases\"")
+        // With `-Pmeasured`, the programs that measure an app may look into a release build.
+        manifestPlaceholders["isMeasured"] = providers.gradleProperty("measured").isPresent.toString()
         ndk { abiFilters += abis }
     }
 

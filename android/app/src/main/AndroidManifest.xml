@@ -30,6 +30,9 @@
         android:label="@string/app_name"
         android:theme="@style/Start">
 
+        <!-- For measuring how fast the app is, see `docs/android.md`. -->
+        <profileable android:shell="${isMeasured}" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

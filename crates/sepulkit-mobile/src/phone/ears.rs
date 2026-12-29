@@ -164,6 +164,7 @@ impl Core {
             let works = can_work && has_work && ear.alerts() == Alerts::On;
             let rests = !is_here && !works;
             if ear.rests != rests {
+                tracing::info!("the connection for looking at a device rests: {rests}");
                 ear.rests = rests;
                 let host = self.hosts.iter().find(|host| host.id == ear.host);
                 if let Some(host) = host {
@@ -237,6 +238,7 @@ impl Core {
             Watched::State(state) => {
                 watch.state = state;
                 self.hosts_news.note();
+                tracing::info!("listening to a device: {:?}", self.alerts(id));
             }
             Watched::Attention(attention) => {
                 watch.attention = Some(attention);
@@ -428,6 +430,8 @@ impl Core {
         };
         let known = self.notices.insert(quiet.session.clone(), quiet.clone());
         if rings || known.as_ref() != Some(&quiet) {
+            // If somebody asks why their phone was silent, this helps.
+            tracing::info!("a notification, {:?}. It rings: {rings}", quiet.kind);
             let notice = Notice { rings, ..quiet };
             self.tell(Show::Notice { notice });
         }
