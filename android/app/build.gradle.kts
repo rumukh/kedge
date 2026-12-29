@@ -134,6 +134,9 @@ licensee {
 dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.androidx.activity)
+    implementation(libs.androidx.camera)
+    implementation(libs.androidx.camera.compose)
+    implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.core)
     implementation(libs.androidx.lifecycle)
     implementation(libs.androidx.lifecycle.process)
@@ -143,6 +146,7 @@ dependencies {
     implementation(libs.compose.ui)
     implementation(libs.coroutines)
     implementation(libs.serialization.json)
+    implementation(libs.zxing)
 
     testImplementation(platform(libs.compose.bom))
     testImplementation(libs.compose.test)

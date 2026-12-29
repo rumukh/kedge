@@ -1,6 +1,7 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import io.github.rumukh.sepulkit.ui.FolderScreen
 import io.github.rumukh.sepulkit.ui.HearScreen
 import io.github.rumukh.sepulkit.ui.Models
 import io.github.rumukh.sepulkit.ui.PairScreen
+import io.github.rumukh.sepulkit.ui.Scanner
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.SettingsScreen
 import io.github.rumukh.sepulkit.ui.Theme
@@ -33,6 +35,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.ParameterizedRobolectricTestRunner
 import org.robolectric.ParameterizedRobolectricTestRunner.Parameters
+import org.robolectric.RuntimeEnvironment.getApplication
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -56,6 +60,8 @@ class PicturesTest(private val name: String, private val screen: Screen) {
 
     private fun draw(look: String, isDark: Boolean, textSize: Float = 1f) {
         val phone = screen.phone()
+        val features = shadowOf(getApplication().packageManager)
+        features.setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, true)
         compose.setContent {
             val density = Density(LocalDensity.current.density, textSize)
             CompositionLocalProvider(LocalDensity provides density) {
@@ -154,6 +160,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
+                    "scanner" to Screen({ phone() }) { Scanner({}, {}) },
                     "undecided" to
                         Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}, it.hosts!!.first(), {}, {}) },
                     "hear" to

@@ -8,9 +8,10 @@ server of anybody else in between.
 
 1. On the phone, open [the app](https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit-android.apk).
    Android asks whether your browser may install apps. You can forbid it again afterwards.
-2. **On the computer,** run `sepulkit pair`, or press Ctrl+Shift+D in the desktop app. It shows an
-   address and a code, which counts for ten minutes.
-3. **In the app,** choose "Pair with a computer" and enter both.
+2. **On the computer,** run `sepulkit pair`, or press Ctrl+Shift+D in the desktop app. It shows a QR
+   code, and the same as text: an address and a code. They count for ten minutes.
+3. **In the app,** choose "Pair with a computer", and scan the QR code or type the text. What the camera
+   sees stays on the phone.
 
 It needs Android 10 or later. At home, the phone finds your computers by itself. With
 [Tailscale](https://tailscale.com) on both, it also does that from everywhere else. What a computer
@@ -81,6 +82,10 @@ On Windows, the build folders have to be on the same drive as the code. To have 
 - `SEPULKIT_PHONE=emulator-5554 cargo test -p sepulkit-tests --test all -- --ignored --test-threads=1 android::`
   uses the whole app on an emulator where it's installed: it looks for words on the screen and taps on
   them. It also lets Android end the app, sends the phone to sleep and waits for notifications.
+- **The scanner** also works without a phone. The emulator has a camera in a made-up room, and a picture
+  can hang on its wall. Start it with `-camera-back virtualscene`, then hang up a QR code with
+  `adb emu virtualscene-image wall code.png`, and walk there with `adb emu automation play` and the file
+  `resources/macros/Walk_to_image_room` of the emulator.
 - `./gradlew :app:lintRelease :app:licensee` looks for mistakes, and for licences that aren't allowed.
 - With `-PappReleases=http://10.0.2.2:8000/latest`, the app takes a server on your computer for GitHub.
   So you can try out an update: build two apps with another `-PappVersion=`, install the older one, and

@@ -139,6 +139,7 @@ class UpdatesTest {
             Thread.sleep(5)
         }
         assertEquals(context.packageName, installer.mySessions.single().appPackageName)
+        waitForAnswer()
     }
 
     @Test
@@ -160,6 +161,13 @@ class UpdatesTest {
         shadowOf(context.packageManager).setCanRequestPackageInstalls(true)
         updates.comeBack()
         assertTrue(updates.state is Updates.State.Coming)
+        waitForAnswer()
+    }
+
+    /** This Android doesn't install anything. But what it says would otherwise go to the next test. */
+    private fun waitForAnswer() {
+        val answer = waitFor<Updates.State.Failed>()
+        assertEquals(Updates.State.Failed("Android doesn't install it: it doesn't say why"), answer)
     }
 
     private inline fun <reified T : Updates.State> waitFor(): Updates.State {

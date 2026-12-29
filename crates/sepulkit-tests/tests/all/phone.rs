@@ -10,7 +10,10 @@ use std::{
 };
 
 use sepulkit_desktop::{key::SessionKey, work::When};
-use sepulkit_link::devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing};
+use sepulkit_link::{
+    devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing},
+    remote::{address::Address, invitation::Invitation},
+};
 use sepulkit_mobile::{
     message::{
         self, Alerts, Attached, Choice, Connection, Folders, List, Model, Notice, NoticeKind,
@@ -141,6 +144,17 @@ struct App {
     folder: TempDir,
 }
 
+/// The user of a server wants to let another device in.
+async fn show_code(server: &Rig, rights: Rights) -> String {
+    let there = server.client().await;
+    let params = StartPairing {
+        channel: DEVICES.into(),
+        rights,
+    };
+    let code: PairingCode = there.client.request(PAIR, params).await.unwrap();
+    code.code
+}
+
 /// Android may delete what's in here.
 const PICTURES: &str = "cache";
 
@@ -175,21 +189,19 @@ impl App {
     /// Paired with a server, whose user has shown it a code.
     async fn paired(server: &Rig, line: &Line, rights: Rights) -> Self {
         let mut app = Self::new();
-        let there = server.client().await;
-        let params = StartPairing {
-            channel: DEVICES.into(),
-            rights,
-        };
-        let code: PairingCode = there.client.request(PAIR, params).await.unwrap();
         app.order(Order::Pair {
             address: line.address.to_string(),
-            code: code.code.to_lowercase(),
+            code: show_code(server, rights).await.to_lowercase(),
         });
-        app.until("the other device", |screen| {
+        app.until_paired();
+        app
+    }
+
+    fn until_paired(&mut self) {
+        self.until("the other device", |screen| {
             matches!(screen.pairing, Some(Pairing::Done { .. })).then_some(())
         });
-        app.until_there();
-        app
+        self.until_there();
     }
 
     fn end(&mut self) {
@@ -438,6 +450,29 @@ async fn server() -> (Rig, Line) {
     let (server, line) = pair::server().await;
     server.start_host();
     (server, line)
+}
+
+/// The camera has read the code of a computer, and where it can be reached. Not every one of these
+/// places works from here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_pairs_with_what_its_camera_reads() {
+    let (server, line) = server().await;
+    let mut app = App::new();
+    app.order(Order::PairWith {
+        invitation: "SEPULKIT PAIR/NO CODE".into(),
+    });
+    let problem = app.until("a reason", |screen| match &screen.pairing {
+        Some(Pairing::Failed { problem }) => Some(problem.clone()),
+        _ => None,
+    });
+    assert!(problem.contains("code"), "{problem}");
+    let code = show_code(&server, Rights::Full).await;
+    let addresses = [Address::new("127.0.0.1", 1), line.address.clone()];
+    let invitation = Invitation::new(code.parse().unwrap(), addresses);
+    app.order(Order::PairWith {
+        invitation: invitation.to_string(),
+    });
+    app.until_paired();
 }
 
 /// The first thing that somebody does with the app: they pair the phone, see their sessions, read

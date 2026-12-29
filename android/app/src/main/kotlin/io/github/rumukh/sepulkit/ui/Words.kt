@@ -3,12 +3,25 @@ package io.github.rumukh.sepulkit.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.withStyle
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.delay
+
+/** What's between two backticks is something to type, and it looks like that. */
+fun withCode(text: String): AnnotatedString = buildAnnotatedString {
+    text.split('`').forEachIndexed { index, part ->
+        if (index % 2 == 0) append(part)
+        else withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(part) }
+    }
+}
 
 /** How long something took. The desktop app says it in the same way. */
 fun duration(millis: Long): String {

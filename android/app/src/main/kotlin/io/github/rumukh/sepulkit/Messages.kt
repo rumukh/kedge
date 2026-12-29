@@ -42,6 +42,8 @@ sealed interface Order {
 
     @Serializable @SerialName("pair") data class Pair(val address: String, val code: String) : Order
 
+    @Serializable @SerialName("pairWith") data class PairWith(val invitation: String) : Order
+
     @Serializable @SerialName("forget") data class Forget(val host: String) : Order
 
     @Serializable

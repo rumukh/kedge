@@ -34,8 +34,7 @@ use sepulkit_desktop::{
 use sepulkit_link::{
     client::{Failure, Options, Patience, Target, Watched},
     remote::{
-        address::Address,
-        code::Code,
+        invitation::Invitation,
         known::{self, Known},
         pairing::pair,
         reach::Way,
@@ -368,7 +367,11 @@ impl Core {
                 self.hosts.iter().for_each(|host| host.link.look_again());
                 self.ears.iter().for_each(Ear::look_again);
             }
-            Order::Pair { address, code } => self.pair(&address, &code),
+            Order::Pair { address, code } => {
+                let read = || Ok(Invitation::new(code.parse()?, [address.parse()?]));
+                self.pair(read());
+            }
+            Order::PairWith { invitation } => self.pair(invitation.parse()),
             Order::Forget { host } => self.change_known(move |known| {
                 let device = host.device().ok_or("There's no such device.")?;
                 known.forget(&device).map_err(|error| error.to_string())
@@ -658,10 +661,9 @@ impl Core {
         self.look_again();
     }
 
-    fn pair(&self, address: &str, code: &str) {
-        let read = || Ok::<_, String>((address.parse::<Address>()?, code.parse::<Code>()?));
-        let (address, code) = match read() {
-            Ok(read) => read,
+    fn pair(&self, invitation: Result<Invitation, String>) {
+        let Invitation { code, addresses } = match invitation {
+            Ok(invitation) => invitation,
             Err(problem) => {
                 let state = Pairing::Failed { problem };
                 return self.tell(Show::Pairing { state });
@@ -673,7 +675,7 @@ impl Core {
         let (folder, name) = (self.start.folder.clone(), self.start.name.clone());
         let known = self.known.clone();
         let work = async move {
-            let device = pair(&folder, &[address], &code, &name).await?;
+            let device = pair(&folder, &addresses, &code, &name).await?;
             let list = spawn_blocking(move || known.list()).await;
             let list = list.map_err(io::Error::other).flatten();
             Ok::<_, String>((device, list.map_err(|error| error.to_string())?))

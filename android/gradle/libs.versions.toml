@@ -4,18 +4,23 @@ kotlin = "2.5.0"
 licensee = "1.14.1"
 
 activity = "1.13.1"
+camera = "1.7.0"
 composeBom = "2026.12.00"
 core = "1.20.0"
 coroutines = "1.11.0"
 lifecycle = "2.11.1"
 navigation = "1.2.2"
 serialization = "1.13.0"
+zxing = "3.6.0"
 
 junit = "4.13.2"
 robolectric = "4.18.1"
 
 [libraries]
 androidx-activity = { module = "androidx.activity:activity-compose", version.ref = "activity" }
+androidx-camera = { module = "androidx.camera:camera-camera2", version.ref = "camera" }
+androidx-camera-compose = { module = "androidx.camera:camera-compose", version.ref = "camera" }
+androidx-camera-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camera" }
 androidx-core = { module = "androidx.core:core-ktx", version.ref = "core" }
 androidx-lifecycle = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
 androidx-lifecycle-process = { module = "androidx.lifecycle:lifecycle-process", version.ref = "lifecycle" }
@@ -26,6 +31,7 @@ compose-material = { module = "androidx.compose.material3:material3" }
 compose-ui = { module = "androidx.compose.ui:ui" }
 coroutines = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
+zxing = { module = "com.google.zxing:core", version.ref = "zxing" }
 
 compose-test = { module = "androidx.compose.ui:ui-test-junit4" }
 compose-test-manifest = { module = "androidx.compose.ui:ui-test-manifest" }

@@ -112,20 +112,27 @@ pub fn licences_with(sources: &[Source], libraries: &[Library]) -> Result<String
 
 impl Library {
     fn part(&self) -> Result<Part, String> {
-        // For any other one, somebody has to find its text first.
-        let texts = match &*self.licence {
-            "Apache-2.0" => apache()?,
-            other => {
-                return Err(format!(
-                    "{} is under {other}, and nobody has its text.",
-                    self.name
-                ));
+        // The part of its name that's also the name of its file.
+        let short = self.name.split([':', ' ']).nth(1).unwrap_or(&self.name);
+        let mut texts = additions(short)?;
+        let is_known = !texts.is_empty();
+        for licence in self.licence.split(" AND ") {
+            match licence {
+                "Apache-2.0" => texts.extend(apache()?),
+                _ if is_known => {}
+                // Each of the others has the names of its authors in it, so somebody has to find it.
+                other => {
+                    return Err(format!(
+                        "{} is under {other}, and nobody has its text.",
+                        self.name
+                    ));
+                }
             }
-        };
+        }
         Ok(Part {
             name: self.name.clone(),
             about: format!("{}, {}", self.licence, self.address),
-            texts: texts.into_iter().collect(),
+            texts,
         })
     }
 }

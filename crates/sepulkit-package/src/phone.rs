@@ -90,16 +90,21 @@ mod tests {
     fn everything_in_the_app_has_a_licence() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("artifacts.json");
-        let library = |name: &str, licence: &str| {
+        let library = |name: &str, licences: &[&str]| {
+            let licences = licences.iter();
+            let licences = licences.map(|it| json!({ "identifier": it, "name": it, "url": "" }));
             json!({
                 "groupId": "org.example",
                 "artifactId": name,
                 "version": "1.2.3",
-                "spdxLicenses": [{ "identifier": licence, "name": licence, "url": "" }],
+                "spdxLicenses": licences.collect::<Vec<_>>(),
                 "scm": { "url": "https://example.org/code" },
             })
         };
-        let all = json!([library("one", "Apache-2.0"), library("two", "Apache-2.0")]);
+        let apache = &["Apache-2.0"][..];
+        let two = &["Apache-2.0", "BSD-3-Clause"][..];
+        let camera = library("camera-core", two);
+        let all = json!([library("one", apache), library("two", apache), camera]);
         fs::write(&file, all.to_string()).unwrap();
         let text = licences_of_phone(&file).unwrap();
         for part in [
@@ -107,16 +112,24 @@ mod tests {
             "- The standard library of Rust:",
             "- jni 0",
             "- sepulkit-mobile ",
-            "org.example:two 1.2.3:\n====",
+            "org.example:two 1.2.3",
+            "- org.example:camera-core 1.2.3: Apache-2.0 AND BSD-3-Clause,",
+            "The LibYuv Project Authors.",
         ] {
             assert!(text.contains(part), "{part}");
         }
         // It's only for the desktop app.
         assert!(!text.contains("- gpui"));
 
-        let other = json!([library("one", "GPL-3.0-only")]);
-        fs::write(&file, other.to_string()).unwrap();
-        let problem = licences_of_phone(&file).unwrap_err();
-        assert!(problem.contains("org.example:one 1.2.3 is under GPL-3.0-only"));
+        for (licences, wrong) in [
+            (&["GPL-3.0-only"][..], "GPL-3.0-only"),
+            (two, "BSD-3-Clause"),
+        ] {
+            let other = json!([library("one", licences)]);
+            fs::write(&file, other.to_string()).unwrap();
+            let problem = licences_of_phone(&file).unwrap_err();
+            let words = format!("org.example:one 1.2.3 is under {wrong}");
+            assert!(problem.contains(&words), "{problem}");
+        }
     }
 }

@@ -1,7 +1,6 @@
 package io.github.rumukh.sepulkit.ui
 
 import android.content.ActivityNotFoundException
-import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
@@ -69,8 +68,17 @@ fun Attach(conversation: Conversation, attaching: Attaching) {
             photo = null
             if (isTaken) file?.let { attaching.add(conversation, it) } else file?.delete()
         }
-    val hasCamera = remember {
-        context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+    // It's another app that takes the picture. But because this one uses the camera for pairing,
+    // Android wants the user's permission for this, too.
+    val take = askForCamera { isAllowed ->
+        if (!isAllowed) return@askForCamera attaching.fails("This app may not use the camera.")
+        val file = Attaching.newFile(context)
+        photo = file.path
+        try {
+            camera.launch(lend(context, file))
+        } catch (_: ActivityNotFoundException) {
+            attaching.fails("There's no app that takes pictures.")
+        }
     }
     Box {
         IconButton({ isOpen = true }, Modifier.size(40.dp), conversation.hasDraft) {
@@ -85,20 +93,13 @@ fun Attach(conversation: Conversation, attaching: Attaching) {
                 },
                 leadingIcon = { Picture(Icon.Photo, null, size = 22.dp) },
             )
-            if (hasCamera) {
-                val take = {
-                    isOpen = false
-                    val file = Attaching.newFile(context)
-                    photo = file.path
-                    try {
-                        camera.launch(lend(context, file))
-                    } catch (_: ActivityNotFoundException) {
-                        attaching.fails("There's no app that takes pictures.")
-                    }
-                }
+            if (hasCamera()) {
                 DropdownMenuItem(
                     { Text("Take a picture", style = look.line) },
-                    take,
+                    {
+                        isOpen = false
+                        take()
+                    },
                     leadingIcon = { Picture(Icon.Camera, null, size = 22.dp) },
                 )
             }

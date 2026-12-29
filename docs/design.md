@@ -589,6 +589,7 @@ The user works with the sessions on another device as if they were here: in the 
 - **The code isn't a part of the command,** because shells remember their commands, and other users of the computer can see them.
 - **Why it isn't shorter:** a short code needs a special key exchange. The one for Rust that was audited, `opaque-ke`, depends on a library whose calculations can [give secrets away through the time that they take](https://rustsec.org/advisories/RUSTSEC-2026-0387), and nobody has audited `spake2`. With enough random bits, ordinary TLS is enough, and most people copy the code anyway.
 - **A server has several addresses,** and they change. It tells its devices all of them, while pairing and whenever there are new ones, and they try them side by side.
+- **Nobody wants to type that on a phone,** so `sepulkit pair` and the window also show the code and the addresses as a QR code. It isn't a link, because any app on a phone can register for a kind of link, and whoever gets the code first has the computer. Only the camera inside of Sepulkit's own app understands it.
 
 **The connection** is TLS 1.3 with raw public keys instead of certificates (RFC 7250). The keys are Ed25519, and the exchange combines X25519 with ML-KEM-768, so that recordings stay secret even if somebody has a quantum computer one day. Each side accepts exactly the one key that it knows. Nobody can come back without a whole handshake, so a removed device can't use an old ticket. The library is `rustls`, which was [audited](https://github.com/rustls/rustls/blob/main/audit/TLS-01-report.pdf), with AWS-LC, which Sepulkit already uses to talk to the models.
 
@@ -655,6 +656,7 @@ It shows what the agents do on the user's computers, and lets them answer, write
 - **The key of the phone** is encrypted with one in the Android Keystore, which nobody can copy. None of it is ever in a backup.
 - **Before a computer does something,** the phone makes sure who's there, unless somebody has unlocked it in the last five minutes. The user can change that. Reading, denying and stopping always work.
 - **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that.
+- **Without a connection,** what's on the screen stays there, and says since when it's old. What the user writes waits. An answer to a question doesn't: it would only count later, when nobody expects it any more, so the user learns at once that it doesn't.
 - **Images** are loaded when somebody is about to see them, and Android may delete them again at any time. The user's own pictures are made ready for a model on the phone, and the place where a photo was taken stays there. Like the text, they wait for a connection.
 - **A release of the rest never waits for the app.** The app follows a few minutes later, signed with a key that only the jobs of a tag can use. It looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
 

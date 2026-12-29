@@ -31,8 +31,11 @@ pub enum Order {
     PutAway { session: SessionKey },
     /// The phone is in another network, or it has one again.
     NetworkChanged,
-    /// Makes this phone and another device know each other.
+    /// Makes this phone and another device know each other. The user has typed what's on the screen of
+    /// the other one.
     Pair { address: String, code: String },
+    /// The same, if the camera has read it there.
+    PairWith { invitation: String },
     /// Nothing goes to this device any more, and it isn't in the list.
     Forget { host: HostId },
     /// What the user calls it.

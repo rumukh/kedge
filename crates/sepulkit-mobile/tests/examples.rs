@@ -10,6 +10,7 @@ use sepulkit_desktop::{
     key::{HostId, SessionKey},
     work::When,
 };
+use sepulkit_link::remote::invitation::Invitation;
 use sepulkit_mobile::{
     message::{
         Alerts, Attached, Change, Choice, Connection, Context, Folder, Folders, Host, List, Model,
@@ -51,6 +52,12 @@ fn folder(name: &str) -> Folder {
     }
 }
 
+/// What the camera sees on the screen of a computer.
+fn invitation() -> Invitation {
+    let addresses = ["192.0.2.7", "server.example:4750"].map(|it| it.parse().unwrap());
+    Invitation::new("K7QF-3M9T-XW2B-8HNJ".parse().unwrap(), addresses)
+}
+
 fn some(text: &str) -> Option<String> {
     Some(text.into())
 }
@@ -69,6 +76,9 @@ fn orders() -> Vec<Order> {
         Order::Pair {
             address: "server.example:4750".into(),
             code: "abcd-efgh".into(),
+        },
+        Order::PairWith {
+            invitation: invitation().to_string(),
         },
         Order::Forget { host: host() },
         Order::Rename {
@@ -260,6 +270,7 @@ fn kind_of_order(order: &Order) -> usize {
         Order::LoadImage { .. } => 28,
         Order::Attach { .. } => 29,
         Order::Detach { .. } => 30,
+        Order::PairWith { .. } => 31,
     }
 }
 
@@ -821,12 +832,18 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 30));
+    assert!(has_all(orders.iter().map(kind_of_order), 31));
     assert!(has_all(shows.iter().map(kind_of_show), 18));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     come_back(&orders);
     come_back(&shows);
-    let examples = json!({ "orders": orders, "shows": shows });
+    let squares = invitation().squares().unwrap();
+    let line = |y: i32| -> String {
+        let squares = (0..squares.side()).map(|x| squares.is_dark(x, y));
+        squares.map(|dark| if dark { '#' } else { '.' }).collect()
+    };
+    let squares: Vec<_> = (0..squares.side()).map(line).collect();
+    let examples = json!({ "orders": orders, "shows": shows, "squares": squares });
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE);
     if std::env::var_os("SEPULKIT_WRITE_EXAMPLES").is_some() {
         let text = serde_json::to_string_pretty(&examples).unwrap();
