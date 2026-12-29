@@ -683,7 +683,7 @@ It shows what the agents do on the user's computers, and lets them answer, write
 - **The last ten conversations stay on the phone,** as the host has sent them, up to 4 MB each. So somebody in the underground can read them, also if Android has ended the app in between. As soon as the host is there, only what it says counts. They're gone if the session is deleted, if the user forgets the computer, or when that says that it doesn't let the phone in any more. What's new in a session only counts as seen if the host has sent it.
 - **What's written for a session that somebody has deleted** stays on the phone. The list shows it under what isn't sent yet, and the user can take it to another session.
 - **What another app shares** gets into a draft and never further by itself. The app takes only what the other one is allowed to give away, because any app could send it the address of a file that belongs to the app itself.
-- **A release of the rest never waits for the app.** The app follows a few minutes later, signed with a key that only the jobs of a tag can use. It looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
+- **A release has the app from the first second,** because the README leads to it. It's signed with a key that only the jobs of a tag can use, and if that fails, nothing gets published. The app looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
 
 **While nobody looks at it,** only the [small connection](#remote-control) stays. The user chooses how they hear from their agents:
 
