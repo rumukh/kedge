@@ -175,6 +175,16 @@ pub enum Command {
         /// The ID of the call, or its end. See `sepulkit show --json`. Without it, the last call.
         call: Option<String>,
     },
+    /// Save an image of a session as a file, and print where it is.
+    Image {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// The ID of the image, or its start. `sepulkit show` has them. Without it, the last image.
+        image: Option<String>,
+        /// The file, or a folder. Without this, it's in the current folder, under its own name.
+        #[arg(long, value_name = "PATH")]
+        to: Option<PathBuf>,
+    },
     /// Show everything about the call that the agent asks for.
     Question {
         #[arg(help = SESSION_HELP)]

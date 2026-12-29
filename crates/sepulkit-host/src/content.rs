@@ -18,8 +18,12 @@ use sepulkit_core::{
     id::{ExecutionId, PromptId, SessionId},
     message::Part,
 };
-use sepulkit_link::{devices::Rights, extension};
+use sepulkit_link::{
+    devices::Rights,
+    extension::{self, ImageExtra, ReadImage, SmallerImage},
+};
 use sepulkit_store::{Reader, Store, StoreError};
+use sepulkit_tools::pictures::shrink;
 use uuid::Uuid;
 
 use crate::{files, host::Host, rpc::Fault};
@@ -104,7 +108,7 @@ impl Content {
             Self::Input { talk, turn, call } => format!("{SCHEME}input/{talk}/{turn}/{call}"),
             Self::Output { talk, call } => format!("{SCHEME}output/{talk}/{call}"),
             Self::Details { talk, call } => format!("{SCHEME}details/{talk}/{call}"),
-            Self::Blob(id) => format!("{SCHEME}blob/{id}"),
+            Self::Blob(id) => format!("{}{id}", extension::BLOB),
             Self::Missing => extension::MISSING.into(),
             Self::NotFound => extension::NOT_FOUND.into(),
         }
@@ -219,22 +223,44 @@ pub fn read(
         let message = "This device may only see what belongs to a session.";
         return Err(Fault::new(code::PERMISSION_DENIED, message));
     };
-    let start = Instant::now();
-    let (bytes, content_type) = loop {
-        let is_blob = matches!(content, Content::Blob(_));
-        let is_coming = || is_blob && host.imports.is_any_coming();
-        match content.read(&host.store) {
-            Err(_) if is_coming() && start.elapsed() < LONGEST_WAIT => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            read => break read?,
-        }
-    };
+    let (bytes, content_type) = find(host, &content)?;
     let size = bytes.len() as u64;
     let (start, length) = Range::of(params)?.within(size);
     // Both fit, because all of it is in the memory.
     let wanted = &bytes[start as usize..][..length as usize];
     Ok(answer(params, wanted, size, Some(content_type)))
+}
+
+/// Answers [`READ_IMAGE`](extension::READ_IMAGE). Blocks.
+pub fn read_image(host: &Host, params: &ReadImage) -> Result<SmallerImage, Fault> {
+    let content = Content::parse(&params.uri).filter(|content| content.session().is_none());
+    let Some(content) = content else {
+        return Err(Fault::invalid("This isn't the address of an image."));
+    };
+    let (bytes, _) = find(host, &content)?;
+    let smaller = shrink(bytes, (params.width, params.height)).map_err(Fault::invalid)?;
+    let (width, height) = smaller.size;
+    Ok(SmallerImage {
+        data: BASE64_STANDARD.encode(&smaller.bytes),
+        content_type: smaller.media_type.into(),
+        size: ImageExtra { width, height },
+    })
+}
+
+/// The bytes of a content, and what they are. If it's an image that an import may still bring, this
+/// waits for it.
+fn find(host: &Host, content: &Content) -> Result<(Vec<u8>, String), Fault> {
+    let start = Instant::now();
+    let is_blob = matches!(content, Content::Blob(_));
+    let is_coming = || is_blob && host.imports.is_any_coming();
+    loop {
+        match content.read(&host.store) {
+            Err(_) if is_coming() && start.elapsed() < LONGEST_WAIT => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            read => return read,
+        }
+    }
 }
 
 /// The part that a client wants.

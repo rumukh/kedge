@@ -12,6 +12,7 @@
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 //! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
+//! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
@@ -205,6 +206,33 @@ pub struct FoundFile {
     /// From the folder on, with `/`.
     pub path: String,
     pub is_folder: bool,
+}
+
+/// A request with [`ReadImage`], answered with [`SmallerImage`]. It's for images of conversations, and
+/// for clients on other devices above all. Here, `resourceRead` is quicker.
+pub const READ_IMAGE: &str = "x-sepulkit/readImage";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadImage {
+    pub channel: Uri,
+    pub uri: Uri,
+    /// How many pixels the client can use at most. The image keeps its proportions.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// If the original is a PNG, a JPEG or a WebP and small enough, it's that. Otherwise, it's a smaller
+/// one, and always one of these three.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmallerImage {
+    /// In Base64.
+    pub data: String,
+    pub content_type: String,
+    /// How large the original is.
+    #[serde(flatten)]
+    pub size: ImageExtra,
 }
 
 /// A request with [`AddFile`], answered with [`AddedFile`]. It gives the agent of a session a file
@@ -623,6 +651,13 @@ impl ImageInText {
         uri
     }
 
+    /// The name of its file, for whoever has nothing better to call it.
+    pub fn name(&self) -> String {
+        let name = self.address.rsplit(['/', '\\']).next().unwrap_or_default();
+        let decoded = files::decode(name).and_then(|name| String::from_utf8(name).ok());
+        decoded.unwrap_or_else(|| name.to_owned())
+    }
+
     /// `None` if it's another content.
     pub fn from_uri(uri: &str) -> Option<Self> {
         let (content, fields) = uri.split_once('?')?;
@@ -639,6 +674,9 @@ impl ImageInText {
         })
     }
 }
+
+/// What the address of an image starts with. The rest is the hash of its content.
+pub const BLOB: &str = "x-sepulkit-content:/blob/";
 
 /// The address of an image that nobody could find any more when a session of another program was
 /// copied. Reading it says so.
@@ -777,7 +815,13 @@ mod tests {
         let expected = "x-sepulkit-content:/blob/ab12?address=\
                         out/a%20chart%26width%3D1.png%3F&width=640&height=480";
         assert_eq!(chart.uri(), expected);
-        for image in [chart, image("C:\\é\\%41.png", None), image("", None)] {
+        for (image, name) in [
+            (chart, "a chart&width=1.png?"),
+            (image("C:\\é\\my%20cat.png", None), "my cat.png"),
+            (image("100%.png", None), "100%.png"),
+            (image("", None), ""),
+        ] {
+            assert_eq!(image.name(), name);
             assert_eq!(ImageInText::from_uri(&image.uri()), Some(image));
         }
         for other in [

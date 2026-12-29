@@ -13,7 +13,7 @@ use ahp_types::state::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_core::blob::BlobId;
 use sepulkit_editor::{File, Image, Part, Prompt, Session};
-use sepulkit_link::extension;
+use sepulkit_link::extension::{self, BLOB};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -21,9 +21,6 @@ use crate::words;
 
 /// How much of a prompt fits into a list, in characters.
 const LINE: usize = 160;
-
-/// Images are here, with the hash of their content.
-const BLOB: &str = "x-sepulkit-content:/blob/";
 
 /// Under [`META`](extension::META) in a message.
 #[derive(Debug, Default, Serialize, Deserialize)]

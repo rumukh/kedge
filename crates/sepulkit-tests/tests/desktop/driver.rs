@@ -403,6 +403,22 @@ impl Driver {
         }
     }
 
+    /// The same for all that are there, if there are any.
+    #[cfg(windows)]
+    pub async fn until_all_images(&mut self) {
+        let start = Instant::now();
+        let transcript = self.look(|pane, _| pane.transcript().cloned());
+        let transcript = transcript.expect("a conversation");
+        loop {
+            let found = transcript.update(&mut self.cx, |it, cx| it.images_on_screen(cx));
+            if found.0 == found.1 {
+                return;
+            }
+            assert!(start.elapsed() < self.patience, "{found:?} images");
+            self.wait(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Waits until all of an image is there, over the whole window.
     pub async fn until_large_image(&mut self) -> Seen {
         let start = Instant::now();

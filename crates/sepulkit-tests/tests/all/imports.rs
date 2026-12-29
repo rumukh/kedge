@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::{
+    cli,
     copilot::{Copilot, Log, drawn, published},
     rig::{Follower, Proxy, Rig, Talk, calls, eventually, text},
 };
@@ -381,6 +382,16 @@ async fn images_of_copilot_outlive_its_files() {
     let problem = read(&gone.uri).await.unwrap_err().to_string();
     let expected = "It was gone already when Sepulkit copied this session.";
     assert_eq!((&*gone.name, &*problem), ("A dog", expected));
+
+    // A terminal can't show them, but it says which ones there are.
+    let id = &here.uri.rsplit('/').next().unwrap()[..8];
+    let shown = cli::fine(&rig, &["show", talk.name()]);
+    for expected in [
+        format!("> Look\nImage {id}: cat.png, 40 × 30\n\nIt's here.\n\n"),
+        format!("\n  Image {id}: A cat, 40 × 30\n  Image: A dog. Sepulkit doesn't have it.\n"),
+    ] {
+        assert!(shown.contains(&expected), "{shown}");
+    }
 }
 
 /// Clients see the end of a large session at once. What they want in the meantime happens later, in
