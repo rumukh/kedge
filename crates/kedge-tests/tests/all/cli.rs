@@ -2,14 +2,11 @@
 
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
+    path::Path,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        mpsc::{TryRecvError, channel},
-    },
+    sync::{Arc, Mutex},
     thread,
-    time::Duration,
 };
 
 use kedge_tests::script::{self, Failure, Step, call, prompt, say};
@@ -164,22 +161,36 @@ fn a_host_that_cant_start_says_why() {
     assert!(broken.err.starts_with("kedge: "), "{broken:?}");
 }
 
+/// Runs commands that have to wait for something. It only comes once each of them has said that it
+/// waits.
+fn run_before<const N: usize>(rig: &Rig, commands: [&[&str]; N], come: impl FnOnce()) -> [Done; N] {
+    let clients = commands.map(|arguments| {
+        let said = rig.place.folder.join(format!("{}.txt", arguments[0]));
+        let mut command = rig.kedge(arguments);
+        command.stderr(fs::File::create(&said).unwrap());
+        let client = command.stdout(Stdio::piped()).spawn().unwrap();
+        (client, said)
+    });
+    let read = |said: &Path| fs::read_to_string(said).unwrap().replace("\r\n", "\n");
+    for (_, said) in &clients {
+        wait_until("a note", || !read(said).is_empty());
+    }
+    come();
+    clients.map(|(client, said)| {
+        let done = end(client);
+        Done {
+            err: read(&said),
+            ..done
+        }
+    })
+}
+
 /// Runs a command that needs the models. They're only there once it has said that it waits for them.
 fn before_the_models(rig: &Rig, arguments: &[&str]) -> Done {
     let late = rig.place.folder.join(script::LATE);
-    std::fs::write(&late, "").unwrap();
-    let said = rig.place.folder.join("said.txt");
-    let mut command = rig.kedge(arguments);
-    command.stderr(std::fs::File::create(&said).unwrap());
-    let child = command.stdout(Stdio::piped()).spawn().unwrap();
-    let said = || std::fs::read_to_string(&said).unwrap();
-    wait_until("the note about the models", || !said().is_empty());
-    std::fs::remove_file(late).unwrap();
-    let done = end(child);
-    Done {
-        err: said().replace("\r\n", "\n"),
-        ..done
-    }
+    fs::write(&late, "").unwrap();
+    let [done] = run_before(rig, [arguments], || fs::remove_file(late).unwrap());
+    done
 }
 
 #[test]
@@ -785,8 +796,40 @@ fn an_import_says_what_it_has_done() {
     );
 }
 
-/// Copilot's app changes its database all the time here. So a look tries for more than a second to
-/// get a copy that fits together, before it goes on without one.
+/// Adds sessions that Copilot has but nobody can read, so a look for sessions doesn't end before the
+/// result of this is called. They don't have a prompt, so they never show up.
+#[cfg(windows)]
+fn hold_up_looks(copilot: &Copilot) -> impl FnOnce() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // The importer gives each file 2 s that another program doesn't share. For all of these, that's
+    // longer than anything here waits.
+    let logs = (2..50).map(|number| copilot.session(number));
+    let files = logs.flat_map(|log| [log.folder.join("workspace.yaml"), log.file()]);
+    // If a virus scanner has one of them open right now, the others are enough.
+    let open = |file| fs::File::options().read(true).share_mode(0).open(file);
+    let held: Vec<fs::File> = files.flat_map(open).collect();
+    move || drop(held)
+}
+
+/// The same. Here, one is enough.
+#[cfg(unix)]
+fn hold_up_looks(copilot: &Copilot) -> impl FnOnce() {
+    let file = copilot.session(2).folder.join("workspace.yaml");
+    fs::remove_file(&file).unwrap();
+    // Whoever opens this waits until somebody writes into it.
+    let made = Command::new("mkfifo").arg(&file).status();
+    assert!(made.unwrap().success());
+    move || {
+        // This waits for a reader, too. If something is broken, there may never be one.
+        thread::spawn(move || {
+            fs::write(&file, "").unwrap();
+            // The next look would wait again.
+            fs::remove_file(file).unwrap();
+        });
+    }
+}
+
 #[test]
 fn a_list_says_if_something_is_missing() {
     let copilot = Copilot::new();
@@ -796,46 +839,17 @@ fn a_list_says_if_something_is_missing() {
     let memory = json!({ "has_imported": true }).to_string();
     fs::write(rig.place.folder.join("host.json"), memory).unwrap();
     new_log(&copilot, &rig, 1).prompt("Hi");
-    let database = copilot.database();
-    let large = "INSERT INTO sessions VALUES ('x', hex(zeroblob(2000000)), NULL)";
-    database.execute_batch(large).unwrap();
-    drop(database);
-    let file = copilot.home().join("data.db");
-    let mut file = fs::OpenOptions::new().write(true).open(file).unwrap();
-    let (is_busy, end_of_that) = channel::<()>();
-    let app = thread::spawn(move || {
-        for number in 0_u64.. {
-            // SQLite doesn't care about this part.
-            file.seek(SeekFrom::Start(72)).unwrap();
-            file.write_all(&number.to_le_bytes()).unwrap();
-            if end_of_that.try_recv() == Err(TryRecvError::Disconnected) {
-                return;
-            }
-            // Waiting for the channel instead would take up to 16 ms on Windows. That's enough for
-            // a whole copy.
-            thread::sleep(Duration::from_millis(1));
-        }
-    });
+    let release = hold_up_looks(&copilot);
 
-    // A busy computer may only ask when the look is over.
-    let mut lists = (0..10).map(|_| {
-        rig.kill_started_hosts();
-        kedge(&rig, &["list"])
-    });
-    let first = lists.find(|list| list.out.is_empty()).unwrap();
-    assert_eq!(first.code, 0, "{first:?}");
+    let first = kedge(&rig, &["list"]);
+    assert_eq!((first.code, &*first.out), (0, ""), "{first:?}");
     assert!(first.err.contains("That's not all."), "{first:?}");
     // Whoever has to know waits for the rest.
-    let all = start(&mut rig.kedge(&["list", "--json"]));
-    let shown = start(&mut rig.kedge(&["show", "Session 1"]));
-    thread::sleep(Duration::from_millis(300));
-    drop(is_busy);
-    app.join().unwrap();
-    let all = end(all);
+    let commands: [&[&str]; 2] = [&["list", "--json"], &["show", "Session 1"]];
+    let [all, shown] = run_before(&rig, commands, release);
     assert_eq!(all.code, 0, "{all:?}");
     let all: Value = serde_json::from_str(&all.out).unwrap();
     assert_eq!(all[0]["title"], "Session 1", "{all}");
-    let shown = end(shown);
     assert_eq!(shown.code, 0, "{shown:?}");
 }
 
