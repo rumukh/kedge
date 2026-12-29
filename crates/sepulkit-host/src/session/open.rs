@@ -320,7 +320,7 @@ impl Open {
     /// Whether the user may come back to this conversation soon.
     fn keeps_cache(&self) -> bool {
         let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
-        self.host.settings.keep_cache && !is_archived && !self.marks.chat_archived
+        self.host.choices.keeps_cache() && !is_archived && !self.marks.chat_archived
     }
 
     /// The same for something that nobody waits for.

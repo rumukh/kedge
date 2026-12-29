@@ -153,7 +153,7 @@ async fn a_session_says_what_another_level_costs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
     let rig = Rig::new();
-    rig.set(&json!({}));
+    rig.set(&json!({ "keep_cache": true }));
     fs::write(rig.place.folder.join(SHORT_CACHE), "").unwrap();
     rig.start_host_with(&[(LINGER, "100")]);
     let mut client = rig.client().await;
@@ -163,11 +163,6 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
             ..say("Yes.")
         };
         prompt(title, &[step])
-    };
-    let refreshed = || {
-        let requests = rig.requests().into_iter();
-        let refreshed = requests.filter(|it| it.most == Some(1));
-        refreshed.map(|it| it.title).collect::<Vec<_>>()
     };
 
     // Nobody comes back to the first one that soon, and the second one is small.
@@ -194,7 +189,7 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
             (spent(it)? == (100_000_000, 80_000_000)).then_some(())
         })
         .await;
-    assert_eq!(refreshed(), ["Long"; 4]);
+    assert_eq!(refreshed(&rig), ["Long"; 4]);
     let is_in_chat = |event: &&Event| match event {
         Event::Changed(change) => change.channel == talk.chat,
         _ => false,
@@ -217,7 +212,7 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
     for _ in 0..2 {
         client.ask(&talk, &long("Later", 60_000)).await;
     }
-    assert_eq!(refreshed(), ["Long"; 4]);
+    assert_eq!(refreshed(&rig), ["Long"; 4]);
     assert_eq!(spent(&client).unwrap().1, 80_000_000);
 }
 
@@ -226,6 +221,7 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_conversation_keeps_its_session_open() {
     let rig = Rig::new();
+    rig.set(&json!({ "keep_cache": true }));
     rig.start_host_with(&[(LINGER, "100")]);
     let mut client = rig.client().await;
     let (long, small) = (
@@ -251,6 +247,13 @@ async fn a_long_conversation_keeps_its_session_open() {
         rig.client().await.open(&small, None).await;
     }
     assert_eq!(times_closed(&rig, &long), long_before);
+}
+
+/// What the requests were about that only kept a conversation in the cache.
+pub fn refreshed(rig: &Rig) -> Vec<String> {
+    let requests = rig.requests().into_iter();
+    let refreshed = requests.filter(|it| it.most == Some(1));
+    refreshed.map(|it| it.title).collect()
 }
 
 /// How often this session was closed because nobody needed it any more.

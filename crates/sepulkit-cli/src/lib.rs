@@ -5,6 +5,7 @@
 //! things and ends, [`talk`] stays.
 
 mod args;
+mod choices;
 #[cfg(windows)]
 mod console;
 mod devices;

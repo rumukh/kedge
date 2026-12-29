@@ -206,13 +206,12 @@ In other folders, everything except reading needs approval.
 
 **That's why a fresh stretch comes earlier after a long break:** already from 200,000 tokens on. A long break is at least an hour, and longer than the server's cache lasts. All of the conversation costs the full price then anyway, so there's no cheaper moment to clear something. While the user works, nothing is cleared before the limit.
 
-**While the user is away, Sepulkit keeps a conversation in Claude's cache.** Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Sepulkit sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Sepulkit does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
+**While the user is away, Sepulkit can keep a conversation in Claude's cache,** if they [want that](#what-costs-something-needs-a-yes). Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Sepulkit sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Sepulkit does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
 
 - **It's never too late.** Only the real time counts. If the computer has slept for too long, Sepulkit doesn't ask any more, because then this request would pay for everything.
 - **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see what it has cost.
 - **If it fails,** it isn't repeated before the next prompt. If the user has reached a limit or has no credits left, this session never does it again.
 - **After a new start,** the host only does this for sessions that somebody opens.
-- `{ "keep_cache": false }` in `settings.json` switches it off.
 
 With GPT-6.2 Sol, a long context would have cost about twice as much as the normal one.
 
@@ -271,10 +270,22 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 - **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once, even while the session waits for a slow disk.
 - **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
-- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices or move a session to a folder that the user may trust more. Their commands have the variable `SEPULKIT_AGENT`, and `sepulkit` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
+- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices, move a session to a folder that the user may trust more, or change [what costs something](#what-costs-something-needs-a-yes). Their commands have the variable `SEPULKIT_AGENT`, and `sepulkit` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
 - **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `sepulkit` in the wrong terminal once.
 - **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
 - **Who can connect** and what Sepulkit adds to AHP is in [ahp.md](ahp.md).
+
+### What costs something needs a yes
+
+Two things cost something while the user does nothing: [copying all of Copilot's sessions](#importing-copilot-sessions) needs disk space, 9 GB for 300 sessions, and [keeping conversations in the cache](#context) needs credits. So both are off until the user says yes.
+
+- **New users are asked once, where nobody works yet:** in the window on the page without a session and on the one for their first session, in a terminal before the first prompt. Nothing waits for the answer, and whoever ignores the question can go on at once. A script never hears of it.
+- **Nobody says yes by accident.** A question can come just where somebody is clicking or typing. So an answer only counts after the question was there for almost a second, as for an approval.
+- **Each question says what it costs,** with the user's own numbers: how many sessions there are and how large their copies would be, and what an hour costs and saves with their model. Without these numbers, there's no question. So nobody is asked about something that doesn't matter for them.
+- **It also says what we recommend.** Not to copy everything, because all sessions are in the list anyway, and one that somebody opens is there in less than a second. But to keep conversations, because an hour costs a fortieth of what it saves.
+- **Both can change at any time,** in the settings of the window or with `sepulkit settings`, and that counts at once. Only the user can do it, and no agent or device that may only watch.
+- **The answers are in `settings.json`,** as `import_in_background` and `keep_cache`. Earlier versions know these, so after the way back to one of them, a no is still a no. What a new user hasn't answered yet is in `host.json`.
+- **Whoever had Sepulkit before it asked keeps what they have.** Without an entry in their settings, both are on, as they always were. Somebody is new if there's neither a `host.json` nor a session. If the host can't read the settings, both are off.
 
 ## Extensions
 
@@ -555,8 +566,8 @@ Sepulkit brings over the sessions of the Copilot desktop app and CLI. It makes a
 **What the user sees:**
 
 - **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread. Until everything was imported once, the first list waits up to 3 seconds for a look at Copilot's folder. After that, it only waits for a moment. What's found later arrives by itself, and until then, the list says that some may be missing. `sepulkit list` shows that. With `--json`, it waits for up to 30 seconds, and fails if some may still be missing.
-- **They're converted in the background,** the newest first. Sepulkit starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
-- **One that isn't converted yet** shows its most recent part in less than a second. Sepulkit reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
+- **A session is copied when somebody opens it.** If the user [wants a copy of everything](#what-costs-something-needs-a-yes), Sepulkit makes the others in the background, the newest first, and looks for something new when a client connects or asks.
+- **One that isn't copied yet** shows its most recent part in less than a second. Sepulkit reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
 - **The user can go on with every session.** Often its model or its folder is gone. Sepulkit says so, and the user chooses another one.
 - **A session keeps its model,** how hard that thinks, and whether it has a [long context](#context). Until somebody chooses in Sepulkit how long a conversation may get, new sessions get what was last chosen in Copilot.
 - **Images come along,** also those that Copilot only knows by their path: files that the user has attached, and what an agent has published in the desktop app, made with a tool for that or named in an answer. They can be gone tomorrow, so Sepulkit keeps a copy. If one is gone already, or isn't what it was at that time, its place says so. The words with which an agent has published something are there like those of any other answer.

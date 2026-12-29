@@ -25,10 +25,10 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use sepulkit_core::{
     blob::{BlobId, Blobs},
-    message::{AssistantMessage, Author, Message, Part, UserMessage},
+    message::{AssistantMessage, Author, Cost, CostUnit, Message, Part, UserMessage},
     model::{
-        Asked, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, PriceStep,
-        ReplyEvent, ReplyStream,
+        Asked, CachePrices, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest,
+        PriceStep, ReplyEvent, ReplyStream,
     },
     tool::ToolSpec,
 };
@@ -101,6 +101,7 @@ impl Access for TestAccess {
                     cache_minutes_from_start: None,
                     cache_renews: false,
                     new_effort_price: None,
+                    cache_prices: None,
                 },
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
                 adaptive_thinking: true,

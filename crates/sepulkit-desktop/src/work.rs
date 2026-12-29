@@ -21,6 +21,7 @@ use ahp_types::{
 use jiff::Timestamp;
 use sepulkit_editor::{Part, Prompt};
 use sepulkit_link::{
+    choices::{CHOOSE, Choose, What},
     client::Failure,
     devices::{
         CHANGE_DEVICE, ChangeDevice, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice,
@@ -387,6 +388,16 @@ impl Link {
         };
         let done = self.request::<Value>(extension::TRUST_FOLDER, params).await;
         done.map(drop)
+    }
+
+    /// Whether the host does something by itself that costs something.
+    pub async fn choose(&self, what: What, is_on: bool) -> Done {
+        let params = Choose {
+            channel: HOST.into(),
+            what,
+            choice: is_on.into(),
+        };
+        self.request::<Value>(CHOOSE, params).await.map(drop)
     }
 
     /// How it goes on is in the state of the host.
