@@ -56,7 +56,10 @@ impl Witness {
                 let Some(placed) = transcript.scroll.find(index) else {
                     continue;
                 };
-                let part = (-placed.top).max(0.0)..(height - placed.top).min(placed.height);
+                // There's nothing to see in the space at its top.
+                let space = f32::from(transcript.shared.palette.gap(row.gap));
+                let above = Some(-placed.top).filter(|above| *above > space + 2.0);
+                let part = above.unwrap_or(0.0)..(height - placed.top).min(placed.height);
                 let new = (row.content.clone(), placed.height, part.clone());
                 let (content, before, all) = self.seen.entry(row.key).or_insert(new.clone());
                 if Arc::ptr_eq(content, &row.content) && (*before - placed.height).abs() < 2.0 {
@@ -389,12 +392,19 @@ fn check(user: &mut User) {
     }
 }
 
-/// `SEEDS` can be the number of different runs.
+/// `SEEDS` can be the number of different runs, and `SEED` a single one that has failed.
 #[gpui::test]
 fn anything_can_happen_at_any_time(cx: &mut TestAppContext) {
-    let seeds = std::env::var("SEEDS").map_or(2, |seeds| seeds.parse().unwrap());
+    let number = |name: &str| {
+        let number = std::env::var(name).ok()?;
+        Some(number.parse::<u64>().unwrap())
+    };
+    let seeds = match number("SEED") {
+        Some(seed) => seed..=seed,
+        None => 1..=number("SEEDS").unwrap_or(2),
+    };
     let mut answers = 0;
-    for seed in 1..=seeds {
+    for seed in seeds {
         println!("seed {seed}");
         let mut random = Random(seed * 1_000_003);
         let mut user = User::new(cx, |chat| chat.prompt("Go"));
@@ -435,5 +445,5 @@ fn anything_can_happen_at_any_time(cx: &mut TestAppContext) {
         assert!(!user.is_behind());
     }
     println!("answers {answers}");
-    assert!(answers > 0);
+    assert!(answers > 0 || number("SEED").is_some());
 }
