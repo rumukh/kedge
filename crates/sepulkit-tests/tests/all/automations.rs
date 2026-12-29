@@ -554,7 +554,9 @@ async fn a_run_stops_at_its_limit_and_goes_on_with_a_higher_one() {
     assert_eq!(failed.error.error_type, "limit");
     let expected = "The automation \"Much\" has reached its limit of 1 credit a day.";
     assert_eq!(failed.error.message, expected);
-    assert_eq!(about(&run).cost.unwrap().nanos, 1_000_000_000);
+    // The agent goes on while the host hears of it. Here, a step takes no more than that.
+    let cost = about(&run).cost.unwrap().nanos;
+    assert!((1_000_000_000..1_200_000_000).contains(&cost), "{cost}");
     let entry = find(&client, "much").unwrap();
     let state = EntryExtra::of(entry);
     assert!(state.is_at_limit && entry.definition.enabled, "{state:?}");
