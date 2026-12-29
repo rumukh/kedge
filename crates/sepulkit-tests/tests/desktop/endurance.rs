@@ -99,12 +99,13 @@ const SETTLE: Duration = Duration::from_secs(45);
 const REST: Duration = Duration::from_secs(45);
 
 /// How much more there may be at the end of a run than after the warm-up. This is what the system says
-/// about a process.
+/// about a process. Allocators keep what's free again for later, and that goes up for hours: by up to
+/// 5 MB of 60 in complete runs without any leak, and by up to 7 MB of 105.
 const MEMORY: Limit = Limit::Growth {
-    least: 5e6,
-    share: 0.08,
+    least: 8e6,
+    share: 0.12,
 };
-/// This is what the program itself has allocated, and SQLite.
+/// This is what the program itself has allocated, and SQLite. It finds a leak long before the other one.
 const OWN_MEMORY: Limit = Limit::Growth {
     least: 3e6,
     share: 0.05,
