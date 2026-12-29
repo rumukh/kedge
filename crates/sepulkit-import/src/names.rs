@@ -14,6 +14,9 @@ pub(crate) struct Names(Sha256);
 impl Names {
     /// Two sessions can have events with the same IDs, because a copy keeps them. So these IDs
     /// also depend on the session.
+    ///
+    /// Kedge was the first name of this project. All IDs still start from it, or everybody's
+    /// sessions would be imported once more.
     pub fn new(session: &str) -> Self {
         let mut hash = Sha256::new();
         hash.update(b"kedge import\0");
