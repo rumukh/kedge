@@ -1,6 +1,8 @@
 //! How Kedge gets onto a computer, and from one release to the next. CI does the same with real
 //! releases on computers that have never seen Kedge, see `.github/workflows/release.yml`.
 
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -113,6 +115,40 @@ async fn a_release_is_installed_from_its_folder() {
     works(&install(&rig, &last, &["--anyway"]));
     client.settles("0.11.0").await;
     assert!(rig.state().before.contains(&Version::named("own")));
+}
+
+/// A shell or an agent can start it at any moment.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launcher_starts_while_another_one_takes_its_place() {
+    let rig = Rig::supervised();
+    let bin = rig.place.folder.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let launcher = program::path(&bin, program::CLI);
+    let copies = ["a", "b"].map(|name| rig.project().join(name));
+    for copy in &copies {
+        fs::copy(crate::rig::LAUNCHER, copy).unwrap();
+    }
+    let put = |copy: &Path| {
+        let new = bin.join("new");
+        // Nobody can start a program while somebody still writes it.
+        fs::hard_link(copy, &new).unwrap();
+        fs::rename(&new, &launcher).unwrap();
+    };
+    put(&copies[0]);
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut next = copies.iter().cycle().skip(1);
+            while !is_over.load(Ordering::Relaxed) {
+                put(next.next().unwrap());
+            }
+        });
+        let start = |_| run(&rig, &launcher, &["--version"]);
+        let failed = (0..200).map(start).find(|output| !output.status.success());
+        is_over.store(true, Ordering::Relaxed);
+        assert!(failed.is_none(), "{failed:?}");
+    });
 }
 
 /// It's still what the user wants to have.

@@ -68,7 +68,13 @@ pub struct Launcher {
 impl Launcher {
     /// The one that's running.
     pub fn own() -> Result<Self, String> {
-        let path = env::current_exe().and_then(fs::canonicalize);
+        let path = env::current_exe().and_then(|path| {
+            // A new version may have put another one in its place since it was started. Linux writes
+            // that behind the name.
+            let place = path.to_str().and_then(|it| it.strip_suffix(" (deleted)"));
+            let place = place.filter(|_| cfg!(target_os = "linux"));
+            fs::canonicalize(place.map_or(&*path, Path::new))
+        });
         let path = path.map_err(|error| format!("Can't find out where this is: {error}."))?;
         Self::at(&kedge_link::place::without_prefix(path))
     }
