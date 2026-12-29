@@ -30,7 +30,6 @@ import androidx.compose.foundation.text.input.TextFieldBuffer
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -153,7 +152,7 @@ fun CommandDialogs(phone: Phone) {
             close,
             title = { Text("From the extension ${said.extension}") },
             text = {
-                SelectionContainer(Modifier.verticalScroll(rememberScrollState())) { Text(said.text) }
+                Selectable(Modifier.verticalScroll(rememberScrollState())) { Text(said.text) }
             },
             confirmButton = { TextButton(close) { Text("Close") } },
         )

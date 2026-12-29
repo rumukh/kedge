@@ -517,6 +517,7 @@ fn shows() -> Vec<Show> {
         trouble: some("The session can't be shown."),
         is_gone: false,
         is_coming: true,
+        since: Some(1_781_092_800_000),
         notes: ways.map(note).into(),
         waiting: vec![Waiting {
             pictures: 2,

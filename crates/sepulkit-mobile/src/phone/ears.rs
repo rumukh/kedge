@@ -239,7 +239,12 @@ impl Core {
         match news {
             Watched::Busy(is_busy) => watch.is_busy = is_busy,
             Watched::State(state) => {
+                let is_locked_out = state == WatcherState::LockedOut;
                 watch.state = state;
+                if is_locked_out {
+                    // Maybe this phone is lost.
+                    self.shelf.keep_only(id, Vec::new());
+                }
                 self.hosts_news.note();
                 tracing::info!("listening to a device: {:?}", self.alerts(id));
             }
@@ -298,6 +303,7 @@ impl Core {
         } else {
             self.leaves = Some(now + GRACE);
             self.works = Some(now + LONGEST_WORK);
+            self.keep_all();
         }
         self.has_seen();
     }
@@ -324,11 +330,16 @@ impl Core {
         }
         let open = self.talks.iter();
         let open = open.filter(|talk| talk.is_open && !talk.stays_new);
-        let open: Vec<SessionKey> = open.map(|talk| talk.key.clone()).collect();
-        for key in open {
+        let open = open.map(|talk| (talk.key.clone(), talk.trouble.is_some()));
+        let open: Vec<(SessionKey, bool)> = open.collect();
+        for (key, is_unshowable) in open {
             let Some(host) = self.host_mut(&key.host) else {
                 continue;
             };
+            // What's there from the last time doesn't have what's new.
+            if !is_unshowable && host.chat(&key.chat()).is_none() {
+                continue;
+            }
             let entry = host.sessions.get(&key.session);
             if entry.is_none_or(|entry| entry.is_read || entry.is_busy()) {
                 continue;

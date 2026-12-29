@@ -625,6 +625,8 @@ pub struct Talk {
     pub is_gone: bool,
     /// The host is still sending it.
     pub is_coming: bool,
+    /// What's there is from the last time: from then, in milliseconds since 1970.
+    pub since: Option<i64>,
     /// What the user should know before going on with it.
     pub notes: Vec<Note>,
     /// Prompts that the agent doesn't have yet, in the order in which it gets them.

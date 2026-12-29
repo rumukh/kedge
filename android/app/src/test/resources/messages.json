@@ -1008,6 +1008,7 @@
         "trouble": "The session can't be shown.",
         "isGone": false,
         "isComing": true,
+        "since": 1781092800000,
         "notes": [
           {
             "text": "The folder isn't trusted.",
@@ -1077,6 +1078,7 @@
         "trouble": null,
         "isGone": false,
         "isComing": false,
+        "since": null,
         "notes": [],
         "waiting": []
       }

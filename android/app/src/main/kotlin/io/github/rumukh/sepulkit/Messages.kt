@@ -575,6 +575,8 @@ data class About(
     val trouble: String? = null,
     val isGone: Boolean = false,
     val isComing: Boolean = false,
+    /** What's there is from the last time: from then. */
+    val since: Long? = null,
     val notes: List<Note> = emptyList(),
     val waiting: List<Waiting> = emptyList(),
 )

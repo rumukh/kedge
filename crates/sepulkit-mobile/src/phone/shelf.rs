@@ -1,0 +1,282 @@
+//! The conversations that the user has opened lately stay on the phone. So they can read them in the
+//! underground, also if Android has ended the app in the meantime.
+//!
+//! It's only what the host has said until then. As soon as it says more, that's what counts.
+
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use ahp_types::state::ChatState;
+use jiff::Timestamp;
+use sepulkit_desktop::{
+    key::{HostId, SessionKey},
+    link::Connector,
+};
+use sepulkit_link::save;
+use sepulkit_transcript::document::Document;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use super::{Core, blocking, set_around};
+use crate::pictures;
+
+/// So many of them stay.
+const MOST: usize = 10;
+
+/// None of them needs more space than this. A longer one is there without its first turns.
+const LARGEST: usize = 4 * 1024 * 1024;
+
+type Job = Box<dyn FnOnce(&Path) -> io::Result<()> + Send>;
+
+/// Where they are. Everything in there happens one after the other, or one that was just being saved
+/// would be back after the user has deleted it.
+pub(super) struct Shelf {
+    folder: PathBuf,
+    jobs: UnboundedSender<Job>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Kept<Chat> {
+    /// When the host has said this, in milliseconds since 1970.
+    at: i64,
+    chat: Chat,
+}
+
+impl Shelf {
+    pub fn new(folder: PathBuf, connector: &Connector) -> Self {
+        let (jobs, mut queue) = unbounded_channel::<Job>();
+        let there = folder.clone();
+        connector.spawn(async move {
+            while let Some(job) = queue.recv().await {
+                let folder = there.clone();
+                if let Some(Err(error)) = blocking(move || job(&folder)).await {
+                    tracing::warn!("can't change which conversations stay here: {error}");
+                }
+            }
+        });
+        Self { folder, jobs }
+    }
+
+    fn give(&self, job: impl FnOnce(&Path) -> io::Result<()> + Send + 'static) {
+        let _ = self.jobs.send(Box::new(job));
+    }
+
+    fn keep(&self, session: &SessionKey, chat: ChatState) {
+        let (name, at) = (name(session), Timestamp::now().as_millisecond());
+        self.give(move |folder| write(folder, &name, &Kept { at, chat }));
+    }
+
+    pub fn remove(&self, session: &SessionKey) {
+        let name = name(session);
+        self.give(move |folder| remove(&folder.join(name)));
+    }
+
+    /// Of this host, only these sessions still exist.
+    pub fn keep_only(&self, host: &HostId, sessions: Vec<SessionKey>) {
+        let start = format!("{}.", host.file_name());
+        self.give(move |folder| {
+            let mut files = list(folder)?;
+            files.retain(|(name, _)| name.starts_with(&start));
+            if files.is_empty() {
+                return Ok(());
+            }
+            let known: HashSet<String> = sessions.iter().map(name).collect();
+            files.retain(|(name, _)| !known.contains(name));
+            files.iter().try_for_each(|(_, file)| remove(file))
+        });
+    }
+}
+
+fn name(session: &SessionKey) -> String {
+    format!("{}.json", session.file_name())
+}
+
+/// All of them, and what they're called.
+fn list(folder: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let files = match fs::read_dir(folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        files => files?,
+    };
+    let mut all = Vec::new();
+    for file in files {
+        let file = file?;
+        let name = file.file_name().into_string().unwrap_or_default();
+        if name.ends_with(".json") {
+            all.push((name, file.path()));
+        }
+    }
+    Ok(all)
+}
+
+fn remove(file: &Path) -> io::Result<()> {
+    match fs::remove_file(file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn write(folder: &Path, name: &str, kept: &Kept<ChatState>) -> io::Result<()> {
+    let Some(json) = pack(kept, LARGEST)? else {
+        return Ok(());
+    };
+    fs::create_dir_all(folder)?;
+    save::replace(&folder.join(name), &json)?;
+    let files = list(folder)?.into_iter().map(|(_, file)| {
+        let changed = fs::metadata(&file)?.modified()?;
+        Ok((changed, file))
+    });
+    let mut files = files.collect::<io::Result<Vec<_>>>()?;
+    files.sort_unstable();
+    let too_many = files.len().saturating_sub(MOST);
+    files[..too_many]
+        .iter()
+        .try_for_each(|(_, file)| remove(file))
+}
+
+/// The newest turns that fit. `None` if there's none.
+fn pack(kept: &Kept<ChatState>, largest: usize) -> serde_json::Result<Option<Vec<u8>>> {
+    let json = serde_json::to_vec(kept)?;
+    if json.len() <= largest {
+        return Ok(Some(json));
+    }
+    let mut kept = Kept {
+        at: kept.at,
+        chat: kept.chat.clone(),
+    };
+    // Where the older ones are isn't true any more, but nobody can load them without the host. It only
+    // says that there are some.
+    kept.chat.turns_next_cursor.get_or_insert_default();
+    loop {
+        let turns = &mut kept.chat.turns;
+        turns.drain(..turns.len().div_ceil(2));
+        if turns.is_empty() {
+            return Ok(None);
+        }
+        let json = serde_json::to_vec(&kept)?;
+        if json.len() <= largest {
+            return Ok(Some(json));
+        }
+    }
+}
+
+fn read(file: &Path) -> Option<Kept<ChatState>> {
+    if !pictures::use_again(file) {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(file).ok()?)
+        .inspect_err(|error| tracing::warn!("a conversation is damaged: {error}"))
+        .ok()
+}
+
+impl Core {
+    /// The user has left this conversation, so it's saved if there's something new in it.
+    pub(super) fn keep(&mut self, session: &SessionKey) {
+        let host = self.hosts.iter().find(|host| host.id == session.host);
+        let talk = self.talks.iter_mut().find(|talk| talk.key == *session);
+        let Some((host, talk)) = host.zip(talk) else {
+            return;
+        };
+        let chat = host.chat(&talk.chat).filter(|_| !talk.is_kept);
+        if let Some(chat) = chat {
+            self.shelf.keep(session, chat.clone());
+            talk.is_kept = true;
+        }
+    }
+
+    pub(super) fn keep_all(&mut self) {
+        let sessions: Vec<_> = self.talks.iter().map(|talk| talk.key.clone()).collect();
+        sessions.iter().for_each(|session| self.keep(session));
+    }
+
+    /// Shows what was in this conversation the last time, unless the host is faster.
+    pub(super) fn remember(&self, session: &SessionKey) {
+        let file = self.shelf.folder.join(name(session));
+        let session = session.clone();
+        let find = blocking(move || {
+            let kept = read(&file)?;
+            Some((Document::new(&kept.chat), kept))
+        });
+        self.spawn(find, move |core, found| {
+            let host = core.hosts.iter().find(|host| host.id == session.host);
+            let talk = core.talks.iter_mut().find(|talk| talk.key == session);
+            let (Some(Some((document, kept))), Some((host, talk))) = (found, host.zip(talk)) else {
+                return;
+            };
+            if talk.is_there() || talk.trouble.is_some() {
+                return;
+            }
+            talk.arrived(Some(document), &kept.chat);
+            (talk.is_kept, talk.since) = (true, Some(kept.at));
+            set_around(talk, host);
+            talk.about.note();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn chat(turns: u32) -> ChatState {
+        let turns = (1..=turns).map(|number| {
+            json!({
+                "id": number.to_string(), "state": "complete", "responseParts": [],
+                "message": { "text": "x".repeat(1000), "origin": { "kind": "user" } },
+            })
+        });
+        let turns: Vec<_> = turns.collect();
+        serde_json::from_value(json!({
+            "resource": "ahp-chat:/a", "title": "Chat", "status": 1,
+            "modifiedAt": "2026-06-10T12:00:00Z", "turns": turns,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_long_conversation_stays_without_its_first_turns() {
+        let turns = |turns: u32, largest: usize| {
+            let kept = Kept {
+                at: 1,
+                chat: chat(turns),
+            };
+            let json = pack(&kept, largest).unwrap()?;
+            assert!(json.len() <= largest);
+            let kept: Kept<ChatState> = serde_json::from_slice(&json).unwrap();
+            let ids: Vec<_> = kept.chat.turns.into_iter().map(|turn| turn.id).collect();
+            Some((ids, kept.chat.turns_next_cursor.is_some()))
+        };
+        let ids = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(turns(3, 10_000), Some((ids(&["1", "2", "3"]), false)));
+        assert_eq!(turns(8, 4_000), Some((ids(&["7", "8"]), true)));
+        assert_eq!(turns(1, 500), None);
+    }
+
+    #[test]
+    fn only_the_last_ones_stay() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().join("talks");
+        for number in 0..MOST + 3 {
+            let kept = Kept {
+                at: 1,
+                chat: chat(1),
+            };
+            let name = format!("a.{number}.json");
+            write(&folder, &name, &kept).unwrap();
+            // Some disks only know the time in steps.
+            let file = fs::File::options().write(true).open(folder.join(name));
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1 + number as u64);
+            file.unwrap().set_modified(time).unwrap();
+        }
+        let mut names: Vec<_> = list(&folder).unwrap().into_iter().map(|it| it.0).collect();
+        names.sort_unstable();
+        assert_eq!(names.len(), MOST);
+        assert!(!names.contains(&"a.2.json".into()) && names.contains(&"a.3.json".into()));
+    }
+}

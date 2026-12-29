@@ -104,6 +104,7 @@ impl Core {
                 host.close(&talk.key.session);
             }
         }
+        self.shelf.remove(session);
         self.list_news.note();
         if may_exist {
             let name = session.session.clone();

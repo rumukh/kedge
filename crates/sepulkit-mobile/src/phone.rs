@@ -9,6 +9,7 @@ mod ears;
 mod images;
 mod manage;
 mod panels;
+mod shelf;
 mod start;
 
 use std::{
@@ -52,7 +53,7 @@ use tokio::{
     time::{sleep, sleep_until, timeout},
 };
 
-use self::{commands::Unsure, ears::Ear, images::Added, panels::Offers};
+use self::{commands::Unsure, ears::Ear, images::Added, panels::Offers, shelf::Shelf};
 use crate::{
     desk::Desk,
     list::{self, Wanted},
@@ -110,6 +111,7 @@ impl Phone {
         let last_word = show.clone();
         let engine = Engine::start()?;
         let app = start.folder.join("app");
+        let shelf = Shelf::new(app.join("talks"), &engine.connector());
         let store = Store::new(app)?;
         let (events, queue) = unbounded_channel();
         let core = Core {
@@ -119,6 +121,7 @@ impl Phone {
             events: events.clone(),
             connector: engine.connector(),
             store,
+            shelf,
             state: State::default(),
             desks: Vec::new(),
             hosts: Vec::new(),
@@ -192,6 +195,7 @@ struct Core {
     events: UnboundedSender<Event>,
     connector: Connector,
     store: Store,
+    shelf: Shelf,
     /// Where the user was in each conversation.
     state: State,
     desks: Vec<Desk>,
@@ -437,6 +441,7 @@ impl Core {
                 if let Some(talk) = self.talk(&session) {
                     talk.is_open = false;
                 }
+                self.keep(&session);
                 self.forget_if_empty(&session);
                 self.has_seen();
                 self.tidy_up();
@@ -667,6 +672,7 @@ impl Core {
         }
         let memory = self.memory(id, "devices");
         self.spawn(blocking(move || fs::remove_file(memory)), |_, _| {});
+        self.shelf.keep_only(id, Vec::new());
         self.forget_ear(id);
         self.forget_extensions(id);
     }
@@ -753,10 +759,16 @@ impl Core {
             return self.hear_extensions(id, update);
         }
         let is_welcome = matches!(update, Update::Welcome(_));
+        let is_list = matches!(update, Update::Sessions(_));
         let Some(host) = self.host_mut(id) else {
             return;
         };
         let news = host.take(update);
+        if is_list {
+            let all = host.sessions.iter().map(|entry| entry.key.clone());
+            let all = all.collect();
+            self.shelf.keep_only(id, all);
+        }
         self.hear_news(id, news);
         if is_welcome {
             self.tell_seen(id);
@@ -768,6 +780,10 @@ impl Core {
         for news in news {
             match news {
                 News::Connection => {
+                    if self.host(id).is_some_and(Host::is_locked_out) {
+                        // Maybe this phone is lost.
+                        self.shelf.keep_only(id, Vec::new());
+                    }
                     self.hosts_news.note();
                     self.list_news.note();
                     self.note_talks(id);
@@ -829,6 +845,7 @@ impl Core {
                     if let Some(talk) = talks.find(is_it) {
                         talk.trouble = Some(Trouble::Gone);
                         talk.about.note();
+                        self.shelf.remove(&talk.key);
                     }
                 }
             }
@@ -889,6 +906,9 @@ impl Core {
         self.tell_attached(&session, None);
         self.follow_extensions(&session.host);
         self.follow(&session);
+        if index.is_none() {
+            self.remember(&session);
+        }
         self.has_seen();
         if self.put_away(&session) {
             self.tell(Show::NoticeOver { session });
@@ -935,6 +955,7 @@ impl Core {
                 false => Trouble::NotShown(problem.to_string()),
             });
             talk.about.note();
+            core.mark_open_as_read();
         });
     }
 
@@ -960,6 +981,7 @@ impl Core {
             talk.about.note();
         }
         self.settle(id);
+        self.mark_open_as_read();
     }
 
     /// Lets go of conversations that nobody has looked at for a while.
@@ -967,6 +989,8 @@ impl Core {
         while self.talks.len() > KEPT {
             let last = self.talks.iter().rposition(|talk| !talk.is_open);
             let Some(last) = last else { return };
+            let session = self.talks[last].key.clone();
+            self.keep(&session);
             let talk = self.talks.remove(last);
             if let Some(host) = self.host_mut(&talk.key.host) {
                 host.close(&talk.chat);
@@ -1334,6 +1358,7 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
         trouble,
         is_gone,
         is_coming: !talk.is_there(),
+        since: talk.since,
         notes: notes.collect(),
         waiting: waiting(chat, desk),
     }

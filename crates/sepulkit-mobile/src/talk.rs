@@ -117,7 +117,7 @@ pub struct Talk {
     pub chat: Uri,
     document: Document,
     names: Names,
-    /// Whether the host has sent the chat.
+    /// Whether the host has sent the chat, or it was here from the last time.
     is_there: bool,
     /// Kotlin has all rows, and wants to hear what changes.
     is_shown: bool,
@@ -159,6 +159,10 @@ pub struct Talk {
     pub is_followed: bool,
     /// What the user doesn't want to read again.
     pub hidden: Vec<String>,
+    /// The phone has saved it as it is.
+    pub is_kept: bool,
+    /// All that's here is from the last time. That's when it was, in milliseconds since 1970.
+    pub since: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,10 +204,12 @@ impl Talk {
             trouble: None,
             is_followed: false,
             hidden: Vec::new(),
+            is_kept: false,
+            since: None,
         }
     }
 
-    /// Whether the host has sent the chat.
+    /// Whether there's something to show.
     pub fn is_there(&self) -> bool {
         self.is_there
     }
@@ -216,6 +222,7 @@ impl Talk {
     /// The host has sent the chat. If this has it already, only what's different counts.
     pub fn arrived(&mut self, document: Option<Document>, chat: &ChatState) {
         self.trouble = None;
+        self.since = None;
         if self.is_there {
             self.behind = Some(Behind::default());
             return self.changed();
@@ -234,6 +241,7 @@ impl Talk {
 
     /// Something has happened in the chat. While the agent writes, that's very often.
     pub fn changed(&mut self) {
+        self.is_kept = false;
         self.news.note();
     }
 

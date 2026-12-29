@@ -732,6 +732,104 @@ async fn following_a_conversation_is_the_same_as_opening_it() {
     assert_eq!(followed.len(), opened.len());
 }
 
+/// Somebody goes on reading in the underground, and Android has ended the app in the meantime.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_conversations_are_there_without_a_connection() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    there
+        .ask(&talk, &prompt("Go on", &[say("Answer 1.")]))
+        .await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.wait_for_words(&talk, "Answer 1.");
+    app.order(Order::Look { is_visible: false });
+    app.wait_for_file("app/talks", |text| text.contains("Answer 1."));
+    line.set(Weather::Gone);
+    line.forget();
+    there
+        .ask(&talk, &prompt("Go on", &[say("Answer 2.")]))
+        .await;
+
+    app.restart();
+    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.open(&talk);
+    app.wait_for_words(&talk, "Answer 1.");
+    app.until("since when that's from", |screen| {
+        let about = &screen.talks[&talk.session].about;
+        (about.since.is_some() && !about.is_coming).then_some(())
+    });
+    let find = |screen: &Screen, wanted: &str| {
+        let rows = &screen.talks[&talk.session].rows;
+        let row = rows.iter().find(|row| words(&row.content) == wanted)?;
+        Some(row.id)
+    };
+    let first = find(&app.screen, "Answer 1.");
+
+    line.set(Weather::Fine);
+    app.wait_for_words(&talk, "Answer 2.");
+    assert_eq!(find(&app.screen, "Answer 1."), first, "it's still the same");
+    app.until("only what the host says", |screen| {
+        screen.talks[&talk.session]
+            .about
+            .since
+            .is_none()
+            .then_some(())
+    });
+    assert_eq!(app.screen.problems, [""; 0]);
+
+    // Nothing of a session stays here if it doesn't exist any more.
+    let files = || fs::read_dir(app.folder.path().join("app/talks")).unwrap();
+    assert_eq!(files().count(), 1);
+    let delete = json!({ "channel": talk.session });
+    let delete = there.client.request::<Value>("disposeSession", delete);
+    delete.await.unwrap();
+    wait_until("an empty folder", || files().count() == 0);
+}
+
+/// Without a connection, nobody can have seen what's new in a session.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_was_on_the_screen_counts_as_seen() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    there
+        .ask(&talk, &prompt("Go on", &[say("Answer 1.")]))
+        .await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let section = |screen: &Screen| screen.list.sessions.first().map(|it| it.section);
+    app.until("something new", |screen| {
+        (section(screen) == Some(Section::New)).then_some(())
+    });
+    // The list has to be on the disk, too.
+    app.wait_for_file("app/devices", |text| text.contains(&talk.session));
+    line.set(Weather::Gone);
+    line.forget();
+    app.restart();
+    app.until("the list", |screen| {
+        (section(screen).is_some() && !screen.hosts.is_empty()).then_some(())
+    });
+    app.open(&talk);
+    app.order(Order::Close {
+        session: app.key(&talk),
+    });
+    app.order(Order::List {
+        search: String::new(),
+        most: 1,
+    });
+    line.set(Weather::Fine);
+    app.until_there();
+    app.until("what the host says", |screen| {
+        assert_eq!(section(screen), Some(Section::New));
+        (screen.hosts[0].alerts == Alerts::On).then_some(())
+    });
+    app.open(&talk);
+    app.until("that it was seen", |screen| {
+        (section(screen) == Some(Section::Rest)).then_some(())
+    });
+}
+
 /// After a long break, a host sends only the newest turns. Whoever was reading an older one is still
 /// there, and doesn't see anything move.
 #[tokio::test(flavor = "multi_thread")]
