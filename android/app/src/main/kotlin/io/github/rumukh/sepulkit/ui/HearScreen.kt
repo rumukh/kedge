@@ -107,6 +107,9 @@ fun HearOptions(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit) {
             Option(name(option), option == hears, about(option)) { take(option) }
         }
     }
+    for (host in hosts.filter { it.alerts == Alerts.TooOld }) {
+        Obstacle("Sepulkit on ${host.name} is too old for that. It needs version $FIRST or later.")
+    }
     if (hears == null || hears == Hears.WhileOpen) return
     if (!allowed.canShow) {
         Obstacle("Android doesn't show notifications of this app.", "Allow them") {
@@ -117,9 +120,6 @@ fun HearOptions(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit) {
         val text = "To save battery, Android may end this app. Then you'd hear later."
         Obstacle(text, "Let it run") { open(allowed.askToRun()) }
     }
-    for (host in hosts.filter { it.alerts == Alerts.TooOld }) {
-        Obstacle("Sepulkit on ${host.name} is too old for this. It works after an update.")
-    }
     if (Build.MANUFACTURER.lowercase() in STRICT) {
         val text =
             "This phone ends apps in the background on its own. If you hear too late, allow this " +
@@ -127,6 +127,9 @@ fun HearOptions(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit) {
         Obstacle(text, "Settings of this app") { open(allowed.settings()) }
     }
 }
+
+/** Before this version, a computer can't say that an agent needs somebody while the app is closed. */
+const val FIRST = "0.6.0"
 
 private fun name(hears: Hears): String =
     when (hears) {

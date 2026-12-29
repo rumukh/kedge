@@ -146,7 +146,10 @@ private fun DeviceDialog(host: Host, order: (Order) -> Unit, close: () -> Unit) 
                 Text("${state(host)}. ${rights(host)}")
                 host.problem?.let { Text(it, color = look.quiet) }
                 if (host.alerts == Alerts.TooOld) {
-                    Text("Sepulkit there is too old to say on this phone that an agent needs you.")
+                    val text =
+                        "As long as this app is closed, this phone doesn't hear when an agent needs you " +
+                            "there. For that, the computer needs Sepulkit $FIRST or later."
+                    Text(text)
                 }
                 val more = listOfNotNull(host.address, host.version?.let { "version $it" })
                 if (more.isNotEmpty()) Text(more.joinToString(" · "), style = look.small)

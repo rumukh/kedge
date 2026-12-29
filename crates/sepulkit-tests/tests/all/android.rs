@@ -194,6 +194,7 @@ impl Phone {
         self.tap("Code");
         self.write(&code.code.to_lowercase());
         self.tap("Pair");
+        self.tap("Hear when an agent needs you");
         self.tap(hears);
         self.tap("Done");
         self.find("Find a session");

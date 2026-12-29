@@ -17,6 +17,7 @@ import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
+import io.github.rumukh.sepulkit.Alerts
 import io.github.rumukh.sepulkit.Background
 import io.github.rumukh.sepulkit.Hears
 import io.github.rumukh.sepulkit.Phone
@@ -93,7 +94,7 @@ fun Main(
                                 showDevices = { places.add(Screen.Devices) },
                                 pair = { places.add(Screen.Pair) },
                                 showSettings = { places.add(Screen.Settings) },
-                                chooseHow = chooseHow.takeIf { wishes.hears == null },
+                                chooseHow = chooseHow.takeIf { canHear(phone, wishes) },
                                 later = laterThanThis(phone.hosts.orEmpty(), wishes),
                                 skip = wishes::skip,
                                 start = { places.add(Screen.Folder(null)) },
@@ -114,10 +115,7 @@ fun Main(
                             DevicesScreen(phone, back) { places.add(Screen.Pair) }
                         }
                         entry<Screen.Pair> {
-                            PairScreen(phone, back) {
-                                back()
-                                if (wishes.hears == null) chooseHow()
-                            }
+                            PairScreen(phone, back, back)
                         }
                         entry<Screen.Hear> {
                             HearScreen(wishes.hears, phone.hosts.orEmpty(), hear, back)
@@ -134,6 +132,10 @@ fun Main(
         Problems(phone, Modifier.align(Alignment.BottomCenter))
     }
 }
+
+/** Whether the user can decide how they want to hear from their agents, and hasn't done it yet. */
+private fun canHear(phone: Phone, wishes: Wishes): Boolean =
+    wishes.hears == null && phone.hosts.orEmpty().any { it.alerts == Alerts.On }
 
 /** Says what didn't work, one thing after the other. */
 @Composable
