@@ -29,6 +29,7 @@ pub mod pane;
 pub mod preferences;
 #[cfg(windows)]
 mod rest;
+mod squares;
 pub mod start;
 #[cfg(not(windows))]
 #[path = "others.rs"]
