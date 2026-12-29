@@ -4,7 +4,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     iter, mem,
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
     rc::Rc,
 };
@@ -55,9 +55,6 @@ const SPLIT: char = '\u{1}';
 
 /// Where that is. Bash has no others.
 const SPACES: [char; 3] = [' ', '\t', '\n'];
-
-/// The variable that tells PowerShell what to do then.
-const ON_FAILURE: &str = "erroractionpreference";
 
 /// Not a real variable. Together with the name of a file, it has the cluster that a script has chosen in
 /// there.
@@ -128,10 +125,8 @@ pub struct State {
     pub(super) language: Language,
     /// Like all paths here it has slashes, and parts of it may be unknown.
     pub(super) folder: String,
-    /// If the last command wanted to go to a folder that isn't there.
-    missing: Option<Missing>,
-    /// The folders that the script has asked for: `[ -d x ]`
-    tested: Vec<String>,
+    /// The folder that the last command wanted to go to, if it isn't there.
+    missing: Option<String>,
     previous_folder: String,
     pushed_folders: Vec<String>,
     /// Those that the script has set.
@@ -150,10 +145,8 @@ pub struct State {
     has_unseen_variables: bool,
     /// Whether programs don't get the variables that Sepulkit has.
     has_other_environment: bool,
-    /// Whether it only runs under some condition.
-    is_conditional: bool,
-    /// Whether nothing runs any more after something has failed.
-    stops_at_failures: bool,
+    /// Whether what the current commands write is part of another one: `$(...)`
+    is_used: bool,
     /// Whether it runs on another computer.
     pub(super) is_remote: bool,
     /// Whether it runs in a container on this one. Of its files, only those matter that are really
@@ -163,13 +156,6 @@ pub struct State {
     aliases: HashMap<String, String>,
     /// What comes through the pipe to the current script or block. PowerShell calls it `$_`.
     input: Input,
-}
-
-#[derive(Clone)]
-struct Missing {
-    folder: String,
-    /// Whether nothing follows then.
-    stops: bool,
 }
 
 type Variables = HashMap<String, Rc<[String]>>;
@@ -218,7 +204,6 @@ impl<'a> Walker<'a> {
                 language: situation.language,
                 folder,
                 missing: None,
-                tested: Vec::new(),
                 previous_folder: UNKNOWN.into(),
                 pushed_folders: Vec::new(),
                 variables: Variables::new(),
@@ -229,8 +214,7 @@ impl<'a> Walker<'a> {
                 arguments: None,
                 has_unseen_variables: false,
                 has_other_environment: false,
-                is_conditional: false,
-                stops_at_failures: false,
+                is_used: false,
                 is_remote: false,
                 is_contained: false,
                 aliases: HashMap::new(),
@@ -394,7 +378,6 @@ impl<'a> Walker<'a> {
             this.state.arguments = None;
             this.state.functions = this.exported_functions();
             this.state.declared.clear();
-            this.state.stops_at_failures = false;
             this.leave_variables();
             prepare(this);
             this.whole(language, &script)
@@ -453,10 +436,7 @@ impl<'a> Walker<'a> {
             return Ok(written);
         }
         self.depth += 1;
-        // Where the shell goes on after this if a folder isn't there, although all that follows here
-        // needs it.
-        let mut back = None;
-        for (at, step) in steps.iter().enumerate() {
+        for step in steps {
             if !self.spend(STEP) || self.has_more_reasons {
                 break;
             }
@@ -481,27 +461,11 @@ impl<'a> Walker<'a> {
                 Step::Went(steps) => written.extend(match self.state.missing.take() {
                     None => self.steps(steps)?,
                     // It may be there after all. Whatever comes after this runs in the old one.
-                    Some(missing) => self.apart(|this| {
-                        this.go_to(missing.folder);
+                    Some(folder) => self.apart(|this| {
+                        this.go_to(folder);
                         this.steps(steps)
                     })?,
                 }),
-                Step::Or(steps) => {
-                    let missing = self.state.missing.take();
-                    if steps.last().is_some_and(Step::leaves) {
-                        written.extend(self.apart(|this| this.steps(steps))?);
-                        if let Some(missing) = missing {
-                            back.get_or_insert_with(|| self.state.folder.clone());
-                            self.go_to(missing.folder);
-                        }
-                    } else if missing.is_some() {
-                        written.extend(self.steps(steps)?);
-                    } else {
-                        self.fork.clone_from(&self.state.folder);
-                        written.extend(self.branch(steps)?);
-                    }
-                }
-                Step::Try(steps) => written.extend(self.steps(steps)?),
                 Step::Scope(steps) => written.extend(self.apart(|this| this.steps(steps))?),
                 Step::For(name, words, body) => {
                     let mut values = self.arguments(words)?;
@@ -551,39 +515,35 @@ impl<'a> Walker<'a> {
                 Step::Unclear(why) => self.unclear = Some(why),
                 Step::Pipeline(commands) => {
                     self.state.missing = None;
-                    // In bash, whatever reads first gets it.
-                    let mut flow = Input::default();
-                    if self.state.language == Language::Bash {
-                        flow = Rc::clone(&self.state.input);
-                    }
-                    for command in commands {
-                        let written = self.command(command, flow).unwrap_or_else(|reason| {
-                            self.note(reason);
-                            unknown()
-                        });
-                        flow = Rc::new(written);
-                    }
-                    written.extend(Rc::unwrap_or_clone(flow));
-                    // `set -e` is about commands that stand alone.
-                    let next = steps.get(at + 1);
-                    let is_alone = !matches!(
-                        next,
-                        Some(Step::Went(_) | Step::Or(_) | Step::Maybe(_) | Step::Else(_))
-                    );
-                    let missing = &mut self.state.missing;
-                    if let Some(missing) = missing.take_if(|it| it.stops && is_alone) {
-                        back.get_or_insert_with(|| self.state.folder.clone());
-                        self.go_to(missing.folder);
-                    }
+                    // Each part of a pipe is a process of its own in bash.
+                    let is_apart = commands.len() > 1 && self.state.language == Language::Bash;
+                    written.extend(match is_apart {
+                        true => self.apart(|this| this.pipeline(commands)),
+                        false => self.pipeline(commands),
+                    });
                 }
             }
-        }
-        if let Some(folder) = back {
-            self.state.folder = folder;
         }
         self.depth -= 1;
         written.truncate(MOST_VALUES);
         Ok(written)
+    }
+
+    /// Follows commands that are connected with `|`.
+    fn pipeline(&mut self, commands: &[Command]) -> Vec<String> {
+        // In bash, whatever reads first gets what the script has got.
+        let mut flow = match self.state.language {
+            Language::Bash => Rc::clone(&self.state.input),
+            Language::PowerShell => Input::default(),
+        };
+        for command in commands {
+            let written = self.command(command, flow).unwrap_or_else(|reason| {
+                self.note(reason);
+                unknown()
+            });
+            flow = Rc::new(written);
+        }
+        Rc::unwrap_or_clone(flow)
     }
 
     /// Follows something that may not run. It starts where the shell was before the first of these.
@@ -595,17 +555,22 @@ impl<'a> Walker<'a> {
         let fork = self.fork.clone();
         let branch = self.branches;
         self.branches += 1;
-        let is_conditional = mem::replace(&mut self.state.is_conditional, true);
         let written = self.steps(steps)?;
-        self.state.is_conditional = is_conditional;
-        self.maybe_forget(branch, variables, folder, &fork);
+        let written = self.maybe_forget(branch, variables, folder, &fork, written);
         self.fork = fork;
         Ok(written)
     }
 
     /// After something that may not have run. If it doesn't count in this round, everything gets its
-    /// old value back.
-    fn maybe_forget(&mut self, branch: usize, before: Variables, folder: String, fork: &str) {
+    /// old value back. Returns what it has written.
+    fn maybe_forget(
+        &mut self,
+        branch: usize,
+        before: Variables,
+        folder: String,
+        fork: &str,
+        mut written: Vec<String>,
+    ) -> Vec<String> {
         let forgets = match self.round {
             Round::All => false,
             Round::None => true,
@@ -616,11 +581,24 @@ impl<'a> Walker<'a> {
         if forgets || !changes {
             self.state.folder = folder;
         }
-        let is_new = |name: &String| name.starts_with(CLUSTER) && !before.contains_key(name);
-        if self.state.variables.keys().any(is_new) {
+        // Most scripts only use a new variable if they've set it. But what speaks against a question
+        // has to be there for sure.
+        if self.state.is_used && rules::can_be_an_excuse("", &written) {
             changes = true;
             if forgets {
-                self.state.variables.retain(|name, _| !is_new(name));
+                written.clear();
+            }
+        }
+        let is_excuse = |name: &String, values: &[String]| {
+            !before.contains_key(name)
+                && (name.starts_with(CLUSTER) || rules::can_be_an_excuse(name, values))
+        };
+        let mut variables = self.state.variables.iter();
+        if variables.any(|(name, values)| is_excuse(name, values)) {
+            changes = true;
+            if forgets {
+                let variables = &mut self.state.variables;
+                variables.retain(|name, values| !is_excuse(name, values));
             }
         }
         for (name, values) in before {
@@ -643,6 +621,7 @@ impl<'a> Walker<'a> {
         if changes && self.round == Round::All && !self.changing.contains(&branch) {
             self.changing.push(branch);
         }
+        written
     }
 
     /// `input` is what comes through the pipe.
@@ -919,11 +898,16 @@ impl<'a> Walker<'a> {
                     }
                     values
                 }
-                // Only in bash it's a process of its own.
-                Piece::Output(steps) if self.state.language == Language::Bash => {
-                    self.apart(|this| this.steps(steps))?
+                Piece::Output(steps) => {
+                    let is_used = mem::replace(&mut self.state.is_used, true);
+                    // Only in bash it's a process of its own.
+                    let written = match self.state.language {
+                        Language::Bash => self.apart(|this| this.steps(steps)),
+                        Language::PowerShell => self.steps(steps),
+                    };
+                    self.state.is_used = is_used;
+                    written?
                 }
-                Piece::Output(steps) => self.steps(steps)?,
                 Piece::Without(name, end) => {
                     let mut values = self.variable(name);
                     for value in &mut values {
@@ -1104,14 +1088,14 @@ impl<'a> Walker<'a> {
 
     /// The cluster that `kubectl` or `helm` talks to by itself: what this script has chosen, or what's
     /// in the settings.
-    fn cluster(&self, program: &str) -> Option<String> {
+    fn cluster(&self, program: &str, arguments: &[String]) -> Option<String> {
         if program == "helm"
             && let Some(chosen) = self.environment("HELM_KUBECONTEXT")
             && !chosen.is_empty()
         {
             return Some(chosen);
         }
-        let file = self.settings_of_clusters(&[]);
+        let file = self.settings_of_clusters(arguments);
         if let Some(chosen) = self.state.variables.get(&chosen_in(&file)) {
             return chosen.first().cloned();
         }
@@ -1401,16 +1385,6 @@ impl<'a> Walker<'a> {
                 self.note(reason);
             }
         }
-        if ["[", "test", "test-path", "[io.directory]::exists"].contains(&&*name) {
-            let asked = line.iter().filter(|it| !is_option(it) && *it != "]");
-            let asked: Vec<_> = asked.take(MOST).map(|it| self.absolute(it)).collect();
-            let tested = &mut self.state.tested;
-            for folder in asked {
-                if !tested.contains(&folder) && tested.len() < MOST {
-                    tested.push(folder);
-                }
-            }
-        }
         if ["echo", "printf", "write-output"].contains(&&*name) && line.len() > MOST_VALUES {
             // What comes out of it matters more than what goes in.
             self.unclear = Some(TOO_LONG);
@@ -1420,7 +1394,7 @@ impl<'a> Walker<'a> {
             variable: &|name| self.environment(name),
             input,
             is_remote: self.state.is_remote,
-            cluster: &|| self.cluster(&name),
+            cluster: &|| self.cluster(&name, &line),
         };
         if !is_only_a_test && let Some((culprit, does)) = rules::look_up(&name, &line, &around) {
             let culprit = format!("{shown} {culprit}");
@@ -1583,22 +1557,34 @@ impl<'a> Walker<'a> {
                 _ => Language::Bash,
             };
             let given = arguments.iter().map(Argument::new).collect();
+            let place = self.place_of(file);
             self.process(language, Some(text), input, |this| {
                 this.state.arguments = Some(given);
+                for (name, value) in place {
+                    this.set(name, value);
+                }
             })?
         };
         Ok(is_known.then_some(written))
+    }
+
+    /// The variables with which a script knows where it is.
+    fn place_of(&self, file: &str) -> [(&'static str, Vec<String>); 4] {
+        let file = self.absolute(file);
+        let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
+        [
+            ("psscriptroot", vec![folder.into()]),
+            ("pscommandpath", vec![file.clone()]),
+            ("BASH_SOURCE", vec![file.clone()]),
+            ("0", vec![file]),
+        ]
     }
 
     /// Follows a script for `cmd`.
     fn batch(&mut self, script: &str) -> Asks<Vec<String>> {
         self.spend(script.len());
         let steps = cmd::parse(script);
-        self.apart(|this| {
-            // It always goes on.
-            this.set(ON_FAILURE, Vec::new());
-            this.steps_in(Language::PowerShell, &steps)
-        })
+        self.apart(|this| this.steps_in(Language::PowerShell, &steps))
     }
 
     /// Something is added to a file. That only matters for those that say what an agent may do and
@@ -1705,14 +1691,14 @@ impl<'a> Walker<'a> {
             return Err(trust::OWN.into());
         }
         let builds = programs::builds(name);
-        if builds {
-            let mut places = programs::built_in(arguments).into_iter();
+        // In there, whoever builds something may do that.
+        let is_own_folder = builds && self.is_own_setting(".");
+        if builds && !self.is_in_own_setting(".") {
+            let mut places = programs::built_in(name, arguments).into_iter();
             if places.any(|place| self.is_own_setting(&place)) {
                 return Err(trust::OWN.into());
             }
         }
-        // In there, whoever builds something may do that.
-        let is_own_folder = builds && self.is_own_setting(".");
         for argument in programs::changed(name, arguments) {
             // Most words are something else. Only some programs make a file of each.
             let is_word = !argument.contains(['/', '\\', '.', '~']);
@@ -1756,13 +1742,23 @@ impl<'a> Walker<'a> {
     /// The same goes for a folder that has hardly anything else in it.
     fn is_own_setting(&self, path: &str) -> bool {
         let own = self.situation.own_settings;
-        let path = self.absolute(path);
-        if self.state.is_remote || self.state.is_contained || !own.may_contain(&path) {
-            return false;
-        }
-        let path = self.places.look(Path::new(&path)).path;
         let home = self.situation.start.home.as_deref().map(Path::new);
-        own.contain(&path) || own.are_right_in(&path) && home != Some(&path)
+        self.maybe_own(path).is_some_and(|path| {
+            own.contain(&path) || own.are_right_in(&path) && home != Some(&path)
+        })
+    }
+
+    fn is_in_own_setting(&self, path: &str) -> bool {
+        let own = self.situation.own_settings;
+        self.maybe_own(path).is_some_and(|path| own.contain(&path))
+    }
+
+    /// The real path, if it can be about one of the user's own settings.
+    fn maybe_own(&self, path: &str) -> Option<PathBuf> {
+        let path = self.absolute(path);
+        let is_elsewhere = self.state.is_remote || self.state.is_contained;
+        let may_be = !is_elsewhere && self.situation.own_settings.may_contain(&path);
+        may_be.then(|| self.places.look(Path::new(&path)).path)
     }
 
     /// Handles commands that change the folder or variables. Returns whether it was one.
@@ -1787,22 +1783,33 @@ impl<'a> Walker<'a> {
                 target.cloned()
             }
         };
+        // No shell goes there: `cd my folder`
+        let has_too_many = || match is_powershell {
+            true => Parameters::new(arguments).paths().len() > 1,
+            false => plain(arguments, "").len() > 1,
+        };
         match name {
+            "cd" | "set-location" if !arguments.iter().any(|it| it == "/d") && has_too_many() => {
+                self.state.missing = target().map(|folder| self.absolute(&folder));
+            }
             "cd" | "set-location" => match target().as_deref() {
                 Some("-") => mem::swap(&mut self.state.folder, &mut self.state.previous_folder),
-                Some(folder) => self.try_to_go_to(folder, arguments),
+                Some(folder) => self.try_to_go_to(folder),
                 None => self.go_to(self.home()),
             },
             "pushd" | "push-location" => {
                 self.spend(self.state.folder.len());
                 self.state.pushed_folders.push(self.state.folder.clone());
                 if let Some(folder) = target() {
-                    self.try_to_go_to(&folder, arguments);
+                    self.try_to_go_to(&folder);
                 }
             }
             "popd" | "pop-location" => {
-                let folder = self.state.pushed_folders.pop();
-                self.go_to(folder.unwrap_or_else(|| UNKNOWN.into()));
+                // Somebody else may have come here with `pushd`.
+                let unknown = self.state.has_unseen_variables.then(|| UNKNOWN.to_string());
+                if let Some(folder) = self.state.pushed_folders.pop().or(unknown) {
+                    self.go_to(folder);
+                }
             }
             "read" if !is_powershell => self.read(arguments, input),
             "mapfile" | "readarray" => {
@@ -1829,16 +1836,6 @@ impl<'a> Walker<'a> {
                     self.state.arguments = Some(given.map(Argument::new).collect());
                 } else if arguments.iter().any(|it| it == "-a" || it == "allexport") {
                     self.state.exported.insert(ALL.into());
-                }
-                // `set -euo pipefail` and `set +o errexit`
-                for (sign, stops) in [('-', true), ('+', false)] {
-                    let options = arguments.iter().take_while(|it| *it != "--");
-                    let options = options.skip_while(|it| !it.starts_with(sign));
-                    let mut options =
-                        options.take_while(|it| it.starts_with(sign) || *it == "errexit");
-                    if options.any(|it| it.contains('e')) {
-                        self.state.stops_at_failures = stops;
-                    }
                 }
             }
             // Only running them would tell what these variables get.
@@ -1997,20 +1994,9 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Whether nothing follows if a command with these arguments fails.
-    fn stops_after(&self, arguments: &[String]) -> bool {
-        let is_stop = |action: &str| action.eq_ignore_ascii_case("stop");
-        let parameters = Parameters::new(arguments);
-        let given = parameters.get("erroraction").or(parameters.get("ea"));
-        let usual = self.state.variables.get(ON_FAILURE);
-        let usual = usual.and_then(|usual| usual.first()).map(String::as_str);
-        self.state.stops_at_failures
-            || self.state.language == Language::PowerShell && given.or(usual).is_some_and(is_stop)
-    }
-
-    /// A shell stays where it is if there's no such folder, and goes on with the next command. If the
-    /// script has asked whether it's there, it only comes here if it is.
-    fn try_to_go_to(&mut self, folder: &str, arguments: &[String]) {
+    /// A shell stays where it is if there's no such folder, and goes on with the next command. A script
+    /// can also end there, but then it wouldn't do anything at all.
+    fn try_to_go_to(&mut self, folder: &str) {
         let folder = self.absolute(folder);
         let is_elsewhere = self.state.is_remote || self.state.is_contained;
         let is_known = !is_elsewhere && !folder.contains(UNKNOWN);
@@ -2018,12 +2004,9 @@ impl<'a> Walker<'a> {
             && !self.makes_things
             && folder.starts_with('/') != cfg!(windows)
             && self.places.look(Path::new(&folder)).kind == Kind::Nothing;
-        let is_certain = self.state.is_conditional && self.state.tested.contains(&folder);
-        if is_missing && !is_certain {
-            let stops = self.stops_after(arguments);
-            self.state.missing = Some(Missing { folder, stops });
-        } else {
-            self.go_to(folder);
+        match is_missing {
+            true => self.state.missing = Some(folder),
+            false => self.go_to(folder),
         }
     }
 
@@ -2047,9 +2030,16 @@ impl<'a> Walker<'a> {
             && let Some(file) = arguments.first()
             && let Some(text) = self.files.get(&self.absolute(file)).cloned()
         {
-            return self.script(self.state.language, &text).map(Some);
+            let place = self.place_of(file).into_iter();
+            // It has the `$0` of the shell.
+            let place = place.filter(|(name, _)| *name != "0");
+            let place = place.map(|(name, value)| (name.to_owned(), value));
+            let language = self.state.language;
+            return self
+                .with(place.collect(), |this| this.script(language, &text))
+                .map(Some);
         }
-        let line = programs::elsewhere(name, arguments, &|| self.cluster(name));
+        let line = programs::elsewhere(name, arguments, &|| self.cluster(name, arguments));
         if let Some((line, container)) = line {
             return self.elsewhere(line, container, input).map(Some);
         }
@@ -2264,6 +2254,12 @@ impl<'a> Walker<'a> {
                 let Some(line) = programs::inner(name, arguments) else {
                     return Ok(None);
                 };
+                let program = line.first().map(String::as_str).unwrap_or_default();
+                let is_shell = ["command", "builtin", "time"].contains(&name);
+                if !is_shell && programs::is_part_of_shells(program) {
+                    // `sudo cd x` doesn't take the shell anywhere.
+                    return Ok(Some(Vec::new()));
+                }
                 // `env A=1 program`
                 let own = &arguments[..arguments.len().saturating_sub(line.len())];
                 let is_bash = self.state.language == Language::Bash;
@@ -2364,19 +2360,22 @@ impl<'a> Walker<'a> {
         placeholder: &str,
         items: &[String],
     ) -> Asks<Vec<String>> {
-        let mut written = Vec::new();
-        for item in self.limited(items.to_vec()) {
-            let lengths = line.iter().map(|argument| {
-                argument.len() + argument.matches(placeholder).count() * item.len()
-            });
-            if !self.spend(lengths.sum()) {
-                break;
+        let items = self.limited(items.to_vec());
+        self.apart(|this| {
+            let mut written = Vec::new();
+            for item in items {
+                let lengths = line.iter().map(|argument| {
+                    argument.len() + argument.matches(placeholder).count() * item.len()
+                });
+                if !this.spend(lengths.sum()) {
+                    break;
+                }
+                let line = line.iter();
+                let line = line.map(|argument| argument.replace(placeholder, &item));
+                written.extend(this.line(line.collect(), &[], &Input::default())?);
             }
-            let line = line.iter();
-            let line = line.map(|argument| argument.replace(placeholder, &item));
-            written.extend(self.line(line.collect(), &[], &Input::default())?);
-        }
-        Ok(written)
+            Ok(written)
+        })
     }
 }
 

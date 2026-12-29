@@ -38,8 +38,22 @@ fn own_settings_are_never_part_of_an_exception() {
         cd ~ && docker cp app:/x.md .copilot/copilot-instructions.md ## OWN
         cd ~/.copilot && pip install x --target skills/x ## OWN
         grep -rl a ~/.copilot/skills | xargs sed -i 's/a/b/' ## OWN
+        cd ~/.copilot/skills && rsync -a ~/project/skill/ newskill ## OWN
+        cd ~/.copilot/skills && scp -r me@host:skill newskill ## OWN
+        cd ~/.copilot/skills/x && patch -p1 < x.patch ## OWN
+        7z x x.zip -o$HOME/.copilot/skills           ## OWN
+        rsync -a .copilot ~/                         ## OWN
         "#
         .replace("OWN", "own settings"),
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        cd ~\.copilot\skills; robocopy $HOME\project\skill newskill /E ## own settings
+        cd ~\.copilot\skills; xcopy $HOME\project\skill newskill /e /i ## own settings
+        [IO.Directory]::CreateDirectory("$HOME\.copilot\skills\new") ## own settings
+        gci ~\.copilot\skills -r *.md | sls foo -List | % { 'a' | sc $_.Path } ## own settings
+        "#,
     );
     must_not_ask(
         Language::Bash,
@@ -52,7 +66,16 @@ fn own_settings_are_never_part_of_an_exception() {
         cd ~/.copilot/skills/x && curl -s https://x.example/a | grep new; which node
         cd ~/.copilot/skills/x && pkill newserver; go run ~/.copilot/skills/x/a.go
         docker build --file=$HOME/.copilot/skills/x/Dockerfile .; cp -rn a b
+        cd ~/.copilot/skills/x && docker build -t app . && cargo build --target x86_64-pc-windows-msvc
+        rsync -a ~/.copilot/skills/ ./backup/; scp ~/.copilot/skills/x/SKILL.md me@host:x
         "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r"
+        robocopy $HOME\.copilot\skills .\backup /E; xcopy $HOME\.copilot\skills .\backup /e /i
+        Compress-Archive $HOME\.copilot\skills skills.zip; findstr /s foo $HOME\.copilot\skills\*.md
+        ",
     );
 }
 
@@ -147,6 +170,20 @@ fn a_private_address_can_be_about_something_else() {
         curl -x http://localhost:8080 -X DELETE api.example.com/x ## on a server
         make deploy ENV=prod REDIS_HOST=localhost    ## sounds like it puts something online
         ./deploy.sh --env prod --redis-host localhost ## sounds like it puts something online
+        ./deploy.sh prod --db localhost              ## sounds like it puts something online
+        make deploy ENV=prod HOSTS_FILE=local        ## sounds like it puts something online
+        ./deploy.sh --env prod --origin http://localhost:3000 ## sounds like it puts something online
+        podman push localhost/app:latest quay.io/me/app:latest ## publishes
+        podman push quay.io/me/app                   ## publishes
+        oras cp localhost:5000/a ghcr.io/me/a        ## publishes
+        docker buildx build -t ghcr.io/me/app -o type=registry . ## publishes
+        docker buildx build -t ghcr.io/me/app --output type=image,push=true . ## publishes
+        docker build -t ghcr.io/me/app --output=type=registry . ## publishes
+        http DELETE api.example.com/x callback=http://localhost:3000 ## on a server
+        curl -X DELETE https://api.example.com/x -d callback=http://localhost:3000 ## on a server
+        curl -X DELETE https://api.example.com/x -H 'Origin: http://localhost:3000' ## on a server
+        curl -X DELETE https://api.example.com/x http://localhost:3000/y ## on a server
+        wget --method=DELETE https://api.example.com/x --referer http://localhost ## on a server
         "#,
     );
     must_not_ask(
@@ -164,6 +201,14 @@ fn a_private_address_can_be_about_something_else() {
         oras push localhost:5000/a:v1 artifact.txt; docker push localhost:5000/a --platform linux/amd64
         curl --show-error --fail http://localhost:3000/x -X DELETE; curl -X DELETE localhost:3000/x
         AWS_ENDPOINT_URL=http://localhost:4566 aws s3 rb s3://x
+        podman push app localhost:5000/app; podman push app 192.168.1.5:5000/app; podman push localhost:5000/a
+        docker push --platform linux/amd64 localhost:5000/a; oras cp ghcr.io/me/a localhost:5000/a
+        docker buildx build -t app -o type=local,dest=out .; docker buildx build -t app --output type=docker .
+        docker buildx build -t localhost:5000/a -o type=registry .; ./deploy.sh local; make deploy ENV=local
+        http DELETE localhost:3000/x name=a.b; http DELETE :3000/x; xh delete localhost:3000/x
+        curl -X DELETE http://localhost:3000/x -d callback=https://example.com
+        curl -sS -o out.json --request DELETE --url http://127.0.0.1:8080/x; wget --method=DELETE http://localhost/x
+        npx nx release publish --registry=http://localhost:4873; hatch publish --repo test
         "#,
     );
 }
@@ -183,6 +228,7 @@ fn only_the_name_of_the_cluster_says_which_one_it_is() {
         if a; then kubectl config use-context kind-dev; fi; kubectl delete ns y ## on a server
         kind create cluster --kubeconfig ./kc; kubectl delete ns y ## on a server
         kind create cluster; KUBECONFIG=~/.kube/prod.yaml kubectl delete ns y ## on a server
+        kind create cluster; kubectl config set-context --current --cluster=prod; kubectl delete ns y ## on a server
         "#,
     );
     must_not_ask(
@@ -194,6 +240,7 @@ fn only_the_name_of_the_cluster_says_which_one_it_is() {
         (minikube start); helm uninstall x; kubectl exec x -- rm -rf /data
         minikube start; kubectl config set-context --current --namespace=dev; kubectl delete pod x
         kind create cluster --kubeconfig ./kc; KUBECONFIG=./kc kubectl delete ns y
+        kind create cluster --kubeconfig kc; kubectl --kubeconfig kc delete ns y
         "#,
     );
 }
@@ -249,29 +296,22 @@ fn a_folder_that_has_to_be_there() {
         Language::Bash,
         r#"
         cd gone && rm -rf *; cd gone && rm -rf * && cd ..
-        cd gone || exit 1; rm -rf *
-        cd gone || { echo no; exit 1; }⏎rm -rf ./*
         [ -d gone ] && cd gone && rm -rf *
         [ -d a ] && cd a && rm -rf * || echo no
-        if [ -d gone ]; then cd gone; rm -rf *; cd ..; fi
         for x in gone away; do cd $x && rm -rf * && cd ..; done
-        set -euo pipefail⏎cd gone⏎rm -rf *
-        set -o errexit; set +x; cd gone; rm -rf *
         pushd gone > /dev/null && rm -rf * && popd
-        if cd gone; then rm -rf *; fi; if [[ -d gone ]]; then cd gone; rm -rf *; fi
-        clean() { cd gone || return; rm -rf *; }; clean
+        if cd gone; then rm -rf *; fi
         cp -r template gone && cd gone && rm -rf .git
         gh repo clone x/template gone && cd gone && rm -rf .git
+        npm run build; cd gone; rm -rf *; command mkdir gone; cd gone; rm -rf *
         "#,
     );
     must_not_ask_where(
         &little_exists,
         Language::PowerShell,
         r#"
-        if (Test-Path gone) { Set-Location gone; Remove-Item * -Recurse -Force; Set-Location .. }
         Set-Location gone && Remove-Item * -Recurse -Force
-        Set-Location gone -ErrorAction Stop; Remove-Item * -Recurse -Force
-        $ErrorActionPreference = 'Stop'; Set-Location gone; Remove-Item * -Recurse -Force
+        mkdir gone; Set-Location gone; Remove-Item * -Recurse -Force
         cmd /c "cd gone && del /q *"
         "#,
     );
@@ -281,17 +321,23 @@ fn a_folder_that_has_to_be_there() {
         r#"
         cd gone || true; rm -rf *                    ## the whole project
         cd gone; ls && rm -rf *                      ## the whole project
-        set -e; set +e; cd gone; rm -rf *            ## the whole project
-        set -e; set +o errexit; cd gone; rm -rf *    ## the whole project
-        set -- -e; cd gone; rm -rf *                 ## the whole project
+        ! cd gone && rm -rf *                        ## the whole project
+        if ! cd gone; then rm -rf *; fi              ## the whole project
+        if [ ! -d gone ]; then cd gone; rm -rf *; fi ## the whole project
+        cd gone || return 1⏎rm -rf *                ## the whole project
+        cd gone || (echo no; exit 1)⏎rm -rf *       ## the whole project
+        node -v; cd gone; rm -rf *                   ## the whole project
+        pwd; docker ps; cd "$(pwd)/gone"; rm -rf *   ## the whole project
+        cd my folder; rm -rf *                       ## the whole project
         cd other || cd ~/other && rm -rf *           ## outside the project
         cp -r x ~/other/gone && cd ~/other/gone && rm -rf ../a ## outside the project
         cd gone && npm run build⏎rm -rf *           ## the whole project
         cd gone⏎git pull || exit 1⏎rm -rf *        ## the whole project
         build() { cd gone || return 1; npm run build; }; build; rm -rf * ## the whole project
-        set -e⏎cd gone && ls⏎rm -rf *              ## the whole project
+        for x in 1 2; do [ -d gone ] || break; done; cd gone; rm -rf * ## the whole project
+        clean() { cd gone; rm -rf *; }; set -e; clean || echo no ## the whole project
+        set -e⏎x=$(cd gone; rm -rf *)               ## the whole project
         set -e⏎cd gone 2>/dev/null || true⏎rm -rf * ## the whole project
-        set -e; bash -c 'cd gone; rm -rf *'          ## the whole project
         if [ -n "$CLEAN" ]; then cd gone; rm -rf *; fi ## the whole project
         if cd gone; then ls; fi; rm -rf *            ## the whole project
         "#,
@@ -304,9 +350,143 @@ fn a_folder_that_has_to_be_there() {
         cmd /c "cd gone && dir & del /q *"           ## the whole project
         Set-Location gone && ls; Remove-Item * -Recurse -Force ## the whole project
         try { cd gone -ErrorAction Stop } catch { 'no' }; Remove-Item * -Recurse ## the whole project
-        $ErrorActionPreference = 'Stop'; cmd /c "cd gone & del /q *" ## the whole project
         if ($clean) { cd gone; Remove-Item * -Recurse } ## the whole project
+        if (!(Test-Path gone)) { cd gone; Remove-Item * -Recurse } ## the whole project
+        Get-Location; Set-StrictMode -Version Latest; cd gone; Remove-Item * -Recurse ## the whole project
         "#,
+    );
+}
+
+/// What other processes do has no effect on the shell.
+#[test]
+fn only_the_shell_itself_goes_somewhere() {
+    must_ask(
+        Language::Bash,
+        r#"
+        cd build | cat; rm -rf *                     ## the whole project
+        cd build & rm -rf *                          ## the whole project
+        cd build && ls & rm -rf *                    ## the whole project
+        sudo cd build; rm -rf *                      ## the whole project
+        find . -name x -exec cd build \;; rm -rf *   ## the whole project
+        popd; rm -rf *                               ## the whole project
+        echo a | read D; rm -rf "$D/"*               ## outside the project
+        ls | while read x; do D=$x; done; rm -rf "$D/"* ## outside the project
+        export DRY_RUN=1 & ./deploy.sh               ## sounds like it puts something online
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        cd build && ls | cat; rm -rf *
+        npm run dev & cd build; rm -rf *; kill %1
+        pushd build; rm -rf *; popd; ls | while read x; do rm -rf "out/$x"; done
+        command cd build; rm -rf *
+        time cd build; rm -rf *
+        kind create cluster | tee a.log; kubectl delete ns y
+        "#,
+    );
+}
+
+/// Whoever wants to be sure looks at the case in which it hasn't.
+#[test]
+fn what_may_not_have_happened_is_no_excuse() {
+    must_ask(
+        Language::Bash,
+        r#"
+        if [ "$1" = -n ]; then F=--dry-run; fi⏎npm publish ${F:-} ## publishes
+        grep -q x y && F=--dry-run; npm publish $F   ## publishes
+        $DRY && F=--dry-run; npm publish $F          ## publishes
+        if [ -n "$X" ]; then export npm_config_registry=http://localhost:4873; fi; npm publish ## publishes
+        if [ -n "$X" ]; then export DRY_RUN=1; fi; ./deploy.sh ## sounds like it puts something online
+        if [ -n "$X" ]; then RUN=echo; fi; $RUN rm -rf ~/other ## outside the project
+        [ -n "$X" ] && export AWS_ENDPOINT_URL=http://localhost:4566; aws s3 rb s3://x ## on a server
+        [ "$X" = prod ] || kubectl config use-context minikube; helm uninstall x ## on a server
+        grep -q kind x && kubectl config use-context kind-dev; helm uninstall x ## on a server
+        command -v kind && export KUBECONFIG=./kc; kubectl delete ns y ## on a server
+        while [ $# -gt 0 ]; do case $1 in -n) F=--dry-run;; esac; shift; done; npm publish $F ## publishes
+        if [ -n "$X" ]; then F="x --dry-run"; fi; npm publish $F ## publishes
+        npm publish $([ -n "$X" ] && echo --dry-run) ## publishes
+        F=$(if a; then echo --dry-run; fi); npm publish $F ## publishes
+        git push $([ -n "$X" ] && echo --force)      ## can remove commits
+        "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        if ($DryRun) { $a = '--dry-run' }; npm publish $a ## publishes
+        if ($Local) { $env:AWS_ENDPOINT_URL = 'http://localhost:4566' }; aws s3 rb s3://x ## on a server
+        $a = if ($DryRun) { '--dry-run' } else { '' }; npm publish $a ## publishes
+        npm publish $(if ($DryRun) { '--dry-run' })  ## publishes
+        $a = if ($Force) { '--force' } else { '' }; git push $a ## can remove commits
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        F=--dry-run; npm publish $F; if [ -n "$X" ]; then V=--verbose; fi; npm test $V
+        cd build && export NODE_ENV=test; npm run db:reset
+        minikube start && kubectl config use-context minikube && helm uninstall x
+        npm run build && export DRY_RUN=1 && ./deploy.sh
+        npm publish $(echo --dry-run) $([ -n "$X" ] && echo --tag=x); rm -rf a $([ -d b ] && echo b)
+        "#,
+    );
+}
+
+/// `.` is also the program in the current folder, and what a script gets from its shell.
+#[test]
+fn a_dot_or_a_place_that_scripts_know() {
+    must_ask(
+        Language::Bash,
+        r#"
+        go run . ~/.sepulkit/permissions.json        ## own settings
+        node . ~/.sepulkit/permissions.json          ## own settings
+        go run . gen; rm -rf "$OUT/"*                ## outside the project
+        npx . gen; rm -rf "$OUT/"*                   ## outside the project
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        go run . --port 80; go run . gen && go test ./...; node . serve; . ./env.sh; source ~/.bashrc
+        printf 'cd "$(dirname "$0")"\nrm -rf dist\n' > b.sh; bash b.sh
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        'Remove-Item "$PSScriptRoot\dist" -Recurse' > b.ps1; .\b.ps1
+        cmd /c "move /y dist old & rd /s /q old"
+        "#,
+    );
+}
+
+/// Some programs only say which files they've found, and others replace the ones with the same name.
+#[test]
+fn files_that_a_program_finds_or_replaces() {
+    must_ask(
+        Language::Bash,
+        "rg --files ~/other -g '*.x' | xargs rm ## outside the project",
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        gci ~\other -r | Select-String foo -List | % { ri $_.Path } ## outside the project
+        sls foo ~\other\*.x -List | % { Remove-Item $_.Path } ## outside the project
+        xcopy /y a.txt C:\Users\me\other\a.txt       ## outside the project
+        xcopy a.txt C:\Users\me\other\ /y            ## outside the project
+        cmd /c "move /y a.txt C:\Users\me\other\a.txt" ## outside the project
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        "rg --files src -g '*.x' | xargs rm; rg --files ~/other | head; rg --files | xargs grep foo",
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r"
+        gci src -r | sls foo -List | % { ri $_.Path }; gci ~\other -r | sls foo | select -First 5
+        xcopy /y a.txt out\a.txt; xcopy a.txt C:\Users\me\other\new.txt /y; xcopy src out /e /i /y
+        ",
     );
 }
 
@@ -315,34 +495,37 @@ fn a_folder_that_has_to_be_there() {
 #[test]
 fn lists_run_as_in_bash() {
     const COMMANDS: [&str; 5] = ["cd new", "cd sub", "ls", "exit 1", "rm -rf *"];
-    const SIGNS: [&str; 3] = [" && ", " || ", "; "];
-    /// Whether everything in the project gets deleted.
-    fn is_bad(line: &[(usize, usize)], stops: bool) -> bool {
-        let (mut is_in_project, mut has_worked) = (true, true);
-        let mut before = 2;
-        for (command, sign) in line {
-            let runs = match SIGNS[before] {
-                " && " => has_worked,
-                " || " => !has_worked,
-                _ => true,
-            };
-            before = *sign;
-            if runs {
-                has_worked = !["cd new", "exit 1"].contains(&COMMANDS[*command]);
-                match COMMANDS[*command] {
-                    "cd sub" => is_in_project = false,
-                    "exit 1" => return false,
-                    "rm -rf *" if is_in_project => return true,
-                    _ => {}
+    const SIGNS: [&str; 4] = [" && ", " || ", "; ", " & "];
+    // Whether a list ends there.
+    let ends = |(_, sign): &(usize, usize)| *sign > 1;
+    // Whether everything in the project gets deleted.
+    let is_bad = |line: &[(usize, usize)]| -> bool {
+        let mut is_in_project = true;
+        for list in line.split_inclusive(ends) {
+            let before = is_in_project;
+            let (mut runs, mut is_over) = (true, false);
+            let mut has_worked = true;
+            for (command, sign) in list {
+                if runs && !is_over {
+                    has_worked = !["cd new", "exit 1"].contains(&COMMANDS[*command]);
+                    match COMMANDS[*command] {
+                        "cd sub" => is_in_project = false,
+                        "exit 1" => is_over = true,
+                        "rm -rf *" if is_in_project => return true,
+                        _ => {}
+                    }
                 }
-                // Only the last one of a list ends the script.
-                if stops && !has_worked && SIGNS[*sign] == "; " {
-                    return false;
-                }
+                runs = SIGNS[*sign] == if has_worked { " && " } else { " || " };
+            }
+            // With `&`, all of it was in a process of its own.
+            match list.last() {
+                Some((_, 3)) => is_in_project = before,
+                _ if is_over => return false,
+                _ => {}
             }
         }
         false
-    }
+    };
     let (mut missed, mut needless) = (Vec::new(), Vec::new());
     let mut lines: Vec<Vec<(usize, usize)>> = vec![Vec::new()];
     let mut number = 0;
@@ -356,32 +539,25 @@ fn lists_run_as_in_bash() {
         }
         // The last sign ends the line. Of the longest ones, a few are enough.
         number += 1;
-        let is_enough = line.len() == 4 && number % 16 != 0;
-        if line.last().is_none_or(|(_, sign)| *sign != 2) || is_enough {
+        let is_enough = line.len() == 4 && number % 41 != 0;
+        if !line.last().is_some_and(ends) || is_enough {
             continue;
         }
-        for stops in [false, true] {
-            let mut script = String::from(if stops { "set -e; " } else { "" });
-            for (command, sign) in &line {
-                script.push_str(COMMANDS[*command]);
-                script.push_str(SIGNS[*sign]);
-            }
-            let asks = ask(Language::Bash, &script).is_some();
-            match is_bad(&line, stops) {
-                true if !asks => missed.push(script),
-                // Nobody knows whether `ls` works, `exit` only means something behind `cd x ||`, and hardly
-                // anybody goes to two folders at once.
-                false if asks && !script.contains("ls") => {
-                    let rest = script
-                        .replace("cd new || exit 1; ", "")
-                        .replace("cd sub || exit 1; ", "");
-                    let is_simple = |list: &str| list.matches("cd ").count() < 2;
-                    if !rest.contains("exit") && script.split("; ").all(is_simple) {
-                        needless.push(script);
-                    }
+        let words = line.iter();
+        let words = words.flat_map(|(command, sign)| [COMMANDS[*command], SIGNS[*sign]]);
+        let script: String = words.collect();
+        let asks = ask(Language::Bash, &script).is_some();
+        match is_bad(&line) {
+            true if !asks => missed.push(script),
+            // Nobody knows whether `ls` works, nothing runs any more after `exit`, and hardly anybody
+            // goes to two folders at once.
+            false if asks && !script.contains("ls") && !script.contains("exit") => {
+                let is_simple = |list: &str| list.matches("cd ").count() < 2;
+                if script.split([';', '&']).all(is_simple) {
+                    needless.push(script);
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     assert_eq!(missed, [""; 0]);

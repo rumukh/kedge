@@ -3,7 +3,7 @@
 
 use super::{
     Language,
-    files::{value, values},
+    files::{Parameters, folders_of, moves, plain, value, values},
     rules::{is_in_local_cluster, words},
 };
 
@@ -129,6 +129,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("% foreach", "foreach-object"),
     ("? where", "where-object"),
     ("select", "select-object"),
+    ("sls", "select-string"),
     ("sort", "sort-object"),
     ("tee", "tee-object"),
     ("iex", "invoke-expression"),
@@ -165,16 +166,29 @@ pub fn builds(name: &str) -> bool {
 /// Whether a program makes something new with the names that it gets.
 pub fn creates(name: &str) -> bool {
     const CREATING: &str = "ln mkdir touch mklink new-item cp mv install copy-item move-item tee \
-         truncate git";
+         truncate git rsync scp robocopy xcopy ditto [io.directory]::createdirectory";
     CREATING.split_whitespace().any(|it| it == name)
 }
 
 /// Where a program that builds something puts it, if it's told.
-pub fn built_in(arguments: &[String]) -> Vec<String> {
-    values(
-        arguments,
-        &["--target", "-t", "--prefix", "-C", "--directory", "--root"],
-    )
+pub fn built_in(name: &str, arguments: &[String]) -> Vec<String> {
+    const TOLD: &[(&str, &[&str])] = &[
+        (
+            "pip pip3 uv",
+            &["-t", "--target", "--prefix", "--root", "--directory"],
+        ),
+        (
+            "npm npx pnpm yarn bun",
+            &["-C", "--prefix", "--dir", "--cwd"],
+        ),
+        ("cargo", &["--root", "--target-dir"]),
+        ("go dotnet docker podman", &["-o", "--output", "-C"]),
+        ("make just poetry", &["-C", "--directory"]),
+        ("gh", &["-D", "--dir"]),
+    ];
+    let mut told = TOLD.iter();
+    let told = told.find(|(names, _)| names.split(' ').any(|it| it == name));
+    told.map_or_else(Vec::new, |(_, options)| values(arguments, options))
 }
 
 /// The arguments with which a program can change something.
@@ -195,6 +209,19 @@ pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Vec<&'a str> {
         "rsync" | "scp" => from(1),
         "zip" => only(words.first()),
         "7z" if matches!(words.first(), Some(&("a" | "u"))) => only(words.get(1)),
+        "7z" => arguments
+            .iter()
+            .filter_map(|it| it.strip_prefix("-o"))
+            .collect(),
+        "robocopy" if moves(arguments) => all(),
+        "robocopy" | "xcopy" => folders_of(arguments).into_iter().skip(1).collect(),
+        "compress-archive" => {
+            let parameters = Parameters::new(arguments);
+            let to = parameters.get("destination");
+            to.or_else(|| parameters.plain.get(1).copied())
+                .into_iter()
+                .collect()
+        }
         "docker" | "podman" if words.contains(&"cp") => only(words.last()),
         "gh" if !words.iter().any(|it| ["clone", "download"].contains(it)) => Vec::new(),
         _ if builds(name) => {
@@ -229,7 +256,7 @@ pub fn only_reads(name: &str, arguments: &[String]) -> bool {
 
 /// Whether nothing at all is different after a program has run.
 fn reads(name: &str, arguments: &[String]) -> bool {
-    const READING: &str = "cat less more head tail ls stat file wc grep egrep fgrep rg diff cmp \
+    const READING: &str = "cat less more head tail ls stat file wc grep egrep fgrep findstr rg diff cmp \
          comm cd echo printf test [ md5sum sha256sum sha1sum realpath readlink dirname basename \
          tree bat jq yq awk cut tr sort uniq nl column shuf tac strings hexdump xxd od base64 \
          du find fd pushd which type date whoami hostname uname id ps jobs wait \
@@ -277,8 +304,32 @@ pub fn changes_variables(name: &str) -> bool {
 pub fn makes_nothing(name: &str, arguments: &[String]) -> bool {
     const NOTHING: &str = "rm rmdir unlink remove-item sleep start-sleep kill stop-process clear \
          cls clear-host true false exit out-null foreach-object where-object select-object \
-         sort-object";
-    reads(name, arguments) || NOTHING.split_whitespace().any(|it| it == name)
+         sort-object pwd get-location set-strictmode command hash where where.exe df free uptime \
+         locale nproc stty chcp pkill killall taskkill tasklist ping get-module get-variable break \
+         continue return : wait ulimit umask";
+    /// These only show something if this is the next word.
+    const SHOWING: &[(&str, &str)] = &[
+        (
+            "docker podman nerdctl",
+            "ps images logs inspect version info stats top port",
+        ),
+        ("kubectl oc", "get describe logs version explain top"),
+        ("npm pnpm yarn", "ls list view outdated why"),
+    ];
+    let shows = || {
+        let mut showing = SHOWING.iter();
+        let known = showing.find(|(names, _)| names.split(' ').any(|it| it == name));
+        let verb = words(name, arguments).first().copied();
+        known
+            .zip(verb)
+            .is_some_and(|((_, verbs), verb)| verbs.split(' ').any(|it| it == verb))
+    };
+    let is_about_version =
+        || matches!(arguments, [it] if ["-v", "-V", "--version"].contains(&&**it));
+    reads(name, arguments)
+        || NOTHING.split_whitespace().any(|it| it == name)
+        || is_about_version()
+        || shows()
 }
 
 /// Whether a program puts files into the current folder without saying which ones.
@@ -306,6 +357,10 @@ pub fn unpacks(name: &str, arguments: &[String]) -> bool {
         "7z" => !arguments
             .first()
             .is_some_and(|it| ["l", "t"].contains(&&**it)),
+        "patch" => {
+            let given = plain(arguments, "-p -i -d -o -r -B -F -V -Y -z");
+            given.is_empty() && !has("--dry-run")
+        }
         "unzip" | "expand-archive" | "git" => true,
         _ => false,
     }
@@ -500,10 +555,10 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
         _ => {}
     }
     if let Some(script) = script(name, arguments) {
-        return Some(script.into());
+        return Some(without_dot(script.into()));
     }
     if let Some(line) = from_project(name, arguments) {
-        return Some(line);
+        return Some(without_dot(line));
     }
     let (_, word, values, own) = WRAPPERS
         .iter()
@@ -552,7 +607,26 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
         }
         rest = others;
     }
-    word.is_none().then(|| rest.into())
+    word.is_none()
+        .then(|| match ["command", "builtin", "time"].contains(&name) {
+            true => rest.into(),
+            false => without_dot(rest.into()),
+        })
+}
+
+/// Whether only a shell itself can do that. Other programs don't find it, or it changes nothing for the
+/// shell that has started them.
+pub fn is_part_of_shells(name: &str) -> bool {
+    const PARTS: &str = "cd pushd popd export set unset read source shift";
+    PARTS.split(' ').any(|it| it == name)
+}
+
+/// `go run .` runs the program in the current folder. In a shell, that name would mean `source`.
+fn without_dot(mut line: Vec<String>) -> Vec<String> {
+    if let Some(program) = line.first_mut().filter(|it| *it == ".") {
+        *program = "./program".into();
+    }
+    line
 }
 
 /// What a container gets from this computer.

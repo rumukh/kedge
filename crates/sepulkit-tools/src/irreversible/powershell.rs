@@ -30,8 +30,8 @@ pub const ANY: &str = "*";
 pub const SHARED: &str = "script:";
 
 /// Words in front of a block or a condition.
-const AROUND: [&str; 15] = [
-    "while", "until", "do", "switch", "finally", "catch", "trap", "begin", "process", "end",
+const AROUND: [&str; 16] = [
+    "while", "until", "do", "switch", "try", "finally", "catch", "trap", "begin", "process", "end",
     "return", "throw", "exit", "break", "continue",
 ];
 
@@ -166,17 +166,6 @@ impl<'a> Parser<'a> {
         }
         if self.eat_word("switch") {
             return self.switch(steps);
-        }
-        if self.eat_word("try") {
-            self.skip_lines();
-            if self.reader.eat("{") {
-                let inside = self.steps(Some('}'));
-                match inside.iter().any(Step::goes) {
-                    true => steps.push(Step::Try(inside)),
-                    false => steps.extend(inside),
-                }
-            }
-            return;
         }
         let is_catch = self.is_at("catch");
         if AROUND.iter().any(|word| self.eat_word(word)) {
@@ -1692,10 +1681,7 @@ mod tests {
             "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\na",
         );
         check("try { a } catch [X] { b } finally { c }", "a\nmaybe {b}\nc");
-        check(
-            "try { cd a; b } catch { c }; d",
-            "try {cd a; b}\nmaybe {c}\nd",
-        );
+        check("try { cd a; b } catch { c }; d", "cd a\nb\nmaybe {c}\nd");
         check(
             "cd a && b && c; d\nsl e && f",
             "cd a\nwent {b; c}\nd\nsl e\nwent {f}",

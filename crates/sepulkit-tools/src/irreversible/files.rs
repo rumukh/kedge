@@ -78,8 +78,13 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             let here = places.into_iter().filter(|to| !is_on_server(to));
             (Deletes, all_that_isnt_new(here.collect(), arguments))
         }
-        "rsync" | "scp" if !["-b", "--backup", "--ignore-existing"].into_iter().any(has) => {
-            (Replaces, copied(name, arguments))
+        "rsync" | "scp" | "xcopy" => {
+            let given = match name {
+                "xcopy" => folders_of(arguments),
+                _ => words(name, arguments),
+            };
+            let keeps = ["-b", "--backup", "--ignore-existing"];
+            return copied(given, keeps.into_iter().any(has));
         }
         // Of those that are the same, one stays.
         "fdupes" | "jdupes" if has("-d") || has("--delete") => {
@@ -89,8 +94,9 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             (Deletes, somewhere_in(plain(arguments, "")))
         }
         "robocopy" if flag("/mir").or(flag("/purge")).is_some() => {
-            let to = robocopied(arguments).into_iter().skip(1);
-            (Deletes, all_that_isnt_new(to.collect(), arguments))
+            let to = folders_of(arguments).into_iter().skip(1);
+            let to = to.map(Into::into).collect();
+            (Deletes, all_that_isnt_new(to, arguments))
         }
         "unzip" if has("-o") => {
             let to = value(arguments, &["-d"]);
@@ -393,11 +399,13 @@ pub fn synced(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     Some(places)
 }
 
-/// What copying single files from or to another computer may replace here. What's in folders doesn't
-/// count, because hardly anybody could say what that is.
-fn copied(name: &str, arguments: &[String]) -> Vec<String> {
-    let mut given = words(name, arguments);
-    let Some(to) = given.pop().filter(|to| !is_on_server(to)) else {
+/// What copying these to the last one may replace here. What's in folders only counts if it's one of
+/// the user's own settings, because hardly anybody could say what else is in there.
+fn copied(mut given: Vec<&str>, keeps: bool) -> Vec<(Harm, String)> {
+    let Some(to) = given
+        .pop()
+        .filter(|to| !given.is_empty() && !is_on_server(to))
+    else {
         return Vec::new();
     };
     // `me@host:a.txt`
@@ -405,8 +413,16 @@ fn copied(name: &str, arguments: &[String]) -> Vec<String> {
         .iter()
         .filter_map(|from| from.rsplit(['/', '\\', ':']).next());
     let names = names.filter(|name| !name.is_empty() && !name.contains(['*', '?', '[', UNKNOWN]));
-    let names = names.take(MOST_VALUES).map(|name| within(to, name));
-    names.chain([to.to_owned()]).collect()
+    let files = names.take(MOST_VALUES).map(|name| within(to, name));
+    let files = files.chain([to.to_owned()]).collect::<Vec<_>>();
+    let inside = files.iter().map(|file| (Harm::Changes, within(file, "*")));
+    let inside = inside.collect::<Vec<_>>();
+    let harm = match keeps {
+        true => Harm::Changes,
+        false => Harm::Replaces,
+    };
+    let files = files.into_iter().map(|file| (harm, file));
+    files.chain(inside).collect()
 }
 
 /// The pictures that ImageMagick replaces: the last one, or all of them.
@@ -431,15 +447,25 @@ fn somewhere_in(folders: Vec<String>) -> Vec<String> {
     folders.collect()
 }
 
-/// The two folders of `robocopy`. An option such as `/R:3` has no other slash in front of its value.
-fn robocopied(arguments: &[String]) -> Vec<String> {
+/// The two places that `robocopy` or `xcopy` gets. An option such as `/R:3` has no other slash in front
+/// of its value.
+pub fn folders_of(arguments: &[String]) -> Vec<&str> {
     let is_option = |argument: &str| {
         let option = argument.strip_prefix('/');
         let name = option.and_then(|option| option.split(':').next());
         name.is_some_and(|name| !name.contains(['/', '\\']))
     };
-    let folders = arguments.iter().filter(|argument| !is_option(argument));
-    folders.take(2).cloned().collect()
+    let folders = arguments.iter().map(String::as_str);
+    folders
+        .filter(|argument| !is_option(argument))
+        .take(2)
+        .collect()
+}
+
+/// Whether `robocopy` takes everything away from where it was.
+pub fn moves(arguments: &[String]) -> bool {
+    let is_it = |it: &String| ["/mov", "/move"].contains(&&*it.to_lowercase());
+    arguments.iter().any(is_it)
 }
 
 /// `user@host:folder`, `remote:folder` or `s3://bucket`, but not `C:\folder`.
@@ -568,12 +594,11 @@ fn one_moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved
         ),
         // What was in one folder is in the other one then.
         "robocopy" => {
-            let is_it = |it: &String| ["/mov", "/move"].contains(&&*it.to_lowercase());
-            if !arguments.iter().any(is_it) {
+            if !moves(arguments) {
                 return None;
             }
             is_itself = true;
-            let mut paths = robocopied(arguments).into_iter();
+            let mut paths = folders_of(arguments).into_iter().map(Into::into);
             (paths.next().into_iter().collect(), paths.next())
         }
         _ => return None,

@@ -9,7 +9,7 @@ use std::{mem, net::Ipv4Addr};
 
 use super::{
     UNKNOWN,
-    files::{is_on_server, synced, value, values},
+    files::{Parameters, is_on_server, synced, value, values},
     programs::{find_option, is_option},
 };
 
@@ -75,7 +75,17 @@ const GROUPS: &[Group] = &[
             (
                 "docker podman nerdctl",
                 "build --push | buildx build --push | buildx bake --push | compose build --push \
-                 | buildx imagetools create | buildx build --output=type=registry",
+                 | buildx imagetools create",
+            ),
+            (
+                "docker podman nerdctl",
+                "build --output=type=registry | build -o=type=registry | build --output=push=true \
+                 | build -o=push=true",
+            ),
+            (
+                "docker podman nerdctl",
+                "buildx build --output=type=registry | buildx build -o=type=registry \
+                 | buildx build --output=push=true | buildx build -o=push=true",
             ),
             ("skopeo", "copy * docker://*"),
             ("docker-compose podman-compose", "push"),
@@ -83,7 +93,7 @@ const GROUPS: &[Group] = &[
                 "crane gcrane regctl oras helm apptainer singularity",
                 "push",
             ),
-            ("crane gcrane", "copy | cp"),
+            ("crane gcrane oras", "copy | cp"),
             ("regctl", "image copy"),
             ("cosign", "sign !--tlog-upload=false"),
             (
@@ -848,7 +858,7 @@ const VALUES: &[(&str, &str)] = &[
     (
         "docker podman nerdctl docker-compose podman-compose",
         "-c --context -H --host --config -l --log-level -f --file -p --project-name --profile \
-         --env-file --project-directory",
+         --env-file --project-directory --platform",
     ),
     (
         "terraform tofu terragrunt",
@@ -937,20 +947,22 @@ const SHOWING: &[(&str, &str)] = &[
 
 /// Where programs publish something. If none of these says it, nobody knows.
 const DESTINATIONS: &[(&str, &[&str], ByName)] = &[
-    (
-        "docker podman nerdctl",
-        &["-t", "--tag"],
-        ByName::After("push"),
-    ),
+    ("docker nerdctl", &["-t", "--tag"], ByName::After("push")),
     ("oras", &[], ByName::After("push")),
-    ("buildah", &["-t", "--tag"], ByName::Last),
+    // Here, the first one is only what it's called on this computer.
+    ("podman buildah", &["-t", "--tag"], ByName::Last),
     ("skopeo crane gcrane regctl helm", &[], ByName::Last),
-    ("npm pnpm yarn bun", &["--registry"], ByName::Never),
+    (
+        "npm pnpm yarn bun lerna nx changeset changesets np rush",
+        &["--registry"],
+        ByName::Never,
+    ),
     (
         "twine poetry uv flit hatch pdm maturin",
         &[
             "-r",
             "--repository",
+            "--repo",
             "--repository-url",
             "--publish-url",
             "--index",
@@ -970,7 +982,7 @@ const DESTINATIONS: &[(&str, &[&str], ByName)] = &[
 /// Which word has the registry in it if no option says where something goes: `docker push host/image`
 enum ByName {
     Never,
-    /// The one after this word.
+    /// The one after this word. If that isn't there, it's the last one.
     After(&'static str),
     Last,
 }
@@ -1002,7 +1014,8 @@ pub fn look_up(
     let words = words(program, arguments);
     let without_values = without_values(&words, arguments);
     let is_told_to_try = || is_told_to_try(given_to_script(program, arguments), around.variable);
-    let is_here = || !around.is_remote && concerns_only_this_computer(program, arguments);
+    let is_here =
+        |is_script| !around.is_remote && concerns_only_this_computer(program, arguments, is_script);
     let is_harmless = || match program {
         _ if around.is_remote => false,
         _ if CLUSTERED.contains(&program) => {
@@ -1014,7 +1027,7 @@ pub fn look_up(
             let address = (around.variable)("AWS_ENDPOINT_URL").unwrap_or_default();
             host(&address).is_some_and(is_this_computer)
         }
-        _ => TALKING.split_whitespace().any(|it| it == program) && is_here(),
+        _ => TALKING.split_whitespace().any(|it| it == program) && is_here(false),
     };
     for group in GROUPS {
         for (programs, patterns) in group.rules {
@@ -1028,7 +1041,9 @@ pub fn look_up(
             let is_fine = match group.does {
                 // It only matters where that goes to.
                 PUBLISHES => stays_private(program, &words, arguments, around),
-                _ if group.is_guess => is_for_practice(program) || is_here() || is_told_to_try(),
+                _ if group.is_guess => {
+                    is_for_practice(program) || is_here(true) || is_told_to_try()
+                }
                 _ => group.is_remote && is_harmless(),
             };
             if is_fine {
@@ -1313,7 +1328,10 @@ fn stays_private(program: &str, words: &[&str], arguments: &[String], around: &A
         let name = match by_name {
             ByName::Never => None,
             ByName::Last => words.last(),
-            ByName::After(word) => words.iter().skip_while(|it| *it != word).nth(1),
+            ByName::After(word) if words.contains(word) => {
+                words.iter().skip_while(|it| *it != word).nth(1)
+            }
+            ByName::After(_) => words.last(),
         };
         places.extend(name.map(ToString::to_string));
     }
@@ -1381,11 +1399,9 @@ pub fn is_in_local_cluster(
     let server = value(arguments, &["--server", "--kube-apiserver"]);
     let server = server.or_else(|| value(arguments, &["-s"]).filter(|_| program != "helm"));
     let given = value(arguments, &["--context", "--kube-context", "--cluster"]);
-    let has_settings = value(arguments, &["--kubeconfig"]).is_some();
     CLUSTERED.contains(&program)
         && match (server, given) {
             (Some(server), _) => host(&server).is_some_and(is_this_computer),
-            (None, None) if has_settings => false,
             (None, given) => given
                 .or_else(cluster)
                 .is_some_and(|it| is_local_cluster(&it)),
@@ -1400,7 +1416,8 @@ pub fn chosen_cluster(program: &str, arguments: &[String]) -> Option<String> {
         ("kubectl" | "oc", ["config", "use-context", chosen, ..]) => chosen,
         // Then it only gets another namespace.
         ("kubectl" | "oc", ["config", "set-context", ..])
-            if find_option(arguments, "--current").is_some() =>
+            if find_option(arguments, "--current").is_some()
+                && value(arguments, &["--cluster", "--user"]).is_none() =>
         {
             return None;
         }
@@ -1428,38 +1445,83 @@ pub fn chosen_cluster(program: &str, arguments: &[String]) -> Option<String> {
     Some(chosen.into())
 }
 
-/// Whether a server on this computer is meant, and no other one.
-fn concerns_only_this_computer(program: &str, arguments: &[String]) -> bool {
-    /// They have only one address, whatever comes before it.
-    const CLIENTS: &str = "curl curlie wget http https xh invoke-restmethod invoke-webrequest";
-    /// But not behind these.
-    const OTHERS: [&str; 4] = ["-x", "-e", "--referer", "--preproxy"];
-    let is_client = CLIENTS.split(' ').any(|it| it == program);
+/// Whether a server on this computer is meant, and no other one. A script may also say `local`.
+fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: bool) -> bool {
+    if let Some(addresses) = addresses(program, arguments) {
+        let is_local = |address: &&str| match host(address) {
+            Some(host) => is_this_computer(host),
+            None => {
+                let start = address.split(['/', '?']).next().unwrap_or_default();
+                let name = start.rsplit('@').next().unwrap_or_default();
+                // `:3000/x` is enough for some of them.
+                name.starts_with(':')
+                    || is_this_computer(name.split(':').next().unwrap_or_default())
+            }
+        };
+        return !addresses.is_empty() && addresses.iter().all(is_local);
+    }
     let mut is_here = false;
     let mut before = "";
     for argument in arguments {
         let previous = mem::replace(&mut before, argument);
         let (name, given) = named(previous, argument);
-        let is_other = name.to_lowercase().contains("proxy")
-            || is_client && OTHERS.contains(&previous)
-            || !is_client && is_about_something_else(name);
         // Those with a space in them are texts.
-        if is_other || argument.contains(' ') {
+        if argument.contains(' ') {
             continue;
         }
+        let is_target = is_about_the_target(name);
         match host(given) {
-            Some(host) if is_this_computer(host) => is_here = true,
+            Some(host) if is_this_computer(host) => is_here |= is_target,
             // Then the one on this computer is only on the way there.
-            Some(_) if given.starts_with("http") => return false,
+            Some(_) if given.starts_with("http") && !name.to_lowercase().contains("proxy") => {
+                return false;
+            }
             Some(_) => {}
-            None => {
+            None if is_target => {
                 // Everything behind that is a path.
                 let start = given.split(['/', '\\']).next().unwrap_or_default();
-                is_here |= start.split([':', '@', ',']).any(is_name_of_this_computer);
+                is_here |= start.split([':', '@', ',']).any(is_name_of_this_computer)
+                    || is_script && given == "local";
             }
+            None => {}
         }
     }
     is_here
+}
+
+/// The addresses that a client for the web gets, or `None` if it's another program.
+fn addresses<'a>(program: &str, arguments: &'a [String]) -> Option<Vec<&'a str>> {
+    let mut words = words(program, arguments);
+    match program {
+        "curl" => words.extend(arguments.windows(2).filter_map(|pair| {
+            let is_it = pair[0] == "--url";
+            is_it.then_some(pair[1].as_str())
+        })),
+        "wget" => {}
+        // What comes behind the address is for the server.
+        "http" | "https" | "xh" | "curlie" => {
+            words.retain(|word| {
+                !word.chars().all(|char| char.is_ascii_alphabetic()) || is_this_computer(word)
+            });
+            words.truncate(1);
+        }
+        "invoke-restmethod" | "invoke-webrequest" => {
+            let parameters = Parameters::new(arguments);
+            return Some(match parameters.get("uri") {
+                Some(address) => vec![address],
+                None => parameters.plain,
+            });
+        }
+        _ => return None,
+    }
+    // The value of an option that isn't known here can be among them.
+    let is_address = |word: &&str| {
+        let is_file = word.starts_with(['@', '.', '/', '{', '-']);
+        !is_file && word.contains(['.', ':'])
+            || is_this_computer(word.split('/').next().unwrap_or_default())
+    };
+    words.retain(is_address);
+    Some(words)
 }
 
 /// What an argument is called, as in `--host=x`, `HOST=x` or `--host x`. The name is empty if it's only
@@ -1478,14 +1540,16 @@ fn named<'a>(before: &'a str, argument: &'a str) -> (&'a str, &'a str) {
     }
 }
 
-/// Whether a name is about another part of a whole, as in `--redis-host` or `DB_HOST`. The part that
-/// counts has a plain name, or one of these.
-fn is_about_something_else(name: &str) -> bool {
-    const PLAIN: &str = "endpoint-url s3-endpoint blob-endpoint base-url api-url deploy-host \
-         deploy-target deploy-url bootstrap-server http-addr";
+/// Whether something with this name says where all of it goes. A whole can have many parts, as in
+/// `--redis-host` or `DB=localhost`, and these say nothing about the rest.
+fn is_about_the_target(name: &str) -> bool {
+    const TARGETS: &str = "host hosts hostname server servers address addr url uri endpoint endpoints \
+         endpoint-url s3-endpoint blob-endpoint base-url api-url deploy-host deploy-target deploy-url \
+         bootstrap-server bootstrap-servers http-addr target to remote registry domain env environment \
+         stage";
     let name = name.trim_start_matches('-').to_lowercase();
     let name = name.replace(['_', '.'], "-");
-    name.contains('-') && !PLAIN.split_whitespace().any(|it| it == name)
+    name.is_empty() || TARGETS.split_whitespace().any(|it| it == name)
 }
 
 /// The computer in an address such as `https://me@example.com:80/x`.
@@ -1549,18 +1613,34 @@ fn is_for_practice(name: &str) -> bool {
     is_any || words.contains(&"release") && words.contains(&"version")
 }
 
+/// Variables that say which database is meant.
+const DATABASES: [&str; 8] = [
+    "RAILS_ENV",
+    "RACK_ENV",
+    "MIX_ENV",
+    "NODE_ENV",
+    "APP_ENV",
+    "DJANGO_SETTINGS_MODULE",
+    "DATABASE_URL",
+    "PGDATABASE",
+];
+
+/// Whether a variable can be the reason why nobody gets asked: `DRY_RUN=1`, `FLAGS=--dry-run` or
+/// `RUN=echo`. Without a name, it's about what a script writes.
+pub fn can_be_an_excuse(name: &str, values: &[String]) -> bool {
+    const OTHERS: &str = "AWS_ENDPOINT_URL KUBECONFIG HELM_KUBECONTEXT npm_config_registry DRY_RUN \
+         DRYRUN PGHOST MYSQL_HOST";
+    let name = name.strip_prefix("env:").unwrap_or(name);
+    let mut names = OTHERS.split_whitespace().chain(DATABASES);
+    let is_one = |value: &String| {
+        let mut words = value.split_whitespace();
+        words.clone().next() == Some("echo") || words.any(is_option)
+    };
+    names.any(|it| it.eq_ignore_ascii_case(name)) || values.iter().any(is_one)
+}
+
 /// Whether the database is only there for tests: `RAILS_ENV=test`, `--env=testing`, `-d app_test`.
 fn is_for_tests(arguments: &[String], variable: &dyn Fn(&str) -> Option<String>) -> bool {
-    const NAMES: [&str; 8] = [
-        "RAILS_ENV",
-        "RACK_ENV",
-        "MIX_ENV",
-        "NODE_ENV",
-        "APP_ENV",
-        "DJANGO_SETTINGS_MODULE",
-        "DATABASE_URL",
-        "PGDATABASE",
-    ];
     // Somebody who's called `test` can have anything.
     const USERS: [&str; 5] = ["-U", "-u", "--user", "--username", "-user"];
     // Of a path or an address, only the end is a name.
@@ -1570,7 +1650,7 @@ fn is_for_tests(arguments: &[String], variable: &dyn Fn(&str) -> Option<String>)
     arguments.iter().any(|argument| {
         let is_other = mem::replace(&mut follows_user, is_user(argument)) || is_user(argument);
         !is_other && !argument.contains(' ') && is_name(argument)
-    }) || NAMES
+    }) || DATABASES
         .iter()
         .any(|name| variable(name).is_some_and(|value| is_name(&value)))
 }

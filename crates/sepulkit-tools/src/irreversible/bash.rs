@@ -2,7 +2,10 @@
 
 use std::mem;
 
-use super::{Command, DEEPEST, NO_END, Open, Piece, Reader, Step, TOO_LONG, Word, close};
+use super::{
+    Command, DEEPEST, NO_END, Open, Piece, Reader, Step, TOO_LONG, Word, close,
+    rules::{can_be_an_excuse, chosen_cluster},
+};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
     // On Windows, bash mostly comes with Git, and that one drops them wherever they are. Elsewhere
@@ -26,6 +29,8 @@ struct Parser<'a> {
     documents: Option<(usize, usize)>,
     /// How many brackets are open.
     brackets: usize,
+    /// Whether the last commands were about the opposite: `! a`
+    is_negated: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,6 +73,7 @@ impl<'a> Parser<'a> {
             reader,
             documents: None,
             brackets: 0,
+            is_negated: false,
         }
     }
 
@@ -90,14 +96,16 @@ impl<'a> Parser<'a> {
         // Whether the next command depends on the last one in the same line: `[ -d a ] && A=a`. Only
         // after `&&`, most of them run anyway.
         let mut is_conditional = false;
+        // Whether it may not run at all, strictly speaking.
+        let mut is_unsure = false;
         // All that follows in the line belongs to such a branch if something in it changes: `[ -d a ]
         // && cd a && b`. It's the same after `cd a &&`.
         let mut open: Vec<Open> = Vec::new();
         let mut is_branch = false;
         let mut is_fallback = false;
-        // Whether that's instead of going to a folder: `cd a || b`
-        let mut is_instead = false;
-        let mut has_fallback = false;
+        // Where the current list of commands starts, and whether it goes on.
+        let mut first = 0;
+        let mut goes_on = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -132,32 +140,36 @@ impl<'a> Parser<'a> {
                 }
                 '&' if !self.reader.starts_with("&>") => {
                     self.reader.next();
+                    // `cd a & b` runs in a process of its own.
+                    let inside = steps.split_off(first.min(steps.len()));
+                    if !inside.is_empty() {
+                        steps.push(Step::Scope(inside));
+                    }
                 }
                 _ if BETWEEN.iter().any(|word| self.eat_word(word)) => {}
                 _ => {
                     let start = self.reader.at;
                     let count = steps.len();
-                    self.pipeline(&mut steps);
+                    if !goes_on {
+                        first = count;
+                    }
+                    let is_negated = self.pipeline(&mut steps);
                     if self.reader.at == start {
                         self.reader.next();
                     }
                     let new = &steps[count..];
-                    let is_test = new.is_empty() || matches!(new, [step] if is_test(step));
-                    let goes = new.last().is_some_and(Step::goes);
-                    let changes = is_conditional && new.iter().any(changes_state);
-                    if is_instead {
-                        let new = steps.split_off(count);
-                        steps.push(Step::Or(new));
-                    } else if changes && !is_branch {
+                    let is_test = new.iter().all(is_test);
+                    let is_sure = new.iter().all(works);
+                    let goes = !is_negated && new.last().is_some_and(Step::goes);
+                    let changes = is_conditional && new.iter().any(changes_state)
+                        || is_unsure && new.iter().any(can_excuse);
+                    if changes && !is_branch {
                         open.push((count, Step::Maybe));
                         is_branch = true;
                     }
                     let was_fallback = is_fallback;
                     is_fallback = self.reader.eat("||");
                     let is_next = !is_fallback && self.reader.eat("&&");
-                    // In `a || cd b || c`, neither of the others may run.
-                    is_instead = is_fallback && goes && !has_fallback;
-                    has_fallback = is_fallback || is_next && has_fallback;
                     // In `a || b && c`, the last one also runs after the first one.
                     if !is_next || was_fallback {
                         close(&mut open, &mut steps);
@@ -165,8 +177,10 @@ impl<'a> Parser<'a> {
                     } else if goes {
                         open.push((steps.len(), Step::Went));
                     }
-                    let goes_on = is_fallback || is_next;
+                    goes_on = is_fallback || is_next;
                     is_conditional = goes_on && (is_conditional || is_test || is_fallback);
+                    is_unsure = goes_on && (is_unsure || is_fallback || !is_sure);
+                    self.is_negated = is_negated;
                 }
             }
         }
@@ -175,14 +189,18 @@ impl<'a> Parser<'a> {
         steps
     }
 
-    fn pipeline(&mut self, steps: &mut Vec<Step>) {
+    /// Returns whether it's about the opposite: `! a`
+    fn pipeline(&mut self, steps: &mut Vec<Step>) -> bool {
         let mut commands = Vec::new();
+        let mut is_negated = false;
         loop {
             loop {
                 if self.eat_word("time") {
                     self.skip_spaces();
                     self.eat_word("-p");
-                } else if !self.eat_word("!") && !self.eat_word("coproc") {
+                } else if self.eat_word("!") {
+                    is_negated = !is_negated;
+                } else if !self.eat_word("coproc") {
                     break;
                 }
                 self.skip_spaces();
@@ -219,6 +237,7 @@ impl<'a> Parser<'a> {
         } else if !commands.is_empty() {
             steps.push(Step::Pipeline(commands));
         }
+        is_negated
     }
 
     /// Something that has other commands in it, if that's what comes next.
@@ -227,13 +246,15 @@ impl<'a> Parser<'a> {
             let mut steps = self.steps(End::Word("then"));
             let mut kind: fn(Vec<Step>) -> Step = Step::Maybe;
             loop {
+                let is_negated = mem::take(&mut self.is_negated);
                 let mut branch = self.steps(End::Branch);
-                if steps.last().is_some_and(Step::goes) {
+                if !is_negated && steps.last().is_some_and(Step::goes) {
                     // `if cd a; then b; fi`
                     branch = vec![Step::Went(branch)];
                 }
                 steps.push(kind(branch));
                 kind = Step::Else;
+                self.is_negated = false;
                 if self.eat_word("elif") {
                     steps.extend(self.steps(End::Word("then")));
                 } else if !self.eat_word("else") {
@@ -266,10 +287,9 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// The rest of `[[ ... ]]`. It only matters if commands run in there, or if it's about a folder.
+    /// The rest of `[[ ... ]]`. It only matters if commands run in there.
     fn test(&mut self) -> Vec<Step> {
         let mut steps = Vec::new();
-        let mut is_folder = false;
         loop {
             self.reader.eat_while(|char| char.is_ascii_whitespace());
             let start = self.reader.at;
@@ -277,17 +297,6 @@ impl<'a> Parser<'a> {
                 return steps;
             }
             let word = self.word();
-            if is_folder {
-                let words = ["[", "-d"]
-                    .map(Word::text)
-                    .into_iter()
-                    .chain([word.clone()]);
-                steps.push(Step::Pipeline(vec![Command {
-                    words: words.collect(),
-                    ..Command::default()
-                }]));
-            }
-            is_folder = ["-d", "-e"].contains(&word.as_text().unwrap_or_default());
             if self.reader.at == start {
                 self.reader.next();
             }
@@ -1021,13 +1030,45 @@ fn changes_state(step: &Step) -> bool {
     const CHANGING: [&str; 5] = ["cd", "pushd", "popd", "export", "read"];
     match step {
         Step::Assign(..) => true,
-        Step::Pipeline(commands) => {
-            let program = commands.first().and_then(|command| command.words.first());
-            let program = program.and_then(Word::as_text).unwrap_or_default();
-            CHANGING.contains(&program)
-        }
-        _ => false,
+        _ => CHANGING.contains(&step.program()) || chooses_cluster(step),
     }
+}
+
+/// Whether a step can be the reason why nobody gets asked about something later.
+fn can_excuse(step: &Step) -> bool {
+    match step {
+        Step::Assign(name, words) => can_be_an_excuse(name, &texts(words)),
+        // `$(a && echo --dry-run)`
+        Step::Pipeline(commands) if ["echo", "printf"].contains(&step.program()) => {
+            can_be_an_excuse("", &texts(&commands[0].words[1..]))
+        }
+        _ => chooses_cluster(step),
+    }
+}
+
+/// The words, as far as they don't depend on anything.
+fn texts(words: &[Word]) -> Vec<String> {
+    let words = words.iter();
+    let words = words.map(|word| word.as_text().unwrap_or_default().to_owned());
+    words.collect()
+}
+
+/// Whether a step hardly ever fails.
+fn works(step: &Step) -> bool {
+    const WORKING: &str = "cd pushd popd mkdir echo printf true : set export source .";
+    let is_it = |program: &str| WORKING.split(' ').any(|name| name == program);
+    matches!(step, Step::Assign(..)) || is_it(step.program())
+}
+
+fn chooses_cluster(step: &Step) -> bool {
+    let Step::Pipeline(commands) = step else {
+        return false;
+    };
+    commands.iter().any(|command| {
+        let words = texts(&command.words);
+        let first = words.split_first();
+        first.is_some_and(|(program, rest)| chosen_cluster(program, rest).is_some())
+    })
 }
 
 /// Whether a step only tests something.
@@ -1125,7 +1166,7 @@ mod tests {
     #[test]
     fn commands_are_told_apart() {
         check("a b c", "a b c");
-        check("a; b && c || d & e\nf", "a\nb\nc\nd\ne\nf");
+        check("a; b && c || d & e\nf", "a\n(b; c; d)\ne\nf");
         check("a | b |& c 2>&1 | d", "a | b | c | d");
         check("a \\\n  b # c; d\ne", "a b\ne");
         check("(cd x; rm y) && z", "(cd x; rm y)\nz");
@@ -1296,18 +1337,20 @@ mod tests {
         );
         check("fi; a; } done; b", "a\nb");
         check("[[ $a > b && ( c ) ]] && d", "d");
-        check("cd a || cd b && c; d || e", "cd a\nor {cd b}\nc\nd\ne");
+        check("cd a || cd b && c; d || e", "cd a\nmaybe {cd b}\nc\nd\ne");
+        check("cd a && b; ! cd c && d", "cd a\nwent {b}\ncd c\nd");
         check(
-            "cd a && b; cd c || exit 1; cd d; e || { f; exit; }",
-            "cd a\nwent {b}\ncd c\nor {exit 1}\ncd d\ne\nf\nexit",
+            "a && B=c; a && B=-c && d; echo && B=-c",
+            "a\nB = c\na\nmaybe {B = -c; d}\necho\nB = -c",
         );
+        check("cd a && b & c", "(cd a; went {b})\nc");
         check(
             "[ -d a ] && cd a && b || c; [ d ] && e && F=g && h",
             "[ -d a ]\nmaybe {cd a; went {b}}\nc\n[ d ]\ne\nmaybe {F = g; h}",
         );
         check(
             "cd a && cd b && c\nd && cd e && f; if cd g; then h; fi; [[ -d i ]] && cd i",
-            "cd a\nwent {cd b; went {c}}\nd\ncd e\nwent {f}\ncd g\nmaybe {went {h}}\n[ -d i\nmaybe {cd i}",
+            "cd a\nwent {cd b; went {c}}\nd\ncd e\nwent {f}\ncd g\nmaybe {went {h}}\nmaybe {cd i}",
         );
         check("! a && time b; time -p c", "a\nb\nc");
     }

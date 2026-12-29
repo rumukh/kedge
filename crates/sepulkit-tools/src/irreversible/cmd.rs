@@ -33,7 +33,7 @@ fn steps(reader: &mut Reader, is_line: bool) -> Vec<Step> {
         match next {
             '&' | '|' | '\n' => {
                 reader.next();
-                commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
+                commands.extend(finished(&mut command));
                 if next != '|' || reader.eat("|") {
                     steps.extend(taken(&mut commands).map(Step::Pipeline));
                 }
@@ -78,7 +78,7 @@ fn steps(reader: &mut Reader, is_line: bool) -> Vec<Step> {
                     continue;
                 }
                 if text == "else" {
-                    commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
+                    commands.extend(finished(&mut command));
                     steps.extend(taken(&mut commands).map(Step::Pipeline));
                     continue;
                 }
@@ -93,7 +93,7 @@ fn steps(reader: &mut Reader, is_line: bool) -> Vec<Step> {
             }
         }
     }
-    commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
+    commands.extend(finished(&mut command));
     steps.extend(taken(&mut commands).map(Step::Pipeline));
     close(&mut open, &mut steps);
     reader.depth -= 1;
@@ -177,6 +177,34 @@ fn is_space(char: char) -> bool {
 /// What has been collected, if there's anything.
 fn taken<T: Default + PartialEq>(collected: &mut T) -> Option<T> {
     Some(mem::take(collected)).filter(|taken| *taken != T::default())
+}
+
+/// The same for a command, but the way in which PowerShell would write it.
+fn finished(command: &mut Command) -> Option<Command> {
+    let mut command = taken(command).filter(|command| !is_harmless(command))?;
+    let program = command.words.first().and_then(Word::as_text);
+    let program = program.unwrap_or_default().to_lowercase();
+    // `/y` and `/-y`
+    let is_switch = |word: &Word| {
+        let text = word.as_text().unwrap_or_default();
+        text.starts_with('/') && text.trim_start_matches(['/', '-']).len() == 1
+    };
+    if ["copy", "move", "ren", "rename"].contains(&&*program) {
+        command.words.retain(|word| !is_switch(word));
+    }
+    if ["cd", "chdir"].contains(&&*program) {
+        // It takes a name with spaces in it without quotes.
+        let switches = command.words.iter().skip(1).take_while(|it| is_switch(it));
+        let mut names = command.words.split_off(1 + switches.count()).into_iter();
+        if let Some(mut name) = names.next() {
+            for more in names {
+                name.push(' ');
+                name.pieces.extend(more.pieces);
+            }
+            command.words.push(name);
+        }
+    }
+    Some(command)
 }
 
 /// Takes the name of a program off, if something follows it without a space: `rd/s/q x`. Those that

@@ -191,22 +191,43 @@ impl Walker<'_> {
 
             "cat" | "get-content" | "tee" | "tee-object" | "sort-object" | "get-unique"
             | "out-string" | "sort" | "uniq" | "tac" | "column" | "shuf" => passes_on(),
-            // The names of files that have something in them.
-            "grep" | "egrep" | "fgrep" | "rg"
-                if ["-l", "-L", "--files-with-matches", "--files-without-match"]
-                    .iter()
-                    .any(|it| find_option(arguments, it).is_some()) =>
+            // The names of files that have something in them, or of all.
+            "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack"
+                if [
+                    "-l",
+                    "-L",
+                    "--files-with-matches",
+                    "--files-without-match",
+                    "--files",
+                ]
+                .iter()
+                .any(|it| find_option(arguments, it).is_some()) =>
             {
                 let given = plain(
                     arguments,
                     "-e -f -A -B -C -m -g -t --include --exclude --glob",
                 );
-                let is_pattern = usize::from(find_option(arguments, "-e").is_none());
+                let has_none = ["-e", "--files"];
+                let has_none = has_none
+                    .iter()
+                    .any(|it| find_option(arguments, it).is_some());
+                let is_pattern = usize::from(!has_none);
                 let mut places: Vec<String> = given.into_iter().skip(is_pattern).collect();
                 if places.is_empty() {
                     places.push(".".into());
                 }
                 places.iter().map(|place| within(place, SOME)).collect()
+            }
+            // Each match knows the path of its file.
+            "select-string" => {
+                let parameters = Parameters::new(arguments);
+                let named = parameters.get("path").into_iter();
+                let given = named.chain(parameters.plain.get(1).copied());
+                let given = given.map(Into::into).collect::<Vec<_>>();
+                match given.is_empty() {
+                    true => passes_some_on(),
+                    false => absolute(given),
+                }
             }
             "where-object" | "select-object" | "grep" | "egrep" | "fgrep" | "rg" | "head"
             | "tail" | "sed" | "awk" | "tr" | "cut" => passes_some_on(),

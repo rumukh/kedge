@@ -199,7 +199,11 @@ impl<'a> Places<'a> {
             return Err(trust::OWN.into());
         }
         if harm == Harm::Changes {
-            return Ok(None);
+            // Whatever is put there can be one of them, too.
+            return match extent != Extent::Itself && own.are_right_in(path) {
+                true => Err(trust::OWN.into()),
+                false => Ok(None),
+            };
         }
         // What isn't there can't get lost, and a folder isn't replaced by a file. Agents often
         // write helpers outside of the project, and it would be tiresome to be asked each time
