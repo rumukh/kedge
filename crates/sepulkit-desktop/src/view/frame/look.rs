@@ -527,7 +527,6 @@ impl Render for Frame {
         cx.defer_in(window, |this, window, cx| {
             this.look_after_focus(focused, window, cx)
         });
-        self.tell_title(window, cx);
         let (here, now) = (self.hosts.read(cx).here(), Instant::now());
         let not_saved = self.not_saved.clone().map(Notice::NotSaved);
         let own = [not_saved, self.safe_notice(cx)].into_iter().flatten();
