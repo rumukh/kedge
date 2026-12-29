@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahp_types::state::SessionStatus;
 use kedge_tests::script::{Step, call, prompt, say};
 #[cfg(windows)]
 use portable_pty::SlavePty;
@@ -808,6 +809,38 @@ fn pasted_text_also_waits_for_enter_if_the_output_goes_into_a_file() {
     let reply = "\nDeterministic echo: One\nTwo\n";
     assert!(output.contains(reply), "{output:?}");
     assert!(!output.contains('\x1b'), "{output:?}");
+}
+
+/// Otherwise, their phone would tell them what they already see.
+#[test]
+fn whoever_is_there_has_seen_the_end_of_a_turn() {
+    let rig = Rig::new();
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    let is_read = || {
+        let status = cli::json(&rig, &["list"])[0]["status"].as_u64().unwrap();
+        SessionStatus(status as u32).contains(SessionStatus::IsRead)
+    };
+    terminal.enter("Hello");
+    terminal.ends_with(&["Deterministic echo: Hello", ">"]);
+    terminal.until("the host to hear of it", is_read);
+    terminal.press(CTRL_D);
+    assert_eq!(terminal.wait_for_end(), 0);
+
+    // Nobody knows who has seen what a script did.
+    cli::fine(&rig, &["prompt", "last", "Again"]);
+    assert!(!is_read());
+
+    // Whoever opens the session sees it, and may leave at once.
+    let mut terminal = Terminal::start(&rig, &["open", "last"]);
+    terminal.ends_with(&[
+        "Deterministic echo: Again",
+        "/help shows what you can do.",
+        ">",
+    ]);
+    terminal.press(CTRL_D);
+    assert_eq!(terminal.wait_for_end(), 0);
+    assert!(is_read());
 }
 
 #[test]

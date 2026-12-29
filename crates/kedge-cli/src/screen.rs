@@ -326,7 +326,7 @@ impl Validator for Hidden {}
 pub fn read_hidden(prompt: &str) -> io::Result<Option<String>> {
     // Without colours, the editor wouldn't ask how to show the line.
     let config = editor::on_its_own().color_mode(ColorMode::Forced).build();
-    let mut editor = editor::new(config).map_err(io::Error::other)?;
+    let mut editor = editor::new(config, None).map_err(io::Error::other)?;
     editor.set_helper(Some(Hidden));
     editor::read(&mut editor, prompt)
 }

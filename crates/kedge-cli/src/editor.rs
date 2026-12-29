@@ -10,13 +10,14 @@
 use std::{
     io::{self, IsTerminal, Write},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rustyline::{
-    Behavior, Config, Editor, Helper, config::Builder, error::ReadlineError,
-    history::DefaultHistory,
+    Behavior, Cmd, ConditionalEventHandler, Config, Editor, Event, EventContext, EventHandler,
+    Helper, RepeatCount, config::Builder, error::ReadlineError, history::DefaultHistory,
 };
+use tokio::sync::watch::Sender;
 
 use crate::terminal;
 
@@ -26,17 +27,55 @@ mod pasted;
 /// Then nobody ends this program because of Ctrl+C.
 const LONGEST_END: Duration = Duration::from_secs(2);
 
-/// Whoever reads from a terminal has to use this one.
-pub fn new<H: Helper>(config: Config) -> rustyline::Result<Editor<H, DefaultHistory>> {
+/// Whoever reads from a terminal has to use this one. `last_key` always gets the time of the last
+/// key.
+pub fn new<H: Helper>(
+    config: Config,
+    last_key: Option<Sender<Instant>>,
+) -> rustyline::Result<Editor<H, DefaultHistory>> {
     // The program may end while the editor still waits for a key.
     terminal::remember();
-    #[cfg_attr(unix, expect(unused_mut))]
     let mut editor = Editor::with_config(config)?;
-    #[cfg(windows)]
     if terminal::has_keys() {
-        pasted::watch(&mut editor)?;
+        let listener = Listener {
+            last_key,
+            #[cfg(windows)]
+            pasted: pasted::Watcher::new()?,
+        };
+        let listener = EventHandler::Conditional(Box::new(listener));
+        editor.bind_sequence(Event::Any, listener);
     }
     Ok(editor)
+}
+
+/// Gets every key before the editor does something with it.
+struct Listener {
+    last_key: Option<Sender<Instant>>,
+    #[cfg(windows)]
+    pasted: pasted::Watcher,
+}
+
+impl ConditionalEventHandler for Listener {
+    /// `None` means that the key does what it usually does.
+    fn handle(&self, event: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
+        if let Some(last_key) = &self.last_key {
+            last_key.send_replace(Instant::now());
+        }
+        self.pasted(event)
+    }
+}
+
+impl Listener {
+    /// If somebody has pasted a text that starts with this key, it's all of that.
+    #[cfg(windows)]
+    fn pasted(&self, key: &Event) -> Option<Cmd> {
+        self.pasted.look(key)
+    }
+
+    #[cfg(unix)]
+    fn pasted(&self, _: &Event) -> Option<Cmd> {
+        None
+    }
 }
 
 /// For everything but a conversation. The output of the program may go into a file then, so the
@@ -73,7 +112,7 @@ pub struct Lines(Option<Editor<(), DefaultHistory>>);
 
 impl Lines {
     pub fn open() -> io::Result<Self> {
-        let editor = terminal::has_keys().then(|| new(on_its_own().build()));
+        let editor = terminal::has_keys().then(|| new(on_its_own().build(), None));
         let editor = editor.transpose().map_err(io::Error::other);
         editor.map(Self)
     }

@@ -10,7 +10,7 @@ use std::{
 };
 
 use ahp_types::{
-    actions::StateAction,
+    actions::{SessionIsReadChangedAction, StateAction},
     commands::ListSessionsResult,
     common::ROOT_RESOURCE_URI,
     errors::ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
@@ -662,6 +662,16 @@ impl Link {
         self.session(talk)?;
         let import = work::import_of(self, talk).filter(|import| import.is_coming);
         Ok(import.map(|import| import.problem))
+    }
+
+    /// Says that the user has seen all of the session. Nobody has to wait for that.
+    pub fn mark_read(&self, talk: &Talk) -> JoinHandle<()> {
+        let (client, session) = (self.client.clone(), talk.session.clone());
+        let read = SessionIsReadChangedAction { is_read: true };
+        tokio::spawn(async move {
+            let read = StateAction::SessionIsReadChanged(read);
+            let _ = client.dispatch(&session, &read).await;
+        })
     }
 
     pub fn close(&mut self, talk: &Talk) {

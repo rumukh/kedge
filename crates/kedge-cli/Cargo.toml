@@ -22,7 +22,8 @@ kedge-link.workspace = true
 kedge-supervisor.workspace = true
 # The same features as in `kedge-models`, so that it isn't built twice.
 reqwest = { workspace = true, features = ["http2", "rustls", "system-proxy"] }
-rustyline.workspace = true
+# With `custom-bindings`, it asks about each key.
+rustyline = { workspace = true, features = ["custom-bindings"] }
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,8 +37,6 @@ uuid.workspace = true
 rustix = { workspace = true, features = ["process", "termios"] }
 
 [target.'cfg(windows)'.dependencies]
-# With `custom-bindings`, it asks about each key.
-rustyline = { workspace = true, features = ["custom-bindings"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Console",
