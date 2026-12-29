@@ -90,7 +90,7 @@ sepulkit devices                                            # who's paired, and 
 
 Paths start in your home folder on the server. The agents go on when you close the lid, and whatever you've sent before the connection broke runs once.
 
-A server doesn't sleep, so it's a good place for what should start by itself. Tell an agent there, such as "Look at the new issues every weekday at 9". It means your 9:00, also if the server goes by another clock. `sepulkit --on server automation` shows what's set up, and what has come of it.
+A server doesn't sleep, so it's a good place for what should start by itself. Tell an agent there, such as "Look at the new issues every weekday at 9". It means your 9:00, also if the server goes by another clock. `sepulkit --on server automation` shows what's set up, and what has come of it. In the desktop app, that's on the same page as what you have on your PC (Ctrl+Shift+R).
 
 ## A lost device
 

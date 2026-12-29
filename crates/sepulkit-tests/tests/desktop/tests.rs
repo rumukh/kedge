@@ -1819,6 +1819,11 @@ async fn see_everything(app: &mut Driver, size: &str) {
     let dialogs = [
         ("settings", "ctrl-,", &["surface", "close", "devices"][..]),
         ("devices", "ctrl-shift-d", &["surface", "close", "pair"]),
+        (
+            "automations",
+            "ctrl-shift-r",
+            &["surface", "close", "tell-an-agent"],
+        ),
     ];
     for (name, keys, inside) in dialogs {
         app.press(keys);

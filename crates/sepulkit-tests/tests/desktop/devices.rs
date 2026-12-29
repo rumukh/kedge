@@ -306,7 +306,7 @@ pub fn in_the_background(work: impl AsyncFnOnce()) {
     runtime.unwrap().block_on(work());
 }
 
-fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
+pub fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
     in_the_background(async || {
         let pair = Pair::with_rights(rights).await;
         pair.laptop.start_host();

@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 
-use ahp_types::state::ModelSelection;
 use gpui_kit::{
     App, Context, Div, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
@@ -14,7 +13,7 @@ use gpui_kit::{
     div, px, relative,
 };
 use sepulkit_editor::File;
-use sepulkit_link::extension::{Cost, DEFAULT_CONTEXT};
+use sepulkit_link::extension::Cost;
 
 use super::{Pane, When};
 use crate::{
@@ -120,7 +119,7 @@ impl Pane {
 
     fn model_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let label: SharedString = match self.model(cx) {
-            Some(choice) => describe(&choice, self.host(cx)).into(),
+            Some(choice) => host::describe(&choice, self.host(cx)).into(),
             None => "Choose a model".into(),
         };
         Button::new("model")
@@ -384,23 +383,6 @@ fn trust_line(is_trusted: bool, cx: &App) -> Div {
         .gap(cx.space(0.35))
         .child(icon.show(cx.space(1.0), cx.quiet()))
         .child(label)
-}
-
-/// A model, how hard it thinks, and whether it may take long conversations, in words.
-pub fn describe(choice: &ModelSelection, host: &host::Host) -> String {
-    let model = host.model(&choice.id);
-    let name = model.map_or(&choice.id, |model| &model.name);
-    let contexts = model.map(host::contexts).unwrap_or_default();
-    let context = host::context(choice, &contexts);
-    // Only one that may cost more is worth a word.
-    let context = context.filter(|context| context.tier != DEFAULT_CONTEXT);
-    let context = context.map(|context| context.label.to_lowercase());
-    let words = [
-        Some(name.clone()),
-        host::level(choice).map(str::to_owned),
-        context,
-    ];
-    words.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 /// How full something is. That's never a reason to worry, so it has no colour.

@@ -15,7 +15,7 @@ use std::{
 #[cfg(windows)]
 use std::{fs::File, os::windows::fs::OpenOptionsExt as _};
 
-use ahp_types::state::ChatState;
+use ahp_types::state::{AutomationState, ChatState};
 use gpui_kit::{
     App, AppContext as _, MouseButton, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
     point, px, test::TestWindowExt as _,
@@ -28,6 +28,7 @@ use sepulkit_desktop::{
     work::When,
 };
 use sepulkit_link::{
+    automations::AUTOMATIONS,
     devices::{CHANGE_DEVICE, ChangeDevice, DEVICES, REMOVE_DEVICE, RemoveDevice, Rights},
     extensions::{EXTENSIONS, Listed, PUBLISH_EXTENSION, PublishExtension, PublishResult},
     remote::known::Known,
@@ -141,6 +142,7 @@ pub fn wander() {
             for rig in [&pair.server, &pair.laptop] {
                 if rig.has_host() {
                     install_all(rig, walks).await;
+                    automate(rig);
                 }
             }
             let calm = folder.join("calm");
@@ -245,6 +247,21 @@ async fn install_all(rig: &Rig, walk: usize) {
                 problem => panic!("{file}: {problem:?}"),
             }
         }
+    }
+}
+
+/// Something starts by itself. If it's there already, that's fine, too.
+fn automate(rig: &Rig) {
+    let run = call(
+        "run",
+        json!({ "id": Uuid::now_v7().to_string(), "ask": true }),
+    );
+    let asks = prompt("May I?", &[run, say("Thanks.")]);
+    let news = prompt("News", &[say("Two new issues.")]);
+    let quiet = prompt("Quiet", &[say("Nothing to report.")]);
+    for (name, prompt) in [("Asks", asks), ("News", news), ("Quiet", quiet)] {
+        let add = ["automation", "add", name, "--when", "every minute", &prompt];
+        rig.sepulkit(&add).output().unwrap();
     }
 }
 
@@ -377,6 +394,16 @@ fn describe_extensions(place: &str, all: &[Listed]) -> String {
     format!("extensions {place} {:?}", all.collect::<Vec<_>>())
 }
 
+fn describe_automations(place: &str, all: &AutomationState) -> Vec<String> {
+    let lines = all.entries.iter().map(|it| {
+        let (id, name, is_on) = (&it.resource, &it.definition.title, it.definition.enabled);
+        let runs = it.runs.iter().map(|run| (&run.resource, &run.lifecycle));
+        let runs = runs.collect::<Vec<_>>();
+        format!("automation {place} {id} {name} on: {is_on} runs: {runs:?}")
+    });
+    lines.collect()
+}
+
 /// Asks the hosts themselves, and says whether the window shows the same.
 async fn compare(pair: &Pair) {
     let folder = &pair.laptop.place.folder;
@@ -399,6 +426,12 @@ async fn compare(pair: &Pair) {
             client.client.subscribe(EXTENSIONS, None).await.unwrap();
             let all = client.until("its extensions", |it| it.mirror.extensions.clone());
             expected.push(describe_extensions(place, &all.await.extensions));
+        }
+        if place == "here" || shown.starts_with(BOTH) {
+            let mut client = rig.client().await;
+            client.client.subscribe(AUTOMATIONS, None).await.unwrap();
+            let all = client.until("its automations", |it| it.mirror.automations.clone());
+            expected.extend(describe_automations(place, &all.await));
         }
     }
     expected.sort();
@@ -589,7 +622,7 @@ impl Driver {
 
     /// Does one thing, and says which one it was.
     fn do_something(&mut self, dice: &mut Dice) -> String {
-        match dice.roll(33) {
+        match dice.roll(35) {
             0..6 => {
                 let with_keys = COMMANDS.iter().filter(|command| !command.keys.is_empty());
                 let commands: Vec<_> = with_keys.filter(|it| it.name != "Quit").collect();
@@ -678,6 +711,15 @@ impl Driver {
             23 => {
                 self.send_from_elsewhere(&prompt("From elsewhere", &steps(dice, 60, false)));
                 "somebody else sends a prompt".into()
+            }
+            32 | 33 => {
+                self.press("ctrl-shift-r");
+                let buttons = dice.roll(20);
+                for _ in 0..buttons {
+                    self.press_exactly("tab");
+                }
+                self.press_exactly("enter");
+                format!("the button {buttons} of the automations")
             }
             _ => {
                 let note = data().parent().unwrap().join("project/note.txt");
@@ -847,6 +889,11 @@ fn shown(frame: &Frame, cx: &App) -> String {
         let known = known.read(cx);
         let is_there = known.has_arrived();
         is_there.then(|| describe_extensions(place(host), known.all()))
+    }));
+    let hosts = frame.hosts().read(cx).iter();
+    lines.extend(hosts.flat_map(|host| {
+        let all = host.automations.iter();
+        all.flat_map(|all| describe_automations(place(host), all))
     }));
     lines.sort();
     let is_alone = frame.hosts().read(cx).iter().count() == 1;

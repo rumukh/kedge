@@ -15,10 +15,10 @@ use ahp_types::{
     actions::StateAction,
     common::{JsonObject, Uri},
     state::{
-        AutomationAfterRunsCondition, AutomationDefinition, AutomationDisableCondition,
-        AutomationEntry, AutomationRunLifecycle, AutomationRunSummary, AutomationSchedule,
-        AutomationScheduleTrigger, AutomationSessionTemplate, AutomationTrigger, Message,
-        MessageKind, MessageOrigin,
+        AutomationAfterRunsCondition, AutomationDefinition, AutomationDefinitionPatch,
+        AutomationDisableCondition, AutomationEntry, AutomationRunLifecycle, AutomationRunSummary,
+        AutomationSchedule, AutomationScheduleTrigger, AutomationSessionTemplate,
+        AutomationTrigger, Message, MessageKind, MessageOrigin,
     },
 };
 use jiff::{Timestamp, Zoned};
@@ -267,6 +267,26 @@ pub fn set_once(definition: &mut AutomationDefinition, once: bool) {
     extra.put_into(definition);
 }
 
+/// What has to change so that the old one becomes the new one. Somebody else may have changed the rest
+/// in the meantime.
+pub fn difference(
+    old: &AutomationDefinition,
+    new: AutomationDefinition,
+) -> AutomationDefinitionPatch {
+    let conditions = new.disable_conditions.clone().unwrap_or_default();
+    let has_other_conditions = new.disable_conditions != old.disable_conditions;
+    AutomationDefinitionPatch {
+        title: (new.title != old.title).then_some(new.title),
+        message: (new.message != old.message).then_some(new.message),
+        session: (new.session != old.session).then_some(new.session),
+        // If it's on already, that's fine, too.
+        enabled: Some(new.enabled),
+        triggers: (new.triggers != old.triggers).then_some(new.triggers),
+        disable_conditions: has_other_conditions.then_some(conditions),
+        meta: (new.meta != old.meta).then_some(new.meta).flatten(),
+    }
+}
+
 /// The shortest part of an ID that counts.
 const SHORTEST_PART: usize = 4;
 
@@ -335,21 +355,24 @@ pub fn standing(entry: &AutomationEntry) -> Standing<'_> {
     }
 }
 
-/// The automations in the order in which people want to see them: first those that have stopped, then
-/// those that come next.
+/// The automations in the order in which people want to see them.
 pub fn in_order(entries: &[AutomationEntry]) -> Vec<&AutomationEntry> {
     let mut entries: Vec<_> = entries.iter().collect();
-    entries.sort_by_cached_key(|entry| {
-        let place = match standing(entry) {
-            Standing::Stopped(_) => 0,
-            Standing::Works(_) => 1,
-            Standing::AtLimit | Standing::Waits => 2,
-            Standing::Paused => 3,
-        };
-        let title = entry.definition.title.to_lowercase();
-        (place, entry.next_run_at.clone(), title)
-    });
+    entries.sort_by_cached_key(|entry| rank(entry));
     entries
+}
+
+/// The smaller, the sooner people want to see it: first those that have stopped, then those that come
+/// next.
+pub fn rank(entry: &AutomationEntry) -> (u8, Option<String>, String) {
+    let place = match standing(entry) {
+        Standing::Stopped(_) => 0,
+        Standing::Works(_) => 1,
+        Standing::AtLimit | Standing::Waits => 2,
+        Standing::Paused => 3,
+    };
+    let title = entry.definition.title.to_lowercase();
+    (place, entry.next_run_at.clone(), title)
 }
 
 /// Whether it can run more than once by itself. The user has to know about these.
@@ -370,18 +393,34 @@ pub fn describe_when(
     next: Option<Timestamp>,
     now: &Zoned,
 ) -> String {
-    let is_single = |it: &AutomationSchedule| {
-        let cron = it.expression.parse::<Cron>();
-        cron.is_ok_and(|cron| cron.is_on_one_day())
-    };
-    if let [only] = schedules(definition)[..]
-        && is_single(only)
-        && !repeats(definition)
-    {
+    if is_single(definition) {
         // It's saved in UTC, but nobody has said it like that.
         return next.map_or_else(|| "once".into(), |next| when::moment(next, now));
     }
     describe_times(definition, Some(when::name_of(now.time_zone())))
+}
+
+/// The same for somebody who may want to change it, so [`When::read`] understands it.
+pub fn describe_to_change(
+    definition: &AutomationDefinition,
+    next: Option<Timestamp>,
+    now: &Zoned,
+) -> String {
+    match is_single(definition) {
+        true => next.map_or(String::new(), |next| when::date(next, now)),
+        false if definition.triggers.is_empty() => String::new(),
+        false => describe_when(definition, next, now),
+    }
+}
+
+/// Whether it's for one moment, such as tomorrow at 18:00. `Every 2 minutes, until it has run once`
+/// is something else.
+pub fn is_single(definition: &AutomationDefinition) -> bool {
+    let [only] = schedules(definition)[..] else {
+        return false;
+    };
+    let cron = only.expression.parse::<Cron>();
+    cron.is_ok_and(|cron| cron.is_on_one_day()) && !repeats(definition)
 }
 
 /// The same for whoever may be anywhere. It always says which time zone it means, if that matters.
@@ -416,7 +455,7 @@ fn describe_times(definition: &AutomationDefinition, here: Option<&str>) -> Stri
     }
     match words.is_empty() {
         true => "only when somebody runs it".into(),
-        false if once => format!("{}, until it has run once", words.join(" and ")),
+        false if once => format!("{}, {}", words.join(" and "), when::ONCE),
         false => words.join(" and "),
     }
 }
@@ -460,6 +499,10 @@ mod tests {
             let next = when.next(now().timestamp());
             assert_eq!(describe_when(&definition, next, &now()), expected);
             assert_eq!(repeats(&definition), !once && !when.once, "{text}");
+            let to_change = describe_to_change(&definition, next, &now());
+            let again = When::read(&to_change, &now()).unwrap();
+            assert_eq!(again.next(now().timestamp()), next, "{to_change}");
+            assert_eq!(again.once, once || when.once, "{to_change}");
             // Whatever is in it travels as JSON.
             let sent = serde_json::to_string(&definition).unwrap();
             let received: AutomationDefinition = serde_json::from_str(&sent).unwrap();

@@ -9,10 +9,7 @@ use ahp_types::{
         StateAction,
     },
     commands::{RunAutomationParams, RunAutomationResult},
-    state::{
-        AutomationDefinition, AutomationDefinitionPatch, AutomationEntry, AutomationRunLifecycle,
-        AutomationRunSummary,
-    },
+    state::{AutomationDefinition, AutomationEntry, AutomationRunLifecycle, AutomationRunSummary},
 };
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 use sepulkit_link::{
@@ -205,25 +202,12 @@ async fn set_enabled(link: &mut Link, name: &str, enabled: bool) -> Result<Chang
     update(link, &entry, new).await
 }
 
-/// Only sends what's different. Somebody else may have changed the rest in the meantime.
 async fn update(
     link: &mut Link,
     entry: &AutomationEntry,
     new: AutomationDefinition,
 ) -> Result<ChangedAutomation> {
-    let old = &entry.definition;
-    let conditions = new.disable_conditions.clone().unwrap_or_default();
-    let has_other_conditions = new.disable_conditions != old.disable_conditions;
-    let changes = AutomationDefinitionPatch {
-        title: (new.title != old.title).then_some(new.title),
-        message: (new.message != old.message).then_some(new.message),
-        session: (new.session != old.session).then_some(new.session),
-        // If it's on already, that's fine, too.
-        enabled: Some(new.enabled),
-        triggers: (new.triggers != old.triggers).then_some(new.triggers),
-        disable_conditions: has_other_conditions.then_some(conditions),
-        meta: (new.meta != old.meta).then_some(new.meta).flatten(),
-    };
+    let changes = automations::difference(&entry.definition, new);
     let resource = entry.resource.clone();
     let update = AutomationUpdateRequestedAction { resource, changes };
     ask(

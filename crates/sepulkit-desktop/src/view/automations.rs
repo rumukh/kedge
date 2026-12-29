@@ -1,0 +1,576 @@
+//! The page about automations: all prompts that start by themselves, on all of the user's devices.
+//!
+//! It has no form for new ones. Whoever wants one tells an agent, and that one knows how to set it up.
+
+mod change;
+
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    Action as _, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FontWeight,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    component::{
+        ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariant, ButtonVariants as _},
+    },
+    div,
+};
+use jiff::Zoned;
+use sepulkit_link::{
+    automations::{difference, rank},
+    client::Failure,
+};
+use sepulkit_transcript::safe;
+
+pub use self::change::Change;
+use super::{
+    autostart::StartWithWindows,
+    commands::NewSession,
+    hosts::{Changed, Hosts, Show},
+    icon::Icon,
+    list::{boxed, color, place, sign},
+    look::Look as _,
+};
+use crate::{
+    automations::{About, Key, Last, Place},
+    devices::plain,
+    host::News,
+    key::SessionKey,
+    link::Link,
+    sessions::State,
+};
+
+/// Whatever comes next gets closer.
+const LOOK_AGAIN: Duration = Duration::from_secs(20);
+
+/// Of a command that looks first. All of it is on the page where the user can change it.
+const MOST_LINES: usize = 3;
+
+/// Of the title of a session, in characters.
+const LONGEST_TITLE: usize = 48;
+
+pub struct AutomationsPage {
+    hosts: Entity<Hosts>,
+    /// They keep their places for as long as the user looks at them. Otherwise, a click could hit
+    /// another one than the user means.
+    order: Vec<Key>,
+    /// Their hosts are just doing something with these.
+    busy: HashSet<Key>,
+    /// What didn't work the last time.
+    problem: Option<(Key, SharedString)>,
+    autostart: Entity<StartWithWindows>,
+    _clock: Task<()>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl AutomationsPage {
+    pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
+        let page = cx.new(|cx| Self::new(hosts.clone(), window, cx));
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let width = cx.space(52.0);
+            dialog.title("Automations").width(width).child(page.clone())
+        });
+    }
+
+    fn new(hosts: Entity<Hosts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let autostart = StartWithWindows::new(window, cx);
+        let subscriptions = [
+            cx.observe(&autostart, |_, _, cx| cx.notify()),
+            cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
+                match changed.news {
+                    News::Automations | News::Device => this.arrange(cx),
+                    // What sessions are called, and whether they need the user.
+                    News::List | News::Connection | News::Models => {}
+                    _ => return,
+                }
+                cx.notify();
+            }),
+        ];
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOOK_AGAIN).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut page = Self {
+            hosts,
+            order: Vec::new(),
+            busy: HashSet::new(),
+            problem: None,
+            autostart,
+            _clock: clock,
+            _subscriptions: subscriptions,
+        };
+        page.arrange(cx);
+        page
+    }
+
+    fn arrange(&mut self, cx: &App) {
+        let hosts = self.hosts.read(cx).iter();
+        let all = hosts.flat_map(|host| {
+            let entries = host.automations.iter().flat_map(|it| &it.entries);
+            entries.map(|entry| (rank(entry), Key::new(&host.id, &entry.resource)))
+        });
+        let mut all: Vec<_> = all.collect();
+        let is_there = |key: &Key| all.iter().any(|(_, known)| known == key);
+        self.order.retain(is_there);
+        all.retain(|(_, key)| !self.order.contains(key));
+        all.sort_by(|(a, _), (b, _)| a.cmp(b));
+        self.order.extend(all.into_iter().map(|(_, key)| key));
+    }
+}
+
+/// What the user can do with one.
+impl AutomationsPage {
+    /// Asks its host for something. What's different because of that comes by itself.
+    fn ask<F>(&mut self, key: Key, work: impl FnOnce(Link) -> F, cx: &mut Context<Self>)
+    where
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+    {
+        if !self.busy.insert(key.clone()) {
+            return;
+        }
+        self.problem = None;
+        let work = work(self.hosts.read(cx).get(&key.host).link.clone());
+        let work = cx.background_spawn(work);
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy.remove(&key);
+                if let Err(problem) = done {
+                    let problem = plain(&problem.to_string());
+                    this.problem = Some((key, problem.into()));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn run(&mut self, key: Key, cx: &mut Context<Self>) {
+        let automation = key.automation.clone();
+        let run = |link: Link| async move { link.run_automation(&automation).await };
+        self.ask(key, run, cx);
+    }
+
+    fn turn(&mut self, key: Key, is_on: bool, cx: &mut Context<Self>) {
+        let host = self.hosts.read(cx).get(&key.host);
+        let Some(entry) = host.automation(&key.automation) else {
+            return;
+        };
+        let mut new = entry.definition.clone();
+        new.enabled = is_on;
+        let changes = difference(&entry.definition, new);
+        let automation = key.automation.clone();
+        let turn = |link: Link| async move { link.change_automation(&automation, changes).await };
+        self.ask(key, turn, cx);
+    }
+
+    fn remove(&mut self, key: Key, cx: &mut Context<Self>) {
+        let automation = key.automation.clone();
+        let remove = |link: Link| async move { link.remove_automation(&automation).await };
+        self.ask(key, remove, cx);
+    }
+
+    fn ask_to_remove(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(about) = self.about(key, cx) else {
+            return;
+        };
+        let on = self.hosts.read(cx).get(&key.host).on();
+        let title = format!("Remove “{}”{on}?", about.name);
+        let mut text = "It doesn't start any more. The sessions of its runs stay.".to_owned();
+        if about.at_work.is_some() {
+            text.push_str(" The agent that's at work goes on until it's done.");
+        }
+        let (this, key) = (cx.weak_entity(), key.clone());
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (this, key) = (this.clone(), key.clone());
+            dialog
+                .title(title.clone())
+                .description(text.clone())
+                .show_cancel(true)
+                .ok_text("Remove it")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.remove(key.clone(), cx));
+                    true
+                })
+        });
+    }
+}
+
+/// What the buttons of a row do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum What {
+    /// Goes to the session in which its agent is at work.
+    Show,
+    Run,
+    Pause,
+    Resume,
+    Change,
+    Remove,
+}
+
+impl What {
+    /// Its name in the window, and what it's called.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Show => ("show", "Show"),
+            Self::Run => ("run", "Run now"),
+            Self::Pause => ("pause", "Pause"),
+            Self::Resume => ("resume", "Go on"),
+            Self::Change => ("change", "Change…"),
+            Self::Remove => ("remove", "Remove…"),
+        }
+    }
+}
+
+impl AutomationsPage {
+    fn press(&mut self, what: What, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        match what {
+            What::Show => {
+                let session = self.about(key, cx).and_then(|about| about.at_work);
+                if let Some(session) = session {
+                    self.show(session, cx);
+                }
+            }
+            What::Run => self.run(key.clone(), cx),
+            What::Pause => self.turn(key.clone(), false, cx),
+            What::Resume => self.turn(key.clone(), true, cx),
+            What::Change => Change::open(&self.hosts, key, window, cx),
+            What::Remove => self.ask_to_remove(key, window, cx),
+        }
+    }
+
+    fn show(&self, session: SessionKey, cx: &mut Context<Self>) {
+        self.hosts.update(cx, |_, cx| cx.emit(Show(session)));
+    }
+}
+
+/// The name of a button. Each automation has buttons of its own.
+fn name(what: &str, key: &Key) -> ElementId {
+    SharedString::from(format!("{what}-{}", key.id())).into()
+}
+
+fn quiet(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(cx.small())
+        .text_color(cx.quiet())
+        .child(text.into())
+}
+
+/// Something that needs the user, or something that doesn't work.
+fn urgent(text: impl Into<SharedString>, state: State, cx: &App) -> Div {
+    quiet(text, cx).text_color(color(state, cx))
+}
+
+/// How it looks.
+///
+/// Debug builds copy an element with every step of making it. In one large function, all of these copies
+/// would need more stack than there is.
+impl AutomationsPage {
+    fn about(&self, key: &Key, cx: &App) -> Option<About> {
+        let host = self.hosts.read(cx).get(&key.host);
+        let entry = host.automation(&key.automation)?;
+        Some(About::new(entry, host, &Zoned::now()))
+    }
+
+    fn intro(cx: &App) -> AnyElement {
+        let text = "Prompts that start by themselves. Tell an agent what should happen, and when. For \
+                    example: “Look at the new issues every weekday at 9.”";
+        let tell = Button::new("tell-an-agent")
+            .outline()
+            .small()
+            .label("Tell an agent")
+            .on_click(|_, window, cx| {
+                window.close_dialog(cx);
+                window.dispatch_action(NewSession.boxed_clone(), cx);
+            });
+        let intro = div()
+            .w_full()
+            .pb(cx.space(0.9))
+            .flex()
+            .items_center()
+            .gap(cx.space(1.2))
+            .child(quiet(text, cx).flex_1().min_w_0())
+            .child(div().flex_none().child(tell));
+        intro.into_any_element()
+    }
+
+    fn row(&self, key: &Key, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let about = self.about(key, cx)?;
+        let (host, now) = (self.hosts.read(cx).get(&key.host), Instant::now());
+        let (is_there, refusal) = (host.is_there(now), host.refusal(now));
+        let mark = mark(&about, is_there, cx);
+        let mut lines = vec![self.head(key, &about, refusal.is_none(), cx)];
+        lines.extend(Self::lines(key, &about, cx));
+        lines.extend(refusal.map(|refusal| quiet(refusal, cx).into_any_element()));
+        if let Some((_, problem)) = self.problem.as_ref().filter(|(it, _)| it == key) {
+            lines.push(urgent(problem.clone(), State::Failed, cx).into_any_element());
+        }
+        let lines = div().flex_1().min_w_0().flex().flex_col().children(lines);
+        let row = div()
+            .w_full()
+            .py(cx.space(0.8))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .flex()
+            .gap(cx.space(0.5))
+            .child(mark)
+            .child(lines);
+        Some(row.into_any_element())
+    }
+
+    /// Its name, when it starts, and what the user can do with it. In a narrow window, the buttons go
+    /// below the name.
+    fn head(&self, key: &Key, about: &About, is_free: bool, cx: &mut Context<Self>) -> AnyElement {
+        let title = self.title(key, about, cx);
+        let buttons = is_free.then(|| self.buttons(key, about, cx));
+        let head = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(cx.space(0.7))
+            .child(title)
+            .children(buttons);
+        head.into_any_element()
+    }
+
+    fn title(&self, key: &Key, about: &About, cx: &App) -> AnyElement {
+        let host = self.hosts.read(cx).get(&key.host);
+        let place = host.place().map(|name| place(name, cx));
+        let note = about.note.map(|note| {
+            let color = match about.state {
+                State::Asks | State::Failed => color(about.state, cx),
+                _ => cx.quiet(),
+            };
+            div().text_color(color).child(note)
+        });
+        let name = div().max_w_full().font_weight(FontWeight::SEMIBOLD);
+        let title = div()
+            .flex_1()
+            .min_w(cx.space(16.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(cx.space(0.7))
+            .child(name.child(about.name.clone()))
+            .children(place)
+            .child(div().max_w_full().child(about.when.clone()))
+            .children(note);
+        title.into_any_element()
+    }
+
+    fn buttons(&self, key: &Key, about: &About, cx: &mut Context<Self>) -> AnyElement {
+        let first = match about.at_work {
+            Some(_) => What::Show,
+            None => What::Run,
+        };
+        let turn = match about.is_on {
+            true => What::Pause,
+            false => What::Resume,
+        };
+        // Whoever comes here because it has stopped wants it to go on.
+        let main = match about.note {
+            Some("stopped") => turn,
+            _ => first,
+        };
+        let all = [first, turn, What::Change, What::Remove];
+        let all = all.map(|what| self.button(key, about, what, what == main, cx));
+        let buttons = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(cx.space(0.2))
+            .children(all);
+        buttons.into_any_element()
+    }
+
+    fn button(
+        &self,
+        key: &Key,
+        about: &About,
+        what: What,
+        is_main: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, label) = what.names();
+        let pressed = {
+            let key = key.clone();
+            cx.listener(move |this, _, window, cx| this.press(what, &key, window, cx))
+        };
+        let button = Button::new(name(id, key))
+            .xsmall()
+            .label(label)
+            .accessibility_label(format!("{label}: {}", about.name))
+            .disabled(self.busy.contains(key))
+            .on_click(pressed);
+        let button = match is_main {
+            true => button.outline(),
+            false => button.ghost(),
+        };
+        button.into_any_element()
+    }
+
+    /// Everything below its name.
+    fn lines(key: &Key, about: &About, cx: &Context<Self>) -> Vec<AnyElement> {
+        let line = |text: &String| quiet(text.clone(), cx).into_any_element();
+        let mut lines = Vec::new();
+        lines.extend(about.now.as_ref().map(|(state, text)| match state {
+            State::Asks | State::Failed => urgent(text.clone(), *state, cx).into_any_element(),
+            _ => line(text),
+        }));
+        lines.push(Self::place(key, &about.place, cx));
+        lines.extend(about.look.as_ref().map(|look| Self::look(look, cx)));
+        lines.extend(about.looked.as_ref().map(line));
+        lines.extend(about.last.as_ref().map(|last| Self::last(key, last, cx)));
+        lines.extend(about.left_out.as_ref().map(line));
+        lines.push(line(&about.costs));
+        lines
+    }
+
+    fn link(id: &str, key: &Key, session: &SessionKey, label: &str, cx: &Context<Self>) -> Button {
+        let session = session.clone();
+        Button::new(name(id, key))
+            .link()
+            .small()
+            .label(label.to_owned())
+            .on_click(cx.listener(move |this, _, _, cx| this.show(session.clone(), cx)))
+    }
+
+    fn place(key: &Key, place: &Place, cx: &Context<Self>) -> AnyElement {
+        let Some((session, title)) = &place.session else {
+            let end = place.end.map(|end| format!(", {end}"));
+            let text = format!("{}{}", place.start, end.unwrap_or_default());
+            return quiet(text, cx).into_any_element();
+        };
+        let title = safe::short(title, LONGEST_TITLE);
+        let session = Self::link("session", key, session, &title, cx);
+        // No line begins with a comma.
+        let session = div().flex().items_center().child(session);
+        let session = session.children(place.end.map(|_| ","));
+        let line = quiet(place.start.trim_end().to_owned(), cx)
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(cx.space(0.25))
+            .child(session)
+            .children(place.end);
+        line.into_any_element()
+    }
+
+    fn look(look: &str, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let command = div()
+            .max_w_full()
+            .px(cx.space(0.4))
+            .py(cx.space(0.1))
+            .rounded(theme.radius)
+            .bg(theme.muted)
+            .font_family(theme.mono_font_family.clone())
+            .text_size(cx.smaller())
+            .line_clamp(MOST_LINES)
+            .child(look.to_owned());
+        div().w_full().flex().child(command).into_any_element()
+    }
+
+    fn last(key: &Key, last: &Last, cx: &Context<Self>) -> AnyElement {
+        let session = last.session.as_ref();
+        let show = session.map(|session| Self::link("last", key, session, "Show", cx));
+        let line = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(cx.space(0.4))
+            .text_size(cx.small())
+            .child(div().max_w_full().child(last.text.clone()))
+            .children(show);
+        line.into_any_element()
+    }
+
+    /// Whoever has just updated this computer may wonder where the ones of another device are.
+    fn without(&self, cx: &App) -> Vec<AnyElement> {
+        let hosts = self.hosts.read(cx).iter();
+        let hosts = hosts.filter(|host| host.lacks_automations && host.is_there(Instant::now()));
+        let lines = hosts.map(|host| {
+            let text = format!(
+                "Sepulkit{} is a version without automations. “Other devices” in the settings leads to \
+                 the latest one.",
+                host.on()
+            );
+            let line = quiet(text, cx).pt(cx.space(0.6));
+            line.into_any_element()
+        });
+        lines.collect()
+    }
+
+    /// What happens after a restart of this computer, if it has some.
+    fn restart(&self, cx: &App) -> Option<AnyElement> {
+        if !self.order.iter().any(|key| key.host.is_here()) {
+            return None;
+        }
+        let line = StartWithWindows::line(
+            &self.autostart,
+            "After a restart of this computer, automations only run once Sepulkit is open.",
+            "After a restart of this computer, automations run as soon as you've signed in.",
+            cx,
+        )?;
+        let around = div()
+            .w_full()
+            .pt(cx.space(0.8))
+            .border_t_1()
+            .border_color(cx.theme().border);
+        Some(around.child(line).into_any_element())
+    }
+}
+
+/// What an automation is doing, as a sign. The list has the same ones for sessions. If its device isn't
+/// there, that's only what was so the last time.
+fn mark(about: &About, is_there: bool, cx: &App) -> AnyElement {
+    let mark = match about.state {
+        State::Quiet => {
+            let icon = match about.is_on {
+                true => Icon::Clock,
+                false => Icon::Pause,
+            };
+            icon.show(cx.space(1.0), cx.quiet()).into_any_element()
+        }
+        state => sign(state, cx.space(0.55), color(state, cx)),
+    };
+    // As high as the buttons next to the name.
+    let mark = div()
+        .flex_none()
+        .h(cx.space(1.6))
+        .flex()
+        .items_center()
+        .child(boxed(mark, cx));
+    match is_there {
+        true => mark.into_any_element(),
+        false => mark.opacity(0.4).into_any_element(),
+    }
+}
+
+impl Render for AutomationsPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let keys = self.order.clone();
+        let mut rows = vec![Self::intro(cx)];
+        rows.extend(keys.iter().filter_map(|key| self.row(key, cx)));
+        rows.extend(self.restart(cx));
+        rows.extend(self.without(cx));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .text_size(cx.theme().font_size)
+            .children(rows)
+    }
+}

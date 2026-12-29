@@ -6,21 +6,22 @@
 use std::{fs, io, path::Path, time::Duration};
 
 use ahp_types::{
-    actions::StateAction,
+    actions::{AutomationRemovedAction, AutomationUpdateRequestedAction, StateAction},
     commands::{
         ContentEncoding, ResourceListResult, ResourceReadParams, ResourceReadResult,
-        ResourceResolveResult, ResourceType,
+        ResourceResolveResult, ResourceType, RunAutomationParams,
     },
     common::Uri,
     errors::{
         ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
         json_rpc_error_codes::{INTERNAL_ERROR, METHOD_NOT_FOUND},
     },
-    state::{Message, ModelSelection, PendingMessageKind},
+    state::{AutomationDefinitionPatch, Message, ModelSelection, PendingMessageKind},
 };
 use jiff::Timestamp;
 use sepulkit_editor::{Part, Prompt};
 use sepulkit_link::{
+    automations::{AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation},
     choices::{CHOOSE, Choose, What},
     client::Failure,
     devices::{
@@ -166,6 +167,52 @@ impl Link {
         let channel = channel.to_owned();
         let params = UseModel { channel, model };
         let done = self.request::<Value>(extension::USE_MODEL, params).await;
+        done.map(drop)
+    }
+}
+
+/// Automations.
+impl Link {
+    /// Starts one now, whatever its times say.
+    pub async fn run_automation(&self, automation: &str) -> Done {
+        let params = RunAutomationParams {
+            channel: AUTOMATIONS.into(),
+            automation: automation.to_owned(),
+            request_id: Uuid::now_v7().to_string(),
+            meta: None,
+        };
+        self.request::<Value>("runAutomation", params)
+            .await
+            .map(drop)
+    }
+
+    /// If it gets another command that looks first, that one looks right away, and nothing has changed if
+    /// it doesn't work.
+    pub async fn change_automation(
+        &self,
+        automation: &str,
+        changes: AutomationDefinitionPatch,
+    ) -> Done {
+        let resource = automation.to_owned();
+        let update = AutomationUpdateRequestedAction { resource, changes };
+        let update = StateAction::AutomationUpdateRequested(Box::new(update));
+        self.with_automations(update).await
+    }
+
+    pub async fn remove_automation(&self, automation: &str) -> Done {
+        let resource = automation.to_owned();
+        let removed = StateAction::AutomationRemoved(AutomationRemovedAction { resource });
+        self.with_automations(removed).await
+    }
+
+    async fn with_automations(&self, action: StateAction) -> Done {
+        let params = ChangeAutomation {
+            channel: AUTOMATIONS.into(),
+            action,
+            // The user wants it, and not an agent.
+            session: None,
+        };
+        let done = self.request::<Value>(CHANGE_AUTOMATION, params).await;
         done.map(drop)
     }
 }

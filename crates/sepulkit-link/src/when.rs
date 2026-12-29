@@ -58,7 +58,8 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
-const EXAMPLES: &str = "These work, for example: `every 10 minutes`, `every hour from 8:00 to 18:00 on \
+/// The end of an error about words that nobody understands.
+pub const EXAMPLES: &str = "These work, for example: `every 10 minutes`, `every hour from 8:00 to 18:00 on \
                         weekdays`, `every weekday at 9:00`, `every Monday and Thursday at 7:30`, `every \
                         month on the 1st at 9:00`, `in 20 minutes`, `tomorrow at 18:00`, `2027-01-31 at \
                         18:00`, or a cron expression such as `0 9 * * 1-5`.";
@@ -379,11 +380,35 @@ pub struct When {
     pub once: bool,
 }
 
+/// What stands behind the times if only the first run counts.
+pub const ONCE: &str = "until it has run once";
+
 impl When {
-    /// Understands words and cron expressions. `now` also says in which time zone they are. The error
-    /// is for the user.
+    /// Understands words and cron expressions, and everything that Sepulkit itself says about when
+    /// something is due. `now` also says in which time zone they are, unless they do that themselves.
+    /// The error is for the user.
     pub fn read(text: &str, now: &Zoned) -> Result<Self, String> {
-        let text = text.trim();
+        let text = text.trim().trim_end_matches('.');
+        let start = text.len().checked_sub(ONCE.len());
+        let start = start.filter(|start| {
+            let end = text.get(*start..);
+            end.is_some_and(|end| end.eq_ignore_ascii_case(ONCE))
+        });
+        let times = text[..start.unwrap_or(text.len())].trim_end_matches([' ', ',']);
+        // `every day at 9:00 (Asia/Tokyo)`
+        let place = times.strip_suffix(')').and_then(|it| it.rsplit_once('('));
+        let mut when = match place {
+            Some((times, place)) => {
+                let now = now.with_time_zone(zone(place.trim())?);
+                Self::read_times(times.trim(), &now)?
+            }
+            None => Self::read_times(times, now)?,
+        };
+        when.once |= start.is_some();
+        Ok(when)
+    }
+
+    fn read_times(text: &str, now: &Zoned) -> Result<Self, String> {
         let is_cron = text.starts_with(|it: char| it == '*' || it.is_ascii_digit())
             && text.split_whitespace().count() == 5
             // Such as `31 January 2027 at 9:00`.
@@ -395,8 +420,7 @@ impl When {
             }
             return Ok(Self::again(vec![text.to_owned()], now));
         }
-        let lower = text.trim_end_matches('.').to_lowercase();
-        let lower = lower.replace(',', " and ");
+        let lower = text.to_lowercase().replace(',', " and ");
         let mut words: Vec<&str> = lower.split_whitespace().collect();
         // It's as good as the other way round: `at 9:00 every day`.
         if let Some(every) = words.iter().position(|word| *word == "every") {
@@ -497,6 +521,8 @@ fn at_time(date: Date, time: &[&str], now: &Zoned) -> Option<Timestamp> {
 }
 
 /// `today`, `2027-01-31`, or `31 January` with or without a year.
+///
+/// `Monday` isn't enough. Whoever says that may mean every Monday, and nobody would notice.
 fn read_date(words: &[&str], now: &Zoned) -> Option<Date> {
     let today = now.date();
     match words {
@@ -826,6 +852,17 @@ pub fn moment(at: Timestamp, now: &Zoned) -> String {
         _ => at.strftime("%-d %B %Y").to_string(),
     };
     format!("{day} at {}", at.strftime("%-H:%M"))
+}
+
+/// The same for a single time that the user may change, so that [`When::read`] understands it:
+/// `31 January at 9:00`.
+pub fn date(at: Timestamp, now: &Zoned) -> String {
+    let at = at.to_zoned(now.time_zone().clone());
+    let format = match at.year() == now.year() {
+        true => "%-d %B at %-H:%M",
+        false => "%-d %B %Y at %-H:%M",
+    };
+    at.strftime(format).to_string()
 }
 
 #[cfg(test)]
@@ -1187,10 +1224,55 @@ mod tests {
         );
     }
 
+    /// Nobody needs to know which part of what Sepulkit says is only an explanation.
+    #[test]
+    fn what_stands_behind_the_times_counts_too() {
+        for (text, zone, once, expected) in [
+            (
+                "every 2 minutes, until it has run once",
+                BERLIN,
+                true,
+                "2026-12-29T17:54:00Z",
+            ),
+            (
+                "Every day at 9:00 (Asia/Tokyo).",
+                "Asia/Tokyo",
+                false,
+                "2026-12-30T00:00:00Z",
+            ),
+            (
+                "0 9 * * * ( Asia/Tokyo ) Until it has run once",
+                "Asia/Tokyo",
+                true,
+                "2026-12-30T00:00:00Z",
+            ),
+            (
+                "tomorrow at 9:00 (America/New_York)",
+                "UTC",
+                true,
+                "2026-12-30T14:00:00Z",
+            ),
+        ] {
+            let when = When::read(text, &now()).unwrap();
+            assert_eq!((when.zone.as_str(), when.once), (zone, once), "{text}");
+            assert_eq!(when.next(now().timestamp()), Some(at(expected)), "{text}");
+        }
+        for time in ["2026-12-31T08:00:00Z", "2027-10-05T08:00:00Z"] {
+            let when = When::read(&date(at(time), &now()), &now()).unwrap();
+            assert_eq!(when.next(now().timestamp()), Some(at(time)));
+        }
+    }
+
     #[test]
     fn whoever_writes_something_else_hears_what_works() {
         for (text, problem) in [
             ("", "for example"),
+            ("until it has run once", "for example"),
+            (
+                "every day at 9:00 (Middle/Earth)",
+                "time zone \"Middle/Earth\"",
+            ),
+            ("every day (at) 9:00", "every weekday at 9:00"),
             ("sometimes", "every weekday at 9:00"),
             ("every day", "every weekday at 9:00"),
             ("every day at noonish", "every weekday at 9:00"),

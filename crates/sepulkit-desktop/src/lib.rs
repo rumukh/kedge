@@ -9,6 +9,7 @@
 //!
 //! The Android app uses the rest of this without the feature `view`.
 
+pub mod automations;
 #[cfg(feature = "view")]
 pub mod change;
 pub mod devices;

@@ -32,6 +32,7 @@ use super::{
     look::Look as _,
 };
 use crate::{
+    automations,
     folder::Folder,
     host::{Host, News, PATIENCE},
     key::{HostId, SessionKey},
@@ -80,6 +81,8 @@ pub struct List {
     rows: Vec<Row>,
     unsent: Vec<Unsent>,
     counts: Counts,
+    /// How many automations there are, and how many of them have stopped by themselves.
+    automations: (usize, usize),
     /// The rows don't show everything yet that has happened.
     is_old: bool,
     /// What the window shows.
@@ -108,9 +111,13 @@ impl List {
     pub fn new(hosts: Entity<Hosts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a session"));
         let subscriptions = [
-            cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
+            cx.subscribe(&hosts, |this, hosts, changed: &Changed, cx| {
                 if let News::List | News::Device | News::Connection = changed.news {
                     this.is_old = true;
+                    cx.notify();
+                }
+                if let News::Automations | News::Device = changed.news {
+                    this.automations = automations::count(hosts.read(cx).iter());
                     cx.notify();
                 }
                 if let News::Connection = changed.news {
@@ -143,6 +150,7 @@ impl List {
         });
         Self::look_again_later(cx);
         Self {
+            automations: automations::count(hosts.read(cx).iter()),
             hosts,
             wish: Wish::default(),
             rows: Vec::new(),
@@ -757,6 +765,39 @@ impl List {
         lines.collect()
     }
 
+    /// The way to the prompts that start by themselves, as soon as there are some.
+    fn automations(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let (count, stopped) = self.automations;
+        let text = match count {
+            0 => return None,
+            1 => "1 automation".to_owned(),
+            count => format!("{count} automations"),
+        };
+        let stopped = match stopped {
+            0 => None,
+            1 => Some("1 has stopped".to_owned()),
+            stopped => Some(format!("{stopped} have stopped")),
+        };
+        let theme = cx.theme();
+        let line = div()
+            .id("automations")
+            .test_support()
+            .flex_none()
+            .px(cx.space(1.1))
+            .py(cx.space(0.5))
+            .flex()
+            .items_center()
+            .gap(cx.space(0.4))
+            .text_size(cx.smaller())
+            .text_color(cx.quiet())
+            .hover(|line| line.text_color(theme.sidebar_foreground))
+            .on_click(commands::run(commands::ShowAutomations))
+            .child(Icon::Clock.show(cx.space(0.95), cx.quiet()))
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .children(stopped.map(|text| div().flex_none().text_color(theme.danger).child(text)));
+        Some(line)
+    }
+
     fn empty(&self, cx: &App) -> Option<Div> {
         if !self.rows.is_empty() || !self.unsent.is_empty() {
             return None;
@@ -824,7 +865,8 @@ pub fn color(state: State, cx: &App) -> Hsla {
     }
 }
 
-fn boxed(mark: impl IntoElement, cx: &App) -> Div {
+/// So that all signs in a column are in the middle of it.
+pub fn boxed(mark: impl IntoElement, cx: &App) -> Div {
     div()
         .size(cx.space(1.15))
         .flex_none()
@@ -835,7 +877,7 @@ fn boxed(mark: impl IntoElement, cx: &App) -> Div {
 }
 
 /// A small sign for a state. Each has a shape of its own, not only a colour.
-fn sign(state: State, size: Pixels, color: Hsla) -> AnyElement {
+pub fn sign(state: State, size: Pixels, color: Hsla) -> AnyElement {
     let dot = div().flex_none().size(size).rounded_full();
     match state {
         State::Asks => dot.size(size * 1.3).bg(color).into_any_element(),
@@ -934,6 +976,7 @@ impl Render for List {
                     ),
             )
             .children(self.missing(cx))
+            .children(self.automations(cx))
             .children(self.menu(window))
     }
 }

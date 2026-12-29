@@ -6,8 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahp_types::errors::ahp_error_codes::NOT_FOUND;
 use gpui_kit::{App, AppContext as _, Context, EventEmitter, Task};
 use sepulkit_link::{
+    automations::AUTOMATIONS,
     client::{Options, Patience, Target},
     remote::{
         address::Address,
@@ -147,9 +149,28 @@ impl Hosts {
                 Self::tell(id, news, cx);
                 if is_welcome {
                     self.tell_seen(id, cx);
+                    self.follow_automations(id, cx);
                 }
             }
         }
+    }
+
+    /// The list says how many there are, so the window always follows them. After each start, a host can
+    /// be another version, and that one may be the first that has them, or the last that hasn't.
+    fn follow_automations(&self, id: &HostId, cx: &mut Context<Self>) {
+        let (link, id) = (self.get(id).link.clone(), id.clone());
+        let follow = cx.background_spawn(async move { link.subscribe(AUTOMATIONS, None).await });
+        cx.spawn(async move |this, cx| {
+            let Err(problem) = follow.await else { return };
+            tracing::info!("a host doesn't show its automations: {problem}");
+            if problem.code() == Some(NOT_FOUND) {
+                let _ = this.update(cx, |this, cx| {
+                    let news = this.get_mut(&id).lack_automations();
+                    Self::tell(&id, news, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// The user has seen this session. The list doesn't wait for its host. Otherwise, what's on the

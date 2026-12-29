@@ -7,6 +7,7 @@ use gpui_kit::{Context, SystemNotification, Window};
 
 use super::Frame;
 use crate::{
+    automations,
     key::SessionKey,
     message,
     sessions::{Moment, State},
@@ -99,8 +100,10 @@ impl Frame {
                 "The agent couldn't go on.".to_owned()
             }
             (Moment::Done, State::New) => {
+                // Only those that somebody has looked at are here.
                 let chat = host.chat(&key.chat());
                 let words = chat.and_then(message::last_words);
+                let words = words.or_else(|| automations::last_words(host, &key.session));
                 words.unwrap_or_else(|| "The agent is done.".into())
             }
             // It isn't like that any more, or somebody has seen it.

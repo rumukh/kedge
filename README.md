@@ -75,6 +75,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 - **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
 - **Trust:** Sepulkit asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments", "Draw CSV as a chart" or "I'd like a dark green theme". It's there a moment later, without a restart. **Ctrl+Shift+E** shows all of them, with their versions and a way back.
+- **Automations** are prompts that start by themselves. Tell an agent what should happen, and when, such as "Look at the new issues every weekday at 9". If it repeats, you're asked once. **Ctrl+Shift+R** shows all of them, on all your devices: when each comes next, what its last run has found, and what it has cost. There you can also run, pause, change and remove them.
 - **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.
 
 ## The command line

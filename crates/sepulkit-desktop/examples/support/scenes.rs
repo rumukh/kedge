@@ -8,13 +8,14 @@ use gpui_kit::{
 };
 use image::RgbaImage;
 use sepulkit_desktop::{
+    automations::Key,
     change::Versioned,
     folder::Folder,
     host::Host,
     key::{HostId, SessionKey},
     link::{Connection, Link, Update},
     settings::{Appearance, Settings},
-    view::{self, frame::Frame, hosts::Hosts, look::Fonts, next::Here},
+    view::{self, automations::Change, frame::Frame, hosts::Hosts, look::Fonts, next::Here},
 };
 use sepulkit_link::{
     devices::Rights,
@@ -445,6 +446,94 @@ const SCENES: &[Scene] = &[
         then: open,
         typed: "",
         keys: &["ctrl-shift-d"],
+    },
+    Scene {
+        name: "automations",
+        updates: || with(finished(), world::automations()),
+        there: || with(server("full", 1 | 32), world::automations_there()),
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
+        name: "automations-narrow",
+        updates: || with(finished(), world::automations()),
+        there: || with(server("full", 1 | 32), world::automations_there()),
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
+        name: "automations-only-watched",
+        updates: || {
+            with(
+                host(),
+                [
+                    world::session("Drafts survive a crash", world::details(true, 82_400)),
+                    world::chat(&world::conversation()),
+                ],
+            )
+        },
+        there: || with(server("viewOnly", 1 | 32), world::automations_there()),
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
+        name: "automations-without-server",
+        updates: || with(finished(), world::automations()),
+        there: || with(server("full", 1 | 32), [world::no_automations()]),
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
+        name: "automations-none",
+        updates: finished,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
+        name: "automations-change",
+        updates: || with(finished(), world::automations()),
+        there: nothing,
+        then: |frame, window, cx| {
+            open(frame, window, cx);
+            let key = Key::new(&HostId::here(), "ahp-automation:/new-issues");
+            Change::open(frame.hosts(), &key, window, cx);
+        },
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "automations-change-look",
+        updates: || with(finished(), world::automations()),
+        there: nothing,
+        then: |frame, window, cx| {
+            open(frame, window, cx);
+            let key = Key::new(&HostId::here(), "ahp-automation:/the-release-build");
+            Change::open(frame.hosts(), &key, window, cx);
+        },
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "automation-in-conversation",
+        updates: || {
+            with(
+                with(finished(), world::automations()),
+                [
+                    world::session("New issues", world::details(true, 21_000)),
+                    world::chat(&world::automatic()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
     },
     Scene {
         name: "version",

@@ -12,6 +12,7 @@ use crate::{
 
 pub mod app;
 pub mod artist;
+pub mod automations;
 pub mod autostart;
 pub mod choices;
 pub mod commands;

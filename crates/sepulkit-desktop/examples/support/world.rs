@@ -5,8 +5,12 @@
 use std::time::Duration;
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use jiff::Timestamp;
+use jiff::{Timestamp, Zoned};
 use sepulkit_desktop::link::{Connection, Update};
+use sepulkit_link::{
+    automations::{self, DefinitionExtra, Details},
+    when::When,
+};
 use sepulkit_transcript::document::Document;
 use serde_json::{Value, json};
 
@@ -284,6 +288,143 @@ pub fn guests() -> Update {
     })))
 }
 
+/// An automation as its host shows it. `how` changes what's usual, and `state` is what has come of it
+/// so far.
+fn automation(name: &str, prompt: &str, how: Details, runs: Vec<Value>, state: Value) -> Value {
+    let now = Zoned::now();
+    let mut definition = automations::define(name, prompt);
+    how.apply(&mut definition, &now)
+        .expect("everybody understands that");
+    let mut extra = DefinitionExtra::of(&definition);
+    extra.session.clone_from(&how.session);
+    extra.put_into(&mut definition);
+    definition.session.working_directories = how.folder.map(|folder| vec![folder]);
+    definition.enabled = state["problem"].is_null();
+    let when = how.when.and_then(|when| When::read(&when, &now).ok());
+    let next = when.and_then(|when| when.next(now.timestamp()));
+    let next = next.filter(|_| definition.enabled);
+    json!({
+        "resource": format!("ahp-automation:/{}", name.replace(' ', "-").to_lowercase()),
+        "definition": definition,
+        "nextRunAt": next.map(|next| next.to_string()),
+        "runs": runs,
+        "operations": [],
+        "createdAt": ago(60 * 24 * 40),
+        "modifiedAt": ago(60 * 24 * 40),
+        "_meta": { "sepulkit": state },
+    })
+}
+
+/// `status` is AHP's, such as `completed`.
+fn run(status: &str, session: &str, minutes: u64, said: &str) -> Value {
+    json!({
+        "resource": format!("ahp-automation-run:/{session}"),
+        "automation": "ahp-automation:/a",
+        "origin": { "kind": "trigger", "triggerId": "time-1", "scheduledFor": ago(minutes) },
+        "lifecycle": {
+            "status": status,
+            "createdAt": ago(minutes),
+            "startedAt": ago(minutes),
+            "completedAt": ago(minutes.saturating_sub(4)),
+            "error": { "errorType": "other", "message": said },
+        },
+        "primarySession": format!("ahp-session:/{session}"),
+        "sessionCount": 1,
+        "_meta": { "sepulkit": { "turn": "", "said": said } },
+    })
+}
+
+fn all_automations(entries: Vec<Value>) -> Update {
+    Update::Automations(from(json!({ "entries": entries })))
+}
+
+/// Prompts that start by themselves, and the sessions of their runs.
+pub fn automations() -> Vec<Update> {
+    let credits =
+        |credits: u64| json!({ "nanos": credits * 1_000_000_000, "unit": "copilot_ai_credit" });
+    let how = |when: &str, project: &str| Details {
+        when: Some(when.into()),
+        folder: Some(format!("file:///C:/work/{project}")),
+        ..Details::default()
+    };
+    let mut issues = automation(
+        "New issues",
+        "Look at the issues that are new since the last run. Say which ones are urgent, and why. If \
+         one is easy to fix, do that on a branch of its own.",
+        how("every weekday at 9:00", "website"),
+        vec![run(
+            "completed",
+            "60",
+            200,
+            "Three new issues, and one of them is urgent.",
+        )],
+        json!({ "costOfDay": credits(6), "costOfMonth": credits(94) }),
+    );
+    issues["definition"]["session"]["model"] =
+        json!({ "id": "claude-haiku-5.5", "config": { "thinkingLevel": "low" } });
+    let build = automation(
+        "The release build",
+        "Look whether the build is through. If it is, finish the release notes.",
+        Details {
+            once: true,
+            look: Some("gh run view 8142 --json conclusion -q .conclusion".into()),
+            session: Some("ahp-session:/3".into()),
+            folder: None,
+            ..how("every 2 minutes", "")
+        },
+        Vec::new(),
+        json!({ "lookedAt": ago(1) }),
+    );
+    let dependencies = automation(
+        "Update the dependencies",
+        "Update all dependencies, run the tests, and commit what works.",
+        how("every Monday at 7:00", "recipes"),
+        vec![run("running", "61", 95, "")],
+        json!({ "costOfMonth": credits(31) }),
+    );
+    let session = |summary| Update::SessionAdded(from(summary));
+    vec![
+        session(summary("60", "New issues", IDLE, 196, "website")),
+        session(summary(
+            "61",
+            "Update the dependencies",
+            ASKS,
+            91,
+            "recipes",
+        )),
+        all_automations(vec![issues, build, dependencies]),
+    ]
+}
+
+/// The same on another device.
+pub fn automations_there() -> Vec<Update> {
+    let backups = automation(
+        "Look at the backups",
+        "Look whether last night's backup is there and can be read.",
+        Details {
+            when: Some("every day at 3:00".into()),
+            folder: Some("file:///srv/monitoring".into()),
+            ..Details::default()
+        },
+        vec![run(
+            "failed",
+            "62",
+            60 * 13,
+            "There's no folder /srv/backup.",
+        )],
+        json!({
+            "problem": "It has failed 3 times in a row. The last time: There's no folder /srv/backup.",
+            "costOfMonth": { "nanos": 4_200_000_000_u64, "unit": "copilot_ai_credit" },
+        }),
+    );
+    vec![all_automations(vec![backups])]
+}
+
+/// A device with an older version.
+pub fn no_automations() -> Update {
+    Update::Gone(automations::AUTOMATIONS.into())
+}
+
 /// The sessions on another device, which has other paths. The user is looking at the first one.
 pub fn sessions_there(status: u32) -> Update {
     let day = 24 * 60;
@@ -480,6 +621,37 @@ pub fn conversation() -> Chat {
     );
     chat.usage(400_000_000);
     chat.end(7_000);
+    chat
+}
+
+/// A run of an automation.
+pub fn automatic() -> Chat {
+    let start = Timestamp::now() - Duration::from_secs(200 * 60);
+    let mut chat = Chat::starting(start);
+    chat.start(json!({
+        "text": "Look at the issues that are new since the last run. Say which ones are urgent, and \
+                 why. If one is easy to fix, do that on a branch of its own.",
+        "origin": { "kind": "automation" },
+        "attachments": [{
+            "type": "simple", "label": "What the command has printed",
+            "modelRepresentation": "+ #212 The menu is empty\n+ #213 Two typos",
+        }],
+        "_meta": { "sepulkit": { "sender": "New issues" } },
+    }));
+    chat.command(
+        "gh issue view 212 --comments",
+        "The menu is empty\nSince the last release, the menu has no entries on phones.",
+        0,
+        640,
+    );
+    chat.say(
+        "Three new issues, and one of them is urgent.\n\n1. **#212 The menu is empty** on phones \
+         since the last release. That's urgent, because nobody gets anywhere from the start page.\n\
+         2. **#213 Two typos** are repaired on the branch `typos`.\n3. **#214** is a question. It \
+         can wait.",
+    );
+    chat.usage(1_300_000_000);
+    chat.end(74_000);
     chat
 }
 
