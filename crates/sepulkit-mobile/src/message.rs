@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use sepulkit_desktop::{
     key::{HostId, SessionKey},
+    notice,
     work::When,
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,8 @@ pub enum Order {
     Forget { host: HostId },
     /// What the user calls it.
     Rename { host: HostId, name: String },
+    /// What the user has chosen of a [`Need`] of this device.
+    Settle { host: HostId, way: notice::Way },
     /// What the list of sessions should show.
     List {
         /// All of these words have to be in there. Without any, it's the usual list.
@@ -272,6 +275,38 @@ pub struct Host {
     /// Its version of Sepulkit.
     pub version: Option<String>,
     pub alerts: Alerts,
+    pub need: Option<Need>,
+}
+
+/// What a device needs before agents can work there, or what it's busy with. If it isn't there at all,
+/// [`Connection`] says that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Need {
+    pub title: String,
+    pub text: String,
+    /// It doesn't get better by itself.
+    pub is_urgent: bool,
+    /// The user has to enter this somewhere. If it's a page for the browser, the phone can open it.
+    pub code: Option<String>,
+    pub page: Option<Page>,
+    pub ways: Vec<WayOut>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    pub address: String,
+    /// Whose it is.
+    pub name: String,
+}
+
+/// Something that the user can do about it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WayOut {
+    pub label: String,
+    pub way: notice::Way,
 }
 
 /// Whether this phone hears when somebody is needed there.

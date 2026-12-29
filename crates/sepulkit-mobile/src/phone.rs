@@ -27,6 +27,7 @@ use sepulkit_desktop::{
     memory::Notebook,
     message as prompts,
     note::Note,
+    notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
     store::{self, Start as NewStart, State, Store},
     work::When,
@@ -380,6 +381,13 @@ impl Core {
                 let device = host.device().ok_or("There's no such device.")?;
                 known.rename(&device, &name).map(drop)
             }),
+            Order::Settle { host, way } => {
+                let Some(host) = self.host(&host) else { return };
+                match host.refusal(Instant::now()) {
+                    Some(text) => self.tell(Show::Problem { text }),
+                    None => self.try_to(way.go(host.link.clone())),
+                }
+            }
             Order::List { search, most } => {
                 self.wanted = Wanted { search, most };
                 self.list_news.note();
@@ -742,6 +750,10 @@ impl Core {
                     self.hosts_news.note();
                     self.note_talks(id);
                     self.settle(id);
+                    if self.host(id).is_some_and(|host| host.waiting.is_some()) {
+                        // Another version is ready. It's only worth a word if that takes a while.
+                        self.look_again();
+                    }
                 }
                 News::Models => {
                     self.tell_models(id);
@@ -1178,7 +1190,35 @@ fn show_host(host: &Host, alerts: Alerts, now: Instant) -> message::Host {
         seen: seen.map(|seen| seen.as_millisecond()),
         version: about.map(|about| about.identity.version.clone()),
         alerts,
+        need: need(host, now),
     }
+}
+
+/// `None` if it's about the connection, because that's said in another way.
+fn need(host: &Host, now: Instant) -> Option<message::Need> {
+    let hurdle = Hurdle::of(host, now)?;
+    let (code, page) = match &hurdle {
+        Hurdle::Connecting { .. } | Hurdle::NoHost(_) | Hurdle::NotPaired => return None,
+        Hurdle::EnterCode { address, code } => (Some(code.clone()), notice::page(address)),
+        _ => (None, None),
+    };
+    let (title, text) = hurdle.text(host);
+    let ways = hurdle.ways(host).into_iter();
+    let ways = ways.map(|way| message::WayOut {
+        label: way.label().into(),
+        way,
+    });
+    Some(message::Need {
+        title,
+        text,
+        is_urgent: hurdle.is_urgent(),
+        code,
+        page: page.map(|page| message::Page {
+            address: page.address,
+            name: page.name,
+        }),
+        ways: ways.collect(),
+    })
 }
 
 /// Everything about a conversation, except for its rows.

@@ -659,6 +659,7 @@ It shows what the agents do on the user's computers, and lets them answer, write
 - **Before a computer does something,** the phone makes sure who's there, unless somebody has unlocked it in the last five minutes. The user can change that. Reading, denying and stopping always work.
 - **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that.
 - **Without a connection,** what's on the screen stays there, and says since when it's old. What the user writes waits. An answer to a question doesn't: it would only count later, when nobody expects it any more, so the user learns at once that it doesn't.
+- **What a computer needs** is said in the list and in its conversations: a sign-in, or a decision about commands that keep it from changing to another version. The user can do that from here, because maybe nobody is there. The words and the rules for it are the same as in the window.
 - **Images** are loaded when somebody is about to see them, and Android may delete them again at any time. The user's own pictures are made ready for a model on the phone, and the place where a photo was taken stays there. Like the text, they wait for a connection.
 - **A release of the rest never waits for the app.** The app follows a few minutes later, signed with a key that only the jobs of a tag can use. It looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
 

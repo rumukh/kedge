@@ -33,6 +33,7 @@ tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 ahp.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tempfile.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

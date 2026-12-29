@@ -8,14 +8,15 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use sepulkit_desktop::{
     key::{HostId, SessionKey},
+    notice,
     work::When,
 };
-use sepulkit_link::remote::invitation::Invitation;
+use sepulkit_link::{remote::invitation::Invitation, versions::Decision};
 use sepulkit_mobile::{
     message::{
         Alerts, Attached, Change, Choice, Connection, Context, Folder, Folders, Host, List, Model,
-        Note, Notice, NoticeKind, Order, Pairing, Picture, Place, Ready, Section, Seen, Session,
-        Show, State, Talk, Waiting, Way,
+        Need, Note, Notice, NoticeKind, Order, Page, Pairing, Picture, Place, Ready, Section, Seen,
+        Session, Show, State, Talk, Waiting, Way, WayOut,
     },
     pictures::Image,
     rows::{
@@ -25,6 +26,7 @@ use sepulkit_mobile::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const FILE: &str = "../../android/app/src/test/resources/messages.json";
 
@@ -84,6 +86,10 @@ fn orders() -> Vec<Order> {
         Order::Rename {
             host: host(),
             name: "Server".into(),
+        },
+        Order::Settle {
+            host: host(),
+            way: notice::Way::SignIn { plain_text: None },
         },
         Order::List {
             search: "two words".into(),
@@ -277,7 +283,51 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Attach { .. } => 29,
         Order::Detach { .. } => 30,
         Order::PairWith { .. } => 31,
+        Order::Settle { .. } => 32,
     }
+}
+
+fn needs() -> [Need; 3] {
+    let sign_in = |plain_text| notice::Way::SignIn { plain_text };
+    let decide = |decision| notice::Way::Decide {
+        id: Uuid::nil(),
+        decision,
+    };
+    let all = [
+        sign_in(None),
+        sign_in(Some(false)),
+        sign_in(Some(true)),
+        notice::Way::SignOut,
+        decide(Decision::CallOff),
+        decide(Decision::Interrupt),
+        decide(Decision::Wait),
+    ];
+    let need = |title: &str, ways: &[notice::Way]| Need {
+        title: title.into(),
+        text: "It says why.".into(),
+        is_urgent: !ways.is_empty(),
+        code: None,
+        page: None,
+        ways: ways
+            .iter()
+            .map(|way| WayOut {
+                label: way.label().into(),
+                way: *way,
+            })
+            .collect(),
+    };
+    [
+        need("Server is almost ready", &[]),
+        need("Everything that somebody can do", &all),
+        Need {
+            code: some("ABCD-1234"),
+            page: Some(Page {
+                address: "https://example.com/device".into(),
+                name: "example.com".into(),
+            }),
+            ..need("Enter this code", &[notice::Way::SignOut])
+        },
+    ]
 }
 
 fn shows() -> Vec<Show> {
@@ -290,6 +340,7 @@ fn shows() -> Vec<Show> {
         (Connection::Away, Alerts::Off),
         (Connection::LockedOut, Alerts::LockedOut),
     ];
+    let mut needs = needs().into_iter();
     let hosts = connections.map(|(connection, alerts)| Host {
         id: host(),
         name: "Server".into(),
@@ -300,6 +351,7 @@ fn shows() -> Vec<Show> {
         seen: Some(1_798_500_000_000),
         version: some("0.3.0"),
         alerts,
+        need: needs.next(),
     });
     let states = [
         (Section::Unsent, State::Draft),
@@ -850,7 +902,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 31));
+    assert!(has_all(orders.iter().map(kind_of_order), 32));
     assert!(has_all(shows.iter().map(kind_of_show), 18));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     come_back(&orders);

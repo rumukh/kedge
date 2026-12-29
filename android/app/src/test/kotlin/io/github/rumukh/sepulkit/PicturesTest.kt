@@ -109,6 +109,40 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             return phone.apply { take(Show.Hosts(hosts)) }
         }
 
+        /** The computers of [phone] need this. */
+        private fun withNeed(phone: Phone, need: Need): Phone {
+            val hosts = phone.hosts!!.map { it.copy(need = need.takeIf { _ -> it.canChange }) }
+            return phone.apply { take(Show.Hosts(hosts)) }
+        }
+
+        private val code =
+            Need(
+                "Enter this code to sign in on server",
+                "Do it at https://github.com/login/device, on this device or any other one.",
+                isUrgent = true,
+                "ABCD-1234",
+                Need.Page("https://github.com/login/device", "GitHub"),
+                listOf(Need.WayOut("Cancel", HostWay.SignOut)),
+            )
+
+        private fun change(): Need {
+            val way = { label: String, decision: HostWay.Decision ->
+                Need.WayOut(label, HostWay.Decide("1", decision))
+            }
+            return Need(
+                "Sepulkit on server wants to change to another version of itself",
+                "Still running: cargo test. Agents start nothing new before that, and go on after it.",
+                isUrgent = true,
+                code = null,
+                page = null,
+                listOf(
+                    way("Not now", HostWay.Decision.CallOff),
+                    way("Stop them and change", HostWay.Decision.Interrupt),
+                    way("Keep waiting", HostWay.Decision.Wait),
+                ),
+            )
+        }
+
         /** The phone was locked twice today, and has stopped the app each time. */
         private fun stoppedTwice(context: Context): Pulse {
             val pulse = Pulse(context.getSharedPreferences("pulse", Context.MODE_PRIVATE))
@@ -185,6 +219,13 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                             SessionsScreen(phone, {}, {}, {}, {}, {}) {
                                 News(hosts, wishes, stoppedTwice(LocalContext.current), {}, {})
                             }
+                        },
+                    "sign-in" to
+                        Screen({ withNeed(phone(), code) }) { SessionsScreen(it, {}, {}, {}, {}, {}) },
+                    "change" to
+                        Screen({ withNeed(phone(scene("work")), change()) }) {
+                            val session = (scene("work").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {})
                         },
                     "hear" to
                         Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, false, {}, {}) },

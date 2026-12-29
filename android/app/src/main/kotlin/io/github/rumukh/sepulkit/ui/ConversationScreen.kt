@@ -87,6 +87,7 @@ fun ConversationScreen(
         val host = phone.hosts?.find { it.id == session.host }
         val isMissing = host?.connection == Connection.Away || host?.connection == Connection.LockedOut
         Bar(about.title, whereItIs(host, about, conversation.rows.isNotEmpty()), back, isMissing)
+        host?.need?.let { NeedView(host, it, phone, Modifier.padding(top = 4.dp)) }
         val trouble = about.trouble
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {

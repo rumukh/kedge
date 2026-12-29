@@ -94,6 +94,9 @@ fun SessionsScreen(
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom + 96.dp)) {
                 item("search") { SearchField(search, "Find a session") }
                 item("news") { news() }
+                items(hosts.filter { it.need != null }, { "need ${it.id}" }) {
+                    NeedView(it, it.need!!, phone)
+                }
                 val missing = setOf(Connection.Away, Connection.LockedOut)
                 items(hosts.filter { it.connection in missing }, { "host ${it.id}" }) {
                     Missing(it, showDevices)

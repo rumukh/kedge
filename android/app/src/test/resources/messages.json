@@ -43,6 +43,14 @@
       "name": "Server"
     },
     {
+      "do": "settle",
+      "host": "3k9q-example",
+      "way": {
+        "is": "signIn",
+        "plainText": null
+      }
+    },
+    {
       "do": "list",
       "search": "two words",
       "most": 50
@@ -326,7 +334,15 @@
           "problem": null,
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "looking"
+          "alerts": "looking",
+          "need": {
+            "title": "Server is almost ready",
+            "text": "It says why.",
+            "isUrgent": false,
+            "code": null,
+            "page": null,
+            "ways": []
+          }
         },
         {
           "id": "3k9q-example",
@@ -337,7 +353,67 @@
           "problem": null,
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "on"
+          "alerts": "on",
+          "need": {
+            "title": "Everything that somebody can do",
+            "text": "It says why.",
+            "isUrgent": true,
+            "code": null,
+            "page": null,
+            "ways": [
+              {
+                "label": "Sign in with GitHub",
+                "way": {
+                  "is": "signIn",
+                  "plainText": null
+                }
+              },
+              {
+                "label": "Don't save it",
+                "way": {
+                  "is": "signIn",
+                  "plainText": false
+                }
+              },
+              {
+                "label": "Save as plain text",
+                "way": {
+                  "is": "signIn",
+                  "plainText": true
+                }
+              },
+              {
+                "label": "Cancel",
+                "way": {
+                  "is": "signOut"
+                }
+              },
+              {
+                "label": "Not now",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "callOff"
+                }
+              },
+              {
+                "label": "Stop them and change",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "interrupt"
+                }
+              },
+              {
+                "label": "Keep waiting",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "wait"
+                }
+              }
+            ]
+          }
         },
         {
           "id": "3k9q-example",
@@ -348,7 +424,25 @@
           "problem": null,
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "tooOld"
+          "alerts": "tooOld",
+          "need": {
+            "title": "Enter this code",
+            "text": "It says why.",
+            "isUrgent": true,
+            "code": "ABCD-1234",
+            "page": {
+              "address": "https://example.com/device",
+              "name": "example.com"
+            },
+            "ways": [
+              {
+                "label": "Cancel",
+                "way": {
+                  "is": "signOut"
+                }
+              }
+            ]
+          }
         },
         {
           "id": "3k9q-example",
@@ -359,7 +453,8 @@
           "problem": "Nobody answers.",
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "away"
+          "alerts": "away",
+          "need": null
         },
         {
           "id": "3k9q-example",
@@ -370,7 +465,8 @@
           "problem": "Nobody answers.",
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "off"
+          "alerts": "off",
+          "need": null
         },
         {
           "id": "3k9q-example",
@@ -381,7 +477,8 @@
           "problem": null,
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "lockedOut"
+          "alerts": "lockedOut",
+          "need": null
         }
       ]
     },

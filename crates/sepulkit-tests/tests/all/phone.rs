@@ -482,6 +482,36 @@ async fn a_phone_pairs_with_what_its_camera_reads() {
     app.until_paired();
 }
 
+/// Agents can't work on a computer where nobody is signed in, and maybe nobody is there to do it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_signs_its_computer_in() {
+    let (server, line) = server().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let need = |app: &mut App, has_code: bool| {
+        app.until("what the computer needs", |screen| {
+            let need = screen.hosts[0].need.clone();
+            need.filter(|need| need.code.is_some() == has_code)
+        })
+    };
+    let missing = need(&mut app, false);
+    assert!(missing.title.contains("aren't signed in on"), "{missing:?}");
+    let [sign_in] = &missing.ways[..] else {
+        panic!("{missing:?}");
+    };
+    let host = app.screen.hosts[0].id.clone();
+    app.order(Order::Settle {
+        host,
+        way: sign_in.way,
+    });
+    let code = need(&mut app, true);
+    assert_eq!(code.code.as_deref(), Some("ABCD-1234"));
+    assert_eq!(code.page.unwrap().address, "https://example.com/device");
+    app.until("that all is well", |screen| {
+        screen.hosts[0].need.is_none().then_some(())
+    });
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
 /// The first thing that somebody does with the app: they pair the phone, see their sessions, read
 /// one, answer, and allow something.
 #[tokio::test(flavor = "multi_thread")]
