@@ -44,6 +44,9 @@ class WakeUp : BroadcastReceiver() {
             app.background.notices.showUpdate(BuildConfig.VERSION_NAME)
         }
         AlarmClock.set(context, app.wishes.hears)
+        // The app has tried this when it started, a moment ago. But after a start of the phone and after
+        // an update, Android only allows it from here on.
+        Listening.set(context, isOn = app.wishes.hears == Hears.AtOnce)
         // Until it's over, Android doesn't stop the app.
         val isOver = goAsync()
         val main = Handler(Looper.getMainLooper())

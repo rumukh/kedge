@@ -79,13 +79,30 @@ impl Phone {
         self.shell(["am", "start", "-W", "-n", &activity]);
     }
 
+    fn allow_notifications(&self) {
+        let notifications = "android.permission.POST_NOTIFICATIONS";
+        self.shell(["pm", "grant", APP, notifications]);
+    }
+
     /// The user has already said yes to what Android asks when the app wants to work in the
     /// background.
     fn allow_everything(&self) {
-        let notifications = "android.permission.POST_NOTIFICATIONS";
-        self.shell(["pm", "grant", APP, notifications]);
+        self.allow_notifications();
         let app = format!("+{APP}");
         self.shell(["cmd", "deviceidle", "whitelist", &app]);
+    }
+
+    fn forbid_everything(&self) {
+        let app = format!("-{APP}");
+        self.shell(["cmd", "deviceidle", "whitelist", &app]);
+    }
+
+    /// Another version of the app takes its place. For Android, it doesn't matter that it's the same.
+    fn update_app(&self) {
+        let path = self.shell(["pm", "path", APP]);
+        let path = path.trim().strip_prefix("package:").unwrap();
+        let answer = self.shell(["pm", "install", "-r", path]);
+        assert!(answer.contains("Success"), "{answer}");
     }
 
     /// The alarm of the app goes off.
@@ -518,6 +535,26 @@ async fn a_phone_in_a_pocket_rings() {
     let question = there.question(last).await;
     there.answer(last, &question, true, None).await.unwrap();
     phone.find("It's done.");
+}
+
+/// Not everybody allows the app to use the battery as it likes. Android has to let it listen again
+/// after an update anyway, and it only does that at the right moment.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn a_phone_listens_again_after_an_update() {
+    let (_server, line, there) = server().await;
+    let phone = Phone::with_new_app();
+    phone.allow_notifications();
+    phone.forbid_everything();
+    phone.pair(&there, &line, "At once").await;
+    phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
+    let is_listening = |notices: &[String]| notices.iter().any(|it| it.starts_with("Connected to"));
+    phone.wait_for_notices(is_listening);
+    // From now on, Android takes it for an app that nobody looks at.
+    sleep(Duration::from_secs(10));
+    phone.update_app();
+    phone.wait_for_notices(|notices| !is_listening(notices));
+    phone.wait_for_notices(is_listening);
 }
 
 #[test]

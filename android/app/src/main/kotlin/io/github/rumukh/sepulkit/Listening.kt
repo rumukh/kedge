@@ -27,7 +27,7 @@ class Listening : Service() {
             isRunning = true
         } catch (error: IllegalStateException) {
             // Android has started it again, but doesn't let it work. The alarm clock is still there.
-            Log.w("phone", "can't go on listening", error)
+            Log.w("phone", "can't go on listening: ${error.message}")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -64,7 +64,7 @@ class Listening : Service() {
                 context.startForegroundService(service)
             } catch (error: IllegalStateException) {
                 // Nobody looks at the app, and Android only allows it to those that may always run.
-                Log.w("phone", "can't listen", error)
+                Log.w("phone", "can't listen: ${error.message}")
             }
         }
 
