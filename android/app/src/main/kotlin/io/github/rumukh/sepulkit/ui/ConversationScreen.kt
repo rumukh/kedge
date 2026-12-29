@@ -18,9 +18,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,8 +58,11 @@ import io.github.rumukh.sepulkit.Connection
 import io.github.rumukh.sepulkit.Conversation
 import io.github.rumukh.sepulkit.Host
 import io.github.rumukh.sepulkit.Link
+import io.github.rumukh.sepulkit.PanelKey
+import io.github.rumukh.sepulkit.PanelName
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
+import io.github.rumukh.sepulkit.Word
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
@@ -74,6 +79,7 @@ fun ConversationScreen(
     folder: String?,
     back: () -> Unit,
     chooseFolder: () -> Unit,
+    showPanel: (PanelKey) -> Unit,
 ) {
     val conversation = phone.conversation(session)
     DisposableEffect(session) {
@@ -88,6 +94,10 @@ fun ConversationScreen(
         val host = phone.hosts?.find { it.id == session.host }
         val isMissing = host?.connection == Connection.Away || host?.connection == Connection.LockedOut
         Bar(about.title, whereItIs(host, about, conversation.rows.isNotEmpty()), back, isMissing) {
+            // The computer doesn't know a new session yet, so there's nothing for it.
+            if (conversation.about != null && !about.isGone && !about.isNew) {
+                Panels(phone, session, showPanel)
+            }
             if (conversation.about != null && !about.isGone) {
                 IconButton({ isChosen = true }) { Picture(Icon.More, "More", size = 24.dp, color = look.text) }
             }
@@ -117,6 +127,35 @@ fun ConversationScreen(
     }
     if (isChosen) SessionMenu(chosen(session, about), phone, back) { isChosen = false }
     conversation.viewed?.let { Viewer(it, phone.pictures) { conversation.viewed = null } }
+}
+
+/** Leads to what extensions have for this session, also if an agent has just made it. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Panels(phone: Phone, session: SessionKey, show: (PanelKey) -> Unit) {
+    val names = phone.panels[session.host].orEmpty()
+    var chooses by remember { mutableStateOf(false) }
+    val open = { name: PanelName -> show(PanelKey(session, name.extension, name.panel)) }
+    if (names.isNotEmpty()) {
+        IconButton({ if (names.size == 1) open(names.single()) else chooses = true }) {
+            val label = names.singleOrNull()?.title ?: "Panels of extensions"
+            Picture(Icon.Extension, label, size = 24.dp, color = look.text)
+        }
+    }
+    if (chooses) {
+        ModalBottomSheet({ chooses = false }, containerColor = look.background) {
+            PanelNames(names) {
+                chooses = false
+                open(it)
+            }
+        }
+    }
+    val suggested = phone.suggested?.takeIf { it.panel.session == session }
+    LaunchedEffect(suggested) {
+        if (suggested == null) return@LaunchedEffect
+        phone.suggested = null
+        phone.say(Word("The agent has something for you: ${suggested.title}", "Look") { show(suggested.panel) })
+    }
 }
 
 private fun chosen(session: SessionKey, about: About): Chosen {

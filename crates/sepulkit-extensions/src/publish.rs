@@ -230,13 +230,14 @@ impl Inner {
                 ..Unfit::wrong(vec![format!("{what}: {why}")])
             }
         };
-        let manifest = match self.load(&code.javascript).await {
+        let mut manifest = match self.load(&code.javascript).await {
             Ok(manifest) => manifest,
             // Most likely it's because of the same mistake.
             Err(_) if !problems.is_empty() => return Err(Unfit::wrong(problems)),
             Err(failure) => return Err(explain(&format!("{file} can't be loaded"), failure)),
         };
         problems.extend(manifest.problems());
+        manifest.needs = manifest.needs.without_what_is_free();
 
         // The tests run also if something is wrong already. That way, an author has all of it at once.
         let tested = match self.test(&code.javascript, &manifest.name).await {

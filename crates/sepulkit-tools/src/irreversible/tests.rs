@@ -1331,6 +1331,8 @@ fn deciding_for_the_user() {
         sepulkit service remove                                    ## stops what all agents are doing
         sepulkit handover --now --note "a clock"                   ## stops what all agents are doing
         sepulkit update --anyway --now                             ## stops what all agents are doing
+        sepulkit autostart on                                      ## `sepulkit autostart on` changes whether Sepulkit starts
+        sepulkit --json autostart off                              ## changes whether Sepulkit starts with Windows
         sepulkit uninstall --with-data --yes                       ## removes Sepulkit from this computer
         sepulkit versions interrupt                                ## `sepulkit versions interrupt` stops
         sepulkit versions back 0.1.0 --now                         ## stops what all agents are doing
@@ -1370,6 +1372,7 @@ fn deciding_for_the_user() {
         sepulkit devices; sepulkit --on server list; sepulkit --on pair status; sepulkit --on server devices --json
         sepulkit extension; sepulkit extensions; sepulkit extension show news; sepulkit extension diff news
         sepulkit extension back news; sepulkit extension off news; sepulkit extension panel news.main
+        sepulkit autostart; sepulkit autostart --json
         sepulkit handover; sepulkit handover ~/code/sepulkit --note "Fix the clock, now"; sepulkit handover --help
         sepulkit versions; sepulkit versions back; sepulkit version undo 0.1.0; sepulkit --json versions
         sepulkit update; sepulkit update --check --json; sepulkit --on server update; ./sepulkit install

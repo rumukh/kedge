@@ -6,6 +6,7 @@
 use std::{
     collections::HashMap,
     mem::take,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -14,15 +15,17 @@ use sepulkit_desktop::key::SessionKey;
 use sepulkit_transcript::{
     contents::Read,
     document::{self, Content, Document, Key, Models, Older, Position},
+    drawings::{Order, Painters},
     gallery::Source,
     guard::{self, Guard, Visible},
+    parts::{Picture, Sheet},
     want::Want,
 };
 
 use crate::{
     message::{self, Change, Place, Ready, Seen},
     pace::Pace,
-    pictures, rows,
+    parts, pictures, rows,
 };
 
 /// How often the rows can change on the screen. More often would only cost the battery something.
@@ -42,19 +45,22 @@ const RESTART: Duration = Duration::from_millis(60);
 /// Older turns are loaded when this many rows are left above the view.
 const ROWS_LEFT: usize = 12;
 
+/// No phone shows more rows than this at the same time.
+const ON_SCREEN: usize = 40;
+
 /// What the user has seen of a question counts for this long after its buttons were ready. It has to
 /// be enough for a fingerprint.
 const TICKET: Duration = Duration::from_secs(120);
 
 /// The numbers under which Kotlin knows the rows.
 #[derive(Default)]
-struct Names {
+pub(crate) struct Names {
     numbers: HashMap<Key, u32>,
     keys: Vec<Key>,
 }
 
 impl Names {
-    fn number(&mut self, key: Key) -> u32 {
+    pub fn number(&mut self, key: Key) -> u32 {
         *self.numbers.entry(key).or_insert_with(|| {
             self.keys.push(key);
             (self.keys.len() - 1) as u32
@@ -115,6 +121,13 @@ pub struct Talk {
     questions: HashMap<Key, Asked>,
     /// Where the images in the rows are, by what Kotlin calls them.
     images: HashMap<String, Source>,
+    /// The same for the pictures that extensions have drawn. As long as they're in a row, they're
+    /// there.
+    pictures: HashMap<String, Weak<Picture>>,
+    /// The extensions that draw something here.
+    painters: Painters,
+    /// The rows that were on the screen the last time.
+    seen: Option<(Key, usize)>,
     wants: Vec<Want>,
     /// The chat has changed, but not the rows yet.
     news: Pace,
@@ -160,6 +173,9 @@ impl Talk {
             place,
             questions: HashMap::new(),
             images: HashMap::new(),
+            pictures: HashMap::new(),
+            painters: Painters::new(),
+            seen: None,
             wants: Vec::new(),
             news: Pace::new(ROWS_PAUSE),
             since_restart: None,
@@ -194,8 +210,7 @@ impl Talk {
         self.document = document.unwrap_or_else(|| Document::new(chat));
         // The button for that is beside the prompt.
         self.document.set_shows_stop(false);
-        // Drawings of extensions come later. Until then, code stays code.
-        self.document.set_painters(None);
+        self.document.set_painters(Some(self.painters.clone()));
         self.changes.clear();
         self.is_shown = false;
         self.want_contents();
@@ -206,6 +221,15 @@ impl Talk {
     /// Something has happened in the chat. While the agent writes, that's very often.
     pub fn changed(&mut self) {
         self.news.note();
+    }
+
+    /// Which extensions draw blocks of code. What tools have for the user is there anyway.
+    pub fn set_painters(&mut self, painters: Painters) {
+        self.painters.clone_from(&painters);
+        if self.is_there {
+            let changes = self.document.set_painters(Some(painters));
+            self.apply(&changes);
+        }
     }
 
     /// Everything that every row depends on.
@@ -293,6 +317,11 @@ impl Talk {
                 let id = pictures::id(host, &image.source);
                 self.images.insert(id, image.source.clone());
             }
+            if let Content::View(view) = &*row.content {
+                let pictures = parts::pictures(view).into_iter();
+                let pictures = pictures.map(|(id, picture)| (id, Arc::downgrade(&picture)));
+                self.pictures.extend(pictures);
+            }
             rows::row(row, self.names.number(row.key), host)
         });
         Change {
@@ -305,6 +334,11 @@ impl Talk {
     /// Where an image is that Kotlin wants to show.
     pub fn image(&self, id: &str) -> Option<&Source> {
         self.images.get(id)
+    }
+
+    /// The same for a picture that an extension has drawn.
+    pub fn picture(&self, id: &str) -> Option<Arc<Picture>> {
+        self.pictures.get(id)?.upgrade()
     }
 
     /// Something has changed in the document.
@@ -344,11 +378,32 @@ impl Talk {
         }
         self.want_contents();
         self.look_for_place();
+        self.want_drawings();
     }
 
     fn want_contents(&mut self) {
         let reads = self.document.take_wanted().into_iter();
         self.wants.extend(reads.map(Want::Read));
+    }
+
+    /// Asks for what extensions draw where the user is. Until somebody has said where that is, it's
+    /// the end.
+    fn want_drawings(&mut self) {
+        let end = self.document.rows().len();
+        let seen = self.seen.and_then(|(first, count)| {
+            let first = self.document.find(first)?;
+            Some(first..first + count)
+        });
+        let seen = seen.filter(|_| self.place.is_some());
+        let seen = seen.unwrap_or(end.saturating_sub(ON_SCREEN)..end);
+        self.wants
+            .extend(self.document.see(seen).into_iter().map(Want::Draw));
+    }
+
+    /// What an extension has drawn, or why it hasn't.
+    pub fn drawn(&mut self, order: &Order, sheet: Result<Sheet, String>) {
+        let changes = self.document.drawn(order, sheet);
+        self.apply(&changes);
     }
 
     /// What it needs from the host.
@@ -381,18 +436,29 @@ impl Talk {
         }
     }
 
-    /// What's on the screen. Returns whether the user is somewhere else than before.
-    pub fn see(&mut self, first: u32, share: f32, is_end: bool, is_moved: bool) -> bool {
+    /// What's on the screen, from the first row to the last. Returns whether the user is somewhere
+    /// else than before.
+    pub fn see(
+        &mut self,
+        (first, last): (u32, u32),
+        share: f32,
+        is_end: bool,
+        is_moved: bool,
+    ) -> bool {
         if is_moved {
             self.looking_for = None;
         }
-        let row = self
-            .names
-            .key(first)
-            .and_then(|key| self.document.find(key));
-        let Some(row) = row.filter(|_| self.looking_for.is_none()) else {
+        let find = |row| {
+            let key = self.names.key(row)?;
+            Some((key, self.document.find(key)?))
+        };
+        let last = find(last);
+        let first = find(first).filter(|_| self.looking_for.is_none());
+        let Some((key, row)) = first else {
             return false;
         };
+        let count = last.map_or(0, |(_, last)| (last + 1).saturating_sub(row));
+        self.seen = Some((key, count.max(1)));
         if row < ROWS_LEFT {
             self.load_older();
         }
@@ -402,6 +468,7 @@ impl Talk {
         };
         let has_moved = self.place != place;
         self.place = place;
+        self.want_drawings();
         has_moved
     }
 
@@ -460,6 +527,7 @@ impl Talk {
                 self.document.older(Older::Failed(problem))
             }
             Want::Read(read) => return self.loaded(read, Err(problem)),
+            Want::Draw(order) => return self.drawn(order, Err(problem)),
             want => match want.wish() {
                 Some((id, wish)) => self.document.sent(id, wish, Some(problem)),
                 None => return,

@@ -11,6 +11,11 @@ use tokio::{task::spawn_blocking, time::sleep};
 
 use crate::state::Process;
 
+#[cfg(all(test, windows))]
+#[path = "../../tests/support/lists.rs"]
+pub mod lists;
+#[cfg(windows)]
+pub mod registry;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -157,13 +162,6 @@ pub fn hide_window(command: &mut Command) {
     }
     #[cfg(unix)]
     let _ = command;
-}
-
-/// Writes the number of a version into the list of apps in the settings of Windows. If the installer
-/// hasn't put the Sepulkit in this folder there, nothing happens.
-#[cfg(windows)]
-pub fn set_listed_version(sepulkit: &Path, number: &str) -> io::Result<()> {
-    system::set_listed_version(sepulkit, number)
 }
 
 /// How many bytes this user can still write there.

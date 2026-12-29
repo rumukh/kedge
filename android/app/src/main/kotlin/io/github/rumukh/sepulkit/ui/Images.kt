@@ -234,6 +234,7 @@ fun ImageView(
     name: String,
     pictures: Pictures,
     modifier: Modifier = Modifier,
+    isFramed: Boolean = true,
     view: () -> Unit,
 ) {
     var tries by remember(wish.source) { mutableIntStateOf(0) }
@@ -248,11 +249,12 @@ fun ImageView(
     // What couldn't be loaded can't be seen large either.
     val tap: () -> Unit = { if (problem == null) view() else tries++ }
     val label = if (problem == null) SHOW else "Try again"
+    val frame =
+        if (isFramed) Modifier.clip(shape).background(color).border(1.dp, look.border, shape)
+        else Modifier
     Box(
         modifier
-            .clip(shape)
-            .background(color)
-            .border(1.dp, look.border, shape)
+            .then(frame)
             .clickable(onClickLabel = label, role = Role.Image, onClick = tap)
             .semantics { contentDescription = listOfNotNull(name, problem).joinToString(". ") },
         Alignment.Center,

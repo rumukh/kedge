@@ -18,6 +18,8 @@
 //! - [`message`]: what the two halves tell each other.
 //! - [`rows`]: the rows of a conversation, the way in which Kotlin gets them.
 //! - [`talk`]: one conversation.
+//! - [`panel`]: a panel of an extension.
+//! - [`parts`]: what extensions draw, in panels and in conversations.
 //! - [`list`]: the list of sessions.
 //! - [`bell`]: what's worth a notification.
 //! - [`pictures`]: the images of conversations.
@@ -28,6 +30,8 @@ mod desk;
 pub mod list;
 pub mod message;
 mod pace;
+pub mod panel;
+pub mod parts;
 pub mod phone;
 pub mod pictures;
 pub mod rows;

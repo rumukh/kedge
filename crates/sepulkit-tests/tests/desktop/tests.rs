@@ -9,6 +9,7 @@ use std::{
 use std::{
     fs::File,
     os::windows::fs::OpenOptionsExt as _,
+    panic,
     process::{Child, Command},
 };
 
@@ -30,27 +31,39 @@ use sepulkit_link::{
     extension,
     place::Place,
 };
+#[cfg(windows)]
+use sepulkit_tests::STAYS;
 use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 use tokio::runtime::Runtime;
 #[cfg(windows)]
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SW_MINIMIZE};
 
 use crate::{
     boards,
     copilot::Copilot,
     driver::{Driver, Part as Process, Test, play as play_with},
-    extensions, pictures,
+    endurance, extensions, pictures,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
-use crate::{desktop, devices, heavy, published, screen, speed, versions, windows};
+use crate::{
+    desktop, devices,
+    driver::{log, show_failure},
+    heavy,
+    lists::add_launcher,
+    published, screen, speed, versions, windows,
+};
 #[cfg(not(target_os = "macos"))]
 use crate::{driver::SCALE, wander};
 
 pub const ALL: &[Test] = &[
     #[cfg(windows)]
     ("the_program_starts_and_ends", || one_part("program")),
+    #[cfg(windows)]
+    ("a_closed_window_is_in_nobodys_way", || {
+        one_part("program/stays");
+    }),
     ("a_whole_task", || one_part("a_whole_task")),
     ("prompts_go_out_now_or_later", || one_part("now_or_later")),
     ("waiting_prompts_can_be_changed", || one_part("waiting")),
@@ -131,6 +144,26 @@ pub const ALL: &[Test] = &[
         let rig = Rig::with_host();
         Process::start(&rig, "settings/before").finish();
         Process::start(&rig, "settings/after").finish();
+    }),
+    #[cfg(windows)]
+    ("a_switch_makes_sepulkit_start_with_windows", || {
+        let rig = Rig::with_host();
+        let command = add_launcher(&rig.place.folder);
+        let say = |file: &str| std::fs::write(rig.place.folder.join(file), "").unwrap();
+        let part = Process::start(&rig, "settings/autostart");
+        rig.wait_for_file("on");
+        assert_eq!(rig.lists.command(), Some(command));
+        // As the Task Manager does it.
+        rig.lists.mark(3);
+        say("switched-off");
+        rig.wait_for_file("on-again");
+        assert!(rig.lists.command().is_some() && !rig.lists.has_mark());
+        say("seen");
+        rig.wait_for_file("off");
+        assert_eq!(rig.lists.command(), None);
+        rig.lists.forbid();
+        say("forbidden");
+        part.finish();
     }),
     // For other systems, releases don't have the app.
     #[cfg(windows)]
@@ -288,6 +321,7 @@ pub const ON_REQUEST: &[Test] = &[
     // On macOS, the window would be on the screen, and nobody can say who sees it.
     #[cfg(not(target_os = "macos"))]
     ("wander", wander::wander),
+    ("endurance", endurance::endurance),
     // For whoever wants to see their own sessions of Copilot in Sepulkit. `SEPULKIT_TEST_COPILOT` is
     // Copilot's folder. The pictures in `SEPULKIT_PICTURES` are as private as the sessions.
     ("look_at_copilot", || {
@@ -299,6 +333,8 @@ pub const ON_REQUEST: &[Test] = &[
         Process::start(&rig, "look").finish();
     }),
     ("live_extension", extensions::a_real_model_extends_the_app),
+    #[cfg(windows)]
+    ("record_demo", crate::demo::record),
     ("live_task", || {
         let rig = Rig::new();
         let host = real_host();
@@ -349,6 +385,10 @@ pub fn play(part: &str) {
     match part {
         #[cfg(windows)]
         "program" => program(),
+        #[cfg(windows)]
+        "demo" => crate::demo::play(),
+        #[cfg(windows)]
+        "program/stays" => program_that_stays(),
         "a_whole_task" => play_with(a_whole_task),
         "now_or_later" => play_with(now_or_later),
         "waiting" => play_with(waiting),
@@ -379,6 +419,8 @@ pub fn play(part: &str) {
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
         #[cfg(windows)]
+        "settings/autostart" => play_with(start_with_windows),
+        #[cfg(windows)]
         "settings/update" => play_with(update_from_settings),
         #[cfg(not(target_os = "macos"))]
         "scales" => play_with(scales),
@@ -403,6 +445,7 @@ pub fn play(part: &str) {
         "on_screen" => screen::play(),
         #[cfg(not(target_os = "macos"))]
         "wander" => play_with(wander::walk),
+        "endurance" => play_with(endurance::person::live),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
@@ -512,56 +555,131 @@ pub fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
     Some(entry.state)
 }
 
-/// What a double click does. The other tests start the app in their own process.
+/// The app in a process of its own. The other tests start it in theirs.
 #[cfg(windows)]
-fn program() {
-    desktop::assert_hidden();
-    let start = || {
+struct Program(Child);
+
+#[cfg(windows)]
+impl Program {
+    /// What a double click does.
+    fn start() -> Self {
+        Self::start_and_stay(Duration::ZERO)
+    }
+
+    /// The same, but its process is still there for so long after its end.
+    fn start_and_stay(time: Duration) -> Self {
         let mut app = Command::new(env!("CARGO_BIN_EXE_sepulkit-test-desktop"));
-        app.spawn().unwrap()
-    };
-    let window_of = |app: &mut Child| {
+        app.env(STAYS, time.as_millis().to_string());
+        Self(app.spawn().unwrap())
+    }
+
+    fn is_there(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    /// Waits for its window.
+    fn window(&mut self) -> HWND {
         let mut window = None;
         crate::rig::wait_until("a window", || {
-            assert_eq!(app.try_wait().unwrap(), None, "it has ended");
-            window = windows::of(app.id());
+            assert_eq!(self.0.try_wait().unwrap(), None, "it has ended");
+            window = windows::of(self.0.id());
             window.is_some()
         });
         window.unwrap()
-    };
+    }
+
+    /// Returns as soon as its window is gone.
+    fn close(&mut self) {
+        windows::close(self.window());
+        while windows::of(self.0.id()).is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until it has ended as it should.
+    fn finish(mut self) {
+        let end = crate::rig::end_of(&mut self.0);
+        assert!(end.success(), "{end}");
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+#[cfg(windows)]
+fn assert_all_is_well() {
+    // GPUI has some of its own, because it can't find the mouse on this desktop.
+    let is_ours = |line: &str| line.contains("ERROR sepulkit") || line.contains("WARN sepulkit");
+    assert!(!log().lines().any(is_ours), "there are problems in the log");
+}
+
+#[cfg(windows)]
+fn program() {
+    desktop::assert_hidden();
+    panic::set_hook(Box::new(show_failure));
     // Whoever only asks this doesn't get a window.
     let mut question = Command::new(env!("CARGO_BIN_EXE_sepulkit-test-desktop"));
     let answer = question.arg("--version").output().unwrap();
     let words = String::from_utf8_lossy(&answer.stdout);
     assert!(answer.status.success() && words.starts_with("sepulkit-desktop "));
 
-    let mut app = start();
-    let mut window = window_of(&mut app);
+    let mut app = Program::start();
+    app.window();
     // A second one only shows the window of the first.
-    let second = start().wait().unwrap();
-    assert!(second.success(), "{second}");
-    assert_eq!(app.try_wait().unwrap(), None, "the first one has ended");
+    Program::start().finish();
+    assert!(app.is_there(), "the first one has ended");
     // But not if that one is just closing.
     for _ in 0..3 {
-        windows::close(window);
-        while windows::of(app.id()).is_some() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let mut next = start();
-        window = window_of(&mut next);
-        let end = std::mem::replace(&mut app, next).wait().unwrap();
-        assert!(end.success(), "{end}");
+        app.close();
+        let mut next = Program::start();
+        next.window();
+        std::mem::replace(&mut app, next).finish();
     }
-    windows::close(window);
-    let end = app.wait().unwrap();
-    assert!(end.success(), "{end}");
+    app.close();
+    app.finish();
     let state = std::fs::read_to_string(data().join("desktop/window.json")).unwrap();
     assert!(state.contains("width"), "{state}");
-    let log = std::fs::read_to_string(data().join("logs/desktop.log")).unwrap();
-    // GPUI has some of its own, because it can't find the mouse on this desktop.
-    let is_ours = |line: &str| line.contains("ERROR sepulkit") || line.contains("WARN sepulkit");
-    assert!(!log.lines().any(is_ours), "{log}");
-    assert!(log.contains("the app was started again"), "{log}");
+    assert!(log().contains("the app was started again"));
+    assert_all_is_well();
+}
+
+/// While others use all processors, Windows can take long until the process of a closed window is
+/// gone.
+#[cfg(windows)]
+fn program_that_stays() {
+    desktop::assert_hidden();
+    panic::set_hook(Box::new(show_failure));
+    // Returns the rest of the line.
+    let until_host_says = |words: &str| {
+        let mut rest = None;
+        crate::rig::wait_until(words, || {
+            let log = std::fs::read_to_string(data().join("logs/host.log"));
+            let log = log.unwrap_or_default();
+            let mut lines = log.lines().filter_map(|line| line.split_once(words));
+            rest = lines.next().map(|(_, rest)| rest.to_owned());
+            rest.is_some()
+        });
+        rest.unwrap()
+    };
+    let mut first = Program::start_and_stay(Duration::from_secs(600));
+    let window = until_host_says("a window works connection=");
+    let (connection, _) = window.split_once(' ').unwrap();
+    first.close();
+    let mut second = Program::start();
+    second.window();
+    // The first one also doesn't answer the door any more.
+    Program::start().finish();
+    // Otherwise, a new version would wait for that window.
+    let gone = until_host_says("a client has gone connection=");
+    assert_eq!(gone, connection);
+    assert!(first.is_there() && second.is_there());
+    second.close();
+    second.finish();
+    assert_all_is_well();
 }
 
 async fn a_whole_task(app: &mut Driver) {
@@ -1037,7 +1155,7 @@ async fn ask_to_delete(app: &mut Driver) {
     app.picture("delete");
 }
 
-async fn delete(app: &mut Driver) {
+pub async fn delete(app: &mut Driver) {
     ask_to_delete(app).await;
     app.press("tab");
     app.press("enter");
@@ -1532,7 +1650,7 @@ async fn alerts(app: &mut Driver) {
 }
 
 /// As if this app was installed, so that the page with the settings has everything.
-fn install(app: &mut Driver) -> Runtime {
+pub fn install(app: &mut Driver) -> Runtime {
     let runtime = Runtime::new().unwrap();
     let place = Place::from_env().unwrap();
     let here = Here {
@@ -1598,6 +1716,45 @@ async fn change_settings(app: &mut Driver) {
     app.picture("large");
 }
 
+/// Somebody also uses the Task Manager.
+#[cfg(windows)]
+async fn start_with_windows(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    let _runtime = install(app);
+    let [off, on] = [0_usize, 1].map(|button| ("start-with-windows", button));
+    app.press("ctrl-,");
+    app.until_chosen(off).await;
+    app.picture("off");
+    app.click(on);
+    app.until_chosen(on).await;
+    app.picture("on");
+    app.leave().await;
+    tell_the_rig("on");
+    until_told(app, "switched-off").await;
+    app.come_back().await;
+    app.until_chosen(off).await;
+    app.picture("off-in-windows");
+    app.click(on);
+    app.until_chosen(on).await;
+    tell_the_rig("on-again");
+    until_told(app, "seen").await;
+    app.click(off);
+    app.until_chosen(off).await;
+    // There's nothing any more that Windows could start.
+    std::fs::remove_file(data().join(r"bin\sepulkit-desktop.exe")).unwrap();
+    app.click(on);
+    app.until_chosen(off).await;
+    app.picture("problem");
+    app.leave().await;
+    tell_the_rig("off");
+    until_told(app, "forbidden").await;
+    app.come_back().await;
+    app.wait(Duration::from_millis(400)).await;
+    app.click(on);
+    app.until_chosen(off).await;
+    app.picture("forbidden");
+}
 /// The host changes. Another test looks at what the window does then.
 #[cfg(windows)]
 async fn update_from_settings(app: &mut Driver) {

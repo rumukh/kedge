@@ -14,10 +14,12 @@ use sepulkit_desktop::{
 use sepulkit_link::{remote::invitation::Invitation, versions::Decision};
 use sepulkit_mobile::{
     message::{
-        Alerts, Attached, Change, Choice, Connection, Context, Folder, Folders, Host, List, Model,
-        Need, Note, Notice, NoticeKind, Order, Page, Pairing, Picture, Place, Ready, Section, Seen,
-        Session, Show, State, Talk, Waiting, Way, WayOut,
+        Alerts, Attached, Change, Choice, Connection, Context, Did, Field, Folder, Folders, Host,
+        List, Model, Need, Note, Notice, NoticeKind, Order, Page, Pairing, Panel, PanelKey,
+        PanelName, Picture, Piece, Place, Ready, Section, Seen, Session, Show, State, Talk,
+        Waiting, Way, WayOut,
     },
+    parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
     rows::{
         Column, Content, DiffLine, Doing, End, Forward, Known, Link, Nested, Row, Sign, Status,
@@ -64,9 +66,17 @@ fn some(text: &str) -> Option<String> {
     Some(text.into())
 }
 
+fn panel() -> PanelKey {
+    PanelKey {
+        session: session(),
+        extension: "charts".into(),
+        panel: "main".into(),
+    }
+}
+
 fn orders() -> Vec<Order> {
     let session = session();
-    vec![
+    let mut orders = vec![
         Order::Look { is_visible: true },
         Order::Touched,
         Order::Listen { always: true },
@@ -259,6 +269,57 @@ fn orders() -> Vec<Order> {
             session,
             prompt: "prompt-1".into(),
         },
+        Order::OpenPanel { panel: panel() },
+        Order::ClosePanel { panel: panel() },
+    ];
+    orders.extend(dids().map(|what| Order::InPanel {
+        panel: panel(),
+        what,
+    }));
+    orders
+}
+
+/// Everything that the user can do in a panel.
+fn dids() -> [Did; 12] {
+    [
+        Did::Tap { id: "save".into() },
+        Did::Check {
+            id: "done".into(),
+            is_checked: true,
+        },
+        Did::Choose {
+            id: "size".into(),
+            value: "large".into(),
+        },
+        Did::Select {
+            list: "files".into(),
+            key: "main.rs".into(),
+        },
+        Did::Cell {
+            board: "field".into(),
+            row: 1,
+            column: 0,
+            is_long: true,
+        },
+        Did::Key { key: "5".into() },
+        Did::Write {
+            id: "name".into(),
+            text: "Half a na".into(),
+            number: 1,
+        },
+        Did::Submit {
+            id: "name".into(),
+            text: "A name".into(),
+            number: 2,
+        },
+        Did::Refresh,
+        Did::Answer { is_yes: true },
+        Did::HideProblem,
+        Did::See {
+            first: 0,
+            last: 12,
+            is_moved: true,
+        },
     ]
 }
 
@@ -303,6 +364,22 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Archive { .. } => 34,
         Order::MarkRead { .. } => 35,
         Order::Delete { .. } => 36,
+        Order::OpenPanel { .. } => 37,
+        Order::ClosePanel { .. } => 38,
+        Order::InPanel { what, .. } => match what {
+            Did::Tap { .. } => 39,
+            Did::Check { .. } => 40,
+            Did::Choose { .. } => 41,
+            Did::Select { .. } => 42,
+            Did::Cell { .. } => 43,
+            Did::Write { .. } => 44,
+            Did::Submit { .. } => 45,
+            Did::Refresh => 46,
+            Did::Answer { .. } => 47,
+            Did::HideProblem => 48,
+            Did::See { .. } => 49,
+            Did::Key { .. } => 50,
+        },
     }
 }
 
@@ -448,6 +525,7 @@ fn shows() -> Vec<Show> {
             gap: (index % 6) as u8,
             level: (index % 2) as u8,
             is_asked: index % 3 == 0,
+            drawn: (index % 4 == 1).then_some(index % 8 == 1),
             content,
         });
     let readies = [Ready::Unseen, Ready::Soon, Ready::Now { ticket: 2 }];
@@ -598,6 +676,27 @@ fn shows() -> Vec<Show> {
             },
         },
         Show::NoticeOver { session },
+        Show::Panels {
+            host: host(),
+            panels: vec![PanelName {
+                extension: "charts".into(),
+                panel: "main".into(),
+                title: "Charts".into(),
+                can_refresh: true,
+            }],
+        },
+        Show::Panel {
+            panel: panel(),
+            state: Box::default(),
+        },
+        Show::Panel {
+            panel: panel(),
+            state: Box::new(drawn_panel()),
+        },
+        Show::Suggested {
+            panel: panel(),
+            title: "Charts".into(),
+        },
         Show::Awake { is_needed: true },
         Show::Checked,
         Show::Problem {
@@ -637,6 +736,284 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Begun { .. } => 16,
         Show::Attached { .. } => 17,
         Show::Image { .. } => 18,
+        Show::Panels { .. } => 20,
+        Show::Panel { .. } => 21,
+        Show::Suggested { .. } => 22,
+    }
+}
+
+/// A panel with everything around what an extension draws.
+fn drawn_panel() -> Panel {
+    let views = nodes().into_iter().map(|root| Content::View { root });
+    let rows = views.enumerate().map(|(index, content)| Row {
+        id: index as u32,
+        gap: 3,
+        level: 0,
+        is_asked: false,
+        drawn: None,
+        content,
+    });
+    let field = |text: &str, version| Field {
+        text: text.into(),
+        version,
+        seen: 7,
+        is_selected: version == 2,
+    };
+    Panel {
+        title: "Charts".into(),
+        rows: Some(vec![
+            Piece::Rows {
+                rows: rows.collect(),
+            },
+            Piece::Missing { count: 980 },
+        ]),
+        is_late: false,
+        problem: some("The extension has crashed."),
+        is_old: true,
+        failed: some("There's no such file."),
+        question: some("\"Delete all?\""),
+        is_refreshing: true,
+        hears_keys: true,
+        fields: [
+            ("name".to_owned(), field("A name", 2)),
+            ("text".to_owned(), field("", 1)),
+        ]
+        .into(),
+    }
+}
+
+/// Every kind of a node.
+fn nodes() -> Vec<Node> {
+    let text = |text: &str| Node::Text {
+        text: plain(text),
+        tone: Tone::Normal,
+        style: Style::Body,
+    };
+    let cell = |text: &str| Cell {
+        text: text.into(),
+        ..Cell::default()
+    };
+    let shape = |form| Shape {
+        form,
+        fill: some("accent"),
+        stroke: some("#ff8800ff"),
+        stroke_width: 1.5,
+    };
+    let forms = [
+        Form::Rectangle {
+            x: 1.0,
+            y: 2.0,
+            width: 30.0,
+            height: 40.5,
+            radius: 4.0,
+        },
+        Form::Circle {
+            x: 50.0,
+            y: 60.0,
+            radius: 7.0,
+        },
+        Form::Line {
+            points: vec![0.0, 0.0, 10.0, 12.5],
+            is_closed: true,
+        },
+        Form::Text {
+            x: 5.0,
+            y: 20.0,
+            text: "42 %".into(),
+            size: 12.0,
+            side: 1,
+        },
+    ];
+    let mut nodes = vec![
+        Node::Column {
+            gap: 1,
+            children: vec![text("One"), text("Two")],
+        },
+        Node::Row {
+            gap: 2,
+            children: vec![text("Left"), Node::Spacer, text("Right")],
+        },
+        Node::Block {
+            gap: 3,
+            block: Content::Text {
+                text: plain("From Markdown"),
+                heading: 2,
+                is_thought: false,
+                nest: Nested::default(),
+                images: Vec::new(),
+            }
+            .into(),
+        },
+        Node::Code {
+            text: plain("fn main() {}"),
+        },
+        Node::Diff {
+            text: plain("new"),
+            lines: vec![DiffLine {
+                sign: '+',
+                goes_on: false,
+                number: Some(3),
+                start: 0,
+                end: 3,
+                changed: None,
+            }],
+        },
+        Node::Picture {
+            image: image("A chart", Some((320, 200))),
+        },
+        Node::Drawing {
+            width: 200.0,
+            height: 100.0,
+            label: "How much is done".into(),
+            shapes: forms.map(shape).into(),
+        },
+        Node::Board(
+            Board {
+                id: "field".into(),
+                label: "A field with 2 rows and 2 columns".into(),
+                rows: 2,
+                columns: 2,
+                kinds: vec![
+                    Cell::default(),
+                    Cell {
+                        text: "5".into(),
+                        is_bold: true,
+                        color: some("bad"),
+                        fill: some("#336699ff"),
+                        strength: 0.5,
+                        notes: vec!["1".into(), String::new(), "3".into()],
+                        corner: "7".into(),
+                        title: "Five points".into(),
+                    },
+                    cell("x"),
+                ],
+                cells: vec![0, 1, 2, 0],
+                lines: Lines::Gaps,
+                groups: Some((1, 1)),
+                row_labels: vec!["a".into(), "b".into()],
+                column_labels: vec!["1".into(), "2".into()],
+                height: 1.0,
+                cursor: Some((0, 1)),
+                can_tap: true,
+                can_hold: true,
+            }
+            .into(),
+        ),
+        Node::Button {
+            id: "save".into(),
+            label: "Save".into(),
+            tone: Tone::Accent,
+            is_disabled: false,
+            is_busy: true,
+        },
+        Node::Checkbox {
+            id: "done".into(),
+            label: "It's done".into(),
+            is_checked: true,
+            is_disabled: false,
+        },
+        Node::Select {
+            id: "size".into(),
+            label: "Size".into(),
+            value: "large".into(),
+            choices: vec![PartChoice {
+                value: "large".into(),
+                label: "Large".into(),
+            }],
+            is_disabled: false,
+        },
+        Node::Input {
+            id: "name".into(),
+            label: "Name".into(),
+            placeholder: some("What it's called"),
+            has_lines: false,
+            is_disabled: false,
+        },
+        Node::Input {
+            id: "text".into(),
+            label: "Text".into(),
+            placeholder: None,
+            has_lines: true,
+            is_disabled: true,
+        },
+        Node::Cells {
+            columns: vec![Column {
+                side: 2,
+                least: 1.5,
+                most: 8.0,
+            }],
+            cells: vec![Some(text("12"))],
+            is_head: true,
+        },
+        Node::Entry {
+            list: "files".into(),
+            key: "main.rs".into(),
+            inside: text("main.rs").into(),
+        },
+        Node::Missing,
+    ];
+    let tones = [
+        Tone::Normal,
+        Tone::Muted,
+        Tone::Accent,
+        Tone::Good,
+        Tone::Warning,
+        Tone::Bad,
+    ];
+    nodes.extend(tones.map(|tone| Node::Text {
+        text: plain("A tone"),
+        tone,
+        style: Style::Body,
+    }));
+    let styles = [Style::Heading, Style::Small, Style::Code];
+    nodes.extend(styles.map(|style| Node::Text {
+        text: plain("A style"),
+        tone: Tone::Normal,
+        style,
+    }));
+    nodes.extend([Lines::Thin, Lines::None].map(|lines| {
+        Node::Board(
+            Board {
+                id: "empty".into(),
+                label: "A field with nothing in it".into(),
+                rows: 0,
+                columns: 0,
+                kinds: Vec::new(),
+                cells: Vec::new(),
+                lines,
+                groups: None,
+                row_labels: Vec::new(),
+                column_labels: Vec::new(),
+                height: 0.5,
+                cursor: None,
+                can_tap: false,
+                can_hold: false,
+            }
+            .into(),
+        )
+    }));
+    nodes
+}
+
+fn kind_of_node(node: &Node) -> usize {
+    match node {
+        Node::Column { .. } => 0,
+        Node::Row { .. } => 1,
+        Node::Spacer => 2,
+        Node::Text { .. } => 3,
+        Node::Block { .. } => 4,
+        Node::Code { .. } => 5,
+        Node::Diff { .. } => 6,
+        Node::Picture { .. } => 7,
+        Node::Drawing { .. } => 8,
+        Node::Board(_) => 9,
+        Node::Button { .. } => 10,
+        Node::Checkbox { .. } => 11,
+        Node::Select { .. } => 12,
+        Node::Input { .. } => 13,
+        Node::Cells { .. } => 14,
+        Node::Entry { .. } => 15,
+        Node::Missing => 16,
     }
 }
 
@@ -822,8 +1199,13 @@ fn contents() -> Vec<Content> {
         },
         Content::Extension {
             name: "charts".into(),
+            shows_code: Some(false),
         },
-        Content::Drawing,
+        Content::View {
+            root: Node::Code {
+                text: plain("fn main() {}"),
+            },
+        },
         Content::Question {
             title: "The agent wants to run a command".into(),
             device: some("Server"),
@@ -904,7 +1286,7 @@ fn kind_of_content(content: &Content) -> usize {
         Content::Toggle { .. } => 11,
         Content::Remark { .. } => 12,
         Content::Extension { .. } => 13,
-        Content::Drawing => 14,
+        Content::View { .. } => 14,
         Content::Question { .. } => 15,
         Content::Choice { .. } => 16,
         Content::Failure { .. } => 17,
@@ -929,9 +1311,12 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 36));
-    assert!(has_all(shows.iter().map(kind_of_show), 19));
+    assert!(has_all(orders.iter().map(kind_of_order), 50));
+    assert!(has_all(shows.iter().map(kind_of_show), 22));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
+    // The spacer is in a row.
+    let nodes = nodes().iter().map(kind_of_node).collect::<Vec<_>>();
+    assert!(has_all(nodes.into_iter().chain([2]), 16));
     come_back(&orders);
     come_back(&shows);
     let squares = invitation().squares().unwrap();

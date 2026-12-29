@@ -6,6 +6,7 @@
 
 mod args;
 mod automations;
+mod autostart;
 mod choices;
 #[cfg(windows)]
 mod console;
@@ -100,6 +101,11 @@ async fn run(arguments: Arguments) -> Result<u8> {
         let mut link = Link::connect(arguments.on.as_deref()).await?;
         // There, Ctrl+C takes the code back.
         return devices::show_code(&mut link, *view_only, arguments.json).await;
+    }
+    if let Some(Command::Autostart { wish }) = arguments.command {
+        return autostart::run(wish, arguments.json)
+            .await
+            .map(|()| once::DONE);
     }
     if let Some(Command::Service { change }) = arguments.command {
         return service::run(change, arguments.json)

@@ -52,19 +52,23 @@ use windows::{
     core::GUID,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, FILETIME, HWND, RECT},
+    Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, HWND, INVALID_HANDLE_VALUE, RECT},
     Graphics::{
         Dwm::{DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
         Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
     },
     System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        },
         Registry::{HKEY_CLASSES_ROOT, RRF_RT_ANY, RegGetValueW},
         StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME},
         SystemInformation::{GetSystemTimePreciseAsFileTime, GetTickCount},
         Threading::{
-            ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
-            GetProcessTimes, INFINITE, SetPriorityClass, SetThreadPriority,
-            THREAD_PRIORITY_HIGHEST,
+            ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread,
+            GetCurrentThreadId, GetProcessTimes, INFINITE, OpenThread, SetPriorityClass,
+            SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+            THREAD_SET_LIMITED_INFORMATION,
         },
     },
     UI::{
@@ -226,6 +230,37 @@ fn start_manipulation() {
 /// waits for other threads now and then.
 pub fn raise_priority() {
     unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+}
+
+/// Lets this process be gone soon after its end, also while others use all processors.
+///
+/// Windows has to run each of its threads once more for that, and those with the lowest priority
+/// don't get a turn for seconds. NVIDIA's driver has more than twenty of them.
+pub fn end_soon() {
+    let mut thread = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let process = GetCurrentProcessId();
+        // Windows only has a list of the threads of all processes.
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if all == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut is_there = Thread32First(all, &mut thread);
+        while is_there != 0 {
+            if thread.th32OwnerProcessID == process {
+                let own = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, thread.th32ThreadID);
+                if !own.is_null() {
+                    SetThreadPriority(own, THREAD_PRIORITY_NORMAL);
+                    CloseHandle(own);
+                }
+            }
+            is_there = Thread32Next(all, &mut thread);
+        }
+        CloseHandle(all);
+    }
 }
 
 /// What Windows calls this window. Other programs can use this number, too.
@@ -506,12 +541,31 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::Threading::{GetThreadPriority, THREAD_PRIORITY_IDLE};
+
     use super::*;
 
     #[test]
     fn it_knows_what_windows_can_open() {
         assert!(is_registered("https") || is_registered("http"));
         assert!(!is_registered("sepulkit-nobody-has-this"));
+    }
+
+    #[test]
+    fn at_the_end_every_thread_gets_its_turn() {
+        let (to, first) = std::sync::mpsc::channel();
+        let (go_on, waiting) = std::sync::mpsc::channel::<()>();
+        let idle = thread::spawn(move || {
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            to.send(priority()).unwrap();
+            waiting.recv().unwrap();
+            priority()
+        });
+        assert_eq!(first.recv().unwrap(), THREAD_PRIORITY_IDLE);
+        end_soon();
+        go_on.send(()).unwrap();
+        assert_eq!(idle.join().unwrap(), THREAD_PRIORITY_NORMAL);
     }
 
     #[test]

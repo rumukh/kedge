@@ -3,8 +3,13 @@
 //! They start real hosts and clients as separate processes, each in a temporary folder of its
 //! own. Only the model, the account and the tools are fake.
 
+pub mod allocated;
+pub mod dice;
+pub mod growth;
 pub mod hosts;
+pub mod leaks;
 pub mod ledger;
+pub mod measure;
 pub mod script;
 pub mod tools;
 
@@ -40,6 +45,10 @@ pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
 /// A file in the folder of a host. It says by how many seconds the clock is wrong by which automations
 /// go.
 pub const CLOCK: &str = "test-clock.txt";
+
+/// How many milliseconds the app's process stays after its end, as if Windows was too busy to clean
+/// up after it.
+pub const STAYS: &str = "SEPULKIT_TEST_STAYS";
 
 /// A file next to a host that says what's wrong with its version, see [`Flavour`].
 pub const FLAVOUR: &str = "flavour.txt";
@@ -110,6 +119,9 @@ pub const PROOF: &str = "SEPULKIT_TEST_PROOF";
 
 /// How many milliseconds images stay on the disk after the last session that had them.
 pub const KEEP_CONTENT: &str = "SEPULKIT_TEST_KEEP_CONTENT";
+
+/// With this variable, agents have the real tools for commands and files, besides those for tests.
+pub const REAL_TOOLS: &str = "SEPULKIT_TEST_REAL_TOOLS";
 
 /// A folder in which every client writes down what it does, for tests that wait for it in vain.
 pub const CLIENT_LOGS: &str = "SEPULKIT_TEST_CLIENT_LOGS";

@@ -5,11 +5,12 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
 use gpui_kit::{AppContext as _, AsyncApp, Global, QuitMode, Task, Window, WindowBounds};
+use sepulkit_link::pipe;
 use sepulkit_supervisor::launch::{LAUNCHED, WINDOW_IS_THERE};
 use tokio::{
     runtime::Handle,
@@ -81,12 +82,13 @@ pub struct Here {
 
 impl Global for Here {}
 
-/// Waits for other starts of the app, as long as this one has the folder.
+/// Waits for other starts of the app, as long as this one has the folder. It's cheap to clone.
+#[derive(Clone)]
 pub struct Starts {
     runtime: Handle,
     host: PathBuf,
     shown: Arc<Shown>,
-    listening: Option<JoinHandle<()>>,
+    listening: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Starts {
@@ -95,7 +97,7 @@ impl Starts {
             runtime,
             host: host.to_owned(),
             shown: Arc::default(),
-            listening: None,
+            listening: Arc::default(),
         }
     }
 
@@ -103,17 +105,28 @@ impl Starts {
         &self.shown
     }
 
-    pub fn listen(&mut self) {
-        let (host, shown) = (self.host.clone(), self.shown.clone());
-        let listen = async move { single::listen(&host, &shown).await };
-        self.listening = Some(self.runtime.spawn(listen));
+    fn listening(&self) -> MutexGuard<'_, Option<JoinHandle<()>>> {
+        let listening = self.listening.lock();
+        listening.unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn stop(&mut self) {
-        if let Some(listening) = self.listening.take() {
+    pub fn listen(&self) {
+        let (host, shown) = (self.host.clone(), self.shown.clone());
+        let listen = async move { single::listen(&host, &shown).await };
+        *self.listening() = Some(self.runtime.spawn(listen));
+    }
+
+    /// Returns when the door is closed, so the next app can have one there.
+    pub async fn stop(&self) {
+        let Some(listening) = self.listening().take() else {
+            return;
+        };
+        let close = async move {
             listening.abort();
             let _ = listening.await;
-        }
+            pipe::settle().await;
+        };
+        let _ = self.runtime.spawn(close).await;
     }
 }
 
@@ -152,7 +165,7 @@ impl Changer {
     pub async fn follow(
         mut self,
         running: Running,
-        mut starts: Starts,
+        starts: Starts,
         others: Task<()>,
         cx: &mut AsyncApp,
     ) {
@@ -175,7 +188,7 @@ impl Changer {
             if is_wanted && self.without.is_none() {
                 tracing::info!("the host is version {name} now");
                 let is_wanted = || *version.borrow() == name;
-                let change = self.change(&name, &running, is_wanted, &mut starts, cx);
+                let change = self.change(&name, &running, is_wanted, &starts, cx);
                 let mut end = change.await;
                 if matches!(end, Some(End::Closed)) {
                     closed += 1;
@@ -220,7 +233,7 @@ impl Changer {
         version: &str,
         running: &Running,
         is_wanted: impl Fn() -> bool,
-        starts: &mut Starts,
+        starts: &Starts,
         cx: &mut AsyncApp,
     ) -> Option<End> {
         let app = {
@@ -277,7 +290,7 @@ impl Changer {
     }
 
     /// Takes the folder back, because the next app is gone. Returns whether that works.
-    async fn stay(&self, running: &Running, starts: &mut Starts, cx: &mut AsyncApp) -> bool {
+    async fn stay(&self, running: &Running, starts: &Starts, cx: &mut AsyncApp) -> bool {
         let start = Instant::now();
         loop {
             let lock = self.lock.clone();
@@ -420,12 +433,7 @@ async fn wait_until_unused(
 }
 
 /// Saves everything and lets go of the folder. Returns whether that works.
-async fn let_go(
-    lock: &Arc<Lock>,
-    running: &Running,
-    starts: &mut Starts,
-    cx: &mut AsyncApp,
-) -> bool {
+async fn let_go(lock: &Arc<Lock>, running: &Running, starts: &Starts, cx: &mut AsyncApp) -> bool {
     let (written, folder) = cx.update(|cx| {
         running.frame.update(cx, |frame, cx| {
             frame.save_all(cx);
@@ -525,7 +533,7 @@ impl Changer {
         &self,
         door: &Path,
         running: &Running,
-        starts: &mut Starts,
+        starts: &Starts,
         cx: &mut AsyncApp,
     ) -> Result<(), String> {
         let is_test = cx.update(|cx| cx.global::<IsTest>().0);

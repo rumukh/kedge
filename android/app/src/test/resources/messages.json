@@ -350,6 +350,218 @@
         "session": "ahp-session:/example"
       },
       "prompt": "prompt-1"
+    },
+    {
+      "do": "openPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      }
+    },
+    {
+      "do": "closePanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "tap",
+        "id": "save"
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "check",
+        "id": "done",
+        "isChecked": true
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "choose",
+        "id": "size",
+        "value": "large"
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "select",
+        "list": "files",
+        "key": "main.rs"
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "cell",
+        "board": "field",
+        "row": 1,
+        "column": 0,
+        "isLong": true
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "key",
+        "key": "5"
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "write",
+        "id": "name",
+        "text": "Half a na",
+        "number": 1
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "submit",
+        "id": "name",
+        "text": "A name",
+        "number": 2
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "refresh"
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "answer",
+        "isYes": true
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "hideProblem"
+      }
+    },
+    {
+      "do": "inPanel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "what": {
+        "is": "see",
+        "first": 0,
+        "last": 12,
+        "isMoved": true
+      }
     }
   ],
   "shows": [
@@ -878,6 +1090,7 @@
               "id": 1,
               "gap": 1,
               "level": 1,
+              "drawn": true,
               "content": {
                 "is": "older",
                 "problem": "Nobody answers."
@@ -1013,6 +1226,7 @@
               "id": 5,
               "gap": 5,
               "level": 1,
+              "drawn": false,
               "content": {
                 "is": "code",
                 "text": {
@@ -1129,6 +1343,7 @@
               "gap": 3,
               "level": 1,
               "isAsked": true,
+              "drawn": true,
               "content": {
                 "is": "line",
                 "what": {
@@ -1200,6 +1415,7 @@
               "id": 13,
               "gap": 1,
               "level": 1,
+              "drawn": false,
               "content": {
                 "is": "images",
                 "images": [
@@ -1283,6 +1499,7 @@
               "id": 17,
               "gap": 5,
               "level": 1,
+              "drawn": true,
               "content": {
                 "is": "fold",
                 "text": "120 more lines"
@@ -1304,14 +1521,21 @@
               "level": 1,
               "content": {
                 "is": "extension",
-                "name": "charts"
+                "name": "charts",
+                "showsCode": false
               }
             },
             {
               "id": 20,
               "gap": 2,
               "content": {
-                "is": "drawing"
+                "is": "view",
+                "root": {
+                  "is": "code",
+                  "text": {
+                    "text": "fn main() {}"
+                  }
+                }
               }
             },
             {
@@ -1319,6 +1543,7 @@
               "gap": 3,
               "level": 1,
               "isAsked": true,
+              "drawn": false,
               "content": {
                 "is": "question",
                 "title": "The agent wants to run a command",
@@ -1401,6 +1626,7 @@
               "id": 25,
               "gap": 1,
               "level": 1,
+              "drawn": true,
               "content": {
                 "is": "line",
                 "what": {
@@ -1484,6 +1710,7 @@
               "id": 29,
               "gap": 5,
               "level": 1,
+              "drawn": false,
               "content": {
                 "is": "line",
                 "what": {
@@ -1568,6 +1795,7 @@
               "gap": 3,
               "level": 1,
               "isAsked": true,
+              "drawn": true,
               "content": {
                 "is": "line",
                 "what": {
@@ -1624,6 +1852,7 @@
               "id": 37,
               "gap": 1,
               "level": 1,
+              "drawn": false,
               "content": {
                 "is": "remark",
                 "text": {
@@ -1673,6 +1902,7 @@
               "id": 41,
               "gap": 5,
               "level": 1,
+              "drawn": true,
               "content": {
                 "is": "choice",
                 "device": "Server",
@@ -1729,6 +1959,7 @@
               "gap": 3,
               "level": 1,
               "isAsked": true,
+              "drawn": false,
               "content": {
                 "is": "failure",
                 "turn": "turn-1",
@@ -1783,6 +2014,7 @@
               "id": 49,
               "gap": 1,
               "level": 1,
+              "drawn": true,
               "content": {
                 "is": "footer",
                 "end": "failed",
@@ -1902,6 +2134,673 @@
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       }
+    },
+    {
+      "show": "panels",
+      "host": "3k9q-example",
+      "panels": [
+        {
+          "extension": "charts",
+          "panel": "main",
+          "title": "Charts",
+          "canRefresh": true
+        }
+      ]
+    },
+    {
+      "show": "panel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "state": {
+        "title": "",
+        "rows": null,
+        "isLate": false,
+        "problem": null,
+        "isOld": false,
+        "failed": null,
+        "question": null,
+        "isRefreshing": false,
+        "hearsKeys": false,
+        "fields": {}
+      }
+    },
+    {
+      "show": "panel",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "state": {
+        "title": "Charts",
+        "rows": [
+          {
+            "are": "rows",
+            "rows": [
+              {
+                "id": 0,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "column",
+                    "gap": 1,
+                    "children": [
+                      {
+                        "is": "text",
+                        "text": {
+                          "text": "One"
+                        },
+                        "tone": "normal",
+                        "style": "body"
+                      },
+                      {
+                        "is": "text",
+                        "text": {
+                          "text": "Two"
+                        },
+                        "tone": "normal",
+                        "style": "body"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "id": 1,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "row",
+                    "gap": 2,
+                    "children": [
+                      {
+                        "is": "text",
+                        "text": {
+                          "text": "Left"
+                        },
+                        "tone": "normal",
+                        "style": "body"
+                      },
+                      {
+                        "is": "spacer"
+                      },
+                      {
+                        "is": "text",
+                        "text": {
+                          "text": "Right"
+                        },
+                        "tone": "normal",
+                        "style": "body"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "id": 2,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "block",
+                    "gap": 3,
+                    "block": {
+                      "is": "text",
+                      "text": {
+                        "text": "From Markdown"
+                      },
+                      "heading": 2,
+                      "isThought": false,
+                      "nest": {
+                        "inside": "",
+                        "shared": 0,
+                        "markers": []
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "id": 3,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "code",
+                    "text": {
+                      "text": "fn main() {}"
+                    }
+                  }
+                }
+              },
+              {
+                "id": 4,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "diff",
+                    "text": {
+                      "text": "new"
+                    },
+                    "lines": [
+                      {
+                        "sign": "+",
+                        "number": 3,
+                        "start": 0,
+                        "end": 3
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "id": 5,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "picture",
+                    "image": {
+                      "id": "ab12",
+                      "name": "A chart",
+                      "size": [
+                        320,
+                        200
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "id": 6,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "drawing",
+                    "width": 200.0,
+                    "height": 100.0,
+                    "label": "How much is done",
+                    "shapes": [
+                      {
+                        "form": {
+                          "is": "rectangle",
+                          "x": 1.0,
+                          "y": 2.0,
+                          "width": 30.0,
+                          "height": 40.5,
+                          "radius": 4.0
+                        },
+                        "fill": "accent",
+                        "stroke": "#ff8800ff",
+                        "strokeWidth": 1.5
+                      },
+                      {
+                        "form": {
+                          "is": "circle",
+                          "x": 50.0,
+                          "y": 60.0,
+                          "radius": 7.0
+                        },
+                        "fill": "accent",
+                        "stroke": "#ff8800ff",
+                        "strokeWidth": 1.5
+                      },
+                      {
+                        "form": {
+                          "is": "line",
+                          "points": [
+                            0.0,
+                            0.0,
+                            10.0,
+                            12.5
+                          ],
+                          "isClosed": true
+                        },
+                        "fill": "accent",
+                        "stroke": "#ff8800ff",
+                        "strokeWidth": 1.5
+                      },
+                      {
+                        "form": {
+                          "is": "text",
+                          "x": 5.0,
+                          "y": 20.0,
+                          "text": "42 %",
+                          "size": 12.0,
+                          "side": 1
+                        },
+                        "fill": "accent",
+                        "stroke": "#ff8800ff",
+                        "strokeWidth": 1.5
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "id": 7,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "board",
+                    "id": "field",
+                    "label": "A field with 2 rows and 2 columns",
+                    "rows": 2,
+                    "columns": 2,
+                    "kinds": [
+                      {
+                        "strength": 0.0
+                      },
+                      {
+                        "text": "5",
+                        "isBold": true,
+                        "color": "bad",
+                        "fill": "#336699ff",
+                        "strength": 0.5,
+                        "notes": [
+                          "1",
+                          "",
+                          "3"
+                        ],
+                        "corner": "7",
+                        "title": "Five points"
+                      },
+                      {
+                        "text": "x",
+                        "strength": 0.0
+                      }
+                    ],
+                    "cells": [
+                      0,
+                      1,
+                      2,
+                      0
+                    ],
+                    "lines": "gaps",
+                    "groups": [
+                      1,
+                      1
+                    ],
+                    "rowLabels": [
+                      "a",
+                      "b"
+                    ],
+                    "columnLabels": [
+                      "1",
+                      "2"
+                    ],
+                    "height": 1.0,
+                    "cursor": [
+                      0,
+                      1
+                    ],
+                    "canTap": true,
+                    "canHold": true
+                  }
+                }
+              },
+              {
+                "id": 8,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "button",
+                    "id": "save",
+                    "label": "Save",
+                    "tone": "accent",
+                    "isDisabled": false,
+                    "isBusy": true
+                  }
+                }
+              },
+              {
+                "id": 9,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "checkbox",
+                    "id": "done",
+                    "label": "It's done",
+                    "isChecked": true,
+                    "isDisabled": false
+                  }
+                }
+              },
+              {
+                "id": 10,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "select",
+                    "id": "size",
+                    "label": "Size",
+                    "value": "large",
+                    "choices": [
+                      {
+                        "value": "large",
+                        "label": "Large"
+                      }
+                    ],
+                    "isDisabled": false
+                  }
+                }
+              },
+              {
+                "id": 11,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "input",
+                    "id": "name",
+                    "label": "Name",
+                    "placeholder": "What it's called",
+                    "hasLines": false,
+                    "isDisabled": false
+                  }
+                }
+              },
+              {
+                "id": 12,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "input",
+                    "id": "text",
+                    "label": "Text",
+                    "placeholder": null,
+                    "hasLines": true,
+                    "isDisabled": true
+                  }
+                }
+              },
+              {
+                "id": 13,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "cells",
+                    "columns": [
+                      {
+                        "side": 2,
+                        "least": 1.5,
+                        "most": 8.0
+                      }
+                    ],
+                    "cells": [
+                      {
+                        "is": "text",
+                        "text": {
+                          "text": "12"
+                        },
+                        "tone": "normal",
+                        "style": "body"
+                      }
+                    ],
+                    "isHead": true
+                  }
+                }
+              },
+              {
+                "id": 14,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "entry",
+                    "list": "files",
+                    "key": "main.rs",
+                    "inside": {
+                      "is": "text",
+                      "text": {
+                        "text": "main.rs"
+                      },
+                      "tone": "normal",
+                      "style": "body"
+                    }
+                  }
+                }
+              },
+              {
+                "id": 15,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "missing"
+                  }
+                }
+              },
+              {
+                "id": 16,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A tone"
+                    },
+                    "tone": "normal",
+                    "style": "body"
+                  }
+                }
+              },
+              {
+                "id": 17,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A tone"
+                    },
+                    "tone": "muted",
+                    "style": "body"
+                  }
+                }
+              },
+              {
+                "id": 18,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A tone"
+                    },
+                    "tone": "accent",
+                    "style": "body"
+                  }
+                }
+              },
+              {
+                "id": 19,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A tone"
+                    },
+                    "tone": "good",
+                    "style": "body"
+                  }
+                }
+              },
+              {
+                "id": 20,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A tone"
+                    },
+                    "tone": "warning",
+                    "style": "body"
+                  }
+                }
+              },
+              {
+                "id": 21,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A tone"
+                    },
+                    "tone": "bad",
+                    "style": "body"
+                  }
+                }
+              },
+              {
+                "id": 22,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A style"
+                    },
+                    "tone": "normal",
+                    "style": "heading"
+                  }
+                }
+              },
+              {
+                "id": 23,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A style"
+                    },
+                    "tone": "normal",
+                    "style": "small"
+                  }
+                }
+              },
+              {
+                "id": 24,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "text",
+                    "text": {
+                      "text": "A style"
+                    },
+                    "tone": "normal",
+                    "style": "code"
+                  }
+                }
+              },
+              {
+                "id": 25,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "board",
+                    "id": "empty",
+                    "label": "A field with nothing in it",
+                    "rows": 0,
+                    "columns": 0,
+                    "kinds": [],
+                    "cells": [],
+                    "lines": "thin",
+                    "height": 0.5
+                  }
+                }
+              },
+              {
+                "id": 26,
+                "gap": 3,
+                "content": {
+                  "is": "view",
+                  "root": {
+                    "is": "board",
+                    "id": "empty",
+                    "label": "A field with nothing in it",
+                    "rows": 0,
+                    "columns": 0,
+                    "kinds": [],
+                    "cells": [],
+                    "lines": "none",
+                    "height": 0.5
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "are": "missing",
+            "count": 980
+          }
+        ],
+        "isLate": false,
+        "problem": "The extension has crashed.",
+        "isOld": true,
+        "failed": "There's no such file.",
+        "question": "\"Delete all?\"",
+        "isRefreshing": true,
+        "hearsKeys": true,
+        "fields": {
+          "name": {
+            "text": "A name",
+            "version": 2,
+            "seen": 7,
+            "isSelected": true
+          },
+          "text": {
+            "text": "",
+            "version": 1,
+            "seen": 7
+          }
+        }
+      }
+    },
+    {
+      "show": "suggested",
+      "panel": {
+        "session": {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        },
+        "extension": "charts",
+        "panel": "main"
+      },
+      "title": "Charts"
     },
     {
       "show": "awake",

@@ -7,7 +7,9 @@
 //! another way.
 
 pub mod door;
+pub mod given;
 pub mod names;
+pub mod outgoing;
 pub mod reader;
 
 #[cfg(feature = "view")]
@@ -23,8 +25,6 @@ mod fake;
 #[cfg(feature = "view")]
 mod field;
 #[cfg(feature = "view")]
-mod given;
-#[cfg(feature = "view")]
 mod held;
 #[cfg(feature = "view")]
 pub mod keys;
@@ -34,8 +34,6 @@ mod look;
 pub mod manage;
 #[cfg(feature = "view")]
 mod menu;
-#[cfg(feature = "view")]
-mod outgoing;
 #[cfg(feature = "view")]
 mod panel;
 #[cfg(feature = "view")]

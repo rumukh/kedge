@@ -57,10 +57,10 @@ import io.github.rumukh.sepulkit.TableColumn
 import io.github.rumukh.sepulkit.Tool
 
 /** The space above a row, as a part of the size of the text. */
-private val GAPS = floatArrayOf(0f, 0.1f, 0.4f, 0.8f, 1.3f, 2.2f)
+internal val GAPS = floatArrayOf(0f, 0.1f, 0.4f, 0.8f, 1.3f, 2.2f)
 
 /** The space between a frame and what's in it. */
-private const val INSIDE = 0.8f
+internal const val INSIDE = 0.8f
 
 /** How far each list is indented. */
 private const val INDENT = 1.6f
@@ -85,6 +85,7 @@ fun RowView(item: Item, conversation: Conversation, isTop: Boolean = false) {
     val gap = space(if (isTop) 1f else GAPS[item.gap])
     // These have their space inside, because lines beside them go through it.
     val top = if (isBlock(content)) 0.dp else gap
+    if (item.drawn != null) return Drawn(item, item.drawn, gap) { ContentView(item, conversation, gap) }
     if (!item.isAsked) {
         val start = space(1.5f) * item.level
         Column(Modifier.fillMaxWidth().padding(start = start, top = top)) {
@@ -107,6 +108,22 @@ fun RowView(item: Item, conversation: Conversation, isTop: Boolean = false) {
         ) {
             ContentView(item, conversation, gap)
         }
+    }
+}
+
+/** What an extension has drawn is in one frame, so that everybody sees where it starts and ends. */
+@Composable
+private fun Drawn(item: Item, isLast: Boolean, gap: Dp, content: @Composable () -> Unit) {
+    val isFirst = item.content is Content.Extension
+    val above = if (isFirst) space(0.1f) else gap
+    val below = if (isLast) space(0.7f) else 0.dp
+    Box(
+        Modifier.fillMaxWidth()
+            .padding(top = if (isFirst) gap else 0.dp)
+            .boxed(isFirst, isLast, Color.Transparent, look.border)
+            .padding(start = space(INSIDE), top = above, end = space(INSIDE), bottom = below)
+    ) {
+        content()
     }
 }
 
@@ -136,35 +153,16 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
     when (val content = item.content) {
         is Content.Older -> Older(content) { conversation.tryAgain(item.id) }
         is Content.Prompt -> Prompt(content, item.id, conversation)
-        is Content.Text -> {
-            var style = if (content.heading > 0) look.heading(content.heading) else look.body
-            if (content.isThought) {
-                style = style.copy(color = look.quiet, fontSize = style.fontSize * 0.93f)
-            }
-            Nest(content.nest, gap) {
-                WithImages(content.images, listOf(content.text), item.id, conversation) {
-                    RichText(content.text, style, Modifier.fillMaxWidth())
-                }
-            }
-        }
-        is Content.Code ->
-            Nest(content.nest, gap) {
-                CodeBox(content.isFirst, content.isLast) {
-                    if (content.isFirst && content.info.isNotEmpty()) {
-                        val padding = Modifier.padding(horizontal = space(INSIDE))
-                        Text(content.info, padding.padding(bottom = 3.dp), style = look.small)
-                    }
-                    CodeText(content.text, space(INSIDE))
-                }
+        is Content.Text ->
+            BlockView(content, gap) {
+                WithImages(content.images, listOf(content.text), item.id, conversation, it)
             }
         is Content.Table ->
-            Nest(content.nest, gap) {
-                WithImages(content.images, content.rows.flatten(), item.id, conversation) {
-                    Table(content, item.isAsked)
-                }
+            BlockView(content, gap, item.isAsked) {
+                WithImages(content.images, content.rows.flatten(), item.id, conversation, it)
             }
-        is Content.Rule ->
-            Nest(content.nest, gap) { HorizontalDivider(Modifier.padding(vertical = space(0.4f))) }
+        is Content.Code,
+        is Content.Rule -> BlockView(content, gap)
         is Content.Line -> Line(content) { conversation.toggle(item.id) }
         is Content.Caption -> RichText(content.text, look.small)
         is Content.Images -> {
@@ -193,18 +191,75 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
                 Text(content.text)
             }
         is Content.Remark -> Remark(content)
-        is Content.Extension ->
-            Signed(Icon.Extension, look.quiet) {
-                val name = content.name
-                val text = if (name.isEmpty()) "From an extension" else "From the extension $name"
-                Text(text, style = look.small)
-            }
-        Content.Drawing -> Text("The phone can't show this part yet.", style = look.small)
+        is Content.Extension -> Extension(content) { conversation.toggle(item.id) }
+        is Content.View -> {
+            val stage =
+                remember(conversation) {
+                    Stage(conversation.key, conversation.pictures, view = conversation::view)
+                }
+            NodeView(content.root, stage)
+        }
         is Content.Question -> Question(content)
         is Content.Choice -> Choice(content, item.id, conversation)
         is Content.Failure -> Failure(content, conversation)
         is Content.Footer -> Footer(content)
         is Content.Working -> Working(content)
+    }
+}
+
+/** A part of a text in Markdown. [around] adds something to it, in the same lists and quotes. */
+@Composable
+fun BlockView(
+    content: Content,
+    gap: Dp,
+    isAsked: Boolean = false,
+    around: @Composable (@Composable () -> Unit) -> Unit = { it() },
+) {
+    when (content) {
+        is Content.Text -> {
+            var style = if (content.heading > 0) look.heading(content.heading) else look.body
+            if (content.isThought) {
+                style = style.copy(color = look.quiet, fontSize = style.fontSize * 0.93f)
+            }
+            Nest(content.nest, gap) {
+                around { RichText(content.text, style, Modifier.fillMaxWidth()) }
+            }
+        }
+        is Content.Code ->
+            Nest(content.nest, gap) {
+                CodeBox(content.isFirst, content.isLast) {
+                    if (content.isFirst && content.info.isNotEmpty()) {
+                        val padding = Modifier.padding(horizontal = space(INSIDE))
+                        Text(content.info, padding.padding(bottom = 3.dp), style = look.small)
+                    }
+                    CodeText(content.text, space(INSIDE))
+                }
+            }
+        is Content.Table -> Nest(content.nest, gap) { around { Table(content, isAsked) } }
+        is Content.Rule ->
+            Nest(content.nest, gap) { HorizontalDivider(Modifier.padding(vertical = space(0.4f))) }
+        else -> {}
+    }
+}
+
+/** Says who has drawn what's below. It can be wrong, so there's a way to the code that it's made of. */
+@Composable
+private fun Extension(extension: Content.Extension, toggle: () -> Unit) {
+    val name = extension.name
+    val showsCode = extension.showsCode
+    val text =
+        when {
+            showsCode == true -> "The extension $name can draw this"
+            name.isEmpty() -> "From an extension"
+            else -> "From the extension $name"
+        }
+    Row(Modifier.fillMaxWidth().heightIn(min = 36.dp), verticalAlignment = Alignment.CenterVertically) {
+        Picture(Icon.Extension, null, size = space(1.1f))
+        Spacer(Modifier.width(space(0.5f)))
+        Text(text, Modifier.weight(1f), style = look.small)
+        if (showsCode != null) {
+            TextButton(toggle) { Text(if (showsCode) "Draw it" else "Show the code") }
+        }
     }
 }
 
@@ -354,7 +409,7 @@ private fun Marker(marker: String) {
 
 /** The box around code. Long code is in several rows, each with a part of the box. */
 @Composable
-private fun CodeBox(
+fun CodeBox(
     isFirst: Boolean,
     isLast: Boolean,
     color: Color = look.surface,

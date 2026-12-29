@@ -12,7 +12,7 @@ use sepulkit_highlight::Kind;
 use sepulkit_transcript::{
     call::{self, Detail},
     diff::{self, Change},
-    document::{self, Frame, Gap, Older, Tone, Way, What},
+    document::{self, Frame, Older, Tone, Way, What},
     gallery,
     link::Target,
     markdown::{self, Alignment, Block, Marker, Nest},
@@ -20,7 +20,10 @@ use sepulkit_transcript::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::pictures::Image;
+use crate::{
+    parts::{self, Hands, Node},
+    pictures::Image,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +38,10 @@ pub struct Row {
     /// It's a part of what the user is asked.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_asked: bool,
+    /// An extension has drawn it, together with rows around it, and whether it's the last one of
+    /// these. Nobody should take that for something that Sepulkit says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn: Option<bool>,
     pub content: Content,
 }
 
@@ -184,9 +191,13 @@ pub enum Content {
     /// The start of something that an extension has drawn.
     Extension {
         name: String,
+        /// If it's a block of code: whether the user sees the code instead.
+        shows_code: Option<bool>,
     },
-    /// Something in there, which this version of the app can't draw yet.
-    Drawing,
+    /// Something in there, or in a panel.
+    View {
+        root: Node,
+    },
     /// The start of what the user is asked.
     Question {
         title: String,
@@ -510,16 +521,13 @@ fn without_labels(rich: &Rich) -> Text {
 pub fn row(row: &document::Row, id: u32, host: &HostId) -> Row {
     Row {
         id,
-        gap: match row.gap {
-            Gap::None => 0,
-            Gap::Tiny => 1,
-            Gap::Small => 2,
-            Gap::Medium => 3,
-            Gap::Large => 4,
-            Gap::Turn => 5,
-        },
+        gap: parts::gap(row.gap),
         level: row.level,
         is_asked: row.frame == Frame::Question,
+        drawn: match row.frame {
+            Frame::Extension { is_last } => Some(is_last),
+            Frame::None | Frame::Question => None,
+        },
         content: content(&row.content, host),
     }
 }
@@ -576,8 +584,11 @@ fn content(content: &document::Content, host: &HostId) -> Content {
         },
         From::Drawn(drawn) => Content::Extension {
             name: drawn.extension.clone(),
+            shows_code: drawn.shows_code,
         },
-        From::View(_) => Content::Drawing,
+        From::View(view) => Content::View {
+            root: parts::node(view, &Hands::default()),
+        },
         From::Question(question) => Content::Question {
             title: question.title.clone(),
             device: question.device.clone(),
@@ -636,7 +647,19 @@ fn content(content: &document::Content, host: &HostId) -> Content {
     }
 }
 
-fn from_block(block: &Block, is_thought: bool, images: Vec<Image>) -> Content {
+pub(crate) fn column(column: &markdown::Column) -> Column {
+    Column {
+        side: match column.alignment {
+            Alignment::Left => 0,
+            Alignment::Center => 1,
+            Alignment::Right => 2,
+        },
+        least: column.least,
+        most: column.most,
+    }
+}
+
+pub(crate) fn from_block(block: &Block, is_thought: bool, images: Vec<Image>) -> Content {
     let nest = nested(block);
     let text = |text: &Rich, heading: u8, nest: Nested, images| Content::Text {
         text: text.into(),
@@ -656,19 +679,7 @@ fn from_block(block: &Block, is_thought: bool, images: Vec<Image>) -> Content {
             nest,
         },
         markdown::Kind::Table(table) => Content::Table {
-            columns: table
-                .columns
-                .iter()
-                .map(|column| Column {
-                    side: match column.alignment {
-                        Alignment::Left => 0,
-                        Alignment::Center => 1,
-                        Alignment::Right => 2,
-                    },
-                    least: column.least,
-                    most: column.most,
-                })
-                .collect(),
+            columns: table.columns.iter().map(column).collect(),
             rows: table
                 .rows
                 .iter()
@@ -794,7 +805,7 @@ fn from_detail(detail: &Detail) -> Content {
     }
 }
 
-fn diff_lines(piece: &diff::Piece) -> Vec<DiffLine> {
+pub(crate) fn diff_lines(piece: &diff::Piece) -> Vec<DiffLine> {
     let mut counter = Counter::new(piece.text.text());
     let lines = piece.lines.iter().enumerate().map(|(index, line)| {
         let (start, end) = counter.range(&line.range);

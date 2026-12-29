@@ -7044,6 +7044,7 @@ version = "0.5.0"
 dependencies = [
  "ahp",
  "ahp-types",
+ "base64",
  "image",
  "jiff 0.2.46",
  "jni",
@@ -7052,6 +7053,7 @@ dependencies = [
  "sepulkit-editor",
  "sepulkit-highlight",
  "sepulkit-link",
+ "sepulkit-panels",
  "sepulkit-transcript",
  "serde",
  "serde_json",
@@ -7158,6 +7160,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-registry 0.101.0",
  "windows-sys 0.101.0",
 ]
 
@@ -7173,6 +7176,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "jiff 0.2.46",
+ "libc",
  "portable-pty",
  "raw-window-handle",
  "rusqlite",
@@ -7202,6 +7206,7 @@ dependencies = [
  "uuid",
  "vt100",
  "windows 0.62.2",
+ "windows-registry 0.101.0",
  "windows-sys 0.101.0",
 ]
 

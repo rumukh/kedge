@@ -34,7 +34,7 @@ import io.github.rumukh.sepulkit.Updates
 import io.github.rumukh.sepulkit.Wishes
 
 /** What makes sure that it's the user before a computer does something. */
-val LocalGate = staticCompositionLocalOf { Gate { act -> act() } }
+val LocalGate = staticCompositionLocalOf { Gate { _, act -> act() } }
 
 @Composable
 fun SettingsScreen(

@@ -1,5 +1,6 @@
 # Does everything with the installer for Windows that people do, on a computer that has never seen
-# Sepulkit: install, open, install again, change to the next release, go back, and remove it all.
+# Sepulkit: install, open, let it start with Windows, install again, change to the next release, go back,
+# and remove it all.
 #
 # It installs Sepulkit for real, opens windows and changes the PATH of this user. So only CI runs it, as
 # an ordinary user who isn't an administrator, see `.github/workflows/release.yml`.
@@ -32,6 +33,10 @@ $bin = "$sepulkitFolder\bin"
 $setupFolder = "$env:LOCALAPPDATA\Programs\Sepulkit"
 $shortcut = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sepulkit.lnk"
 $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sepulkit_is1'
+# What starts with Windows, and what the user has said about that in the Task Manager.
+$starting = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+$startup = "`"$bin\sepulkit-desktop.exe`" --background"
 $logs = 0
 $pictures = 0
 
@@ -99,6 +104,20 @@ function Get-Current {
 }
 
 function Get-Programs { Get-Process | Where-Object { $_.Path -like "$sepulkitFolder\*" } }
+function Get-Hosts { Get-Programs | Where-Object Name -EQ 'sepulkit-host' | ForEach-Object Id }
+
+# What starts when this user signs in. Windows itself says so.
+function Get-Startup {
+    $all = Get-CimInstance Win32_StartupCommand | Where-Object Name -EQ 'Sepulkit'
+    "$($all | ForEach-Object Command)"
+}
+
+function Get-Autostart { (Invoke-Sepulkit @('autostart', '--json') | ConvertFrom-Json).autostart }
+
+function Assert-Startup {
+    Assert ((Get-Autostart) -eq 'on' -and (Get-Startup) -eq $startup) 'it starts with Windows'
+    Assert (Test-Path "$bin\sepulkit-desktop.exe") 'and Windows finds what to start'
+}
 
 # The windows of Sepulkit's app, by the version that they belong to.
 function Get-Windows {
@@ -173,14 +192,20 @@ function Get-Traces {
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings'
     $keys = $keys | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ | ForEach-Object Name }
-    @($files) + @($keys) + "PATH: $(Get-RawPath)" | Sort-Object -Unique
+    $values = $starting, $approved | Where-Object { Test-Path $_ } | ForEach-Object {
+        $list = $_
+        (Get-Item $list).Property | Where-Object { $_ -like '*Sepulkit*' } | ForEach-Object { "$list $_" }
+    }
+    @($files) + @($keys) + @($values) + "PATH: $(Get-RawPath)" | Sort-Object -Unique
 }
 
 Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 public static class Native {
     delegate bool Look(IntPtr window, IntPtr extra);
     [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, int process);
@@ -194,6 +219,7 @@ public static class Native {
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32")] static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32")] static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
 
     static string Text(IntPtr window) {
         var text = new StringBuilder(2000);
@@ -239,6 +265,45 @@ public static class Native {
         } finally { CloseHandle(handle); }
     }
 
+    static string Describe(IntPtr window) {
+        int id;
+        GetWindowThreadProcessId(window, out id);
+        var name = "?";
+        try { name = Process.GetProcessById(id).ProcessName; } catch (ArgumentException) { }
+        var kind = new StringBuilder(100);
+        GetClassName(window, kind, kind.Capacity);
+        return name + ", " + kind + ", " + Text(window);
+    }
+
+    // Starts this program, and waits until it has ended well and another two seconds are over. Returns all
+    // windows that have come in the meantime, also if it was only for a moment.
+    public static string[] Start(string program, string arguments) {
+        var known = new List<IntPtr>();
+        var seen = new List<string>();
+        Look look = (window, extra) => {
+            if (IsWindowVisible(window) && !known.Contains(window)) {
+                known.Add(window);
+                seen.Add(Describe(window));
+            }
+            return true;
+        };
+        EnumWindows(look, IntPtr.Zero);
+        seen.Clear();
+        var start = new ProcessStartInfo(program, arguments);
+        start.UseShellExecute = false;
+        using (var process = Process.Start(start)) {
+            var all = Stopwatch.StartNew();
+            var last = Stopwatch.StartNew();
+            while (last.ElapsedMilliseconds < 2000) {
+                if (!process.HasExited) last.Restart();
+                if (all.ElapsedMilliseconds > 90000) throw new Exception(program + " doesn't end");
+                EnumWindows(look, IntPtr.Zero);
+                Thread.Sleep(5);
+            }
+            if (process.ExitCode != 0) throw new Exception(program + " has ended with " + process.ExitCode);
+        }
+        return seen.ToArray();
+    }
 }
 "@
 
@@ -292,6 +357,34 @@ try {
     Start-Sleep 3
     Wait-Window $First
 
+    Say '== The user wants it to start with Windows'
+    Assert ((Get-Autostart) -eq 'off' -and -not (Get-Startup)) "it doesn't do that by itself"
+    Invoke-Sepulkit @('autostart', 'on') | Write-Host
+    Assert-Startup
+    # As the Task Manager does it.
+    if (-not (Test-Path $approved)) { New-Item $approved -Force | Out-Null }
+    $mark = [byte[]] (3, 0, 0, 0, 0x89, 0xfe, 0xc9, 0xf6, 0xec, 0x96, 0xdd, 1)
+    New-ItemProperty $approved Sepulkit -PropertyType Binary -Value $mark -Force | Out-Null
+    Assert ((Get-Autostart) -eq 'offInWindows') 'it knows when somebody has switched it off there'
+    Invoke-Sepulkit @('autostart', 'on') | Write-Host
+    Assert-Startup
+
+    # Like after a restart of the computer, when the user signs in.
+    Get-Programs | Where-Object Name -EQ 'sepulkit-desktop' | Stop-Process -Force
+    Invoke-Sepulkit @('stop-host') | Write-Host
+    Wait-Until 'nothing runs any more' { @(Get-Programs).Count -eq 0 }
+    Assert ((Get-Startup) -match '^"(.+)" (.+)$') 'Windows has a command'
+    $seen = @([Native]::Start($Matches[1], $Matches[2]))
+    $seen | ForEach-Object { Say "a window: $_" }
+    Assert (-not ($seen -match '^(sepulkit|conhost|openconsole|windowsterminal)')) 'nobody sees anything of it'
+    $hosts = @(Get-Hosts)
+    Assert ($hosts.Count -eq 1 -and @(Get-Windows).Count -eq 0) 'it works in the background'
+    Assert ("$(Get-Content "$sepulkitFolder\logs\started-with-windows.log")" -match 'works in the background') 'the log says so'
+    Assert-Path
+    Start-Process $shortcut
+    Wait-Window $First
+    Assert ("$(Get-Hosts)" -eq "$hosts") 'the window comes when the user wants it, and finds everything'
+
     Say '== The same again'
     Remove-Item "$bin\sepulkit.exe"
     Assert ((Invoke-Setup (Setup 'first')) -eq 0) 'it installs'
@@ -306,6 +399,7 @@ try {
     Save-Picture 'the next window'
     Assert-Listed $Next
     Assert-Path
+    Assert-Startup
     Assert ((Invoke-Setup (Setup 'first')) -ne 0) "the installer of $First doesn't take it away again"
     Assert ((Get-Current) -eq $Next) "it's still $Next"
 
@@ -315,6 +409,7 @@ try {
     Wait-Settled $First
     Assert ((Invoke-Setup (Setup 'first')) -eq 0) 'the installer agrees'
     Assert-Listed $First
+    Assert-Startup
     $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "`"$Folder\next`"" -PassThru -WindowStyle Hidden
     try {
         $env:SEPULKIT_RELEASES = 'http://127.0.0.1:8123'
@@ -328,7 +423,7 @@ try {
     Wait-Window $Next
     Wait-Settled $Next
     Assert-Listed $Next
-
+    Assert-Startup
 
     Say '== It goes, and what the user has done stays'
     $code = Invoke-Setup "$setupFolder\unins000.exe" -then {
@@ -342,6 +437,7 @@ try {
     Assert (@(Get-Programs).Count -eq 0) 'nothing runs any more'
     Assert ((Get-RawPath) -eq $path) 'the PATH is as before'
     Assert (-not (Test-Path $shortcut) -and -not (Test-Path $listed)) "Windows doesn't know it any more"
+    Assert (-not (Get-Startup)) "and doesn't want to start it"
     $left = @(Get-ChildItem $sepulkitFolder -Force | ForEach-Object Name)
     Say "left: $left"
     Assert (-not ($left | Where-Object { $_ -in 'bin', 'versions', 'logs', 'lock' })) 'no program is left'
@@ -350,6 +446,8 @@ try {
     Say '== It comes back, and goes with everything, although a virus scanner has been there'
     Assert ((Invoke-Setup (Setup 'next')) -eq 0) 'it installs'
     Assert ((Invoke-Sepulkit @('show', $session)) -match 'Hello!') 'the session is there again'
+    Assert ((Get-Autostart) -eq 'off') 'it only starts with Windows if somebody wants that again'
+    Invoke-Sepulkit @('autostart', 'on') | Write-Host
     Remove-Item "$bin\sepulkit.exe"
     Assert ((Invoke-Setup "$setupFolder\unins000.exe" @('/WITHDATA')) -eq 0) "it's removed"
     Wait-Until 'the uninstaller is gone' { -not (Test-Path $setupFolder) }
@@ -382,7 +480,18 @@ try {
     Assert ((Invoke-Sepulkit @('list', '--json')) -match 'From the try') 'the session is there, with its new name'
     Assert ((Invoke-Sepulkit @('show', $session)) -match 'Hello!') 'and with everything in it'
     Assert ((Invoke-Sepulkit @('versions')) -notmatch 'Sepulkit-try') 'the programs from the try are out of it'
+
+    Say '== Somebody deletes everything by hand, and only then thinks of the uninstaller'
+    Invoke-Sepulkit @('autostart', 'on') | Write-Host
+    Invoke-Sepulkit @('stop-host') | Write-Host
+    Wait-Until 'the folder is gone' {
+        Remove-Item $sepulkitFolder -Recurse -Force -ErrorAction SilentlyContinue
+        -not (Test-Path $sepulkitFolder)
+    }
+    Assert ((Get-Startup) -eq $startup) 'Windows would still start it'
     Assert ((Invoke-Setup "$setupFolder\unins000.exe" @('/WITHDATA')) -eq 0) "it's removed"
+    Wait-Until 'the uninstaller is gone' { -not (Test-Path $setupFolder) }
+    Assert (-not (Get-Startup) -and -not (Test-Path $listed)) "Windows doesn't know it any more"
     Say 'All is well.'
 } catch {
     Say "FAILED: $_"

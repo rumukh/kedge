@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{self, ExitCode},
     sync::Arc,
 };
 
@@ -86,17 +86,30 @@ pub fn run_with(
         );
         return ExitCode::SUCCESS;
     }
-    if arguments.is_check {
-        return check();
-    }
     if arguments.draws {
         return draw();
     }
-    // Then nobody should hear anything from it either.
-    let is_test = is_test || system::is_hidden();
+    let end = match arguments.is_check {
+        true => check(),
+        // If the window is hidden, nobody should hear anything from it either.
+        false => start(arguments, is_test || system::is_hidden(), then),
+    };
+    system::end_soon();
+    end
+}
+
+/// Each way to an end leaves a line in the log. Without one, the process has crashed, or somebody
+/// else has ended it.
+fn start(
+    arguments: Arguments,
+    is_test: bool,
+    then: impl FnOnce(Running, &mut gpui_kit::AsyncApp) + 'static,
+) -> ExitCode {
     system::warm_up();
+    // Several can write into the log at the same time.
+    let process = process::id();
     let fail = |kind: &str, problem: String| {
-        tracing::error!("{problem}");
+        tracing::error!(process, "{problem}");
         eprintln!("{problem}");
         // There's no terminal behind a window.
         system::show_problem(kind, &problem, is_test);
@@ -108,6 +121,8 @@ pub fn run_with(
         (Err(error), _) | (_, Err(error)) => return fail(IN_THE_WAY, cant_start(error)),
     };
     start_log(&place.logs());
+    let version = env!("CARGO_PKG_VERSION");
+    tracing::info!(process, version, "the app starts");
     let folder = app::folder(&place);
     let lock = match arguments.last {
         // It belongs to the last app until that one says so.
@@ -116,7 +131,13 @@ pub fn run_with(
     };
     let lock = match lock {
         Ok(Some(lock)) => Arc::new(lock),
-        Ok(None) => return ExitCode::SUCCESS,
+        Ok(None) => {
+            tracing::info!(
+                process,
+                "the app ends, because another one shows its window"
+            );
+            return ExitCode::SUCCESS;
+        }
         Err(error) => return fail(IN_THE_WAY, error.to_string()),
     };
     let start = Start {
@@ -131,7 +152,10 @@ pub fn run_with(
         place,
     };
     match app::run(start, then) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            tracing::info!(process, "the app ends");
+            ExitCode::SUCCESS
+        }
         Err(error) => fail(PROBLEM, cant_start(error)),
     }
 }

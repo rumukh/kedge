@@ -25,6 +25,7 @@ import io.github.rumukh.sepulkit.ui.HearScreen
 import io.github.rumukh.sepulkit.ui.Models
 import io.github.rumukh.sepulkit.ui.News
 import io.github.rumukh.sepulkit.ui.PairScreen
+import io.github.rumukh.sepulkit.ui.PanelScreen
 import io.github.rumukh.sepulkit.ui.Scanner
 import io.github.rumukh.sepulkit.ui.SessionActions
 import io.github.rumukh.sepulkit.ui.SessionsScreen
@@ -181,7 +182,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         @Parameters(name = "{0}")
         fun screens(): List<Array<Any>> {
             val scenes =
-                listOf("reply", "work", "question", "long-question", "failure", "images").map { name ->
+                listOf("reply", "work", "question", "long-question", "failure", "images", "drawn").map { name ->
                     val told = scene(name)
                     val session = (told.first() as Show.Talk).session
                     val rows = told.filterIsInstance<Show.Rows>().flatMap { it.changes }.flatMap { it.rows }
@@ -191,7 +192,16 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     val shows =
                         if (isRead) told + Show.Ready(session, choice, Ready.Now(1)) else told
                     val screen =
-                        Screen({ phone(shows) }) { ConversationScreen(it, session, null, {}, {}) }
+                        Screen({ phone(shows) }) { ConversationScreen(it, session, null, {}, {}, {}) }
+                    arrayOf<Any>(name, screen)
+                }
+            val panels =
+                listOf("panel-todo", "panel-sudoku", "panel-time", "panel-form").map { name ->
+                    val told = scene(name).filterIsInstance<Show.Panel>()
+                    val key = told.single().panel
+                    val names = listOf(PanelName(key.extension, key.panel, "Panel", canRefresh = true))
+                    val known = Show.Panels(key.session.host, names)
+                    val screen = Screen({ phone(told + known) }) { PanelScreen(it, key) {} }
                     arrayOf<Any>(name, screen)
                 }
             val others =
@@ -206,16 +216,16 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "folder" to Screen({ phone() }) { FolderScreen(it, oneFolder) },
                     "new" to
                         Screen({ phone(listOf(newSession)) }) {
-                            ConversationScreen(it, newSession.session, null, {}, {})
+                            ConversationScreen(it, newSession.session, null, {}, {}, {})
                         },
                     "attached" to
                         Screen(::phoneWithPictures) {
-                            ConversationScreen(it, newSession.session, null, {}, {})
+                            ConversationScreen(it, newSession.session, null, {}, {}, {})
                         },
                     "away" to
                         Screen({ phoneWithoutConnection(scene("reply")) }) {
                             val session = (scene("reply").first() as Show.Talk).session
-                            ConversationScreen(it, session, null, {}, {})
+                            ConversationScreen(it, session, null, {}, {}, {})
                         },
                     "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
@@ -244,7 +254,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "change" to
                         Screen({ withNeed(phone(scene("work")), change()) }) {
                             val session = (scene("work").first() as Show.Talk).session
-                            ConversationScreen(it, session, null, {}, {})
+                            ConversationScreen(it, session, null, {}, {}, {})
                         },
                     "hear" to
                         Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, false, {}, {}) },
@@ -265,7 +275,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                             }
                         },
                 )
-            return scenes + others.map { (name, screen) -> arrayOf(name, screen) }
+            return scenes + panels + others.map { (name, screen) -> arrayOf(name, screen) }
         }
     }
 }

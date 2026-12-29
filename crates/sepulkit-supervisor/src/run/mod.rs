@@ -675,12 +675,15 @@ impl Supervisor {
         }
         self.launchers.of = Some(version.clone());
         let (versions, post) = (self.versions.clone(), self.post.clone());
-        let sepulkit = self.hosts.place.folder.clone();
+        let place = self.hosts.place.clone();
         spawn_blocking(move || {
-            if let Err(problem) = launch::update(&sepulkit, &versions, &version) {
+            if let Err(problem) = launch::update(&place.folder, &versions, &version) {
                 tracing::warn!("a launcher stays as it is for now. {problem}");
                 let _ = post.send(Event::NoLaunchers);
             }
+            // One of them is what Windows starts.
+            #[cfg(windows)]
+            crate::autostart::repair(&place);
         });
     }
 

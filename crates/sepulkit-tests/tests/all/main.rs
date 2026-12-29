@@ -2,6 +2,7 @@
 
 mod android;
 mod automations;
+mod autostart;
 mod beyond;
 mod boards;
 mod changes;
@@ -17,6 +18,10 @@ mod extension_kills;
 mod extensions;
 mod imports;
 mod kills;
+mod leaks;
+#[cfg(windows)]
+#[path = "../../../sepulkit-supervisor/tests/support/lists.rs"]
+mod lists;
 mod lockout;
 #[cfg(target_os = "linux")]
 mod network;
