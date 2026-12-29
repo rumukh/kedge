@@ -10,13 +10,16 @@ use std::{
 };
 
 use sepulkit_link::{AGENT_MARK, SESSION_MARK};
-use sepulkit_tests::script::{self, Failure, Step, call, calls, prompt, say};
+use sepulkit_tests::{
+    CLIENT_LOGS,
+    script::{self, Failure, Step, call, calls, prompt, say},
+};
 use serde_json::{Value, json};
 
 use crate::{
     copilot::{Copilot, drawn},
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
-    rig::{PATIENCE, Rig, end_of, output_within, wait_until},
+    rig::{CLI, HOST, PATIENCE, Rig, SUPERVISOR, end_of, output_within, wait_until},
 };
 
 /// What a run of `sepulkit` has left behind.
@@ -160,6 +163,27 @@ fn a_host_that_cant_start_says_why() {
     let broken = end(start(command.env("SEPULKIT_PIPE", broken)));
     assert_eq!(broken.code, 1);
     assert!(broken.err.starts_with("sepulkit: "), "{broken:?}");
+}
+
+/// Somebody who tries something out and forgets the folder doesn't reach their own sessions.
+#[test]
+fn test_programs_need_a_folder_of_their_own() {
+    let rig = Rig::new();
+    let home = rig.project().join("home");
+    fs::create_dir(&home).unwrap();
+    for program in [CLI, HOST, SUPERVISOR] {
+        let mut command = rig.command_for(program);
+        for variable in ["LOCALAPPDATA", "XDG_DATA_HOME", "HOME"] {
+            command.env(variable, &home);
+        }
+        for variable in ["SEPULKIT_FOLDER", CLIENT_LOGS] {
+            command.env_remove(variable);
+        }
+        let refused = end(start(&mut command));
+        assert_eq!(refused.code, 1, "{program}: {refused:?}");
+        assert!(refused.err.contains("only for tests"), "{refused:?}");
+    }
+    assert_eq!(fs::read_dir(home).unwrap().count(), 0);
 }
 
 /// Runs commands that have to wait for something. It only comes once each of them has said that it

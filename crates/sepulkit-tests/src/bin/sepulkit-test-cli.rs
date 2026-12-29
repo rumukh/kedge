@@ -8,10 +8,11 @@ use std::{
     sync::Arc,
 };
 
-use sepulkit_tests::{CLIENT_LOGS, hosts};
+use sepulkit_tests::{CLIENT_LOGS, hosts, needs_a_folder};
 use tracing::Level;
 
 fn main() -> ExitCode {
+    needs_a_folder();
     if let Some(folder) = env::var_os(CLIENT_LOGS) {
         let folder = Path::new(&folder);
         hosts::write_down(folder).expect("the folder for logs is there");

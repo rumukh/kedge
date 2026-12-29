@@ -3,5 +3,6 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    sepulkit_tests::needs_a_folder();
     sepulkit_host::main()
 }
