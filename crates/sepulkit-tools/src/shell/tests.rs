@@ -717,6 +717,51 @@ async fn nothing_outlives_a_call() {
     }
 }
 
+/// Otherwise, an agent believes that its build goes on in the background.
+#[tokio::test]
+async fn a_command_says_what_was_stopped_with_it() {
+    let _turn = turn().await;
+    let start = |program: &str, more: &str| {
+        format!("Start-Process {program} -NoNewWindow -RedirectStandardOutput a {more}")
+    };
+    let ping = start("ping", "-ArgumentList '-n 100 127.0.0.1'");
+    let cmd = start("cmd", "-ArgumentList '/c ping -n 100 127.0.0.1'");
+    let is_told_to_end = format!("$it = {ping} -PassThru; Stop-Process $it");
+    for shell in shells() {
+        for (command, expected) in [
+            (
+                on(&ping, "sleep 100 > a &"),
+                on("`PING`", "`sleep 100 > a`"),
+            ),
+            (
+                on(&cmd, "nohup sleep 100 & disown"),
+                on("`cmd`, `PING`", "`process "),
+            ),
+            (on(&is_told_to_end, "sleep 100 & kill $!"), ""),
+            // A compiler starts its server like this, and nobody waits for that one.
+            (
+                on(
+                    "cmd /c 'start /b ping -n 100 127.0.0.1 >a 2>&1'",
+                    "(sleep 100 > a 2>&1 &)",
+                ),
+                "",
+            ),
+        ] {
+            let mut session = Session::new();
+            let outcome = run(&mut session, &shell, command).await;
+            let text = text(&outcome);
+            if expected.is_empty() {
+                assert_eq!(text, "Exit code: 0", "{command}");
+                continue;
+            }
+            let expected =
+                format!("Exit code: 0\nStopped, because this command has ended: {expected}");
+            assert!(text.starts_with(&expected), "{command}: {text}");
+            assert!(text.contains(" If something has to finish, wait"), "{text}");
+        }
+    }
+}
+
 /// Windows says that a process has ended before it has closed its files. So the next command waits for
 /// that, or it could fail to delete a folder or to build a program again.
 #[cfg(windows)]
@@ -728,8 +773,7 @@ async fn nothing_is_in_use_after_a_call() {
         let command = "Copy-Item $env:SystemRoot\\System32\\PING.EXE; $null = Start-Process \
                        .\\PING.EXE -ArgumentList '-n 100 127.0.0.1' -NoNewWindow -PassThru \
                        -RedirectStandardOutput a";
-        let outcome = run(&mut session, &shell, command).await;
-        assert_eq!(text(&outcome), "Exit code: 0");
+        run(&mut session, &shell, command).await;
         // This is what every command does first.
         process::settle();
         fs::remove_dir_all(session.folder()).unwrap();
@@ -1272,7 +1316,7 @@ async fn processes_get_time_to_clean_up() {
          while [ ! -e a ] || [ ! -e b ]; do sleep 0.02; done";
     let begun = Instant::now();
     let outcome = run(&mut session, shell, command).await;
-    assert_eq!(text(&outcome), "Exit code: 0");
+    assert_eq!(outcome.details["exit_code"], json!(0));
     assert!(
         begun.elapsed() < Duration::from_secs(3),
         "{:?}",
