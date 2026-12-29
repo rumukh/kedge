@@ -299,6 +299,8 @@ pub const ALL: &[Test] = &[
         let part = Process::start(&rig, "host");
         rig.wait_for_file("works");
         rig.kill_host();
+        // The next one could be there before the window has seen that this one is gone.
+        rig.wait_for_file("written");
         rig.start_host();
         part.finish();
     }),
@@ -2242,6 +2244,7 @@ async fn while_the_host_restarts(app: &mut Driver) {
     // Nobody has to wait for the host to write something.
     app.write(&prompt("While it's away", &[say("Back")]));
     app.press("enter");
+    tell_the_rig("written");
     app.until_it("connection", |frame, cx| {
         frame.hosts().read(cx).here().is_connected()
     })
