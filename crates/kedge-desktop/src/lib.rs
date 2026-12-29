@@ -21,6 +21,7 @@ pub mod link;
 pub mod memory;
 pub mod message;
 pub mod note;
+pub mod outbox;
 #[cfg(feature = "view")]
 pub mod program;
 pub mod sessions;

@@ -14,9 +14,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use super::{Pane, When, outbox::Sending};
+use super::{Pane, When};
 use crate::{
-    message,
+    outbox::Sending,
     view::{commands, icon::Icon, look::Look as _},
     words,
 };
@@ -49,14 +49,10 @@ impl Pane {
     fn listed(&self, cx: &App) -> Vec<String> {
         let waiting = self.all_waiting(cx).into_iter();
         let waiting = waiting.map(|waiting| waiting.id.clone());
-        let sending = self.on_their_way(cx).map(|sending| sending.name.clone());
-        waiting.chain(sending).collect()
-    }
-
-    /// Only those that take a while, or the list would flicker with every prompt.
-    fn on_their_way<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Sending> {
-        let sending = self.outbox.iter().filter(|sending| sending.is_slow());
-        sending.filter(|sending| !sending.is_removal() && !self.is_shown(&sending.name, cx))
+        let sending = self.outbox.slow(self.state(cx));
+        waiting
+            .chain(sending.map(|sending| sending.name.clone()))
+            .collect()
     }
 
     pub fn focus_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -107,14 +103,10 @@ impl Pane {
 
     /// Loads it into the editor. The draft comes back afterwards.
     fn change_waiting(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // A new version that's still here is what the user sees.
         let is_connected = self.host(cx).is_connected();
-        let prompt = match self.outbox.hold(id, is_connected) {
-            Some(prompt) => prompt,
-            None => match self.settled(id, cx) {
-                Some(waiting) => message::prompt(&waiting.message),
-                None => return,
-            },
+        let chat = self.state(cx);
+        let Some(prompt) = self.outbox.hold(id, chat, is_connected) else {
+            return;
         };
         self.editor
             .update(cx, |editor, cx| editor.change(id, prompt, cx));
@@ -208,13 +200,13 @@ impl Pane {
                 self.waiting_prompt(index, waiting, selected == Some(index), cx)
             })
             .collect();
-        let sending = self.on_their_way(cx).map(|sending| {
+        let sending = self.outbox.slow(self.state(cx)).map(|sending| {
             let line = (sending.name.clone(), sending.line.clone());
             (line, sending.when, self.on_its_way(sending, cx))
         });
         for ((name, line), when, note) in sending.collect::<Vec<_>>() {
             let index = rows.len();
-            let row = self.waiting_line(when, line, cx);
+            let row = self.waiting_line(when, line.into(), cx);
             let row = row.child(self.note(note, cx));
             rows.push(self.sending_prompt(index, name, row, selected == Some(index), cx));
         }
@@ -296,7 +288,7 @@ impl Pane {
             return "you're changing it".into();
         }
         match &sending.problem {
-            Some(problem) if sending.is_stuck || host.is_connected() => problem.clone(),
+            Some(problem) if sending.is_stuck || host.is_connected() => problem.into(),
             _ if host.is_connected() => "Sending…".into(),
             _ => {
                 let place = host.place().unwrap_or("the host");
@@ -450,12 +442,12 @@ impl Pane {
         let line = line.unwrap_or_else(|| {
             let line = words::first_line(&waiting.message.text, LINE);
             match line.is_empty() {
-                true => "An image".into(),
-                false => line.into(),
+                true => "An image".to_owned(),
+                false => line,
             }
         });
         let theme = cx.theme();
-        self.waiting_line(when, line, cx)
+        self.waiting_line(when, line.into(), cx)
             .id(("waiting", index))
             .when(is_changing, |row| row.text_color(cx.quiet()))
             .map(|row| match is_selected {

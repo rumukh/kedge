@@ -81,6 +81,9 @@ pub enum Order {
         text: String,
         when: When,
     },
+    /// The user doesn't want to send this any more, wherever it waits. `prompt` is the ID from
+    /// [`Waiting`].
+    TakeBack { session: SessionKey, prompt: String },
 }
 
 /// A row of a question that's on the screen, or a part of it.
@@ -130,6 +133,8 @@ pub enum Show {
     },
     /// What the user was writing there the last time. It only comes when a conversation is opened.
     Draft { session: SessionKey, text: String },
+    /// The host didn't want this prompt. So it's a part of the draft again, before the rest of it.
+    Returned { session: SessionKey, text: String },
     /// Something that the user may want to know, wherever they are.
     Notice { notice: Notice },
     /// That isn't so any more.

@@ -120,9 +120,13 @@ fn orders() -> Vec<Order> {
             when: When::Now,
         },
         Order::Send {
-            session,
+            session: session.clone(),
             text: "And then?".into(),
             when: When::Later,
+        },
+        Order::TakeBack {
+            session,
+            prompt: "prompt-1".into(),
         },
     ]
 }
@@ -148,6 +152,7 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Resume { .. } => 14,
         Order::Write { .. } => 15,
         Order::Send { .. } => 16,
+        Order::TakeBack { .. } => 17,
     }
 }
 
@@ -297,6 +302,10 @@ fn shows() -> Vec<Show> {
             session: session.clone(),
             text: "Half a thou".into(),
         },
+        Show::Returned {
+            session: session.clone(),
+            text: "And then?".into(),
+        },
         Show::NoticeOver { session },
         Show::Problem {
             text: "That didn't work.".into(),
@@ -322,6 +331,7 @@ fn kind_of_show(show: &Show) -> usize {
         Show::NoticeOver { .. } => 8,
         Show::Problem { .. } => 9,
         Show::Crashed => 10,
+        Show::Returned { .. } => 11,
     }
 }
 
@@ -583,8 +593,8 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 16));
-    assert!(has_all(shows.iter().map(kind_of_show), 10));
+    assert!(has_all(orders.iter().map(kind_of_order), 17));
+    assert!(has_all(shows.iter().map(kind_of_show), 11));
     assert!(has_all(contents().iter().map(kind_of_content), 19));
     come_back(&orders);
     come_back(&shows);

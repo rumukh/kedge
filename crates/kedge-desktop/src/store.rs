@@ -16,10 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ahp_types::{
-    common::Uri,
-    state::{MessageAttachment, ModelSelection},
-};
+use ahp_types::{common::Uri, state::ModelSelection};
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
@@ -33,10 +30,10 @@ use crate::{
     folder::Folder,
     host::Skill,
     key::{HostId, SessionKey},
+    outbox::OnItsWay,
     sessions::By,
     settings::Settings,
     words,
-    work::When,
 };
 
 const SETTINGS: &str = "settings.json";
@@ -214,7 +211,8 @@ pub struct Saved {
     /// older version of Kedge only knows this about them, and not [`Self::outbox`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later: Vec<PromptId>,
-    /// All prompts on their way to the host, in this order.
+    /// All prompts on their way to the host, in this order. What they say is in the draft, except for
+    /// those that the user has taken back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<OnItsWay>,
     /// Those of the sent prompts in the draft that are commands of extensions. Nobody knows whether
@@ -224,31 +222,6 @@ pub struct Saved {
     /// The session doesn't exist before its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Start>,
-}
-
-/// A prompt on its way to the host. What it says is in the draft, unless the user has taken it back.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OnItsWay {
-    pub id: PromptId,
-    /// What the host calls it. A prompt that the user changes on its way keeps this name.
-    pub name: String,
-    pub what: What,
-    pub when: When,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelSelection>,
-    /// Attachments that the editor doesn't know.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kept: Vec<MessageAttachment>,
-}
-
-/// What a prompt does with those that wait at the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum What {
-    New,
-    /// Also makes a new one of it if the host doesn't have it.
-    Change,
-    Remove,
 }
 
 /// What the user has chosen for a new session.

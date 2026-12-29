@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -68,28 +69,30 @@ fun Composer(conversation: Conversation, about: About) {
                     Text(note.text, style = look.small)
                 }
             }
-            about.waiting.forEach { WaitingPrompt(it) }
+            about.waiting.forEach { WaitingPrompt(it) { conversation.takeBack(it) } }
             Field(conversation, about)
         }
     }
 }
 
 @Composable
-private fun WaitingPrompt(prompt: Waiting) {
+private fun WaitingPrompt(prompt: Waiting, takeBack: () -> Unit) {
     val shape = RoundedCornerShape(10.dp)
-    Column(
-        Modifier.fillMaxWidth()
-            .background(look.surface, shape)
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+    Row(
+        Modifier.fillMaxWidth().background(look.surface, shape).padding(start = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(prompt.line, style = look.line, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        val state =
-            when {
-                !prompt.isThere -> prompt.problem ?: "Waits for the connection"
-                prompt.`when` == When.Now -> "At the agent's next step"
-                else -> "After this turn"
-            }
-        Text(state, style = look.small)
+        Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+            Text(prompt.line, style = look.line, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val state =
+                when {
+                    !prompt.isThere -> prompt.problem ?: "Waits for the connection"
+                    prompt.`when` == When.Now -> "At the agent's next step"
+                    else -> "After this turn"
+                }
+            Text(state, style = look.small)
+        }
+        IconButton(takeBack) { Picture(Icon.Cross, "Don't send it", size = 18.dp) }
     }
 }
 

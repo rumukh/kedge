@@ -151,6 +151,14 @@
       },
       "text": "And then?",
       "when": "later"
+    },
+    {
+      "do": "takeBack",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "prompt": "prompt-1"
     }
   ],
   "shows": [
@@ -1266,6 +1274,14 @@
         "session": "ahp-session:/example"
       },
       "text": "Half a thou"
+    },
+    {
+      "show": "returned",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "And then?"
     },
     {
       "show": "noticeOver",

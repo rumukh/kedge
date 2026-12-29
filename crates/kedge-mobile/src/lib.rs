@@ -21,6 +21,7 @@
 //! - [`list`]: the list of sessions.
 //! - [`phone`]: the task that has all of it.
 
+mod desk;
 pub mod list;
 pub mod message;
 mod pace;

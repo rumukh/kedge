@@ -23,7 +23,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use crate::{
-    pair::{self, Line},
+    pair::{self, Line, Weather},
     rig::{PATIENCE, Rig, Talk, wait_until},
 };
 
@@ -85,12 +85,17 @@ impl Screen {
             Show::Draft { session, text } => {
                 self.talks.entry(name(&session)).or_default().draft = text;
             }
+            Show::Returned { session, text } => {
+                let talk = self.talks.entry(name(&session)).or_default();
+                talk.draft = text;
+            }
             Show::Notice { notice } => {
                 self.notices.retain(|it| it.session != notice.session);
                 self.notices.push(notice);
             }
             Show::NoticeOver { session } => self.notices.retain(|it| it.session != session),
             Show::Problem { text } => self.problems.push(text),
+            Show::Crashed => panic!("the core has crashed"),
         }
     }
 }
@@ -488,4 +493,81 @@ async fn whatever_was_written_is_there_after_a_restart() {
     });
     app.open(&talk);
     assert_eq!(app.screen.talks[&talk.session].draft, "Half a thou");
+}
+
+/// Somebody writes in the underground, and Android ends the app before there's a network again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_without_a_connection_arrives_once() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    app.send(&talk, &prompt("One", &[say("First.")]), When::Later);
+    app.send(&talk, &prompt("Two", &[say("Second.")]), When::Later);
+    app.send(&talk, "Never mind", When::Later);
+    let waiting = |screen: &Screen| -> Vec<String> {
+        let waiting = screen.talks[&talk.session].about.waiting.iter();
+        waiting.map(|it| it.line.clone()).collect()
+    };
+    let all = app.until("the prompts", |screen| {
+        let talk = &screen.talks[&talk.session].about;
+        (talk.waiting.len() == 3).then(|| talk.waiting.clone())
+    });
+    assert!(all.iter().all(|prompt| !prompt.is_there));
+    app.order(Order::TakeBack {
+        session: app.key(&talk),
+        prompt: all[2].id.clone(),
+    });
+    app.until("one less", |screen| {
+        (waiting(screen).len() == 2).then_some(())
+    });
+
+    app.restart();
+    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.order(Order::Open {
+        session: app.key(&talk),
+    });
+    app.until("the prompts after a restart", |screen| {
+        let talk = screen.talks.get(&talk.session)?;
+        (talk.about.waiting.len() == 2).then_some(())
+    });
+    line.set(Weather::Fine);
+    app.wait_for_words(&talk, "Second.");
+    app.until("nothing that waits", |screen| {
+        waiting(screen).is_empty().then_some(())
+    });
+    there
+        .until("both turns", |it| {
+            (it.chat(&talk).turns.len() == 2).then_some(())
+        })
+        .await;
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the agent has heard each of them once"
+    );
+    assert!(app.screen.problems.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_that_nobody_wants_comes_back() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::ViewOnly).await;
+    app.open(&talk);
+    app.send(&talk, "Do it", When::Now);
+    let text = app.until("the prompt", |screen| {
+        let draft = &screen.talks[&talk.session].draft;
+        (!draft.is_empty()).then(|| draft.clone())
+    });
+    assert_eq!(text, "Do it");
+    app.until("a reason", |screen| screen.problems.first().map(drop));
+    app.restart();
+    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.open(&talk);
+    assert_eq!(app.screen.talks[&talk.session].draft, "Do it");
 }

@@ -210,6 +210,11 @@ impl Draft {
         &self.sent
     }
 
+    /// For an app that has no editor and keeps these itself.
+    pub fn with_sent(self, sent: Vec<Outgoing>) -> Self {
+        Self { sent, ..self }
+    }
+
     /// Whether nothing would be lost without it.
     pub fn is_empty(&self) -> bool {
         self.prompt.parts.is_empty()

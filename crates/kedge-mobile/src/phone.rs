@@ -15,7 +15,6 @@ use ahp_types::{
     errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND},
     state::{ChatState, ModelSelection, PendingMessageKind},
 };
-use kedge_core::id::PromptId;
 use kedge_desktop::{
     host::{self, Device, Host, News},
     key::{HostId, SessionKey},
@@ -23,11 +22,11 @@ use kedge_desktop::{
     memory::Notebook,
     message as prompts,
     note::Note,
+    outbox::{self, Destination, Ended, Outcome},
     sessions::{Moment, State as SessionState},
-    store::{self, Saved, State, Store},
-    work::{When, insist},
+    store::{self, State, Store},
+    work::When,
 };
-use kedge_editor::Prompt;
 use kedge_link::{
     client::{Failure, Options, Patience, Target},
     remote::{
@@ -43,10 +42,11 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::spawn_blocking,
-    time::{sleep, sleep_until},
+    time::{sleep, sleep_until, timeout},
 };
 
 use crate::{
+    desk::Desk,
     list::{self, Wanted},
     message::{self, Connection, Notice, NoticeKind, Order, Pairing, Show},
     pace::Pace,
@@ -61,6 +61,10 @@ const KEPT: usize = 3;
 
 const HOSTS_PAUSE: Duration = Duration::from_millis(100);
 const LIST_PAUSE: Duration = Duration::from_millis(250);
+
+/// A prompt goes out after this, even if it isn't on the disk yet. If that's full, waiting doesn't
+/// help.
+const LONGEST_SAVE: Duration = Duration::from_secs(1);
 
 /// Where the user is in a conversation is saved this often at most.
 const SAVE_PAUSE: Duration = Duration::from_secs(1);
@@ -106,7 +110,7 @@ impl Phone {
             connector: engine.connector(),
             store,
             state: State::default(),
-            drafts: Vec::new(),
+            desks: Vec::new(),
             hosts: Vec::new(),
             talks: Vec::new(),
             is_visible: false,
@@ -162,7 +166,7 @@ struct Core {
     store: Store,
     /// Where the user was in each conversation.
     state: State,
-    drafts: Vec<Saved>,
+    desks: Vec<Desk>,
     known: Known,
     hosts: Vec<Host>,
     /// The ones that were open lately. The last one comes first.
@@ -257,6 +261,7 @@ impl Core {
     fn show_talk(&mut self, index: usize, now: Instant) -> Option<Instant> {
         let session = self.talks[index].key.clone();
         let host = self.hosts.iter().find(|host| host.id == session.host);
+        let desk = self.desks.iter().find(|desk| desk.session == session);
         let talk = &mut self.talks[index];
         let chat = host.and_then(|host| host.chat(&talk.chat));
         let rows = talk.take_rows(chat, now);
@@ -265,7 +270,7 @@ impl Core {
         let is_open = talk.is_open;
         let mut shows = Vec::new();
         if is_open && talk.about.take(now) {
-            let about = about(host, talk, now);
+            let about = about(host, talk, desk, now);
             if talk.told.as_ref() != Some(&about) {
                 talk.told = Some(about.clone());
                 shows.push(Show::Talk {
@@ -390,12 +395,13 @@ impl Core {
                     talk.resume(turn);
                 }
             }
-            Order::Write { session, text } => self.write(&session, text),
+            Order::Write { session, text } => self.write(&session, &text),
             Order::Send {
                 session,
                 text,
                 when,
-            } => self.send(&session, &PromptId::new().to_string(), text, when),
+            } => self.send(&session, &text, when),
+            Order::TakeBack { session, prompt } => self.take_back(&session, &prompt),
         }
     }
 
@@ -427,7 +433,8 @@ impl Core {
     fn load(&mut self) {
         let loaded = store::load(self.store.folder());
         self.state = loaded.state;
-        self.drafts = loaded.drafts;
+        self.desks = loaded.drafts.into_iter().map(Desk::unpack).collect();
+        self.store.started_well();
         match self.known.list() {
             Ok(devices) => self.set_devices(&devices),
             Err(error) => {
@@ -484,8 +491,10 @@ impl Core {
             talk.trouble = Some(Trouble::Gone);
             talk.about.note();
         }
-        for saved in self.drafts.extract_if(.., |it| it.session.host == *id) {
-            self.store.remove_draft(&saved.session, &saved.chat);
+        for mut desk in self.desks.extract_if(.., |it| it.session.host == *id) {
+            // Otherwise, prompts from long ago would go out if the two are paired again.
+            desk.outbox.give_back();
+            self.store.remove_draft(&desk.session, &desk.chat);
         }
         let memory = self.memory(id);
         self.spawn(blocking(move || fs::remove_file(memory)), |_, _| {});
@@ -575,6 +584,7 @@ impl Core {
         self.hear_news(id, news);
         if is_welcome {
             self.tell_seen(id);
+            self.deliver_all(id);
         }
     }
 
@@ -692,8 +702,8 @@ impl Core {
         talk.told = None;
         talk.about.note();
         talk.show_from_start();
-        let draft = self.drafts.iter().find(|saved| saved.session == session);
-        let text = draft.map(|saved| saved.draft.prompt().plain_text());
+        let desk = self.desks.iter().find(|desk| desk.session == session);
+        let text = desk.map(|desk| desk.draft.plain_text());
         self.tell(Show::Draft {
             session: session.clone(),
             text: text.unwrap_or_default(),
@@ -829,37 +839,68 @@ impl Core {
 
     // Prompts.
 
-    fn write(&mut self, session: &SessionKey, text: String) {
-        let index = self.drafts.iter().position(|it| it.session == *session);
-        let saved = Saved {
-            session: session.clone(),
-            chat: session.chat(),
-            draft: match text.is_empty() {
-                true => Prompt::default().into(),
-                false => Prompt::from(text.as_str()).into(),
-            },
-            later: Vec::new(),
-            outbox: Vec::new(),
-            orders: Vec::new(),
-            start: None,
-        };
-        self.store.save_draft(saved.clone());
-        match index {
-            Some(index) => self.drafts[index] = saved,
-            None => self.drafts.push(saved),
+    fn desk(&mut self, session: &SessionKey) -> &mut Desk {
+        let index = self.desks.iter().position(|desk| desk.session == *session);
+        let index = index.unwrap_or_else(|| {
+            self.desks.push(Desk::new(session.clone()));
+            self.desks.len() - 1
+        });
+        &mut self.desks[index]
+    }
+
+    /// Saves what the user has written in a conversation, and brings what they have sent to the host.
+    fn desk_changed(&mut self, session: &SessionKey) {
+        let saved = self.desk(session).pack();
+        self.store.save_draft(saved);
+        self.deliver(session);
+        if let Some(talk) = self.talk(session) {
+            talk.about.note();
         }
     }
 
-    fn send(&mut self, session: &SessionKey, id: &str, text: String, when: When) {
+    fn write(&mut self, session: &SessionKey, text: &str) {
+        let desk = self.desk(session);
+        desk.write(text);
+        let saved = desk.pack();
+        self.store.save_draft(saved);
+    }
+
+    fn send(&mut self, session: &SessionKey, text: &str, when: When) {
+        let chat = self.host(&session.host);
+        let chat = chat.and_then(|host| host.chat(&session.chat())).cloned();
+        self.desk(session).send(text, when, chat.as_ref());
+        self.desk_changed(session);
+        // It only gets a word if it takes a while.
+        let (session, pause) = (
+            session.clone(),
+            outbox::PATIENCE + Duration::from_millis(20),
+        );
+        self.spawn(async move { sleep(pause).await }, move |core, ()| {
+            if let Some(talk) = core.talk(&session) {
+                talk.about.note();
+            }
+        });
+    }
+
+    fn take_back(&mut self, session: &SessionKey, prompt: &str) {
         let Some(host) = self.host(&session.host) else {
             return;
         };
-        let (link, chat, id) = (host.link.clone(), session.chat(), id.to_owned());
-        let message = prompts::message(&Prompt::from(text.as_str()), None, Vec::new());
-        let work = async move {
-            let send = async || link.prompt(&chat, &id, &message, when).await;
-            insist(send, |_| {}).await
+        let (link, name) = (host.link.clone(), session.chat());
+        let chat = host.chat(&name).cloned();
+        if let Some(desk) = self.desks.iter_mut().find(|it| it.session == *session)
+            && desk.outbox.take_back(prompt, chat.as_ref()).is_some()
+        {
+            return self.desk_changed(session);
+        }
+        let waiting = chat.as_ref();
+        let waiting = waiting.and_then(|chat| outbox::find_waiting(chat, prompt));
+        let Some(when) = waiting.map(|waiting| When::of(waiting.kind)) else {
+            // The agent has just got it.
+            return;
         };
+        let prompt = prompt.to_owned();
+        let work = async move { link.remove_waiting(&name, &prompt, when).await };
         self.spawn(work, |core, done| {
             if let Err(problem) = done {
                 core.tell(Show::Problem {
@@ -867,9 +908,82 @@ impl Core {
                 });
             }
         });
-        self.write(session, String::new());
     }
 
+    /// Takes the next prompt to the host, unless there's one on its way already.
+    fn deliver(&mut self, session: &SessionKey) {
+        let Some(host) = self.hosts.iter().find(|host| host.id == session.host) else {
+            return;
+        };
+        let mut desks = self.desks.iter_mut();
+        let Some(desk) = desks.find(|desk| desk.session == *session) else {
+            return;
+        };
+        let Some(delivery) = desk.outbox.deliver(None, host.is_connected()) else {
+            return;
+        };
+        let to = Destination {
+            link: host.link.clone(),
+            place: host.place().map(str::to_owned),
+            session: session.session.clone(),
+            chat: desk.chat.clone(),
+            start: None,
+            turns: TURNS,
+        };
+        let written = self.store.written();
+        let saved = async move { drop(timeout(LONGEST_SAVE, written).await) };
+        let (events, late) = (self.events.clone(), session.clone());
+        let tell = move |delay| {
+            let session = late.clone();
+            let _ = events.send(Event::Then(Box::new(move |core| {
+                core.desk(&session).outbox.delayed(delay);
+                if let Some(talk) = core.talk(&session) {
+                    talk.about.note();
+                }
+            })));
+        };
+        let session = session.clone();
+        self.spawn(delivery.run(to, saved, tell), move |core, outcome| {
+            if let Some(outcome) = outcome {
+                core.delivered(&session, outcome);
+            }
+        });
+    }
+
+    fn delivered(&mut self, session: &SessionKey, outcome: Outcome) {
+        let mut desks = self.desks.iter_mut();
+        let Some(desk) = desks.find(|desk| desk.session == *session) else {
+            return;
+        };
+        match desk.outbox.ended(outcome) {
+            None => return,
+            Some(Ended::Stuck | Ended::Arrived(_) | Ended::Ready(_)) => {}
+            Some(Ended::Refused(sending, _)) if sending.is_removal() => {}
+            Some(Ended::Refused(sending, problem)) => {
+                // It's nowhere else any more.
+                let text = desk.put_back(&sending.prompt);
+                self.tell(Show::Returned {
+                    session: session.clone(),
+                    text,
+                });
+                self.tell(Show::Problem { text: problem });
+            }
+        }
+        self.desk_changed(session);
+    }
+
+    /// There's a connection again, so everything that waited goes out.
+    fn deliver_all(&mut self, id: &HostId) {
+        let desks = self.desks.iter_mut();
+        let desks = desks.filter(|desk| desk.session.host == *id && !desk.outbox.is_empty());
+        let waiting: Vec<SessionKey> = desks
+            .map(|desk| {
+                desk.outbox.connected();
+                desk.session.clone()
+            })
+            .collect();
+        waiting.iter().for_each(|session| self.deliver(session));
+    }
     // What the user has seen, and what they should know.
 
     /// Somebody who looks at a conversation has seen what's new in it.
@@ -1025,7 +1139,7 @@ fn show_host(host: &Host, now: Instant) -> message::Host {
 }
 
 /// Everything about a conversation, except for its rows.
-fn about(host: Option<&Host>, talk: &Talk, now: Instant) -> message::Talk {
+fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) -> message::Talk {
     let trouble = talk.trouble.as_ref();
     let is_gone = host.is_none() || trouble == Some(&Trouble::Gone);
     let trouble = match trouble {
@@ -1071,7 +1185,7 @@ fn about(host: Option<&Host>, talk: &Talk, now: Instant) -> message::Talk {
         is_gone,
         is_coming: !talk.is_there(),
         notes: notes.collect(),
-        waiting: chat.map(waiting).unwrap_or_default(),
+        waiting: waiting(chat, desk),
     }
 }
 
@@ -1085,16 +1199,25 @@ fn describe(choice: &ModelSelection, host: &Host) -> String {
     }
 }
 
-/// The prompts that wait at the host, in the order in which the agent gets them.
-fn waiting(chat: &ChatState) -> Vec<message::Waiting> {
-    let mut waiting: Vec<_> = chat.queued_messages.iter().flatten().collect();
-    waiting.sort_by_key(|it| it.kind != Some(PendingMessageKind::Steering));
-    let waiting = waiting.into_iter().map(|waiting| message::Waiting {
+/// The prompts that the agent doesn't have yet, in the order in which it gets them.
+fn waiting(chat: Option<&ChatState>, desk: Option<&Desk>) -> Vec<message::Waiting> {
+    let there = chat.and_then(|chat| chat.queued_messages.as_ref());
+    let mut there: Vec<_> = there.into_iter().flatten().collect();
+    there.sort_by_key(|it| it.kind != Some(PendingMessageKind::Steering));
+    let there = there.into_iter().map(|waiting| message::Waiting {
         id: waiting.id.clone(),
         line: prompts::line(&prompts::prompt(&waiting.message)),
         when: When::of(waiting.kind),
         is_there: true,
         problem: None,
     });
-    waiting.collect()
+    let here = desk.into_iter().flat_map(|desk| desk.outbox.slow(chat));
+    let here = here.map(|sending| message::Waiting {
+        id: sending.name.clone(),
+        line: sending.line.clone(),
+        when: sending.when,
+        is_there: false,
+        problem: sending.problem.clone(),
+    });
+    there.chain(here).collect()
 }

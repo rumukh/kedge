@@ -98,6 +98,10 @@ sealed interface Order {
     @Serializable
     @SerialName("send")
     data class Send(val session: SessionKey, val text: String, val `when`: When) : Order
+
+    @Serializable
+    @SerialName("takeBack")
+    data class TakeBack(val session: SessionKey, val prompt: String) : Order
 }
 
 @Serializable
@@ -151,6 +155,10 @@ sealed interface Show {
     @Serializable
     @SerialName("draft")
     data class Draft(val session: SessionKey, val text: String) : Show
+
+    @Serializable
+    @SerialName("returned")
+    data class Returned(val session: SessionKey, val text: String) : Show
 
     @Serializable
     @SerialName("notice")

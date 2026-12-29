@@ -73,6 +73,7 @@ class Phone(private val send: (Order) -> Unit) {
             is Show.Rows -> conversation(show.session).take(show)
             is Show.Ready -> conversation(show.session).ready[show.question] = show.ready
             is Show.Draft -> conversation(show.session).start(show.text)
+            is Show.Returned -> conversations[show.session]?.takeBack(show.text)
             is Show.Notice -> notices[show.notice.session] = show.notice
             is Show.NoticeOver -> notices.remove(show.session)
             is Show.Problem -> if (show.text !in problems) problems += show.text
@@ -130,6 +131,16 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
             hasDraft = true
         }
     }
+
+    /** The host didn't want this, so the user has it again. */
+    fun takeBack(text: String) {
+        if (hasDraft) {
+            draft.edit { insert(0, if (length == 0) text else "$text\n\n") }
+        }
+    }
+
+    /** The user doesn't want to send this prompt any more. */
+    fun takeBack(prompt: Waiting) = send(Order.TakeBack(key, prompt.id))
 
     /** Saves the draft, if it's another one than the last time. */
     fun save() {
