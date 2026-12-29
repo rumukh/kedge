@@ -42,6 +42,18 @@ impl Folder {
         last.unwrap_or(&self.0)
     }
 
+    /// `None` if the path isn't complete.
+    ///
+    /// Before another device has answered, nobody knows its [`Paths`]. But a complete path says
+    /// itself which system it's from.
+    pub fn uri(&self) -> Option<Uri> {
+        let style = match is_posix(&self.0) {
+            true => PathStyle::Posix,
+            false => PathStyle::Windows,
+        };
+        files::uri_there(&self.0, style, "")
+    }
+
     /// Something in this folder. Its path is relative and has `/`.
     pub fn join(&self, path: &str) -> String {
         let start = self.0.trim_end_matches(is_separator(&self.0));
@@ -61,6 +73,16 @@ fn is_posix(path: &str) -> bool {
 fn is_separator(path: &str) -> impl Fn(char) -> bool + Copy + use<> {
     let is_posix = is_posix(path);
     move |it| it == '/' || !is_posix && it == '\\'
+}
+
+/// The path of a file on any computer, the way it's written there. `None` if it's not the URI of a
+/// file.
+///
+/// It needs no [`Paths`] for the same reason as [`Folder::uri`]: only those of Windows have a drive
+/// or a server.
+pub fn path_of(uri: &str) -> Option<String> {
+    let path = |style| files::path_there(uri, style);
+    path(PathStyle::Windows).or_else(|| path(PathStyle::Posix))
 }
 
 fn parts(path: &str) -> impl Iterator<Item = &str> {
@@ -96,21 +118,11 @@ impl Paths {
 
     /// `None` if it's not the URI of a folder there.
     pub fn folder(&self, uri: &str) -> Option<Folder> {
-        self.path(uri).map(Folder)
+        files::path_there(uri, self.style).map(Folder)
     }
 
-    /// The same for a file.
-    pub fn path(&self, uri: &str) -> Option<String> {
-        files::path_there(uri, self.style)
-    }
-
-    /// `None` if it can't be a path there.
-    pub fn uri(&self, folder: &Folder) -> Option<Uri> {
-        self.entered(&folder.0)
-    }
-
-    /// The same for what a user has entered. `~` is their home folder, and so is the start of a path
-    /// that isn't complete.
+    /// The URI of what a user has entered. `~` is their home folder, and so is the start of a path
+    /// that isn't complete. `None` if it can't be a path there.
     pub fn entered(&self, path: &str) -> Option<Uri> {
         let home = self.home.as_ref();
         let home = home.and_then(|home| files::uri_there(&home.0, self.style, ""));
@@ -307,8 +319,13 @@ mod tests {
             assert_eq!(folder.as_str(), path);
             assert_eq!(folder.name(), name);
             assert_eq!(paths.show(&folder), shown);
-            assert_eq!(paths.uri(&folder).as_deref(), Some(uri));
+            assert_eq!(folder.uri().as_deref(), Some(uri));
+            assert_eq!(path_of(uri).as_deref(), Some(path));
         }
+        let share = "file://server/share/a.txt";
+        assert_eq!(path_of(share).as_deref(), Some(r"\\server\share\a.txt"));
+        assert_eq!(path_of("https://example.com/a"), None);
+        assert_eq!(Folder::new("work").uri(), None);
         assert_eq!(linux.folder("https://example.com/a"), None);
         assert_eq!(
             linux.entered("~/work").as_deref(),

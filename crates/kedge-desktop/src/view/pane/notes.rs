@@ -151,11 +151,10 @@ impl Pane {
         // It ends with the picker.
         cx.subscribe_in(&picker, window, |this, _, Picked(folder), window, cx| {
             window.close_dialog(cx);
-            let host = this.host(cx);
-            let Some(folder) = host.paths.uri(folder) else {
+            let Some(folder) = folder.uri() else {
                 return;
             };
-            let (link, session) = (host.link.clone(), this.key.session.clone());
+            let (link, session) = (this.host(cx).link.clone(), this.key.session.clone());
             this.try_to(async move { link.move_session(&session, folder).await }, cx);
         })
         .detach();

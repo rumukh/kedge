@@ -4,6 +4,7 @@
 //! going back to them takes no time.
 
 use std::{
+    collections::HashMap,
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -44,8 +45,9 @@ use crate::{
     key::{HostId, SessionKey},
     message,
     note::Note,
+    outbox::{OnItsWay, Outbox, PATIENCE, Packed},
     settings::Settings,
-    store::{self, OnItsWay, Saved, Store},
+    store::{self, Saved, Store},
     work::When,
 };
 
@@ -59,9 +61,6 @@ mod waiting;
 
 /// How many turns come at first. The transcript asks for older ones when the user gets there.
 const TURNS: u32 = 10;
-
-/// Whatever takes longer than this needs a word. If it's faster, a word would only flicker.
-const PATIENCE: Duration = Duration::from_millis(400);
 
 /// How long the second Escape can take.
 const INTERRUPT: Duration = Duration::from_secs(2);
@@ -102,11 +101,13 @@ pub struct Pane {
     /// When the next prompt that the user sends should reach the agent, if they have said that.
     when: Option<When>,
     /// Prompts that the host doesn't have yet.
-    outbox: outbox::Outbox,
+    outbox: Outbox,
     /// See [`Self::set_leaving`].
     is_leaving: bool,
     /// Those of the prompts that the draft still has that are commands of extensions.
     orders: Vec<PromptId>,
+    /// Those of them that are in the outbox, because their session has to be there first.
+    early: HashMap<PromptId, Order>,
     waiting: waiting::Waiting,
     models: models::Models,
     /// The model that the user has chosen for a session that doesn't exist yet.
@@ -254,9 +255,10 @@ impl Pane {
             place: None,
             editor,
             when: None,
-            outbox: outbox::Outbox::default(),
+            outbox: Outbox::default(),
             is_leaving: false,
             orders: Vec::new(),
+            early: HashMap::new(),
             waiting: waiting::Waiting::new(cx),
             models: models::Models::default(),
             model: None,
@@ -416,7 +418,7 @@ impl Pane {
     pub fn title(&self, cx: &App) -> Option<SharedString> {
         let title = if self.start.is_some() {
             let first = self.outbox.iter().find(|sending| !sending.is_removal());
-            first.map_or(&self.line, |sending| &sending.line).clone()
+            first.map_or_else(|| self.line.clone(), |sending| (&sending.line).into())
         } else {
             let entry = self.hosts.read(cx).entry(&self.key);
             let title = entry.map(|entry| &entry.title);
@@ -734,8 +736,7 @@ impl Pane {
     }
 
     fn find_waiting<'a>(&self, id: &str, cx: &'a App) -> Option<&'a PendingMessage> {
-        let mut waiting = self.state(cx)?.queued_messages.iter().flatten();
-        waiting.find(|waiting| waiting.id == id)
+        crate::outbox::find_waiting(self.state(cx)?, id)
     }
 }
 
@@ -1028,11 +1029,12 @@ impl Pane {
         let draft = self.editor.read(cx).draft();
         let is_sent = |order: &PromptId| draft.sent().iter().any(|outgoing| outgoing.id == *order);
         let orders = self.orders.iter().copied().filter(is_sent).collect();
+        let later = self.outbox.iter().filter(|it| it.when == When::Later);
         (!self.is_restoring).then(|| Saved {
             session: self.key.clone(),
             chat: self.chat.clone(),
             draft,
-            later: self.outbox.later(),
+            later: later.map(|sending| sending.id).collect(),
             outbox: self.outbox.saved(),
             orders,
             start,
@@ -1076,7 +1078,8 @@ impl Pane {
         outbox: Vec<OnItsWay>,
         cx: &mut Context<Self>,
     ) {
-        self.outbox.restore(&draft, later, outbox, &self.orders);
+        let packed = Packed::from_draft(&draft, later, outbox, &self.orders);
+        self.outbox.restore(packed);
         // It sends the same prompts once more.
         self.editor
             .update(cx, |editor, cx| editor.restore(draft, cx));
