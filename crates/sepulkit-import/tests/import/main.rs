@@ -1930,6 +1930,63 @@ fn a_bad_session_never_affects_the_others() {
     assert_eq!(sepulkit.prompts(ids[2]), ["Hi", "More"]);
 }
 
+/// Nobody could use a Sepulkit that ends whenever it has just started.
+#[test]
+fn what_ends_sepulkit_is_left_alone() {
+    let copilot = Copilot::new();
+    let ids = [1, 2].map(|number| {
+        let mut log = copilot.session(number);
+        log.prompt("Hi");
+        log.id
+    });
+    // As if it had been gone so many times after it had begun with the first one.
+    let after = |times: u32, version: &str| {
+        let content = json!({ "version": version, "begun": { ids[0].to_string(): times } });
+        Sepulkit::new(&copilot).restart(&copilot, |folder| {
+            fs::write(folder.join("import/attempts.json"), content.to_string()).unwrap();
+        })
+    };
+    let results = |sepulkit: &Sepulkit, is_asked: bool| {
+        let (sender, news) = mpsc::channel();
+        let background = sepulkit
+            .importer
+            .start(!is_asked, move |news| drop(sender.send(news)));
+        let mut last = 1;
+        if is_asked {
+            last = background.import_all();
+        }
+        let mut results = Vec::new();
+        loop {
+            match news.recv_timeout(Duration::from_secs(60)).unwrap() {
+                News::Imported { session, imported } => results.push((session, Ok(imported.what))),
+                News::Failed { session, problem } => results.push((session.unwrap(), Err(problem))),
+                News::Finished { round } if round >= last => break,
+                _ => {}
+            }
+        }
+        results.sort_by_key(|(id, _)| *id);
+        results
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let refused = ImportError::TooManyAttempts.to_string();
+    let sepulkit = after(3, version);
+    let expected = [(ids[0], Err(refused)), (ids[1], Ok(What::New))];
+    assert_eq!(results(&sepulkit, false), expected);
+
+    // The user can still try, and then all is well.
+    assert_eq!(sepulkit.import(ids[0]).unwrap().what, What::New);
+    let left = fs::read(sepulkit.folder.path().join("import/attempts.json")).unwrap();
+    let left: Value = serde_json::from_slice(&left).unwrap();
+    assert_eq!(left["begun"], json!({}));
+
+    // Twice can have other reasons, and another version may do better.
+    let all = ids.map(|id| (id, Ok(What::New)));
+    for (times, version, is_asked) in [(2, version, false), (9, "0.0.1", false), (9, version, true)]
+    {
+        assert_eq!(results(&after(times, version), is_asked), all);
+    }
+}
+
 /// What a host asks when the user opens a session.
 #[test]
 fn a_look_at_one_session() {

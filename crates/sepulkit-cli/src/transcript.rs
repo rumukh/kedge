@@ -7,7 +7,8 @@ use ahp_types::state::{
     ToolResultContent, Turn, TurnState,
 };
 use sepulkit_link::extension::{self, CallEnding, CallExtra, NoteExtra};
-use serde_json::Value;
+use sepulkit_text::{safe, tricks};
+use serde_json::{Map, Value};
 
 use crate::{
     images::{self, Image},
@@ -29,6 +30,9 @@ const OUTPUT_LINES: usize = 5;
 /// How much of a call is shown when the agent asks for approval. The user can ask for the rest.
 const QUESTION_LINES: usize = 30;
 const QUESTION_WIDTH: usize = 400;
+
+/// The argument that a shell reads. For it, some characters mean more than what they look like.
+const COMMAND: &str = "command";
 
 /// Where the text goes.
 pub trait Screen {
@@ -450,21 +454,39 @@ impl Question {
     }
 }
 
+/// It hides as little as the window does. What the user could miss comes first, because there may be
+/// more lines than anyone reads.
 fn describe_input(input: &str, lines: &mut Vec<String>) {
-    let Ok(Value::Object(arguments)) = serde_json::from_str(input) else {
-        return lines.extend(input.lines().map(|line| format!("  {line}")));
+    let mut warn = |texts: &[&str], command: Option<&str>| {
+        let warnings = tricks::find(texts, command, "this");
+        lines.extend(warnings.iter().map(|warning| format!("  ! {warning}")));
     };
-    for (name, value) in &arguments {
-        // Every kind of line break counts, so that nothing looks like a part of something else.
-        let text = value.as_str();
-        let text = text.map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
-        match text.as_deref() {
-            Some(text) if text.trim_end().contains('\n') => {
+    let Ok(arguments) = serde_json::from_str::<Map<String, Value>>(input) else {
+        warn(&[input], None);
+        let shown = safe::code(input);
+        return lines.extend(shown.lines().map(|line| format!("  {line}")));
+    };
+    let texts = arguments.values().map(|value| match value {
+        Value::String(text) => Cow::Borrowed(&**text),
+        value => Cow::Owned(value.to_string()),
+    });
+    let texts: Vec<Cow<str>> = texts.collect();
+    let all = arguments.keys().map(String::as_str);
+    let all: Vec<&str> = all.chain(texts.iter().map(|text| &**text)).collect();
+    warn(&all, arguments.get(COMMAND).and_then(Value::as_str));
+    for (name, text) in arguments.keys().zip(&texts) {
+        let text = match &**name {
+            COMMAND => safe::command(text),
+            _ => safe::code(text),
+        };
+        // With a line break in it, a name could look like something else.
+        let name = safe::code(name).replace('\n', " ");
+        match text.trim_end().contains('\n') {
+            true => {
                 lines.push(format!("  {name}:"));
                 lines.extend(text.lines().map(|line| format!("    {line}")));
             }
-            Some(text) => lines.push(format!("  {name}: {}", text.trim_end())),
-            None => lines.push(format!("  {name}: {value}")),
+            false => lines.push(format!("  {name}: {}", text.trim_end())),
         }
     }
 }
@@ -1140,11 +1162,39 @@ mod tests {
         let expected = "[? Run it]\n[  command:]\n[    a]\n[    b]\n[  folder: x]\n[  limit: 5]\n\
                         [  Needs your approval. ]\n";
         assert_eq!(paper.0, expected);
+    }
 
+    #[test]
+    fn a_question_hides_nothing() {
+        let show = |input: Value| {
+            let question = question(&asking(input.to_string().into())).unwrap();
+            question.describe_all()
+        };
+        let hidden = "  ! Some of this has characters that are usually invisible. They're shown as \
+                      marks such as `[U+200B]` or `␍`.";
         // PowerShell would run two commands.
-        let input = json!({ "command": "echo hi\rrm x" }).to_string();
-        let lines = question(&asking(input.into())).unwrap().describe_all();
-        assert_eq!(lines, ["? Run it", "  command:", "    echo hi", "    rm x"]);
+        assert_eq!(
+            show(json!({ "command": "echo hi\rrm x" })),
+            ["? Run it", hidden, "  command:", "    echo hi␍", "    rm x"]
+        );
+        let shown = show(json!({ "\nfolder": ["\u{202e}a"], "command": "rm ’a’" }));
+        let [_, warnings @ .., folder, command] = &shown[..] else {
+            panic!("{shown:?}");
+        };
+        assert_eq!(folder, "   folder: [\"[U+202E]a\"]");
+        assert_eq!(command, "  command: rm [U+2019]a[U+2019]");
+        assert_eq!((warnings.len(), &*warnings[0]), (2, hidden));
+        assert!(
+            warnings[1].contains("PowerShell takes them for"),
+            "{warnings:?}"
+        );
+        // The first letter of the name is a Russian one.
+        let shown = show(json!({ "text": "https://\u{430}pple.com" }));
+        assert!(
+            shown[1].contains("letters from another alphabet: `[U+0430]pple.com`"),
+            "{shown:?}"
+        );
+        assert_eq!(show(json!({ "text": "It's fine – really." })).len(), 2);
     }
 
     #[test]

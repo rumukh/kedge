@@ -6768,6 +6768,7 @@ dependencies = [
  "semver",
  "sepulkit-link",
  "sepulkit-supervisor",
+ "sepulkit-text",
  "serde",
  "serde_json",
  "similar 3.3.0",

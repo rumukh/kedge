@@ -9,7 +9,7 @@ use std::{
 
 use sepulkit_core::id::SessionId;
 
-use crate::{Found, FoundState, ImportError, Imported, Importer, List, Progress};
+use crate::{Found, FoundState, ImportError, Imported, Importer, List, Progress, importer::Who};
 
 /// What happens in the background.
 #[derive(Clone, Debug)]
@@ -69,8 +69,9 @@ struct Wish {
 
 struct Round {
     number: u64,
-    /// Whether somebody has asked for this one.
     imports: bool,
+    /// Whether somebody has asked for the import.
+    is_asked: bool,
 }
 
 impl Wishes {
@@ -88,9 +89,11 @@ impl Wishes {
         }
         wish.look = false;
         wish.rounds += 1;
+        let is_asked = std::mem::take(&mut wish.import);
         Some(Round {
             number: wish.rounds,
-            imports: std::mem::take(&mut wish.import),
+            imports: is_asked,
+            is_asked,
         })
     }
 
@@ -103,7 +106,7 @@ impl Wishes {
     fn gives_way(&self, round: &Round) -> bool {
         let mut wish = self.lock();
         if wish.look {
-            wish.import |= round.imports;
+            wish.import |= round.is_asked;
         }
         wish.look
     }
@@ -147,7 +150,7 @@ pub(crate) fn start(
 ) -> Background {
     let wish = Wish {
         look: true,
-        import: imports_all,
+        import: false,
         stop: false,
         rounds: 0,
     };
@@ -214,7 +217,12 @@ fn do_round(importer: &Importer, wishes: &Wishes, round: &Round, news: &mut impl
                 false => ControlFlow::Continue(()),
             }
         };
-        let import = || importer.import_if_wanted(session, false, &mut watch);
+        let who = if round.is_asked {
+            Who::User
+        } else {
+            Who::Nobody
+        };
+        let import = || importer.import_if_wanted(session, who, &mut watch);
         // A mistake of ours shouldn't keep all other sessions away.
         let result = catch_unwind(AssertUnwindSafe(import));
         news(match result {

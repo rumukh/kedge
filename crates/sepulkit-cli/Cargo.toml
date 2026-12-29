@@ -21,6 +21,7 @@ flate2.workspace = true
 jiff.workspace = true
 sepulkit-link.workspace = true
 sepulkit-supervisor.workspace = true
+sepulkit-text.workspace = true
 # The same features as in `sepulkit-models`, so that it isn't built twice.
 reqwest = { workspace = true, features = ["http2", "rustls", "system-proxy"] }
 # With `custom-bindings`, it asks about each key.
