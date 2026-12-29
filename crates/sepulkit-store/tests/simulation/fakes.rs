@@ -1,0 +1,632 @@
+//! A model, its server and some tools. None of them is reliable.
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use sepulkit_core::{
+    agent::{Limits, ModelChoice, Setup, Work},
+    blob::BlobId,
+    message::{
+        AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, Picture, StopReason,
+        ToolCall, Usage,
+    },
+    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    tool::{CallCheck, ToolOutcome, ToolSpec},
+};
+use serde_json::{json, value::RawValue};
+
+use crate::world::Time;
+
+/// SplitMix64. The same seed always gives the same run.
+#[derive(Clone)]
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    pub fn below(&mut self, end: u64) -> u64 {
+        self.next() % end.max(1)
+    }
+
+    pub fn percent(&mut self, chance: u64) -> bool {
+        self.below(100) < chance
+    }
+
+    pub fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len() as u64) as usize]
+    }
+}
+
+/// A model as its server knows it.
+#[derive(Clone)]
+pub struct Kind {
+    name: String,
+    /// More tokens than this are too many.
+    limit: u64,
+    /// Every server counts in its own way.
+    bytes_for_ten_tokens: u64,
+    /// With more tokens than this, they cost more.
+    price_step: Option<u64>,
+    /// Its server keeps a conversation for this many minutes, from the first request on.
+    promise: Option<u32>,
+}
+
+/// The models that the user can choose.
+#[derive(Clone)]
+pub struct Kinds {
+    kinds: Vec<Kind>,
+    /// The host knows all of the above, except for how they count. Then no request may ever be too
+    /// large or cost more than the user wants.
+    pub are_known: bool,
+}
+
+impl Kinds {
+    /// The host's own limit is `context`.
+    pub fn unknown(rng: &mut Rng, context: u64) -> Self {
+        // Often a bit less than the host thinks it is.
+        let limit = context * rng.pick(&[70, 100, 150, 1_000]) / 100;
+        let bytes_for_ten_tokens = rng.pick(&[12, 30, 30, 50]);
+        let kind = Kind {
+            name: String::new(),
+            // What the model hasn't seen yet never goes out, so some messages have to fit.
+            limit: limit.max(25_000 / bytes_for_ten_tokens),
+            bytes_for_ten_tokens,
+            price_step: None,
+            promise: None,
+        };
+        let kind = |number| Kind {
+            name: format!("model-{number}"),
+            ..kind.clone()
+        };
+        Self {
+            kinds: (0..3).map(kind).collect(),
+            are_known: false,
+        }
+    }
+
+    /// As different as real ones, only smaller.
+    pub fn known(rng: &mut Rng) -> Self {
+        let kind = |name: &str, limit, bytes_for_ten_tokens, price_step, promise| Kind {
+            name: name.into(),
+            limit,
+            bytes_for_ten_tokens,
+            price_step,
+            promise,
+        };
+        let bytes = rng.pick(&[24, 30, 36]);
+        Self {
+            kinds: vec![
+                kind("first-large", 30_000, 36, Some(12_000), Some(240)),
+                kind("second-large", 25_000, 24, None, None),
+                kind("third-small", 12_000, bytes, None, None),
+            ],
+            are_known: true,
+        }
+    }
+
+    /// Those that keep a conversation for so long, whenever the last request was.
+    pub fn promises(&self) -> HashMap<String, Time> {
+        let promises = self.kinds.iter().filter_map(|kind| {
+            let minutes = Time::from(kind.promise?);
+            Some((kind.name.clone(), minutes * 60_000))
+        });
+        promises.collect()
+    }
+
+    pub fn choose(&self, rng: &mut Rng) -> ModelChoice {
+        let number = rng.below(self.kinds.len() as u64) as usize;
+        let kind = &self.kinds[number];
+        ModelChoice {
+            effort: rng.pick(&[None, Some("low"), Some("high")]).map(Into::into),
+            max_input_tokens: if self.are_known { kind.limit } else { 0 },
+            price_step: kind.price_step,
+            long_context: kind
+                .price_step
+                .and_then(|_| rng.pick(&[None, Some(false), Some(true), Some(true)])),
+            cache_minutes: match kind.promise {
+                Some(_) => Some(30),
+                None => self.are_known.then_some(60),
+            },
+            cache_minutes_from_start: kind.promise,
+            cache_renews: self.are_known && kind.promise.is_none() && rng.percent(80),
+            ..ModelChoice::unknown(&kind.name)
+        }
+    }
+
+    /// How large the outputs of tools are. Known models have long conversations, so that they get
+    /// too long for some of them. But each single step has to fit in the smallest one.
+    fn outputs(&self) -> &'static [u64] {
+        match self.are_known {
+            true => &[100, 900, 1_500, 1_500],
+            false => &[0, 10, 100, 900, 3_000, 9_000],
+        }
+    }
+
+    /// How often a model is done, in percent.
+    fn done(&self) -> u64 {
+        match self.are_known {
+            true => 4,
+            false => 25,
+        }
+    }
+}
+
+/// What a version of Sepulkit brings along.
+pub fn setup(version: u64, tools: u64, limits: Limits) -> Setup {
+    let tool = |name: &str| ToolSpec {
+        name: name.into(),
+        description: format!("{name}, as of version {tools}"),
+        parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+    };
+    Setup {
+        system: format!("You are Sepulkit, version {version}.").into(),
+        tools: Arc::from([tool("shell"), tool("read"), tool("edit")]),
+        limits,
+    }
+}
+
+pub struct Model {
+    pub rng: Rng,
+    pub kinds: Kinds,
+    /// The one that was asked last.
+    kind: Kind,
+    /// How many of its replies hit the output limit, in percent.
+    pub cut_off: u64,
+    /// Like Claude, it refuses everything as long as it gets something that it has refused.
+    bears_grudges: bool,
+    grudges: Vec<Grudge>,
+    /// It has refused only because it still gets something that the host knew about.
+    pub refuses_again: bool,
+    /// Fewer calls and no trouble, so that everything comes to an end.
+    pub calm: bool,
+    calls: u64,
+    last_call: Option<(String, String)>,
+}
+
+struct Grudge {
+    model: String,
+    message: String,
+    /// It was in the last request, after the last answer of any model. If it's older, nobody can
+    /// know what the refusal is about.
+    is_new: bool,
+    /// The host got a refusal and could know what it's about.
+    is_known: bool,
+}
+
+/// Pieces and the time before each of them, in milliseconds.
+pub struct Stream {
+    pub pieces: Vec<(u64, ReplyEvent)>,
+    pub failure: Option<(u64, ModelError)>,
+}
+
+impl Model {
+    pub fn new(mut rng: Rng, kinds: Kinds) -> Self {
+        Self {
+            kind: kinds.kinds[0].clone(),
+            kinds,
+            cut_off: rng.pick(&[4, 4, 4, 4, 60]),
+            bears_grudges: rng.percent(60),
+            grudges: Vec::new(),
+            refuses_again: false,
+            rng,
+            calm: false,
+            calls: 0,
+            last_call: None,
+        }
+    }
+
+    fn kind_of(&self, request: &ModelRequest) -> &Kind {
+        let mut kinds = self.kinds.kinds.iter();
+        let kind = kinds.find(|kind| kind.name == request.model);
+        kind.expect("a model that doesn't exist")
+    }
+
+    /// As its server counts them.
+    pub fn tokens(&self, request: &ModelRequest) -> u64 {
+        size(request) * 10 / self.kind_of(request).bytes_for_ten_tokens
+    }
+
+    /// `choice` is the one that the request is for.
+    pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
+        self.kind = self.kind_of(request).clone();
+        self.refuses_again = false;
+        let size = self.tokens(request);
+        if size > self.kind.limit {
+            let about = format!("{size} of {} tokens", self.kind.limit);
+            assert!(!self.kinds.are_known, "the host sends too much: {about}");
+            return self.fail(ModelErrorKind::InputTooLong, 0, None);
+        }
+        if let (Some(step), false) = (self.kind.price_step, choice.long_context == Some(true)) {
+            assert!(size <= step, "{size} tokens cost more than the user wants");
+        }
+        if !self.calm && self.rng.percent(18) {
+            let kind = self.rng.pick(&[
+                ModelErrorKind::RateLimited,
+                ModelErrorKind::RateLimited,
+                ModelErrorKind::Unavailable,
+                ModelErrorKind::Connection,
+                ModelErrorKind::Connection,
+                ModelErrorKind::SignInNeeded,
+                ModelErrorKind::Rejected,
+                ModelErrorKind::Protocol,
+            ]);
+            let retry_after = self.rng.percent(30).then(|| 1 + self.rng.below(90));
+            let pieces = self.rng.below(5);
+            return self.fail(kind, pieces, retry_after);
+        }
+        let messages: Vec<String> = request.history.iter().map(|it| as_json(it)).collect();
+        let last_answer = request.history.iter().rposition(|it| is_answer(it));
+        let mut grudges = self.grudges.iter_mut().filter_map(|grudge| {
+            let place = messages.iter().position(|it| *it == grudge.message)?;
+            (grudge.model == self.kind.name).then_some((grudge, place))
+        });
+        if let Some((grudge, place)) = grudges.next() {
+            grudge.is_new = last_answer.is_none_or(|last| place > last);
+            self.refuses_again = grudge.is_known;
+            return self.refuse(size);
+        }
+        if is_summary(request) {
+            return self.summary(size);
+        }
+        if !self.calm && self.rng.percent(5) {
+            // It's about something new, and something that can be told apart from everything else.
+            let new = request.history.iter().rev().take_while(|it| !is_answer(it));
+            let message = new.map(|it| as_json(it)).find(|it| is_unique(it));
+            if let (true, Some(message)) = (self.bears_grudges, message) {
+                self.grudges.push(Grudge {
+                    model: self.kind.name.clone(),
+                    message,
+                    is_new: true,
+                    is_known: false,
+                });
+            }
+            return self.refuse(size);
+        }
+        self.reply(size, request)
+    }
+
+    /// What comes of a request that only keeps the conversation in the cache.
+    pub fn keep(&mut self, request: &ModelRequest) -> Result<Usage, ModelErrorKind> {
+        let input = self.tokens(request);
+        let found = Usage {
+            input,
+            cache_read: input,
+            output: 1,
+            ..Usage::default()
+        };
+        match self.rng.below(12) {
+            _ if self.calm => Ok(found),
+            0 => Err(ModelErrorKind::Connection),
+            1 => Err(ModelErrorKind::RateLimited),
+            2 => Ok(Usage {
+                cache_read: 0,
+                cache_write: input,
+                ..found
+            }),
+            _ => Ok(found),
+        }
+    }
+
+    fn refuse(&mut self, size: u64) -> Stream {
+        let mut parts = vec![AssistantPart::Text("I can't help with that.".into())];
+        match self.rng.below(4) {
+            0 => parts.clear(),
+            1 => parts.push(self.call()),
+            _ => {}
+        }
+        self.stream(parts, StopReason::Refusal, size)
+    }
+
+    /// The host has saved that this model has refused.
+    pub fn refusal_arrived(&mut self, model: &str) {
+        for grudge in &mut self.grudges {
+            grudge.is_known |= grudge.is_new && grudge.model == model;
+        }
+    }
+
+    fn fail(&mut self, kind: ModelErrorKind, pieces: u64, retry_after: Option<u64>) -> Stream {
+        let pieces = (0..pieces).map(|_| {
+            let event = match self.rng.below(4) {
+                0 => ReplyEvent::Thinking("hm ".into()),
+                1 => ReplyEvent::ToolCallStarted {
+                    id: "call_0".into(),
+                    name: "shell".into(),
+                },
+                _ => ReplyEvent::Text("la ".into()),
+            };
+            (self.rng.below(50), event)
+        });
+        let pieces = pieces.collect();
+        let error = ModelError {
+            kind,
+            message: format!("{kind:?}"),
+            retry_after: retry_after.map(Duration::from_secs),
+        };
+        Stream {
+            pieces,
+            failure: Some((self.rng.below(2_000), error)),
+        }
+    }
+
+    fn summary(&mut self, size: u64) -> Stream {
+        let text = |text: &str| vec![AssistantPart::Text(text.into())];
+        let (parts, stop) = match self.rng.below(10) {
+            0 => (Vec::new(), StopReason::EndTurn),
+            1 => (vec![self.call()], StopReason::EndTurn),
+            2 => (text(HALF_A_SUMMARY), StopReason::Refusal),
+            _ => (text("In short: it works."), StopReason::EndTurn),
+        };
+        self.stream(parts, stop, size)
+    }
+
+    fn reply(&mut self, size: u64, request: &ModelRequest) -> Stream {
+        let calls = match self.rng.below(100) {
+            _ if self.calm && self.rng.percent(80) => 0,
+            number if number < self.kinds.done() => 0,
+            ..75 => 1,
+            75..85 => 2,
+            _ => 3 + self.rng.below(6),
+        };
+        let mut parts = Vec::new();
+        for _ in 0..self.rng.below(3) {
+            let longest = if self.kinds.are_known { 250 } else { 1_500 };
+            let length = self.rng.pick(&[3, 40, 40, 40, longest]);
+            let text: String = (0..length)
+                .map(|_| self.rng.pick(&['a', 'é', ' ']))
+                .collect();
+            parts.push(match self.rng.below(3) {
+                0 => AssistantPart::Thinking(text),
+                _ => AssistantPart::Text(text),
+            });
+        }
+        // What it does because of this prompt. The checks look for these words.
+        if self.rng.percent(30) {
+            let steps = request.history.len();
+            parts.push(AssistantPart::Text(format!("After {steps} messages.")));
+        }
+        for _ in 0..calls {
+            parts.push(self.call());
+        }
+        let is_cut_off = !self.calm && self.rng.percent(self.cut_off);
+        let stop = match self.rng.below(100) {
+            _ if is_cut_off => StopReason::OutputLimit,
+            0..2 => StopReason::Other("pause".into()),
+            2..10 if calls == 0 => StopReason::Other("tool_use".into()),
+            _ if calls > 0 => StopReason::ToolCalls,
+            _ => StopReason::EndTurn,
+        };
+        self.stream(parts, stop, size)
+    }
+
+    /// The arguments say what the tool is going to do.
+    fn call(&mut self) -> AssistantPart {
+        self.calls += 1;
+        let repeats = self.rng.percent(35);
+        if let (true, Some((name, arguments))) = (repeats, &self.last_call) {
+            return tool_call(name, arguments);
+        }
+        let name = match self.rng.below(100) {
+            0..3 => "fly",
+            3..50 => "read",
+            50..80 => "shell",
+            _ => "edit",
+        };
+        let trouble = !self.calm;
+        let arguments = json!({
+            "n": self.calls,
+            "ms": self.rng.pick(&[0, 5, 50, 500, 3_000]),
+            "size": self.rng.pick(self.kinds.outputs()),
+            "read": name == "read" || self.rng.percent(10),
+            "fail": trouble && self.rng.percent(25),
+            "bad": trouble && self.rng.percent(4),
+            "ask": self.rng.percent(12),
+            // For models as small as the known ones, a few of them would be too much.
+            "image": !self.kinds.are_known && self.rng.percent(5),
+            "stubborn": trouble && self.rng.percent(10),
+        });
+        let mut arguments = arguments.to_string();
+        if trouble && self.rng.percent(3) {
+            arguments.truncate(arguments.len() / 2);
+        }
+        self.last_call = Some((name.into(), arguments.clone()));
+        tool_call(name, &arguments)
+    }
+
+    fn stream(&mut self, parts: Vec<AssistantPart>, stop: StopReason, size: u64) -> Stream {
+        let mut pieces = Vec::new();
+        let as_it_is = self.rng.percent(90);
+        // Some providers send nothing but the end, and some send something else first.
+        let streams = self.rng.percent(90);
+        for part in parts.iter().filter(|_| streams) {
+            let mut push = |rng: &mut Rng, event| pieces.push((rng.below(30), event));
+            match part {
+                AssistantPart::Text(text) | AssistantPart::Thinking(text) => {
+                    let is_text = matches!(part, AssistantPart::Text(_));
+                    for chunk in chunks(text, &mut self.rng) {
+                        let chunk = if as_it_is {
+                            chunk
+                        } else {
+                            chunk.to_uppercase()
+                        };
+                        let event = match is_text {
+                            true => ReplyEvent::Text(chunk),
+                            false => ReplyEvent::Thinking(chunk),
+                        };
+                        push(&mut self.rng, event);
+                    }
+                }
+                AssistantPart::ToolCall(call) => {
+                    let (id, name) = (call.id.clone(), call.name.clone());
+                    push(&mut self.rng, ReplyEvent::ToolCallStarted { id, name });
+                    for json in chunks(&call.arguments, &mut self.rng) {
+                        let id = call.id.clone();
+                        push(&mut self.rng, ReplyEvent::ToolCallArguments { id, json });
+                    }
+                }
+            }
+        }
+        let native = self.rng.percent(70).then(|| {
+            // Odd on purpose. It has to come back exactly like this.
+            let body = format!(
+                r#"[ {{"b":1.0,"a":"\u00e9","n":{}}}, "{}"]"#,
+                self.rng.below(1_000),
+                "z".repeat(self.rng.below(300) as usize)
+            );
+            NativeReply {
+                api: "fake".into(),
+                body: Arc::from(RawValue::from_string(body).unwrap()),
+            }
+        });
+        let usage = self.rng.percent(85).then(|| Usage {
+            input: size,
+            cache_read: size / 2,
+            output: parts.iter().map(part_size).sum::<u64>() * 10 / self.kind.bytes_for_ten_tokens,
+            ..Usage::default()
+        });
+        let reply = AssistantMessage {
+            model: self.kind.name.clone(),
+            parts,
+            native,
+            stop,
+            usage,
+        };
+        let finished = ReplyEvent::Finished(Box::new(reply));
+        pieces.push((self.rng.below(100), finished));
+        Stream {
+            pieces,
+            failure: None,
+        }
+    }
+}
+
+pub const HALF_A_SUMMARY: &str = "To begin with,";
+
+fn as_json(message: &Message) -> String {
+    serde_json::to_string(message).unwrap()
+}
+
+fn is_answer(message: &Message) -> bool {
+    let is_complete = |stop: &StopReason| {
+        *stop != StopReason::Refusal && *stop != StopReason::Other("stopped".into())
+    };
+    matches!(message, Message::Assistant(reply) if is_complete(&reply.stop))
+}
+
+/// Prompts and outcomes all have their own words.
+fn is_unique(message: &str) -> bool {
+    message.contains(r#""author":"user""#) || message.contains("outcome-of-")
+}
+
+fn tool_call(name: &str, arguments: &str) -> AssistantPart {
+    AssistantPart::ToolCall(ToolCall {
+        id: "call_0".into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    })
+}
+
+fn chunks(text: &str, rng: &mut Rng) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let size = 1 + rng.below(1 + chars.len() as u64 / 2) as usize;
+    chars.chunks(size).map(|it| it.iter().collect()).collect()
+}
+
+fn part_size(part: &AssistantPart) -> u64 {
+    let bytes = match part {
+        AssistantPart::Text(text) | AssistantPart::Thinking(text) => text.len(),
+        AssistantPart::ToolCall(call) => call.arguments.len(),
+    };
+    bytes as u64
+}
+
+/// In bytes.
+fn size(request: &ModelRequest) -> u64 {
+    let parts = |parts: &[Part]| -> u64 {
+        let sizes = parts.iter().map(|part| match part {
+            Part::Text(text) => text.len() as u64,
+            Part::Image { .. } => 3_000,
+        });
+        sizes.sum()
+    };
+    let history = request.history.iter().map(|message| match &**message {
+        Message::User(message) => parts(&message.parts),
+        Message::ToolResult(result) => parts(&result.parts),
+        // Servers don't get the readable form of the thinking.
+        Message::Assistant(reply) => {
+            let parts = reply.parts.iter();
+            let parts = parts.filter(|part| !matches!(part, AssistantPart::Thinking(_)));
+            parts.map(part_size).sum()
+        }
+    });
+    history.sum::<u64>() + 300
+}
+
+pub fn is_summary(request: &ModelRequest) -> bool {
+    let last = request.history.last().map(|message| &**message);
+    matches!(last, Some(Message::User(note))
+        if note.author == Author::Sepulkit
+            && matches!(&note.parts[..], [Part::Text(text)] if text.contains("Write a summary")))
+}
+
+pub fn flag(work: &Work, name: &str) -> bool {
+    work.arguments[name] == true
+}
+
+pub fn check(work: &Work) -> Result<CallCheck, String> {
+    if flag(work, "bad") {
+        return Err("That can't work.".into());
+    }
+    Ok(CallCheck {
+        title: format!("{} number {}", work.tool, work.arguments["n"]),
+        read_only: flag(work, "read"),
+        needs_approval: flag(work, "ask").then(|| "It's dangerous.".into()),
+        details: Default::default(),
+    })
+}
+
+/// Every outcome has its own words, so that the checks can find it again.
+pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
+    let size = work.arguments["size"].as_u64().unwrap_or(0) as usize;
+    let mut parts = vec![Part::Text(format!(
+        "{} {}{}",
+        words_of(work),
+        if is_partial { "only half of it " } else { "" },
+        "x".repeat(size)
+    ))];
+    if flag(work, "image") {
+        parts.push(Part::Image {
+            blob: BlobId("ab".repeat(32)),
+            media_type: "image/png".into(),
+        });
+    }
+    let count = match &work.state {
+        Some(state) => state["count"].as_u64().unwrap() + 1,
+        None => 1,
+    };
+    ToolOutcome {
+        parts,
+        is_error: flag(work, "fail"),
+        details: json!({"exit_code": 0, "diff": "d".repeat(size / 4)}),
+        state: (!flag(work, "read")).then(|| json!({ "count": count })),
+    }
+}
+
+pub fn picture() -> Picture {
+    Picture {
+        name: "A picture".into(),
+        blob: Some(BlobId("cd".repeat(32))),
+        media_type: "image/png".into(),
+        size: None,
+    }
+}
+
+pub fn words_of(work: &Work) -> String {
+    format!("outcome-of-{}", work.call)
+}
+
+pub type Pending = Work;

@@ -5,7 +5,7 @@ clicked Add: the extension added the item to its list
 clicked Done in the list row: the extension updated it
 v2 is on screen with the list and the unfinished text. Typing went on
 a type error is rejected, and v2 stays: 14:53 TS2339 "Property 'finished' does not exist on type 'Todo'."
-an endless loop is stopped and rolled back to v2: update {"rolledBack":{"from":4,"to":2,"why":{"kind":"tooSlow","message":"InternalError: interrupted\n    at onClick (extension:16:1)\n    at dispatch (kedge:internal:110:39)\n    at dispatch (kedge:internal:243:61)"},"micros":5090}}
+an endless loop is stopped and rolled back to v2: update {"rolledBack":{"from":4,"to":2,"why":{"kind":"tooSlow","message":"InternalError: interrupted\n    at onClick (extension:16:1)\n    at dispatch (sepulkit:internal:110:39)\n    at dispatch (sepulkit:internal:243:61)"},"micros":5090}}
 passed
 
 ### 03:20:27 Panel on screen, no swaps (CPU 56 %, GPU 20 % before)
@@ -317,7 +317,7 @@ throws-in-view          3ms to notice and roll back,   3.3 ms of it rolling back
 throws                110µs to report, still live  Error: this button is broken
 ok
 test hostile_versions_do_not_go_live ... failing-test           18ms  TestFailed: Error: test "knows" failed: wrong answer (at knows (extension:9:32))
-imports-internals      18ms  Threw: ReferenceError: Error resolving module 'kedge:internal' from '<input>': extensions can only import kedge
+imports-internals      18ms  Threw: ReferenceError: Error resolving module 'sepulkit:internal' from '<input>': extensions can only import sepulkit
 loop-in-test             1s  TooSlow: InternalError: interrupted
 loop                     1s  TooSlow: InternalError: interrupted
 memory                248ms  TooMuchMemory: InternalError: out of memory
@@ -330,8 +330,8 @@ ok
 test state_carries_over_and_old_events_reach_the_new_version ... ok
 test the_system_limits_memory_without_the_engine ... TooMuchMemory: InternalError: out of memory
     at onClick (extension:18:43)
-    at dispatch (kedge:internal:110:39)
-    at dispatch (kedge:internal:243:61)
+    at dispatch (sepulkit:internal:110:39)
+    at dispatch (sepulkit:internal:243:61)
 ok
 
 thread 'main' (133764) has overflowed its stack
@@ -473,7 +473,7 @@ throws-in-view          1ms to notice and roll back,   1.1 ms of it rolling back
 throws                296µs to report, still live  Error: this button is broken
 ok
 test hostile_versions_do_not_go_live ... failing-test            8ms  TestFailed: Error: test "knows" failed: wrong answer (at knows (extension:9:32))
-imports-internals      10ms  Threw: ReferenceError: Error resolving module 'kedge:internal' from '<input>': extensions can only import kedge
+imports-internals      10ms  Threw: ReferenceError: Error resolving module 'sepulkit:internal' from '<input>': extensions can only import sepulkit
 loop-in-test             1s  TooSlow: InternalError: interrupted
 loop                     1s  TooSlow: InternalError: interrupted
 memory                123ms  TooMuchMemory: InternalError: out of memory
@@ -486,8 +486,8 @@ ok
 test state_carries_over_and_old_events_reach_the_new_version ... ok
 test the_system_limits_memory_without_the_engine ... TooMuchMemory: InternalError: out of memory
     at onClick (extension:18:43)
-    at dispatch (kedge:internal:110:39)
-    at dispatch (kedge:internal:243:61)
+    at dispatch (sepulkit:internal:110:39)
+    at dispatch (sepulkit:internal:243:61)
 ok
 test the_type_checker_cannot_take_the_host_along ... 
 thread 'main' (2245) has overflowed its stack
@@ -526,7 +526,7 @@ throws-in-view          2ms to notice and roll back,   1.6 ms of it rolling back
 throws                279µs to report, still live  Error: this button is broken
 ok
 test hostile_versions_do_not_go_live ... failing-test           13ms  TestFailed: Error: test "knows" failed: wrong answer (at knows (extension:9:32))
-imports-internals      14ms  Threw: ReferenceError: Error resolving module 'kedge:internal' from '<input>': extensions can only import kedge
+imports-internals      14ms  Threw: ReferenceError: Error resolving module 'sepulkit:internal' from '<input>': extensions can only import sepulkit
 loop-in-test             1s  TooSlow: InternalError: interrupted
 loop                     1s  TooSlow: InternalError: interrupted
 memory                129ms  TooMuchMemory: InternalError: out of memory

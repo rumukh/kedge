@@ -1,10 +1,10 @@
-# Kedge design
+# Sepulkit design
 
 Status: pre-alpha. This describes what v1 should be, not what exists. It includes what the [go/no-go tests](gates.md) taught us.
 
 ## Goal
 
-A native agent harness that can extend itself while it runs, including its own UI. v1 is done when Kedge can be developed day to day from inside Kedge.
+A native agent harness that can extend itself while it runs, including its own UI. v1 is done when Sepulkit can be developed day to day from inside Sepulkit.
 
 ## Priorities
 
@@ -17,7 +17,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | Topic | Choice | Why |
 |---|---|---|
 | Agent loop | Our own, in Rust | Full control. The app can change its own core |
-| Model access | Official Copilot runtime in a separate process, used only to sign in and to get the endpoint and the user's GitHub token | A crash in the closed-source runtime can't take Kedge down. It needs a setting GitHub doesn't document, see [Model access](#model-access) |
+| Model access | Official Copilot runtime in a separate process, used only to sign in and to get the endpoint and the user's GitHub token | A crash in the closed-source runtime can't take Sepulkit down. It needs a setting GitHub doesn't document, see [Model access](#model-access) |
 | UI | One Rust codebase on GPUI and gpui-kit, compiled per platform | GPU-drawn, no browser engine, Apache-2.0 |
 | Extensions | TypeScript, checked and compiled inside the app, run in QuickJS, one process per extension | Users need no toolchain, reloads are quick, the UI can't freeze |
 | Protocol | Agent Host Protocol (AHP) 1.1, local and remote | Open standard with other clients |
@@ -32,11 +32,11 @@ A native agent harness that can extend itself while it runs, including its own U
 ```
  This machine                                        Another machine
 +---------------------+   AHP over a local pipe     +----------------------+
-| kedge (desktop UI)  |--------------+              | kedge-host           |
+| sepulkit (desktop UI)  |--------------+              | sepulkit-host           |
 | draws, takes input  |              |              | (same program, no UI)|
 +---------+-----------+              v              +----------+-----------+
           |                 +------------------+               ^
-          |                 | kedge-host       |               |
+          |                 | sepulkit-host       |               |
           |                 | sessions, loop,  |               |
           |                 | tools, storage   |               |
           |                 +--+-----+------+--+               |
@@ -57,30 +57,30 @@ A native agent harness that can extend itself while it runs, including its own U
 
 | Crate | What it does |
 |---|---|
-| `kedge-core` | Types that all parts share, and the agent loop. No I/O |
-| `kedge-instructions` | The system prompt, with the instructions and skills of the user and the project |
-| `kedge-store` | Sessions and large content on disk |
-| `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
-| `kedge-import` | Brings sessions from the Copilot desktop app and CLI into Kedge |
-| `kedge-tools` | The agent tools and the check for irreversible commands |
-| `kedge-extensions` | Extensions in the host: versions, checks, approvals, going live and back, and what agents get to read about them |
-| `kedge-builder` | A program that checks and compiles the TypeScript of an extension. It has a workspace of its own, because it needs another version of a library than the desktop app |
-| `kedge-engine` | A program that runs one extension, with QuickJS |
-| `kedge-contain` | Starts such a program so that it can only compute, with a limit for its memory |
-| `kedge-extension-messages` | What these programs, the host and clients tell each other about extensions |
-| `kedge-link` | How host and clients find each other and talk, and what every client needs |
-| `kedge-host` | The host program: runs the loop and serves clients over AHP |
-| `kedge-supervisor` | Starts the host, and changes it to other versions |
-| `kedge-launcher` | The programs with a path that never changes. They start the version that counts |
-| `kedge-cli` | `kedge`, a small command-line client |
-| `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt |
-| `kedge-editor` | The prompt editor of the desktop app |
-| `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
-| `kedge-panels` | What extensions add to the desktop app: panels, commands with keys, and the page with all extensions |
-| `kedge-easel` | Windows in memory, for pictures of panels without a screen |
-| `kedge-transcript` | Everything that shows a conversation in the desktop app |
-| `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
-| `kedge-package` | Puts together what Kedge ships: a version with all its programs, ripgrep, and the licences of everything in it. It isn't shipped itself |
+| `sepulkit-core` | Types that all parts share, and the agent loop. No I/O |
+| `sepulkit-instructions` | The system prompt, with the instructions and skills of the user and the project |
+| `sepulkit-store` | Sessions and large content on disk |
+| `sepulkit-models` | Copilot sign-in, the model catalogue and the three model APIs |
+| `sepulkit-import` | Brings sessions from the Copilot desktop app and CLI into Sepulkit |
+| `sepulkit-tools` | The agent tools and the check for irreversible commands |
+| `sepulkit-extensions` | Extensions in the host: versions, checks, approvals, going live and back, and what agents get to read about them |
+| `sepulkit-builder` | A program that checks and compiles the TypeScript of an extension. It has a workspace of its own, because it needs another version of a library than the desktop app |
+| `sepulkit-engine` | A program that runs one extension, with QuickJS |
+| `sepulkit-contain` | Starts such a program so that it can only compute, with a limit for its memory |
+| `sepulkit-extension-messages` | What these programs, the host and clients tell each other about extensions |
+| `sepulkit-link` | How host and clients find each other and talk, and what every client needs |
+| `sepulkit-host` | The host program: runs the loop and serves clients over AHP |
+| `sepulkit-supervisor` | Starts the host, and changes it to other versions |
+| `sepulkit-launcher` | The programs with a path that never changes. They start the version that counts |
+| `sepulkit-cli` | `sepulkit`, a small command-line client |
+| `sepulkit-desktop` | The desktop app: the window with sessions, conversation and prompt |
+| `sepulkit-editor` | The prompt editor of the desktop app |
+| `sepulkit-highlight` | Colours code, line by line. For the transcript and the prompt editor |
+| `sepulkit-panels` | What extensions add to the desktop app: panels, commands with keys, and the page with all extensions |
+| `sepulkit-easel` | Windows in memory, for pictures of panels without a screen |
+| `sepulkit-transcript` | Everything that shows a conversation in the desktop app |
+| `sepulkit-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
+| `sepulkit-package` | Puts together what Sepulkit ships: a version with all its programs, ripgrep, and the licences of everything in it. It isn't shipped itself |
 
 ## Rules the code must keep
 
@@ -89,36 +89,36 @@ A native agent harness that can extend itself while it runs, including its own U
 3. **A prompt is accepted exactly once.** Clients give each prompt an ID, and the host rejects repeats in the same transaction that saves it.
 4. **What was sent to the model stays frozen** within a stretch: system prompt, tools and earlier messages. This keeps the prompt cache valid. If anything before it changes, the newest Claude and GPT models also lose their earlier thinking, without an error.
 5. **The UI thread does no blocking work** and never waits for the host or an extension.
-6. **The Copilot runtime is never loaded into a Kedge process** and never shipped with Kedge. It has its own proprietary licence. Kedge only starts `copilot-runtime`, never the `copilot` program, which would pass Kedge off as the official CLI.
-7. **The GitHub token stays in memory.** Kedge never puts it into a log, a file, an error message or an extension. The Copilot runtime keeps its own copy, see [Model access](#model-access).
+6. **The Copilot runtime is never loaded into a Sepulkit process** and never shipped with Sepulkit. It has its own proprietary licence. Sepulkit only starts `copilot-runtime`, never the `copilot` program, which would pass Sepulkit off as the official CLI.
+7. **The GitHub token stays in memory.** Sepulkit never puts it into a log, a file, an error message or an extension. The Copilot runtime keeps its own copy, see [Model access](#model-access).
 
 ## Model access
 
-Kedge starts the official runtime as a separate process, asks it for the model list and for the endpoint, headers and token of each model (`session.provider.getEndpoint`), and stops it again. That takes one to two seconds. Kedge then streams from the endpoints directly, using the API reported for each model, and only asks again when a token is refused or the list is old.
+Sepulkit starts the official runtime as a separate process, asks it for the model list and for the endpoint, headers and token of each model (`session.provider.getEndpoint`), and stops it again. That takes one to two seconds. Sepulkit then streams from the endpoints directly, using the API reported for each model, and only asks again when a token is refused or the list is old.
 
 **Two facts the owner has accepted:**
 
-- The call is experimental and only works with `COPILOT_ALLOW_GET_PROVIDER_ENDPOINT=true`, which GitHub doesn't document. If GitHub removes it, Kedge needs its own GitHub sign-in.
-- Kedge gets the user's normal GitHub token. It stays valid until it's revoked or unused for a year, and it opens more than the models.
+- The call is experimental and only works with `COPILOT_ALLOW_GET_PROVIDER_ENDPOINT=true`, which GitHub doesn't document. If GitHub removes it, Sepulkit needs its own GitHub sign-in.
+- Sepulkit gets the user's normal GitHub token. It stays valid until it's revoked or unused for a year, and it opens more than the models.
 
 **How it works:**
 
 - **APIs.** Claude uses `/v1/messages`, GPT, Grok and MAI use `/responses`, Gemini uses `/chat/completions`. All stream over HTTP. WebSocket for GPT saves about 0.1 s per request and comes later.
-- **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls. Models know only user messages, so a note from Kedge says that the user didn't write it.
-- **Same bytes.** A test compares requests with saved ones. If a new version of Kedge sent anything else, all running sessions would lose their prompt cache. Tests with real models use a strict mode, in which lost thinking is an error.
-- **Cache lifetime.** Claude keeps its prompt cache for 5 minutes, or for an hour if asked to. Kedge asks for the hour. Writing then costs 2 times the normal price instead of 1.25 times, but people often pause for longer than 5 minutes, and without the cache the whole conversation has to be written again. GPT keeps it for about half an hour. From GPT-5.6 on, it can also be 12 hours, and Kedge asks for them. They count from the moment something was written, and each later request only guarantees another half an hour. OpenAI takes 2.5 times the normal price for writing then, but Copilot still takes 1.25 times. Older GPTs and MAI refuse the setting, and Grok ignores it.
+- **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls. Models know only user messages, so a note from Sepulkit says that the user didn't write it.
+- **Same bytes.** A test compares requests with saved ones. If a new version of Sepulkit sent anything else, all running sessions would lose their prompt cache. Tests with real models use a strict mode, in which lost thinking is an error.
+- **Cache lifetime.** Claude keeps its prompt cache for 5 minutes, or for an hour if asked to. Sepulkit asks for the hour. Writing then costs 2 times the normal price instead of 1.25 times, but people often pause for longer than 5 minutes, and without the cache the whole conversation has to be written again. GPT keeps it for about half an hour. From GPT-5.6 on, it can also be 12 hours, and Sepulkit asks for them. They count from the moment something was written, and each later request only guarantees another half an hour. OpenAI takes 2.5 times the normal price for writing then, but Copilot still takes 1.25 times. Older GPTs and MAI refuse the setting, and Grok ignores it.
 - **A new effort.** A server only finds a conversation in its cache if the effort of the whole request is the same as before. So a request keeps the one of the first request to the same model, and says within the conversation where another one began to count. Claude from 5.5 on and GPT from 6 on understand that. For all others, the new effort counts for the whole request, and they read everything again. GPT follows a new effort at once. In the middle of a turn, Claude only does so if there's a note with it. A lower one then counts nearly at once, a higher one only in part until the next prompt. The effort `none` is special: a GPT that got it doesn't reliably start to think again. So when it's over, GPT reads everything since then again.
-- **Requests count, not replies.** If the user stops a model while it's still thinking, nothing of that is in the history. But the server has the whole conversation in its cache. So Kedge remembers who was asked with which effort before a request goes out.
-- **Another model in between.** From the end of a request, the servers only look back over about 20 messages for something in their cache. So Kedge marks where the last requests to the same model ended. Then a model still finds its part after another one has worked for a long time.
+- **Requests count, not replies.** If the user stops a model while it's still thinking, nothing of that is in the history. But the server has the whole conversation in its cache. So Sepulkit remembers who was asked with which effort before a request goes out.
+- **Another model in between.** From the end of a request, the servers only look back over about 20 messages for something in their cache. So Sepulkit marks where the last requests to the same model ended. Then a model still finds its part after another one has worked for a long time.
 - **A simulation** checks all of this with random conversations against caches that follow the rules of Anthropic and OpenAI, because a mistake would only show on the bill.
-- **Newer features.** The model list doesn't say who understands new efforts, marks and the 12 hours. If a server refuses such a request because of its form, Kedge sends it without them, and remembers that until it ends.
-- **Refused token.** Kedge asks the runtime once more, then asks the user to sign in.
-- **Runtime.** Each Kedge release pins one stable version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off. Kedge speaks its protocol directly, without the SDK.
-- **No trace in Copilot.** Endpoints belong to a session, so the runtime has to create one. Kedge tells it that the session's files are stored in Kedge, and drops them. So nothing appears in the user's Copilot history, even if Kedge is killed.
-- **Sign-in.** Kedge uses the one of the user's Copilot programs, or else of the GitHub CLI. It can also make its own, with a code that the user enters on any device. That one has a separate folder, wins over the others, and is the only one that signing out removes. Its token is in the computer's keyring, which has only one for each account. If another of these programs has the same account, the token stays there. Kedge can't find programs that keep their Copilot folder in an unusual place, so those would have to sign in again.
-- **Machines without a keyring,** such as a headless server. If the user agrees, the runtime saves the token as plain text in that folder. The runtime can't sign out there, so Kedge deletes the folder.
+- **Newer features.** The model list doesn't say who understands new efforts, marks and the 12 hours. If a server refuses such a request because of its form, Sepulkit sends it without them, and remembers that until it ends.
+- **Refused token.** Sepulkit asks the runtime once more, then asks the user to sign in.
+- **Runtime.** Each Sepulkit release pins one stable version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off. Sepulkit speaks its protocol directly, without the SDK.
+- **No trace in Copilot.** Endpoints belong to a session, so the runtime has to create one. Sepulkit tells it that the session's files are stored in Sepulkit, and drops them. So nothing appears in the user's Copilot history, even if Sepulkit is killed.
+- **Sign-in.** Sepulkit uses the one of the user's Copilot programs, or else of the GitHub CLI. It can also make its own, with a code that the user enters on any device. That one has a separate folder, wins over the others, and is the only one that signing out removes. Its token is in the computer's keyring, which has only one for each account. If another of these programs has the same account, the token stays there. Sepulkit can't find programs that keep their Copilot folder in an unusual place, so those would have to sign in again.
+- **Machines without a keyring,** such as a headless server. If the user agrees, the runtime saves the token as plain text in that folder. The runtime can't sign out there, so Sepulkit deletes the folder.
 - **After signing out,** GitHub goes on accepting the token until the user revokes it.
-- **Time limits.** 5 minutes for the first byte and 3 minutes of silence after it. That's long because a model that gets cut off while it's thinking is paid for twice. A dead connection is noticed within 30 seconds, because HTTP/2 lets Kedge check it. Behind a proxy that only speaks HTTP/1.1, the time limits have to do.
+- **Time limits.** 5 minutes for the first byte and 3 minutes of silence after it. That's long because a model that gets cut off while it's thinking is paid for twice. A dead connection is noticed within 30 seconds, because HTTP/2 lets Sepulkit check it. Behind a proxy that only speaks HTTP/1.1, the time limits have to do.
 
 **What the user can change in the middle of a conversation,** and what that does to the cache:
 
@@ -129,10 +129,10 @@ Kedge starts the official runtime as a separate process, asks it for the model l
 | Normal or long context | Stays. Only when it goes back to normal above that limit, a fresh stretch starts |
 | Extensions | Stays, because agents hear of them in notes |
 | Instructions and skills | Stays, because they wait for the next stretch |
-| Another folder, or other tools after an update of Kedge | A fresh stretch starts |
+| Another folder, or other tools after an update of Sepulkit | A fresh stretch starts |
 | A break | Lost after the time above |
 
-Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Kedge identifies itself honestly and never imitates another client.
+Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Sepulkit identifies itself honestly and never imitates another client.
 
 ## Agent loop
 
@@ -141,23 +141,23 @@ Models come from the live catalogue, never from a hard-coded list. Providers and
 - **After a turn was stopped or failed,** waiting prompts stay where they are until the user starts one or sends something new. They were written for a situation that no longer exists.
 - **Calls** run in the order in which the model wrote them. Neighbours that only read run side by side, up to eight. Broken arguments, unknown tools and a call that the output limit cut off go back to the model as errors.
 - **Failed requests** are sent again up to eight times. The wait grows from 1 second to 2 minutes and is never shorter than the server asks for. It survives a restart. After the last attempt the turn fails, and the user can resume it.
-- **Replies that end too early.** The output limit cut them off, the model announced a call but made none, or they're empty. Kedge then asks the model to go on. After four in a row the turn fails. An empty reply is only questioned once, because the model may have nothing more to say.
+- **Replies that end too early.** The output limit cut them off, the model announced a call but made none, or they're empty. Sepulkit then asks the model to go on. After four in a row the turn fails. An empty reply is only questioned once, because the model may have nothing more to say.
 - **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends.
 
 ## What an agent knows first
 
-Each stretch begins with a system prompt: how to work, where the agent is, the instructions, and a list of the skills. Kedge's own part has about 900 tokens. The model gets it with every request, so each sentence needs a reason. Where that isn't obvious, it's next to the sentence in the code.
+Each stretch begins with a system prompt: how to work, where the agent is, the instructions, and a list of the skills. Sepulkit's own part has about 900 tokens. The model gets it with every request, so each sentence needs a reason. Where that isn't obvious, it's next to the sentence in the code.
 
 | | From the user | From the project |
 |---|---|---|
-| Instructions | `~/.copilot/copilot-instructions.md`, and `AGENTS.md` in Kedge's folder | `AGENTS.md` and `.github/copilot-instructions.md`, from the root of the repository down to the session's folder |
-| Skills | `~/.copilot/skills`, `~/.agents/skills`, and `skills` in Kedge's folder | `.agents/skills`, `.github/skills` and `.claude/skills` in the same folders |
+| Instructions | `~/.copilot/copilot-instructions.md`, and `AGENTS.md` in Sepulkit's folder | `AGENTS.md` and `.github/copilot-instructions.md`, from the root of the repository down to the session's folder |
+| Skills | `~/.copilot/skills`, `~/.agents/skills`, and `skills` in Sepulkit's folder | `.agents/skills`, `.github/skills` and `.claude/skills` in the same folders |
 
 - **Closer to the work counts more.** The project's instructions count more than the user's general ones, and those of a subfolder more than those above it. What the user says in the conversation counts most. If two skills have the same name, the closest one is used.
 - **Skills are only listed,** with name, description and file. The agent opens the file when it needs it.
 - **Trust.** Nothing from a folder gets in before the user trusts it, because a cloned repository could contain anything. An agent in such a folder is told that nothing in there is an instruction. If a file in a trusted project leads elsewhere, the user has to trust that folder, too.
 - **The user's own files may lead anywhere,** for example into a repository with all their settings. An agent needs approval to change them, wherever they really are, and also to replace a link on the way. The host looks for these links when it starts, and again after each start of a turn.
-- **Files in place of links.** Git on Windows usually can't make links, so it writes files that contain the path. Kedge follows them if they lead to another file, but not to a folder.
+- **Files in place of links.** Git on Windows usually can't make links, so it writes files that contain the path. Sepulkit follows them if they lead to another file, but not to a folder.
 - **Limits.** All instructions together can have 64 KB, and the list of skills 32 KB. If there are too many skills, their descriptions are cut first.
 - **Broken files never stop a session.** What's too large, damaged or unreadable is left out, and the user is told.
 - **It's put together again for each stretch,** which takes about 3 ms with 10 skills and 8 ms with 100 on Windows, and less on Linux. If the user trusts a folder in the middle of a stretch, the agent only gets its instructions with the next one. So it's better to ask before the first prompt.
@@ -168,14 +168,14 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 
 - `edit` replaces text that must match exactly once. `edit` and `write` replace the file in one step.
 - `shell` runs each command in a new process: PowerShell on Windows, bash everywhere else. The folder and the environment variables carry over to the next command. The model gets a limited part of the output, and a file gets all of it.
-- When a command ends or is stopped, so is everything it started, even if Kedge itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Windows needs a moment to close the files of a process that has ended, so the next command waits for that. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL. On macOS, a process that leaves the group of its command gets away, too.
-- Programs from the Microsoft Store leave a Job Object, and PowerShell and Python often come from there. Kedge looks for them every second and when a command ends, recognises them by their parents, and puts them into jobs of their own. One that was started less than two seconds before Kedge itself is killed may stay. To see whether Windows is done with starting one, and whether a process that has lost its parent is one of them, Kedge reads a little of that process's memory. Virus scanners watch for that. Defender with everything switched on didn't mind in half a day of test runs, and it finds nothing in the programs. Other scanners weren't tested. If one forbids it, the two seconds become ten, and a program whose parent was gone within a second may stay, too.
-- **`rg` works everywhere.** Models try it before anything else, but Windows has nothing like it. So Kedge brings ripgrep along, in the folder `tools` next to its programs. That comes last in `PATH`, so a user's own one is used first. Sessions don't remember the folder, because the next version of Kedge has another one.
+- When a command ends or is stopped, so is everything it started, even if Sepulkit itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Windows needs a moment to close the files of a process that has ended, so the next command waits for that. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL. On macOS, a process that leaves the group of its command gets away, too.
+- Programs from the Microsoft Store leave a Job Object, and PowerShell and Python often come from there. Sepulkit looks for them every second and when a command ends, recognises them by their parents, and puts them into jobs of their own. One that was started less than two seconds before Sepulkit itself is killed may stay. To see whether Windows is done with starting one, and whether a process that has lost its parent is one of them, Sepulkit reads a little of that process's memory. Virus scanners watch for that. Defender with everything switched on didn't mind in half a day of test runs, and it finds nothing in the programs. Other scanners weren't tested. If one forbids it, the two seconds become ten, and a program whose parent was gone within a second may stay, too.
+- **`rg` works everywhere.** Models try it before anything else, but Windows has nothing like it. So Sepulkit brings ripgrep along, in the folder `tools` next to its programs. That comes last in `PATH`, so a user's own one is used first. Sessions don't remember the folder, because the next version of Sepulkit has another one.
 - **Nothing found isn't a failure.** `rg`, `grep`, `git grep` and `findstr` end with 1 then, and `diff` does if there are differences. The result says so, for the model and the user. This only goes for a single command, and only if there can't be another reason. In PowerShell, what a search finds may still be cut or sorted, as in `rg x | Select-Object -First 20`. Everything else that doesn't end with 0 has failed.
 - PowerShell takes about half a second to start, and several seconds on a busy PC. So two of them are kept ready while an agent works, and they go ahead of other programs until their command runs. Each still runs only one command.
-- Kedge also loads `AGENTS.md`, user instructions and skills. Skill contents are read only when needed.
+- Sepulkit also loads `AGENTS.md`, user instructions and skills. Skill contents are read only when needed.
 
-**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells, also on other computers. If a script is too long for that, it leads to a question. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor the scratch folder of the session, which counts like the project, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. `edit` and `write` follow the same rule: outside the project, they only ask before they change a file that's older. Of 25,647 commands that agents had really run, 1.4% would have led to a question. In a question, everything that comes from the command is between backticks, so the name of a file can't go on like something that Kedge says.
+**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Sepulkit's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells, also on other computers. If a script is too long for that, it leads to a question. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor the scratch folder of the session, which counts like the project, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. `edit` and `write` follow the same rule: outside the project, they only ask before they change a file that's older. Of 25,647 commands that agents had really run, 1.4% would have led to a question. In a question, everything that comes from the command is between backticks, so the name of a file can't go on like something that Sepulkit says.
 
 In other folders, everything except reading needs approval.
 
@@ -205,9 +205,9 @@ In other folders, everything except reading needs approval.
 
 **That's why a fresh stretch comes earlier after a long break:** already from 200,000 tokens on. A long break is at least an hour, and longer than the server's cache lasts. All of the conversation costs the full price then anyway, so there's no cheaper moment to clear something. While the user works, nothing is cleared before the limit.
 
-**While the user is away, Kedge keeps a conversation in Claude's cache.** Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Kedge sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Kedge does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
+**While the user is away, Sepulkit keeps a conversation in Claude's cache.** Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Sepulkit sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Sepulkit does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
 
-- **It's never too late.** Only the real time counts. If the computer has slept for too long, Kedge doesn't ask any more, because then this request would pay for everything.
+- **It's never too late.** Only the real time counts. If the computer has slept for too long, Sepulkit doesn't ask any more, because then this request would pay for everything.
 - **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see what it has cost.
 - **If it fails,** it isn't repeated before the next prompt. If the user has reached a limit or has no credits left, this session never does it again.
 - **After a new start,** the host only does this for sessions that somebody opens.
@@ -215,7 +215,7 @@ In other folders, everything except reading needs approval.
 
 With GPT-6.2 Sol, a long context would have cost about twice as much as the normal one.
 
-Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
+Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Sepulkit starts a fresh stretch in one go:
 
 1. The most recent part stays as it is: up to 30%, but at least two steps.
 2. Older tool outputs are cleared if they have more than 1 KB or an image. Older thinking goes out, too.
@@ -228,7 +228,7 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 - **A note says what was cleared and why,** without any alarm, because it's normal upkeep.
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
-- **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
+- **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Sepulkit takes out what it had refused before and asks once more.
 - **Other tools,** for example after an update, or another folder also start a fresh stretch. A new system prompt waits for the next one.
 
 Extension hooks can add to a request but never rewrite what was already sent.
@@ -258,7 +258,7 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 ## Host
 
 - **Clients start it** when there's none, and it outlives them. To be exact, they start a supervisor, and that one starts the host. A folder can have only one of each. When several start at once, one wins and the others end.
-- **On a Linux server, it can be a service** (`kedge service install`), so that it starts with the computer and nobody has to log in. The service is the supervisor. It asks the user's shell for its environment, because otherwise agents wouldn't find what `.profile` and `.bashrc` set, and starts the host with it. If the host dies, the next one is there after a moment. Clients leave it to the service then to start hosts.
+- **On a Linux server, it can be a service** (`sepulkit service install`), so that it starts with the computer and nobody has to log in. The service is the supervisor. It asks the user's shell for its environment, because otherwise agents wouldn't find what `.profile` and `.bashrc` set, and starts the host with it. If the host dies, the next one is there after a moment. Clients leave it to the service then to start hosts.
 - **Each open session has a thread of its own** with its agent. A slow disk holds up only that session, and so does a crash: the session is opened again from the disk. After a minute without work and without anyone watching, it's closed.
 - **Clients never wait for work.** Threads that do nothing else serve them. Models, tools and files use others.
 - **Each step has the same order:** save, start what follows, tell all clients, answer the one that asked. So a client that has an answer has already seen everything that led to it.
@@ -270,46 +270,46 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 - **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once, even while the session waits for a slow disk.
 - **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
-- **Agents can use `kedge`,** but they can't approve, trust, sign in, pair devices or move a session to a folder that the user may trust more. Their commands have the variable `KEDGE_AGENT`, and `kedge` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
-- **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `kedge` in the wrong terminal once.
+- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices or move a session to a folder that the user may trust more. Their commands have the variable `SEPULKIT_AGENT`, and `sepulkit` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
+- **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `sepulkit` in the wrong terminal once.
 - **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
-- **Who can connect** and what Kedge adds to AHP is in [ahp.md](ahp.md).
+- **Who can connect** and what Sepulkit adds to AHP is in [ahp.md](ahp.md).
 
 ## Extensions
 
 Extensions can add agent tools, loop hooks, commands with keys, panels, ways to draw code blocks, and themes. Each one is a single TypeScript file.
 
-1. The agent saves the file and publishes it with one call. A user can do the same with `kedge extension add`.
-2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it, and pictures of the panels.
+1. The agent saves the file and publishes it with one call. A user can do the same with `sepulkit extension add`.
+2. Sepulkit type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it, and pictures of the panels.
 3. If it wants new privileges, or uses a secret or the conversations, the user is asked. The approval applies only to exactly this source.
 4. It becomes an immutable version and goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
-5. If it crashes, hangs or exceeds its limits, Kedge returns to the last good version and tells the agent why.
+5. If it crashes, hangs or exceeds its limits, Sepulkit returns to the last good version and tells the agent why.
 
 `tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two.
 
-**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Kedge's own such as `kedge.publish`. `kedge.guide` returns a short guide, the types and two examples, in 9,500 to 14,500 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
+**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Sepulkit's own such as `sepulkit.publish`. `sepulkit.guide` returns a short guide, the types and two examples, in 9,500 to 14,500 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
 
-**From a wish to a panel.** The first thing that somebody wanted from an installed Kedge was a sudoku. It took the agent 31 minutes and seven versions. Boards had to be made of 81 buttons, which were too many. Nobody said what the limits are, so it tried them out. It couldn't see its panel, so it took pictures of the user's screen. And it tested in Node how fast its code is. In a trial with the same model, effort and words, there was now a sudoku to play after two minutes, and it was finished after three and a half, with one version. Nearly all of that is the model's own time, so what counts is how little it has to find out and to plan:
+**From a wish to a panel.** The first thing that somebody wanted from an installed Sepulkit was a sudoku. It took the agent 31 minutes and seven versions. Boards had to be made of 81 buttons, which were too many. Nobody said what the limits are, so it tried them out. It couldn't see its panel, so it took pictures of the user's screen. And it tested in Node how fast its code is. In a trial with the same model, effort and words, there was now a sudoku to play after two minutes, and it was finished after three and a half, with one version. Nearly all of that is the model's own time, so what counts is how little it has to find out and to plan:
 
 - **The guide keeps it small.** The agent publishes the smallest version that does what was asked for. Then it repairs that, adds what everybody would miss, and only offers the rest. An earlier guide named notes, undo and hints as the second step. The same model then planned all of them at once, and wasn't finished after 18 minutes. A new panel opens by itself in the session of its author.
 - **One round has everything.** The tests run even if the types are wrong already. Each problem comes with the line of code. The answer also says how long the code has computed. `check: true` only does this and changes nothing.
-- **Pictures** show the panels at the beginning and as each test has left them. Once a version is live, and with `kedge.show`, they have the real data of the panel, so the agent hears at once if loading it fails. `kedge-desktop --draw-panels` makes them with the code that draws the window, in the user's theme and width, but without a window or a graphics card. So they never have anything in them but the panel. If the app isn't there, the answer says why there are no pictures.
+- **Pictures** show the panels at the beginning and as each test has left them. Once a version is live, and with `sepulkit.show`, they have the real data of the panel, so the agent hears at once if loading it fails. `sepulkit-desktop --draw-panels` makes them with the code that draws the window, in the user's theme and width, but without a window or a graphics card. So they never have anything in them but the panel. If the app isn't there, the answer says why there are no pictures.
 - **Limits have numbers,** in the guide and in each error.
 
 **Privileges.**
 
 - **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write or what agents have cost.
-- **The question says what it adds up to.** It starts with what all privileges together make possible, in Kedge's words, such as "It could send every file in the folders of your sessions to `api.github.com`." Then come the privileges, each with the author's reason. Whatever comes from the author is marked as such, so an extension can't speak for Kedge. If its code has invisible characters or letters that look like others, the question says that, too, because few users read the code.
+- **The question says what it adds up to.** It starts with what all privileges together make possible, in Sepulkit's words, such as "It could send every file in the folders of your sessions to `api.github.com`." Then come the privileges, each with the author's reason. Whatever comes from the author is marked as such, so an extension can't speak for Sepulkit. If its code has invisible characters or letters that look like others, the question says that, too, because few users read the code.
 - **Later versions** only lead to a question if they want something new, because an agent could do the same with its shell. Secrets and conversations are different: nobody but an extension can use a secret, or see and comment on what happens in all sessions. Otherwise, an agent that somebody has misled could change an extension that the user has already approved, and do all of that without anybody noticing. So with one of those, the user is asked about every new version, and sees what has changed. The question says which of the two applies. Going back to a version that was approved before needs none.
 - **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved, and never take a secret along to another one. If a server sends it back, the host takes it out again. That's against mistakes: a server could still change it first.
-- **Other computers in the network** are only reached if an approved folder is there. Kedge finds that out before it looks at a path, because Windows would already sign in there.
+- **Other computers in the network** are only reached if an approved folder is there. Sepulkit finds that out before it looks at a path, because Windows would already sign in there.
 - **A yes counts once,** for exactly this question of exactly this version. While an extension only finds out what to ask, it can't send or change anything.
-- **What extensions say is never mistaken for Kedge's words,** neither by the user nor by the model. A prompt from an extension says who has sent it.
+- **What extensions say is never mistaken for Sepulkit's words,** neither by the user nor by the model. A prompt from an extension says who has sent it.
 - **In a folder that isn't trusted,** tools of extensions ask first like all others, unless they only read.
 
-**The same rules as for other tools.** A call is saved before it runs, and never runs again by itself. When it's stopped, so is everything it has started. Its output is limited. What can't be undone needs a `confirm` in the extension. If it runs a program or writes a file without one, Kedge's own check of commands still finds what can't be undone and refuses it.
+**The same rules as for other tools.** A call is saved before it runs, and never runs again by itself. When it's stopped, so is everything it has started. Its output is limited. What can't be undone needs a `confirm` in the extension. If it runs a program or writes a file without one, Sepulkit's own check of commands still finds what can't be undone and refuses it.
 
-**States.** An extension has one state for each session, one for each project and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
+**States.** An extension has one state for each session, one for each project and one for all of them. They're plain JSON objects that its code changes directly. Sepulkit saves them together after each handler, before anyone hears about its result, and then draws its panels again.
 
 - **What belongs to a project stays with it.** All sessions in the same Git repository or folder share that state, also later ones. In the first version, real models kept todos in the state of the session, and in the next session they were gone.
 - **A new version keeps them.** New fields start with their first value, and fields that it doesn't know stay. If the shape changes, the extension brings a function that makes the old one fit, and that's tried out before it goes live.
@@ -319,18 +319,18 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 **Going back.** In its first ten minutes, one failure is enough. The states then become what they were before the version, because it may have ruined them. What's lost by that is kept in a file. A version that has worked for longer just starts again, and only goes back if it fails three times within ten minutes. The states stay as they are then. Without a version to go back to, the extension is switched off. The user can go back or forward to any version, or switch one off, in one step.
 
 - **An error in a handler** isn't a failure. Whoever has clicked or called the tool gets to see it, and everything the handler had started ends.
-- **After an update of Kedge,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
+- **After an update of Sepulkit,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
 - **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off. The desktop app has a safe mode of its own, see [below](#in-the-window).
 
 **Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. An agent has to ask before it brings that extension back, and its versions go on from there, so nobody mistakes them for the old ones.
 
-**Hooks** hear about each prompt, call and end of a turn, in all sessions. So each extension with one needs the privilege for conversations. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Kedge ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
+**Hooks** hear about each prompt, call and end of a turn, in all sessions. So each extension with one needs the privilege for conversations. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Sepulkit ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
 
 **Limits.** The engine stops code that computes for more than 2 s without a break, or needs more than 64 MB. If it can't, the host ends the process after 3 s, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Nothing but the panel of the extension waits for that. The engine is an interpreter, so with less, making a puzzle would already be too much. Tools have 10 minutes, clicks and commands one.
 
 **Processes.** An extension only has one while somebody needs it, and for a minute after that. All of them end with the host. One needs 1.4 MB of memory of its own, and 3 MB with a panel of 100 rows.
 
-**Speed,** measured through the protocol with release builds on a busy PC, see `kedge-tests/tests/all/speed.rs`:
+**Speed,** measured through the protocol with release builds on a busy PC, see `sepulkit-tests/tests/all/speed.rs`:
 
 | | Median | 95% |
 |---|---|---|
@@ -340,7 +340,7 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 | What three hooks add before a request leaves | 2 ms | 2 ms |
 | Starting a host with 24 extensions, until a client has their list | 67 ms | 86 ms |
 
-**UI as data.** Extensions describe their UI with native building blocks: text, lists, inputs, tables, code, diffs, images, and drawings of simple shapes, for example for charts. The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text.
+**UI as data.** Extensions describe their UI with native building blocks: text, lists, inputs, tables, code, diffs, images, and drawings of simple shapes, for example for charts. The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `sepulkit` shows them as text.
 
 - **Boards** have up to 2,500 equal cells, for games, calendars and heatmaps. Each is one part that is drawn as one thing. The mouse and the arrows work in it without any code of the extension. That decides what a click means, and where the cursor is if it wants to. If it does, the keys stay there after a click on another board, such as a row of digits below a sudoku.
 - **Too much to draw?** Then the panel shows a note in its place. The version stays on, nothing is undone, and the agent that has written it hears how much there was and what's possible. Publishing something like that is refused.
@@ -349,7 +349,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 ### In the window
 
-`kedge-panels` connects the desktop app with the extensions of its hosts. `kedge-transcript` draws what they describe, in panels as well as in the conversation.
+`sepulkit-panels` connects the desktop app with the extensions of its hosts. `sepulkit-transcript` draws what they describe, in panels as well as in the conversation.
 
 - **Panels** are next to the conversation. The same ones stay open for all sessions, and each session has its own content in them. If an agent makes one that somebody has asked for, it opens. Only the visible one is kept up to date.
 - **Each device has its own extensions.** The panels, commands and keys of a session come from the device that it's on, and the page with all extensions shows that one, too. Only themes count for the whole window, whichever device they come from. While the other device is away, a panel stays as it was, and what the user does in it waits. Somebody who may only watch there has no panels, because the code of an extension would have to run for them.
@@ -357,12 +357,12 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 - **Keys** go to the extension while the keyboard is in its panel, but not in a field, and if it wants to hear them. Tab, Escape and everything with Ctrl or Alt stay with the window, so nobody gets stuck there. If an extension is slow, a key that's held down doesn't pile up.
 - **What a tool has for the user** is below its call, for example a chart. An agent can call the same tool a hundred times in a turn, so only the newest one is open without a click.
 - **Blocks of code** that an extension can draw stay code until they're complete and the drawing is there. The code is one click away, and copying gives what the model has written.
-- **Commands** run from the prompt as `/todo.add Buy milk`, with a key, or from the list of all commands. A panel can have a key, too, which shows and hides it. Kedge's own keys and those that type a character can't be taken. An author who wants one of them hears that at once, or the agent would tell the user about a key that does something else.
-- **Themes** only change colours. What's missing comes from Kedge's own theme. The window saves the colours, so it has them before any host is there. An agent can switch to one, and the user takes that back with one click.
-- **One page has all extensions,** with their versions and what each of them has changed. There the user goes back, switches one off, enters a secret or removes one. If Kedge has gone back by itself, a note says so and why.
+- **Commands** run from the prompt as `/todo.add Buy milk`, with a key, or from the list of all commands. A panel can have a key, too, which shows and hides it. Sepulkit's own keys and those that type a character can't be taken. An author who wants one of them hears that at once, or the agent would tell the user about a key that does something else.
+- **Themes** only change colours. What's missing comes from Sepulkit's own theme. The window saves the colours, so it has them before any host is there. An agent can switch to one, and the user takes that back with one click.
+- **One page has all extensions,** with their versions and what each of them has changed. There the user goes back, switches one off, enters a secret or removes one. If Sepulkit has gone back by itself, a note says so and why.
 - **Nobody takes a drawing for something else.** Whatever an extension draws is in a frame that names it, and that the extension can't change. Questions, trust and everything else that decides something can't be replaced, and never look like what's in such a frame. Links show where they really lead.
 - **Nothing is made on the UI thread.** What arrives becomes rows on another one, where code gets its colours and pictures are decoded. Rows that haven't changed stay as they are. Something that nobody sees isn't asked for, and the oldest drawings of a long chat go when they need too much memory.
-- **Typing and scrolling don't wait.** That was measured beside a panel with nearly as much as Kedge accepts, while a reply came in, on a PC that was busy for 63 to 68 %:
+- **Typing and scrolling don't wait.** That was measured beside a panel with nearly as much as Sepulkit accepts, while a reply came in, on a PC that was busy for 63 to 68 %:
 
   | From a key to the window | Median | 99% |
   |---|---|---|
@@ -370,21 +370,21 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
   | Beside the panel | 3.1 to 3.7 ms | 9 to 10 ms |
   | While everything in it changes 28 times per second | 3.4 to 5.1 ms | 11 to 18 ms |
 
-  Scrolling the conversation takes until the next refresh of the screen, with a panel and without one (19 to 20 ms at p99). When nothing happens, a panel costs nothing, and the app, its host and the extension need 36 MB together, without the memory of the graphics card. `cargo test --release -p kedge-tests --test desktop -- heavy_panel` measures all of this. With `beside_boards`, the panel has a sudoku with all notes, a minefield with 480 cells, and 2,500 different numbers. There, a key takes 3.4 ms (7 ms at p99), and 4.8 ms (13 ms) while all of it changes, on a PC that was busy for 14 %. With `among_drawings`, it's a conversation in which an extension draws something every few lines. There, a key takes 2.4 ms (5 ms at p99) while more of them come in, and 2.0 ms (6 ms) if they stay code.
+  Scrolling the conversation takes until the next refresh of the screen, with a panel and without one (19 to 20 ms at p99). When nothing happens, a panel costs nothing, and the app, its host and the extension need 36 MB together, without the memory of the graphics card. `cargo test --release -p sepulkit-tests --test desktop -- heavy_panel` measures all of this. With `beside_boards`, the panel has a sudoku with all notes, a minefield with 480 cells, and 2,500 different numbers. There, a key takes 3.4 ms (7 ms at p99), and 4.8 ms (13 ms) while all of it changes, on a PC that was busy for 14 %. With `among_drawings`, it's a conversation in which an extension draws something every few lines. There, a key takes 2.4 ms (5 ms at p99) while more of them come in, and 2.0 ms (6 ms) if they stay code.
 - **Safe mode** shows nothing of extensions, and a bar says so. The user can switch it on, and it comes by itself if the app has crashed twice soon after its start, because an extension could be the reason.
 
 ## Handover to a new version
 
 **What happens:**
 
-1. **An agent builds and tests** a new version in a folder of its own, then runs `kedge handover`. That builds all programs, puts them into Kedge's folder as a new version, tells the host, and returns. A user can do the same in a terminal.
+1. **An agent builds and tests** a new version in a folder of its own, then runs `sepulkit handover`. That builds all programs, puts them into Sepulkit's folder as a new version, tells the host, and returns. A user can do the same in a terminal.
 2. **The supervisor tries it.** Every file has to be complete, and every program has to start. Then the new host starts on standby, while the old one works on. A version that can't start is dropped here, and nobody notices anything.
-3. **Everything comes to rest.** When the agent's step has ended, the host starts nothing new and gives running commands up to 60 seconds. After that the user chooses to wait, to stop them, or to call it off. If nobody answers for another minute, the other sessions carry on, and Kedge tries again when the commands have ended.
+3. **Everything comes to rest.** When the agent's step has ended, the host starts nothing new and gives running commands up to 60 seconds. After that the user chooses to wait, to stop them, or to call it off. If nobody answers for another minute, the other sessions carry on, and Sepulkit tries again when the commands have ended.
 4. **The new host takes over.** It opens the sessions with unfinished work, and their agents go on. The one that wanted this version hears that it's there. The window changes as well, see below.
 5. **It proves itself.** The agent that wanted it gets an answer from the model. If there was a window, the new one shows a chat. Until then, and for ten seconds at least, the version is on probation, and the last one still counts.
 6. **If it fails, the last version comes back,** and the agent hears why. That also happens later, if the host fails three times within ten minutes, or if the window doesn't work.
 
-**Where versions are.** Windows can't replace a program that's running, so they're side by side in Kedge's folder:
+**Where versions are.** Windows can't replace a program that's running, so they're side by side in Sepulkit's folder:
 
 ```text
 bin/                              programs that start the version that counts
@@ -394,18 +394,18 @@ versions/
   0.1.0/                          a release
   20261227-201500-ab12cd3/        a build from this computer
     version.json                  where it comes from, what's new, and the hash of each file
-    kedge, kedge-host, …
+    sepulkit, sepulkit-host, …
 ```
 
 - **A version never changes.** It only gets its name when all of it is on the disk. The last two that counted stay, and so does the last release. All others are deleted when nobody uses them any more.
-- **A program of a version knows its folder** from where it is, unless `KEDGE_FOLDER` says something else. If the host that answers belongs to another folder, `kedge handover` stops, because the new version would end up where nobody looks for it.
+- **A program of a version knows its folder** from where it is, unless `SEPULKIT_FOLDER` says something else. If the host that answers belongs to another folder, `sepulkit handover` stops, because the new version would end up where nobody looks for it.
 - **`bin` is for everything that remembers a path for years:** start menus, pinned windows, services and shells. A new version brings its own launchers. They only get there when it has proven itself, and each of them has to start it once before that.
 - **On Windows, all hosts start from `host`.** The firewall knows a program by its path, and an administrator has to agree before others can connect to it. If each version had a path of its own, Windows would ask again after each change, and until somebody answers, no other device could reach this computer. In `host`, there's only a second name for the file of the version. If that can't be made, the host starts from the folder of its version.
-- **The first version comes the same way.** If nothing runs, `kedge handover` puts the new version in its place and starts it. So the command that installs Kedge from its code also repairs it.
+- **The first version comes the same way.** If nothing runs, `sepulkit handover` puts the new version in its place and starts it. So the command that installs Sepulkit from its code also repairs it.
 
-**What keeps Kedge alive:**
+**What keeps Sepulkit alive:**
 
-- **The decision is a pure state machine,** like the agent loop. A simulation plays it with bad versions, hosts and supervisors that are killed at any moment, a disk that's full and a clock that jumps. After each of them, Kedge has to end up with a version that works. Tests with real programs do the same.
+- **The decision is a pure state machine,** like the agent loop. A simulation plays it with bad versions, hosts and supervisors that are killed at any moment, a disk that's full and a clock that jumps. After each of them, Sepulkit has to end up with a version that works. Tests with real programs do the same.
 - **The state changes in one step.** There are always two copies of it, and the newest one that's whole counts. If both are lost, the version that's running counts.
 - **Whoever is left starts the others.** The supervisor starts the host, the host starts a supervisor, and clients start both. If the supervisor dies, the host and its commands go on, and the next supervisor finds them.
 - **The supervisor changes, too.** Once a version counts, its own supervisor takes over. If that one doesn't work, the old one stays.
@@ -415,9 +415,9 @@ versions/
 - **One damaged session file isn't a broken version.** It's set aside, and everything else opens.
 - **Storage changes only ever add,** so the old version can still read everything. New storage features stay unused until the new version has proven itself.
 
-**The way back by hand** is `kedge versions back`, or a button in the settings of the window. It works without a window, without a host and without a supervisor, and even if no program of the version starts, because the launcher in `bin` can do it alone. With `--now`, it doesn't wait for running commands. If the window doesn't come after a start, the launcher also offers it.
+**The way back by hand** is `sepulkit versions back`, or a button in the settings of the window. It works without a window, without a host and without a supervisor, and even if no program of the version starts, because the launcher in `bin` can do it alone. With `--now`, it doesn't wait for running commands. If the window doesn't come after a start, the launcher also offers it.
 
-**What agents may do.** `kedge handover` doesn't ask, because it can be undone, and Kedge undoes it by itself. It refuses code that doesn't have the commit of the version that runs, because the user would lose what's in there. It looks at that again right before the change, because another agent may have been faster. What can't be undone is stopping the commands of others. So only the user can do that (`--now`), or decide about a version that waits. A command that changes something in `versions` or `bin` leads to a question. Agents find all of this in the skill `change-kedge`, and only when they need it.
+**What agents may do.** `sepulkit handover` doesn't ask, because it can be undone, and Sepulkit undoes it by itself. It refuses code that doesn't have the commit of the version that runs, because the user would lose what's in there. It looks at that again right before the change, because another agent may have been faster. What can't be undone is stopping the commands of others. So only the user can do that (`--now`), or decide about a version that waits. A command that changes something in `versions` or `bin` leads to a question. Agents find all of this in the skill `change-sepulkit`, and only when they need it.
 
 **The window** is a program of the version, too. When the host has changed, the app starts the one of the new version, and both work together for a moment:
 
@@ -431,28 +431,28 @@ This is only about the host on this computer. A session on another device goes o
 
 **On Linux with systemd,** the supervisor and each host have a control group of their own. So the limits for extensions work, and systemd can start the supervisor again without touching the host. Only somebody who stops the service stops both.
 
-### Getting Kedge onto a computer
+### Getting Sepulkit onto a computer
 
-A release is an archive with all programs of a version, for Windows and for Linux without a screen. Everything goes into Kedge's folder and belongs to one user, so nobody needs an administrator.
+A release is an archive with all programs of a version, for Windows and for Linux without a screen. Everything goes into Sepulkit's folder and belongs to one user, so nobody needs an administrator.
 
-- **One command does it.** `kedge install` runs from the unpacked folder. It checks every file, puts the version next to the others, and lets it take over like any other, also while agents work. So a first installation, an update and a repair are the same thing.
-- **The installer for Windows** is Inno Setup around that. It only adds what belongs to Windows: the Start menu, the PATH and the list of apps. To remove Kedge, it runs a copy of `kedge uninstall`, because a program can't delete itself. It isn't signed in the first version.
-- **`kedge update`** downloads the latest release and calls its `kedge install`. The settings of the window have a button for it. Kedge never looks for updates by itself.
-- **Another device gets its release itself,** with `kedge --on NAME update` or a button in the window. Its host runs `kedge update`, and a device with full control could have had an agent do that anyway. The change belongs to the right of the device that wants it. So a lockout calls it off at any moment, also during the download. The device hears how it went when everything is over. If there was another host in the meantime, it asks that one, and each host knows: the new version, but also the old one that had to come back.
+- **One command does it.** `sepulkit install` runs from the unpacked folder. It checks every file, puts the version next to the others, and lets it take over like any other, also while agents work. So a first installation, an update and a repair are the same thing.
+- **The installer for Windows** is Inno Setup around that. It only adds what belongs to Windows: the Start menu, the PATH and the list of apps. To remove Sepulkit, it runs a copy of `sepulkit uninstall`, because a program can't delete itself. It isn't signed in the first version.
+- **`sepulkit update`** downloads the latest release and calls its `sepulkit install`. The settings of the window have a button for it. Sepulkit never looks for updates by itself.
+- **Another device gets its release itself,** with `sepulkit --on NAME update` or a button in the window. Its host runs `sepulkit update`, and a device with full control could have had an agent do that anyway. The change belongs to the right of the device that wants it. So a lockout calls it off at any moment, also during the download. The device hears how it went when everything is over. If there was another host in the meantime, it asks that one, and each host knows: the new version, but also the old one that had to come back.
 - **Nothing takes the place of something better by accident.** A release doesn't replace a later one, or a version that was built on this computer. The user can still say that they want that.
-- **`kedge uninstall`** ends everything first, and keeps others from starting it meanwhile. If somebody installs a version in that moment, it's either there and works in the end, or it's gone, and `kedge install` says so. What the user has done stays, unless they want it to go. It only deletes what's on a list of exact names in `kedge_link::place`. That list also says what agents can't change without a question, so whatever Kedge writes into its folder has to be on it.
+- **`sepulkit uninstall`** ends everything first, and keeps others from starting it meanwhile. If somebody installs a version in that moment, it's either there and works in the end, or it's gone, and `sepulkit install` says so. What the user has done stays, unless they want it to go. It only deletes what's on a list of exact names in `sepulkit_link::place`. That list also says what agents can't change without a question, so whatever Sepulkit writes into its folder has to be on it.
 - **Launchers are the way in,** so an installation isn't done before they're in their place, and it brings them back if somebody has deleted them.
-- **Releases are built by CI from a tag,** and tried out there: on computers that have never seen Kedge, somebody who isn't an administrator clicks through the installer, changes to a later version and back while the window is open, and removes it. After that, nothing of it may be left. Once there's a release, the next one is also tried as an update from that. Each file has an attestation from GitHub that says which code it comes from. A build without a tag comes after the last release and before the next one: once 0.2.0 is out, it's called `0.2.1-ci.43`, unless `Cargo.toml` has a later number. So whoever has installed one can still update to every release that follows.
+- **Releases are built by CI from a tag,** and tried out there: on computers that have never seen Sepulkit, somebody who isn't an administrator clicks through the installer, changes to a later version and back while the window is open, and removes it. After that, nothing of it may be left. Once there's a release, the next one is also tried as an update from that. Each file has an attestation from GitHub that says which code it comes from. A build without a tag comes after the last release and before the next one: once 0.2.0 is out, it's called `0.2.1-ci.43`, unless `Cargo.toml` has a later number. So whoever has installed one can still update to every release that follows.
 - **Licences:** each version has the licences of everything that's built into it, in `licences.txt`. A test fails if a new dependency has none.
 
 ## Desktop app
 
-`kedge-desktop` is the window in which the user works all day: the list of sessions, the conversation and the prompt. It's a client like `kedge`. What it shows comes from a host. It only keeps what the window looked like, the settings and the drafts.
+`sepulkit-desktop` is the window in which the user works all day: the list of sessions, the conversation and the prompt. It's a client like `sepulkit`. What it shows comes from a host. It only keeps what the window looked like, the settings and the drafts.
 
 **What the user sees:**
 
 - **The list says who needs something:** who waits for an answer, who has failed, who works and what's new. It's grouped by project or by time, and chats without a project have a group of their own. Rows only change places when a turn starts, so they don't jump while somebody reads.
-- **Only somebody who's there has seen it.** The session in the window in front counts as read. But if nobody has touched the keyboard or the mouse for a minute, it stays new until somebody does. So whoever starts a long task and goes out hears about its end on their other devices. `kedge` in a terminal does the same, but it only hears of its own keys.
+- **Only somebody who's there has seen it.** The session in the window in front counts as read. But if nobody has touched the keyboard or the mouse for a minute, it stays new until somebody does. So whoever starts a long task and goes out hears about its end on their other devices. `sepulkit` in a terminal does the same, but it only hears of its own keys.
 - **Now or later.** While the agent works, there are two buttons. With "Send now", it gets the prompt at its next step, and with "After this turn", it finishes first. What waits is above the prompt. There the user can change, move, start and remove it.
 - **What costs more is a choice.** With some models, every token costs more once a conversation is long. For those, the picker for the model also has a normal and a long context, and says what each one costs. The button below the prompt says so as long as it's the long one. Other models read everything again if they should think more or less, so the picker says what that costs in this conversation.
 - **A new session starts with its folder,** and then with the question whether the agent may work there without asking. The latest folders are the first choice. Whoever enters a path sees what's in each folder on the way. The session only comes into being with its first prompt.
@@ -470,11 +470,11 @@ A release is an archive with all programs of a version, for Windows and for Linu
 - **Extensions** have their place next to the conversation, not around it, see [In the window](#in-the-window).
 - **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
 - **Small windows** still show what the user needs now. Menus stay inside, what people miss the least gets shorter first, and the page for a new session moves to its field or its buttons. Tests go through everything with screens at 125, 150 and 200 %, also in the smallest window.
-- **One app for each folder of Kedge.** Another start only shows the window that's already there.
+- **One app for each folder of Sepulkit.** Another start only shows the window that's already there.
 - **Starting** takes about 290 ms until the first picture, 330 ms at p95, and 30 to 50 ms more until the conversation is there. That was with the PC 67 % busy. With 84 %, it's 440 and 620 ms, and with 99 %, 610 and 920 ms. More than half of that is the graphics driver. NVIDIA's checks the signature of its own 100 MB in every new process, and nothing can be drawn before. After that come GPUI's own device (30 ms), the window (25 to 70 ms) and the first picture (20 ms). So the driver starts before everything else. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need. What's left could only be saved by an app that stays in memory after its window was closed.
 - **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. GPUI 0.3 also wakes the window at every refresh of the screen, whether or not anything has changed. On a real screen, that took 2.6 % of a core all day. So its thread for that sleeps after six quiet seconds, and whatever happens to the window wakes it at once (`view/rest.rs`). The next version of GPUI does that by itself ([gpui#740](https://github.com/zed-industries/gpui/issues/740)), so this can go then. An idle app needs about 50 MB and 0.2 % of a core.
 - **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 18 to 34 ms, 29 to 66 ms at p95. The large one takes 44 to 78 ms, 57 to 166 ms at p95. Switching takes 5 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 3 to 6 ms, 7 to 26 ms at p99. After the host was killed, everything works again after 0.3 to 0.7 s, 1.1 s at worst. With another device that's gone, it's the same. All of this ends when the window has painted. Windows shows it one or two refreshes later.
-- **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait. With `wander` instead of `measure`, somebody presses any keys and clicks anywhere while hosts, the network and the disk come and go. In the end, the window has to work and to show the same as the hosts. None of this reaches whoever works on the computer: the app starts no other program in tests, and it gives up its right to use the clipboard.
+- **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p sepulkit-tests --test desktop -- measure` measures how long people wait. With `wander` instead of `measure`, somebody presses any keys and clicks anywhere while hosts, the network and the disk come and go. In the end, the window has to work and to show the same as the hosts. None of this reaches whoever works on the computer: the app starts no other program in tests, and it gives up its right to use the clipboard.
 
 The typing test showed what GPUI needs on Windows to stay fast:
 
@@ -484,7 +484,7 @@ The typing test showed what GPUI needs on Windows to stay fast:
 
 ### Sessions on other devices
 
-The window shows the sessions of all devices that are paired with this one, in the same list. If `kedge` changes something about them, the app notices that within a second.
+The window shows the sessions of all devices that are paired with this one, in the same list. If `sepulkit` changes something about them, the app notices that within a second.
 
 - **Never on the wrong computer.** The name of the device is at each of its rows and projects in the list. It's the first thing above the conversation, and it's in the prompt, in every question and on the button that allows something. What's on this computer has no name. In the code, whoever asks for a host never gets another one instead. Paths on another device are of a type of their own, so nothing here can open them by mistake.
 - **Nothing here waits for another device.** Each has a connection of its own, on other threads. So the start, the list, typing and the sessions here are as fast as without any. That was measured with a second device that also had 300 sessions, once with nothing getting through to it, and once with a very slow network. While the app looks for a device that's gone, it needs 0.5 % of a core.
@@ -492,16 +492,16 @@ The window shows the sessions of all devices that are paired with this one, in t
 - **A prompt waits for its device** above the editor, like one that waits for the agent, and with the same buttons and keys. It's still there after a restart, runs once when the device is back, and doesn't run at all if the user has taken it back. For that, the client sends nothing as long as the user knows that there's no connection.
 - **A new session says on which device it is.** Ctrl+N always starts with this computer, so the same keys never mean another one. Ctrl+Shift+N goes to the next device, and the plus next to a project stays on the device of that project. What the user has already written goes along. The host there looks for folders, so choosing one is the same everywhere. If the device isn't there, the first prompt waits like any other. For that, the app remembers which folders the user trusts there, but that host still has the last word when the session begins.
 - **A file from this computer goes along.** If the user drops one on a prompt for another device, the app copies it there before it sends the prompt, and the agent gets its new path. If it's a folder, or if the file is gone, the user hears that at once, and not when the device is back.
-- **Pairing starts on either side.** On the page "Other devices", the user enters the address and the code that another device shows, for example a server without a screen on which they've run `kedge pair`. Or the page shows both, so that another device gets in here. Kedge doesn't listen to the network before that, because Windows then asks the user about it. The code isn't good any more once the page is closed.
+- **Pairing starts on either side.** On the page "Other devices", the user enters the address and the code that another device shows, for example a server without a screen on which they've run `sepulkit pair`. Or the page shows both, so that another device gets in here. Sepulkit doesn't listen to the network before that, because Windows then asks the user about it. The code isn't good any more once the page is closed.
 - **The page says who gets in,** here and on each other device where the user has full control. So a lost device can be locked out everywhere from one place. Nobody can lock out the computer that they're using by mistake.
-- **It also says which version of Kedge each device has.** If the user wants to know, the device looks for a later one, and changes to it if they want that, too. This goes on without the page, and the window says how it went.
+- **It also says which version of Sepulkit each device has.** If the user wants to know, the device looks for a later one, and changes to it if they want that, too. This goes on without the page, and the window says how it went.
 - **A device that the user forgets gets nothing any more.** Prompts that still wait for it go back into their drafts. Otherwise, they would go out if the two are paired again a month later.
 - **Where the user may only watch,** there's no prompt, and nothing else that could change something. What they've seen isn't new any more, but only here. If they may do more later, the device hears it then.
 - **What only exists there** can't be opened here. That goes for files and also for addresses such as `localhost`, which would lead to this computer. The window says so instead.
 
 ### Prompt editor
 
-`kedge-editor` is a component of its own. The description of the crate says how the app uses it.
+`sepulkit-editor` is a component of its own. The description of the crate says how the app uses it.
 
 - **Markdown gets its looks while the user types, and stays Markdown.** The markup remains visible but quiet, so nothing jumps, and what's shown is what's sent. Characters that no editor shows are taken out of pasted text.
 - **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read. If the agent is on another device, the files from this one are marked, so that the app can bring them there first. A prompt can also move to another device before it's sent. What only the old device knows, such as the path of a file there, then becomes text.
@@ -520,17 +520,17 @@ It gets the state of a chat and says what the user wants, such as an approval. I
 
 - **Rows.** Each paragraph, call or piece of code is a row, and long ones are split. A row is measured when it becomes visible, and drawn again only when it changes or moves. The app must not put the transcript into a cached view, or GPUI would draw all rows again for each change.
 - **Nothing moves while somebody reads.** The first visible row stays where it is, whatever changes above or below it. Only at the end, the view follows what's new, and only the user can bring it back there. The place can be saved. It names the turn, the part and the row, so it's still right after a restart, also if older turns have to be loaded first.
-- **Long chats.** An update only looks at the end of a growing reply. While one streams, an update takes 2 ms of the UI thread, and 3.5 ms at p99, whether the reply has 10 KB or 200 KB. With 3,000 loaded turns, switching to another open session takes 2 ms, and opening a prepared one 17 ms. A document can be prepared on another thread, and it's freed on one, because each of the two would take longer than a frame. `cargo run --release -p kedge-transcript --example transcript-speed` measures this without a window, so the graphics card and the screen come on top.
+- **Long chats.** An update only looks at the end of a growing reply. While one streams, an update takes 2 ms of the UI thread, and 3.5 ms at p99, whether the reply has 10 KB or 200 KB. With 3,000 loaded turns, switching to another open session takes 2 ms, and opening a prepared one 17 ms. A document can be prepared on another thread, and it's freed on one, because each of the two would take longer than a frame. `cargo run --release -p sepulkit-transcript --example transcript-speed` measures this without a window, so the graphics card and the screen come on top.
 - **Calm.** A call is one line. From three steps on, they become a group, which still shows what's running and the last failures.
 - **Prompts look as in the editor.** Their markup is still there, but quiet. People paste logs and scripts, and as finished Markdown, `__init__` would lose its lines and a comment would become a title.
-- **Text can't deceive.** Characters that are invisible or change the direction of writing become marks such as `[U+202E]`. If the text of a link looks like another address than the one it leads to, the real one is next to it. Pictures from the web aren't loaded, and no link opens a file on another computer, because that would tell it who the user is. If Kedge quotes somebody in a sentence, such as the author of an extension, their words look different up to the end of the quote.
+- **Text can't deceive.** Characters that are invisible or change the direction of writing become marks such as `[U+202E]`. If the text of a link looks like another address than the one it leads to, the real one is next to it. Pictures from the web aren't loaded, and no link opens a file on another computer, because that would tell it who the user is. If Sepulkit quotes somebody in a sentence, such as the author of an extension, their words look different up to the end of the quote.
 - **Images are where they belong.** Those of the user are in their prompt, below the line where they've put them. Those that an answer names are in the middle of it, and those that the agent has made with a tool are below its call. What it has only looked at gets one line of small pictures for all steps of a group. The newest ones are at its end, and all others are only counted, so a hundred screenshots don't bury the conversation. The place of an image has its final size before that's loaded, so nothing moves. Only what's on the screen, or at most one screen away from it, is loaded: four at a time, and what's visible first. They're decoded on another thread, to the size in which they're shown, and together they need at most 64 MB. An image that's missing, damaged or too large says so in its place, with its name.
 - **An answer can show any image that's a file,** as in `![A chart](out/chart.png)`. The system prompt tells agents so. As soon as the paragraph is complete, the host makes a copy for the session and puts it there, while the model goes on writing. So it doesn't matter what becomes of the file, and other devices see the image, too. The text stays as the model has written it. For addresses on the web and other kinds of files, there's still only a link.
 - **A click shows an image large,** over the whole window, and the images that belong together one after the other. It never has fewer pixels than the screen can show, so small letters stay sharp. A wheel, two fingers or keys make it larger. From there, the user can copy it, save it or open it in another program. That program gets a copy of its own that it can't change, and the copy is gone after a day. The name of its file ends with what's really in there, whatever the image was called, so nothing that only calls itself an image is ever run. While an image covers the conversation, no key does anything below it, and no approval counts.
 - **Lines are what they look like.** PowerShell takes a lone carriage return as the end of a line, and bash doesn't. So it's shown as a new line with a mark. Where a long line of code goes on in the next row of the screen, there's a small hook beside it. Otherwise, the rest of a comment could look like a command.
 - **Approvals don't happen by accident.** A question shows everything that would happen, uncut, and an edit shows every difference, also if both texts look the same. Code in it has no colours, because they could say that something is a comment although it runs. The buttons count once every part of it was visible, and after they were at the same place in the window for 0.9 seconds with nothing above them. If something in it changes, only that has to be seen again. With the keyboard, "Deny" comes first. A key of the app only answers the question that's marked, or the only one on the screen. A test lets a chat and its user do anything at random, and has its own idea of what the user has seen.
 - **Never on the wrong device.** If the agent works on another one, every question says so in its title and on the button: "Allow on server". The title of a long question isn't visible any more at its end, but the button only counts while all of it is. If the name changes, everything has to be seen again. On a device where the user may only watch, the transcript shows the same, but offers nothing that would change something, and a question says that somebody with full control has to answer it.
-- **What an extension wants is always visible.** If an agent publishes one that needs new privileges, the question lists them and says what they add up to. What the author says about them is a quote, so nobody takes it for something that Kedge says. For a new version, it also says what's different from the one before. The same for its code is one click away, because most people can't read that. The call still shows all of it later.
+- **What an extension wants is always visible.** If an agent publishes one that needs new privileges, the question lists them and says what they add up to. What the author says about them is a quote, so nobody takes it for something that Sepulkit says. For a new version, it also says what's different from the one before. The same for its code is one click away, because most people can't read that. The call still shows all of it later.
 - **Selections** go across everything, also beyond what's visible. They copy the Markdown as it was written, or just the text if it's a part of one paragraph.
 - **What extensions draw** consists of rows like everything else, in a frame of its own, see [In the window](#in-the-window). A row says what it still needs, and the transcript only asks for that when somebody sees it. On a device that may only watch, no extension has to draw anything, so code stays code there.
 
@@ -540,23 +540,23 @@ Highlighting is our own, too. It goes line by line and needs only a few bytes fr
 
 The desktop app is the same there as on Windows, with the usual keys of macOS. CI builds it, opens its window and uses it like a person, on Linux on a virtual screen. But nobody has worked with it there yet.
 
-- **What's missing in the window.** If the app can't start, it only says so in its log and in the terminal. A link to a file always shows it in its folder, because Kedge doesn't look for Visual Studio Code there.
+- **What's missing in the window.** If the app can't start, it only says so in its log and in the terminal. A link to a file always shows it in its folder, because Sepulkit doesn't look for Visual Studio Code there.
 - **What's missing in the editor.** GPUI's clipboard has no formatted text there. If another program is slow to say what was copied from it, the window waits. GPUI doesn't say which keys are held either. So if Enter has just opened a session, the editor may ignore the next one, because it could be the same.
 - **Licences.** GPUI brings two crates under MPL-2.0, and the owner has agreed to both. `option-ext` becomes a part of the program, and `cbindgen` only runs while GPUI is built for macOS. MPL-2.0 is about their own files only.
-- **A known vulnerability** on Linux, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html): another program of the same user can cut Kedge off from D-Bus. Then file dialogs, opening links and screen readers stop working until Kedge starts again. GPUI needs `zbus` 5, and only version 6.9 has the fix. The exception in `deny.toml` has to go with the first GPUI that uses that.
+- **A known vulnerability** on Linux, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html): another program of the same user can cut Sepulkit off from D-Bus. Then file dialogs, opening links and screen readers stop working until Sepulkit starts again. GPUI needs `zbus` 5, and only version 6.9 has the fix. The exception in `deny.toml` has to go with the first GPUI that uses that.
 
 ## Importing Copilot sessions
 
-Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a copy, and the originals are only ever read.
+Sepulkit brings over the sessions of the Copilot desktop app and CLI. It makes a copy, and the originals are only ever read.
 
 **What the user sees:**
 
-- **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread. Until everything was imported once, the first list waits up to 3 seconds for a look at Copilot's folder. After that, it only waits for a moment. What's found later arrives by itself, and until then, the list says that some may be missing. `kedge list` shows that. With `--json`, it waits for up to 30 seconds, and fails if some may still be missing.
-- **They're converted in the background,** the newest first. Kedge starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
-- **One that isn't converted yet** shows its most recent part in less than a second. Kedge reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
-- **The user can go on with every session.** Often its model or its folder is gone. Kedge says so, and the user chooses another one.
-- **A session keeps its model,** how hard that thinks, and whether it has a [long context](#context). Until somebody chooses in Kedge how long a conversation may get, new sessions get what was last chosen in Copilot.
-- **Images come along,** also those that Copilot only knows by their path: files that the user has attached, and what an agent has published in the desktop app, made with a tool for that or named in an answer. They can be gone tomorrow, so Kedge keeps a copy. If one is gone already, or isn't what it was at that time, its place says so. The words with which an agent has published something are there like those of any other answer.
+- **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread. Until everything was imported once, the first list waits up to 3 seconds for a look at Copilot's folder. After that, it only waits for a moment. What's found later arrives by itself, and until then, the list says that some may be missing. `sepulkit list` shows that. With `--json`, it waits for up to 30 seconds, and fails if some may still be missing.
+- **They're converted in the background,** the newest first. Sepulkit starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
+- **One that isn't converted yet** shows its most recent part in less than a second. Sepulkit reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
+- **The user can go on with every session.** Often its model or its folder is gone. Sepulkit says so, and the user chooses another one.
+- **A session keeps its model,** how hard that thinks, and whether it has a [long context](#context). Until somebody chooses in Sepulkit how long a conversation may get, new sessions get what was last chosen in Copilot.
+- **Images come along,** also those that Copilot only knows by their path: files that the user has attached, and what an agent has published in the desktop app, made with a tool for that or named in an answer. They can be gone tomorrow, so Sepulkit keeps a copy. If one is gone already, or isn't what it was at that time, its place says so. The words with which an agent has published something are there like those of any other answer.
 - **Importing again adds what's new.** If the user has gone on with a session in both programs, there are two from then on. The one from Copilot gets what's new there.
 - **Other chats of a session** show what its sub-agents did, and what Copilot doesn't have any more. Usually that's because the user went back to an earlier prompt there. They can only be read.
 - **A deleted session stays deleted,** even though Copilot still has it.
@@ -564,14 +564,14 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 
 **How it works:**
 
-- **Never in Copilot's way.** On Windows, most programs can't replace a file while someone else has it open. So Kedge has at most one file open, for about a millisecond at a time, and Windows tells it when another program needs that file. SQLite would write next to the app's database, so it only gets to see a copy.
+- **Never in Copilot's way.** On Windows, most programs can't replace a file while someone else has it open. So Sepulkit has at most one file open, for about a millisecond at a time, and Windows tells it when another program needs that file. SQLite would write next to the app's database, so it only gets to see a copy.
 - **The order in the log is what counts.** Each event names the one before it. That looks like a tree with many branches, but it only means that Copilot has written something internal in between.
 - **The end is only true for now.** Copilot may still be working when a session is imported. Such a turn hasn't failed. It's shown as unfinished, with a note for the user and the model. The results of open calls, the end of the turn and what the agent needs to go on are taken back by the next import. Two imports, at any moment, give exactly the same file as one.
 - **A new file only gets its name when it's complete.** A file that's there changes in one transaction. So a crash leaves the old one or the new one.
 - **A session has the same ID before and after its import.** So the list, the clients and the user never have to know where it is at the moment.
 - **An open session is imported, too.** Its thread closes the file for a moment and then tells clients what's different. It never waits for the import itself, so the user can still delete the session or go away.
 - **Nobody notices it.** An import works for 10 ms and then rests for as long, unless somebody waits for it. A thread with a low priority would never get on while the computer is busy.
-- **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more. If that only matters for how the agent goes on, it just brings the end up to date. What the user has gone on with stays as it is. So an image that was missing there is still missing.
+- **Copilot changes.** Unknown events and fields are normal. If a later version of Sepulkit understands more, it imports everything once more. If that only matters for how the agent goes on, it just brings the end up to date. What the user has gone on with stays as it is. So an image that was missing there is still missing.
 
 **When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, with the same share as in any [fresh stretch](#context). Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by [what the user has said](#what-the-user-has-said). This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
 
@@ -579,9 +579,9 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 
 ## Remote control
 
-The user works with the sessions on another device as if they were here: in the desktop app, or with `kedge --on NAME` and any command. [server.md](server.md) says how to set up a server.
+The user works with the sessions on another device as if they were here: in the desktop app, or with `sepulkit --on NAME` and any command. [server.md](server.md) says how to set up a server.
 
-**Pairing.** `kedge pair` shows a command with an address, and a code. Run on the other device, the command asks for the code and makes the two know each other. From then on, each proves who it is with a key of its own, and no secret goes over the line any more.
+**Pairing.** `sepulkit pair` shows a command with an address, and a code. Run on the other device, the command asks for the code and makes the two know each other. From then on, each proves who it is with a key of its own, and no secret goes over the line any more.
 
 - **The code** has 16 letters and digits: 75 random bits, and one letter to notice typos. It's good for ten minutes and one device. Both sides make the same two temporary keys from it, and only talk to somebody who has the other one. So whoever listens learns nothing, and whoever wants to get in between has to guess the whole code.
 - **Then each side shows its own key,** and signs this one connection with it ([RFC 9266](https://www.rfc-editor.org/rfc/rfc9266)). So nobody can pass off somebody else's key as theirs, not even with the code.
@@ -589,19 +589,19 @@ The user works with the sessions on another device as if they were here: in the 
 - **Why it isn't shorter:** a short code needs a special key exchange. The one for Rust that was audited, `opaque-ke`, depends on a library whose calculations can [give secrets away through the time that they take](https://rustsec.org/advisories/RUSTSEC-2026-0387), and nobody has audited `spake2`. With enough random bits, ordinary TLS is enough, and most people copy the code anyway.
 - **A server has several addresses,** and they change. It tells its devices all of them, while pairing and whenever there are new ones, and they try them side by side.
 
-**The connection** is TLS 1.3 with raw public keys instead of certificates (RFC 7250). The keys are Ed25519, and the exchange combines X25519 with ML-KEM-768, so that recordings stay secret even if somebody has a quantum computer one day. Each side accepts exactly the one key that it knows. Nobody can come back without a whole handshake, so a removed device can't use an old ticket. The library is `rustls`, which was [audited](https://github.com/rustls/rustls/blob/main/audit/TLS-01-report.pdf), with AWS-LC, which Kedge already uses to talk to the models.
+**The connection** is TLS 1.3 with raw public keys instead of certificates (RFC 7250). The keys are Ed25519, and the exchange combines X25519 with ML-KEM-768, so that recordings stay secret even if somebody has a quantum computer one day. Each side accepts exactly the one key that it knows. Nobody can come back without a whole handshake, so a removed device can't use an old ticket. The library is `rustls`, which was [audited](https://github.com/rustls/rustls/blob/main/audit/TLS-01-report.pdf), with AWS-LC, which Sepulkit already uses to talk to the models.
 
 **What a device may do:**
 
 - **Full control** is everything that the user can do at the host itself. **View only** sees everything and changes nothing. Only the panels of extensions are missing: to show one, the host has to run its code.
 - **The host only knows what a viewer may do,** in one list for all requests, actions and channels. Whatever somebody adds later needs full control, unless they put it into that list.
-- **A lost device** is locked out with `kedge devices revoke NAME`, also from another device: `kedge --on server devices revoke NAME`. That counts at once, even if the disk can't save it, or if the device keeps the host busy. It ends the device's connections and every code that's still good. `kedge` then shows who still gets in. More rights only count once they're saved.
-- **What it has set going ends as well,** also if it may only watch from now on. Its waiting prompts are removed. If it has started or resumed the running turn, or has refused a command in there and said what to do instead, that turn is stopped. A command that only runs because the device has approved it is stopped, or doesn't start. The same goes for a sign-in, for another version of Kedge that hasn't taken over yet, for what it has asked of an extension, and for a session that it wants to delete while something still runs in there. What others have sent stays, and goes on even if it was waiting behind the device's turn. `kedge` and the window say what has ended, and in which sessions.
+- **A lost device** is locked out with `sepulkit devices revoke NAME`, also from another device: `sepulkit --on server devices revoke NAME`. That counts at once, even if the disk can't save it, or if the device keeps the host busy. It ends the device's connections and every code that's still good. `sepulkit` then shows who still gets in. More rights only count once they're saved.
+- **What it has set going ends as well,** also if it may only watch from now on. Its waiting prompts are removed. If it has started or resumed the running turn, or has refused a command in there and said what to do instead, that turn is stopped. A command that only runs because the device has approved it is stopped, or doesn't start. The same goes for a sign-in, for another version of Sepulkit that hasn't taken over yet, for what it has asked of an extension, and for a session that it wants to delete while something still runs in there. What others have sent stays, and goes on even if it was waiting behind the device's turn. `sepulkit` and the window say what has ended, and in which sessions.
 - **How that works:** everything that a device sends has the ID of its current rights, and prompts and approvals are saved with it. An ID that was taken away never counts again, not even if the device gets its rights back. Each session looks at that before every step, and before it goes on after it was opened. So nothing starts any more, even if the host dies right after the lockout. What's already done can't be undone. Prompts that an older version has saved have no ID, so they count as the user's own.
 - **"Locked out" means that it's saved.** A device that locks itself out only hears it then. Otherwise, somebody could rely on it, the host dies, and the device is back in.
 - **Limits:** a device can have 64 connections, 100 requests at a time, 500 channels for each connection, and 256 MB that it hasn't taken yet. Whatever has to wait for a session counts as one of these requests, also if it isn't one, such as giving up a channel. If a device doesn't follow a channel, the session doesn't even hear of that. So one that only watches can't use up the host or hold up a session, and it's locked out within seconds, whatever it does.
-- **Agents can't pair devices or change rights.** It's like approving and trusting: `kedge` refuses it, and the check of commands asks the user.
-- **Files** on the other device can be listed and read, to choose a folder or to look at what an agent has made. Kedge's own folder can't, whatever name somebody uses for it, so nobody gets its keys by accident. That's no wall against somebody with full control: their agents can do everything that the user can do, and so read the keys as well. [server.md](server.md#a-lost-device) says what to do then.
+- **Agents can't pair devices or change rights.** It's like approving and trusting: `sepulkit` refuses it, and the check of commands asks the user.
+- **Files** on the other device can be listed and read, to choose a folder or to look at what an agent has made. Sepulkit's own folder can't, whatever name somebody uses for it, so nobody gets its keys by accident. That's no wall against somebody with full control: their agents can do everything that the user can do, and so read the keys as well. [server.md](server.md#a-lost-device) says what to do then.
 - **A file for an agent** that's only on the user's device goes into the scratch folder of the session.
 
 **Strangers:**
@@ -615,13 +615,13 @@ The user works with the sessions on another device as if they were here: in the 
 - **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. Until there's a connection, they can take it back: a client that gives up a request never sends it. That goes for prompts, answers to questions and everything else. If a request comes again, it gets the answer that it would have got the first time. A host that was restarted only knows that for prompts, approvals, files and updates, because they have IDs of their own. The rest says how something should be, so doing it again rarely matters. If it's about more rights, or about something in an extension, the client doesn't ask the new host, and says that nobody knows whether it was done.
 - **Silence is noticed.** With each request, and after two seconds without a word, the client asks for a sign of life. If there's none after a second, or if the computer has slept, it looks for another connection, but it keeps the old one until the new one works.
 - **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
-- **The last answer arrives.** When a host ends, it waits until its clients have closed the connection as well, for a second at most. Otherwise, whatever they still send would make Windows throw away the answer that they haven't read yet. If the answer to `kedge stop-host` gets lost all the same, it's enough that the host has closed the connection and is gone. After an outage, nobody knows what the host has heard, so the client asks again.
+- **The last answer arrives.** When a host ends, it waits until its clients have closed the connection as well, for a second at most. Otherwise, whatever they still send would make Windows throw away the answer that they haven't read yet. If the answer to `sepulkit stop-host` gets lost all the same, it's enough that the host has closed the connection and is gone. After an outage, nobody knows what the host has heard, so the client asks again.
 - **A slow device holds nobody up.** It has a queue of its own, like every client.
 - **What breaks again and again isn't tried all the time.** If a connection hasn't lasted for ten seconds, the client waits before the next one: 50 ms, and twice as long each time, up to a second. If one breaks that has worked for longer, the next one comes at once. Without this, the two could be busy with nothing but new connections, thousands of them in a second, and each time, the client sends everything again that has no answer yet.
-- **A lack of memory isn't the end of a connection.** All connections of a computer share some memory of its system, also the local ones. What nobody reads stays in there, whatever program it belongs to, and on a Mac with 7 GB, 64 MB of that have used it up. Then the Mac refuses everything that's longer than a few hundred bytes. Kedge goes on in pieces of 128 bytes, and those still get through. Whoever gives the connection up instead comes back with the same message, and is refused again.
+- **A lack of memory isn't the end of a connection.** All connections of a computer share some memory of its system, also the local ones. What nobody reads stays in there, whatever program it belongs to, and on a Mac with 7 GB, 64 MB of that have used it up. Then the Mac refuses everything that's longer than a few hundred bytes. Sepulkit goes on in pieces of 128 bytes, and those still get through. Whoever gives the connection up instead comes back with the same message, and is refused again.
 - **The host's log says why** the host ends a connection by itself, for example because nothing has come from a device for 90 s. If the same happens again and again, it only says so the first time, the second, the fourth, the eighth, and so on, together with the number.
 
-**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 40 times each, and 100 times if packets get lost:
+**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `sepulkit-tests/tests/all/network.rs`. 40 times each, and 100 times if packets get lost:
 
 | | Median | 95% | Longest |
 |---|---|---|---|
@@ -634,7 +634,7 @@ The user works with the sessions on another device as if they were here: in the 
 
 If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.01 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
 
-Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `kedge-tests/tests/all/speed.rs`.
+Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `sepulkit-tests/tests/all/speed.rs`.
 
 What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.
 
@@ -650,7 +650,7 @@ Measured with release builds on a 60 Hz display.
 | Opening a converted session, including an 800 MB one | p95 ≤ 150 ms |
 | Opening a session that isn't converted yet | ≤ 1 s to its most recent part |
 | App start to typing, host already running | p95 ≤ 500 ms. Met, unless the PC is very busy, see [Desktop app](#desktop-app) |
-| Delay Kedge adds before a request leaves | p95 ≤ 20 ms |
+| Delay Sepulkit adds before a request leaves | p95 ≤ 20 ms |
 | Typical panel extension from save to live | p95 ≤ 2 s |
 | Controls usable after a host restart or network return | p95 ≤ 2 s |
 | Idle memory of UI, host and extension process | ≤ 250 MB, with Copilot runtime and GPU memory reported separately |

@@ -1,6 +1,6 @@
 //! What the scripted commands run, and the other half of the checks in `facts`.
 //!
-//! Every command writes a line to a ledger that no Kedge process ever touches. That's how the test knows what
+//! Every command writes a line to a ledger that no Sepulkit process ever touches. That's how the test knows what
 //! really ran, and how often.
 
 use std::error::Error;
@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         // Records that this command ran.
-        ["effect"] => effect(&std::env::var("KEDGE_CALL")?),
+        ["effect"] => effect(&std::env::var("SEPULKIT_CALL")?),
         ["effect", label] => effect(label),
         ["sleep", ms] => pause(ms),
         // Records an effect after a while, if it's still alive by then.
@@ -47,7 +47,7 @@ fn main() -> Result<()> {
         // Plays the host in `facts`: runs a command in a job of its own and passes on what it says.
         ["run-in-job", ref rest @ ..] => {
             let job = Job::deadly("probe")?;
-            let log = std::env::temp_dir().join(format!("kedge-probe-{}.txt", std::process::id()));
+            let log = std::env::temp_dir().join(format!("sepulkit-probe-{}.txt", std::process::id()));
             let (program, arguments) = (std::env::current_exe()?, owned(rest));
             let launch = Launch {
                 what: What::Program(&program, &arguments),
@@ -119,7 +119,7 @@ fn pause(ms: &str) -> Result<()> {
 }
 
 fn effect(label: &str) -> Result<()> {
-    let ledger = PathBuf::from(std::env::var("KEDGE_ROOT")?).join("ledger.txt");
+    let ledger = PathBuf::from(std::env::var("SEPULKIT_ROOT")?).join("ledger.txt");
     let line = format!("{label} {} {}\n", std::process::id(), now_ms());
     // One write in append mode, so lines of different processes don't mix.
     retry("write ledger", || {

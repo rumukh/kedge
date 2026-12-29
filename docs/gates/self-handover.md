@@ -2,7 +2,7 @@
 
 **Verdict: pass on Windows, both criteria.** The same test also passes on Linux.
 
-A session can run a command that asks for a newly built version of Kedge, and carry on running on that version. If the new version is broken, the old one comes back and the agent is told why.
+A session can run a command that asks for a newly built version of Sepulkit, and carry on running on that version. If the new version is broken, the old one comes back and the agent is told why.
 
 The supervisor in the design is the right approach, but it needs the changes under [What this means for the design](#what-this-means-for-the-design). Most of them come from failures in earlier runs of this test.
 
@@ -111,7 +111,7 @@ Decisions for the owner:
 All 83 scenarios pass on Ubuntu 26.04 in WSL 2, including 50 handovers in a row (33 ms median, 236 ms longest) and 200 rounds with 255 random kills. Three things differ from Windows:
 
 - **Commands don't die with a killed host.** Each one runs in a cgroup of its own, and the supervisor ends what a dead host left behind before another one gets the sessions. In these runs that was 34 processes of 19 hosts.
-- **It needs a cgroup that Kedge may change,** such as a systemd service with `Delegate=yes`.
+- **It needs a cgroup that Sepulkit may change,** such as a systemd service with `Delegate=yes`.
 - **A command can move a process out of its cgroup on purpose,** and that process then survives. A Job Object prevents this.
 
 ## Not tested

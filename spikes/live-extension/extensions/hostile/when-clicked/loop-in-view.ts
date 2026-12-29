@@ -1,5 +1,5 @@
 // Expect TooSlow. The handler is fine, describing the panel afterwards is not.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 function slow(clicks: number): string {
   while (clicks === 1000) {}

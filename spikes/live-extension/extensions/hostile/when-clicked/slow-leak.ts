@@ -1,5 +1,5 @@
 // Expect TooMuchMemory. Each click keeps 5 MB, so it takes about a dozen.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 const kept: Uint8Array[] = [];
 

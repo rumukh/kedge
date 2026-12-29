@@ -15,7 +15,7 @@ use crate::{BUILD, Flavour, flavour, hash};
 pub type Result<T> = rusqlite::Result<T>;
 
 const UNKNOWN: &str =
-    "Outcome unknown: Kedge stopped while this command was running. Check before repeating it.";
+    "Outcome unknown: Sepulkit stopped while this command was running. Check before repeating it.";
 
 /// How long to wait for a file that something else has locked.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -199,7 +199,7 @@ impl Store {
                      state TEXT NOT NULL, notice TEXT);
                  PRAGMA user_version = 1;",
             )?;
-            tell(&tx, &format!("system: You are Kedge, build {BUILD}."))?;
+            tell(&tx, &format!("system: You are Sepulkit, build {BUILD}."))?;
         }
         if version < 2 && flavour() != Flavour::Base {
             tx.execute_batch(

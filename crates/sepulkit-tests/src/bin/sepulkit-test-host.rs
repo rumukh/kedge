@@ -1,0 +1,97 @@
+//! A host with a scripted model and harmless tools. Everything else is the real one.
+
+use std::{
+    fs,
+    process::{self, ExitCode},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+use sepulkit_host::{Parts, Programs};
+use sepulkit_instructions::UserFolders;
+use sepulkit_link::place::Place;
+use sepulkit_supervisor::run::own_folder;
+use sepulkit_tests::{
+    COPILOT, FakeAccount, Flavour, KEEP_CONTENT, LINGER, PATIENCE, hosts, script::ScriptedModel,
+    tools,
+};
+use sepulkit_tools::Tools;
+
+/// In milliseconds, from the environment.
+fn duration(name: &str) -> Option<Duration> {
+    let millis = std::env::var(name).ok()?;
+    Some(Duration::from_millis(millis.parse().expect("a number")))
+}
+
+fn check(_: &Place) -> Result<(), String> {
+    match Flavour::own() {
+        Flavour::FailsItsCheck => Err("This version doesn't like this computer.".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Does what's wrong with this version, except for what others have to do.
+fn misbehave(flavour: Flavour) {
+    match flavour {
+        Flavour::CrashesAtTheStart => process::abort(),
+        Flavour::HangsAtTheStart => thread::sleep(Duration::MAX),
+        Flavour::CrashesLater => {
+            thread::spawn(|| {
+                thread::sleep(Duration::from_secs(1));
+                process::abort()
+            });
+        }
+        _ => {}
+    }
+}
+
+fn main() -> ExitCode {
+    sepulkit_host::main_with_check(check, |place, _| {
+        hosts::write_down(&place.folder).map_err(|error| error.to_string())?;
+        let flavour = Flavour::own();
+        misbehave(flavour);
+        let mut models = ScriptedModel::new(place.folder.join("requests.jsonl"));
+        models.is_misunderstood = flavour == Flavour::CantTalkToModels;
+        let own = own_folder().map_err(|error| error.to_string())?;
+        let probe = own.join(format!(
+            "sepulkit-test-probe{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        // Cargo doesn't always put all programs into the same folder.
+        let probe = std::env::var_os("SEPULKIT_TEST_PROBE").map_or(probe, Into::into);
+        let crash = place.folder.join("crash");
+        // Tests that need them say where they are.
+        let find =
+            |variable, name: &str| std::env::var_os(variable).map_or(own.join(name), Into::into);
+        Ok(Parts {
+            programs: Programs {
+                engine: find("SEPULKIT_ENGINE", "sepulkit-engine"),
+                builder: find("SEPULKIT_BUILDER", "sepulkit-builder"),
+                app: std::env::var_os("SEPULKIT_APP").map(Into::into),
+            },
+            access: Tools::new(Vec::new())?.access(),
+            models: Arc::new(models),
+            account: Arc::new(FakeAccount::default()),
+            first_use: "Making up some models.",
+            tools: tools::all(place.folder.join("ledger.txt"), probe),
+            shell: "none",
+            // Not the ones of whoever runs the tests.
+            user_folders: UserFolders {
+                sepulkit: place.folder.clone(),
+                copilot: None,
+                shared: None,
+            },
+            copilot: std::env::var_os(COPILOT).map(Into::into),
+            protect: Box::new(|_| {}),
+            // On the thread of a session, just before it asks the model.
+            warm_up: Box::new(move || {
+                let is_wanted = fs::remove_file(&crash).is_ok();
+                assert!(!is_wanted, "the test wants a session to crash");
+            }),
+            linger: duration(LINGER).unwrap_or(sepulkit_host::LINGER),
+            patience: duration(PATIENCE).unwrap_or(sepulkit_host::PATIENCE),
+            keep_content: duration(KEEP_CONTENT).unwrap_or(sepulkit_host::KEEP_CONTENT),
+        })
+    })
+}

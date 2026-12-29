@@ -1,0 +1,25 @@
+[package]
+name = "sepulkit-package"
+description = "Puts together what Sepulkit ships. It isn't shipped itself"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+flate2.workspace = true
+# The same features as in `sepulkit-models`, so that it isn't built twice.
+reqwest = { workspace = true, features = ["http2", "rustls", "system-proxy"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
+
+[lints]
+workspace = true

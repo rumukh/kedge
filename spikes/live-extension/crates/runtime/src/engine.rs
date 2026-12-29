@@ -289,7 +289,7 @@ fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-const INTERNAL: &str = "kedge:internal";
+const INTERNAL: &str = "sepulkit:internal";
 
 /// The only modules there are.
 struct BuiltIn;
@@ -303,13 +303,13 @@ impl Resolver for BuiltIn {
         _: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
         match name {
-            "kedge" => Ok(name.into()),
+            "sepulkit" => Ok(name.into()),
             // The host itself has no name. An extension may not have either, but it gains nothing.
-            INTERNAL if matches!(base, "" | "." | "kedge") => Ok(name.into()),
+            INTERNAL if matches!(base, "" | "." | "sepulkit") => Ok(name.into()),
             _ => Err(Error::new_resolving_message(
                 base,
                 name,
-                "extensions can only import kedge",
+                "extensions can only import sepulkit",
             )),
         }
     }
@@ -323,7 +323,7 @@ impl Loader for BuiltIn {
         _: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js>> {
         let source = match name {
-            "kedge" => include_str!("../js/kedge.js"),
+            "sepulkit" => include_str!("../js/sepulkit.js"),
             _ => include_str!("../js/internal.js"),
         };
         Module::declare(ctx.clone(), name, source)

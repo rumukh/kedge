@@ -1,4 +1,4 @@
-# Working on Kedge
+# Working on Sepulkit
 
 Read [docs/design.md](docs/design.md) first. [docs/gates.md](docs/gates.md) lists the go/no-go tests.
 
@@ -9,8 +9,8 @@ Read [docs/design.md](docs/design.md) first. [docs/gates.md](docs/gates.md) list
 - Test: `cargo test --workspace`
 - Licences and advisories: `cargo deny --target <target> check`, once for each target in `deny.toml`
 - Debugger: set `CARGO_PROFILE_DEV_DEBUG=full` to see the values of variables. Otherwise builds don't have them, because their folders would be twice as large.
-- `crates/kedge-builder` is a workspace of its own. After a change to it or to `crates/kedge-extensions/api`, run all of these there, too.
-- Use it: `kedge handover`. The Kedge that you may be running in changes to this code. Read the skill `change-kedge` before that.
+- `crates/sepulkit-builder` is a workspace of its own. After a change to it or to `crates/sepulkit-extensions/api`, run all of these there, too.
+- Use it: `sepulkit handover`. The Sepulkit that you may be running in changes to this code. Read the skill `change-sepulkit` before that.
 
 If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PATH` in the same command.
 
@@ -18,7 +18,7 @@ If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PAT
 
 - **Licences.** Only permissive dependencies, as listed in `deny.toml`. Don't read, copy or adapt source code from GPL, AGPL or source-available projects. That includes Waku, Crush and the GPL crates in the Zed repository, such as `editor`. GPUI and gpui-kit are Apache-2.0 and fine to read.
 - **Private data.** This repo is public. Never commit real session logs, credentials, account names or machine-specific paths. Test data is synthetic. Never print a credential, not even part of one.
-- **Copilot runtime.** Always a separate process. Never load or link it into a Kedge process, and never add it to the repo or a release.
+- **Copilot runtime.** Always a separate process. Never load or link it into a Sepulkit process, and never add it to the repo or a release.
 - **UI thread.** No file, process, network or database work, and no waiting for the host or an extension.
 - **The user's desktop is in use.** Tests never open a window on it, take the focus, or read or change the real clipboard. Look at rendered pictures instead, on a virtual display or in CI. If something needs the real screen, ask first.
 - **Save before acting,** and never re-run a command automatically. See "Rules the code must keep" in the design.

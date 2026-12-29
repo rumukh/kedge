@@ -1,0 +1,209 @@
+//! The agent loop of one session, as a state machine: [`Input`]s in, [`Action`]s and [`Event`]s
+//! out. It does nothing by itself, reads no clock and never waits, so tests can replay any
+//! situation.
+//!
+//! The host usually doesn't use [`Agent`] directly but the session in `sepulkit-store`, which
+//! saves the records before it hands out the rest.
+//!
+//! # Rules for whoever drives an agent
+//!
+//! 1. **Save, then act.** Everything in [`Step::output`] is based on [`Step::records`], so save
+//!    those first, in one transaction. If saving fails, do nothing from that step.
+//! 2. **Report everything that was started.** Each [`Action::Ask`], [`Action::Check`],
+//!    [`Action::Run`] and [`Action::Consult`] needs its answer, also if the code behind it panics.
+//!    Otherwise the turn waits forever.
+//! 3. **Never run anything on your own.** What a crash has interrupted is settled when the agent
+//!    is restored.
+//!
+//! # Turns
+//!
+//! Every prompt that gets to the model starts a turn, and the turn has the ID of the prompt. If
+//! the user steers a running agent, its turn ends as [`TurnEnd::Steered`] at the end of the
+//! step, and the next one takes over. So the conversation is a plain list of turns.
+//!
+//! A turn that completes is followed by the next waiting prompt. After any other end the waiting
+//! prompts stay where they are: the user may want to change them first. A prompt that arrives
+//! then, or a waiting one that's changed or [started](Input::StartPrompt), starts at once, and
+//! the others follow.
+//!
+//! # Trouble with the server
+//!
+//! A failed request is sent again after a pause that doubles each time and is never shorter than
+//! what the server asked for. The count and the pause survive a restart. When all
+//! [retries](Limits::retries) are used up, the turn fails, and
+//! [`Input::Resume`] starts over with a fresh budget. The user can cut a pause short by choosing
+//! another model, or by stopping the turn and sending something new.
+//!
+//! If the model refuses to go on, the turn ends. With the next prompt it still gets everything,
+//! because the user may want to talk about it. But some models, such as Claude, then refuse
+//! everything else, too. So if a model refuses again, what was refused before goes out, and the
+//! model gets another try. A fresh stretch never has it. This only helps if the reason is newer
+//! than the last answer of any model. If it's older, for example because another model had no
+//! problem with it, the user has to go on with that one.
+//!
+//! A reply without calls isn't always the end of a turn. If the output limit cut it off, if the
+//! model announced a call but made none, or if it's empty, the model is asked to go on.
+//!
+//! # While nobody asks anything
+//!
+//! Some servers forget a conversation after an hour, and then all of it costs the full price again.
+//! If the host has switched [`Agent::keeps_cache`] on, the agent sends the last request once more
+//! before that, see [`Action::Refresh`]. That's no turn and changes nothing in the conversation.
+//!
+//! # Others who have a say
+//!
+//! Extensions can follow what an agent does. If the host has some, it switches
+//! [`Agent::consults`] on. Then the agent asks before each request and before a turn completes, and
+//! waits for the answer. What they say goes to the model as notes, after everything it already has.
+//! After [three of them](MOST_REMINDERS), a turn completes in any case.
+//!
+//! That somebody was asked is saved before it happens. So nobody hears about the same call twice,
+//! not even after a crash, and what they wanted to say may get lost then.
+//!
+//! # Rights that end
+//!
+//! Prompts, answers to questions and the wish to go on with a turn can come from another device, and
+//! that one may get lost. So the host says with which [right](crate::id::GrantId) each of them
+//! comes, see [`Agent::handle_for`], and it's saved with what follows. When the right is gone, the
+//! host looks which ones are still [in use](Agent::grants), also in a session that was just opened,
+//! and [takes back](Input::TakeBack) what's left of that. An older version of Sepulkit doesn't know
+//! about this, and just goes on.
+//!
+//! # Showing a session through AHP
+//!
+//! | Event | AHP action |
+//! |---|---|
+//! | [`TurnStarted`](Event::TurnStarted) | `chat/turnStarted`. If `waited`, `queuedMessageId` is the turn's ID too |
+//! | [`TurnResumed`](Event::TurnResumed) | `chat/turnResume` |
+//! | [`TurnEnded`](Event::TurnEnded) | `chat/turnComplete` for `Completed`, `Steered` and `Refused`, `chat/turnCancelled` for `Stopped` and `Unfinished`, `chat/error` with `resumable: true` for `Failed` |
+//! | [`ItemAdded`](Event::ItemAdded) | `chat/responsePart`, for a call `chat/toolCallStart` |
+//! | [`TextAdded`](Event::TextAdded) | `chat/delta`, for thinking `chat/reasoning` |
+//! | [`PictureAdded`](Event::PictureAdded) | `chat/responsePart` with a `contentRef`. What follows of the text is a part of its own |
+//! | [`ThinkingEnded`](Event::ThinkingEnded) | `chat/reasoning` with a `duration` and no text |
+//! | [`ArgumentsAdded`](Event::ArgumentsAdded) | `chat/toolCallDelta` |
+//! | [`CallChanged`](Event::CallChanged) | See below |
+//! | [`ItemsDropped`](Event::ItemsDropped) | None. AHP can't take back a part. `chat/truncated` and a new `chat/turnStarted` with the same ID do it |
+//! | [`UsageChanged`](Event::UsageChanged) | `chat/usage` |
+//! | [`Retrying`](Event::Retrying), [`Summarising`](Event::Summarising) | `chat/activityChanged` |
+//! | [`PromptWaiting`](Event::PromptWaiting) | `chat/pendingMessageSet` |
+//! | [`PromptRemoved`](Event::PromptRemoved) | `chat/pendingMessageRemoved` |
+//! | [`PromptsOrdered`](Event::PromptsOrdered) | `chat/queuedMessagesReordered` |
+//!
+//! | State of a call | AHP action |
+//! |---|---|
+//! | [`Planned`](CallState::Planned) | None, it stays `streaming` |
+//! | [`NeedsApproval`](CallState::NeedsApproval) | `chat/toolCallReady` without `confirmed` |
+//! | [`Approved`](CallState::Approved) | `chat/toolCallConfirmed` |
+//! | [`Running`](CallState::Running) | `chat/toolCallReady` with `confirmed: "not-needed"`, or nothing if it was `Approved` before |
+//! | [`Ended`](CallState::Ended) | `chat/toolCallComplete`. For `Denied`, `chat/toolCallConfirmed` with `approved: false`, and the same for `Skipped` with `reason: "skipped"`. A call that never got to `Running` needs a `chat/toolCallReady` first |
+//!
+//! `toolCallId` is the [`ExecutionId`](crate::id::ExecutionId), never the ID from the model's
+//! server, because that may not be unique.
+
+mod adopt;
+mod context;
+mod ids;
+mod input;
+mod keep;
+mod machine;
+mod output;
+mod record;
+mod reply;
+mod retell;
+mod said;
+mod state;
+mod turn;
+mod words;
+
+use std::{sync::Arc, time::Duration};
+
+pub use self::{
+    adopt::Adoption,
+    input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
+    machine::{Agent, MOST_REMINDERS, NoBeginning, Saved, UnderWay},
+    output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
+    record::{
+        CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,
+        Pictures, Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
+    },
+    state::{Carried, KnownPrompt},
+    turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead, texts_of},
+};
+use crate::tool::ToolSpec;
+
+/// What an agent works with. It can differ from one start of the host to the next.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    /// The system prompt. A change only counts from the next stretch on, so that the prompt cache
+    /// stays valid.
+    pub system: Arc<str>,
+    /// The tools. If they change, a fresh stretch starts, because the model has to know.
+    pub tools: Arc<[ToolSpec]>,
+    pub limits: Limits,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limits {
+    /// The most tokens a request may have, if the model's own
+    /// [limit](ModelChoice::context_limit) isn't lower.
+    pub context: u64,
+    /// The same after a break of at least an hour, if the server doesn't have the conversation in
+    /// its [cache](ModelChoice::cache_minutes) any more.
+    pub after_break: u64,
+    /// The least tokens of a conversation that stays in the server's cache while nobody asks
+    /// anything, see [`Action::Refresh`]. With less, too little would be lost.
+    pub kept_from: u64,
+    /// How many read-only calls may run side by side.
+    pub parallel_calls: usize,
+    /// How often a failed request is sent again before the turn fails.
+    pub retries: u32,
+    /// The wait before the first retry. It doubles each time.
+    pub first_wait: Duration,
+    /// The longest wait, unless the server asks for more.
+    pub longest_wait: Duration,
+    /// After this many identical calls in a row, the model gets a hint.
+    pub hint_after: u32,
+    /// After this many identical failing calls in a row, the turn ends.
+    pub end_after: u32,
+    /// How long a call may take to stop after it was cancelled because the user stopped the turn.
+    pub stop_grace: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            context: u64::MAX,
+            after_break: 200_000,
+            kept_from: 50_000,
+            parallel_calls: 8,
+            retries: 8,
+            first_wait: Duration::from_secs(1),
+            longest_wait: Duration::from_secs(120),
+            hint_after: 5,
+            end_after: 8,
+            stop_grace: Duration::from_secs(20),
+        }
+    }
+}
+
+/// What a session is doing, for a list of sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Nothing to do. The last turn is complete or was stopped.
+    Idle,
+    Working,
+    /// A call waits for the user's decision.
+    NeedsApproval,
+    /// The last turn failed.
+    Failed,
+}
+
+/// How much of the context is in use, in tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextUse {
+    /// Partly an estimate, until the next reply.
+    pub used: u64,
+    /// Beyond this, a fresh stretch starts.
+    pub limit: u64,
+}
