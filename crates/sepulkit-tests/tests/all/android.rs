@@ -27,6 +27,9 @@ use crate::{
 /// What Android calls the app.
 const APP: &str = "io.github.rumukh.sepulkit";
 
+/// This is how an emulator reaches the computer that it runs on.
+const COMPUTER: &str = "10.0.2.2";
+
 /// An emulator in CI can take its time.
 const PATIENCE: Duration = Duration::from_secs(90);
 
@@ -223,6 +226,20 @@ impl Drop for Asleep<'_> {
     }
 }
 
+/// If a test fails, this says what the phone knows about it.
+impl Drop for Phone {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let words = self.nodes().into_iter().map(|node| node.text);
+            eprintln!("----- on the screen: {:?}", words.collect::<Vec<_>>());
+            let log = self.shell(["logcat", "-d", "-v", "time", "phone:V", "*:S"]);
+            let lines: Vec<_> = log.lines().collect();
+            let last = &lines[lines.len().saturating_sub(100)..];
+            eprintln!("----- the end of the app's log -----\n{}", last.join("\n"));
+        }
+    }
+}
+
 /// The networks of a phone. They're all there again when this is gone.
 struct Networks<'a>(&'a Phone);
 
@@ -230,6 +247,16 @@ impl Networks<'_> {
     fn turn(&self, name: &str, is_on: bool) {
         let state = if is_on { "enable" } else { "disable" };
         self.0.shell(["svc", name, state]);
+    }
+
+    /// Android can take its time until a network works, and the app can do nothing about that.
+    fn wait(&self) {
+        let start = Instant::now();
+        let ping = ["ping", "-c", "1", "-W", "1", COMPUTER];
+        while !self.0.shell(ping).contains(" 0% packet loss") {
+            assert!(start.elapsed() < PATIENCE, "the phone gets no network");
+            sleep(Duration::from_millis(300));
+        }
     }
 }
 
@@ -257,9 +284,8 @@ fn texts_of(all: &str, app: &str) -> Vec<String> {
     texts.collect()
 }
 
-/// An emulator reaches the computer that it runs on in its own way.
 fn at_the_emulator(address: &Address) -> String {
-    format!("10.0.2.2:{}", address.port)
+    format!("{COMPUTER}:{}", address.port)
 }
 
 /// Reads one node from the XML of `uiautomator`. `None` if it has no words.
@@ -415,6 +441,7 @@ async fn somebody_goes_out_and_comes_back() {
     phone.tap("Send");
     phone.find("Waits for the connection");
     networks.turn("wifi", true);
+    networks.wait();
     let sent = there.until("the prompt", |it| {
         let turns = &it.chat(&talk).turns;
         (turns.len() == 3).then(|| turns[2].message.text.clone())
