@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum, builder::PossibleValue};
+use sepulkit_link::choices::What;
 
 /// The help for a session argument, with optional text in front of it.
 macro_rules! session_help {
@@ -324,13 +325,20 @@ pub enum Command {
         #[command(subcommand)]
         what: Option<ExtensionCommand>,
     },
-    /// Get all sessions of the GitHub Copilot app and the Copilot CLI into Sepulkit now. Usually that
-    /// happens by itself, and Copilot's own files always stay as they are.
+    /// Copy all sessions of the GitHub Copilot app and the Copilot CLI into Sepulkit now. Copilot's own
+    /// files always stay as they are.
     ///
-    /// Sepulkit gets a copy of each session. If you don't want one of everything, write
-    /// `{ "import_in_background": false }` into `settings.json` in Sepulkit's folder. Then all sessions
-    /// are still in the list, but only those that you open are copied.
+    /// To work with one of them, you don't need this: all are in the list, and Sepulkit copies one when
+    /// you open it. If you always want a copy of everything, `sepulkit settings import-all on` does
+    /// that, also with what comes later.
     Import,
+    /// Show what Sepulkit does by itself and what that costs, or switch it on or off.
+    Settings {
+        /// What it's about. Without it, you see everything.
+        setting: Option<Setting>,
+        /// How it should be from now on.
+        value: Option<Switch>,
+    },
     /// Change Sepulkit itself: build the version whose code is in a folder, and go on in it. No restart
     /// is needed, and every conversation goes on.
     ///
@@ -454,7 +462,7 @@ pub enum VersionsChange {
 }
 
 /// Where a session was started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Origin {
     Sepulkit,
     Copilot,
@@ -508,6 +516,36 @@ pub enum DevicesChange {
     },
 }
 
+/// Something that the host only does if the user wants it.
+#[derive(Clone, Copy, Debug)]
+pub struct Setting(pub What);
+
+impl ValueEnum for Setting {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self(What::ImportAll), Self(What::KeepCache)]
+    }
+
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        let help = match self.0 {
+            What::ImportAll => "Copy all sessions of GitHub Copilot, not only those that you open",
+            What::KeepCache => "Keep long conversations ready while you're away",
+        };
+        Some(PossibleValue::new(self.0.name()).help(help))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
+}
+
+impl Switch {
+    pub fn is_on(self) -> bool {
+        self == Self::On
+    }
+}
+
 #[derive(Clone, Copy, Debug, Subcommand)]
 pub enum ServiceChange {
     /// Make the host a service. Nobody has to be root for that.
@@ -516,7 +554,7 @@ pub enum ServiceChange {
     Remove,
 }
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum DeviceRights {
     Full,
     ViewOnly,

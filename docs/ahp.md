@@ -40,12 +40,13 @@ Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a
 | `x-sepulkit/useModel` | AHP has a model for each message, but none for an agent that's already working |
 | `x-sepulkit/moveSession` | AHP only lets clients change folders if a session can have several. All clients then get its `session/workingDirectoryReplaced` |
 | Whether some sessions are still missing, in the answer to `listSessions` | Sepulkit doesn't wait long for its first look for sessions of GitHub Copilot, and AHP can't say that a list isn't complete yet. The rest arrives as `root/sessionAdded` |
+| `x-sepulkit/choose` | Whether the host may do [what costs something](design.md#what-costs-something-needs-a-yes) by itself: copy all sessions of GitHub Copilot, and keep conversations in the model's cache. What the user has said so far, and what it would cost, is in the state of the host |
 | `x-sepulkit/import` | Sepulkit looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
 | `x-sepulkit/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 | `x-sepulkit/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
 | `x-sepulkit/readImage` | An image of a conversation with as many pixels as the client can use, always as PNG, JPEG or WebP. `resourceRead` has all of it, and a screenshot can take seconds on a slow line |
 | The channel `x-sepulkit-extensions://`, and one for each open panel that starts with `x-sepulkit-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
-| The channel `x-sepulkit-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, which version of Sepulkit runs, and restarting the host |
+| The channel `x-sepulkit-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, what the host may do by itself, which version of Sepulkit runs, and restarting the host |
 | `x-sepulkit/changeVersion` and `x-sepulkit/decideChange` | [Changing Sepulkit to another version](design.md#handover-to-a-new-version), and what to do about commands that are still running. If another version has come in since the client looked, nothing happens, and the answer says which one. How it goes on is in the state of the host, and clients connect again to the next one |
 | `x-sepulkit/lookForUpdate` and `x-sepulkit/update` | Whether there's a later release of Sepulkit for the host's computer, and changing to it. The host downloads it itself. The answer to `x-sepulkit/update` only comes when everything is over, and by then, another host is usually there. So the client asks that one again, as after every lost connection, and the ID says which update it was |
 | `x-sepulkit/windowWorks` | That the desktop app shows a chat. A new version has to prove that if there was a window before |
@@ -56,7 +57,7 @@ Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a
 | `rests` in `initialize` and `reconnect` | That a client may say nothing for an hour, because its device sleeps. The host says `silence` then, in seconds. Each device has only one such connection, and the last one counts |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, which images a call shows to the user, where in an answer an image belongs and how large it is, what a notification is about, and what a turn costs |
 
-`crates/sepulkit-link/src/extension.rs`, `extensions.rs`, `devices.rs` and `versions.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
+`crates/sepulkit-link/src/extension.rs`, `extensions.rs`, `choices.rs`, `devices.rs` and `versions.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
 
 ### Extensions
 

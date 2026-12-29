@@ -44,7 +44,11 @@ pub enum News {
     Skipped(SessionId),
     /// Everything is done that somebody has asked for in this [round](Background::look_again) or in
     /// one before it.
-    Finished { round: u64 },
+    Finished {
+        round: u64,
+        /// Whether that was everything that needed an import.
+        has_all: bool,
+    },
 }
 
 /// Looks for sessions in the background until it's dropped, and imports them.
@@ -62,6 +66,8 @@ struct Wish {
     look: bool,
     /// Together with `look`: import everything, also if that usually doesn't happen.
     import: bool,
+    /// See [`Background::set_imports_all`].
+    imports_all: bool,
     stop: bool,
     /// How many have begun.
     rounds: u64,
@@ -69,7 +75,9 @@ struct Wish {
 
 struct Round {
     number: u64,
-    /// Whether somebody has asked for this one.
+    /// Somebody has asked for the import of everything.
+    is_asked: bool,
+    /// Whether everything is imported, for that reason or because it always is.
     imports: bool,
 }
 
@@ -88,9 +96,11 @@ impl Wishes {
         }
         wish.look = false;
         wish.rounds += 1;
+        let is_asked = std::mem::take(&mut wish.import);
         Some(Round {
             number: wish.rounds,
-            imports: std::mem::take(&mut wish.import),
+            is_asked,
+            imports: is_asked || wish.imports_all,
         })
     }
 
@@ -98,12 +108,17 @@ impl Wishes {
         self.lock().stop
     }
 
+    /// Whether the user still wants this round to import everything.
+    fn wants(&self, round: &Round) -> bool {
+        round.is_asked || self.lock().imports_all
+    }
+
     /// Whether somebody wants another look. That goes first, because it doesn't take long, and what
     /// this round hasn't done yet is left for the next one.
     fn gives_way(&self, round: &Round) -> bool {
         let mut wish = self.lock();
         if wish.look {
-            wish.import |= round.imports;
+            wish.import |= round.is_asked;
         }
         wish.look
     }
@@ -116,9 +131,19 @@ impl Background {
         self.ask(false)
     }
 
-    /// The same, and imports everything that's new, also if [`Importer::start`] was told not to.
+    /// The same, and imports everything that's new, also if that usually doesn't happen.
     pub fn import_all(&self) -> u64 {
         self.ask(true)
+    }
+
+    /// Whether each look imports everything that's new. That counts at once: it begins now, or it
+    /// ends in the middle of a session, which then stays as it was.
+    pub fn set_imports_all(&self, imports_all: bool) {
+        let mut wish = self.wishes.lock();
+        let is_new = imports_all && !wish.imports_all;
+        wish.imports_all = imports_all;
+        wish.look |= is_new;
+        self.wishes.changed.notify_all();
     }
 
     fn ask(&self, import: bool) -> u64 {
@@ -147,7 +172,8 @@ pub(crate) fn start(
 ) -> Background {
     let wish = Wish {
         look: true,
-        import: imports_all,
+        import: false,
+        imports_all,
         stop: false,
         rounds: 0,
     };
@@ -158,8 +184,7 @@ pub(crate) fn start(
     let work = {
         let wishes = wishes.clone();
         move || {
-            while let Some(mut round) = wishes.next_round() {
-                round.imports |= imports_all;
+            while let Some(round) = wishes.next_round() {
                 do_round(&importer, &wishes, &round, &mut news);
             }
         }
@@ -207,9 +232,12 @@ fn do_round(importer: &Importer, wishes: &Wishes, round: &Round, news: &mut impl
         if wishes.gives_way(round) {
             return;
         }
+        if !wishes.wants(round) {
+            break;
+        }
         let mut watch = |progress| {
             news(News::Progress { session, progress });
-            match wishes.is_over() {
+            match wishes.is_over() || !wishes.wants(round) {
                 true => ControlFlow::Break(()),
                 false => ControlFlow::Continue(()),
             }
@@ -219,7 +247,8 @@ fn do_round(importer: &Importer, wishes: &Wishes, round: &Round, news: &mut impl
         let result = catch_unwind(AssertUnwindSafe(import));
         news(match result {
             Ok(Ok(Some(imported))) => News::Imported { session, imported },
-            Ok(Err(ImportError::Stopped)) => return,
+            Ok(Err(ImportError::Stopped)) if wishes.is_over() => return,
+            Ok(Err(ImportError::Stopped)) => News::Skipped(session),
             // Some of these are tried again the next time.
             Ok(Ok(None) | Err(ImportError::InUse | ImportError::NotFound)) => {
                 News::Skipped(session)
@@ -236,5 +265,6 @@ fn do_round(importer: &Importer, wishes: &Wishes, round: &Round, news: &mut impl
     }
     news(News::Finished {
         round: round.number,
+        has_all: imports && wishes.wants(round),
     });
 }
