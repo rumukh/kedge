@@ -7,12 +7,12 @@ use ahp_types::{
         ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction,
         SessionIsArchivedChangedAction, SessionIsReadChangedAction, StateAction,
     },
-    state::{PendingMessageKind, SessionStatus, ToolCallState, Turn, TurnState},
+    state::{PendingMessageKind, ResponsePart, SessionStatus, ToolCallState, Turn, TurnState},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_link::{
     client::{Event, Failure},
-    extension::{self, SessionExtra, UsageExtra},
+    extension::{self, ImageExtra, ImageInText, SessionExtra, UsageExtra},
 };
 use kedge_tests::{
     KEEP_CONTENT, LINGER,
@@ -21,7 +21,10 @@ use kedge_tests::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::rig::{Follower, Rig, Talk, calls, eventually, is_complete, text, turn_started};
+use crate::{
+    copilot::drawn,
+    rig::{Follower, Rig, Talk, calls, eventually, is_complete, text, turn_started},
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_arrives_piece_by_piece() {
@@ -395,6 +398,64 @@ async fn a_picture_goes_with_the_last_session_that_has_it() {
     let refused = show(&mut client, &second, json!([shown[0]])).await;
     let problem = refused.unwrap_err().to_string();
     assert!(problem.contains("\"own\" is gone"), "{problem}");
+}
+
+/// They're in the middle of it, where it names them. It doesn't matter what becomes of the files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_shows_the_images_that_it_names() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let file = rig.project().join("my cat.png");
+    let content = drawn(40, 30);
+    fs::write(&file, &content).unwrap();
+    let start = "Here it is:\n\n![A cat](my%20cat.png)\n\n";
+    let end = "Not these: `![](my%20cat.png)`, ![A dog](dog.png), \
+               ![From the web](https://example.com/cat.png)";
+    let answer = Step {
+        pieces: 9,
+        ..say(&format!("{start}{end}"))
+    };
+    let turn = client.ask(&talk, &prompt("Draw a cat", &[answer])).await;
+
+    let images = turn.response_parts.iter().map(|part| match part {
+        ResponsePart::Markdown(text) => Err(text.content.as_str()),
+        ResponsePart::ContentRef(image) => Ok(ImageInText::from_uri(&image.uri).unwrap()),
+        part => panic!("{part:?}"),
+    });
+    let images: Vec<_> = images.collect();
+    let [Err(before), Ok(cat), Err(after), Ok(dog)] = &images[..] else {
+        panic!("{images:?}");
+    };
+    assert_eq!((*before, *after), (start, end));
+    let size = ImageExtra {
+        width: 40,
+        height: 30,
+    };
+    assert_eq!((&*cat.address, cat.size), ("my%20cat.png", Some(size)));
+    assert_eq!((&*dog.address, dog.size), ("dog.png", None));
+
+    // The next one who looks reads it from the disk.
+    fs::remove_file(&file).unwrap();
+    rig.kill_host();
+    rig.start_host();
+    let mut late = rig.client().await;
+    late.open(&talk, None).await;
+    let saved = &late.chat(&talk).turns[0].response_parts;
+    assert_eq!(json!(saved), json!(turn.response_parts));
+    let read = |uri: String| {
+        let params = json!({ "channel": talk.chat, "uri": uri, "encoding": "base64" });
+        late.client.request::<Value>("resourceRead", params)
+    };
+    for uri in [cat.uri(), cat.content.clone()] {
+        let read = read(uri).await.unwrap();
+        assert_eq!(read["contentType"], "image/png");
+        let data = BASE64_STANDARD.decode(read["data"].as_str().unwrap());
+        assert_eq!(data.unwrap(), content);
+    }
+    let problem = read(dog.uri()).await.unwrap_err().to_string();
+    let expected = "Kedge didn't find this image.";
+    assert_eq!(problem, expected);
 }
 
 /// Sends a prompt with these attachments, and waits for the end of its turn.

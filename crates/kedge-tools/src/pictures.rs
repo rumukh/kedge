@@ -3,10 +3,13 @@
 //! Such a path can come from anywhere. So nobody contacts another computer for it, and only what really
 //! is an image counts, whatever the file is called.
 
+mod named;
+
 use std::{fs, io, path::Path, time::SystemTime};
 
 use image::ImageFormat;
 
+pub use self::named::{Finder, Named};
 use crate::{image as format, paths};
 
 /// No image that's larger is read.

@@ -44,12 +44,12 @@ use crate::{
 /// Counts the changes to the converter that make a difference. If it was a lower one, the session
 /// is imported from the start. The next one has to be higher than [`REVISION`] is by then, because
 /// that's what a session says about itself.
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
 
 /// The same for what only concerns how the agent goes on, and what earlier versions didn't look at.
 /// If it was a lower one, nothing is imported once more, but the end of the session is brought up to
 /// date. Never lower than [`VERSION`].
-pub(crate) const REVISION: u32 = 4;
+pub(crate) const REVISION: u32 = 5;
 
 /// The first version whose [`State`] still means the same. So this one can tell whether anything is
 /// new since then, although it would import the session from the start.

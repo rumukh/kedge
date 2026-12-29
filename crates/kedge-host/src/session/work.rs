@@ -16,7 +16,7 @@ use kedge_contain::be_silent_if_ending;
 use kedge_core::{
     agent::{Input, Moment, Work},
     id::{ExecutionId, RequestId},
-    message::Part,
+    message::{Part, Picture},
     model::{ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
     tool::{ToolContext, ToolOutcome, Workplace},
 };
@@ -24,7 +24,7 @@ use kedge_extensions as extensions;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::Job;
+use super::{Job, pictures::Pictures};
 use crate::{extensions as desk, host::Host, sessions::Inbox};
 
 /// How much of a running command's output clients get, in bytes. They have the whole output when
@@ -40,16 +40,19 @@ impl Drop for Asking {
     }
 }
 
+/// `folder` is where the agent works.
 pub fn ask(
     host: &Host,
     request: RequestId,
     question: ModelRequest,
+    folder: PathBuf,
     cancel: CancellationToken,
     reports: Inbox,
 ) -> Asking {
     let models = host.models.clone();
+    let mut pictures = Pictures::new(folder, host.store.blobs());
     let task = host.work.spawn(async move {
-        let relayed = relay(&*models, request, question, &reports);
+        let relayed = relay(&*models, request, question, &mut pictures, &reports);
         let relayed = AssertUnwindSafe(relayed).catch_unwind();
         let error = match cancel.run_until_cancelled(relayed).await {
             // The user has stopped the turn, so the agent is about to abort the request itself.
@@ -71,18 +74,48 @@ async fn relay(
     models: &dyn ModelProvider,
     request: RequestId,
     question: ModelRequest,
+    pictures: &mut Pictures,
     reports: &Inbox,
 ) -> Result<(), ModelError> {
     tracing::debug!(%request, model = question.model, "asking the model");
     let start = Instant::now();
+    let report = |event| reports.send(Job::Report(Input::Reply { request, event }));
+    let show = |found: Vec<(String, Picture)>| {
+        for (address, picture) in found {
+            reports.send(Job::Report(Input::Picture {
+                request,
+                address,
+                picture,
+            }));
+        }
+    };
     let mut reply = models.reply(question).await?;
     while let Some(event) = reply.next().await {
-        let event = event?;
+        let event = match event? {
+            // It goes on after its pictures. So they have to be there before the rest of it.
+            ReplyEvent::Text(mut text) => {
+                let mut start = 0;
+                for (place, images) in pictures.add(&text) {
+                    let rest = text.split_off(place - start);
+                    report(ReplyEvent::Text(std::mem::replace(&mut text, rest)));
+                    show(pictures.find(images).await);
+                    start = place;
+                }
+                if !text.is_empty() {
+                    report(ReplyEvent::Text(text));
+                }
+                continue;
+            }
+            event => event,
+        };
+        // The text before this is complete.
+        let images = pictures.finish();
+        show(pictures.find(images).await);
         let is_last = matches!(event, ReplyEvent::Finished(_));
         if is_last {
             tracing::debug!(%request, took = ?start.elapsed(), "the model has answered");
         }
-        reports.send(Job::Report(Input::Reply { request, event }));
+        report(event);
         if is_last {
             return Ok(());
         }

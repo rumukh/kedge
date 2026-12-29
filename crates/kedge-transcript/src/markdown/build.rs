@@ -6,7 +6,7 @@ use kedge_highlight::Language;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use super::{
-    Alignment, Block, Code, Column, Fence, Kind, Marker, Nest, Table,
+    Alignment, Block, Code, Column, Fence, Kind, Marker, Named, Nest, Table,
     lines::{self, run},
 };
 use crate::{
@@ -70,6 +70,7 @@ pub fn build(text: &str, real: usize, is_tight: bool, number: Option<(u64, char)
         code: None,
         table: None,
         links: Vec::new(),
+        images: Vec::new(),
         literal: 0,
         covered: 0,
     };
@@ -175,6 +176,8 @@ struct Builder<'a> {
     table: Option<OpenTable>,
     /// Links that aren't complete.
     links: Vec<OpenLink>,
+    /// The images of the block that's being put together, and where its text names them.
+    images: Vec<(Range<usize>, Named)>,
     /// More than zero in something that's shown as it's written.
     literal: usize,
     /// How far the text of the last events goes.
@@ -195,7 +198,12 @@ struct OpenLink {
     start: usize,
     address: String,
     title: String,
+    /// See [`Named::address`], if it's an image.
+    image: Option<String>,
 }
+
+/// What comes before the name of an image.
+const IMAGE: &str = "Image: ";
 
 struct OpenCode {
     text: String,
@@ -314,7 +322,7 @@ impl Builder<'_> {
                 let is_unfinished = range.end > self.real;
                 if is_unfinished || link::target(&address).is_some() {
                     self.open(range.start, 1, |style| style.link = true);
-                    self.remember_link(&address, &title);
+                    self.remember_link(&address, &title, None);
                 } else {
                     self.show_literally(range);
                 }
@@ -328,8 +336,8 @@ impl Builder<'_> {
                 let address = self.address(&dest_url, &range);
                 let leads_somewhere = link::target(&address).is_some();
                 self.open(range.start, 2, |style| style.link = leads_somewhere);
-                self.remember_link(&address, &title);
-                self.writer(range.start).add("Image: ");
+                self.remember_link(&address, &title, Some(written(&dest_url).into_owned()));
+                self.writer(range.start).add(IMAGE);
             }
             Tag::Link { .. } | Tag::Image { .. } => self.show_literally(range),
             _ => {}
@@ -474,12 +482,13 @@ impl Builder<'_> {
         path.unwrap_or(&written(parsed)).to_owned()
     }
 
-    fn remember_link(&mut self, address: &str, title: &str) {
+    fn remember_link(&mut self, address: &str, title: &str, image: Option<String>) {
         let start = self.writer(self.covered).end();
         self.links.push(OpenLink {
             start,
             address: address.to_owned(),
             title: safe::title(&written(title)),
+            image,
         });
     }
 
@@ -493,14 +502,21 @@ impl Builder<'_> {
             start,
             address,
             title,
+            image,
         } = link;
         let after = &self.text[range.end.min(self.real)..self.real];
         let writer = self.writer(range.start);
+        let image = image.filter(|_| !is_unfinished).map(|address| {
+            let text = writer.text(start..writer.end());
+            let text = text.strip_prefix(IMAGE).unwrap_or(text).trim().to_owned();
+            Named { address, text }
+        });
         match link::target(&address) {
             _ if is_unfinished => {}
             Some(target) => {
                 let text = writer.text(0..writer.end());
-                if text[start..].trim().is_empty() {
+                let words = text[start..].strip_prefix(IMAGE);
+                if words.unwrap_or(&text[start..]).trim().is_empty() {
                     writer.add(&target.short());
                 } else if let Some(real) = match word(text, start, after) {
                     Some(word) => link::surprise(&word, &target),
@@ -537,6 +553,8 @@ impl Builder<'_> {
                 writer.add(&format!(" ({short}{title})"));
             }
         }
+        let shown = start..self.writer(range.start).end();
+        self.images.extend(image.map(|image| (shown, image)));
         self.writer(range.start).close(marks);
         self.covered = range.end;
     }
@@ -567,38 +585,59 @@ impl Builder<'_> {
         let end = end.unwrap_or(self.covered).min(self.real).max(leaf.start);
         let end = leaf.start + self.text[leaf.start..end].trim_end().len();
         let mut text = leaf.writer.finish(self.text, leaf.start..end);
+        let images = std::mem::take(&mut self.images);
         match leaf.heading {
             // Nobody writes such a long title, and only a text can be divided.
             Some(level) if !text.is_empty() && text.text().len() <= LONG_TEXT => {
-                self.block(Kind::Heading(level, text), leaf.start);
+                let block = self.block(Kind::Heading(level, text), leaf.start);
+                block.images = images.into_iter().map(|(_, image)| image).collect();
             }
             _ => {
                 if text.is_empty() {
                     // A heading without a text, for example.
                     text = Rich::literal(self.text[leaf.start..end].trim());
                 }
-                self.add_text(text, leaf.start);
+                self.add_text(text, images, leaf.start);
             }
         }
         self.built.last_text = Some(leaf.text);
     }
 
-    /// Adds a text, which is usually a single block.
-    fn add_text(&mut self, mut text: Rich, start: usize) {
+    /// Adds a text, which is usually a single block. Lines with nothing but images are blocks of
+    /// their own, because the images may take their place.
+    fn add_text(&mut self, mut text: Rich, images: Vec<(Range<usize>, Named)>, start: usize) {
+        let sections = sections(text.text(), &images);
+        let mut images: Vec<Named> = images.into_iter().map(|(_, image)| image).collect();
+        // From the last to the first.
         let mut parts = Vec::new();
-        for end in ends(text.text()).into_iter().rev() {
-            // One of the two is empty if something at this place can't be divided.
-            let part = text.split_off(end);
-            parts.extend((!part.is_empty()).then_some(part));
+        for section in sections.into_iter().rev() {
+            let mut rest = match section.start {
+                0 => std::mem::take(&mut text),
+                start => text.split_off(start),
+            };
             text.cut(text.text().trim_suffix('\n').len());
+            // Other blocks have theirs below all of the text.
+            let mut images = images.split_off(images.len() - section.images);
+            let ends = match section.is_images {
+                true => Vec::new(),
+                false => ends(rest.text()),
+            };
+            for end in ends.into_iter().rev() {
+                // One of the two is empty if something at this place can't be divided.
+                let part = rest.split_off(end);
+                if !part.is_empty() {
+                    parts.push((part, std::mem::take(&mut images), false));
+                }
+                rest.cut(rest.text().trim_suffix('\n').len());
+            }
+            if !rest.is_empty() || parts.is_empty() {
+                parts.push((rest, images, section.is_images));
+            }
         }
-        if !text.is_empty() || parts.is_empty() {
-            parts.push(text);
-        }
-        for (index, part) in parts.into_iter().rev().enumerate() {
-            self.block(Kind::Text(part), start);
+        for (index, (part, images, is_images)) in parts.into_iter().rev().enumerate() {
+            let block = self.block(Kind::Text(part), start);
+            (block.images, block.is_images) = (images, is_images);
             if index > 0 {
-                let block = self.built.blocks.last_mut().expect("it was added");
                 (block.continues, block.is_tight) = (true, true);
             }
         }
@@ -610,7 +649,7 @@ impl Builder<'_> {
         self.shared = self.shared.min(self.nest.len());
     }
 
-    fn block(&mut self, kind: Kind, start: usize) {
+    fn block(&mut self, kind: Kind, start: usize) -> &mut Block {
         let start = line_start(self.text, start);
         let is_tight = match start {
             0 => self.is_tight,
@@ -624,8 +663,11 @@ impl Builder<'_> {
             markers: std::mem::take(&mut self.markers),
             is_tight,
             continues: false,
+            images: Vec::new(),
+            is_images: false,
         });
         self.built.last_text = None;
+        self.built.blocks.last_mut().expect("it was added")
     }
 
     fn marker(&mut self, at: usize) -> Marker {
@@ -690,10 +732,8 @@ impl Builder<'_> {
                 is_first: index == 0,
                 is_last: index == last,
             });
-            self.block(kind, code.start);
-            if index > 0 {
-                self.built.blocks.last_mut().expect("it was added").is_tight = true;
-            }
+            let block = self.block(kind, code.start);
+            block.is_tight |= index > 0;
         }
     }
 
@@ -765,14 +805,61 @@ impl Builder<'_> {
                 is_last: rows.peek().is_none(),
                 head: head.clone(),
             });
-            self.block(kind, table.start);
-            if !is_first {
-                self.built.blocks.last_mut().expect("it was added").is_tight = true;
-            }
+            let block = self.block(kind, table.start);
+            block.is_tight |= !is_first;
             is_first = false;
+        }
+        // They're below all of it.
+        let images = std::mem::take(&mut self.images).into_iter();
+        if let Some(block) = self.built.blocks.last_mut() {
+            block.images.extend(images.map(|(_, image)| image));
         }
         self.built.last_text = last_text;
     }
+}
+
+/// Some lines of a text.
+struct Section {
+    start: usize,
+    /// How many images they name.
+    images: usize,
+    /// They have nothing but images.
+    is_images: bool,
+}
+
+/// Divides a text into lines with nothing but images and everything else.
+fn sections(text: &str, images: &[(Range<usize>, Named)]) -> Vec<Section> {
+    let mut sections: Vec<Section> = Vec::new();
+    let mut images = images.iter().map(|(shown, _)| shown).peekable();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let end = start + line.len();
+        let (mut count, mut done, mut has_words) = (0, start, false);
+        while let Some(shown) = images.next_if(|shown| shown.start < end) {
+            has_words |= !text[done..shown.start.max(done)].trim().is_empty();
+            done = shown.end.clamp(done, end);
+            count += 1;
+        }
+        has_words |= !text[done..end].trim().is_empty();
+        let is_images = count > 0 && !has_words;
+        match sections.last_mut() {
+            Some(last) if last.is_images == is_images => last.images += count,
+            _ => sections.push(Section {
+                start,
+                images: count,
+                is_images,
+            }),
+        }
+        start = end;
+    }
+    if sections.is_empty() {
+        sections.push(Section {
+            start: 0,
+            images: images.count(),
+            is_images: false,
+        });
+    }
+    sections
 }
 
 /// Where a text has to be divided so that no block is too long.

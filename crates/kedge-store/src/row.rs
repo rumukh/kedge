@@ -38,6 +38,7 @@ pub(crate) fn to_row(record: &Record) -> Result<Row> {
             reply,
             calls,
             thinking,
+            pictures,
         } if reply.native.is_some() => {
             let mut light = reply.clone();
             let native = light.native.take();
@@ -46,6 +47,7 @@ pub(crate) fn to_row(record: &Record) -> Result<Row> {
                 reply: light,
                 calls: calls.clone(),
                 thinking: thinking.clone(),
+                pictures: pictures.clone(),
             };
             let bulk = serde_json::to_string(&native)?;
             (serde_json::to_string(&light)?, Some(bulk))

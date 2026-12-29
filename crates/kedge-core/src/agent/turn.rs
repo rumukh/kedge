@@ -5,12 +5,14 @@ use std::{fmt, time::Duration};
 use serde_json::Value;
 
 use super::record::{
-    CallEnd, CallEnded, Entry, Failure, LeftOut, NoteReason, Record, Stretch, StretchReason,
-    Thinking, Thought, TurnEnd,
+    CallEnd, CallEnded, Entry, Failure, LeftOut, NoteReason, Pictures, Record, Stretch,
+    StretchReason, Thinking, Thought, TurnEnd,
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
-    message::{AssistantMessage, AssistantPart, Part, Picture, ToolCall, Usage, UserMessage},
+    message::{
+        AssistantMessage, AssistantPart, InText, Part, Picture, ToolCall, Usage, UserMessage,
+    },
     time::Timestamp,
 };
 
@@ -50,6 +52,8 @@ pub enum Item {
     Text {
         id: PartId,
         text: String,
+        /// Those that it names, in the order of their places. All of these are in the text.
+        pictures: Vec<InText>,
     },
     Thinking {
         id: PartId,
@@ -264,20 +268,22 @@ impl Turn {
                 reply,
                 calls,
                 thinking,
+                pictures,
             } => {
                 if let Some(usage) = &reply.usage {
                     self.head.usage += *usage;
                 }
-                self.items
-                    .extend(reply_items(request, &reply, &calls, &thinking));
+                let items = reply_items(request, &reply, &calls, &thinking, pictures);
+                self.items.extend(items);
             }
             Record::CutShort {
                 request,
                 reply,
                 thinking,
+                pictures,
             } => {
-                self.items
-                    .extend(reply_items(request, &reply, &[], &thinking));
+                let items = reply_items(request, &reply, &[], &thinking, pictures);
+                self.items.extend(items);
             }
             Record::ApprovalWanted {
                 call,
@@ -356,11 +362,22 @@ pub(super) fn shown(reply: &AssistantMessage) -> Vec<Shown<'_>> {
     items
 }
 
+/// The texts of a reply, each with the [index](PartId::index) that it has as an item. For whoever adds
+/// a [reply](Record::Replied) with [pictures](Pictures) to a session.
+pub fn texts_of(reply: &AssistantMessage) -> impl Iterator<Item = (u32, String)> {
+    let items = shown(reply).into_iter().zip(0..);
+    items.filter_map(|(item, index)| match item {
+        Shown::Text(text) => Some((index, text)),
+        _ => None,
+    })
+}
+
 pub(super) fn reply_items(
     request: RequestId,
     reply: &AssistantMessage,
     calls: &[ExecutionId],
     thinking: &Thinking,
+    mut pictures: Pictures,
 ) -> Vec<Item> {
     let mut calls = calls.iter();
     let items = shown(reply).into_iter().zip(0..);
@@ -368,7 +385,11 @@ pub(super) fn reply_items(
         .filter_map(|(item, index)| {
             let id = PartId { request, index };
             Some(match item {
-                Shown::Text(text) => Item::Text { id, text },
+                Shown::Text(text) => {
+                    let mut pictures = pictures.remove(&index).unwrap_or_default();
+                    pictures.retain(|picture| text.is_char_boundary(picture.at));
+                    Item::Text { id, text, pictures }
+                }
                 Shown::Thinking(text) => {
                     let thought = thinking.get(&index);
                     Item::Thinking {

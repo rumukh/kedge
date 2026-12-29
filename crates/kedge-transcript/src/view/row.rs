@@ -118,6 +118,8 @@ const REMARK: f32 = 0.5;
 
 /// How far a row is to the right of what it belongs to.
 const INDENT: f32 = 1.5;
+/// The same for what's in a list.
+const LIST: f32 = 1.7;
 
 /// The space between a frame and what's in it.
 const INSIDE: f32 = 0.8;
@@ -322,8 +324,12 @@ impl RowView {
             Content::Drawn(drawn) => grown(self.drawn(drawn)),
             Content::Older(older) => grown(self.older(older)),
             Content::Prompt(prompt) => grown(self.prompt(prompt, self.images(window, cx))),
-            Content::Block { block, is_thought } => {
-                grown(self.block(block, 0, *is_thought, self.space(), self.inside()))
+            Content::Block {
+                block, is_thought, ..
+            } => {
+                let (space, width) = (self.space(), self.inside());
+                let images = self.images(window, cx);
+                grown(self.block(block, 0, *is_thought, space, width, images))
             }
             Content::Line(line) => grown(self.line(line)),
             Content::Detail(detail) => grown(self.detail(detail)),
@@ -454,7 +460,7 @@ impl RowView {
         }))
     }
 
-    /// `space` is the one above it.
+    /// `space` is the one above it. `images` come below its text, or take its place.
     pub(super) fn block(
         &self,
         block: &Block,
@@ -462,6 +468,7 @@ impl RowView {
         is_thought: bool,
         space: Pixels,
         width: Pixels,
+        images: Option<Div>,
     ) -> Div {
         let mut look = self.look(match &block.kind {
             Kind::Heading(level, _) => Class::Heading(*level),
@@ -483,6 +490,19 @@ impl RowView {
             Kind::Rule => {
                 let line = div().w_full().h(px(1.0)).bg(self.palette().border);
                 div().w_full().py(self.palette().space(0.4)).child(line)
+            }
+        };
+        let content = match images {
+            None => content,
+            Some(images) if self.row.content.is_only_images() => images,
+            Some(images) => {
+                let images = div().w_full().pt(self.palette().space(0.6)).child(images);
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(content)
+                    .child(images)
             }
         };
         self.nested(block, content, line, space)
@@ -530,7 +550,7 @@ impl RowView {
 
     /// How far each list is indented.
     fn indent(&self) -> Pixels {
-        self.palette().space(1.7)
+        self.palette().space(LIST)
     }
 
     fn marker(&self, marker: Marker, line: Pixels) -> Div {
@@ -630,15 +650,9 @@ impl RowView {
     fn table(&self, table: &Table, block: &Block, start: usize, width: Pixels) -> Div {
         let palette = self.palette();
         let padding = palette.space(0.6);
-        let lists = block
-            .nest
-            .iter()
-            .filter(|nest| **nest == Nest::List)
-            .count();
-        let quotes = block.nest.len() - lists;
-        let outside = self.indent() * lists as f32 + palette.space(0.95) * quotes as f32;
         let size = palette.size * self.shared.breadth;
-        let widths = widths(&table.columns, width - outside, size, padding * 2.0);
+        let inside = width - nested(block, palette);
+        let widths = widths(&table.columns, inside, size, padding * 2.0);
         let look = self.look(Class::Body);
         let mut head = look.clone();
         head.font.weight = FontWeight::SEMIBOLD;
@@ -1290,6 +1304,15 @@ impl Render for RowView {
             _ => row.child(frame.child(content)),
         }
     }
+}
+
+/// How much of the width goes to the lists and quotes that a block is in.
+pub fn nested(block: &Block, palette: &Palette) -> Pixels {
+    let spaces = block.nest.iter().map(|nest| match nest {
+        Nest::List => LIST,
+        Nest::Quote => 0.95,
+    });
+    palette.space(spaces.sum())
 }
 
 /// How much of a row's width is for its content.

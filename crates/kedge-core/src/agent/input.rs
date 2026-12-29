@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::record::NoteReason;
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
-    message::{Usage, UserMessage},
+    message::{Picture, Usage, UserMessage},
     model::{ModelError, ModelErrorKind, ModelInfo, ReplyEvent},
     tool::{CallCheck, ToolOutcome},
 };
@@ -66,6 +66,15 @@ pub enum Input {
     Reply {
         request: RequestId,
         event: ReplyEvent,
+    },
+    /// The last text of the reply names a picture, as in `![A chart](out/chart.png)`, and the host has
+    /// looked for it. Clients show it after everything that's there of the text by now. So this has to
+    /// come before anything else of the reply does.
+    Picture {
+        request: RequestId,
+        /// See [`InText`](crate::message::InText).
+        address: String,
+        picture: Picture,
     },
     /// The request failed, or its stream ended without [`ReplyEvent::Finished`].
     ReplyFailed {

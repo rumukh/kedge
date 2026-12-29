@@ -1134,6 +1134,18 @@ async fn drops(app: &mut Driver) {
         .await;
     app.press("escape");
     assert!(app.frame_now(|frame, _| frame.open_viewer().is_none()));
+
+    // The agent shows what it has made.
+    let page = project.join("page.png");
+    std::fs::write(&page, pictures::window(2, 1_200, 800)).unwrap();
+    app.press("f6");
+    app.until_editor().await;
+    let answer = "It looks like this now:\n\n![The new page](page.png)\n\nDo you like it?";
+    app.write(&prompt("Show me the page", &[say(answer)]));
+    app.press("enter");
+    app.until_turns(2).await;
+    app.until_images(1).await;
+    app.picture("answer");
 }
 
 async fn trust(app: &mut Driver) {

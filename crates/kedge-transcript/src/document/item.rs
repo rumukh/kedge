@@ -10,7 +10,7 @@ use ahp_types::{
     state::{ReasoningResponsePart, ResponsePart},
 };
 use jiff::Timestamp;
-use kedge_link::extension::{self, NoteExtra, StretchReason};
+use kedge_link::extension::{self, ImageInText, NoteExtra, StretchReason};
 
 use super::{
     Sent, Wish,
@@ -77,12 +77,19 @@ pub struct Item {
     is_newest: bool,
     /// It's in a group, and that shows its images.
     is_grouped: bool,
+    /// The images that this text names, each with what it calls them.
+    images: Vec<(String, Image)>,
 }
 
 pub enum Kind {
     Text(Markdown),
     Thought(Thought),
     Call(Box<Call>),
+    Image {
+        image: Image,
+        /// The text before it shows it.
+        is_in_text: bool,
+    },
     Note(Note, About),
     Failure {
         text: Rich,
@@ -170,6 +177,8 @@ pub fn update(
     let mut counts = Counts::default();
     let mut has_changed = false;
     let mut moved = usize::MAX;
+    // The last text, if nothing but images has come after it.
+    let mut text = None;
     for (index, part) in parts.iter().enumerate() {
         let can_grow = is_live && index + 1 == parts.len();
         let count = counts.next(part);
@@ -195,6 +204,19 @@ pub fn update(
                 items.insert(index, Item::new(*next_part, id, part, can_grow));
             }
         }
+        match part {
+            ResponsePart::Markdown(_) => {
+                text = Some(index);
+                has_changed |= items[index].set_images(images_in_text(&parts[index + 1..]));
+            }
+            ResponsePart::ContentRef(image) => {
+                let address = ImageInText::from_uri(&image.uri).map(|it| it.address);
+                let is_shown = |address: String| text.is_some_and(|it| items[it].names(&address));
+                let is_shown = address.is_some_and(is_shown);
+                has_changed |= items[index].set_in_text(is_shown);
+            }
+            _ => text = None,
+        }
     }
     if items.len() > parts.len() {
         moved = moved.min(parts.len());
@@ -204,6 +226,19 @@ pub fn update(
         has_changed: has_changed || moved < usize::MAX,
         moved,
     }
+}
+
+/// The images that belong to the text before these parts, each with what it calls them.
+fn images_in_text(parts: &[ResponsePart]) -> Vec<(String, Image)> {
+    let images = parts.iter().map_while(|part| match part {
+        ResponsePart::ContentRef(part) => {
+            let about = ImageInText::from_uri(&part.uri)?;
+            let image = Image::shown(part, Some(&about))?;
+            Some((about.address, image))
+        }
+        _ => None,
+    });
+    images.collect()
 }
 
 impl Item {
@@ -220,6 +255,7 @@ impl Item {
             subjects: Vec::new(),
             is_newest: false,
             is_grouped: false,
+            images: Vec::new(),
         }
     }
 
@@ -250,6 +286,38 @@ impl Item {
                 self.forget();
             }
         }
+    }
+
+    /// See `images`. Returns whether something is different.
+    fn set_images(&mut self, images: Vec<(String, Image)>) -> bool {
+        let is_new = self.images != images;
+        if is_new {
+            self.images = images;
+            self.forget();
+        }
+        is_new
+    }
+
+    /// See [`Kind::Image`]. Returns whether something is different.
+    fn set_in_text(&mut self, is_shown: bool) -> bool {
+        let Kind::Image { is_in_text, .. } = &mut self.kind else {
+            return false;
+        };
+        let is_new = *is_in_text != is_shown;
+        if is_new {
+            *is_in_text = is_shown;
+            self.forget();
+        }
+        is_new
+    }
+
+    /// Whether it's a text that calls an image like this.
+    fn names(&self, address: &str) -> bool {
+        let Kind::Text(text) = &self.kind else {
+            return false;
+        };
+        let mut images = text.blocks().iter().flat_map(|block| &block.images);
+        images.any(|image| image.address == address)
     }
 
     /// The images that it has returned, if it's a call.
@@ -375,6 +443,7 @@ impl Item {
             Kind::Text(text) => text.blocks().is_empty(),
             Kind::Thought(thought) => thought.is_invisible(),
             Kind::Note(_, about) => matches!(about, About::Steering | About::News),
+            Kind::Image { is_in_text, .. } => *is_in_text,
             Kind::Call(_) | Kind::Failure { .. } => false,
         }
     }
@@ -532,6 +601,16 @@ impl Item {
                 }
                 rows
             }
+            Kind::Image {
+                is_in_text: true, ..
+            } => Vec::new(),
+            Kind::Image { image, .. } => {
+                let images = Content::Images(Gallery {
+                    kind: gallery::Kind::Large,
+                    images: vec![image.clone()],
+                });
+                vec![row(Place::Images, Gap::Medium, 0, images)]
+            }
             Kind::Note(note, _) => {
                 vec![row(
                     Place::Line,
@@ -626,17 +705,40 @@ impl Item {
 
     fn block_row(&self, turn: u32, text: &Markdown, index: usize, is_thought: bool) -> Row {
         let block = &text.blocks()[index];
+        let images = self.images_of(block);
+        let before = index.checked_sub(1).map(|index| &text.blocks()[index]);
+        let is_near_image =
+            !images.is_empty() || before.is_some_and(|before| !self.images_of(before).is_empty());
+        let content = Content::Block {
+            block: block.clone(),
+            is_thought,
+            images,
+        };
         Row {
             key: self.key(turn, Place::Block(index as u32)),
-            gap: block_gap(block),
+            gap: match block_gap(block) {
+                // The text around an image doesn't touch it.
+                Gap::None if is_near_image && block.text().is_some() => Gap::Small,
+                gap => gap,
+            },
             level: is_thought.into(),
             frame: Frame::None,
             subject: None,
             is_wanted: false,
-            content: Arc::new(Content::Block {
-                block: block.clone(),
-                is_thought,
-            }),
+            content: Arc::new(content),
+        }
+    }
+
+    /// Those that this block names, as far as they're known.
+    fn images_of(&self, block: &markdown::Block) -> Vec<Image> {
+        let find = |named: &markdown::Named| {
+            let mut images = self.images.iter();
+            let (_, image) = images.find(|(address, _)| *address == named.address)?;
+            Some(image.clone().named(&named.text))
+        };
+        match self.images.is_empty() {
+            true => Vec::new(),
+            false => block.images.iter().filter_map(find).collect(),
         }
     }
 }
@@ -686,6 +788,15 @@ impl Kind {
                 needs_sign_in: part.error.error_type == "signInNeeded",
                 can_resume: part.resumable == Some(true),
             },
+            ResponsePart::ContentRef(part)
+                if let Some(image) =
+                    Image::shown(part, ImageInText::from_uri(&part.uri).as_ref()) =>
+            {
+                Self::Image {
+                    image,
+                    is_in_text: false,
+                }
+            }
             ResponsePart::ContentRef(part) => {
                 let kind = part.content_type.as_deref().unwrap_or("unknown type");
                 let size = part.size_hint.and_then(|size| u64::try_from(size).ok());
@@ -730,6 +841,8 @@ impl Kind {
                     can_resume: can,
                 },
             ) => text == other && needs_sign_in == needs && can_resume == can,
+            // The text before it says where it is.
+            (Self::Image { image, .. }, Self::Image { image: other, .. }) => image == other,
             _ => false,
         }
     }
@@ -849,9 +962,16 @@ pub fn keep_same(old: &[Row], new: &mut [Row]) {
 fn is_equal(old: &Content, new: &Content) -> bool {
     match (old, new) {
         // Blocks that haven't changed are the same objects already, so this saves a comparison.
-        (Content::Block { block: old, .. }, Content::Block { block: new, .. }) => {
-            Arc::ptr_eq(old, new)
-        }
+        (
+            Content::Block {
+                block: old,
+                images: before,
+                ..
+            },
+            Content::Block {
+                block: new, images, ..
+            },
+        ) => Arc::ptr_eq(old, new) && before == images,
         (old, new) => old == new,
     }
 }
