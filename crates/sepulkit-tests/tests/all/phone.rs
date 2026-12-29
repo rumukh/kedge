@@ -864,7 +864,7 @@ async fn pictures_arrive_with_their_prompt() {
     assert_eq!(server.requests().len(), 1);
     let shown = images(&app.screen, &talk);
     let names: Vec<_> = shown.iter().map(|(name, _)| &**name).collect();
-    assert_eq!(names, ["Image 1: 1.png", "Image 2: 3.png"]);
+    assert_eq!(names, ["1.png", "3.png"]);
 
     // The phone had them already. And when Android has deleted them, the host still has them.
     let before = line.passed();

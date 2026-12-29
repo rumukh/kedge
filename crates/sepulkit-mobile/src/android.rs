@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// Kotlin's half of the border. Nothing else in Rust knows the name of the package.
-const BORDER: &JNIStr = jni_str!("placeholder/phone/Border");
+const BORDER: &JNIStr = jni_str!("io/github/rumukh/sepulkit/Border");
 
 /// What the app is called in Android's log.
 const TAG: &CStr = c"phone";

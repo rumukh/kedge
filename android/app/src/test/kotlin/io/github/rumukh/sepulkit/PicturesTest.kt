@@ -1,0 +1,149 @@
+package io.github.rumukh.sepulkit
+
+import android.app.Application
+import android.graphics.Bitmap
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.unit.Density
+import io.github.rumukh.sepulkit.ui.ConversationScreen
+import io.github.rumukh.sepulkit.ui.DevicesScreen
+import io.github.rumukh.sepulkit.ui.FolderScreen
+import io.github.rumukh.sepulkit.ui.HearScreen
+import io.github.rumukh.sepulkit.ui.Models
+import io.github.rumukh.sepulkit.ui.PairScreen
+import io.github.rumukh.sepulkit.ui.SessionsScreen
+import io.github.rumukh.sepulkit.ui.SettingsScreen
+import io.github.rumukh.sepulkit.ui.Theme
+import io.github.rumukh.sepulkit.ui.ViewerContent
+import java.io.File
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner.Parameters
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/**
+ * Draws all screens into the folder that `SEPULKIT_PICTURES` names, so that somebody can look at them
+ * without a phone. Without that, it only makes sure that they can be drawn.
+ */
+@RunWith(ParameterizedRobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [36], qualifiers = "w411dp-h891dp-420dpi", application = Application::class)
+class PicturesTest(private val name: String, private val screen: Screen) {
+    class Screen(val phone: () -> Phone, val show: @Composable (Phone) -> Unit)
+
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun light() = draw("light", isDark = false)
+
+    @Test fun dark() = draw("dark", isDark = true)
+
+    @Test fun `with large text`() = draw("large", isDark = false, textSize = 1.8f)
+
+    private fun draw(look: String, isDark: Boolean, textSize: Float = 1f) {
+        val phone = screen.phone()
+        compose.setContent {
+            val density = Density(LocalDensity.current.density, textSize)
+            CompositionLocalProvider(LocalDensity provides density) {
+                Theme(isDark) { screen.show(phone) }
+            }
+        }
+        compose.waitForIdle()
+        // A long question goes to its start.
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.waitForIdle()
+        val picture = compose.onRoot().captureToImage().asAndroidBitmap()
+        val folder = File(System.getenv("SEPULKIT_PICTURES") ?: return).apply { mkdirs() }
+        folder.resolve("$name-$look.png").outputStream().use {
+            picture.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+    }
+
+    companion object {
+        /** The user is about to send two of them, and a third one isn't ready yet. */
+        private fun phoneWithPictures(): Phone {
+            val pictures =
+                listOf(
+                    Attached("1", "before.png", drawing("before", 900, 1_600)),
+                    Attached("2", null, drawing("after", 1_600, 900)),
+                )
+            val session = newSession.session
+            val phone = phone(listOf(newSession, Show.Attached(session, pictures, null)))
+            phone.conversation(session).isComing("3")
+            return phone
+        }
+
+        private fun viewed(): Viewed {
+            val shown = { name: String ->
+                Viewed.Shown(Pictures.Source.Here(drawing(name, 900, 1_600)), name)
+            }
+            return Viewed(listOf(shown("shots/before.png"), shown("shots/after.png")), 1)
+        }
+
+        /** The screen asks for the folders by itself, and this is the answer. */
+        @Composable
+        private fun FolderScreen(phone: Phone, answer: Show) {
+            FolderScreen(phone, session = null, back = {}) { _, _ -> }
+            LaunchedEffect(phone) { phone.take(answer) }
+        }
+
+        @JvmStatic
+        @Parameters(name = "{0}")
+        fun screens(): List<Array<Any>> {
+            val scenes =
+                listOf("reply", "work", "question", "long-question", "failure", "images").map { name ->
+                    val told = scene(name)
+                    val session = (told.first() as Show.Talk).session
+                    val rows = told.filterIsInstance<Show.Rows>().flatMap { it.changes }.flatMap { it.rows }
+                    val choice = rows.find { it.content is Content.Choice }?.id
+                    // The user has read the short one, and the long one has just come.
+                    val isRead = choice != null && name == "question"
+                    val shows =
+                        if (isRead) told + Show.Ready(session, choice, Ready.Now(1)) else told
+                    val screen =
+                        Screen({ phone(shows) }) { ConversationScreen(it, session, null, {}, {}) }
+                    arrayOf<Any>(name, screen)
+                }
+            val others =
+                listOf(
+                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, null, {}) },
+                    "welcome" to
+                        Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
+                            SessionsScreen(it, {}, {}, {}, {}, null, {})
+                        },
+                    "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
+                    "folders" to Screen({ phone() }) { FolderScreen(it, recentFolders) },
+                    "folder" to Screen({ phone() }) { FolderScreen(it, oneFolder) },
+                    "new" to
+                        Screen({ phone(listOf(newSession)) }) {
+                            ConversationScreen(it, newSession.session, null, {}, {})
+                        },
+                    "attached" to
+                        Screen(::phoneWithPictures) {
+                            ConversationScreen(it, newSession.session, null, {}, {})
+                        },
+                    "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
+                    "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
+                    "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
+                    "undecided" to
+                        Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}, {}) },
+                    "hear" to
+                        Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, {}, {}) },
+                    "settings" to
+                        Screen({ phone() }) {
+                            SettingsScreen(Wishes(LocalContext.current), it.hosts!!, true, {}, {})
+                        },
+                )
+            return scenes + others.map { (name, screen) -> arrayOf(name, screen) }
+        }
+    }
+}

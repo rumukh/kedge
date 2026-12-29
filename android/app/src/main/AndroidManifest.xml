@@ -20,7 +20,7 @@
         android:dataExtractionRules="@xml/backup"
         android:fullBackupContent="false"
         android:icon="@mipmap/icon"
-        android:label="${name}"
+        android:label="@string/app_name"
         android:theme="@style/Start">
 
         <activity

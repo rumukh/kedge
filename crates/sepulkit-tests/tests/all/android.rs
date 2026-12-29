@@ -24,17 +24,14 @@ use crate::{
     rig::{Follower, Rig, Talk, hide_window},
 };
 
-/// What Android calls the app, unless `SEPULKIT_PHONE_APP` says something else, and where its code is.
-const APP: &str = "placeholder.phone";
-const ACTIVITY: &str = "placeholder.phone.MainActivity";
-const WAKE_UP: &str = "placeholder.phone.WakeUp";
+/// What Android calls the app.
+const APP: &str = "io.github.rumukh.sepulkit";
 
 /// An emulator in CI can take its time.
 const PATIENCE: Duration = Duration::from_secs(90);
 
 struct Phone {
     name: String,
-    app: String,
 }
 
 /// Something on the screen that has words.
@@ -52,9 +49,8 @@ impl Phone {
         let name = std::env::var("SEPULKIT_PHONE").expect("SEPULKIT_PHONE says which emulator");
         // Somebody's own phone may be connected to this computer, too.
         assert!(name.starts_with("emulator-"), "{name} isn't an emulator");
-        let app = std::env::var("SEPULKIT_PHONE_APP").unwrap_or_else(|_| APP.into());
-        let phone = Self { name, app };
-        phone.shell(["pm", "clear", &phone.app]);
+        let phone = Self { name };
+        phone.shell(["pm", "clear", APP]);
         phone.start();
         phone
     }
@@ -76,7 +72,7 @@ impl Phone {
     }
 
     fn start(&self) {
-        let activity = format!("{}/{ACTIVITY}", self.app);
+        let activity = format!("{APP}/.MainActivity");
         self.shell(["am", "start", "-W", "-n", &activity]);
     }
 
@@ -84,28 +80,28 @@ impl Phone {
     /// background.
     fn allow_everything(&self) {
         let notifications = "android.permission.POST_NOTIFICATIONS";
-        self.shell(["pm", "grant", &self.app, notifications]);
-        let app = format!("+{}", self.app);
+        self.shell(["pm", "grant", APP, notifications]);
+        let app = format!("+{APP}");
         self.shell(["cmd", "deviceidle", "whitelist", &app]);
     }
 
     /// The alarm of the app goes off.
     fn wake_app(&self) {
-        let receiver = format!("{}/{WAKE_UP}", self.app);
+        let receiver = format!("{APP}/.WakeUp");
         self.shell(["su", "0", "am", "broadcast", "-a", "check", "-n", &receiver]);
     }
 
     /// Android ends the app from one moment to the next, because it needs the memory for something
     /// more important.
     fn kill_app(&self) {
-        let process = self.shell(["pidof", &self.app]);
+        let process = self.shell(["pidof", APP]);
         self.shell(["su", "0", "kill", "-9", process.trim()]);
     }
 
     /// The texts of its notifications.
     fn notices(&self) -> Vec<String> {
         let all = self.shell(["dumpsys", "notification", "--noredact"]);
-        texts_of(&all, &self.app)
+        texts_of(&all, APP)
     }
 
     fn wait_for_notice(&self, words: &str) {
@@ -132,10 +128,10 @@ impl Phone {
         self.shell(["input", "keyevent", "KEYCODE_HOME"]);
         // Android only does this to apps that nobody looks at.
         let start = Instant::now();
-        while !self.shell(["pidof", &self.app]).trim().is_empty() {
+        while !self.shell(["pidof", APP]).trim().is_empty() {
             assert!(start.elapsed() < PATIENCE, "the app doesn't end");
             sleep(Duration::from_millis(500));
-            self.shell(["am", "kill", &self.app]);
+            self.shell(["am", "kill", APP]);
         }
     }
 

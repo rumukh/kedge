@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
     <background android:drawable="@color/brand" />
-    <foreground android:drawable="@drawable/anchor" />
-    <monochrome android:drawable="@drawable/anchor" />
+    <foreground android:drawable="@drawable/creature" />
+    <monochrome android:drawable="@drawable/creature" />
 </adaptive-icon>

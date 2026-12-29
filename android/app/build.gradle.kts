@@ -7,12 +7,8 @@ plugins {
     alias(libs.plugins.serialization)
 }
 
-// This isn't the last word: the app gets its real name before anybody installs it. Then it changes
-// here, in the folders of the code, in `android.rs`, and in `strings.xml`.
-val packageName = "placeholder.phone"
-
-/** What Android calls the app. `-PappId=` and `-PappName=` are for trying out how it will be called. */
-val appId: String = providers.gradleProperty("appId").getOrElse(packageName)
+/** What Android calls the app. It can never change, or it would be another app. */
+val appId = "io.github.rumukh.sepulkit"
 
 /** The same version as everything else of it. */
 val appVersion: Provider<String> =
@@ -24,7 +20,7 @@ val appVersion: Provider<String> =
 val abis: List<String> = providers.gradleProperty("abis").getOrElse("arm64-v8a").split(",")
 
 android {
-    namespace = packageName
+    namespace = appId
     // The app still behaves like one for Android 16, see `targetSdk`.
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
@@ -33,7 +29,7 @@ android {
 
     defaultConfig {
         applicationId = appId
-        manifestPlaceholders["name"] = providers.gradleProperty("appName").getOrElse("@string/app_name")
+
         minSdk = 29
         // From 37 on, an app has to ask before it may reach something in the same network.
         targetSdk = 36
