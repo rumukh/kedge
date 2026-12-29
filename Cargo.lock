@@ -7174,6 +7174,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "image",
+ "libc",
  "portable-pty",
  "raw-window-handle",
  "rusqlite",

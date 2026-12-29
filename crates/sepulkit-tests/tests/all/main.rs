@@ -16,6 +16,7 @@ mod extension_kills;
 mod extensions;
 mod imports;
 mod kills;
+mod leaks;
 #[cfg(windows)]
 #[path = "../../../sepulkit-supervisor/tests/support/lists.rs"]
 mod lists;

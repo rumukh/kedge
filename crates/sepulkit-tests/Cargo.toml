@@ -51,6 +51,7 @@ sepulkit-instructions.workspace = true
 sepulkit-link.workspace = true
 sepulkit-supervisor.workspace = true
 sepulkit-tools.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "time"] }
@@ -58,10 +59,19 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["param", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["process", "thread"] }
@@ -107,7 +117,6 @@ sepulkit-package.workspace = true
 sepulkit-panels = { workspace = true, features = ["view"] }
 sepulkit-transcript = { workspace = true, features = ["view"] }
 portable-pty.workspace = true
-rusqlite.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

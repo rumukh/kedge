@@ -1,0 +1,100 @@
+name: endurance
+
+# Is Sepulkit still as good after hours as it was at the start? See
+# crates/sepulkit-tests/tests/desktop/endurance.rs. The summary of a run has a table with all numbers.
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How many minutes it takes. With less than 75, it can't say what grows
+        type: number
+        default: 285
+      leak:
+        description: Lets the hosts lose something. Then the test has to fail
+        type: choice
+        default: nothing
+        options: [nothing, memory, handles, threads, processes, files, rest, speed]
+  schedule:
+    # In the night to Sunday, and not at the full hour, when everybody else's runs start.
+    - cron: "23 1 * * 0"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Release builds are what users get. This only adds the lines of the code to a backtrace.
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
+jobs:
+  endurance:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    # GitHub ends every job after 360 minutes, and then there's no summary.
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Install what GPUI needs, and ImageMagick for pictures of the screen
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --quiet --yes --no-install-recommends \
+            imagemagick libfontconfig-dev libxkbcommon-x11-dev mesa-vulkan-drivers openbox xvfb
+      # There's no cache for release builds. It would take the space that normal CI needs.
+      - name: Build everything
+        shell: bash
+        run: |
+          (cd crates/sepulkit-builder && cargo build --release --locked)
+          cargo build --release --locked -p sepulkit-engine
+          cargo test --release --locked -p sepulkit-tests --test desktop --no-run
+      - name: The endurance test
+        shell: bash
+        env:
+          SEPULKIT_ENDURANCE: ${{ inputs.minutes || 285 }}
+          SEPULKIT_TEST_LEAK: ${{ inputs.leak != 'nothing' && inputs.leak || '' }}
+          # The desktop app may open its window here, see crates/sepulkit-tests/tests/desktop.rs.
+          SEPULKIT_WINDOWS: 1
+          # So that the log says what somebody has done before something goes wrong.
+          SEPULKIT_TEST_TRACE: 1
+        run: |
+          mkdir report
+          here="$GITHUB_WORKSPACE"
+          export SEPULKIT_REPORT="$here/report" SEPULKIT_PICTURES="$here/report/pictures"
+          export SEPULKIT_ENGINE="$here/target/release/sepulkit-engine"
+          export SEPULKIT_BUILDER="$here/crates/sepulkit-builder/target/release/sepulkit-builder"
+          test="cargo test --release --locked -p sepulkit-tests --test desktop -- endurance"
+          case "$RUNNER_OS" in
+            Windows)
+              export SEPULKIT_ENGINE="$SEPULKIT_ENGINE.exe" SEPULKIT_BUILDER="$SEPULKIT_BUILDER.exe"
+              $test ;;
+            # It has no screen, and without a window manager, no window would ever get the focus.
+            Linux)
+              xvfb-run --auto-servernum --server-args='-screen 0 1600x1200x24' \
+                bash -c "openbox & $test" ;;
+            # It mustn't switch its screen off in the meantime.
+            macOS)
+              caffeinate -dims $test ;;
+          esac
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## $RUNNER_OS"
+            cat report/report.md || echo "❌ It has never started."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: endurance-${{ runner.os }}
+          path: report
+          if-no-files-found: ignore
+          retention-days: 30
