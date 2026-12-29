@@ -558,3 +558,34 @@ fn small_commands_dont_take_long() {
     let other = Path::new(HOME).join("other");
     assert!(read(&other.to_string_lossy().replace('\\', "/")).is_some());
 }
+
+/// Programs for disks may only look at one, or work with a file that has the image of one.
+#[test]
+fn a_disk_that_nothing_happens_to() {
+    must_ask(
+        Language::Bash,
+        &r#"
+        mkfs.ext4 -L data /dev/sdb1                  ## DISK
+        lsblk -dno PATH | xargs mkfs.ext4            ## DISK
+        ssh me@host mkfs.ext4 /dev/sdb1              ## DISK
+        parted -s /dev/sdb mklabel gpt mkpart primary ext4 0% 100% print ## DISK
+        parted /dev/sdb                              ## DISK
+        printf 'o\nw\n' | fdisk /dev/sdb             ## DISK
+        sgdisk -n 1:0:0 -p /dev/sdb                  ## DISK
+        sgdisk -n1:0:0 /dev/sdb                      ## DISK
+        sfdisk -d /dev/sda | sfdisk /dev/sdb         ## DISK
+        wipefs -a /dev/sdb                           ## DISK
+        mkfs.ext4 ~/a.img                            ## outside the project
+        "#
+        .replace("DISK", "isn't part of the project"),
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        dd if=/dev/zero of=disk.img bs=1M count=64 && mkfs.ext4 -L data disk.img; mkswap swap.img
+        parted -s disk.img mklabel gpt mkpart primary 0% 100%; mkfs.fat -F 32 /tmp/fat.img
+        parted -l; parted -s /dev/sda unit s print; fdisk -l /dev/sda; wipefs /dev/sdb; wipefs -n -a /dev/sdb
+        sgdisk -p /dev/sdb; sgdisk --backup=a.gpt /dev/sdb; sfdisk -d /dev/sda > a.dump; sgdisk -L
+        "#,
+    );
+}

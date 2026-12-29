@@ -709,3 +709,187 @@ fn more_programs_for_servers() {
         "#,
     );
 }
+
+/// What people have written down about thousands of programs has these in it, too.
+#[test]
+fn programs_that_fewer_people_use() {
+    must_ask(
+        Language::Bash,
+        &r#"
+        openstack --os-cloud x volume delete a       ## SERVER
+        linode-cli domains records-delete 1 2        ## SERVER
+        oci compute instance terminate --instance-id a ## SERVER
+        ibmcloud ks cluster rm --cluster a           ## SERVER
+        aliyun ecs DeleteInstance --InstanceId a     ## SERVER
+        heroku destroy --app a                       ## SERVER
+        fly -t ci destroy-pipeline -p a              ## SERVER
+        firebase hosting:disable                     ## SERVER
+        pio pkg unpublish a                          ## SERVER
+        consul kv delete -recurse a                  ## SERVER
+        etcdctl --endpoints=https://x.example:2379 del --prefix a ## SERVER
+        nomad job stop -purge a                      ## SERVER
+        rabbitmqctl delete_vhost a                   ## SERVER
+        kafka-topics.sh --bootstrap-server x.example:9092 --delete --topic a ## SERVER
+        glab variable delete A                       ## SERVER
+        doppler secrets delete A                     ## SERVER
+        skaffold delete                              ## SERVER
+        kompose down                                 ## SERVER
+        kubeadm reset -f                             ## SERVER
+        argocd app sync a --prune                    ## SERVER
+        pulumi env rm a                              ## SERVER
+        terraform workspace delete -force a          ## SERVER
+        bosh -e x -d y delete-deployment             ## SERVER
+        juju destroy-model a                         ## SERVER
+        b2 sync --delete a b2://b                    ## SERVER
+        aws acm-pca revoke-certificate --certificate-serial 1 ## SERVER
+        npm token revoke a                           ## SERVER
+        kaggle datasets delete a                     ## SERVER
+        gcrane delete r.example.com/a:1              ## SERVER
+        regctl tag delete r.example.com/a:1          ## SERVER
+        ceph osd pool delete a a --yes-i-really-really-mean-it ## SERVER
+        hdfs dfs -rm -r -skipTrash /a                ## SERVER
+        surge teardown a.surge.sh                    ## SERVER
+        composer run deploy                          ## online
+        deno task deploy                             ## online
+        gulp deploy                                  ## online
+        doctl serverless deploy a                    ## online
+        heroku container:release web                 ## online
+        ng deploy                                    ## online
+        hexo g -d                                    ## online
+        npx docusaurus deploy                        ## online
+        quarto publish gh-pages                      ## online
+        zappa deploy prod                            ## online
+        sf project deploy start -o prod              ## online
+        surge dist                                   ## online
+        pio pkg publish                              ## publishes
+        rebar3 hex publish                           ## publishes
+        lein deploy clojars                          ## publishes
+        composer release                             ## publishes
+        sbt sonatypeBundleRelease                    ## publishes
+        mvn site-deploy                              ## publishes
+        asciinema upload a.cast                      ## publishes
+        apptainer push a.sif library://a/b           ## publishes
+        cosign sign r.example.com/a                  ## publishes
+        crane cp a.example.com/b c.example.com/d     ## publishes
+        echo x | mail a@example.com                  ## sends mail
+        mutt -a b -- a@example.com                   ## sends mail
+        aws sns publish --topic-arn a --message b    ## sends a message to everybody
+        npx sequelize db:migrate:undo:all            ## everything in the database
+        "#
+        .replace("SERVER", "deletes something on a server"),
+    );
+    must_ask(
+        Language::Bash,
+        &r#"
+        nwipe --autonuke /dev/sdb                    ## HERE
+        badblocks -w /dev/sdb                        ## HERE
+        bcachefs format /dev/sdb1                    ## HERE
+        systemd-sysinstall --erase=yes --confirm=no /dev/sdb ## HERE
+        stratis pool destroy x                       ## HERE
+        asr restore --source a.dmg --target /Volumes/x --erase ## HERE
+        systemd-tmpfiles --purge                     ## HERE
+        fastboot -w                                  ## HERE
+        dpkg -P mysql-server                         ## HERE
+        lvreduce -L 5G vg/a                          ## HERE
+        mdadm --create /dev/md0 --level=1 /dev/sdb /dev/sdc ## HERE
+        printf 'o\ny\nw\n' | gdisk /dev/sdb          ## HERE
+        dscl . -delete /Users/x                      ## HERE
+        qm destroy 100 --purge                       ## HERE
+        VBoxManage unregistervm a --delete-all       ## HERE
+        limactl remove -f a                          ## HERE
+        distrobox rm a                               ## HERE
+        vagrant snapshot delete a                    ## HERE
+        ddev delete -O                               ## HERE
+        ykman fido reset                             ## HERE
+        fido2-token -R /dev/hidraw0                  ## HERE
+        secret-tool clear a b                        ## HERE
+        sd a b ~/a.txt                               ## outside the project
+        mogrify -resize 50% ~/a.jpg                  ## outside the project
+        magick a.png -resize 50% ~/b.png             ## outside the project
+        exiftool -overwrite_original -all= ~/a.jpg   ## outside the project
+        yq -i '.a = 1' ~/a.yml b.yml                 ## outside the project
+        yq w -i ~/a.yml a.b c                        ## outside the project
+        7z d ~/a.7z x                                ## outside the project
+        zip -d ~/a.zip x                             ## outside the project
+        fdupes -rdN ~/other                          ## outside the project
+        rdfind -deleteduplicates true ~/other        ## outside the project
+        scrub ~/a.txt                                ## outside the project
+        scp me@example.com:a.txt ~/                  ## a.txt`, which is outside the project
+        rsync -a a.txt ~/b.txt                       ## outside the project
+        "#
+        .replace("HERE", "isn't part of the project"),
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        openstack server list; oci compute instance list; ibmcloud ks cluster ls
+        aliyun ecs DescribeInstances; heroku ps; heroku releases; heroku container:push web
+        fly -t ci set-pipeline -p a -c a.yml; pio run; pio pkg unpublish --undo a
+        consul kv get a; consul kv delete -http-addr=http://localhost:8500 a
+        etcdctl get a; etcdctl --endpoints=localhost:2379 del a; nomad job stop a
+        kafka-topics.sh --delete --topic a --bootstrap-server localhost:9092
+        rabbitmqctl list_queues; glab mr list; glab alias delete a; doppler run -- npm start
+        kind create cluster; skaffold run; skaffold delete; ko delete -f a.yaml; kompose down
+        ng build; hexo g; hexo s; hugo server -D; quarto render; zappa tail; surge list
+        composer install; composer run deploy:dry-run; deno task dev; gulp build; pnpm deploy --filter=a out
+        terraform workspace delete old; b2 sync a b2://b; aws sns list-topics; cargo yank --undo a
+        sbt publishLocal; mvn site; asciinema rec a.cast; cosign verify a; crane ls r.example.com/a
+        crane cp a.example.com/b localhost:5000/b; mail; mutt -f x; hdfs dfs -put a /b
+        ceph status; npx sequelize db:migrate:undo; apt-get -s purge x; dpkg -i x.deb
+        mdadm --detail /dev/md0; zpool create tank /dev/sdb; dscl . -list /Users; nvram -p; init q
+        badblocks -sv /dev/sdb; fastboot flash boot a.img; qm list; ykman oath accounts list
+        sd a b src/a.txt; sd -p a b ~/a.txt; mogrify -path out -resize 50% ~/a.jpg
+        magick identify ~/a.jpg; convert ~/a.png b.png; exiftool -all= ~/a.jpg; 7z x ~/a.7z
+        fdupes -r ~/other; rsync -a src/ ~/other/; scp a.txt me@example.com:x; scp me@x.example:a.txt .
+        "#,
+    );
+}
+
+#[test]
+fn what_windows_has_for_administrators() {
+    must_ask(
+        Language::PowerShell,
+        &r#"
+        Get-AppxPackage x | Reset-AppxPackage        ## HERE
+        Clear-Tpm                                    ## HERE
+        Disable-ComputerRestore -Drive 'C:\'         ## HERE
+        Remove-SmbShare -Name x -Force               ## HERE
+        certutil -user -delstore My x                ## HERE
+        manage-bde -forcerecovery C:                 ## HERE
+        pnputil /delete-driver oem1.inf              ## HERE
+        Remove-DbaDatabase -SqlInstance x -Database y ## on a server
+        Publish-AzWebApp -Name x -ArchivePath a.zip  ## online
+        "#
+        .replace("HERE", "isn't part of the project"),
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        Get-AppxPackage x; Get-Tpm; Get-SmbShare; certutil -hashfile a.txt SHA256; manage-bde -status
+        pnputil /enum-drivers; Get-BitLockerVolume; Clear-DnsClientCache; Remove-Printer -Name x
+        "#,
+    );
+}
+
+/// On a Mac, the ones from Homebrew have a `g` in front.
+#[test]
+fn one_program_can_have_several_names() {
+    must_ask(
+        Language::Bash,
+        r#"
+        grm -rf ~/other                              ## `grm` deletes
+        gfind ~/other -name '*.x' -exec grm {} +     ## outside the project
+        bfs ~/other -name '*.x' -delete              ## outside the project
+        fdfind -e x . ~/other -x rm                  ## outside the project
+        gsed -i s/a/b/ ~/a.txt                       ## outside the project
+        gtimeout 5 rm -rf ~/other                    ## outside the project
+        7zz d ~/a.7z x                               ## outside the project
+        vc --prod                                    ## online
+        ntl deploy --prod                            ## online
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        "gfind . -name x; gsed s/a/b/ ~/a.txt; gls ~/other; vc; ntl deploy; go test ./...; gcc a.c",
+    );
+}

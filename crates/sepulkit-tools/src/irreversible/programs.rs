@@ -76,8 +76,12 @@ pub fn name(program: &str, language: Language) -> String {
     if name.starts_with("python") && !name.contains(".py") || name == "py" {
         return "python".into();
     }
-    if let Some((_, program)) = PACKAGES.iter().find(|(package, _)| *package == name) {
+    if let Some((_, program)) = OTHER_NAMES.iter().find(|(other, _)| *other == name) {
         return (*program).into();
+    }
+    let gnu = name.strip_prefix('g');
+    if let Some(plain) = gnu.filter(|name| GNU.split(' ').any(|it| it == *name)) {
+        return plain.into();
     }
     if language == Language::PowerShell
         && let Some((_, full)) = ALIASES
@@ -89,14 +93,26 @@ pub fn name(program: &str, language: Language) -> String {
     name.into()
 }
 
-/// Packages whose program has another name: `npx firebase-tools deploy`.
-const PACKAGES: &[(&str, &str)] = &[
+/// Other names of programs. For some, it's that of their package: `npx firebase-tools deploy`.
+const OTHER_NAMES: &[(&str, &str)] = &[
     ("firebase-tools", "firebase"),
     ("netlify-cli", "netlify"),
+    ("ntl", "netlify"),
+    ("vc", "vercel"),
     ("aws-cdk", "cdk"),
     ("eas-cli", "eas"),
     ("aws-amplify", "amplify"),
+    ("bfs", "find"),
+    ("fdfind", "fd"),
+    ("bsdtar", "tar"),
+    ("7za", "7z"),
+    ("7zr", "7z"),
+    ("7zz", "7z"),
 ];
+
+/// macOS has its own ones, so there these have a `g` in front of their name if they come from Homebrew.
+const GNU: &str = "awk cat chgrp chmod chown cp dd find head install ln ls mv rm rmdir sed shred sort \
+     tail tar tee timeout truncate unlink xargs";
 
 const ALIASES: &[(&str, &str)] = &[
     ("rm del erase rd rmdir ri", "remove-item"),
@@ -201,13 +217,13 @@ pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Vec<&'a str> {
 /// Whether a program does nothing to the files that are given to it, or only what `files.rs` knows.
 pub fn only_reads(name: &str, arguments: &[String]) -> bool {
     /// `files.rs` knows what these change.
-    const KNOWN: &str = "cp copy-item sed gsed perl";
+    const KNOWN: &str = "cp copy-item sed perl";
     /// Nobody knows what's in there, but nothing happens to the files themselves.
     const RUNNING: &str = "source . pytest code";
     [KNOWN, RUNNING]
         .iter()
         .any(|names| names.split(' ').any(|it| it == name))
-        || ["tar", "bsdtar"].contains(&name) && !unpacks(name, arguments)
+        || name == "tar" && !unpacks(name, arguments)
         || reads(name, arguments)
 }
 
@@ -215,8 +231,8 @@ pub fn only_reads(name: &str, arguments: &[String]) -> bool {
 fn reads(name: &str, arguments: &[String]) -> bool {
     const READING: &str = "cat less more head tail ls stat file wc grep egrep fgrep rg diff cmp \
          comm cd echo printf test [ md5sum sha256sum sha1sum realpath readlink dirname basename \
-         tree bat jq yq awk gawk cut tr sort uniq nl column shuf tac strings hexdump xxd od base64 \
-         du find fd fdfind pushd which type date whoami hostname uname id ps jobs wait \
+         tree bat jq yq awk cut tr sort uniq nl column shuf tac strings hexdump xxd od base64 \
+         du find fd pushd which type date whoami hostname uname id ps jobs wait \
          get-content get-childitem get-item select-string test-path resolve-path convert-path \
          join-path split-path set-location push-location get-acl get-filehash get-itemproperty \
          import-csv import-clixml write-output write-host format-hex compare-object measure-object \
@@ -269,7 +285,7 @@ pub fn makes_nothing(name: &str, arguments: &[String]) -> bool {
 pub fn unpacks(name: &str, arguments: &[String]) -> bool {
     let has = |option| find_option(arguments, option).is_some();
     match name {
-        "tar" | "bsdtar" => {
+        "tar" => {
             // `xzf` is as good as `-xzf`.
             let first = arguments.first().filter(|first| !is_option(first));
             first.is_some_and(|first| first.contains('x'))
@@ -317,7 +333,7 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         "-n -c -f -o --adjustment --class --format --output",
         0,
     ),
-    ("timeout gtimeout", "", "-s -k --signal --kill-after", 1),
+    ("timeout", "", "-s -k --signal --kill-after", 1),
     ("flock script", "", "-w -E -t -F --timeout", 1),
     ("runuser", "", "-u -g -G --user --group --supp-group", 0),
     (

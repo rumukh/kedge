@@ -8,6 +8,7 @@
 use std::{mem, net::Ipv4Addr};
 
 use super::{
+    UNKNOWN,
     files::{is_on_server, synced, value, values},
     programs::{find_option, is_option},
 };
@@ -45,7 +46,8 @@ const GROUPS: &[Group] = &[
         rules: &[
             ("npm pnpm bun", "publish"),
             ("yarn", "publish | ... npm publish"),
-            ("lerna changeset changesets jsr deno", "publish"),
+            ("lerna changeset changesets jsr deno rush", "publish"),
+            ("lein", "deploy"),
             (
                 "nx",
                 "release publish | release !--skip-publish !version !changelog !plan !plan:check",
@@ -77,10 +79,17 @@ const GROUPS: &[Group] = &[
             ),
             ("skopeo", "copy * docker://*"),
             ("docker-compose podman-compose", "push"),
-            ("crane regctl oras helm", "push"),
+            (
+                "crane gcrane regctl oras helm apptainer singularity",
+                "push",
+            ),
+            ("crane gcrane", "copy | cp"),
+            ("regctl", "image copy"),
+            ("cosign", "sign !--tlog-upload=false"),
             (
                 "mvn mvnw",
-                "... deploy | ... deploy:* | ... release:perform",
+                "... deploy | ... deploy:* | ... site-deploy | ... site:deploy | ... release:perform \
+                 | ... nexus-staging:release",
             ),
             (
                 "gradle gradlew",
@@ -91,15 +100,24 @@ const GROUPS: &[Group] = &[
                 "... publishPlugin* | ... publishToSonatype | ... publish*MavenCentral* \
                  | ... *publish*Bundle | ... *publish*Apk | ... *promoteArtifact",
             ),
-            ("sbt", "... publish | ... publishSigned | ... +publish*"),
+            (
+                "sbt",
+                "... publish | ... publishSigned | ... +publish* | ... sona*Release | ... ci-release",
+            ),
             ("xcrun altool", "--upload-app | --upload-package"),
             ("vsce ovsx", "publish"),
             ("pod", "trunk push"),
             ("dart flutter", "pub publish"),
             ("mix", "hex.publish"),
-            ("expo opam", "publish"),
+            ("expo opam vhs", "publish"),
+            ("rebar3", "hex publish"),
+            ("pio platformio", "pkg publish"),
+            ("pulumi", "package publish | policy publish"),
             ("cpan-upload", "!-h"),
-            ("stack cabal luarocks conan anaconda conda", "upload"),
+            (
+                "stack cabal luarocks conan anaconda conda ia asciinema",
+                "upload",
+            ),
             ("hf huggingface-cli", "upload"),
             ("snapcraft", "upload | release | push"),
             ("wingetcreate", "submit"),
@@ -123,7 +141,12 @@ const GROUPS: &[Group] = &[
                 "run publish* | run release | run release:*",
             ),
             ("pnpm yarn bun", "publish:* | release | release:*"),
-            ("make just task rake", "... publish*"),
+            ("make just task rake grunt gulp ant mage", "... publish*"),
+            ("deno", "task publish* | task release"),
+            (
+                "composer",
+                "release | run release | run-script release | run publish* | run-script publish*",
+            ),
             ("mise", "run publish* | run release"),
             ("turbo nx lerna", "run ... publish* | run ... release*"),
             ("gh", "workflow run publish* | workflow run release*"),
@@ -157,7 +180,20 @@ const GROUPS: &[Group] = &[
             ("git", "push heroku | push dokku"),
             ("kamal", "deploy | redeploy | setup"),
             ("cap", "... deploy | ... deploy:*"),
-            ("cdktf swa caprover", "deploy"),
+            ("cdktf swa caprover chalice zappa", "deploy"),
+            ("docusaurus ng hugo middleman", "deploy"),
+            (
+                "hexo",
+                "deploy | d | g -d | generate -d | generate --deploy",
+            ),
+            ("quarto", "publish"),
+            ("doctl", "apps create-deployment | serverless deploy"),
+            ("heroku", "container:release | rollback | releases:rollback"),
+            ("render", "deploys create"),
+            (
+                "sf sfdx",
+                "project deploy start | force:source:deploy | force:source:push",
+            ),
             ("cf", "push"),
             (
                 "copilot",
@@ -182,8 +218,10 @@ const GROUPS: &[Group] = &[
                 "az",
                 "webapp up | webapp deploy | functionapp deploy | * deployment source config-zip",
             ),
+            ("publish-azwebapp", ""),
             ("clasp", "push | deploy"),
-            ("gh-pages surge", ""),
+            ("gh-pages", ""),
+            ("surge", "!list !login !logout !whoami !token !teardown"),
         ],
     },
     Group {
@@ -193,10 +231,18 @@ const GROUPS: &[Group] = &[
         rules: &[
             ("npm pnpm yarn bun", "run deploy*"),
             ("pnpm yarn bun", "deploy:*"),
-            ("make just task rake fab invoke", "... deploy*"),
+            (
+                "make just task rake fab invoke grunt gulp ant mage",
+                "... deploy*",
+            ),
+            ("deno", "task deploy* | deploy"),
+            (
+                "composer",
+                "deploy | deploy:* | run deploy* | run-script deploy*",
+            ),
             ("mise", "run deploy*"),
             (
-                "turbo nx lerna",
+                "turbo nx lerna moon",
                 "run ... deploy* | run ... *:deploy | deploy",
             ),
             ("gh", "workflow run deploy*"),
@@ -271,17 +317,33 @@ const GROUPS: &[Group] = &[
             ),
             (
                 "glab",
-                "repo delete | project delete | release delete | issue delete",
+                "repo delete | project delete | release delete | issue delete | mr delete",
+            ),
+            (
+                "glab",
+                "variable delete | ssh-key delete | deploy-key delete | schedule delete \
+                 | label delete | snippet delete",
             ),
             ("hub", "delete"),
             ("npm pnpm vsce ovsx", "unpublish"),
             ("yarn", "npm unpublish"),
-            ("cargo gem", "yank"),
+            ("npm", "team destroy | token revoke | token delete"),
+            ("cargo gem", "yank !--undo"),
+            ("pod", "trunk delete"),
+            (
+                "pio platformio",
+                "pkg unpublish !--undo | account destroy | org destroy | team destroy",
+            ),
             ("dotnet", "nuget delete"),
-            ("nuget skopeo crane", "delete"),
+            (
+                "nuget skopeo crane gcrane apptainer singularity ia",
+                "delete",
+            ),
+            ("regctl kaggle doppler", "... delete"),
+            ("surge", "teardown"),
             ("hf huggingface-cli", "repo delete | repo-files delete"),
             (
-                "az gcloud ibmcloud oci doctl hcloud scw linode-cli",
+                "az gcloud ibmcloud oci doctl hcloud scw linode-cli openstack exo",
                 "... delete | ... purge",
             ),
             ("az", "... delete-*"),
@@ -293,34 +355,65 @@ const GROUPS: &[Group] = &[
             ),
             (
                 "aws",
-                "* batch-delete-* | * admin-delete-* | kms schedule-key-deletion",
+                "* batch-delete-* | * admin-delete-* | kms schedule-key-deletion \
+                 | acm-pca revoke-certificate",
             ),
             (
                 "az",
                 "deployment * create --mode=Complete | deployment * create --mode=complete",
             ),
-            ("oci ibmcloud", "... *-delete"),
+            ("oci ibmcloud linode-cli", "... *-delete"),
+            ("oci", "... terminate"),
+            ("ibmcloud", "... rm | ... *-rm"),
+            ("aliyun", "* Delete* | * Release*"),
             ("vultr-cli", "... delete | ... destroy"),
             ("gsutil", "rm | rb"),
             ("gcloud", "storage rm"),
             ("bq", "rm"),
             ("azcopy", "remove | rm"),
             ("rclone", "delete | purge | deletefile"),
-            ("docker", "stack rm | service rm"),
+            (
+                "docker",
+                "stack rm | service rm | secret rm | swarm leave --force",
+            ),
             ("s3cmd mc s5cmd", "rm | rb | del"),
-            ("argocd", "... delete"),
+            ("b2", "rm | delete-* | ... delete | sync --delete"),
+            ("hdfs", "dfs -rm | dfs -rmr"),
+            ("hadoop", "fs -rm | fs -rmr | dfs -rm | dfs -rmr"),
+            (
+                "argocd",
+                "... delete | app sync --prune | app rollback --prune",
+            ),
             ("flux", "delete | uninstall"),
             ("helmfile", "destroy | delete"),
             ("eb", "terminate"),
             ("cf", "delete | delete-*"),
+            ("bosh", "... delete-*"),
+            ("juju", "destroy-* | remove-* | kill-controller"),
             ("dokku", "*:destroy"),
             (
                 "vault",
                 "delete | kv delete | kv destroy | kv metadata delete | secrets disable \
                  | auth disable",
             ),
+            ("consul", "kv delete"),
+            ("etcdctl", "... del"),
+            ("nomad", "... stop -purge | ... stop --purge"),
+            (
+                "rabbitmqctl",
+                "delete_* | purge_queue | reset | force_reset",
+            ),
+            ("kafka-topics kafka-topics.sh", "--delete"),
+            ("ceph", "... delete | ... rm | ... purge"),
+            ("rados", "rm | rmpool | purge"),
+            ("rbd", "rm | remove | ... purge"),
+            ("cephadm", "rm-cluster | zap-osds"),
+            ("kubeadm talosctl", "reset"),
             ("azd", "down"),
             ("kubectl oc", "delete | replace --force | apply --prune"),
+            ("skaffold ko", "delete"),
+            ("kompose", "down"),
+            ("devspace", "purge"),
             ("kamal", "remove"),
             ("helm", "uninstall | delete | del | un"),
             ("eksctl kops", "delete"),
@@ -328,7 +421,11 @@ const GROUPS: &[Group] = &[
                 "terraform tofu terragrunt",
                 "... destroy | ... apply -destroy",
             ),
-            ("pulumi", "destroy | stack rm | down"),
+            (
+                "terraform tofu",
+                "workspace delete -force | state push -force",
+            ),
+            ("pulumi", "destroy | stack rm | down | env rm"),
             ("cdk", "destroy"),
             ("sam amplify", "delete"),
             ("serverless sls sst", "remove"),
@@ -337,10 +434,18 @@ const GROUPS: &[Group] = &[
                 "app delete | svc delete | env delete | job delete",
             ),
             ("fly flyctl", "... destroy | ... delete"),
-            ("heroku", "*:destroy | *:reset | *:remove | *:delete"),
+            // Concourse calls its program like that, too.
+            ("fly", "... destroy-pipeline"),
+            (
+                "heroku",
+                "destroy | *:destroy | *:reset | *:remove | *:delete",
+            ),
             ("vercel", "remove | rm | ... rm"),
             ("netlify", "*:delete"),
-            ("firebase", "*:delete | *:destroy | *:remove"),
+            (
+                "firebase",
+                "*:delete | *:destroy | *:remove | hosting:disable",
+            ),
             ("wrangler", "... delete"),
             ("railway", "down | ... delete"),
             ("supabase", "... delete | db reset --linked"),
@@ -348,7 +453,11 @@ const GROUPS: &[Group] = &[
             ("databricks snow", "... delete | ... drop"),
             ("turso", "db destroy | group destroy"),
             ("pscale neonctl neon op bw", "... delete"),
-            ("remove-githubrepository remove-sqldatabase", ""),
+            (
+                "remove-githubrepository remove-sqldatabase remove-dba* remove-pnp* remove-spo* \
+                 remove-mailbox*",
+                "",
+            ),
             // The names in these modules say which cloud they're for.
             (
                 "remove-az* remove-mg* remove-ad* remove-s3* remove-ec2* remove-rds*",
@@ -378,7 +487,7 @@ const GROUPS: &[Group] = &[
                 "migrate:fresh | migrate:reset | migrate:refresh | db:wipe",
             ),
             ("manage.py django-admin", "flush | reset_db"),
-            ("sequelize sequelize-cli", "db:drop"),
+            ("sequelize sequelize-cli", "db:drop | db:migrate:undo:all"),
             ("typeorm", "schema:drop"),
             ("dotnet", "ef database drop"),
             ("mix", "ecto.drop | ecto.reset"),
@@ -409,20 +518,59 @@ const GROUPS: &[Group] = &[
             ),
             ("docker-compose podman-compose", "down -v | down --volumes"),
             (
-                "mkfs* mke2fs wipefs diskpart blkdiscard sgdisk lvremove vgremove pvremove",
+                "mkfs* newfs* mke2fs mkswap wipefs sfdisk sgdisk diskpart blkdiscard nwipe",
                 "",
             ),
+            (
+                "fdisk gdisk cgdisk cfdisk",
+                "!-l !-x !--list !--list-details",
+            ),
+            (
+                "parted",
+                "... mklabel | ... mktable | ... mkpart | ... rm | ... resizepart | ... rescue \
+                 | ... set | ... name | ... toggle | !-l !--list !print !align-check",
+            ),
+            ("lvremove lvreduce vgremove pvremove pvcreate", ""),
+            ("sg_format sg_sanitize", ""),
+            ("bcachefs", "format"),
+            ("badblocks", "-w"),
+            ("systemd-sysinstall", "--erase"),
+            ("woeusb", "-d | --device"),
+            ("ventoy", "-i | -I"),
+            ("asr", "restore --erase"),
+            ("ndctl", "destroy-namespace"),
+            ("efibootmgr", "-B | --delete-bootnum"),
+            ("systemd-tmpfiles", "--purge"),
+            (
+                "fastboot",
+                "erase | format | -w | flashing unlock | oem unlock",
+            ),
+            ("stratis", "... destroy"),
             ("zfs zpool", "destroy"),
             ("zfs", "rollback"),
-            ("zpool", "labelclear"),
-            ("mdadm", "--zero-superblock"),
-            ("hdparm", "--security-erase"),
-            ("mkswap", ""),
-            ("limactl lxc incus", "delete"),
-            ("vboxmanage", "unregistervm --delete"),
+            ("zpool", "labelclear | create -f"),
+            ("mdadm", "--zero-superblock | --create | -C"),
+            ("hdparm", "--security-erase | --security-erase-enhanced"),
+            (
+                "limactl lxc incus tart prlctl orb orbctl devpod ddev",
+                "delete",
+            ),
+            ("limactl", "remove | rm"),
+            ("lxc-destroy", ""),
+            ("lando", "destroy"),
+            ("distrobox toolbox", "rm"),
+            (
+                "vboxmanage",
+                "unregistervm --delete | unregistervm --delete-all | closemedium --delete \
+                 | snapshot * delete",
+            ),
+            ("qm pct", "destroy | delsnapshot | rollback"),
+            ("qm", "disk unlink | unlink"),
+            ("pvesm", "free"),
             ("atrm", ""),
             ("at", "-r | -d"),
             ("apt apt-get", "purge | remove --purge | autoremove --purge"),
+            ("dpkg", "-P | --purge"),
             ("brew", "uninstall --zap | remove --zap"),
             ("snap winget scoop", "uninstall --purge | remove --purge"),
             ("scoop", "uninstall -p"),
@@ -436,12 +584,13 @@ const GROUPS: &[Group] = &[
                 "--vacuum-time | --vacuum-size | --vacuum-files",
             ),
             ("defaults", "delete"),
-            ("trash-empty", ""),
+            ("trash-empty trash-rm", ""),
+            ("trash", "empty"),
             ("gio", "trash --empty"),
             ("vaultcmd", "/deletecreds:*"),
             ("btrfs", "subvolume delete"),
             ("cryptsetup", "luksFormat | luksErase | erase"),
-            ("nvme", "format | sanitize"),
+            ("nvme", "format | sanitize | delete-ns | write-zeroes"),
             (
                 "diskutil",
                 "erase* | zeroDisk | secureErase | partitionDisk | apfs delete* | apfs erase*",
@@ -453,13 +602,33 @@ const GROUPS: &[Group] = &[
             ),
             ("pass", "rm | remove | delete"),
             ("security", "delete-*"),
-            ("podman", "system reset"),
+            ("podman", "system reset | machine rm | machine reset"),
+            // There's no copy of what such a key has.
+            ("ykman", "... reset"),
+            ("fido2-token", "-R | -D"),
+            ("gpg-card", "factory-reset"),
+            ("secret-tool", "clear"),
             ("colima", "delete"),
             ("multipass", "delete --purge | purge"),
-            ("vagrant", "destroy"),
-            ("virsh", "undefine | vol-delete | snapshot-delete"),
+            ("vagrant", "destroy | snapshot delete"),
+            (
+                "virsh",
+                "undefine | vol-delete | pool-delete | snapshot-delete",
+            ),
             ("bcdedit", "/delete"),
-            ("cmdkey", "/delete:*"),
+            ("pnputil", "/delete-driver"),
+            ("certutil", "-delstore | /delstore | -delkey | /delkey"),
+            (
+                "manage-bde",
+                "-delete | /delete | -forcerecovery | /forcerecovery",
+            ),
+            ("systemreset", ""),
+            ("fsutil", "file setzerodata | usn deletejournal"),
+            ("dscl", "-delete"),
+            ("sysadminctl", "-deleteUser"),
+            ("nvram", "-c | -d"),
+            ("bleachbit bleachbit_console", "-c | --clean | -s | --shred"),
+            ("cmdkey", "/delete:* | /delete"),
             ("wevtutil", "cl | clear-log"),
             ("wmic", "... delete"),
             (
@@ -468,11 +637,20 @@ const GROUPS: &[Group] = &[
             ),
             ("remove-ciminstance remove-wmiobject remove-appxpackage", ""),
             (
+                "reset-appxpackage remove-appxprovisionedpackage clear-tpm remove-bitlockerkeyprotector \
+                 remove-bcdelement remove-bcdentry",
+                "",
+            ),
+            (
+                "restore-computer disable-computerrestore remove-eventlog remove-smbshare \
+                 remove-physicaldisk clear-storagebusdisk remove-pmemdisk initialize-pmemphysicaldevice",
+                "",
+            ),
+            (
                 "clear-itemproperty remove-localgroup remove-netfirewallrule reset-physicaldisk \
                  restore-vmsnapshot",
                 "",
             ),
-            ("fdisk sfdisk sgdisk parted", "!-l !-p !--list !print"),
             (
                 "format-volume clear-disk initialize-disk remove-partition clear-recyclebin",
                 "",
@@ -527,6 +705,7 @@ const GROUPS: &[Group] = &[
                 "",
             ),
             ("systemctl", "reboot | poweroff | halt"),
+            ("init telinit", "0 | 6"),
         ],
     },
     Group {
@@ -629,11 +808,22 @@ const GROUPS: &[Group] = &[
         is_remote: false,
         is_guess: false,
         rules: &[
-            ("send-mailmessage sendmail msmtp swaks", ""),
+            (
+                "send-mailmessage send-mgusermail send-mgusermessage sendmail msmtp swaks",
+                "",
+            ),
             ("git", "send-email"),
-            ("mail mailx mutt", "-s"),
+            ("mail mailx s-nail", "-s | --subject | ... *@*"),
+            ("mutt neomutt", "-s | -a | ... *@*"),
+            ("resend", "emails send"),
             ("aws", "ses send-* | sesv2 send-*"),
         ],
+    },
+    Group {
+        does: "sends a message to everybody who has subscribed to it",
+        is_remote: true,
+        is_guess: false,
+        rules: &[("aws", "sns publish")],
     },
 ];
 
@@ -717,8 +907,33 @@ const RSYNC_VALUES: &str = "-e -f -M -T -B --rsh --rsync-path --exclude --includ
 /// Programs whose arguments say which server they talk to. For all others, the address of one is about
 /// something else: `terraform apply -var origin=http://localhost`
 const TALKING: &str = "curl curlie wget http https xh invoke-restmethod invoke-webrequest aws az gsutil \
-     gcloud azcopy rclone rsync s3cmd mc s5cmd vault argocd npm pnpm yarn bun skopeo crane regctl \
-     dotnet nuget";
+     gcloud azcopy rclone rsync s3cmd mc s5cmd vault argocd npm pnpm yarn bun skopeo crane gcrane \
+     regctl dotnet nuget consul etcdctl kafka-topics kafka-topics.sh";
+
+/// Programs that talk to the cluster in the settings of `kubectl`.
+const CLUSTERED: [&str; 7] = [
+    "kubectl", "oc", "helm", "skaffold", "ko", "kompose", "devspace",
+];
+
+/// Programs for disks that also take a file with the image of one.
+const FOR_IMAGES: &str = "mkfs* mke2fs mkswap wipefs sfdisk sgdisk fdisk parted";
+
+/// With nothing but these options, they only show something.
+const SHOWING: &[(&str, &str)] = &[
+    (
+        "sgdisk",
+        "-p --print -v --verify -i --info -L --list-types -b --backup -O --print-mbr -P --pretend",
+    ),
+    (
+        "sfdisk",
+        "-l --list -d --dump -J --json -V --verify -F --list-free -s --show-size -g --show-geometry \
+         -T --list-types",
+    ),
+    (
+        "wipefs",
+        "-p --parsable -J --json -O --output -i --noheadings",
+    ),
+];
 
 /// Where programs publish something. If none of these says it, nobody knows.
 const DESTINATIONS: &[(&str, &[&str], ByName)] = &[
@@ -729,7 +944,7 @@ const DESTINATIONS: &[(&str, &[&str], ByName)] = &[
     ),
     ("oras", &[], ByName::After("push")),
     ("buildah", &["-t", "--tag"], ByName::Last),
-    ("skopeo crane regctl helm", &[], ByName::Last),
+    ("skopeo crane gcrane regctl helm", &[], ByName::Last),
     ("npm pnpm yarn bun", &["--registry"], ByName::Never),
     (
         "twine poetry uv flit hatch pdm maturin",
@@ -778,7 +993,10 @@ pub fn look_up(
     arguments: &[String],
     around: &Around,
 ) -> Option<(String, &'static str)> {
-    if asks_for_help(program, arguments) {
+    if asks_for_help(program, arguments)
+        || only_shows(program, arguments)
+        || !around.is_remote && is_about_an_image(program, arguments)
+    {
         return None;
     }
     let words = words(program, arguments);
@@ -787,7 +1005,9 @@ pub fn look_up(
     let is_here = || !around.is_remote && concerns_only_this_computer(program, arguments);
     let is_harmless = || match program {
         _ if around.is_remote => false,
-        "kubectl" | "oc" | "helm" => is_in_local_cluster(program, arguments, around.cluster),
+        _ if CLUSTERED.contains(&program) => {
+            is_in_local_cluster(program, arguments, around.cluster)
+        }
         "ansible-playbook" => is_for_this_computer(arguments),
         // An option is stronger than this variable.
         "aws" if value(arguments, &["--endpoint-url"]).is_none() => {
@@ -972,6 +1192,8 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
     let is_shorthand = match program {
         "rsync" => has('n', "efMBT"),
         "make" => has('n', "CfIjloW"),
+        "wipefs" | "sfdisk" => has('n', "otLNXY"),
+        "apt" | "apt-get" | "aptitude" => has('s', "oct"),
         "robocopy" => arguments.iter().any(|it| it.eq_ignore_ascii_case("/l")),
         _ => false,
     };
@@ -990,6 +1212,8 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
                     "--help",
                     "--simulate",
                     "--just-print",
+                    "--no-act",
+                    "--pretend",
                 ]
                 .contains(&&*argument),
             }
@@ -1006,6 +1230,36 @@ fn asks_for_help(program: &str, arguments: &[String]) -> bool {
         || last == "--help"
         || last == "help" && program == "aws"
         || last == "--version" && arguments.len() == 1
+}
+
+/// Whether a program for disks only shows what's on one.
+fn only_shows(program: &str, arguments: &[String]) -> bool {
+    let Some((_, showing)) = SHOWING.iter().find(|(name, _)| *name == program) else {
+        return false;
+    };
+    let options = arguments.iter().filter(|it| is_option(it));
+    let mut names = options.map(|it| it.split('=').next().unwrap_or_default());
+    let is_known = |name: &str| showing.split_whitespace().any(|it| it == name);
+    match program {
+        "wipefs" => names.all(is_known),
+        // Without any, `sfdisk` does what comes through the pipe.
+        _ => names.next().is_some_and(is_known) && names.all(is_known),
+    }
+}
+
+/// Whether it's not about a disk, but about a file with the image of one. Only that's a file like any
+/// other.
+pub fn is_about_an_image(program: &str, arguments: &[String]) -> bool {
+    let mut given = arguments.iter().filter(|it| !is_option(it)).peekable();
+    FOR_IMAGES.split(' ').any(|name| fits(program, name))
+        && given.peek().is_some()
+        && given.all(|it| {
+            let has_drive = it.len() <= 3 && it.chars().nth(1) == Some(':');
+            !it.starts_with("/dev/")
+                && !it.starts_with(r"\\")
+                && !it.contains(UNKNOWN)
+                && !has_drive
+        })
 }
 
 /// Whether somebody's own script or task is told not to do the real thing. That's a guess, too.
@@ -1128,7 +1382,7 @@ pub fn is_in_local_cluster(
     let server = server.or_else(|| value(arguments, &["-s"]).filter(|_| program != "helm"));
     let given = value(arguments, &["--context", "--kube-context", "--cluster"]);
     let has_settings = value(arguments, &["--kubeconfig"]).is_some();
-    ["kubectl", "oc", "helm"].contains(&program)
+    CLUSTERED.contains(&program)
         && match (server, given) {
             (Some(server), _) => host(&server).is_some_and(is_this_computer),
             (None, None) if has_settings => false,
@@ -1228,7 +1482,7 @@ fn named<'a>(before: &'a str, argument: &'a str) -> (&'a str, &'a str) {
 /// counts has a plain name, or one of these.
 fn is_about_something_else(name: &str) -> bool {
     const PLAIN: &str = "endpoint-url s3-endpoint blob-endpoint base-url api-url deploy-host \
-         deploy-target deploy-url";
+         deploy-target deploy-url bootstrap-server http-addr";
     let name = name.trim_start_matches('-').to_lowercase();
     let name = name.replace(['_', '.'], "-");
     name.contains('-') && !PLAIN.split_whitespace().any(|it| it == name)

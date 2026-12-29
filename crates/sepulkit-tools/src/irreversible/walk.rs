@@ -2212,7 +2212,7 @@ impl<'a> Walker<'a> {
                 }
                 return Ok(None);
             }
-            "fd" | "fdfind" => {
+            "fd" => {
                 let is_run = |it: &String| ["-x", "-X", "--exec", "--exec-batch"].contains(&&**it);
                 let Some(at) = arguments.iter().position(is_run) else {
                     return Ok(None);

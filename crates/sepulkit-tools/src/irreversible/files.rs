@@ -6,7 +6,7 @@ use super::{
     SOME, UNKNOWN,
     places::Harm,
     programs::{find_option, is_option},
-    rules::{drops_rows, without_values, words},
+    rules::{drops_rows, is_about_an_image, without_values, words},
     walk::MOST_VALUES,
 };
 
@@ -70,13 +70,23 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
     };
 
     let (harm, paths): (Harm, Vec<String>) = match name {
-        "rm" | "unlink" | "shred" | "srm" | "wipe" | "rimraf" | "del-cli" => {
+        "rm" | "unlink" | "shred" | "srm" | "wipe" | "scrub" | "rimraf" | "del-cli" => {
             (Deletes, plain(arguments, "-n -s --iterations --size"))
         }
         "find" if has("-delete") => (Deletes, found(arguments)),
         _ if let Some(places) = synced(name, arguments) => {
             let here = places.into_iter().filter(|to| !is_on_server(to));
             (Deletes, all_that_isnt_new(here.collect(), arguments))
+        }
+        "rsync" | "scp" if !["-b", "--backup", "--ignore-existing"].into_iter().any(has) => {
+            (Replaces, copied(name, arguments))
+        }
+        // Of those that are the same, one stays.
+        "fdupes" | "jdupes" if has("-d") || has("--delete") => {
+            (Deletes, somewhere_in(plain(arguments, "")))
+        }
+        "rdfind" if value(arguments, &["-deleteduplicates"]).is_some_and(|it| it == "true") => {
+            (Deletes, somewhere_in(plain(arguments, "")))
         }
         "robocopy" if flag("/mir").or(flag("/purge")).is_some() => {
             let to = robocopied(arguments).into_iter().skip(1);
@@ -92,7 +102,7 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             let files = arguments.iter().filter_map(|it| it.strip_prefix("of="));
             (Replaces, files.map(Into::into).collect())
         }
-        "sed" | "gsed" | "perl" => {
+        "sed" | "perl" => {
             let edited = edited_in_place(arguments).into_iter();
             let harms = edited.flat_map(|(file, copy)| match copy {
                 None => vec![(Replaces, file)],
@@ -109,6 +119,14 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             let given = words(name, arguments).into_iter().skip(2);
             (Deletes, given.map(Into::into).collect())
         }
+        // Something in the archive.
+        "zip" if has("-d") || has("--delete") => {
+            (Replaces, plain(arguments, "").into_iter().take(1).collect())
+        }
+        "7z" if arguments.first().is_some_and(|it| it == "d") => (
+            Replaces,
+            plain(arguments, "").into_iter().skip(1).take(1).collect(),
+        ),
         // It gets the name that the address ends with.
         "curl" if has("-O") || has("--remote-name") || has("--remote-name-all") => {
             let addresses = arguments.iter().filter(|it| it.contains("://"));
@@ -135,17 +153,33 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         "ln" if has("-f") || has("--force") => {
             (Links, replaced_by(plain(arguments, ""), None, false))
         }
-        "awk" | "gawk" if value(arguments, &["-i"]).is_some_and(|it| it == "inplace") => {
+        "awk" if value(arguments, &["-i"]).is_some_and(|it| it == "inplace") => {
             // The first one is the program, unless that's in a file.
             let files = plain(arguments, "-i -v -F -f");
             let is_program = usize::from(!has("-f"));
             (Replaces, files.into_iter().skip(is_program).collect())
         }
+        // The first one says what to change.
         "yq" if has("-i") || has("--inplace") => {
-            (Replaces, plain(arguments, "").pop().into_iter().collect())
+            (Replaces, plain(arguments, "").into_iter().skip(1).collect())
+        }
+        // The first two say what gets replaced with what.
+        "sd" if !has("-p") && !has("--preview") => {
+            let given = plain(arguments, "-n --max-replacements -f --flags");
+            (Replaces, given.into_iter().skip(2).collect())
         }
         "sponge" if !has("-a") => (Replaces, plain(arguments, "")),
         "ffmpeg" if has("-y") => (Replaces, arguments.last().cloned().into_iter().collect()),
+        "mogrify" | "magick" | "convert" => (Replaces, drawn(name, arguments)),
+        // Usually it keeps the old one.
+        "exiftool"
+            if arguments
+                .iter()
+                .any(|it| it.starts_with("-overwrite_original")) =>
+        {
+            (Replaces, plain(arguments, ""))
+        }
+        _ if is_about_an_image(name, arguments) => (Replaces, plain(arguments, "")),
         // Without an answer, it leaves the old one alone.
         "ssh-keygen" if !input.is_empty() => {
             (Replaces, value(arguments, &["-f"]).into_iter().collect())
@@ -157,7 +191,7 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             let file = file.filter(|_| drops_rows(&sql.join(" ")).is_some());
             (Replaces, file.into_iter().collect())
         }
-        "tar" | "bsdtar" => return tar(arguments),
+        "tar" => return tar(arguments),
         "sdelete" | "sdelete64" => {
             let paths = arguments.iter().filter(|it| !is_option(it));
             (Deletes, paths.cloned().collect())
@@ -359,6 +393,44 @@ pub fn synced(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     Some(places)
 }
 
+/// What copying single files from or to another computer may replace here. What's in folders doesn't
+/// count, because hardly anybody could say what that is.
+fn copied(name: &str, arguments: &[String]) -> Vec<String> {
+    let mut given = words(name, arguments);
+    let Some(to) = given.pop().filter(|to| !is_on_server(to)) else {
+        return Vec::new();
+    };
+    // `me@host:a.txt`
+    let names = given
+        .iter()
+        .filter_map(|from| from.rsplit(['/', '\\', ':']).next());
+    let names = names.filter(|name| !name.is_empty() && !name.contains(['*', '?', '[', UNKNOWN]));
+    let names = names.take(MOST_VALUES).map(|name| within(to, name));
+    names.chain([to.to_owned()]).collect()
+}
+
+/// The pictures that ImageMagick replaces: the last one, or all of them.
+fn drawn(name: &str, arguments: &[String]) -> Vec<String> {
+    let has = |option| find_option(arguments, option).is_some();
+    let does = arguments.first().map(String::as_str).unwrap_or_default();
+    if name == "mogrify" || name == "magick" && does == "mogrify" {
+        // Then the new ones are somewhere else.
+        let is_elsewhere = has("-path") || has("-format");
+        return match is_elsewhere {
+            true => Vec::new(),
+            false => plain(arguments, ""),
+        };
+    }
+    let last = arguments.last().filter(|_| does != "identify");
+    last.into_iter().cloned().collect()
+}
+
+/// Files in these folders, or in one below.
+fn somewhere_in(folders: Vec<String>) -> Vec<String> {
+    let folders = folders.iter().map(|folder| within(folder, SOME));
+    folders.collect()
+}
+
 /// The two folders of `robocopy`. An option such as `/R:3` has no other slash in front of its value.
 fn robocopied(arguments: &[String]) -> Vec<String> {
     let is_option = |argument: &str| {
@@ -416,7 +488,7 @@ pub struct Moved {
 
 /// Returns that if the program does so. `input` is what comes through the pipe.
 pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Vec<Moved> {
-    if ["sed", "gsed", "perl"].contains(&name) {
+    if ["sed", "perl"].contains(&name) {
         // What was in the file is only in the copy then.
         let edited = edited_in_place(arguments).into_iter();
         let moved = edited.filter_map(|(file, copy)| {

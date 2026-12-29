@@ -172,7 +172,7 @@ impl Walker<'_> {
                     .collect()
             }
             "find" => found(arguments),
-            "fd" | "fdfind" => {
+            "fd" => {
                 let folders = plain(arguments, "-e -E -t -d --extension --exclude --type");
                 let mut folders: Vec<String> = folders.into_iter().skip(1).collect();
                 if folders.is_empty() {
@@ -209,7 +209,7 @@ impl Walker<'_> {
                 places.iter().map(|place| within(place, SOME)).collect()
             }
             "where-object" | "select-object" | "grep" | "egrep" | "fgrep" | "rg" | "head"
-            | "tail" | "sed" | "gsed" | "awk" | "gawk" | "tr" | "cut" => passes_some_on(),
+            | "tail" | "sed" | "awk" | "tr" | "cut" => passes_some_on(),
             _ => unknown(),
         }
     }
