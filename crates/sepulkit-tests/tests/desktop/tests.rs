@@ -29,6 +29,8 @@ use sepulkit_link::{extension, place::Place};
 use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 use tokio::runtime::Runtime;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
 
 use crate::{
     boards,
@@ -113,6 +115,11 @@ pub const ALL: &[Test] = &[
     // Elsewhere, nobody can go to another window without a person.
     #[cfg(windows)]
     ("whoever_looks_away_is_told", || one_part("alerts")),
+    // Elsewhere, nobody can ask what the taskbar shows.
+    #[cfg(windows)]
+    ("a_minimized_window_has_the_right_name", || {
+        one_part("minimized");
+    }),
     ("what_comes_while_nobody_is_there_stays_new", || {
         one_part("nobody");
     }),
@@ -355,6 +362,8 @@ pub fn play(part: &str) {
         "suggestions" => play_with(suggestions),
         #[cfg(windows)]
         "alerts" => play_with(alerts),
+        #[cfg(windows)]
+        "minimized" => play_with(rename_while_minimized),
         "nobody" => play_with(nobody_is_there),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
@@ -1451,6 +1460,22 @@ async fn suggestions(app: &mut Driver) {
     // Another session can be named, too.
     app.write("See");
     app.press("enter");
+}
+
+/// Nobody draws the window then, but the taskbar shows what it's called.
+#[cfg(windows)]
+async fn rename_while_minimized(app: &mut Driver) {
+    one_session(app).await;
+    let window = windows::of(std::process::id()).unwrap() as isize;
+    windows::show(window, SW_MINIMIZE);
+    let hosts = app.hosts();
+    let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
+    let session = app.look(|pane, _| pane.key.session.clone());
+    link.rename(&session, "Another name").await.unwrap();
+    app.until_it("new name in the taskbar", |_, _| {
+        windows::title(window) == "Another name – Sepulkit"
+    })
+    .await;
 }
 
 #[cfg(windows)]
