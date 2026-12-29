@@ -480,9 +480,9 @@ fn files_that_a_program_finds_or_replaces() {
         r#"
         gci ~\other -r | Select-String foo -List | % { ri $_.Path } ## outside the project
         sls foo ~\other\*.x -List | % { Remove-Item $_.Path } ## outside the project
-        xcopy /y a.txt C:\Users\me\other\a.txt       ## outside the project
-        xcopy a.txt C:\Users\me\other\ /y            ## outside the project
-        cmd /c "move /y a.txt C:\Users\me\other\a.txt" ## outside the project
+        xcopy /y a.txt $HOME\other\a.txt             ## outside the project
+        xcopy a.txt $HOME\other\ /y                  ## outside the project
+        cmd /c "move /y a.txt %USERPROFILE%\other\a.txt" ## outside the project
         "#,
     );
     must_not_ask(
@@ -493,7 +493,7 @@ fn files_that_a_program_finds_or_replaces() {
         Language::PowerShell,
         r"
         gci src -r | sls foo -List | % { ri $_.Path }; gci ~\other -r | sls foo | select -First 5
-        xcopy /y a.txt out\a.txt; xcopy a.txt C:\Users\me\other\new.txt /y; xcopy src out /e /i /y
+        xcopy /y a.txt out\a.txt; xcopy a.txt $HOME\other\new.txt /y; xcopy src out /e /i /y
         ",
     );
 }
