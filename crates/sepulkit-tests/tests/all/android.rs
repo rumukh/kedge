@@ -79,20 +79,17 @@ impl Phone {
         self.shell(["am", "start", "-W", "-n", &activity]);
     }
 
-    fn allow_notifications(&self) {
-        let notifications = "android.permission.POST_NOTIFICATIONS";
-        self.shell(["pm", "grant", APP, notifications]);
-    }
-
     /// The user has already said yes to what Android asks when the app wants to work in the
     /// background.
     fn allow_everything(&self) {
-        self.allow_notifications();
+        let notifications = "android.permission.POST_NOTIFICATIONS";
+        self.shell(["pm", "grant", APP, notifications]);
         let app = format!("+{APP}");
         self.shell(["cmd", "deviceidle", "whitelist", &app]);
     }
 
-    fn forbid_everything(&self) {
+    /// The app doesn't get as much of the battery as it likes any more.
+    fn save_battery(&self) {
         let app = format!("-{APP}");
         self.shell(["cmd", "deviceidle", "whitelist", &app]);
     }
@@ -544,9 +541,9 @@ async fn a_phone_in_a_pocket_rings() {
 async fn a_phone_listens_again_after_an_update() {
     let (_server, line, there) = server().await;
     let phone = Phone::with_new_app();
-    phone.allow_notifications();
-    phone.forbid_everything();
+    phone.allow_everything();
     phone.pair(&there, &line, "At once").await;
+    phone.save_battery();
     phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
     let is_listening = |notices: &[String]| notices.iter().any(|it| it.starts_with("Connected to"));
     phone.wait_for_notices(is_listening);
