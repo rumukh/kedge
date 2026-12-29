@@ -189,7 +189,8 @@ jobs:
           pattern: only-for-tests-*
           path: next
           merge-multiple: true
-      # What people have so far. There's nothing before the first release.
+      # What people have so far. There's nothing before the first release. Those from before the new name
+      # don't have this list, and nobody changes from one of them to this.
       - name: Get the last release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -197,8 +198,11 @@ jobs:
         run: |
           last=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
             --json tagName --jq '.[].tagName' | grep -vx "v$NUMBER" | head -n 1 || true)
+          has_list() {
+            gh release view "$1" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx latest.json
+          }
           mkdir before
-          if [ -n "$last" ]; then
+          if [ -n "$last" ] && has_list "$last"; then
             gh release download "$last" --repo "$GITHUB_REPOSITORY" --dir before
           else
             echo "There's none." | tee before/none.txt
@@ -212,7 +216,18 @@ jobs:
         run: |
           cargo run --quiet --locked --package sepulkit-package -- list --folder release --number "$NUMBER" ${ABOUT:+--about "$ABOUT"}
           cargo run --quiet --locked --package sepulkit-package -- list --folder next --number "$NEXT" --about "Only for a test."
-          cat release/release.json release/SHA256SUMS
+          cat release/latest.json release/SHA256SUMS
+      # This was called Kedge before. Whoever still has that looks for this file, and gets to read what it
+      # says. It couldn't do anything with a program that has another name. `kedge update` only says that
+      # there's no version with this number for the computer, so the number has to explain itself.
+      - name: Tell those who still have Kedge
+        env:
+          NUMBER: ${{ needs.number.outputs.number }}
+        run: |
+          about="Kedge is called Sepulkit now, and this version can't change to it by itself."
+          about+=" You find it at https://github.com/$GITHUB_REPOSITORY."
+          jq --null-input --arg number "$NUMBER+is-called-Sepulkit-now" --arg about "$about" \
+            '{number: $number, about: $about, archives: {}}' | tee release/release.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release

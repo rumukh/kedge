@@ -254,7 +254,7 @@ try {
     Use-Copilot
 
     if (Test-Path "$Folder\before") {
-        $last = (Get-Content "$Folder\before\release.json" | ConvertFrom-Json).number
+        $last = (Get-Content "$Folder\before\latest.json" | ConvertFrom-Json).number
         Say "== Sepulkit $last, which people have"
         Assert ((Invoke-Setup (Setup 'before')) -eq 0) 'it installs'
         Wait-Settled $last
@@ -318,7 +318,7 @@ try {
     $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "`"$Folder\next`"" -PassThru -WindowStyle Hidden
     try {
         $env:SEPULKIT_RELEASES = 'http://127.0.0.1:8123'
-        Wait-Until 'the releases are there' { try { (Invoke-WebRequest "$env:SEPULKIT_RELEASES/release.json" -UseBasicParsing).StatusCode -eq 200 } catch { $false } }
+        Wait-Until 'the releases are there' { try { (Invoke-WebRequest "$env:SEPULKIT_RELEASES/latest.json" -UseBasicParsing).StatusCode -eq 200 } catch { $false } }
         Assert ((Invoke-Sepulkit @('update', '--check')) -match "Sepulkit $Next is there") 'it finds the next one'
         Invoke-Sepulkit @('update') | Write-Host
     } finally {

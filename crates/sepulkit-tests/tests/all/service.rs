@@ -163,7 +163,8 @@ async fn a_service_is_where_the_shell_says() {
     let rig = Rig::supervised();
     let home = rig.project().join("home");
     fs::create_dir(&home).unwrap();
-    let elsewhere = home.join("elsewhere");
+    // The path of a socket has at most 107 bytes, and the CI is close to that.
+    let elsewhere = home.join("data");
     let pipe = home.join("another.sock");
     let usual = Place::new(&home.join(".local/share/sepulkit")).unwrap();
     let with_pipe = |place: &Place| Place {

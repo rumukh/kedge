@@ -81,14 +81,14 @@ fn read_some(path: &Path, offset: u64, buffer: &mut [u8]) -> io::Result<(usize, 
     // Someone could be waiting for this file any moment.
     let _hurry = Hurry::new();
     #[cfg(windows)]
-    let guard = windows::Guard::new(path);
+    let (guard, mut file) = windows::open(path)?;
     #[cfg(windows)]
     let is_wanted = || guard.as_ref().is_some_and(windows::Guard::is_wanted);
     #[cfg(not(windows))]
+    let mut file = File::open(path)?;
+    #[cfg(not(windows))]
     let is_wanted = || false;
 
-    // On Windows, Rust allows every kind of sharing unless it's told otherwise.
-    let mut file = File::open(path)?;
     let length = file.metadata()?.len();
     let mut read = 0;
     if offset < length {

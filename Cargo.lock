@@ -6754,7 +6754,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahp-types",
  "anstream",
@@ -6780,7 +6780,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-contain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "rustix",
@@ -6789,7 +6789,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6803,7 +6803,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahp",
  "ahp-types",
@@ -6836,7 +6836,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-easel"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-channel",
@@ -6848,7 +6848,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-editor"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -6874,7 +6874,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "rquickjs",
@@ -6886,7 +6886,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-extension-messages"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "sepulkit-text",
  "serde",
@@ -6895,7 +6895,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-extensions"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -6922,11 +6922,11 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-highlight"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "sepulkit-host"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahp",
  "ahp-types",
@@ -6966,7 +6966,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-import"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "image",
@@ -6987,14 +6987,14 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-instructions"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "sepulkit-launcher"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "embed-resource",
  "sepulkit-link",
@@ -7004,7 +7004,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-link"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahp",
  "ahp-types",
@@ -7028,7 +7028,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-models"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -7049,7 +7049,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-package"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "flate2",
@@ -7065,7 +7065,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-panels"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahp-types",
  "futures-util",
@@ -7082,7 +7082,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "rusqlite",
@@ -7098,7 +7098,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-supervisor"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jiff 0.2.46",
  "rustix",
@@ -7118,7 +7118,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-tests"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahp-types",
  "async-trait",
@@ -7160,11 +7160,11 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-text"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "sepulkit-tools"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7186,7 +7186,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-transcript"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahp",
  "ahp-types",
