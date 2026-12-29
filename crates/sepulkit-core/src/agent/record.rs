@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
+    Trust,
     input::{ModelChoice, Prompt},
     state::Carried,
 };
@@ -391,6 +392,9 @@ pub enum NoteReason {
 pub struct Stretch {
     pub why: StretchReason,
     pub system: Arc<str>,
+    /// See [`Setup::trust`](super::Setup::trust). Earlier versions didn't save it.
+    #[serde(default, skip_serializing_if = "Trust::is_empty")]
+    pub trust: Trust,
     pub tools: Arc<[ToolSpec]>,
     pub history: Vec<Arc<Message>>,
     /// How many old tool outputs were cleared.
@@ -417,6 +421,7 @@ impl Stretch {
         Self {
             why: self.why,
             system: Arc::from(""),
+            trust: Trust::new(),
             tools: Arc::from([]),
             history: Vec::new(),
             cleared: self.cleared,
@@ -440,6 +445,9 @@ pub enum StretchReason {
     First,
     /// Sepulkit has other tools now.
     NewTools,
+    /// The user has changed their mind about which folders they trust, so other instructions count.
+    /// Earlier versions read this as [`Full`](Self::Full).
+    NewTrust,
     /// Otherwise it wouldn't have gone on, so everything went out that could be the reason. If the
     /// server had rejected the request, that's images and replies in their original form. If the
     /// model kept refusing, it's what the model had refused first.

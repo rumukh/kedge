@@ -44,6 +44,7 @@ pub trait Disk {
 pub trait SavedSession {
     fn handle(&mut self, by: Option<GrantId>, now: Timestamp, input: Input) -> Output;
     fn agent(&self) -> &Agent;
+    fn set_setup(&mut self, setup: Setup);
     fn consults(&mut self, consults: bool);
     fn keeps_cache(&mut self, keeps: bool);
 }
@@ -66,6 +67,8 @@ pub enum Sabotage {
     ActsFirst,
     /// What a lost device has sent goes on.
     TrustsForever,
+    /// The agent doesn't hear that the user has changed their mind about the folder.
+    KeepsOldRules,
 }
 
 /// A log in memory. It goes through JSON like on a real disk.
@@ -218,6 +221,12 @@ impl SavedSession for MemorySession {
         &self.agent
     }
 
+    fn set_setup(&mut self, setup: Setup) {
+        if self.disk.sabotage != Sabotage::KeepsOldRules {
+            self.agent.set_setup(setup);
+        }
+    }
+
     fn consults(&mut self, consults: bool) {
         self.agent.consults(consults);
     }
@@ -319,6 +328,10 @@ impl SavedSession for FileSession {
 
     fn agent(&self) -> &Agent {
         self.session.as_ref().unwrap().agent()
+    }
+
+    fn set_setup(&mut self, setup: Setup) {
+        self.session.as_mut().unwrap().set_setup(setup);
     }
 
     fn consults(&mut self, consults: bool) {

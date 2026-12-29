@@ -171,12 +171,19 @@ pub enum Command {
         #[arg(help = SESSION_HELP)]
         session: String,
     },
-    /// Print everything a call has returned.
+    /// Print everything that a call has returned to the agent.
+    ///
+    /// That's what the agent saw then, and not what's in the file today, for example. Agents can use
+    /// this for what isn't in their conversation any more. `sepulkit output ID` is enough for a call
+    /// of their own session, and `sepulkit output` lists all of them.
     Output {
-        #[arg(help = SESSION_HELP)]
-        session: String,
-        /// The ID of the call, or its end. See `sepulkit show --json`. Without it, the last call.
+        #[arg(help = session_help!("Not needed for an agent's own session. "))]
+        session: Option<String>,
+        /// The ID of the call, or its end. `--list` shows it. Without it, the last call.
         call: Option<String>,
+        /// List the calls that have ended, the latest first, with the end of each ID.
+        #[arg(short, long, conflicts_with = "call")]
+        list: bool,
     },
     /// Save an image of a session as a file, and print where it is.
     Image {

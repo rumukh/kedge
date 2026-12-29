@@ -443,7 +443,13 @@ impl Inner {
                 ));
             }
         }
-        if manifest.tests == 0 {
+        // There's nothing in a theme that a test could run.
+        let runs = manifest.tools.len()
+            + manifest.commands.len()
+            + manifest.panels.len()
+            + manifest.hooks.len()
+            + manifest.renderers.len();
+        if manifest.tests == 0 && runs > 0 {
             warnings.push("It has no tests, so nobody knows yet whether it works.".into());
         }
         warnings

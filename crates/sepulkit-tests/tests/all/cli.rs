@@ -9,11 +9,12 @@ use std::{
     thread,
 };
 
-use sepulkit_tests::script::{self, Failure, Step, call, prompt, say};
+use sepulkit_link::{AGENT_MARK, SESSION_MARK};
+use sepulkit_tests::script::{self, Failure, Step, call, calls, prompt, say};
 use serde_json::{Value, json};
 
 use crate::{
-    copilot::Copilot,
+    copilot::{Copilot, drawn},
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
     rig::{PATIENCE, Rig, end_of, output_within, wait_until},
 };
@@ -460,12 +461,12 @@ fn agents_cant_widen_what_they_may_do() {
         &["sign-out"],
     ] {
         let mut command = rig.sepulkit(arguments);
-        let done = end(start(command.env(sepulkit_link::AGENT_MARK, "1")));
+        let done = end(start(command.env(AGENT_MARK, "1")));
         assert_eq!(done.code, 1, "{arguments:?}: {done:?}");
         assert!(done.err.contains("An agent can't do this"), "{done:?}");
     }
     let mut command = rig.sepulkit(&["prompt", &session, "--no-wait", "Later"]);
-    let done = end(start(command.env(sepulkit_link::AGENT_MARK, "1")));
+    let done = end(start(command.env(AGENT_MARK, "1")));
     assert_eq!(done.code, 0, "everything else is fine: {done:?}");
     assert!(!rig.project().join("a.txt").exists());
 }
@@ -899,6 +900,119 @@ fn long_outputs_are_complete() {
         first,
         format!("Print something\n\n{}\n", "0123456789".repeat(30_000))
     );
+}
+
+/// Where an old output was cleared from its conversation, an agent only sees how the ID of the call
+/// ends. By then, the file can be another one.
+#[test]
+fn an_agent_sees_again_what_a_call_has_returned() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let (text, cat) = (rig.project().join("a.txt"), rig.project().join("cat.png"));
+    let old = "as it was\n".repeat(200);
+    fs::write(&text, &old).unwrap();
+    fs::write(&cat, drawn(40, 30)).unwrap();
+    let read = |path: &str| call("read", json!({ "path": path }));
+    let steps = [read("a.txt"), read("cat.png"), say("Done.")];
+    fine(&rig, &["prompt", &session, &prompt("Read", &steps)]);
+    fs::write(&text, "as it is\n").unwrap();
+    fs::write(&cat, drawn(10, 10)).unwrap();
+    // With these, there are 17 calls. So at least two of their IDs end with the same digit.
+    let prints = (0..15).map(|_| ("print", json!({ "bytes": 10 })));
+    let full = Step {
+        tokens: 190_000,
+        ..say("Done.")
+    };
+    let steps = [calls(prints), full];
+    fine(&rig, &["prompt", &session, &prompt("Print", &steps)]);
+    // From here on, there's only a summary of all this in the conversation.
+    fine(&rig, &["prompt", &session, "Go on"]);
+    let shown = fine(&rig, &["show", &session, "-n", "1"]);
+    assert!(shown.contains("was shortened to make room"), "{shown}");
+
+    let agent = |arguments: &[&str]| {
+        let mut command = rig.sepulkit(arguments);
+        let command = command.env(AGENT_MARK, "1").env(SESSION_MARK, &session);
+        end(start(command))
+    };
+    let list = agent(&["output"]);
+    assert_eq!((list.code, &*list.err), (0, ""));
+    let lines = list.out.lines().map(|line| {
+        let [id, moment, title] = line.split("  ").collect::<Vec<_>>()[..] else {
+            panic!("{line}");
+        };
+        assert_eq!((id.len(), moment.len()), (8, "2026-12-30 12:00".len()));
+        (&id[2..], title)
+    });
+    let lines: Vec<_> = lines.collect();
+    let (prints, reads) = lines.split_at(15);
+    assert!(prints.iter().all(|(_, title)| *title == "Print something"));
+    let [(cat, "Read cat.png"), (id, "Read a.txt")] = reads[..] else {
+        panic!("{reads:?}");
+    };
+
+    let seen = format!("Read a.txt\n\n{old}");
+    let again = agent(&["output", id]);
+    assert_eq!((&*again.out, &*again.err), (&*seen, ""));
+    // What isn't text can be saved.
+    let image = agent(&["output", cat]);
+    let name = image.out.strip_prefix("Read cat.png\n\n[image ").unwrap();
+    let name = name.strip_suffix("]\n").unwrap();
+    let save = format!("`sepulkit image {session} {name}` saves the image as a file.\n");
+    assert_eq!(image.err, save);
+    let saved = agent(&["image", &session, name]).out;
+    let saved = fs::read(rig.project().join(saved.trim_end()));
+    assert_eq!(saved.unwrap(), drawn(40, 30));
+
+    // Everybody else has to say which session they mean.
+    assert_eq!(fine(&rig, &["output", &session, id]), seen);
+    assert_eq!(fine(&rig, &["output", &session, "--list"]), list.out);
+    let all = json(&rig, &["output", &session, "--list"]);
+    assert!(all[16]["id"].as_str().unwrap().ends_with(id), "{all}");
+    let which = sepulkit(&rig, &["output"]);
+    assert_eq!(which.code, 1);
+    assert!(which.err.contains("Which session?"), "{which:?}");
+
+    // Nobody guesses if it could be another one.
+    let mut digits = lines.iter().map(|(id, _)| &id[5..]);
+    let is_there_twice = |digit: &&str| lines.iter().filter(|it| it.0.ends_with(digit)).count() > 1;
+    let digit = digits.find(is_there_twice).unwrap();
+    let several = agent(&["output", &session, digit]);
+    assert_eq!((several.code, &*several.out), (1, ""));
+    let mut fitting = several.err.lines();
+    let about = fitting.next().unwrap();
+    assert!(
+        about.contains(&format!("\"{digit}\" fits several calls")),
+        "{about}"
+    );
+    let mut seen = 0;
+    for line in fitting {
+        let id = line.split("  ").next().unwrap();
+        assert!(id.ends_with(digit) && list.out.contains(line), "{line}");
+        seen += 1;
+    }
+    assert!((2..=10).contains(&seen), "{several:?}");
+
+    let none = agent(&["output", "abcdef0123"]);
+    assert_eq!((none.code, &*none.out), (1, ""));
+    for hint in [
+        "This session has no call \"abcdef0123\". `sepulkit output` shows all that have ended.\n",
+        "There's no session \"abcdef0123\".",
+    ] {
+        assert!(none.err.contains(hint), "{none:?}");
+    }
+    let none = sepulkit(&rig, &["output", &session, "abcdef0123"]);
+    let hint = format!("`sepulkit output {session} --list` shows all");
+    assert!(none.code == 1 && none.err.contains(&hint), "{none:?}");
+
+    // An agent can still name another session.
+    let other = new_session(&rig);
+    let steps = [call("print", json!({ "bytes": 5 })), say("Done.")];
+    fine(&rig, &["prompt", &other, &prompt("Print", &steps)]);
+    let last = agent(&["output", &other[28..]]);
+    assert_eq!(last.out, "Print something\n\n01234\n");
+    let note = format!("This is the last one of the session {other}.");
+    assert!(last.err.contains(&note), "{last:?}");
 }
 
 #[test]

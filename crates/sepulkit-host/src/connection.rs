@@ -45,7 +45,7 @@ use sepulkit_link::{
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, Dispatched, FindFiles, FoundFiles, ImportSessions, Introduction,
+        self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, ImportSessions, Introduction,
         MoveSession, ReadImage, Resume, StartSignIn, StopHost, TrustFolder, UseModel, Welcome,
     },
     files::STYLE,
@@ -90,7 +90,7 @@ use crate::{
 };
 
 /// What a device can ask that may only watch.
-const FOR_VIEWERS: [&str; 10] = [
+const FOR_VIEWERS: [&str; 11] = [
     "fetchAutomationRuns",
     "fetchTurns",
     "initialize",
@@ -100,6 +100,7 @@ const FOR_VIEWERS: [&str; 10] = [
     "reconnect",
     "resourceRead",
     "subscribe",
+    extension::FIND_CALLS,
     extension::READ_IMAGE,
 ];
 
@@ -773,6 +774,13 @@ impl Client {
                 let session = names::talk(&params.channel).map(|talk| talk.session);
                 answer_when_here(&self.host, session, reply, move || {
                     catalogue::load_turns(&host, connection, &params)
+                });
+            }
+            extension::FIND_CALLS => {
+                let params: FindCalls = rpc::params(params)?;
+                let session = names::talk(&params.channel).map(|talk| talk.session);
+                answer_when_here(&self.host, session, reply, move || {
+                    catalogue::find_calls(&host, &params)
                 });
             }
             "resourceRead" => {

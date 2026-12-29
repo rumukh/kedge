@@ -253,6 +253,46 @@ fn a_project_reaches_from_the_repository_to_the_folder() {
     }
 }
 
+/// If the user changes their mind about one of these, there may be other instructions.
+#[test]
+fn it_says_which_folders_it_has_asked_about() {
+    let computer = Computer::new();
+    computer.folder("work/big/.git");
+    computer.write("work/big/AGENTS.md", "root");
+    computer.folder("work/big/part");
+    computer.skill("shared", "bake", "Bakes a cake.");
+    let link = computer.path("work/big/.agents/skills");
+    link_folder(&computer.path("shared"), &link);
+    let asked = |trusted: &[&str]| {
+        let prompt = computer.prompt_if("work/big/part", trusted);
+        let trust = prompt.trust.iter();
+        let trust = trust.map(|(folder, is_trusted)| (computer.plain(folder), *is_trusted));
+        trust.collect::<Vec<_>>()
+    };
+    let expected = |folders: &[(&str, bool)]| {
+        let folders = folders.iter();
+        let folders = folders.map(|(folder, is_trusted)| ((*folder).to_owned(), *is_trusted));
+        folders.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        asked(&[]),
+        expected(&[("/work/big", false), ("/work/big/part", false)])
+    );
+    assert_eq!(
+        asked(&["work/big/part"]),
+        expected(&[("/work/big", false), ("/work/big/part", true)])
+    );
+    // It leads out of the project, so that folder counts, too.
+    assert_eq!(
+        asked(&["work"]),
+        expected(&[
+            ("/shared", false),
+            ("/work/big", true),
+            ("/work/big/part", true)
+        ])
+    );
+}
+
 #[test]
 fn nothing_comes_from_a_folder_that_isnt_trusted() {
     let computer = Computer::new();
@@ -264,7 +304,7 @@ fn nothing_comes_from_a_folder_that_isnt_trusted() {
     // It has the last word, whatever the user's own instructions say in general.
     let (before, trust) = empty.text.split_once("\n# Trust\n").unwrap();
     assert!(before.contains("The user's own."));
-    assert!(trust.contains("The user hasn't said yet"));
+    assert!(trust.contains("The user hasn't said that they trust this folder"));
     assert_eq!(empty.left_out, []);
     // Nor does the agent hear that it should look for them.
     let hint = "look for an `AGENTS.md`";
@@ -313,7 +353,7 @@ fn nothing_comes_from_a_folder_that_isnt_trusted() {
     let not_trusted = part.left_out.iter();
     let not_trusted = not_trusted.filter(|it| it.reason == Reason::NotTrusted);
     assert_eq!(not_trusted.count(), 5);
-    assert!(!part.text.contains("The user hasn't said yet"));
+    assert!(!part.text.contains("\n# Trust\n"));
 }
 
 /// Sessions without a project are in the user's home folder.

@@ -218,6 +218,7 @@ fn the_model_gets_notes_instead_of_calls() {
     for tools in [vec![], vec![tool]] {
         let setup = Setup {
             system: "You are Sepulkit.".into(),
+            trust: Default::default(),
             tools: Arc::from(tools),
             limits: Limits::default(),
         };
@@ -663,6 +664,7 @@ fn a_smaller_model_can_go_on_with_it() {
 
     let setup = Setup {
         system: "You are Sepulkit.".into(),
+        trust: Default::default(),
         tools: Arc::from([]),
         limits,
     };
@@ -689,6 +691,7 @@ fn it_stays_as_it_is_after_a_long_break() {
     let sent = readable(&stretch.history);
     let setup = Setup {
         system: "You are Sepulkit.".into(),
+        trust: Default::default(),
         tools: Arc::from([]),
         limits,
     };

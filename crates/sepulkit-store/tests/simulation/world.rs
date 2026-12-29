@@ -103,6 +103,8 @@ enum Happening {
     ClockIsSet,
     /// Nobody may do anything any more from [`DEVICE`].
     DeviceIsLost,
+    /// The user trusts the folder, or doesn't any more.
+    TrustChanges,
     /// Nobody does anything for a long time.
     Break,
     /// No more trouble from here on.
@@ -264,6 +266,10 @@ impl<D: Disk> World<D> {
             let time = self.rng.below(end);
             self.schedule(time, Happening::Break);
         }
+        for _ in 0..self.rng.below(4) {
+            let time = self.rng.below(end);
+            self.schedule(time, Happening::TrustChanges);
+        }
         self.schedule(end + 30_000, Happening::CalmsDown);
     }
 
@@ -312,7 +318,8 @@ impl<D: Disk> World<D> {
     }
 
     fn setup(&self) -> Setup {
-        fakes::setup(self.version, self.tools, self.limits.clone())
+        let is_trusted = self.checks.is_trusted;
+        fakes::setup(self.version, self.tools, is_trusted, self.limits.clone())
     }
 
     pub fn run(&mut self) {
@@ -378,6 +385,15 @@ impl<D: Disk> World<D> {
                 self.note(|| "a device is lost".into());
                 self.checks.lost = Some(DEVICE);
                 self.take_back();
+            }
+            Happening::TrustChanges => {
+                self.checks.is_trusted ^= true;
+                let is_trusted = self.checks.is_trusted;
+                self.note(|| format!("the user trusts the folder: {is_trusted}"));
+                let setup = self.setup();
+                if let Some(host) = &mut self.host {
+                    host.session.set_setup(setup);
+                }
             }
             Happening::Break => {
                 let minutes = self.rng.pick(&[50, 61, 300]);

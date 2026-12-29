@@ -464,6 +464,40 @@ fn an_agent_can_search_with_ripgrep() {
     assert!(!notes.contains("failed"), "{notes}");
 }
 
+/// What was cleared from a long conversation isn't lost. The agent itself finds it, without knowing
+/// which session it's in, and gets what it saw then.
+#[test]
+fn an_agent_finds_what_it_saw_before() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    let file = real.rig.project().join("a.txt");
+    fs::write(&file, "as it was\n").unwrap();
+    let sepulkit = env!("CARGO_BIN_EXE_sepulkit-test-cli");
+    // The conversation would say the ID. A script can't know it.
+    let find = match cfg!(windows) {
+        true => format!(
+            "$line = & '{sepulkit}' output | Select-String 'Read a.txt'
+             & '{sepulkit}' output $line.Line.Substring(2, 6)"
+        ),
+        false => format!(
+            "line=$('{sepulkit}' output | grep 'Read a.txt')
+             '{sepulkit}' output ${{line:2:6}}"
+        ),
+    };
+    let steps = [
+        call("read", json!({ "path": "a.txt" })),
+        call("write", json!({ "path": "a.txt", "content": "as it is\n" })),
+        call("shell", json!({ "command": find })),
+        say("It said something else."),
+    ];
+    real.fine(&["new", "--id", "again", &prompt("Look again", &steps)]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "as it is\n");
+    let results = real.results();
+    let again = format!("Read a.txt\n\n{}\nExit code: 0", results[0].trim_end());
+    assert!(results[0].contains("as it was"), "{results:?}");
+    assert_eq!(results[2], again);
+}
+
 /// This is what Sepulkit is for: an agent changes Sepulkit's code, brings that in with a command, and goes
 /// on in what it has made. In a trusted folder, nobody has to agree to it.
 #[test]

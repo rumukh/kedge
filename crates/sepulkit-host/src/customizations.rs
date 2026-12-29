@@ -181,6 +181,7 @@ mod tests {
         let problem = |text: &str| Reason::Problem(text.into());
         let prompt = SystemPrompt {
             text: "".into(),
+            trust: Default::default(),
             instructions: vec![path("user/AGENTS.md"), path("user/copilot-instructions.md")],
             skills: vec![Skill {
                 name: "bake".into(),

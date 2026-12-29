@@ -120,7 +120,7 @@ mod state;
 mod turn;
 mod words;
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub use self::{
     adopt::Adoption,
@@ -137,12 +137,19 @@ pub use self::{
 };
 use crate::tool::ToolSpec;
 
+/// The folders that a system prompt depends on, and whether the user trusts them.
+pub type Trust = BTreeMap<String, bool>;
+
 /// What an agent works with. It can differ from one start of the host to the next.
 #[derive(Clone, Debug)]
 pub struct Setup {
     /// The system prompt. A change only counts from the next stretch on, so that the prompt cache
     /// stays valid.
     pub system: Arc<str>,
+    /// What the user trusts, as far as that decides what's in the system prompt. If they change
+    /// their mind about one of these folders, a fresh stretch starts, because then other
+    /// instructions count.
+    pub trust: Trust,
     /// The tools. If they change, a fresh stretch starts, because the model has to know.
     pub tools: Arc<[ToolSpec]>,
     pub limits: Limits,
