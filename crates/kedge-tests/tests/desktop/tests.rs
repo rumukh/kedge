@@ -15,7 +15,7 @@ use std::{
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::size;
-use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
+use gpui_kit::{App, MouseButton, Pixels, Point, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     change::Versioned,
     folder::Folder,
@@ -76,6 +76,15 @@ pub const ALL: &[Test] = &[
         rig.wait_for_file("alone");
         rig.start_host();
         part.finish();
+    }),
+    ("the_first_page_takes_the_keys_from_nobody", || {
+        for place in ["page", "commands", "search"] {
+            let rig = Rig::new();
+            let part = Process::start(&rig, &format!("first/{place}"));
+            rig.wait_for_file("elsewhere");
+            rig.start_host();
+            part.finish();
+        }
     }),
     ("prompts_go_out_in_order_or_not_at_all", || {
         let rig = Rig::with_host();
@@ -320,6 +329,9 @@ pub fn play(part: &str) {
         "locked/after" => play_with(while_it_is_locked),
         "late/before" => play_with(one_session),
         "late/after" => play_with(without_a_host),
+        "first/page" => play_with(on_a_page_before_the_host),
+        "first/commands" => play_with(in_the_commands_before_the_host),
+        "first/search" => play_with(in_the_search_before_the_host),
         "away" => play_with(send_without_a_host),
         "change" => play_with(change_without_a_host),
         "sessions" => play_with(sessions),
@@ -1167,6 +1179,51 @@ async fn without_a_host(app: &mut Driver) {
     assert!(!app.is_there("trust"));
     app.press("enter");
     app.until_turns(1).await;
+}
+
+/// Whoever has no session yet gets the page for the first one when the host is there. This user is
+/// already somewhere else.
+async fn until_the_first_page(app: &mut Driver) {
+    tell_the_rig("elsewhere");
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+}
+
+async fn on_a_page_before_the_host(app: &mut Driver) {
+    app.press("ctrl-shift-d");
+    app.until_dialog(true).await;
+    until_the_first_page(app).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    choose_folder(app).await;
+}
+
+async fn in_the_commands_before_the_host(app: &mut Driver) {
+    app.press("f1");
+    until_the_first_page(app).await;
+    app.write("settings");
+    app.press("enter");
+    app.until_dialog(true).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    choose_folder(app).await;
+}
+
+async fn in_the_search_before_the_host(app: &mut Driver) {
+    app.press("ctrl-k");
+    until_the_first_page(app).await;
+    app.write("x");
+    app.until_it("search", |frame, cx| {
+        frame.list().read(cx).wish.search == "x"
+    })
+    .await;
+    app.press("escape");
+    choose_folder(app).await;
+    app.click("trust");
+    app.until_editor().await;
+    // A click on nothing doesn't lead the keys away either.
+    app.click_at(point(px(30.0), px(500.0)), MouseButton::Left, 1);
+    app.until_editor().await;
 }
 
 async fn send_without_a_host(app: &mut Driver) {

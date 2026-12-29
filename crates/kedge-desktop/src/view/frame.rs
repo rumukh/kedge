@@ -311,11 +311,17 @@ impl Frame {
         }
     }
 
-    /// Whoever has no session yet needs one first.
+    /// Whoever has no session yet needs one first. Its page comes by itself, so it doesn't take the
+    /// keys away from somebody who's already somewhere else, such as in a dialog.
     fn start_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sessions = &self.hosts.read(cx).here().sessions;
-        if self.is_empty && sessions.is_complete && sessions.iter().next().is_none() {
-            self.start(&HostId::here(), None, window, cx);
+        if !self.is_empty || !sessions.is_complete || sessions.iter().next().is_some() {
+            return;
+        }
+        let is_elsewhere = window.focused(cx).is_some_and(|it| it != self.focus);
+        self.start_quietly(&HostId::here(), None, window, cx);
+        if !is_elsewhere {
+            self.focus_pane(window, cx);
         }
     }
 
@@ -466,11 +472,24 @@ impl Frame {
             }
         };
         self.show(pane, window, cx);
+        self.focus_pane(window, cx);
     }
 
     /// Shows the page for a new session. An older one that nobody has written anything in goes
     /// away.
     pub fn start(
+        &mut self,
+        host: &HostId,
+        folder: Option<Folder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_quietly(host, folder, window, cx);
+        self.focus_pane(window, cx);
+    }
+
+    /// The same, but the keys go on to where they went before.
+    fn start_quietly(
         &mut self,
         host: &HostId,
         folder: Option<Folder>,
@@ -618,7 +637,6 @@ impl Frame {
         self.with_pane(cx, Pane::try_again);
         self.tell_unsent(cx);
         self.tell_session(window, cx);
-        self.focus_pane(window, cx);
         self.close_old(cx);
         self.mark_seen(window, cx);
         self.save_soon(cx);

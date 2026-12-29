@@ -92,6 +92,12 @@ pub const ALL: &[Test] = &[
             let part = Part::start(&pair.laptop, "devices/begun");
             pair.laptop.wait_for_file("shown");
             pair.line.set(Weather::Fine);
+            pair.laptop.wait_for_file("arrived");
+            let home = pair.server.project().with_file_name("home");
+            fs::create_dir(home.join("work/website/src")).unwrap();
+            pair.line.set(Weather::Gone);
+            pair.laptop.wait_for_file("elsewhere");
+            pair.line.set(Weather::Fine);
             part.finish();
             assert_eq!(pair.server.ledger()["later"], (1, 1));
             assert!(pair.laptop.ledger().is_empty());
@@ -699,6 +705,24 @@ async fn see_it_begin(app: &mut Driver) {
     })
     .await;
     app.picture("arrived");
+
+    // Only the server can find this folder. By the time it's back, the user is on another page.
+    tell_the_rig("arrived");
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    app.press("ctrl-shift-n");
+    app.until_there(("found", 0_usize)).await;
+    app.write("~/work/website/src");
+    app.until_gone(("found", 0_usize)).await;
+    app.press("enter");
+    app.press("ctrl-shift-d");
+    app.until_dialog(true).await;
+    tell_the_rig("elsewhere");
+    app.until_pane("folder", |pane, cx| pane.folder(cx).is_some())
+        .await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    app.until_editor().await;
 }
 
 /// The folder of the session is in another one now.
