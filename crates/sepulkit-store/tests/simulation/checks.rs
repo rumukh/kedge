@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::{
     disk::text_of,
-    fakes::{HALF_A_SUMMARY, flag, is_summary, words_of},
+    fakes::{HALF_A_SUMMARY, flag, is_summary, trust, words_of},
     world::Time,
 };
 
@@ -45,6 +45,8 @@ pub struct Checks {
     pub promises: HashMap<String, Time>,
     /// The user's choice.
     pub model: String,
+    /// The same for the folder.
+    pub is_trusted: bool,
 
     accepted: HashMap<PromptId, Prompt>,
     removed: HashSet<PromptId>,
@@ -127,6 +129,8 @@ pub struct Counts {
     pub advised: usize,
     pub reminded: usize,
     pub taken_back: usize,
+    /// How often the user has changed their mind about the folder, and the next request knew it.
+    pub new_trust: usize,
 }
 
 #[derive(Clone)]
@@ -176,6 +180,7 @@ impl Counts {
         self.advised += more.advised;
         self.reminded += more.reminded;
         self.taken_back += more.taken_back;
+        self.new_trust += more.new_trust;
     }
 }
 
@@ -272,6 +277,7 @@ impl Checks {
                     assert!(is_real, "there was no long break");
                     self.counts.breaks += 1;
                 }
+                self.counts.new_trust += usize::from(stretch.why == StretchReason::NewTrust);
                 self.stretches += 1;
                 self.began = now;
                 self.whom.clear();
@@ -488,6 +494,10 @@ impl Checks {
             }
             return;
         }
+        assert!(
+            request.system.ends_with(trust(self.is_trusted)),
+            "it follows the wrong rules"
+        );
         self.tells_whom(request);
         assert!(request.asked.starts_with(&self.last_asked));
         self.last_asked.clone_from(&request.asked);

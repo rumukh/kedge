@@ -297,7 +297,7 @@ fn it_only_comes_where_it_pays_off() {
         cache_minutes: None,
         ..claude()
     };
-    let cases: [(&str, ModelChoice, u64, Change, usize); 10] = [
+    let cases: [(&str, ModelChoice, u64, Change, usize); 11] = [
         ("everything is right", claude(), 50_000, nothing, 1),
         ("too short", claude(), 49_000, nothing, 0),
         ("the server doesn't do that", short, 60_000, nothing, 0),
@@ -341,6 +341,20 @@ fn it_only_comes_where_it_pays_off() {
                 let mut setup = rig.setup.clone();
                 setup.tools = Arc::from([]);
                 rig.agent.set_setup(setup);
+            },
+            0,
+        ),
+        (
+            "the user has changed their mind about a folder",
+            claude(),
+            60_000,
+            |rig| {
+                for is_trusted in [false, true] {
+                    let mut setup = rig.setup.clone();
+                    setup.system = format!("Trusted: {is_trusted}").into();
+                    setup.trust.insert("/work".into(), is_trusted);
+                    rig.agent.set_setup(setup);
+                }
             },
             0,
         ),

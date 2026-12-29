@@ -48,6 +48,7 @@ fn create(store: &Store, number: u128) -> Session {
     };
     let setup = Setup {
         system: "You are Sepulkit.".into(),
+        trust: Default::default(),
         tools: Arc::from([]),
         limits: Limits::default(),
     };

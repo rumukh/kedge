@@ -9,7 +9,7 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use serde_json::Value;
 
 use super::{
-    ContextUse, Setup, Status,
+    ContextUse, Setup, Status, Trust,
     context::{self, Plan},
     ids::Ids,
     input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
@@ -64,6 +64,8 @@ pub struct Agent {
 #[derive(Debug, Default)]
 struct Live {
     held: bool,
+    /// What the user trusted when the host first said so, see [`Agent::trust_before`].
+    first_trust: Trust,
     /// See [`Agent::consults`].
     consults: bool,
     consulting: Option<RequestId>,
@@ -259,7 +261,19 @@ impl Agent {
 
     /// Counts from the next request on, see [`Setup`].
     pub fn set_setup(&mut self, setup: Setup) {
+        if self.live.first_trust.is_empty() {
+            self.live.first_trust.clone_from(&setup.trust);
+        }
         self.setup = setup;
+    }
+
+    /// What the user trusted when the current stretch started. If an earlier version has started it,
+    /// nobody knows that. Then it counts as unchanged, because otherwise every conversation would
+    /// lose the server's cache with an update.
+    fn trust_before(&self) -> &Trust {
+        let head = self.state.stretch.as_ref().map(|head| &head.trust);
+        let known = head.filter(|trust| !trust.is_empty());
+        known.unwrap_or(&self.live.first_trust)
     }
 
     // What others may want to know.
@@ -1347,7 +1361,7 @@ impl Agent {
         if !self.live.keeps_cache || self.live.held || is_busy {
             return None;
         }
-        let due = keep::due(&self.state, &self.setup, fx.now)?;
+        let due = keep::due(&self.state, &self.setup, self.trust_before(), fx.now)?;
         if due.at > fx.now {
             return Some(due.at);
         }
@@ -1366,7 +1380,8 @@ impl Agent {
     }
 
     fn ask(&mut self, fx: &mut Effects, turn: PromptId) -> Next {
-        let (purpose, history) = match context::plan(&self.state, &self.setup, fx.now) {
+        let plan = context::plan(&self.state, &self.setup, self.trust_before(), fx.now);
+        let (purpose, history) = match plan {
             Plan::Ask => (Purpose::Reply, self.state.history.clone()),
             Plan::Summarise(history) => {
                 fx.events.push(Event::Summarising { turn });

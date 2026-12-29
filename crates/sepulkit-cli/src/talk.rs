@@ -389,7 +389,7 @@ impl Chatting {
     fn describe_folder(&mut self) {
         let (link, talk) = (&self.link, &self.talk);
         let missing = work::describe_missing(link, talk, "/model", "/move");
-        let hint = "/trust changes that, best before the first prompt.";
+        let hint = "/trust changes that.";
         let warning = work::describe_trust(link, talk).map(|it| format!("{it} {hint}"));
         let problems = work::describe_problems(link, talk);
         let lines = missing.iter().chain(&warning).chain(&problems);

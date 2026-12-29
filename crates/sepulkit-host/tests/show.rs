@@ -101,6 +101,7 @@ impl Conversation {
         };
         let setup = Setup {
             system: "Be nice.".into(),
+            trust: Default::default(),
             tools: [tool("look"), tool("change")].into(),
             limits: Limits {
                 retries: 2,

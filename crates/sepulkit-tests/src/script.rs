@@ -50,6 +50,8 @@ pub struct Step {
     pub crash: bool,
     /// Say what the last tool has returned.
     pub repeat_result: bool,
+    /// Say what the system prompt is.
+    pub repeat_system: bool,
     /// How long the conversation is by the server's count. Zero means a thousand, or see [`COUNTS`].
     pub tokens: u64,
 }
@@ -263,6 +265,9 @@ impl ModelProvider for ScriptedModel {
         assert!(!current.crash, "the script wants the model to crash");
         if current.repeat_result {
             current.say = last_result(&request.history);
+        }
+        if current.repeat_system {
+            current.say = request.system.to_string();
         }
         if current.tokens == 0 {
             current.tokens = self.count(&request.history);

@@ -788,6 +788,8 @@ fn is_zero(count: &u32) -> bool {
 pub enum StretchReason {
     /// Sepulkit has other tools now.
     NewTools,
+    /// The user has changed their mind about which folders they trust, so other instructions count.
+    NewTrust,
     /// The server had rejected the conversation, or the model had kept refusing to go on. So
     /// whatever could be the reason was taken out.
     Repair,
@@ -892,6 +894,7 @@ mod tests {
         let stretch = json!({ "kind": "freshStretch", "cleared": 3, "summarised": false });
         for (why, expected) in [
             ("newTools", StretchReason::NewTools),
+            ("newTrust", StretchReason::NewTrust),
             ("something new", StretchReason::Full),
         ] {
             let mut note = stretch.clone();

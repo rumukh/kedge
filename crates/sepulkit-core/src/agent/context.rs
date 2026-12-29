@@ -19,7 +19,7 @@
 use std::{sync::Arc, time::Duration};
 
 use super::{
-    ContextUse, Limits, Setup,
+    ContextUse, Limits, Setup, Trust,
     input::ModelChoice,
     record::{Stretch, StretchReason},
     retell::retell,
@@ -110,7 +110,8 @@ pub(super) enum Plan {
     Summarise(Vec<Arc<Message>>),
 }
 
-pub(super) fn plan(state: &State, setup: &Setup, now: Timestamp) -> Plan {
+/// `trust` is what the user trusted when the current stretch started.
+pub(super) fn plan(state: &State, setup: &Setup, trust: &Trust, now: Timestamp) -> Plan {
     let start = |why, material| {
         let stretch = stretch(state, setup, why, material, None);
         Plan::Start(Box::new(stretch))
@@ -139,7 +140,20 @@ pub(super) fn plan(state: &State, setup: &Setup, now: Timestamp) -> Plan {
     if is_adopted || head.tools != setup.tools {
         return start(StretchReason::NewTools, accepted(state));
     }
+    if has_changed(trust, &setup.trust) && head.system != setup.system {
+        return start(StretchReason::NewTrust, accepted(state));
+    }
     Plan::Ask
+}
+
+/// Whether the user has changed their mind about a folder. One that's only in one of the two says
+/// nothing about that. There may just be a new link in the project.
+fn has_changed(before: &Trust, now: &Trust) -> bool {
+    let is_new = |(folder, was_trusted): (&String, &bool)| {
+        let is_trusted = now.get(folder);
+        is_trusted.is_some_and(|is_trusted| is_trusted != was_trusted)
+    };
+    before.iter().any(is_new)
 }
 
 /// Everything that's there, but with the current system prompt. The tools start over.
@@ -346,6 +360,7 @@ fn stretch(
     Stretch {
         why,
         system: setup.system.clone(),
+        trust: setup.trust.clone(),
         tools: setup.tools.clone(),
         against: material.places_against(),
         history: material.history,

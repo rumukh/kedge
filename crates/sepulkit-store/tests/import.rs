@@ -245,6 +245,7 @@ fn an_import_knows_what_an_agent_has_added() {
 
     let setup = || Setup {
         system: "You are Sepulkit.".into(),
+        trust: Default::default(),
         tools: Arc::from([]),
         limits: Limits::default(),
     };

@@ -280,6 +280,11 @@ fn fresh_stretch(
             Shown::NewTools,
             "From here on, the agent has other tools.".into(),
         ),
+        StretchReason::NewTrust => (
+            Shown::NewTrust,
+            "You've changed which folders you trust, so other instructions count from here on."
+                .into(),
+        ),
         StretchReason::Repair => (
             Shown::Repair,
             "The conversation wasn't accepted any more, so everything that could be the reason, \

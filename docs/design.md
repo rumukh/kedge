@@ -131,6 +131,7 @@ Sepulkit starts the official runtime as a separate process, asks it for the mode
 | Normal or long context | Stays. Only when it goes back to normal above that limit, a fresh stretch starts |
 | Extensions | Stays, because agents hear of them in notes |
 | Instructions and skills | Stays, because they wait for the next stretch |
+| Which folders the user trusts | A fresh stretch starts, because other instructions count then |
 | Another folder, or other tools after an update of Sepulkit | A fresh stretch starts |
 | A break | Lost after the time above |
 
@@ -162,7 +163,8 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 - **Files in place of links.** Git on Windows usually can't make links, so it writes files that contain the path. Sepulkit follows them if they lead to another file, but not to a folder.
 - **Limits.** All instructions together can have 64 KB, and the list of skills 32 KB. If there are too many skills, their descriptions are cut first.
 - **Broken files never stop a session.** What's too large, damaged or unreadable is left out, and the user is told.
-- **It's put together again for each stretch,** which takes about 3 ms with 10 skills and 8 ms with 100 on Windows, and less on Linux. If the user trusts a folder in the middle of a stretch, the agent only gets its instructions with the next one. So it's better to ask before the first prompt.
+- **It's put together again for each stretch,** which takes about 3 ms with 10 skills and 8 ms with 100 on Windows, and less on Linux. If a file changes, the agent gets that with the next one.
+- **A change of trust counts at once.** If the user trusts a folder or takes that back, the next request has the new system prompt, also in the middle of a turn. The conversation stays as it is. This costs the cache once, but otherwise the agent would go on without the rules of a project that the user has just decided to trust, or with rules that don't count any more. Each stretch remembers which folders its system prompt depends on, so it makes no difference whether the session was open.
 
 ## Agent tools
 
@@ -232,7 +234,7 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Sepulkit takes out what it had refused before and asks once more.
-- **Other tools,** for example after an update, or another folder also start a fresh stretch. A new system prompt waits for the next one.
+- **Other tools,** for example after an update, another folder, or [a change of trust](#what-an-agent-knows-first) also start a fresh stretch. Whatever else is new in the system prompt waits for the next one.
 
 Extension hooks can add to a request but never rewrite what was already sent.
 
@@ -272,7 +274,7 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 - **If a host hangs,** its clients notice. After 15 seconds without a word, they ask whether it's still there, and half a minute later they connect again. If that doesn't help either, the user gets to know.
 - **One queue for each client** keeps everything in the order in which it happened. A state that's still being written has its place in there, and what's newer waits behind it.
 - **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once, even while the session waits for a slow disk.
-- **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
+- **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts other folders than before. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
 - **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices, move a session to a folder that the user may trust more, or change [what costs something](#what-costs-something-needs-a-yes). Their commands have the variable `SEPULKIT_AGENT`, and `sepulkit` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
 - **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `sepulkit` in the wrong terminal once.
