@@ -905,7 +905,7 @@ impl Frame {
         for notable in news {
             let notification = match notable {
                 Notable::New(about) => Notification::new()
-                    .icon(Icon::Anchor.in_button())
+                    .icon(Icon::Sepulka.in_button())
                     .title("Sepulkit has changed")
                     .message(about),
                 Notable::Failed(problem) => Notification::error(problem)
@@ -931,7 +931,7 @@ impl Frame {
                     None => format!("It's the version {} now.", safe::line(&running.name)),
                 });
                 Notification::new()
-                    .icon(Icon::Anchor.in_button())
+                    .icon(Icon::Sepulka.in_button())
                     .title(format!("Sepulkit on {name} has changed"))
                     .message(about.unwrap_or_default())
             }
