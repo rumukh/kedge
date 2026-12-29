@@ -50,7 +50,7 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do. When one of them loses rights, the answer says what it had set going, because that ends then |
 | `x-kedge/addressesChanged`, for other devices | Where the host can be reached from now on |
 | `x-kedge/listening`, from both sides between two devices | That a long message is still arriving, and so the other side hasn't gone |
-| Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, what a notification is about, and what a turn costs |
+| Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, which images a call shows to the user and how large an image is, what a notification is about, and what a turn costs |
 
 `crates/kedge-link/src/extension.rs`, `extensions.rs`, `devices.rs` and `versions.rs` have the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
 

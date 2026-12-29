@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
-    message::{AssistantMessage, Message, Part, Usage, UserMessage},
+    message::{AssistantMessage, Message, Part, Picture, Usage, UserMessage},
     model::{ModelError, ModelErrorKind},
     time::Timestamp,
     tool::ToolSpec,
@@ -190,6 +190,9 @@ pub struct CallEnded {
     /// For the user interface.
     #[serde(default)]
     pub details: Value,
+    /// What it shows to the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
     /// What the tool wants to remember.
     pub state: Option<Value>,
     /// With which right somebody has said what to do instead, see [`Prompt::by`]. For the agent,
@@ -210,6 +213,7 @@ impl CallEnded {
             is_error: true,
             parts: vec![Part::Text(text)],
             details: Value::Null,
+            pictures: Vec::new(),
             state: None,
             by: None,
             left_out: LeftOut::default(),

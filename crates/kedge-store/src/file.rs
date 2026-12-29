@@ -536,11 +536,18 @@ fn note_blobs(db: &Connection, record: &Record) -> rusqlite::Result<()> {
         Record::CallEnded(ended) => &ended.parts,
         _ => return Ok(()),
     };
-    for part in parts {
-        if let Part::Image { blob, .. } = part {
-            db.prepare_cached("INSERT OR IGNORE INTO blobs (id) VALUES (?1)")?
-                .execute([&blob.0])?;
-        }
+    let pictures = match record {
+        Record::CallEnded(ended) => &ended.pictures[..],
+        _ => &[],
+    };
+    let sent = parts.iter().filter_map(|part| match part {
+        Part::Image { blob, .. } => Some(blob),
+        Part::Text(_) => None,
+    });
+    let shown = pictures.iter().filter_map(|it| it.blob.as_ref());
+    for blob in sent.chain(shown) {
+        db.prepare_cached("INSERT OR IGNORE INTO blobs (id) VALUES (?1)")?
+            .execute([&blob.0])?;
     }
     Ok(())
 }

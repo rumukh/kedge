@@ -49,6 +49,7 @@ mod journal;
 mod memory;
 mod names;
 mod priority;
+mod published;
 mod recent;
 mod words;
 mod workspace;

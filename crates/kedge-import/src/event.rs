@@ -362,6 +362,9 @@ pub(crate) struct ToolResult {
     /// What the user saw, for example a diff.
     #[serde(deserialize_with = "lenient")]
     pub detailed_content: Option<String>,
+    /// The same as `content`, if the tool has something with a structure.
+    #[serde(deserialize_with = "lenient")]
+    pub structured_content: Value,
     #[serde(deserialize_with = "lenient_list")]
     pub binary_results_for_llm: Vec<Binary>,
 }

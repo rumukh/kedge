@@ -10,7 +10,7 @@ use super::record::{
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
-    message::{AssistantMessage, AssistantPart, Part, ToolCall, Usage, UserMessage},
+    message::{AssistantMessage, AssistantPart, Part, Picture, ToolCall, Usage, UserMessage},
     time::Timestamp,
 };
 
@@ -132,6 +132,8 @@ pub struct CallResult {
     pub parts: Vec<Part>,
     /// For the user interface, such as an exit code or a diff.
     pub details: Value,
+    /// What it shows to the user.
+    pub pictures: Vec<Picture>,
     /// `None` if it never ran.
     pub took: Option<Duration>,
     pub approved: bool,
@@ -181,6 +183,7 @@ impl Call {
             is_error: ended.is_error,
             parts: ended.parts,
             details: ended.details,
+            pictures: ended.pictures,
             took,
             approved: self.state.is_approved(),
             left_out: ended.left_out,

@@ -975,6 +975,7 @@ impl Agent {
                 is_error: outcome.is_error || note.is_some(),
                 parts,
                 details: outcome.details,
+                pictures: Vec::new(),
                 state: outcome.state,
                 by: None,
                 left_out: LeftOut::default(),

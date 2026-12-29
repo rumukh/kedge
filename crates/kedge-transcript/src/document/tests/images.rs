@@ -259,6 +259,35 @@ fn images_that_the_agent_has_made_are_large() {
     );
 }
 
+/// Nobody would look for them in what a call has returned.
+#[test]
+fn images_that_the_agent_shows_are_large() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    chat.command("ls", "", 0, 100);
+    chat.look_at("a.png", "x:/a");
+    chat.publish(
+        "Publish it",
+        &json!([
+            { "name": "Page", "uri": "x:/page", "width": 400, "height": 300 },
+            { "name": "Gone", "uri": "x-kedge-content:/missing" },
+            { "name": "Web", "uri": "https://example.com/a.png" },
+        ]),
+    );
+    chat.end(1_000);
+    check(
+        &Document::new(&chat.state),
+        &[
+            "=> Go",
+            "#> Done: Run ls 100 ms",
+            ".> Done: Read a.png 100 ms",
+            ",  Strip <a.png>",
+            ",> Done: Publish it 100 ms",
+            ",  Large <Page 400x300> <Gone>",
+        ],
+    );
+}
+
 /// While it's being made, nobody knows what comes.
 #[test]
 fn an_image_leaves_the_group_when_it_is_there() {
