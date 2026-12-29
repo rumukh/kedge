@@ -35,6 +35,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Parts, Protect, WarmUp,
+    choices::Choices,
     connection::Who,
     devices::Devices,
     extensions::{self, Extensions},
@@ -43,6 +44,7 @@ use crate::{
     hub::Hub,
     imports::Imports,
     models, network,
+    notices::Notices,
     once::Once,
     rpc::Fault,
     session::Job,
@@ -66,6 +68,7 @@ pub struct Host {
     pub hub: Arc<Hub>,
     pub store: Store,
     pub settings: Settings,
+    pub choices: Choices,
     pub imports: Imports,
     pub extensions: Extensions,
     pub remembered: Remembered,
@@ -77,6 +80,7 @@ pub struct Host {
     pub finder: Finder,
     pub root: Root,
     pub about: About,
+    pub notices: Notices,
     pub models: Arc<dyn ModelProvider>,
     pub tools: Tools,
     /// Makes the next call start faster.
@@ -120,6 +124,7 @@ struct ModelsWanted {
 /// What a host has found in its folder.
 pub struct Found {
     pub settings: Settings,
+    pub choices: Choices,
     pub store: Store,
     pub remembered: Remembered,
     pub devices: Devices,
@@ -136,6 +141,7 @@ impl Host {
     ) -> Result<Self, sepulkit_store::StoreError> {
         let Found {
             settings,
+            choices,
             store,
             remembered,
             devices,
@@ -143,13 +149,7 @@ impl Host {
         } = found;
         let sessions = store.list()?.len();
         let memory = remembered.get();
-        let imports = Imports::new(
-            &store,
-            folder,
-            parts.copilot.as_deref(),
-            settings.import_in_background,
-            &memory.models,
-        );
+        let imports = Imports::new(&store, folder, parts.copilot.as_deref(), &memory.models);
         let identity = Identity {
             instance: uuid::Uuid::new_v4(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -182,12 +182,15 @@ impl Host {
                 importing: None,
                 running: handover.about(),
                 change: None,
+                choices: Some(choices.show(&memory, None)),
                 last_change: None,
             }),
+            notices: Notices::new(),
             identity,
             hub,
             store,
             settings,
+            choices,
             imports,
             extensions,
             remembered,
@@ -236,6 +239,7 @@ impl Host {
             home: home.map(|home| files::uri(&home)),
             path_style: Some(files::STYLE),
             device,
+            silence: None,
         }
     }
 
@@ -352,10 +356,19 @@ impl Host {
             let memory = self.remembered.get();
             state.model = memory.next_model().as_ref().map(models::selection);
             state.trusted_folders = show_folders(&memory.trusted_folders);
+            state.choices = Some(self.choices.show(&memory, self.imports.not_copied()));
         });
         self.root.set_agent(&self.hub, || {
             let memory = self.remembered.get();
             models::agent(&memory.models, memory.long_context())
+        });
+    }
+
+    /// Tells clients what the user has chosen, and what it costs.
+    pub fn show_choices(&self) {
+        self.about.change(&self.hub, |state| {
+            let memory = self.remembered.get();
+            state.choices = Some(self.choices.show(&memory, self.imports.not_copied()));
         });
     }
 
@@ -663,7 +676,7 @@ fn preparing(memory: &Memory, first_use: &str) -> Option<String> {
     memory.models.is_empty().then(|| first_use.to_owned())
 }
 
-fn not_saved(error: std::io::Error) -> Fault {
+pub fn not_saved(error: std::io::Error) -> Fault {
     Fault::internal(format!("The change couldn't be saved: {error}."))
 }
 

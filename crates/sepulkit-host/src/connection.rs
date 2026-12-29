@@ -38,10 +38,11 @@ use futures_util::{
 };
 use sepulkit_core::id::{GrantId, SessionId};
 use sepulkit_link::{
+    choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, Dispatched, FindFiles, FoundFiles, ImportSessions, MoveSession, ReadImage,
-        Resume, StartSignIn, StopHost, TrustFolder, UseModel,
+        self, AddFile, Dispatched, FindFiles, FoundFiles, ImportSessions, Introduction,
+        MoveSession, ReadImage, Resume, StartSignIn, StopHost, TrustFolder, UseModel, Welcome,
     },
     files::STYLE,
     frugal::Frugal,
@@ -102,6 +103,7 @@ fn is_for_viewers(channel: &Channel) -> bool {
         channel,
         Channel::Root
             | Channel::Host
+            | Channel::Attention
             | Channel::Session(_)
             | Channel::Chat(_)
             | Channel::Branch(..)
@@ -115,6 +117,10 @@ const LONGEST_WRITE: Duration = Duration::from_secs(30);
 /// Another device from which nothing arrives and that takes nothing for this long is gone. Sepulkit's
 /// clients say much more often that they're still there.
 const LONGEST_SILENCE: Duration = Duration::from_secs(90);
+
+/// The same for one that sleeps most of the time and has said so. It still has to look after its
+/// connection much more often than this, because networks forget those that are silent.
+const LONGEST_REST: Duration = Duration::from_secs(60 * 60);
 
 /// How often a device hears that more of its long message has arrived.
 const RECEIPT: Duration = Duration::from_millis(500);
@@ -274,12 +280,16 @@ pub fn over_websocket(stream: WebSocket) -> (Source, Target) {
 
 impl Source {
     /// The error is `InvalidData` if a message is too long. `tell` is called every now and then
-    /// while a long one arrives from another device.
-    async fn next(&mut self, tell: impl Fn()) -> io::Result<Option<Cow<'_, [u8]>>> {
+    /// while a long one arrives from another device. That one may be silent for up to `silence`.
+    async fn next(
+        &mut self,
+        silence: Duration,
+        tell: impl Fn(),
+    ) -> io::Result<Option<Cow<'_, [u8]>>> {
         match self {
             Self::Pipe(lines) => Ok(lines.next().await?.map(Cow::Borrowed)),
             Self::Network(lines, arrivals) => {
-                wait_for_message(lines, arrivals, tell).await?;
+                wait_for_message(lines, arrivals, silence, tell).await?;
                 Ok(lines.next().await?.map(Cow::Borrowed))
             }
             Self::Web(messages) => loop {
@@ -317,6 +327,7 @@ impl Source {
 async fn wait_for_message(
     lines: &mut Lines<ReadHalf<Stream>>,
     arrivals: &Moment,
+    silence: Duration,
     tell: impl Fn(),
 ) -> io::Result<()> {
     let mut told = Instant::now().into_std();
@@ -330,7 +341,7 @@ async fn wait_for_message(
         if last > told {
             told = last;
             tell();
-        } else if last.elapsed() > LONGEST_SILENCE {
+        } else if last.elapsed() > silence {
             return Err(io::ErrorKind::TimedOut.into());
         }
     }
@@ -431,6 +442,7 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         looking_for: None,
         outbox,
         name: None,
+        rests: false,
         wanted: HashSet::new(),
         active_in: HashSet::new(),
     };
@@ -452,11 +464,15 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
                 hub.send_ahead(id, listening.clone());
             }
         };
+        let silence = match client.rests {
+            true => LONGEST_REST,
+            false => LONGEST_SILENCE,
+        };
         let message = tokio::select! {
             // Whoever is locked out at this moment doesn't get to say anything more.
             biased;
             () = end.cancelled() => break,
-            message = source.next(tell) => message,
+            message = source.next(silence, tell) => message,
         };
         match message {
             Ok(Some(message)) if message.len() > LARGE_MESSAGE => {
@@ -484,8 +500,8 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
     client.leave();
     end.cancel();
     let _ = writer.await;
-    if is_too_long || client.host.stop.is_cancelled() {
-        // This side has had the last word.
+    if is_too_long || client.host.stop.is_cancelled() && !client.rests {
+        // This side has had the last word. Somebody who sleeps doesn't hear it in time anyway.
         let _ = timeout(LONGEST_CLOSING, source.skip_rest()).await;
     }
     tracing::debug!(connection = id, "a client has gone");
@@ -547,6 +563,8 @@ struct Hello {
     client_id: String,
     client_info: Option<Value>,
     initial_subscriptions: Option<Vec<Uri>>,
+    #[serde(rename = "_meta")]
+    meta: Option<ahp_types::common::JsonObject>,
 }
 
 #[derive(Deserialize)]
@@ -574,6 +592,8 @@ struct Client {
     outbox: Outbox,
     /// What it calls itself. `None` until it has said hello.
     name: Option<String>,
+    /// Whether it sleeps most of the time, see [`Introduction`].
+    rests: bool,
     /// The channels that it has asked for and hasn't given up since. Some may not exist.
     wanted: HashSet<Uri>,
     /// The sessions it takes part in, see AHP's `session/activeClientSet`.
@@ -846,6 +866,13 @@ impl Client {
                     host.trust(&params.folder, params.trusted)
                 });
             }
+            CHOOSE => {
+                let params: Choose = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    host.devices.check(by)?;
+                    host.choices.choose(&host, params.what, params.choice)
+                });
+            }
             devices::PAIR => {
                 let params: StartPairing = rpc::params(params)?;
                 let asker = self.who.asker();
@@ -1094,11 +1121,19 @@ impl Client {
         };
         let version = version.to_owned();
         self.introduce(params.client_id)?;
+        let about: Option<Introduction> = extension::from_meta(params.meta.as_ref());
+        if let Who::Device(visit) = &self.who
+            && about.unwrap_or_default().rests
+        {
+            self.rests = true;
+            self.host.devices.rest(visit);
+        }
         let client = params.client_info.as_ref();
         tracing::info!(
             connection = self.id,
             client = client.and_then(|client| client["name"].as_str()),
             version,
+            rests = self.rests,
             "a client says hello"
         );
 
@@ -1109,6 +1144,10 @@ impl Client {
         let (snapshots, places) = self.snapshots(channels, |_| None, LONGEST_OPENING).await;
         let host = &self.host;
         let home = std::env::home_dir();
+        let welcome = Welcome {
+            silence: self.rests.then_some(LONGEST_REST.as_secs() as u32),
+            ..host.welcome(&self.who).await
+        };
         let result = InitializeResult {
             protocol_version: version,
             server_seq,
@@ -1117,7 +1156,7 @@ impl Client {
                 version: Some(host.identity.version.clone()),
                 title: Some("Sepulkit".into()),
             }),
-            meta: extension::to_meta(&host.welcome(&self.who).await),
+            meta: extension::to_meta(&welcome),
             snapshots,
             environment: Some(HostEnvironment {
                 path_style: Some(STYLE),
@@ -1153,9 +1192,12 @@ impl Client {
 
         // The host would have to refuse some of them.
         let is_too_much = self.who.share().is_some() && channels.len() > MOST_CHANNELS;
-        // What happens in panels isn't logged. Whoever comes back gets the newest state.
-        let is_panel = |uri: &Uri| matches!(Channel::parse(uri), Some(Channel::Panel(_)));
-        let (panels, logged): (Vec<Uri>, Vec<Uri>) = channels.iter().cloned().partition(is_panel);
+        // What happens in these isn't logged. Whoever comes back gets the newest state.
+        let has_no_log = |uri: &Uri| {
+            let channel = Channel::parse(uri);
+            matches!(channel, Some(Channel::Panel(_) | Channel::Attention))
+        };
+        let (states, logged): (Vec<Uri>, Vec<Uri>) = channels.iter().cloned().partition(has_no_log);
         if !is_new_here
             && !is_too_much
             && let Some(missed) = self.host.hub.resume(self.id, &logged, seen)
@@ -1184,9 +1226,15 @@ impl Client {
             };
             self.deliver(reply, vec![place], answer).await;
             self.wanted.extend(channels);
-            for uri in &panels {
-                if let Some(Channel::Panel(panel)) = Channel::parse(uri) {
-                    extensions::subscribe_again(&self.host, self.id, panel);
+            for uri in &states {
+                match Channel::parse(uri) {
+                    Some(Channel::Panel(panel)) => {
+                        extensions::subscribe_again(&self.host, self.id, panel);
+                    }
+                    Some(Channel::Attention) => {
+                        self.host.notices.catch_up(&self.host.hub, self.id);
+                    }
+                    _ => {}
                 }
             }
             return Ok(());
@@ -1316,6 +1364,7 @@ impl Client {
             let state = match Channel::parse(channel) {
                 Some(Channel::Root) => host.root.attach(&host.hub, self.id),
                 Some(Channel::Host) => host.about.attach(&host.hub, self.id, rights),
+                Some(Channel::Attention) => host.notices.attach(&host.hub, self.id),
                 Some(Channel::Devices) => host.devices.shown.attach(&host.hub, self.id),
                 Some(Channel::Extensions) => host.extensions.attach(&host.hub, self.id),
                 Some(Channel::Panel(panel)) => {
@@ -1416,6 +1465,7 @@ fn part(channel: &str) -> Option<(Part, &str)> {
         Channel::Chat(name) => Some((Part::Chat, name)),
         Channel::Root
         | Channel::Host
+        | Channel::Attention
         | Channel::Devices
         | Channel::Branch(..)
         | Channel::Extensions

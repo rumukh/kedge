@@ -38,7 +38,7 @@ use crate::{
         commands::{self, WINDOW, tip},
         files,
         hosts::{Extended, Hosts},
-        notice::Notice,
+        notice::Bar,
         pane::Pane,
     },
 };
@@ -197,9 +197,9 @@ impl Frame {
         }
     }
 
-    pub(super) fn safe_notice(&self, cx: &App) -> Option<Notice> {
+    pub(super) fn safe_notice(&self, cx: &App) -> Option<Bar> {
         let extensions = self.extending.here();
-        extensions.read(cx).is_safe().then(|| Notice::Safe {
+        extensions.read(cx).is_safe().then(|| Bar::Safe {
             extensions: extensions.clone(),
             has_crashed: self.extending.has_crashed,
         })

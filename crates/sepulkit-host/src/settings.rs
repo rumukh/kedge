@@ -13,11 +13,9 @@ use std::{
 use sepulkit_core::{
     agent::ModelChoice,
     message::Cost,
-    model::{ModelInfo, PriceStep},
+    model::{CachePrices, ModelInfo, PriceStep},
 };
-#[cfg(test)]
-use sepulkit_link::files::real_path;
-use sepulkit_link::{place::SETTINGS, remote::address::Address};
+use sepulkit_link::{choices::What, files::real_path, place::SETTINGS, remote::address::Address};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -26,7 +24,8 @@ use crate::handover::Wish;
 /// A virus scanner or a backup may keep a file busy for a moment.
 const LONGEST_BUSY: Duration = Duration::from_secs(5);
 
-/// Changed only by the user, and read when the host starts.
+/// Written by the user, and read when the host starts. The host only changes what [`Self::write`]
+/// can change.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -43,11 +42,12 @@ pub struct Settings {
     /// because a router passes a port on.
     pub network_announce: Vec<Address>,
     /// Whether the sessions of other programs are imported before anyone needs them. If not, they're
-    /// still in the list, but Sepulkit only gets a copy of those that the user opens.
-    pub import_in_background: bool,
+    /// still in the list, but Sepulkit only gets a copy of those that the user opens. What counts
+    /// without this, and without the next one, is up to [`Choices`](crate::choices::Choices).
+    pub import_in_background: Option<bool>,
     /// Whether long conversations stay in the cache of Claude's server while the user is away. That
     /// costs a little, but far less than going on after the server has forgotten them.
-    pub keep_cache: bool,
+    pub keep_cache: Option<bool>,
     /// Whether extensions start. If not, all of them are off until somebody switches them on. That
     /// helps if one of them is in the way.
     pub extensions: bool,
@@ -62,8 +62,8 @@ impl Default for Settings {
             network_address: None,
             network_public: false,
             network_announce: Vec::new(),
-            import_in_background: true,
-            keep_cache: true,
+            import_in_background: None,
+            keep_cache: None,
             extensions: true,
         }
     }
@@ -76,6 +76,39 @@ impl Settings {
         read(&path)
             .map(Option::unwrap_or_default)
             .map_err(|error| format!("Can't read {}: {error}.", path.display()))
+    }
+
+    /// For when nobody can read them. Then the host does nothing by itself that the user may not
+    /// want to pay for.
+    pub fn careful() -> Self {
+        Self {
+            import_in_background: Some(false),
+            keep_cache: Some(false),
+            ..Self::default()
+        }
+    }
+
+    pub fn of(&self, what: What) -> Option<bool> {
+        match what {
+            What::ImportAll => self.import_in_background,
+            What::KeepCache => self.keep_cache,
+        }
+    }
+
+    /// Changes these in the file, and leaves the rest of it as it is. Blocks.
+    pub fn write(folder: &Path, changes: &[(What, bool)]) -> io::Result<()> {
+        let path = folder.join(SETTINGS);
+        // Some people keep such files elsewhere, and only have a link to them.
+        let path = real_path(&path).unwrap_or(path);
+        let mut settings: Map<String, Value> = read(&path)?.unwrap_or_default();
+        for (what, is_on) in changes {
+            let name = match what {
+                What::ImportAll => "import_in_background",
+                What::KeepCache => "keep_cache",
+            };
+            settings.insert(name.to_owned(), (*is_on).into());
+        }
+        write(&path, &settings)
     }
 }
 
@@ -99,13 +132,46 @@ pub struct Memory {
     pub has_imported: bool,
     /// The other versions of Sepulkit that somebody wants, or wanted not long ago.
     pub wishes: Vec<Wish>,
+    /// What a new user has to say, see [`Choices`](crate::choices::Choices). Missing for whoever had
+    /// Sepulkit before it asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Questions>,
     /// What only a newer version knows.
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Questions {
+    pub import_all: Answer,
+    pub keep_cache: Answer,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    #[default]
+    Open,
+    /// The user has seen the question in a terminal, but hasn't said anything.
+    Asked,
+    /// It's in the settings.
+    Given,
+}
+
+impl Questions {
+    pub fn of(&mut self, what: What) -> &mut Answer {
+        match what {
+            What::ImportAll => &mut self.import_all,
+            What::KeepCache => &mut self.keep_cache,
+        }
+    }
+}
+
 pub struct Remembered {
     path: PathBuf,
+    /// There was nothing to remember yet, not even something damaged.
+    is_new: bool,
     memory: Mutex<Memory>,
     /// Held while a change is saved. Whoever only wants to know something doesn't wait for that.
     changing: Mutex<()>,
@@ -117,9 +183,13 @@ impl Remembered {
     pub fn open(folder: &Path) -> Result<Self, String> {
         let path = folder.join("host.json");
         let start = Instant::now();
+        let mut is_new = false;
         let memory = loop {
             let error = match read(&path) {
-                Ok(memory) => break memory,
+                Ok(memory) => {
+                    is_new = memory.is_none();
+                    break memory;
+                }
                 Err(error) => error,
             };
             if is_damage(&error) {
@@ -138,9 +208,15 @@ impl Remembered {
         };
         Ok(Self {
             path,
+            is_new,
             memory: Mutex::new(memory.unwrap_or_default()),
             changing: Mutex::new(()),
         })
+    }
+
+    /// Whether no host has ever remembered anything here.
+    pub fn is_new(&self) -> bool {
+        self.is_new
     }
 
     fn lock(&self) -> MutexGuard<'_, Memory> {
@@ -309,6 +385,8 @@ mod models {
         cache_renews: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_effort_price: Option<Cost>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_prices: Option<CachePrices>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -335,6 +413,10 @@ mod tests {
     fn the_host_remembers_across_starts() {
         let folder = tempfile::tempdir().unwrap();
         let trusted = real_path(folder.path()).unwrap();
+        let price = Cost {
+            nanos: 400_000,
+            unit: CostUnit::CopilotAiCredit,
+        };
         let model = ModelInfo {
             id: "m".into(),
             name: "M".into(),
@@ -351,9 +433,10 @@ mod tests {
             cache_minutes: Some(60),
             cache_minutes_from_start: None,
             cache_renews: true,
-            new_effort_price: Some(Cost {
-                nanos: 400_000,
-                unit: CostUnit::CopilotAiCredit,
+            new_effort_price: Some(price),
+            cache_prices: Some(CachePrices {
+                found: price,
+                forgotten: price,
             }),
         };
         let remembered = Remembered::open(folder.path()).unwrap();
@@ -394,6 +477,7 @@ mod tests {
             cache_minutes_from_start: Some(12 * 60),
             cache_renews: false,
             new_effort_price: None,
+            cache_prices: None,
         };
         let step = PriceStep {
             tokens: 272_000,
@@ -484,7 +568,7 @@ mod tests {
         fs::write(&path, "\u{feff}{ \"websocket_port\": 4242 }").unwrap();
         let settings = Settings::read(folder.path()).unwrap();
         assert_eq!(settings.websocket_port, Some(4242));
-        assert!(settings.import_in_background);
+        assert_eq!(settings.import_in_background, None);
 
         fs::write(&path, "{ websocket_port }").unwrap();
         assert!(Settings::read(folder.path()).is_err());

@@ -577,7 +577,7 @@ async fn an_extension_knows_what_agents_have_cost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_extension_knows_what_keeping_the_cache_has_cost() {
     let rig = Rig::with_extensions();
-    rig.set(&json!({}));
+    rig.set(&json!({ "keep_cache": true }));
     fs::write(rig.place.folder.join(SHORT_CACHE), "").unwrap();
     let (_rig, mut client, talk) = start_on(rig).await;
     publish_costs(&client).await;

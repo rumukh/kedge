@@ -2,7 +2,6 @@
 
 use std::{
     cell::Cell,
-    net::IpAddr,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -152,32 +151,13 @@ fn look_at(path: &Path, folder: Option<&Path>) -> Result<bool, String> {
 /// address such as `localhost` would lead to this computer.
 pub fn refusal(target: &Target, place: &str) -> Option<String> {
     match target {
-        Target::Address(address) if is_only_there(address) => Some(format!(
+        Target::Address(address) if target.is_only_there() => Some(format!(
             "{address} only works on {place} itself, so it can't be opened here."
         )),
         Target::Address(_) => None,
         Target::File { path, .. } => Some(format!(
             "{path} is on {place}, so it can't be opened here. The agent can show you what's in it."
         )),
-    }
-}
-
-/// Whether an address means the computer that somebody uses it on.
-fn is_only_there(address: &str) -> bool {
-    let Some((_, rest)) = address.split_once("://") else {
-        return false;
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = rest[..end].rsplit('@').next().unwrap_or_default();
-    let host = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next(),
-        None => host.split(':').next(),
-    };
-    let host = host.unwrap_or_default().trim_end_matches('.');
-    let host = host.to_ascii_lowercase();
-    match host.parse::<IpAddr>() {
-        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
-        Err(_) => host == "localhost" || host.ends_with(".localhost"),
     }
 }
 
@@ -195,34 +175,18 @@ fn editor_link(path: &Path, line: Option<u32>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use sepulkit_transcript::link::target;
+
     use super::*;
 
     #[test]
     fn what_is_on_another_device_isnt_opened_here() {
-        for address in [
-            "http://localhost:3000/a",
-            "https://LOCALHOST",
-            "http://127.0.0.1:8080?a",
-            "http://me@app.localhost/",
-            "http://[::1]:80/",
-            "http://0.0.0.0:5173",
-        ] {
-            assert!(is_only_there(address), "{address}");
-        }
-        for address in [
-            "https://example.com/?to=localhost",
-            "https://localhost.example.com",
-            "http://192.168.1.7:3000",
-            "mailto:me@localhost",
-        ] {
-            assert!(!is_only_there(address), "{address}");
-        }
-        let file = Target::File {
-            path: "/etc/hosts".into(),
-            line: None,
-        };
-        let refusal = refusal(&file, "server").unwrap();
-        assert!(refusal.starts_with("/etc/hosts is on server"), "{refusal}");
+        let refusal = |link| refusal(&target(link).unwrap(), "server");
+        let file = refusal("/etc/hosts").unwrap();
+        assert!(file.starts_with("/etc/hosts is on server"), "{file}");
+        let address = refusal("http://localhost:3000/a").unwrap();
+        assert!(address.contains("only works on server"), "{address}");
+        assert_eq!(refusal("https://example.com/a"), None);
     }
 
     #[test]

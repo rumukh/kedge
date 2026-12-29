@@ -25,10 +25,16 @@ use sepulkit_desktop::{
     view::{frame::Frame, next::Here, pane::Pane},
 };
 use sepulkit_editor::Part;
-use sepulkit_link::{extension, place::Place};
+use sepulkit_link::{
+    choices::{Choice, What},
+    extension,
+    place::Place,
+};
 use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 use tokio::runtime::Runtime;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
 
 use crate::{
     boards,
@@ -113,6 +119,11 @@ pub const ALL: &[Test] = &[
     // Elsewhere, nobody can go to another window without a person.
     #[cfg(windows)]
     ("whoever_looks_away_is_told", || one_part("alerts")),
+    // Elsewhere, nobody can ask what the taskbar shows.
+    #[cfg(windows)]
+    ("a_minimized_window_has_the_right_name", || {
+        one_part("minimized");
+    }),
     ("what_comes_while_nobody_is_there_stays_new", || {
         one_part("nobody");
     }),
@@ -145,6 +156,13 @@ pub const ALL: &[Test] = &[
         write_session(&copilot, &rig);
         rig.start_host();
         Process::start(&rig, "copilot").finish();
+    }),
+    ("a_new_user_is_asked_where_nobody_works_yet", || {
+        let copilot = Copilot::new();
+        let rig = Rig::of_new_user(copilot.home());
+        write_session(&copilot, &rig);
+        rig.start_host();
+        Process::start(&rig, "new_user").finish();
     }),
     ("everything_is_as_it_was_after_a_restart", || {
         let rig = Rig::with_host();
@@ -355,6 +373,8 @@ pub fn play(part: &str) {
         "suggestions" => play_with(suggestions),
         #[cfg(windows)]
         "alerts" => play_with(alerts),
+        #[cfg(windows)]
+        "minimized" => play_with(rename_while_minimized),
         "nobody" => play_with(nobody_is_there),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
@@ -363,6 +383,7 @@ pub fn play(part: &str) {
         #[cfg(not(target_os = "macos"))]
         "scales" => play_with(scales),
         "copilot" => play_with(imported),
+        "new_user" => play_with(new_user),
         "restart/before" => play_with(before_a_restart),
         "restart/after" => play_with(after_a_restart),
         "crash/before" => play_with(before_a_crash),
@@ -1453,6 +1474,22 @@ async fn suggestions(app: &mut Driver) {
     app.press("enter");
 }
 
+/// Nobody draws the window then, but the taskbar shows what it's called.
+#[cfg(windows)]
+async fn rename_while_minimized(app: &mut Driver) {
+    one_session(app).await;
+    let window = windows::of(std::process::id()).unwrap() as isize;
+    windows::show(window, SW_MINIMIZE);
+    let hosts = app.hosts();
+    let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
+    let session = app.look(|pane, _| pane.key.session.clone());
+    link.rename(&session, "Another name").await.unwrap();
+    app.until_it("new name in the taskbar", |_, _| {
+        windows::title(window) == "Another name – Sepulkit"
+    })
+    .await;
+}
+
 #[cfg(windows)]
 async fn alerts(app: &mut Driver) {
     start(app).await;
@@ -1755,6 +1792,63 @@ async fn imported(app: &mut Driver) {
     app.press("enter");
     app.until_turns(2).await;
     app.picture("goes-on");
+}
+
+async fn new_user(app: &mut Driver) {
+    async fn until_choice(app: &mut Driver, what: What, choice: Choice) {
+        let is_chosen = |frame: &Frame, cx: &App| {
+            let about = frame.hosts().read(cx).here().about.as_ref();
+            let choices = about.and_then(|about| about.choices.as_ref());
+            choices.is_some_and(|choices| choices.of(what) == choice)
+        };
+        app.until_it("choice", is_chosen).await;
+    }
+    let (import, keep) = (("import-all", 0_usize), ("keep-cache", 1_usize));
+    // Whoever has used Copilot sees its sessions first.
+    app.until_there(import).await;
+    app.until_there(keep).await;
+    app.until_enabled(keep).await;
+    app.picture("1-asked");
+    // After the first click, the other question may be in the same place. If the user hasn't
+    // expected that, the second click doesn't answer it.
+    app.window(|window, cx| {
+        window.click(keep, cx);
+        window.click(import, cx);
+    });
+    until_choice(app, What::KeepCache, Choice::On).await;
+    assert!(app.is_there(import));
+
+    // The page for their first session has the rest, and doesn't wait for it.
+    app.press("ctrl-n");
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.until_there(import).await;
+    app.picture("2-first-session");
+    choose_folder(app).await;
+    app.until_there("trust").await;
+    assert!(!app.is_there(import), "one question at a time is enough");
+    app.click("trust");
+    app.until_editor().await;
+    app.until_there(import).await;
+    send(app, "Work", &[say("Done.")]).await;
+    app.until_turns(1).await;
+    until_choice(app, What::ImportAll, Choice::Open).await;
+
+    // Whoever goes on without an answer isn't asked before every session, but it's in the settings.
+    app.press("ctrl-n");
+    app.until_there(("found", 0_usize)).await;
+    assert!(!app.is_there(import));
+    // On a laptop, not all of them are on the screen.
+    #[cfg(not(target_os = "macos"))]
+    app.window(|window, _| window.resize(size(px(960.0), px(540.0))));
+    app.press("ctrl-,");
+    app.until_there(("import-all-0", 1_usize)).await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("3-settings");
+    app.click(("import-all-0", 1_usize));
+    until_choice(app, What::ImportAll, Choice::On).await;
+    app.click(("keep-cache-0", 0_usize));
+    until_choice(app, What::KeepCache, Choice::Off).await;
 }
 
 /// What the agent has said at the end.

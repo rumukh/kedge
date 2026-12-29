@@ -12,6 +12,7 @@ use gpui_kit::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        scroll::Scrollbar,
     },
     div,
     prelude::FluentBuilder as _,
@@ -22,13 +23,15 @@ use sepulkit_link::extension::SignIn;
 use super::{Drag, Frame};
 use crate::{
     key::HostId,
+    notice::Notice,
     sessions::{By, State},
     view::{
         commands::{self, Quit, tip},
         icon::Icon,
         list,
         look::{FIRST, Look as _},
-        notice::Notice,
+        notice::Bar,
+        pane::WIDEST,
         rest,
     },
 };
@@ -408,8 +411,10 @@ impl Frame {
         if !is_known {
             return div().into_any_element();
         }
-        div()
-            .size_full()
+        let choose = div()
+            .w_full()
+            .flex_1()
+            .py(cx.space(1.0))
             .flex()
             .flex_col()
             .items_center()
@@ -426,8 +431,39 @@ impl Frame {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.start(&HostId::here(), None, window, cx);
                     })),
-            )
-            .into_any_element()
+            );
+        // What a new user is asked comes a moment later than the rest, which stays where it is.
+        let first_run = self.first_run.read(cx).needs_room(cx).then(|| {
+            div()
+                .w_full()
+                .max_w(cx.space(WIDEST))
+                .min_h(cx.space(23.5))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .py(cx.space(1.5))
+                .child(self.first_run.clone())
+        });
+        let page = div()
+            .id("empty")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px(cx.space(1.5))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(choose)
+            .children(first_run);
+        let bar = div()
+            .absolute()
+            .inset_0()
+            .left_auto()
+            .w(px(12.0))
+            .child(Scrollbar::vertical(&self.scroll));
+        let page = div().relative().size_full().child(page).child(bar);
+        page.into_any_element()
     }
 }
 
@@ -527,17 +563,16 @@ impl Render for Frame {
         cx.defer_in(window, |this, window, cx| {
             this.look_after_focus(focused, window, cx)
         });
-        self.tell_title(window, cx);
         let (here, now) = (self.hosts.read(cx).here(), Instant::now());
-        let not_saved = self.not_saved.clone().map(Notice::NotSaved);
+        let not_saved = self.not_saved.clone().map(Bar::NotSaved);
         let own = [not_saved, self.safe_notice(cx)].into_iter().flatten();
-        let own = own.map(|notice| notice.show(here, cx).into_any_element());
+        let own = own.map(|bar| bar.show(here, cx).into_any_element());
         let shown = self.pane().map(|pane| pane.read(cx).host(cx));
         let shown = shown.filter(|host| !host.id.is_here());
         let hosts = [here].into_iter().chain(shown);
         let notices = hosts.filter_map(|host| {
-            let notice = Notice::of(host, now)?;
-            Some(notice.show(host, cx).into_any_element())
+            let bar = Bar::Host(Notice::of(host, now)?);
+            Some(bar.show(host, cx).into_any_element())
         });
         let notices: Vec<AnyElement> = own.chain(notices).collect();
         let side = self.state.list.is_open.then(|| self.side(cx));

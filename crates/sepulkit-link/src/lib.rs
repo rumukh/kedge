@@ -1,10 +1,12 @@
 //! How Sepulkit programs on one machine find each other and talk.
 //!
+//! - [`attention`]: what needs the user, for a phone in a pocket.
 //! - [`place`]: the folder of a host, and the name of its pipe.
 //! - [`pipe`]: the local connection, which only the current user can open.
 //! - [`extension`]: what Sepulkit adds to the Agent Host Protocol.
 //! - [`extensions`]: the same for the extensions that agents and users write.
 //! - [`client`]: what every client needs. It starts a host, reconnects and never loses a prompt.
+//! - [`choices`]: what a host only does by itself if the user wants to pay for it.
 //! - [`devices`]: what a host says about the devices that may connect to it.
 //! - [`files`]: names of files.
 //! - [`frugal`]: sockets that still work when the system has no memory left for them.
@@ -17,6 +19,8 @@
 //!
 //! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
 
+pub mod attention;
+pub mod choices;
 pub mod client;
 pub mod devices;
 pub mod extension;

@@ -93,6 +93,8 @@ pub struct ModelInfo {
     /// because the server then finds nothing in its cache. `None` if it still does, or if nobody
     /// knows the price.
     pub new_effort_price: Option<Cost>,
+    /// What each token costs that was in the last request, too. `None` if nobody knows.
+    pub cache_prices: Option<CachePrices>,
 }
 
 impl ModelInfo {
@@ -107,6 +109,15 @@ impl ModelInfo {
             ..price
         })
     }
+}
+
+/// What a token costs that the server has seen before.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CachePrices {
+    /// If it's still in the server's cache.
+    pub found: Cost,
+    /// If the server has forgotten it, so that it has to be read and kept once more.
+    pub forgotten: Cost,
 }
 
 /// With more input than this, every token of a request costs more, not only those above it.

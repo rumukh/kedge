@@ -337,6 +337,7 @@ mod tests {
             importing: None,
             running: running("one"),
             change: None,
+            choices: None,
             last_change: None,
         };
         let mut heard = Heard::now(&host);

@@ -1960,7 +1960,7 @@ fn what_ends_sepulkit_is_left_alone() {
             match news.recv_timeout(Duration::from_secs(60)).unwrap() {
                 News::Imported { session, imported } => results.push((session, Ok(imported.what))),
                 News::Failed { session, problem } => results.push((session.unwrap(), Err(problem))),
-                News::Finished { round } if round >= last => break,
+                News::Finished { round, .. } if round >= last => break,
                 _ => {}
             }
         }
@@ -2043,7 +2043,7 @@ fn only_what_was_asked_for_happens_in_the_background() {
             match next() {
                 News::Found { list, .. } => assert_eq!(list.sessions.len(), 2),
                 News::Imported { session, .. } => imported.push(session),
-                News::Finished { round } if round >= last => return imported,
+                News::Finished { round, .. } if round >= last => return imported,
                 News::Progress { .. } | News::Finished { .. } => {}
                 news => panic!("{news:?}"),
             }
@@ -2062,6 +2062,51 @@ fn only_what_was_asked_for_happens_in_the_background() {
     let mut imported = until(next_round);
     imported.sort();
     assert_eq!(imported, [ids[1], ids[0]]);
+}
+
+#[test]
+fn the_user_can_change_their_mind_during_an_import() {
+    let copilot = Copilot::new();
+    for number in 1..=3 {
+        copilot.session(number).prompt("Hi");
+    }
+    let sepulkit = Sepulkit::new(&copilot);
+    let (sender, news) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel();
+    let background = sepulkit.importer.start(false, move |news| {
+        let is_import = matches!(news, News::Imported { .. });
+        sender.send(news).unwrap();
+        if is_import {
+            may_go_on.recv().unwrap();
+        }
+    });
+    let next = || news.recv_timeout(Duration::from_secs(60)).unwrap();
+    // How many were imported until the end of a round, and whether that was everything.
+    let until_end = || {
+        let mut count = 0;
+        loop {
+            match next() {
+                News::Imported { .. } => {
+                    count += 1;
+                    go_on.send(()).unwrap();
+                }
+                News::Finished { has_all, .. } => return (count, has_all),
+                _ => {}
+            }
+        }
+    };
+    assert_eq!(until_end(), (0, false));
+
+    background.set_imports_all(true);
+    while !matches!(next(), News::Imported { .. }) {}
+    background.set_imports_all(false);
+    go_on.send(()).unwrap();
+    assert_eq!(until_end(), (0, false));
+    background.look_again();
+    assert_eq!(until_end(), (0, false));
+
+    background.set_imports_all(true);
+    assert_eq!(until_end(), (2, true));
 }
 
 /// The import would get them last.

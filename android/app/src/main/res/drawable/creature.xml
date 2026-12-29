@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The creature of `sepulkit.svg`. Its eyes are holes, so what's behind it is visible there. Android
+can cut off everything outside of the middle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="1.15"
+        android:scaleY="1.15"
+        android:translateX="17.2"
+        android:translateY="19.5">
+        <path
+            android:pathData="M26.65,13.25A5.4,5.4 0 1,1 35.32,18.26C33.2,20.6 32,21.6 32,25.4"
+            android:strokeWidth="4.2"
+            android:strokeColor="#ffffff"
+            android:strokeLineCap="round" />
+        <path
+            android:fillColor="#ffffff"
+            android:fillType="evenOdd"
+            android:pathData="M12.5,43.5C12.5,31.5 20.5,24.5 32,24.5S51.5,31.5 51.5,43.5C51.5,50.5 45.5,53.5 32,53.5S12.5,50.5 12.5,43.5ZM22,40a3.4,3.4 0 1,0 6.8,0a3.4,3.4 0 1,0 -6.8,0ZM35.2,40a3.4,3.4 0 1,0 6.8,0a3.4,3.4 0 1,0 -6.8,0Z" />
+    </group>
+</vector>

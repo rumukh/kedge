@@ -20,13 +20,15 @@ build = ["run", "--quiet", "--package", "sepulkit-package", "--", "version"]
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+# Whoever wants to draw with GPUI has to ask for the feature `view` of those crates that have one. The
+# Android app uses the rest of them.
 [workspace.dependencies]
 sepulkit-cli = { path = "crates/sepulkit-cli" }
 sepulkit-contain = { path = "crates/sepulkit-contain" }
 sepulkit-core = { path = "crates/sepulkit-core" }
-sepulkit-desktop = { path = "crates/sepulkit-desktop" }
+sepulkit-desktop = { path = "crates/sepulkit-desktop", default-features = false }
 sepulkit-easel = { path = "crates/sepulkit-easel" }
-sepulkit-editor = { path = "crates/sepulkit-editor" }
+sepulkit-editor = { path = "crates/sepulkit-editor", default-features = false }
 sepulkit-extension-messages = { path = "crates/sepulkit-extension-messages" }
 sepulkit-extensions = { path = "crates/sepulkit-extensions" }
 sepulkit-highlight = { path = "crates/sepulkit-highlight" }
@@ -34,15 +36,16 @@ sepulkit-host = { path = "crates/sepulkit-host" }
 sepulkit-import = { path = "crates/sepulkit-import" }
 sepulkit-instructions = { path = "crates/sepulkit-instructions" }
 sepulkit-link = { path = "crates/sepulkit-link" }
+sepulkit-mobile = { path = "crates/sepulkit-mobile" }
 sepulkit-models = { path = "crates/sepulkit-models" }
 sepulkit-package = { path = "crates/sepulkit-package" }
-sepulkit-panels = { path = "crates/sepulkit-panels" }
+sepulkit-panels = { path = "crates/sepulkit-panels", default-features = false }
 sepulkit-paths = { path = "crates/sepulkit-paths" }
 sepulkit-store = { path = "crates/sepulkit-store" }
 sepulkit-supervisor = { path = "crates/sepulkit-supervisor" }
 sepulkit-text = { path = "crates/sepulkit-text" }
 sepulkit-tools = { path = "crates/sepulkit-tools" }
-sepulkit-transcript = { path = "crates/sepulkit-transcript" }
+sepulkit-transcript = { path = "crates/sepulkit-transcript", default-features = false }
 
 ahp = "1.1"
 ahp-types = "1.1"
@@ -101,6 +104,12 @@ windows-sys = "0.101"
 inherits = "release"
 incremental = true
 codegen-units = 256
+
+# For the library in the Android app. People download it over mobile data, so it should be small.
+[profile.phone]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
 
 # With all debug information, build folders are about twice as large. This is enough for a backtrace
 # with functions and lines.

@@ -142,6 +142,8 @@ pub enum Job {
     TrustChanged,
     /// There are other models now.
     ModelsChanged,
+    /// The user has said whether long conversations are kept in the server's cache.
+    KeepingChanged,
     /// The agent may have to wait for another version of Sepulkit, or not any more. And it may have
     /// to know something about that.
     LookAtChange,
@@ -613,6 +615,12 @@ impl Actor {
             Job::Arrived(Arrival::Done(imported)) => self.has_arrived(imported),
             // It's only for what follows after every job.
             Job::ModelsChanged => {}
+            // With any input, the agent looks again what there's to do, and when.
+            Job::KeepingChanged => {
+                if let Some(open) = &mut self.open {
+                    open.report(Input::Wake);
+                }
+            }
             Job::LookAtChange => self.look_at_change(),
             Job::StopAsking => {
                 if let Some(open) = &mut self.open {
@@ -910,6 +918,7 @@ impl Actor {
     fn tell_deleted(&self, name: &str) {
         let host = &self.host;
         host.sessions.forget(self.id);
+        host.notices.set(host, self.id, None);
         let (session, chat) = (names::session_uri(name), names::chat_uri(name));
         let gone = StateAction::SessionChatRemoved(SessionChatRemovedAction { chat: chat.clone() });
         host.hub.publish(&session, &gone, None);

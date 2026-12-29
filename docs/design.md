@@ -77,6 +77,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `sepulkit-desktop` | The desktop app: the window with sessions, conversation and prompt |
 | `sepulkit-editor` | The prompt editor of the desktop app |
 | `sepulkit-highlight` | Colours code, line by line. For the transcript and the prompt editor |
+| `sepulkit-mobile` | The half of the [Android app](#android-app) that decides. The other half is in `android`, in Kotlin |
 | `sepulkit-panels` | What extensions add to the desktop app: panels, commands with keys, and the page with all extensions |
 | `sepulkit-easel` | Windows in memory, for pictures of panels without a screen |
 | `sepulkit-transcript` | Everything that shows a conversation in the desktop app |
@@ -220,13 +221,12 @@ Nothing else goes there by itself either: no search for files, no list of a fold
 
 **That's why a fresh stretch comes earlier after a long break:** already from 200,000 tokens on. A long break is at least an hour, and longer than the server's cache lasts. All of the conversation costs the full price then anyway, so there's no cheaper moment to clear something. While the user works, nothing is cleared before the limit.
 
-**While the user is away, Sepulkit keeps a conversation in Claude's cache.** Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Sepulkit sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Sepulkit does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
+**While the user is away, Sepulkit can keep a conversation in Claude's cache,** if they [want that](#what-costs-something-needs-a-yes). Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Sepulkit sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Sepulkit does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
 
 - **It's never too late.** Only the real time counts. If the computer has slept for too long, Sepulkit doesn't ask any more, because then this request would pay for everything.
 - **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see what it has cost.
 - **If it fails,** it isn't repeated before the next prompt. If the user has reached a limit or has no credits left, this session never does it again.
 - **After a new start,** the host only does this for sessions that somebody opens.
-- `{ "keep_cache": false }` in `settings.json` switches it off.
 
 With GPT-6.2 Sol, a long context would have cost about twice as much as the normal one.
 
@@ -285,10 +285,22 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 - **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once, even while the session waits for a slow disk.
 - **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
-- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices or move a session to a folder that the user may trust more. Each of their commands has the variable `SEPULKIT_AGENT`, whatever the last one has made of it, and `sepulkit` looks at it. If a command changes that, the check asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
+- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices, move a session to a folder that the user may trust more, or change [what costs something](#what-costs-something-needs-a-yes). Each of their commands has the variable `SEPULKIT_AGENT`, whatever the last one has made of it, and `sepulkit` looks at it. If a command changes that, the check asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
 - **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `sepulkit` in the wrong terminal once.
 - **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
 - **Who can connect** and what Sepulkit adds to AHP is in [ahp.md](ahp.md).
+
+### What costs something needs a yes
+
+Two things cost something while the user does nothing: [copying all of Copilot's sessions](#importing-copilot-sessions) needs disk space, 9 GB for 300 sessions, and [keeping conversations in the cache](#context) needs credits. So both are off until the user says yes.
+
+- **New users are asked once, where nobody works yet:** in the window on the page without a session and on the one for their first session, in a terminal before the first prompt. Nothing waits for the answer, and whoever ignores the question can go on at once. A script never hears of it.
+- **Nobody says yes by accident.** A question can come just where somebody is clicking or typing. So an answer only counts after the question was there for almost a second, as for an approval.
+- **Each question says what it costs,** with the user's own numbers: how many sessions there are and how large their copies would be, and what an hour costs and saves with their model. Without these numbers, there's no question. So nobody is asked about something that doesn't matter for them.
+- **It also says what we recommend.** Not to copy everything, because all sessions are in the list anyway, and one that somebody opens is there in less than a second. But to keep conversations, because an hour costs a fortieth of what it saves.
+- **Both can change at any time,** in the settings of the window or with `sepulkit settings`, and that counts at once. Only the user can do it, and no agent or device that may only watch.
+- **The answers are in `settings.json`,** as `import_in_background` and `keep_cache`. Earlier versions know these, so after the way back to one of them, a no is still a no. What a new user hasn't answered yet is in `host.json`.
+- **Whoever had Sepulkit before it asked keeps what they have.** Without an entry in their settings, both are on, as they always were. Somebody is new if there's neither a `host.json` nor a session. If the host can't read the settings, both are off.
 
 ## Extensions
 
@@ -571,8 +583,8 @@ Sepulkit brings over the sessions of the Copilot desktop app and CLI. It makes a
 **What the user sees:**
 
 - **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread. Until everything was imported once, the first list waits up to 3 seconds for a look at Copilot's folder. After that, it only waits for a moment. What's found later arrives by itself, and until then, the list says that some may be missing. `sepulkit list` shows that. With `--json`, it waits for up to 30 seconds, and fails if some may still be missing.
-- **They're converted in the background,** the newest first. Sepulkit starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
-- **One that isn't converted yet** shows its most recent part in less than a second. Sepulkit reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
+- **A session is copied when somebody opens it.** If the user [wants a copy of everything](#what-costs-something-needs-a-yes), Sepulkit makes the others in the background, the newest first, and looks for something new when a client connects or asks.
+- **One that isn't copied yet** shows its most recent part in less than a second. Sepulkit reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
 - **The user can go on with every session.** Often its model or its folder is gone. Sepulkit says so, and the user chooses another one.
 - **A session keeps its model,** how hard that thinks, and whether it has a [long context](#context). Until somebody chooses in Sepulkit how long a conversation may get, new sessions get what was last chosen in Copilot.
 - **Images come along,** also those that Copilot only knows by their path: files that the user has attached, and what an agent has published in the desktop app, made with a tool for that or named in an answer. They can be gone tomorrow, so Sepulkit keeps a copy. If one is gone already, or isn't what it was at that time, its place says so. The words with which an agent has published something are there like those of any other answer.
@@ -607,6 +619,7 @@ The user works with the sessions on another device as if they were here: in the 
 - **The code isn't a part of the command,** because shells remember their commands, and other users of the computer can see them.
 - **Why it isn't shorter:** a short code needs a special key exchange. The one for Rust that was audited, `opaque-ke`, depends on a library whose calculations can [give secrets away through the time that they take](https://rustsec.org/advisories/RUSTSEC-2026-0387), and nobody has audited `spake2`. With enough random bits, ordinary TLS is enough, and most people copy the code anyway.
 - **A server has several addresses,** and they change. It tells its devices all of them, while pairing and whenever there are new ones, and they try them side by side.
+- **Nobody wants to type that on a phone,** so `sepulkit pair` and the window also show the code and the addresses as a QR code. It isn't a link, because any app on a phone can register for a kind of link, and whoever gets the code first has the computer. Only the camera inside of Sepulkit's own app understands it.
 
 **The connection** is TLS 1.3 with raw public keys instead of certificates (RFC 7250). The keys are Ed25519, and the exchange combines X25519 with ML-KEM-768, so that recordings stay secret even if somebody has a quantum computer one day. Each side accepts exactly the one key that it knows. Nobody can come back without a whole handshake, so a removed device can't use an old ticket. The library is `rustls`, which was [audited](https://github.com/rustls/rustls/blob/main/audit/TLS-01-report.pdf), with AWS-LC, which Sepulkit already uses to talk to the models.
 
@@ -655,7 +668,42 @@ If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.
 
 Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `sepulkit-tests/tests/all/speed.rs`.
 
+**A phone in a pocket** can't follow everything, because each message wakes it up. So it has a second connection that only says what needs the user: a question of an agent, a failure, or an answer that nobody has seen yet.
+
+- **It's silent as long as nobody is needed,** whatever the agents do. The host waits two seconds before it says something, so a phone doesn't ring for what the user sees or answers at once at the computer.
+- **The host says all of it each time.** So a client that comes back doesn't need to know what has happened in between. A host that has just started says that it doesn't know everything yet, and until then, no notification disappears.
+- **Nobody notices when it breaks.** Networks forget silent connections and tell nobody. So the phone asks now and then whether the host is still there, and looks for it if there's no answer. If a server is off for the night, that takes four seconds each time.
+- **When a device was there for the last time** is the time of its last word, also for such a connection. For a lost phone, that matters.
+
 What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.
+
+## Android app
+
+It shows what the agents do on the user's computers, and lets them answer, write and stop from their phone. No agent runs on the phone, and nothing goes through Google or any other server. [android.md](android.md) says how to build and test it.
+
+- **Two halves.** Rust decides, with the same code as the desktop app: connections, the list of sessions, the rows of a conversation, when a button counts, and how prompts get to a host. Kotlin with Jetpack Compose draws that. They send each other messages and never wait for each other, so typing and scrolling don't depend on the network.
+- **Android ends apps whenever it likes.** Drafts, prompts that wait, the place in a conversation and what the phone has rung for are on its disk before that can matter. If nothing gets there, for example because the disk is full, the app says so.
+- **The key of the phone** is encrypted with one in the Android Keystore, which nobody can copy. None of it is ever in a backup.
+- **Before a computer does something,** the phone makes sure who's there, unless somebody has unlocked it in the last five minutes. The user can change that. Reading, denying and stopping always work.
+- **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that. Nothing of another app can be above it either: Android takes that away, and before Android 12, such an answer doesn't count. TalkBack says what a diff adds and removes.
+- **Without a connection,** what's on the screen stays there, and says since when it's old. What the user writes waits. An answer to a question doesn't: it would only count later, when nobody expects it any more, so the user learns at once that it doesn't.
+- **What a computer needs** is said in the list and in its conversations: a sign-in, or a decision about commands that keep it from changing to another version. The user can do that from here, because maybe nobody is there. The words and the rules for it are the same as in the window.
+- **Images** are loaded when somebody is about to see them, and Android may delete them again at any time. The user's own pictures are made ready for a model on the phone, and the place where a photo was taken stays there. Like the text, they wait for a connection.
+- **A release of the rest never waits for the app.** The app follows a few minutes later, signed with a key that only the jobs of a tag can use. It looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
+
+**While nobody looks at it,** only the [small connection](#remote-control) stays. The user chooses how they hear from their agents:
+
+| | What Android needs for it |
+|---|---|
+| At once | A service with a small notification that's always there, and no limits for its battery. Then the app also keeps its network while the phone sleeps |
+| Within a quarter of an hour | Only an alarm. Android can take up to 18 minutes |
+| Not at all | Nothing. The user only hears something while the app is open |
+
+- **Each reason rings once,** also if Android has ended the app in between. Of several new ones, only the most urgent one makes a sound.
+- **Nothing rings for whoever sees it already,** in the list or in the conversation. But if nobody has touched the phone for a minute, they may be gone, although the screen is still on.
+- **Some makers stop every app while the phone is locked,** also one with such a service, and its alarm is gone after that. A vivo X300 Pro with OriginOS 7 does it within three seconds. If the user lets the app use the battery in the background, it rings two seconds after the question, as it should. So the app says what to choose on such a phone. If it wasn't able to work for half an hour, the list says from when to when, and leads to that choice.
+- **What's on its way still gets there.** Whoever allows something and puts the phone away at once doesn't have to think about it: the large connection stays until the host has answered. If that takes longer than a minute, the phone asks again.
+- **A locked phone** only says that an agent needs an answer, and not which one or what for, if the user has told Android to hide such things.
 
 ## Speed budgets
 
@@ -677,7 +725,7 @@ Measured with release builds on a 60 Hz display.
 
 ## Not in v1
 
-Other model providers, other import sources, OS sandbox, direct connections without a private network, MCP, sub-agents, mobile app, worktree management and signed installers.
+Other model providers, other import sources, OS sandbox, direct connections without a private network, MCP, sub-agents, worktree management and signed installers. The [Android app](#android-app) comes when it's ready, and v1 doesn't wait for it.
 
 The OS sandbox comes first after v1. Until then, the check for irreversible commands is a seat belt, not a security boundary: a script can get around it.
 

@@ -20,13 +20,15 @@ use rustyline::{
     validate::Validator,
 };
 pub use sepulkit_link::text::clean;
-use sepulkit_link::text::is_tricky;
+use sepulkit_link::{remote::invitation::Squares, text::is_tricky};
 
 use crate::{editor, images::Image, terminal::AsBefore, transcript::Screen};
 
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const PLAIN: &str = "\x1b[0m";
+/// Black on the lightest white.
+const DARK_ON_LIGHT: &str = "\x1b[30;107m";
 
 /// Prints to the standard output. A script gets exactly this text, and a person sees it
 /// [`clean`].
@@ -66,6 +68,39 @@ fn write_out(text: &str) {
     }
     note(&format!("sepulkit: Can't write the output: {error}"));
     end(1);
+}
+
+/// Prints a QR code. It's dark on light in every terminal, because many cameras need that. Does nothing
+/// if nobody could point a camera at it, and returns whether it's there.
+pub fn print_squares(squares: &Squares) -> bool {
+    let has_color = anstream::stdout().current_choice() != anstream::ColorChoice::Never;
+    let is_seen = has_color && io::stdout().is_terminal();
+    if is_seen {
+        for line in lines_of(squares) {
+            write_out(&format!("  {DARK_ON_LIGHT}{line}{PLAIN}\n"));
+        }
+    }
+    is_seen
+}
+
+/// Each character is two squares, one above the other.
+fn lines_of(squares: &Squares) -> Vec<String> {
+    /// A camera needs some space around it.
+    const EDGE: i32 = 2;
+    let all = -EDGE..squares.side() + EDGE;
+    let line = |y: i32| {
+        let both = all
+            .clone()
+            .map(|x| (squares.is_dark(x, y), squares.is_dark(x, y + 1)));
+        both.map(|both| match both {
+            (true, true) => '█',
+            (true, false) => '▀',
+            (false, true) => '▄',
+            (false, false) => ' ',
+        })
+        .collect()
+    };
+    all.clone().step_by(2).map(line).collect()
 }
 
 fn end(code: i32) -> ! {
@@ -354,4 +389,30 @@ fn quoted(text: &str) -> String {
 /// Whether a person is in front of this program.
 pub fn has_user() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
+#[cfg(test)]
+mod tests {
+    use sepulkit_link::remote::{address::Address, code::Code, invitation::Invitation};
+
+    use super::*;
+
+    #[test]
+    fn a_character_is_two_squares() {
+        let address = Address::new("192.168.1.20", 7373);
+        let code = Code::random().unwrap();
+        let squares = Invitation::new(code, [address]).squares().unwrap();
+        let lines = lines_of(&squares);
+        let side = squares.side() + 4;
+        assert_eq!(lines.len() as i32, (side + 1) / 2);
+        let lines: Vec<Vec<char>> = lines.iter().map(|line| line.chars().collect()).collect();
+        for (at, line) in lines.iter().enumerate() {
+            assert_eq!(line.len() as i32, side);
+            for (x, shown) in line.iter().enumerate() {
+                let is_dark = |below: i32| squares.is_dark(x as i32 - 2, at as i32 * 2 - 2 + below);
+                assert_eq!(matches!(shown, '█' | '▀'), is_dark(0));
+                assert_eq!(matches!(shown, '█' | '▄'), is_dark(1));
+            }
+        }
+    }
 }

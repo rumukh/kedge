@@ -69,6 +69,13 @@ sudo ufw allow from 192.168.0.0/16 to any port 7373 proto tcp
 
 With [Tailscale](https://tailscale.com) on both, your PC also finds the server when it's somewhere else. There's nothing to set for that. Never open the port to the internet: Sepulkit doesn't answer addresses from there anyway.
 
+4. **Say what it may do by itself.** While you're away, Sepulkit can keep long conversations in the model's cache. That costs a few credits, and saves many more when you come back. On a new server, it only does that after a yes: it asks before your first session there, or you say it now.
+
+   ```sh
+   sepulkit settings                  # what there is, and what it costs
+   sepulkit settings keep-cache on
+   ```
+
 ## Use it
 
 In the desktop app, the sessions of the server are in the list, with its name next to them. Ctrl+Shift+N starts a new one there. In a terminal on the PC, with the name that `sepulkit pair` has shown:

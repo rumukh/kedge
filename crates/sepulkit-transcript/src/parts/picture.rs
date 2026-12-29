@@ -7,6 +7,7 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+#[cfg(feature = "view")]
 use gpui_kit::RenderImage;
 
 use crate::pixels;
@@ -21,7 +22,10 @@ pub struct Picture {
     /// How large it is if there's enough space.
     pub width: f32,
     pub height: f32,
+    #[cfg(feature = "view")]
     pub image: Arc<RenderImage>,
+    /// How many bytes its pixels need.
+    memory: usize,
     /// What it was made from.
     source: u64,
 }
@@ -69,11 +73,7 @@ impl Pictures {
 
     /// How many bytes their pixels need.
     pub fn memory(&self) -> usize {
-        let sizes = self.known.values().map(|picture| {
-            let pixels = picture.image.size(0);
-            (pixels.width.0.max(0) as usize) * (pixels.height.0.max(0) as usize) * 4
-        });
-        sizes.sum()
+        self.known.values().map(|picture| picture.memory).sum()
     }
 }
 
@@ -93,10 +93,13 @@ impl Picture {
         if dense.0 < real.0 {
             decoded = pixels::shrink(decoded, dense.0.ceil() as u32, dense.1.ceil() as u32);
         }
+        let pixels = decoded.into_rgba8();
         Ok(Self {
             width,
             height,
-            image: pixels::for_screen(decoded.into_rgba8()),
+            memory: pixels.len(),
+            #[cfg(feature = "view")]
+            image: pixels::for_screen(pixels),
             source,
         })
     }
@@ -109,9 +112,11 @@ mod tests {
     use super::*;
     use crate::pixels::samples::{claims_to_be_huge, encoded};
 
-    fn size(picture: &Picture) -> (f32, f32, i32) {
-        let pixels = picture.image.size(0);
-        (picture.width, picture.height, pixels.width.0)
+    /// How large it is, and how many pixels there are from left to right.
+    fn size(picture: &Picture) -> (f32, f32, u32) {
+        let pixels = picture.memory as f32 / 4.0;
+        let dense = (pixels * picture.width / picture.height).sqrt();
+        (picture.width, picture.height, dense.round() as u32)
     }
 
     #[test]

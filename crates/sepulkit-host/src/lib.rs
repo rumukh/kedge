@@ -8,7 +8,7 @@
 //! - [`imports`]: the sessions that other programs have recorded.
 //! - [`branches`]: the chats of sub-agents, which can only be read.
 //! - [`extensions`]: programs in TypeScript that change Sepulkit while it runs.
-//! - [`shared`]: the channels that belong to no session.
+//! - [`shared`]: the channels that belong to no session. [`notices`]: what needs the user.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
 //! - [`devices`]: the other devices that may connect, and [`network`]: how they get in.
 //!   [`take_back`]: what ends when one of them loses its rights.
@@ -22,6 +22,7 @@
 
 mod branches;
 mod catalogue;
+mod choices;
 mod connection;
 mod content;
 mod costs;
@@ -40,6 +41,7 @@ mod memory;
 mod models;
 mod names;
 mod network;
+mod notices;
 mod once;
 mod program;
 mod prompts;
