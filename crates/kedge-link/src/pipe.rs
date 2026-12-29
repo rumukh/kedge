@@ -486,6 +486,7 @@ mod system {
     };
 
     use super::Stream;
+    use crate::frugal::Frugal;
 
     /// A connection is ready at once, because the host doesn't have to do anything for it. But if
     /// the host dies in this moment, macOS sometimes leaves one behind that never gets ready and
@@ -521,7 +522,7 @@ mod system {
                 match check(&stream, "a client") {
                     // It has gone already. On macOS, nobody can say any more who it was.
                     Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
-                    checked => return checked.map(|()| Stream::new(stream)),
+                    checked => return checked.map(|()| Stream::new(Frugal::new(stream))),
                 }
             }
         }
@@ -532,7 +533,7 @@ mod system {
         let connected = connected.unwrap_or_else(|_| Err(io::ErrorKind::ConnectionReset.into()));
         let checked = connected.and_then(|stream| {
             check(&stream, "the Kedge host")?;
-            Ok(Stream::new(stream))
+            Ok(Stream::new(Frugal::new(stream)))
         });
         checked.map_err(|error| match error.kind() {
             // It was there, and now it's gone.

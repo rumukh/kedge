@@ -401,6 +401,9 @@ pub struct Stretch {
     /// stretch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_at: Option<usize>,
+    /// Which messages of the history are results of calls that the user didn't allow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub against: Vec<usize>,
     /// The rest of the state, so that nothing before this record has to be read again.
     pub carried: Carried,
 }
@@ -417,6 +420,7 @@ impl Stretch {
             cleared_images: self.cleared_images,
             summary: self.summary,
             summary_at: None,
+            against: Vec::new(),
             carried: Carried::new(self.carried.model.clone()),
         }
     }

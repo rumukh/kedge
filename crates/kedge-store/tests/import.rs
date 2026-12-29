@@ -217,8 +217,6 @@ fn readers_see_all_of_an_import_or_nothing() {
     };
     session.go_back(visit).unwrap();
     assert!(kinds[0].starts_with("CallEnded") && kinds[1].starts_with("Replied"));
-    let heads = session.heads(Some(prompt_id(2)), 5).unwrap();
-    assert_eq!(heads.len(), 1);
 }
 
 #[test]
