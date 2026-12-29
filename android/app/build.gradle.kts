@@ -3,6 +3,7 @@ import javax.inject.Inject
 plugins {
     alias(libs.plugins.android)
     alias(libs.plugins.compose)
+    alias(libs.plugins.licensee)
     alias(libs.plugins.serialization)
 }
 
@@ -16,9 +17,8 @@ val appVersion: Provider<String> =
         Regex("(?m)^version = \"(.+)\"$").find(text)!!.groupValues[1]
     }
 
-/** The processors of phones, and of the emulator on a PC. `-Pabis=x86_64` builds only that one. */
-val abis: List<String> =
-    providers.gradleProperty("abis").getOrElse("arm64-v8a,x86_64").split(",")
+/** The processors of phones. The emulator on a PC needs `-Pabis=x86_64`. */
+val abis: List<String> = providers.gradleProperty("abis").getOrElse("arm64-v8a").split(",")
 
 android {
     namespace = packageName
@@ -33,10 +33,22 @@ android {
         minSdk = 29
         // From 37 on, an app has to ask before it may reach something in the same network.
         targetSdk = 36
-        versionCode = 1
+        // Android only installs what has a higher number than what's there.
+        versionCode = providers.gradleProperty("number").getOrElse("1").toInt()
         versionName = appVersion.get()
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += abis }
+    }
+
+    // Whoever publishes the app has a key for that, and says where it is. Without one, it's signed with
+    // the key for tests that everybody has. Android never lets one of the two replace the other.
+    val key: String? = System.getenv("PHONE_KEY")
+    if (key != null) {
+        signingConfigs.create("release") {
+            storeFile = file(key)
+            storePassword = System.getenv("PHONE_KEY_PASSWORD")
+            keyAlias = "release"
+            keyPassword = System.getenv("PHONE_KEY_PASSWORD")
+        }
     }
 
     buildTypes {
@@ -44,12 +56,17 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            signingConfig = signingConfigs.getByName(if (key != null) "release" else "debug")
         }
     }
 
     buildFeatures {
         buildConfig = true
     }
+
+    // The library is compressed, so the download is only half as large. Google's shop would do that by
+    // itself, but the app isn't there.
+    packaging.jniLibs.useLegacyPackaging = true
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -81,6 +98,13 @@ kotlin {
     }
 }
 
+// The same rule as in `deny.toml`: only permissive licences. Anything else is a decision for the owner.
+licensee {
+    allow("Apache-2.0")
+    allow("BSD-3-Clause")
+    allow("MIT")
+}
+
 dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.androidx.activity)
@@ -99,9 +123,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
 
-    androidTestImplementation(platform(libs.compose.bom))
-    androidTestImplementation(libs.androidx.test.runner)
-    androidTestImplementation(libs.compose.test)
 
     debugImplementation(libs.compose.test.manifest)
 }
@@ -143,7 +164,7 @@ constructor(private val exec: ExecOperations, private val files: FileSystemOpera
                 workingDir(workspace)
                 commandLine("cargo", "rustc", "--package", "kedge-mobile", "--lib", "--locked")
                 args("--target", target, "--crate-type", "cdylib")
-                if (optimizes.get()) args("--release")
+                if (optimizes.get()) args("--profile", "phone")
                 environment("ANDROID_NDK_HOME", ndk.get().asFile.path)
                 environment("AR_$name", tools.resolve("bin/llvm-ar$program").path)
                 environment("CC_$name", clang)
@@ -154,7 +175,7 @@ constructor(private val exec: ExecOperations, private val files: FileSystemOpera
         files.sync {
             into(libraries)
             for ((abi, target) in targets.get()) {
-                val folder = if (optimizes.get()) "release" else "debug"
+                val folder = if (optimizes.get()) "phone" else "debug"
                 from(built.file("$target/$folder/libkedge_mobile.so")) { into(abi) }
             }
         }

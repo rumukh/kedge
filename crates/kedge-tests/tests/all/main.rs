@@ -1,5 +1,6 @@
 //! Tests of the whole of Kedge. Every test starts a real host, see `rig`.
 
+mod android;
 mod beyond;
 mod boards;
 mod changes;

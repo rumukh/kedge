@@ -1,6 +1,7 @@
 [versions]
 android = "9.5.3"
 kotlin = "2.5.0"
+licensee = "1.14.1"
 
 activity = "1.13.1"
 composeBom = "2026.12.00"
@@ -12,7 +13,6 @@ serialization = "1.13.0"
 
 junit = "4.13.2"
 robolectric = "4.18.1"
-testRunner = "1.7.0"
 
 [libraries]
 androidx-activity = { module = "androidx.activity:activity-compose", version.ref = "activity" }
@@ -27,7 +27,6 @@ compose-ui = { module = "androidx.compose.ui:ui" }
 coroutines = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
 
-androidx-test-runner = { module = "androidx.test:runner", version.ref = "testRunner" }
 compose-test = { module = "androidx.compose.ui:ui-test-junit4" }
 compose-test-manifest = { module = "androidx.compose.ui:ui-test-manifest" }
 junit = { module = "junit:junit", version.ref = "junit" }
@@ -36,4 +35,5 @@ robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectr
 [plugins]
 android = { id = "com.android.application", version.ref = "android" }
 compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+licensee = { id = "app.cash.licensee", version.ref = "licensee" }
 serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }

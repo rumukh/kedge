@@ -104,6 +104,12 @@ inherits = "release"
 incremental = true
 codegen-units = 256
 
+# For the library in the Android app. People download it over mobile data, so it should be small.
+[profile.phone]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+
 # With all debug information, build folders are about twice as large. This is enough for a backtrace
 # with functions and lines.
 [profile.dev]
