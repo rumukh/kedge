@@ -671,10 +671,16 @@ impl<'a> Parser<'a> {
                 _ => false,
             };
             if may_be_home && self.reader.peek() == Some('~') {
-                let after = self.reader.rest()[1..].chars().next();
-                if after.is_none_or(|after| after == '/' || ends_word(after)) {
-                    self.reader.next();
+                // `~bob` is somebody else's.
+                let rest = &self.reader.rest()[1..];
+                let end = rest.find(|char| !is_name(char)).unwrap_or(rest.len());
+                let (user, after) = rest.split_at(end);
+                if after.is_empty() || after.starts_with('/') || after.starts_with(ends_word) {
+                    self.reader.at += 1 + end;
                     word.pieces.push(Piece::Home);
+                    if !user.is_empty() {
+                        word.pieces.push(Piece::Text(format!("/../{user}")));
+                    }
                 }
             }
             match self.reader.peek() {
@@ -1111,7 +1117,7 @@ mod tests {
     fn expansions_are_recognised() {
         check(
             r#"rm "$A/b" ${B} ${C:-x y} ${D%/} ${E/a/b} ${F:?no} $1 $((1 + 2)) ~ ~/x ~user a~"#,
-            "rm $A/b $B $C:x y $D%/ ? $F:? $1 ? {home} {home}/x ~user a~",
+            "rm $A/b $B $C:x y $D%/ ? $F:? $1 ? {home} {home}/x {home}/../user a~",
         );
         check(
             r#": "${A:=x}" ${B=~/y} "$@" ${1} ${*:2} $0$#$?"#,

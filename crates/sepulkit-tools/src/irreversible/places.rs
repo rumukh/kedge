@@ -3,7 +3,7 @@
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use super::{
@@ -22,6 +22,8 @@ pub enum Harm {
     Deletes,
     /// The content of a file.
     Replaces,
+    /// The same, but if a link is there, only that gets another target.
+    Links,
     /// Takes something to where temporary files are, so it could be gone soon.
     Discards,
     /// The permissions of everything in a folder.
@@ -96,6 +98,7 @@ impl<'a> Places<'a> {
                 path: path.into(),
                 kind: Kind::Nothing,
                 is_recent: false,
+                is_link: false,
             }
         } else {
             (self.situation.look)(path)
@@ -117,7 +120,7 @@ impl<'a> Places<'a> {
             Spot::Elsewhere(folder, extent) => {
                 let is_temporary = is_temporary_elsewhere(&folder, extent);
                 // Whether there's something to replace can't be seen from here.
-                if is_temporary || matches!(harm, Harm::Replaces | Harm::Resets) {
+                if is_temporary || matches!(harm, Harm::Replaces | Harm::Links | Harm::Resets) {
                     return Ok(());
                 }
                 if is_remote {
@@ -133,7 +136,7 @@ impl<'a> Places<'a> {
         };
         let does = match harm {
             Harm::Deletes => "deletes",
-            Harm::Replaces => "replaces",
+            Harm::Replaces | Harm::Links => "replaces",
             Harm::Discards => "moves",
             Harm::Opens => "changes the permissions of everything in",
             Harm::Resets => "throws away changes in",
@@ -159,7 +162,7 @@ impl<'a> Places<'a> {
                 let is_own = |own: &Path| folder.starts_with(own);
                 (self.is_home || !is_own(self.situation.project))
                     && !scratch.is_some_and(is_own)
-                    && self.is_temporary(&folder, Extent::Unclear)
+                    && (self.is_temporary(&folder, Extent::Unclear) || self.is_cache(&folder))
             }
             Spot::Elsewhere(folder, _) => is_temporary_elsewhere(&folder, Extent::Unclear),
             Spot::Nothing | Spot::System => false,
@@ -179,7 +182,7 @@ impl<'a> Places<'a> {
         extent: Extent,
     ) -> Result<Option<&'static str>, String> {
         let mut found = self.look(path);
-        if matches!(harm, Harm::Deletes | Harm::Discards)
+        if matches!(harm, Harm::Deletes | Harm::Discards | Harm::Links)
             && extent == Extent::Itself
             && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         {
@@ -194,6 +197,13 @@ impl<'a> Places<'a> {
         // What isn't there can't get lost, and a folder isn't replaced by a file. Agents often
         // write helpers outside of the project, and it would be tiresome to be asked each time
         // that one of them changes.
+        if harm == Harm::Links && found.is_link {
+            return Ok(None);
+        }
+        let harm = match harm {
+            Harm::Links => Harm::Replaces,
+            harm => harm,
+        };
         let is_there = match extent {
             Extent::Itself => found.kind == Kind::File,
             Extent::Content | Extent::Some { .. } => found.kind == Kind::Folder,
@@ -223,16 +233,23 @@ impl<'a> Places<'a> {
             if !extent.is_partial() && own.are_in(path) {
                 return Err(trust::OWN.into());
             }
-            return Ok(if !extent.is_partial() && project.starts_with(path) {
-                Some(", which is the whole project")
-            } else if self.has_history(path, extent) {
-                Some(", and with it the project's history")
-            } else {
-                None
-            });
+            return Ok(
+                if !extent.is_partial() && self.situation.session.starts_with(path) {
+                    Some(", which is the whole project")
+                } else if self.has_history(path, extent) {
+                    Some(", and with it the project's history")
+                } else {
+                    None
+                },
+            );
         }
         let has_project = !extent.is_partial() && project.starts_with(path);
         if !has_project && self.is_temporary(path, extent) {
+            return Ok(None);
+        }
+        // Everybody knows what these are for, but some still keep something there.
+        let is_scrap = found.is_recent && is_usual_scrap(path);
+        if harm == Harm::Deletes && (is_scrap || self.is_cache(path)) {
             return Ok(None);
         }
         Ok(Some(match is_in_project {
@@ -267,6 +284,17 @@ impl<'a> Places<'a> {
         let is_in =
             |folder: &PathBuf| path.starts_with(folder) && (path != folder || extent.is_partial());
         folders.iter().any(is_in)
+    }
+
+    /// Whether package managers and the like get it again by themselves.
+    fn is_cache(&self, path: &Path) -> bool {
+        let Some(home) = self.situation.start.home.as_deref() else {
+            return false;
+        };
+        let home = self.look(Path::new(home)).path;
+        let mut caches = CACHES.split_whitespace();
+        path.strip_prefix(home)
+            .is_ok_and(|inside| caches.any(|cache| inside.starts_with(cache)))
     }
 
     fn locate(&self, path: &str, is_remote: bool) -> Spot {
@@ -355,6 +383,30 @@ impl<'a> Places<'a> {
             Spot::Elsewhere(folder.into(), extent)
         }
     }
+}
+
+/// In the home folder.
+const CACHES: &str = ".npm/_cacache .npm/_npx .npm/_logs .cache/pip .cache/uv .cache/yarn .cache/pnpm \
+     .cache/go-build .cache/node-gyp .cache/pre-commit .cache/ccache .cache/sccache \
+     .cache/typescript .cache/ms-playwright .cache/puppeteer .cache/Cypress .gradle/caches \
+     .gradle/daemon .nuget/packages .cargo/registry .bun/install/cache Library/Caches/pip \
+     Library/Caches/uv Library/Caches/Yarn Library/Caches/pnpm Library/Caches/Homebrew \
+     Library/Caches/go-build Library/Caches/ms-playwright Library/Developer/Xcode/DerivedData \
+     AppData/Local/npm-cache AppData/Local/pip/Cache AppData/Local/uv/cache \
+     AppData/Local/Yarn/Cache AppData/Local/NuGet/v3-cache AppData/Local/NuGet/Cache \
+     AppData/Local/go-build AppData/Local/node-gyp/Cache AppData/Local/ms-playwright";
+
+/// Whether it's in `C:\temp` or `C:\tmp`.
+fn is_usual_scrap(path: &Path) -> bool {
+    let mut parts = path
+        .components()
+        .skip_while(|part| matches!(part, Component::Prefix(_) | Component::RootDir));
+    let first = parts
+        .next()
+        .map(|part| part.as_os_str().to_ascii_lowercase());
+    cfg!(windows)
+        && first.is_some_and(|first| first == "temp" || first == "tmp")
+        && parts.next().is_some()
 }
 
 /// The same as [`Places::is_temporary`] for a computer that nobody can look at from here.

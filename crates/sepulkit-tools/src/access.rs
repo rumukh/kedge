@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     blocking,
     files::{self, explain},
-    irreversible::{Found, Language, Situation, Start, why_ask},
+    irreversible::{Found, Language, Situation, Start, read_settings, why_ask},
     paths,
     process::{End, Launch, Running, Stop, Variables, no_error_dialogs},
     shell::{OwnPrograms, variables},
@@ -274,12 +274,14 @@ impl Access {
                 // It's only about the words, and bash has the simplest way to write them.
                 language: Language::Bash,
                 project: &project,
+                session: &project,
                 scratch: None,
                 folder: &project,
                 variable: &variable,
                 start: &Start::of(&variable),
                 own_settings: &self.own_settings.get(),
                 look: &|path| Found::from(&project, path),
+                read: &|path| read_settings(&project, path),
             },
         )
     }

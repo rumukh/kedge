@@ -10,6 +10,7 @@ use super::{Found, Kind, Language, Situation, Start, may_change, why_ask};
 use crate::trust::OwnSettings;
 
 mod detours;
+mod harmless;
 
 /// The user's home folder. The project is in it.
 const HOME: &str = if cfg!(windows) {
@@ -64,6 +65,7 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
     action(&Situation {
         language,
         project: &home.join("project"),
+        session: &home.join("project"),
         scratch: Some(&home.join(".sepulkit/scratch/mine")),
         folder: &home.join("project"),
         variable: &variable,
@@ -77,6 +79,7 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
             ])
         }),
         look,
+        read: &|_| None,
     })
 }
 
@@ -153,6 +156,7 @@ fn the_scratch_folder_of_the_session() {
     let reason = with_situation(&everything_exists, Language::Bash, |it| {
         let it = Situation {
             project: &project,
+            session: &project,
             scratch: Some(&scratch),
             ..*it
         };
@@ -196,6 +200,7 @@ fn everything_exists(path: &Path) -> Found {
     Found {
         kind,
         is_recent: text.contains("today"),
+        is_link: text.ends_with("link"),
         path: real,
     }
 }
@@ -209,6 +214,7 @@ fn little_exists(path: &Path) -> Found {
     Found {
         kind: if exists { Kind::Folder } else { Kind::Nothing },
         is_recent: false,
+        is_link: false,
         path: real,
     }
 }
@@ -923,7 +929,7 @@ fn replacing_outside() {
         cp -t ~/docs a.txt b.txt                                ## outside
         mv a.txt ~/b.txt                                        ## outside
         sed -i 's/a/b/' ~/notes.txt                             ## outside
-        sed -i.bak -e 's/a/b/' x.txt ~/notes.txt                ## outside
+        sed -i -e 's/a/b/' x.txt ~/notes.txt                    ## outside
         perl -pi -e 's/a/b/' ~/notes.txt                        ## outside
         truncate -s 0 ~/notes.txt                               ## outside
         curl -fsSLo ~/notes.txt https://example.com             ## outside
@@ -1196,7 +1202,7 @@ fn deleting_elsewhere() {
         docker system prune -a --volumes                        ## isn't part of the project
         docker compose down -v                                  ## isn't part of the project
         docker stack rm x                                       ## on a server
-        rclone sync a remote:b                                  ## on a server
+        rclone sync a remote:b                                  ## only on the server
         aws ecr batch-delete-image --repository-name x          ## on a server
         ssh me@host 'redis-cli flushall'                        ## from a database
         ssh me@host "psql app -c 'DROP TABLE users'"            ## from a database

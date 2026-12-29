@@ -53,8 +53,10 @@ pub enum Language {
 /// Where a command would run.
 pub struct Situation<'a> {
     pub language: Language,
-    /// The trusted folder, by its real name.
+    /// What the agent may change as it likes, by its real name.
     pub project: &'a Path,
+    /// The session's folder. It can also be one in the project.
+    pub session: &'a Path,
     /// The one for files that only this session needs, if there's a session. Also by its real name.
     pub scratch: Option<&'a Path>,
     /// The current folder of the shell.
@@ -64,6 +66,33 @@ pub struct Situation<'a> {
     pub start: &'a Start,
     pub own_settings: &'a OwnSettings,
     pub look: &'a dyn Fn(&Path) -> Found,
+    /// Reads a small file with settings.
+    pub read: &'a dyn Fn(&Path) -> Option<String>,
+}
+
+/// All of the checkout that a session's folder is in, if the user trusts that as well. Otherwise it's
+/// only the folder. Both have to be real. Whoever has a repository for all of their home folder still
+/// has other things in there, so that never counts.
+pub fn project(folder: &Path, trusted: Option<&Path>, start: &Start) -> PathBuf {
+    let home = start.home.as_deref().map(Path::new);
+    let is_theirs = |above: &&Path| {
+        trusted.is_some_and(|trusted| paths::is_in(above, trusted))
+            && !home.is_some_and(|home| home.starts_with(above))
+    };
+    let mut above = folder.ancestors().take_while(is_theirs);
+    let root = above.find(|above| fs::symlink_metadata(above.join(".git")).is_ok());
+    root.unwrap_or(folder).into()
+}
+
+/// The content of a file with settings, unless it's on another computer or something else.
+pub fn read_settings(folder: &Path, path: &Path) -> Option<String> {
+    const LARGEST: u64 = 4 << 20;
+    if paths::away_from(folder, path).is_some() {
+        return None;
+    }
+    let is_one = |file: &fs::Metadata| file.is_file() && file.len() <= LARGEST;
+    fs::metadata(path).ok().filter(is_one)?;
+    fs::read_to_string(path).ok()
 }
 
 /// What Sepulkit itself was started with. A command can change the variables for all that follow it, but
@@ -112,6 +141,8 @@ pub struct Found {
     pub kind: Kind,
     /// Whether it has been there for less than a day. Then it's most likely the agent's own work.
     pub is_recent: bool,
+    /// Whether the path itself is only a link.
+    pub is_link: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +163,7 @@ impl Found {
                 path: PathBuf::from(format!(r"\\{computer}")),
                 kind: Kind::File,
                 is_recent: false,
+                is_link: false,
             },
         }
     }
@@ -140,6 +172,7 @@ impl Found {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
         let path = paths::without_streams(path);
+        let is_link = fs::symlink_metadata(&path).is_ok_and(|it| it.is_symlink());
         let path = paths::target(&path).unwrap_or(path);
         let mut is_recent = false;
         let kind = match fs::metadata(&path) {
@@ -167,6 +200,7 @@ impl Found {
             path,
             kind,
             is_recent,
+            is_link,
         }
     }
 }

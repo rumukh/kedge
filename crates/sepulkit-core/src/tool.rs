@@ -48,6 +48,8 @@ pub struct Workplace {
     pub scratch: PathBuf,
     /// Whether the user trusts this folder. If not, everything but reading needs approval.
     pub trusted: bool,
+    /// The folder because of which they do. It can be one above it.
+    pub trusted_folder: Option<PathBuf>,
     /// What this tool returned as [`ToolOutcome::state`] last time in this session.
     pub state: Option<Value>,
 }

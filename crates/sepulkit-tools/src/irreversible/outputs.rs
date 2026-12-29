@@ -51,10 +51,11 @@ impl Walker<'_> {
                 vec![if has_escapes { with_lines(&text) } else { text }]
             }
             "printf" => match arguments {
-                [format, values @ ..] if format.contains('%') => values.to_vec(),
+                [format, values @ ..] if format.contains('%') => formatted(format, values),
                 [text, ..] => vec![with_lines(text)],
                 [] => Vec::new(),
             },
+            "which" => plain(arguments, ""),
             "tr" if matches!(arguments, [from, to] if from == " " && to == "\\n") => passes_on()
                 .iter()
                 .map(|text| text.replace(' ', "\n"))
@@ -230,6 +231,29 @@ impl Walker<'_> {
         let folder = folder.unwrap_or_else(|| "/tmp".into());
         folder.trim_end_matches(['/', '\\']).into()
     }
+}
+
+/// `printf 'rm %s\n' a b` goes through the text once more for each value that's left.
+fn formatted(format: &str, values: &[String]) -> Vec<String> {
+    let parts: Vec<&str> = format.split('%').collect();
+    let values = match values {
+        [] => &[String::new()],
+        values => values,
+    };
+    let texts = values.chunks(parts.len() - 1).map(|values| {
+        let mut text = parts[0].to_owned();
+        let mut values = values.iter();
+        for part in &parts[1..] {
+            // `%-5s`
+            let end = part
+                .find(char::is_alphabetic)
+                .map_or(part.len(), |at| at + 1);
+            text.push_str(values.next().map_or("", String::as_str));
+            text.push_str(part.get(end..).unwrap_or_default());
+        }
+        with_lines(&text).trim_end_matches('\n').to_owned()
+    });
+    texts.collect()
 }
 
 /// What `\n` means in some texts.

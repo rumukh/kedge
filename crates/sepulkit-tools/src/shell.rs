@@ -27,7 +27,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     AGENT_MARK, SESSION_MARK, arguments, call_check, failure,
-    irreversible::{Found, Situation, Start, why_ask},
+    irreversible::{Found, Situation, Start, project, read_settings, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
     trust::{CurrentSettings, UNTRUSTED},
@@ -183,18 +183,21 @@ impl Shell {
         let start = Start::of(&|name| variables.get(name)?.to_str().map(Into::into));
         variables.change(&call.state.variables);
         let scratch = paths::scratch(&place.scratch);
-        let project = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
+        let session = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
+        let project = project(&session, place.trusted_folder.as_deref(), &start);
         why_ask(
             &call.command,
             &Situation {
                 language: LANGUAGE,
                 project: &project,
+                session: &session,
                 scratch: scratch.as_deref(),
                 folder: call.folder(),
                 variable: &|name| variables.get(name)?.to_str().map(Into::into),
                 start: &start,
                 own_settings: &self.own_settings.get(),
-                look: &|path| Found::from(&project, path),
+                look: &|path| Found::from(&session, path),
+                read: &|path| read_settings(&session, path),
             },
         )
     }

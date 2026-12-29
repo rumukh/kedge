@@ -46,6 +46,8 @@ const RUNNING: &str = "os.system os.popen subprocess.run subprocess.call subproc
      subprocess.check_output subprocess.Popen execSync =system Kernel.system shell_exec";
 /// The program is one argument, and all of its own are another one.
 const STARTING: &str = "execFileSync spawnSync execFile spawn";
+/// The address is what they delete.
+const SENDING: &str = "requests.delete httpx.delete axios.delete";
 /// What these return is still about the paths that they get. Of all others, nobody knows it.
 const KEEPING: &str = "join joinpath resolve Path PurePath str String expanduser expand_path abspath \
      realpath normpath fspath glob iglob rglob listdir scandir iterdir readdirSync list sorted get \
@@ -129,7 +131,7 @@ pub fn look_through(code: &str, language: &str) -> Vec<Does> {
                 })
         };
         let kinds = [
-            DELETING, REPLACING, ADDING, COPYING, RUNNING, STARTING, "open", "chdir",
+            DELETING, REPLACING, ADDING, COPYING, RUNNING, STARTING, SENDING, "open", "chdir",
         ];
         let Some(kind) = kinds.into_iter().find(|names| is(names)) else {
             continue;
@@ -168,6 +170,10 @@ pub fn look_through(code: &str, language: &str) -> Vec<Does> {
                 let more = given.get(1).map(|it| scan.values(it)).unwrap_or_default();
                 found.push(Does::Starts([first, more].concat()));
             }
+            SENDING => found.extend(first.into_iter().map(|address| {
+                let line = ["curl", "-X", "DELETE", &address];
+                Does::Starts(line.map(Into::into).into())
+            })),
             "chdir" => found.extend(first.into_iter().take(1).map(Does::Goes)),
             _ => {
                 // `open(x, 'w')` and `Path(x).open('w')`
@@ -518,6 +524,10 @@ mod tests {
                 "",
             ),
             ("a = 'x'\n", ""),
+            (
+                "requests.delete('https://a.example/b', timeout=5)",
+                "run curl|-X|DELETE|https://a.example/b",
+            ),
             (
                 "os.remove(f() + '/a'); os.remove(x[0] + '/a')",
                 "-?/a, -??/a",

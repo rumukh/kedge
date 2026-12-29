@@ -225,6 +225,7 @@ mod tests {
             folder: folder.into(),
             scratch: folder.join("scratch"),
             trusted: true,
+            trusted_folder: None,
             state: None,
         };
         let mut all = tools.all().iter();

@@ -5,8 +5,10 @@
 //! number of words, and `!x` for an option or a word that must not be there. Alternatives have `|`
 //! in between. `@x` in front of the pattern stands for a script with that name.
 
+use std::net::Ipv4Addr;
+
 use super::{
-    files::value,
+    files::{is_on_server, synced, value},
     programs::{find_option, is_option},
 };
 
@@ -20,6 +22,7 @@ struct Group {
     rules: &'static [(&'static str, &'static str)],
 }
 
+const PUBLISHES: &str = "publishes something, and that can't be taken back";
 const DATABASE: &str = "deletes everything in the database";
 const OVERWRITES: &str = "can remove commits from the server";
 const COMMITS: &str = "deletes commits that nothing else leads to";
@@ -35,7 +38,7 @@ const DEVICES: &str = "changes which other devices can use the agents";
 
 const GROUPS: &[Group] = &[
     Group {
-        does: "publishes something, and that can't be taken back",
+        does: PUBLISHES,
         is_remote: true,
         is_guess: false,
         rules: &[
@@ -46,7 +49,9 @@ const GROUPS: &[Group] = &[
                 "nx",
                 "release publish | release !--skip-publish !version !changelog !plan !plan:check",
             ),
-            ("semantic-release release-it np", ""),
+            ("semantic-release", "!-d"),
+            ("release-it", "!--changelog !--release-version"),
+            ("np", "!--preview"),
             ("goreleaser", "release !--snapshot !--skip=publish"),
             ("release-plz", "release"),
             (
@@ -67,7 +72,7 @@ const GROUPS: &[Group] = &[
             (
                 "docker podman nerdctl",
                 "build --push | buildx build --push | buildx bake --push | compose build --push \
-                 | buildx imagetools create",
+                 | buildx imagetools create | buildx build --output=type=registry",
             ),
             ("skopeo", "copy * docker://*"),
             ("docker-compose podman-compose", "push"),
@@ -78,7 +83,7 @@ const GROUPS: &[Group] = &[
             ),
             (
                 "gradle gradlew",
-                "... publish | ... *:publish | ... publishAll*",
+                "... publish | ... *:publish | ... publishAll* | ... *:publishAll*",
             ),
             (
                 "gradle gradlew",
@@ -91,7 +96,9 @@ const GROUPS: &[Group] = &[
             ("pod", "trunk push"),
             ("dart flutter", "pub publish"),
             ("mix", "hex.publish"),
-            ("stack cabal luarocks conan anaconda", "upload"),
+            ("expo opam", "publish"),
+            ("cpan-upload", "!-h"),
+            ("stack cabal luarocks conan anaconda conda", "upload"),
             ("hf huggingface-cli", "upload"),
             ("snapcraft", "upload | release | push"),
             ("wingetcreate", "submit"),
@@ -149,7 +156,7 @@ const GROUPS: &[Group] = &[
             ("git", "push heroku | push dokku"),
             ("kamal", "deploy | redeploy | setup"),
             ("cap", "... deploy | ... deploy:*"),
-            ("cdktf swa", "deploy"),
+            ("cdktf swa caprover", "deploy"),
             ("cf", "push"),
             (
                 "copilot",
@@ -185,7 +192,7 @@ const GROUPS: &[Group] = &[
         rules: &[
             ("npm pnpm yarn bun", "run deploy*"),
             ("pnpm yarn bun", "deploy:*"),
-            ("make just task rake", "... deploy*"),
+            ("make just task rake fab invoke", "... deploy*"),
             ("mise", "run deploy*"),
             ("turbo nx lerna", "run deploy* | run *:deploy | deploy"),
             ("gh", "workflow run deploy*"),
@@ -229,6 +236,10 @@ const GROUPS: &[Group] = &[
         is_guess: false,
         rules: &[
             ("restic", "... forget !-n | ... prune !-n"),
+            ("velero", "backup delete"),
+            ("tarsnap", "-d"),
+            ("snapper", "delete"),
+            ("timeshift", "--delete | --delete-all"),
             ("borg borgmatic", "... delete !-n | ... prune !-n"),
             (
                 "duplicity",
@@ -271,20 +282,26 @@ const GROUPS: &[Group] = &[
             ),
             ("az", "... delete-*"),
             ("doctl hcloud scw", "... destroy"),
-            ("aws", "s3 rb | s3 rm | s3 sync --delete"),
+            ("aws", "s3 rb | s3 rm"),
             (
                 "aws",
                 "* delete-* | * terminate-* | * purge-* | * deregister-* | * destroy-*",
             ),
-            ("aws", "* batch-delete-* | kms schedule-key-deletion"),
-            ("gsutil", "rm | rb | rsync -d"),
             (
-                "gcloud",
-                "storage rm | storage rsync --delete-unmatched-destination-objects",
+                "aws",
+                "* batch-delete-* | * admin-delete-* | kms schedule-key-deletion",
             ),
+            (
+                "az",
+                "deployment * create --mode=Complete | deployment * create --mode=complete",
+            ),
+            ("oci ibmcloud", "... *-delete"),
+            ("vultr-cli", "... delete | ... destroy"),
+            ("gsutil", "rm | rb"),
+            ("gcloud", "storage rm"),
             ("bq", "rm"),
-            ("azcopy", "remove | rm | sync --delete-destination=true"),
-            ("rclone", "delete | purge | deletefile | sync"),
+            ("azcopy", "remove | rm"),
+            ("rclone", "delete | purge | deletefile"),
             ("docker", "stack rm | service rm"),
             ("s3cmd mc s5cmd", "rm | rb | del"),
             ("argocd", "... delete"),
@@ -299,7 +316,8 @@ const GROUPS: &[Group] = &[
                  | auth disable",
             ),
             ("azd", "down"),
-            ("kubectl oc", "delete"),
+            ("kubectl oc", "delete | replace --force | apply --prune"),
+            ("kamal", "remove"),
             ("helm", "uninstall | delete | del | un"),
             ("eksctl kops", "delete"),
             (
@@ -360,6 +378,15 @@ const GROUPS: &[Group] = &[
             ("typeorm", "schema:drop"),
             ("dotnet", "ef database drop"),
             ("mix", "ecto.drop | ecto.reset"),
+            ("sqlx", "database drop | database reset"),
+            ("diesel", "database reset"),
+            ("flyway", "clean"),
+            ("liquibase", "drop-all | dropAll"),
+            ("knex", "migrate:rollback --all"),
+            ("alembic", "downgrade base"),
+            ("flask", "db downgrade base"),
+            ("manage.py", "migrate * zero"),
+            ("drizzle-kit", "push --force"),
         ],
     },
     Group {
@@ -382,6 +409,32 @@ const GROUPS: &[Group] = &[
                 "",
             ),
             ("zfs zpool", "destroy"),
+            ("zfs", "rollback"),
+            ("zpool", "labelclear"),
+            ("mdadm", "--zero-superblock"),
+            ("hdparm", "--security-erase"),
+            ("mkswap", ""),
+            ("limactl lxc incus", "delete"),
+            ("vboxmanage", "unregistervm --delete"),
+            ("atrm", ""),
+            ("at", "-r | -d"),
+            ("apt apt-get", "purge | remove --purge | autoremove --purge"),
+            ("brew", "uninstall --zap | remove --zap"),
+            ("snap winget scoop", "uninstall --purge | remove --purge"),
+            ("scoop", "uninstall -p"),
+            ("flatpak", "uninstall --delete-data"),
+            ("iptables ip6tables", "-F | -X"),
+            ("nft", "flush"),
+            ("ufw", "... reset"),
+            ("netsh", "... reset | ... delete"),
+            (
+                "journalctl",
+                "--vacuum-time | --vacuum-size | --vacuum-files",
+            ),
+            ("defaults", "delete"),
+            ("trash-empty", ""),
+            ("gio", "trash --empty"),
+            ("vaultcmd", "/deletecreds:*"),
             ("btrfs", "subvolume delete"),
             ("cryptsetup", "luksFormat | luksErase | erase"),
             ("nvme", "format | sanitize"),
@@ -409,7 +462,12 @@ const GROUPS: &[Group] = &[
                 "remove-virtualdisk remove-storagepool remove-vmsnapshot remove-vhd clear-eventlog",
                 "",
             ),
-            ("remove-ciminstance remove-wmiobject", ""),
+            ("remove-ciminstance remove-wmiobject remove-appxpackage", ""),
+            (
+                "clear-itemproperty remove-localgroup remove-netfirewallrule reset-physicaldisk \
+                 restore-vmsnapshot",
+                "",
+            ),
             ("fdisk sfdisk sgdisk parted", "!-l !-p !--list !print"),
             (
                 "format-volume clear-disk initialize-disk remove-partition clear-recyclebin",
@@ -447,6 +505,7 @@ const GROUPS: &[Group] = &[
         is_guess: false,
         rules: &[
             ("setx", "... path *"),
+            ("set-itemproperty new-itemproperty", "*\\Environment path"),
             (
                 "[environment]::setenvironmentvariable",
                 "path * * !Process !process",
@@ -459,7 +518,10 @@ const GROUPS: &[Group] = &[
         is_guess: false,
         rules: &[
             ("shutdown", "!-a !/a !-c"),
-            ("reboot poweroff halt restart-computer stop-computer", ""),
+            (
+                "reboot poweroff halt logoff restart-computer stop-computer",
+                "",
+            ),
             ("systemctl", "reboot | poweroff | halt"),
         ],
     },
@@ -550,7 +612,12 @@ const GROUPS: &[Group] = &[
         does: "sends mail",
         is_remote: false,
         is_guess: false,
-        rules: &[("send-mailmessage", ""), ("git", "send-email")],
+        rules: &[
+            ("send-mailmessage sendmail msmtp swaks", ""),
+            ("git", "send-email"),
+            ("mail mailx mutt", "-s"),
+            ("aws", "ses send-* | sesv2 send-*"),
+        ],
     },
 ];
 
@@ -614,7 +681,7 @@ const VALUES: &[(&str, &str)] = &[
     ),
 ];
 
-pub const RSYNC_VALUES: &str = "-e -f -M --rsh --exclude --include --filter --exclude-from \
+const RSYNC_VALUES: &str = "-e -f -M --rsh --exclude --include --filter --exclude-from \
      --include-from --files-from --log-file --partial-dir --backup-dir --max-delete --bwlimit";
 
 /// What a program meets when it starts.
@@ -625,6 +692,8 @@ pub struct Around<'a> {
     pub input: &'a [String],
     /// Whether it runs on another computer. There, that one is `localhost`.
     pub is_remote: bool,
+    /// The cluster that `kubectl` talks to if it isn't told another one.
+    pub cluster: &'a dyn Fn() -> Option<String>,
 }
 
 /// Returns what a program does that can't be undone, and the part of its arguments that says so.
@@ -633,11 +702,20 @@ pub fn look_up(
     arguments: &[String],
     around: &Around,
 ) -> Option<(String, &'static str)> {
+    if asks_for_help(program, arguments) {
+        return None;
+    }
     let words = words(program, arguments);
     let without_values = without_values(&words, arguments);
-    let is_harmless = !around.is_remote && concerns_only_this_computer(program, arguments);
+    let is_harmless = !around.is_remote
+        && (concerns_only_this_computer(program, arguments)
+            || is_in_local_cluster(program, arguments, around.cluster));
+    let is_told_to_try = is_told_to_try(arguments, around.variable);
     for group in GROUPS {
-        if group.is_remote && is_harmless {
+        if group.is_remote && is_harmless
+            || group.is_guess && is_told_to_try
+            || group.does == PUBLISHES && stays_private(program, arguments, around.variable)
+        {
             continue;
         }
         for (programs, patterns) in group.rules {
@@ -691,6 +769,12 @@ pub fn look_up(
             is_all.then(|| ("-1".into(), "ends everything that runs in your name"))
         }
         "gh" | "glab" => {
+            let is_open = |argument: &String| {
+                ["private=false", "visibility=public"].contains(&argument.as_str())
+            };
+            if words.first() == Some(&"api") && arguments.iter().any(is_open) {
+                return Some(("api".into(), PUBLISHES));
+            }
             let is_reference = |argument: &String| argument.contains("git/refs");
             if words.first() == Some(&"api")
                 && arguments.iter().any(is_reference)
@@ -700,35 +784,30 @@ pub fn look_up(
             {
                 return Some(("api".into(), OVERWRITES));
             }
-            let is_mutation = |argument: &String| {
-                let argument = argument.to_lowercase();
-                argument.contains("mutation") && argument.contains("delete")
-            };
+            let is_mutation =
+                |argument: &String| argument.contains("mutation") && has_deletion(argument);
             let deletes = words.first() == Some(&"api")
                 && (sends_delete(arguments) || arguments.iter().any(is_mutation));
             deletes.then(|| ("api".into(), "deletes something on a server"))
         }
-        "curl" | "wget" | "http" | "https" | "xh" | "invoke-restmethod" | "invoke-webrequest" => {
+        "curl" | "curlie" | "wget" | "http" | "https" | "xh" | "invoke-restmethod"
+        | "invoke-webrequest" => {
             // Without an address, nobody knows where it goes.
             let has_name = |word: &str| word.split('/').next().unwrap_or_default().contains('.');
             let mut addresses = arguments.iter().filter_map(|argument| host(argument));
             let is_known = around.is_remote
                 || addresses.any(has_name)
                 || words.iter().any(|word| has_name(word));
-            let deletes = is_known && !is_harmless && sends_delete(arguments);
+            let is_short = ["http", "https", "xh", "curlie"].contains(&program)
+                && words
+                    .first()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("delete"));
+            let deletes = is_known && !is_harmless && (is_short || sends_delete(arguments));
             deletes.then(|| ("DELETE".into(), "deletes something on a server"))
         }
-        "rsync" => {
-            // The destination is the last one: `user@host:folder`.
-            let is_server = words.last().is_some_and(|to| {
-                to.split_once(':')
-                    .is_some_and(|(host, _)| host.len() > 1 && !host.contains('/'))
-            });
-            let option = arguments
-                .iter()
-                .find(|argument| argument.starts_with("--del"));
-            let option = option.filter(|_| is_server && !is_harmless)?;
-            Some((option.clone(), "deletes what's only on the server"))
+        "rsync" | "aws" | "gsutil" | "gcloud" | "azcopy" | "rclone" => {
+            let to = synced(program, arguments).filter(|to| is_on_server(to) && !is_harmless)?;
+            Some((to, "deletes what's only on the server"))
         }
         "sepulkit" if words.first().is_none_or(|word| *word == "open") => decision(around.input),
         "format" => {
@@ -799,13 +878,128 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
         })
 }
 
+/// Whether it only shows how to use a program. `-h` can also be in front of the name of a computer, but
+/// then it isn't the last one.
+fn asks_for_help(program: &str, arguments: &[String]) -> bool {
+    /// For these, it's something else.
+    const OTHERS: [&str; 2] = ["shutdown", "rsync"];
+    let last = arguments.last().map(String::as_str).unwrap_or_default();
+    ["-h", "-help", "-?", "/?"].contains(&last) && !OTHERS.contains(&program)
+        || last == "help" && program == "aws"
+        || last == "--version" && arguments.len() == 1
+}
+
+/// Whether somebody's own script or task is told not to do the real thing. That's a guess, too.
+fn is_told_to_try(arguments: &[String], variable: &dyn Fn(&str) -> Option<String>) -> bool {
+    const OPTIONS: [&str; 6] = [
+        "--check",
+        "--list",
+        "--version",
+        "--status",
+        "--diff",
+        "--plan",
+    ];
+    const WORDS: [&str; 7] = ["help", "status", "logs", "plan", "diff", "check", "list"];
+    const VARIABLES: [&str; 2] = ["DRY_RUN", "DRYRUN"];
+    let is_on = |value: &str| !["", "0", "false", "no"].contains(&&*value.to_lowercase());
+    let is_set = |argument: &String| {
+        let set = argument.split_once('=');
+        set.is_some_and(|(name, value)| VARIABLES.contains(&name) && is_on(value))
+    };
+    let mut names = VARIABLES.iter();
+    // Only a script gets words like these. For `make`, each of them is one more thing to do.
+    let is_word = |word: &String| arguments.len() == 1 && WORDS.contains(&word.as_str());
+    let mut all = arguments.iter();
+    all.any(|it| OPTIONS.contains(&it.as_str()) || is_set(it) || is_word(it))
+        || names.any(|name| variable(name).is_some_and(|value| is_on(&value)))
+}
+
+/// Whether what's published only gets to a registry for tests, to one in the user's own network, or
+/// into a folder.
+fn stays_private(
+    program: &str,
+    arguments: &[String],
+    variable: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    const ENDS: [&str; 4] = [".local", ".lan", ".internal", ".home.arpa"];
+    let is_private = |host: &str| {
+        let address = host.parse::<Ipv4Addr>();
+        is_this_computer(host)
+            || address.is_ok_and(|address| address.is_private())
+            || ENDS.iter().any(|end| host.ends_with(end))
+            || host == "test.pypi.org"
+    };
+    // `192.168.1.5:5000/app`
+    let registry = |argument: &str| -> Option<String> {
+        let (registry, _) = argument.split_once('/')?;
+        registry.split(':').next().map(Into::into)
+    };
+    let mut plain = arguments.iter().filter(|argument| !argument.contains(' '));
+    let is_folder = |source: String| {
+        !source.contains("://") && (source.contains(['/', '\\']) || source.starts_with('.'))
+    };
+    let own = ["npm_config_registry", "NPM_CONFIG_REGISTRY"];
+    plain.any(|argument| {
+        argument.ends_with("testpypi")
+            || host(argument)
+                .map(Into::into)
+                .or_else(|| registry(argument))
+                .is_some_and(|host| is_private(&host))
+    }) || ["dotnet", "nuget"].contains(&program)
+        && value(arguments, &["-s", "--source", "-Source"]).is_some_and(is_folder)
+        || ["npm", "pnpm", "yarn"].contains(&program)
+            && own
+                .iter()
+                .filter_map(|name| variable(name))
+                .any(|address| host(&address).is_some_and(is_private))
+}
+
+/// Whether a text in GraphQL has a field such as `deleteIssue`. What's in quotes is only a text.
+fn has_deletion(query: &str) -> bool {
+    let query = query.replace("\\\"", "");
+    let code = query.split('"').step_by(2);
+    let mut words = code.flat_map(|code| code.split(|char: char| !char.is_alphanumeric()));
+    words.any(|word| {
+        let what = word.strip_prefix("delete");
+        what.is_some_and(|what| what.starts_with(char::is_uppercase))
+    })
+}
+
+fn is_local_cluster(name: &str) -> bool {
+    const CLUSTERS: [&str; 6] = [
+        "docker-desktop",
+        "minikube",
+        "rancher-desktop",
+        "orbstack",
+        "colima",
+        "microk8s",
+    ];
+    CLUSTERS.contains(&name) || name.starts_with("kind-") || name.starts_with("k3d-")
+}
+
+/// Whether a program changes a cluster on this computer because that's the one in its settings.
+pub fn is_in_local_cluster(
+    program: &str,
+    arguments: &[String],
+    cluster: &dyn Fn() -> Option<String>,
+) -> bool {
+    const CHOOSING: [&str; 7] = [
+        "--context",
+        "--kube-context",
+        "--cluster",
+        "--kubeconfig",
+        "--server",
+        "--kube-apiserver",
+        "-s",
+    ];
+    ["kubectl", "oc", "helm"].contains(&program)
+        && value(arguments, &CHOOSING).is_none()
+        && cluster().is_some_and(|name| is_local_cluster(&name))
+}
+
 /// Whether a server on this computer is meant.
 pub fn concerns_only_this_computer(program: &str, arguments: &[String]) -> bool {
-    const CLUSTERS: [&str; 4] = ["docker-desktop", "minikube", "rancher-desktop", "orbstack"];
     let is_kubernetes = ["kubectl", "oc", "helm"].contains(&program);
-    let is_local_cluster = |name: &str| {
-        CLUSTERS.contains(&name) || name.starts_with("kind-") || name.starts_with("k3d-")
-    };
     // Those with a space in them are texts.
     let mut arguments = arguments.iter().filter(|argument| !argument.contains(' '));
     arguments.any(|argument| match host(argument) {
@@ -836,14 +1030,30 @@ fn is_this_computer(name: &str) -> bool {
         "::1",
         "(localdb)",
         "(local)",
+        // The same, seen from a container.
+        "host.docker.internal",
     ]
     .contains(&&*name)
-        || name.ends_with(".localhost")
+        // Nobody else can have such a name.
+        || [".localhost", ".test"].iter().any(|end| name.ends_with(end))
 }
 
+/// Whether a name says that it isn't the real thing, such as `deploy:local`, `release-notes` or
+/// `publishLocal`.
 fn is_for_practice(name: &str) -> bool {
-    let mut parts = name.split([' ', ':', '-', '_', '.']);
-    parts.any(|part| ["local", "dry", "test", "check", "preview"].contains(&part))
+    const HARMLESS: &str = "local locally dry dryrun test tests check verify validate lint preview \
+         plan diff notes changelog version draft drafter status log logs list info help";
+    let mut words = String::new();
+    let mut was_small = false;
+    for char in name.chars() {
+        if was_small && char.is_uppercase() {
+            words.push(' ');
+        }
+        was_small = char.is_lowercase();
+        words.extend(char.to_lowercase());
+    }
+    let mut words = words.split(|char: char| !char.is_alphanumeric());
+    words.any(|word| HARMLESS.split_whitespace().any(|harmless| harmless == word))
 }
 
 /// Whether the database is only there for tests: `RAILS_ENV=test`, `--env=testing`, `-d app_test`.
@@ -958,7 +1168,9 @@ fn matches(pattern: &str, words: &[&str], arguments: &[String]) -> Option<String
         } else if token == "..." {
             skips = true;
         } else if is_option(token) {
-            culprit.push(find_option(arguments, token)?);
+            let found = find_option(arguments, token);
+            let is_off = |found: &&str| found.ends_with("=false") && !token.contains('=');
+            culprit.push(found.filter(|found| !is_off(found))?);
         } else if token.starts_with('/') {
             let mut arguments = arguments.iter();
             culprit.push(arguments.find(|argument| fits(argument, token))?);
@@ -1085,7 +1297,7 @@ fn drops_data(
             .filter(|name| !says_test(name))
             .map(ToString::to_string),
         "mysqladmin" if words.contains(&"drop") => Some("drop".into()),
-        "redis-cli" if is_elsewhere => {
+        "redis-cli" | "valkey-cli" if is_elsewhere => {
             let flush = words
                 .iter()
                 .find(|word| ["flushall", "flushdb"].contains(&&*word.to_lowercase()));
@@ -1119,6 +1331,8 @@ fn drops_data(
         "wrangler" if find_option(arguments, "--remote").is_some() => {
             texts().find_map(|text| drops_rows(text))
         }
+        // They're always somewhere else.
+        "bq" | "snowsql" => texts().find_map(|text| drops_rows(text)),
         _ => None,
     }
 }

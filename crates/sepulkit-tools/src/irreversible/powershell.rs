@@ -208,7 +208,9 @@ impl<'a> Parser<'a> {
                 .eat_while(|char| !ends_statement(char) && char != '{');
             self.skip_lines();
             if self.reader.eat("{") {
-                self.steps(Some('}'));
+                // Nobody knows which methods run. A function that isn't called is looked at in the end.
+                let body = self.steps(Some('}'));
+                steps.push(Step::Function(String::new(), body.into()));
             }
             return;
         }
@@ -1682,7 +1684,7 @@ mod tests {
         check("gci | % { rm $_ } | ? Name", "gci | % {rm $_} | ? Name");
         check("return a; exit 1", "a\nwrite-output 1");
         check(":a while (b) { c; continue a }", "b\nc\na");
-        check("using module a; b\nclass c { d }; e", "b\ne");
+        check("using module a; b\nclass c { d }; e", "b\n() {d}\ne");
         check("a & . b; c &. d; e &&. f", "a\nb\nc\nd\ne\nf");
         check("$i++\na\n$i--; b", "write-output $i\na\nwrite-output $i\nb");
     }

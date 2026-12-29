@@ -4,7 +4,7 @@
 use super::{
     Language,
     files::value,
-    rules::{concerns_only_this_computer, words},
+    rules::{concerns_only_this_computer, is_in_local_cluster, words},
 };
 
 pub fn is_option(argument: &str) -> bool {
@@ -138,8 +138,31 @@ const ALIASES: &[(&str, &str)] = &[
     ("ps gps", "get-process"),
 ];
 
+/// The arguments of a program with which it can change something, if that's only some of them.
+pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
+    let only = |at: usize| Some(&arguments[at..at + 1]);
+    let is_plain = |argument: &String| !is_option(argument);
+    match name {
+        "rsync" | "scp" => only(arguments.iter().rposition(is_plain)?),
+        "zip" => only(arguments.iter().position(is_plain)?),
+        "7z" if ["a", "u"].contains(&&**arguments.first()?) => {
+            only(1).filter(|it| is_plain(&it[0]))
+        }
+        _ => None,
+    }
+}
+
 /// Whether a program does nothing to the files that are given to it, or only what `files.rs` knows.
 pub fn only_reads(name: &str, arguments: &[String]) -> bool {
+    /// They only change the folder that they're in, or one that they're told.
+    const BUILDING: &str = "pip pip3 uv poetry npm npx pnpm yarn bun cargo go dotnet docker podman \
+         make just pytest code gh";
+    const PLACES: [&str; 6] = ["--target", "-t", "--prefix", "-C", "--directory", "--root"];
+    if BUILDING.split_whitespace().any(|it| it == name) && value(arguments, &PLACES).is_none()
+        || ["tar", "bsdtar"].contains(&name) && !unpacks(name, arguments)
+    {
+        return true;
+    }
     const READING: &str = "cat less more head tail ls stat file wc grep egrep fgrep rg diff cmp \
          comm cd echo printf test [ md5sum sha256sum sha1sum realpath readlink dirname basename \
          tree bat jq yq awk gawk cut tr sort uniq nl column shuf tac strings hexdump xxd od base64 \
@@ -212,7 +235,7 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     ),
     ("env cross-env", "", "-u -C --unset --chdir", 0),
     (
-        "command builtin exec nohup setsid winpty busybox caffeinate corepack",
+        "command builtin exec nohup setsid winpty busybox toybox caffeinate corepack",
         "",
         "-a",
         0,
@@ -455,7 +478,12 @@ pub struct Container {
 
 /// If a program runs another one on another computer or in a container, returns that with its
 /// arguments. A shell without arguments gets its commands through the pipe.
-pub fn elsewhere(name: &str, arguments: &[String]) -> Option<(Vec<String>, Option<Container>)> {
+/// `cluster` is the one of `kubectl`.
+pub fn elsewhere(
+    name: &str,
+    arguments: &[String],
+    cluster: &dyn Fn() -> Option<String>,
+) -> Option<(Vec<String>, Option<Container>)> {
     let shell = |script: Option<String>| {
         let shell = ["sh", "-c"].iter().map(ToString::to_string);
         match script {
@@ -492,7 +520,10 @@ pub fn elsewhere(name: &str, arguments: &[String]) -> Option<(Vec<String>, Optio
             }
             shell(Some(value(arguments, &["-a", "--args"])?))
         }
-        ("kubectl" | "oc", ["exec", ..]) if !concerns_only_this_computer(name, arguments) => {
+        ("kubectl" | "oc", ["exec", ..])
+            if !concerns_only_this_computer(name, arguments)
+                && !is_in_local_cluster(name, arguments, cluster) =>
+        {
             after_dashes()?
         }
         ("docker" | "podman" | "nerdctl", ["compose" | "container", verb, ..] | [verb, ..])
@@ -550,7 +581,8 @@ fn contained(arguments: &[String]) -> Option<(Vec<String>, Option<Container>)> {
 /// `~/x:/x:rw`, but not `name:/x`, which isn't a folder of this computer.
 fn volume(text: &str) -> Option<(String, String)> {
     // `C:/x:/x`
-    let drive = if text.get(1..2) == Some(":") { 2 } else { 0 };
+    let has_drive = text.starts_with(char::is_alphabetic) && text.get(1..2) == Some(":");
+    let drive = if has_drive { 2 } else { 0 };
     let at = drive + text.get(drive..)?.find(":/")?;
     let (from, to) = (&text[..at], &text[at + 1..]);
     let (to, options) = to.split_once(':').unwrap_or((to, ""));
@@ -726,6 +758,7 @@ pub fn bash_script(arguments: &[String]) -> Script<'_> {
     }
     match rest {
         [text, given @ ..] if is_text => Script::Text(text.clone(), given),
+        [file, given @ ..] if file == "/dev/stdin" => Script::Input(given),
         given if is_input || given.is_empty() => Script::Input(given),
         line => Script::File(line),
     }
@@ -961,6 +994,7 @@ mod tests {
     fn containers_get_folders() {
         for (line, expected) in [
             ("docker run --rm alpine rm -rf /x", "rm -rf /x"),
+            ("docker run -v /:/a x y", "y, /:/a"),
             ("docker run -d postgres", ""),
             ("docker ps", ""),
             (
@@ -977,7 +1011,7 @@ mod tests {
             ("docker container exec -it a b", "b"),
         ] {
             let words = split(line);
-            let found = elsewhere(&words[0], &words[1..]).map(|(line, container)| {
+            let found = elsewhere(&words[0], &words[1..], &|| None).map(|(line, container)| {
                 let container = container.unwrap();
                 let mounts = container
                     .mounts

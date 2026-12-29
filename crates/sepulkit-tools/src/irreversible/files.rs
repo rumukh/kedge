@@ -4,7 +4,7 @@ use super::{
     SOME, UNKNOWN,
     places::Harm,
     programs::{find_option, is_option},
-    rules::{RSYNC_VALUES, drops_rows, words},
+    rules::{drops_rows, words},
     walk::MOST_VALUES,
 };
 
@@ -48,7 +48,7 @@ const OUTPUTS: &[(&str, &[&str])] = &[
 
 /// Returns the paths as they're given. `input` is what comes through the pipe.
 pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, String)> {
-    use Harm::{Deletes, Opens, Replaces};
+    use Harm::{Deletes, Links, Opens, Replaces};
 
     let has = |option| find_option(arguments, option).is_some();
     // Windows programs don't care about the case.
@@ -68,12 +68,12 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
     };
 
     let (harm, paths): (Harm, Vec<String>) = match name {
-        "rm" | "unlink" | "shred" | "rimraf" | "del-cli" => {
+        "rm" | "unlink" | "shred" | "srm" | "wipe" | "rimraf" | "del-cli" => {
             (Deletes, plain(arguments, "-n -s --iterations --size"))
         }
         "find" if has("-delete") => (Deletes, found(arguments)),
-        "rsync" if arguments.iter().any(|it| it.starts_with("--del")) => {
-            let to = plain(arguments, RSYNC_VALUES).pop();
+        _ if let Some(to) = synced(name, arguments) => {
+            let to = Some(to).filter(|to| !is_on_server(to) || name == "rsync");
             (Deletes, all_that_isnt_new(to, arguments))
         }
         "robocopy" if flag("/mir").or(flag("/purge")).is_some() => {
@@ -102,7 +102,7 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             (Replaces, replaced_by(from, to, is_deep))
         }
         "ln" if has("-f") || has("--force") => {
-            (Replaces, replaced_by(plain(arguments, ""), None, false))
+            (Links, replaced_by(plain(arguments, ""), None, false))
         }
         "awk" | "gawk" if value(arguments, &["-i"]).is_some_and(|it| it == "inplace") => {
             // The first one is the program, unless that's in a file.
@@ -119,7 +119,7 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         "ssh-keygen" if !input.is_empty() => {
             (Replaces, value(arguments, &["-f"]).into_iter().collect())
         }
-        "sqlite3" => {
+        "sqlite3" | "duckdb" => {
             let mut given = plain(arguments, "-cmd -separator -nullvalue -newline").into_iter();
             let file = given.next();
             let sql = given.chain(input.iter().cloned()).collect::<Vec<_>>();
@@ -154,6 +154,13 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             (Deletes, paths)
         }
         ".delete" | "[io.file]::delete" | "[io.directory]::delete" => (Deletes, arguments.into()),
+        // The object comes first.
+        ".deletefile" | ".deletefolder" => {
+            (Deletes, arguments.iter().skip(1).take(1).cloned().collect())
+        }
+        "[io.streamwriter]::new" if arguments.get(1).is_none_or(|appends| appends != "true") => {
+            (Replaces, first(1))
+        }
         "[microsoft.visualbasic.fileio.filesystem]::deletefile"
         | "[microsoft.visualbasic.fileio.filesystem]::deletedirectory"
             if flag("SendToRecycleBin").is_none() =>
@@ -172,12 +179,17 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             let is_folder = parameters
                 .get("itemtype")
                 .is_some_and(|kind| ["directory", "junction"].contains(&&*kind.to_lowercase()));
+            let is_link = |kind: &str| kind.eq_ignore_ascii_case("symboliclink");
+            let harm = match parameters.get("itemtype").is_some_and(is_link) {
+                true => Links,
+                false => Replaces,
+            };
             let paths = if is_folder {
                 Vec::new()
             } else {
                 new_items(&parameters)
             };
-            (Replaces, paths)
+            (harm, paths)
         }
         "copy-item" | "move-item" => {
             let to = parameters.get("destination").map(Into::into);
@@ -226,6 +238,67 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         }
     };
     paths.into_iter().map(|path| (harm, path)).collect()
+}
+
+/// A file that a program fills with a text that's among its arguments or comes through the pipe.
+pub fn written_file(
+    name: &str,
+    arguments: &[String],
+    input: &[String],
+) -> Option<(String, Vec<String>)> {
+    let parameters = Parameters::new(arguments);
+    let text = |text: Option<String>| text.map_or_else(|| input.to_vec(), |text| vec![text]);
+    match name {
+        "tee" | "tee-object" | "out-file" => {
+            let file = parameters.paths().into_iter().next()?;
+            Some((file, text(None)))
+        }
+        "set-content" => {
+            let mut paths = parameters.paths().into_iter();
+            let file = paths.next()?;
+            let value = parameters.get("value").map(Into::into);
+            Some((file, text(value.or_else(|| paths.next()))))
+        }
+        "[io.file]::writealltext" => {
+            let mut given = arguments.iter().cloned();
+            Some((given.next()?, text(given.next())))
+        }
+        _ => None,
+    }
+}
+
+/// The folder in which a program deletes everything that isn't in another one, if it does so. That's the
+/// last one, or what comes right after something on a server.
+pub fn synced(name: &str, arguments: &[String]) -> Option<String> {
+    let has = |option| find_option(arguments, option).is_some();
+    let words = words(name, arguments);
+    let deletes = match (name, &*words) {
+        ("rsync", _) => arguments.iter().any(|it| it.starts_with("--del")),
+        ("aws", ["s3", "sync", ..]) => has("--delete"),
+        ("gsutil", ["rsync", ..]) => has("-d"),
+        ("gcloud", ["storage", "rsync", ..]) => has("--delete-unmatched-destination-objects"),
+        ("azcopy", ["sync", ..]) => has("--delete-destination=true"),
+        ("rclone", ["sync", ..]) => true,
+        _ => false,
+    };
+    if !deletes {
+        return None;
+    }
+    let mut rest = arguments.iter().skip_while(|it| !is_on_server(it));
+    match (rest.next(), rest.next()) {
+        (Some(_), Some(to)) if !is_option(to) => Some(to.clone()),
+        (Some(server), _) => Some(server.clone()),
+        (None, _) => words.last().map(ToString::to_string),
+    }
+}
+
+/// `user@host:folder`, `remote:folder` or `s3://bucket`, but not `C:\folder`.
+pub fn is_on_server(place: &str) -> bool {
+    let has_name = |name: &str| name.len() > 1 && !name.contains(['/', '\\']);
+    !is_option(place)
+        && place
+            .split_once(':')
+            .is_some_and(|(name, _)| has_name(name))
 }
 
 /// The archive that `tar` writes, and what it takes away after that.
@@ -385,6 +458,7 @@ fn git(arguments: &[String]) -> Vec<(Harm, String)> {
             vec![(Harm::Resets, folder)]
         }
         ["restore", ..] if !has("--staged") => vec![(Harm::Resets, folder)],
+        ["rm", ..] if is_forced => vec![(Harm::Resets, folder)],
         ["switch", ..] if is_forced || has("--discard-changes") => vec![(Harm::Resets, folder)],
         // In the project, an agent may do this with its own ones.
         ["stash", "clear" | "drop", ..] => vec![(Harm::Resets, folder)],
@@ -479,9 +553,10 @@ fn edited_in_place(arguments: &[String]) -> Vec<String> {
         if !is_option(argument) {
             files.push(argument.clone());
         } else if argument.starts_with("--") {
-            in_place |= argument.starts_with("--in-place");
+            in_place |= argument == "--in-place";
         } else if !argument.starts_with("-M") && !argument.starts_with("-I") {
-            in_place |= argument.contains('i');
+            // `-i.bak` keeps the old one.
+            in_place |= argument.ends_with('i');
             if argument.ends_with(['e', 'f']) {
                 has_script = true;
                 arguments.next();

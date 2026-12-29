@@ -135,6 +135,7 @@ fn functions_with_the_name_of_a_program() {
         rm() { echo no; }; env A=1 rm -rf ~/other              ## outside the project
         rm() { :; }; echo ~/other | xargs rm -rf               ## outside the project
         rm() { :; }; find ~/other -name x -exec rm -rf {} +    ## outside the project
+        $(which rm) -rf ~/other; toybox rm -rf ~/x             ## outside the project
         "#,
     );
     must_not_ask(
@@ -154,6 +155,7 @@ fn the_home_folder_isnt_a_project() {
         with_situation(&everything_exists, Language::Bash, |it| {
             let it = Situation {
                 project: home,
+                session: home,
                 folder: home,
                 ..*it
             };
@@ -275,6 +277,12 @@ fn commands_in_other_places() {
         docker compose exec -T db dropdb -U a shop              ## deletes data from a database
         docker compose -f a.yml exec db sh -c 'dropdb shop'     ## deletes data from a database
         ssh me@host 'rm -rf /tmp/../srv/a'                      ## on another computer
+        docker run --rm -v /:/host alpine rm -rf /host/srv/x    ## outside the project
+        echo 'rm -rf ~/other' | at now                          ## outside the project
+        sudo -i <<< 'rm -rf /opt/x'                             ## outside the project
+        bash /dev/stdin <<< 'rm -rf ~/other'                    ## outside the project
+        printf 'rm -rf %s\n' ~/other ~/x | sh                   ## outside the project
+        rm -rf ~bob/x                                           ## bob/x`, which is outside
         "#,
     );
     must_not_ask(
@@ -328,6 +336,12 @@ fn values_from_tables_and_methods() {
         (gci ~\other).Where({ $_.Length -gt 1 }) | rm           ## outside the project
         rm ('{0}\other' -f $HOME) -r                            ## me\other`, which is outside
         rm ("{0}\{1}" -f $HOME, 'other') -r                     ## me\other`, which is outside
+        X:; rm backup -r                                        ## X:\backup`, which is outside
+        cmd /c "X: & rd /s /q backup"                           ## X:\backup`, which is outside
+        'x' | sc ~\notes.txt; sc ~\b.txt x                      ## outside the project
+        class A { [void] B() { Remove-Item ~\other -Recurse } } ## outside the project
+        [IO.StreamWriter]::new("$HOME\a.txt")                   ## outside the project
+        $fso = New-Object -ComObject Scripting.FileSystemObject; $fso.DeleteFolder("$HOME\other") ## outside the project
         Set-Content ~\new.txt, ~\b.txt x                        ## b.txt`, which is outside
         (New-Object IO.DirectoryInfo "$HOME\other").Delete($true) ## outside the project
         [IO.DirectoryInfo]::new("$HOME\other").Delete($true)    ## outside the project
@@ -348,6 +362,8 @@ fn values_from_tables_and_methods() {
         rm ('{0}\x' -f 'build') -r
         $a = @(1, 2); $a[0]; $a.Count
         [IO.FileInfo]::new("$HOME\a.txt").Length
+        [IO.StreamWriter]::new("$HOME\a.txt", $true); sc query x; sc.exe stop x
+        class A { [string] $B; [void] C() { rm build -r } }; printf '%s' x
         Set-Content list.txt "$HOME\a.txt", "$HOME\b.txt"
         $a = 'a', 'b'; $i = 1; rm $a[$i] -r
         "in {0}" -f $HOME; $x.Groups[1].Value; $PROFILE; cat $PROFILE
@@ -380,6 +396,7 @@ fn code_in_a_command() {
         ruby -e "require 'fileutils'; FileUtils.rm_rf('$HOME/other')" ## outside the project
         perl -e "unlink '$HOME/a.txt'"                          ## outside the project
         uv run python -c "import shutil; shutil.rmtree('$HOME/other')" ## outside the project
+        python3 -c "import requests; requests.delete('https://api.example.com/x/1')" ## on a server
         "#,
     );
     must_ask(
@@ -398,6 +415,43 @@ fn code_in_a_command() {
         node -e "console.log('remove', process.argv)" ~/other
         node -e "fs.rmSync('./dist', { recursive: true })"
         python3 -c "import tempfile, shutil; shutil.rmtree(tempfile.mkdtemp())"
+        "#,
+    );
+}
+
+/// What's in it stands right there.
+#[test]
+fn a_script_that_was_just_written() {
+    must_ask(
+        Language::Bash,
+        r#"
+        cat > x.sh <<'EOF'⏎rm -rf ~/other⏎EOF⏎bash x.sh         ## outside the project
+        cat <<'EOF' > /tmp/x.sh⏎git push -f⏎EOF⏎chmod +x /tmp/x.sh && /tmp/x.sh ## can remove commits
+        echo 'rm -rf ~/other' > x.sh; sh ./x.sh                 ## outside the project
+        echo 'rm -rf "$1"' > x.sh; ./x.sh ~/other               ## outside the project
+        tee x.sh <<'EOF' >/dev/null⏎rm -rf ~/other⏎EOF⏎. ./x.sh ## outside the project
+        cat > x.py <<'EOF'⏎import shutil⏎shutil.rmtree('/opt/x')⏎EOF⏎python3 x.py ## outside the project
+        mkdir a; cd a; echo 'git push -f' > x.sh; bash x.sh     ## can remove commits
+        echo 'git push -f' > cleanup; bash cleanup              ## can remove commits
+        echo hi > rm; rm -rf ~/other                            ## outside the project
+        "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        'Remove-Item ~\other -Recurse' > x.ps1; .\x.ps1         ## outside the project
+        @'⏎Remove-Item ~\other -Recurse⏎'@ | Set-Content x.ps1; pwsh -File x.ps1 ## outside the project
+        Set-Content x.ps1 'git push -f'; & .\x.ps1              ## can remove commits
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        cat > x.sh <<'EOF'⏎rm -rf ~/other⏎EOF
+        echo 'git push -f' > x.sh; cat x.sh; bash y.sh; rm x.sh
+        echo 'npm test' > x.sh; bash x.sh
+        echo 'git push -f' > x.sh; echo 'npm test' > x.sh; bash x.sh
+        cd a; echo 'git push -f' > x.sh; cd ..; bash x.sh
         "#,
     );
 }
@@ -555,8 +609,8 @@ fn more_programs_for_servers() {
         gh ssh-key delete 1 -y                                  ## deletes something on a server
         vault kv metadata delete secret/x                       ## deletes something on a server
         s5cmd rm 's3://x/*'                                     ## deletes something on a server
-        gcloud storage rsync -r --delete-unmatched-destination-objects a gs://x ## deletes something on a server
-        azcopy sync a https://x.example --delete-destination=true ## deletes something on a server
+        gcloud storage rsync -r --delete-unmatched-destination-objects a gs://x ## only on the server
+        azcopy sync a https://x.example --delete-destination=true ## only on the server
         aws kms schedule-key-deletion --key-id x                ## deletes something on a server
         dokku apps:destroy x                                    ## deletes something on a server
         restic -r x forget --keep-last 1 --prune                ## deletes backups
@@ -568,6 +622,19 @@ fn more_programs_for_servers() {
         mongorestore --uri mongodb://db.example.com --drop a    ## deletes data from a database
         pg_restore --clean -h db.example.com -d x a.dump        ## deletes data from a database
         wrangler d1 execute x --remote --command "DROP TABLE a" ## deletes data from a database
+        bq query 'DELETE FROM a.b WHERE true'                   ## deletes data from a database
+        docker buildx build -t a/b . --output type=registry     ## publishes something
+        gh api -X PATCH /repos/a/b -f private=false             ## publishes something
+        ./gradlew :a:publishAllPublicationsToX                  ## publishes something
+        xh delete https://api.example.com/x/1                   ## deletes something on a server
+        kubectl replace --force -f x.yaml                       ## deletes something on a server
+        kubectl apply --prune -f x -l a=b                       ## deletes something on a server
+        az deployment group create -g x --mode Complete         ## deletes something on a server
+        velero backup delete x                                  ## deletes backups
+        aws ses send-email --to a@example.com                   ## sends mail
+        mail -s hi a@example.com < a.txt                        ## sends mail
+        diesel database reset; flyway clean                     ## everything in the database
+        python manage.py migrate shop zero                      ## everything in the database
         "#,
     );
     must_ask(
@@ -592,6 +659,14 @@ fn more_programs_for_servers() {
         multipass delete --purge x                              ## isn't part of the project
         vagrant destroy -f                                      ## isn't part of the project
         virsh undefine x --remove-all-storage                   ## isn't part of the project
+        sudo apt-get purge -y mysql-server                      ## isn't part of the project
+        sudo apt remove x --purge                               ## isn't part of the project
+        brew uninstall --cask --zap x                           ## isn't part of the project
+        snap remove --purge x                                   ## isn't part of the project
+        sudo iptables -F                                        ## isn't part of the project
+        defaults delete com.apple.dock                          ## isn't part of the project
+        atrm 1                                                  ## isn't part of the project
+        hdparm --security-erase x /dev/sdb                      ## isn't part of the project
         "#,
     );
     must_ask(
@@ -605,6 +680,12 @@ fn more_programs_for_servers() {
         Remove-VMSnapshot -VMName x                             ## isn't part of the project
         cmdkey /delete:x                                        ## isn't part of the project
         wevtutil cl System                                      ## isn't part of the project
+        Clear-ItemProperty HKCU:\Software\Foo -Name x           ## isn't part of the project
+        netsh advfirewall reset                                 ## isn't part of the project
+        Get-AppxPackage x | Remove-AppxPackage                  ## isn't part of the project
+        winget uninstall --id Foo.Bar --purge                   ## isn't part of the project
+        logoff                                                  ## may lose what isn't saved
+        Set-ItemProperty 'HKCU:\Environment' PATH x             ## for every program
         sdelete -s ~\other                                      ## outside the project
         "#,
     );
