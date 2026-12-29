@@ -117,7 +117,7 @@ pub fn pack(folder: &Path, compression: Compression) -> Result<PathBuf, String> 
     Ok(path)
 }
 
-/// Writes down what's in a folder with everything that people can download: `release.json` for
+/// Writes down what's in a folder with everything that people can download: `latest.json` for
 /// `sepulkit update`, and `SHA256SUMS` for people.
 pub fn list(folder: &Path, number: &str, about: Option<&str>) -> Result<(), String> {
     let list = || -> io::Result<()> {
@@ -148,7 +148,7 @@ pub fn list(folder: &Path, number: &str, about: Option<&str>) -> Result<(), Stri
     list().map_err(|problem| format!("{}: {problem}", folder.display()))
 }
 
-const LIST: &str = "release.json";
+const LIST: &str = "latest.json";
 const SUMS: &str = "SHA256SUMS";
 
 /// Builds a release and puts it into a folder, with an archive of it. Returns the folder of the

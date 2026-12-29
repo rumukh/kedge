@@ -64,7 +64,7 @@ say "== Sepulkit $first gets onto $(. /etc/os-release && echo "$PRETTY_NAME")"
 before=$(ls -A ~)
 use_copilot
 if [ -d "$folder/before" ]; then
-    last=$(sed -n 's/^ *"number": "\(.*\)",$/\1/p' "$folder/before/release.json")
+    last=$(sed -n 's/^ *"number": "\(.*\)",$/\1/p' "$folder/before/latest.json")
     say "People have $last"
     "$(unpacked before)"/sepulkit install
     until_it "$last runs" runs "$last"
