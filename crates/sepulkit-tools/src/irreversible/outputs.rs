@@ -9,14 +9,14 @@ use super::{
     Kind, Language, UNKNOWN,
     files::{Parameters, found, new_items, one_of, plain, value},
     rules::words,
-    walk::{MOST, Walker},
+    walk::{MOST_VALUES, Walker},
 };
 
 impl Walker<'_> {
     /// Returns one value for each thing that a program writes. `input` is what comes through the
     /// pipe.
     pub fn written(&self, name: &str, arguments: &[String], input: &[String]) -> Vec<String> {
-        let arguments = &arguments[..arguments.len().min(MOST)];
+        let arguments = &arguments[..arguments.len().min(MOST_VALUES)];
         let unknown = || vec![UNKNOWN.to_string()];
         let passes_on = || {
             if input.is_empty() {
@@ -29,6 +29,7 @@ impl Walker<'_> {
         let passes_some_on =
             || -> Vec<String> { passes_on().iter().map(|item| one_of(item)).collect() };
         let paths = || Parameters::new(arguments).paths();
+        let first = || -> Vec<String> { arguments.iter().take(1).cloned().collect() };
         let absolute = |paths: Vec<String>| -> Vec<String> {
             paths.iter().map(|path| self.absolute(path)).collect()
         };
@@ -114,7 +115,25 @@ impl Walker<'_> {
                     .map(|folder| format!("{folder}/{UNKNOWN}"));
                 folder.map_or_else(unknown, |folder| vec![folder])
             }
-            ".trim" | ".trimend" | ".tostring" => arguments.iter().take(1).cloned().collect(),
+            ".trim" | ".trimend" | ".tostring" => first(),
+            ".getenumerator" => arguments.to_vec(),
+            // An object for a file or a folder stands for its path.
+            "[io.fileinfo]::new" | "[io.directoryinfo]::new" => absolute(first()),
+            "new-object" => {
+                let parameters = Parameters::new(arguments);
+                match &*parameters.plain {
+                    [kind, path, ..]
+                        if ["io.fileinfo", "io.directoryinfo"]
+                            .iter()
+                            .any(|it| kind.to_lowercase().ends_with(it)) =>
+                    {
+                        absolute(vec![path.to_string()])
+                    }
+                    _ => unknown(),
+                }
+            }
+            "get-process" => paths(),
+            "yes" => vec![arguments.first().map_or("y", String::as_str).into()],
 
             "get-childitem" => {
                 let parameters = Parameters::new(arguments);

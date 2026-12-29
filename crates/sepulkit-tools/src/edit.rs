@@ -262,7 +262,7 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
         variable: &|name| env::var(name).ok(),
         start: &Start::of(&|name| env::var(name).ok()),
         own_settings,
-        look: &Found::at,
+        look: &|path| Found::from(&project, path),
         // Only commands need these two.
         language: Language::Bash,
         folder: &project,

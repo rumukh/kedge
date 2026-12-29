@@ -6,7 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{Asks, Found, Kind, SOME, Situation, UNKNOWN, files::is_everything};
+use super::{
+    Asks, Found, Kind, SOME, Situation, UNKNOWN, files::is_everything, walk::without_parents,
+};
 use crate::trust;
 
 /// How many characters all the paths may have that are looked at. Looking at the disk takes longer
@@ -62,6 +64,9 @@ enum Spot {
 
 pub struct Places<'a> {
     situation: &'a Situation<'a>,
+    /// Whether the project is all that the user has. Somebody may trust that, but it isn't a project in
+    /// which an agent can do what it wants.
+    is_home: bool,
     /// The real names of the folders for temporary files.
     temporary: OnceCell<Vec<PathBuf>>,
     seen: RefCell<HashMap<PathBuf, Found>>,
@@ -70,8 +75,10 @@ pub struct Places<'a> {
 
 impl<'a> Places<'a> {
     pub fn new(situation: &'a Situation<'a>) -> Self {
+        let home = situation.start.home.as_deref().map(Path::new);
         Self {
             situation,
+            is_home: home.is_some_and(|home| home.starts_with(situation.project)),
             temporary: OnceCell::new(),
             seen: RefCell::default(),
             left: Cell::new(LOOKS),
@@ -150,7 +157,7 @@ impl<'a> Places<'a> {
                 let folder = self.look(&folder).path;
                 let scratch = self.situation.scratch;
                 let is_own = |own: &Path| folder.starts_with(own);
-                !is_own(self.situation.project)
+                (self.is_home || !is_own(self.situation.project))
                     && !scratch.is_some_and(is_own)
                     && self.is_temporary(&folder, Extent::Unclear)
             }
@@ -208,7 +215,8 @@ impl<'a> Places<'a> {
         // up after itself.
         let scratch = self.situation.scratch;
         let is_scratch = scratch.is_some_and(|scratch| path.starts_with(scratch));
-        if is_scratch || path.starts_with(project) {
+        let is_in_project = path.starts_with(project);
+        if is_scratch || is_in_project && !self.is_home {
             if harm != Harm::Deletes {
                 return Ok(None);
             }
@@ -227,7 +235,10 @@ impl<'a> Places<'a> {
         if !has_project && self.is_temporary(path, extent) {
             return Ok(None);
         }
-        Ok(Some(", which is outside the project"))
+        Ok(Some(match is_in_project {
+            true => ", which isn't in a project",
+            false => ", which is outside the project",
+        }))
     }
 
     /// Whether this is what the repository of the project remembers.
@@ -348,6 +359,7 @@ impl<'a> Places<'a> {
 
 /// The same as [`Places::is_temporary`] for a computer that nobody can look at from here.
 fn is_temporary_elsewhere(folder: &str, extent: Extent) -> bool {
+    let folder = without_parents(folder);
     ["/tmp", "/var/tmp"].iter().any(|temporary| {
         let inside = folder.strip_prefix(temporary);
         inside.is_some_and(|inside| {

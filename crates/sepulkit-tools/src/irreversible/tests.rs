@@ -9,6 +9,8 @@ use std::{
 use super::{Found, Kind, Language, Situation, Start, may_change, why_ask};
 use crate::trust::OwnSettings;
 
+mod detours;
+
 /// The user's home folder. The project is in it.
 const HOME: &str = if cfg!(windows) {
     r"C:\Users\me"
@@ -55,6 +57,7 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
         "HOME" if cfg!(windows) => None,
         "HOME" | "USERPROFILE" => Some(HOME.to_owned()),
         "TEMP" | "TMP" => Some(TEMPORARY.to_owned()),
+        "COMSPEC" => Some(r"C:\WINDOWS\system32\cmd.exe".to_owned()),
         "FROM_OUTSIDE" => Some("a b".to_owned()),
         _ => None,
     };
@@ -1560,6 +1563,25 @@ fn files_are_found() {
     assert!(!Found::at(Path::new(old)).is_recent);
 }
 
+/// Windows would sign in there with the user's account, whatever the answer is after that.
+#[cfg(windows)]
+#[test]
+fn nobody_looks_at_another_computer() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = crate::paths::real(folder.path()).unwrap();
+    for path in [
+        r"\\nobody.invalid\share\a",
+        r"\\?\UNC\nobody.invalid\share\a",
+        r"\\nobody.invalid\share\.copilot\skills\a",
+    ] {
+        let found = Found::from(&root, Path::new(path));
+        assert_eq!(found.path, Path::new(r"\\nobody.invalid"));
+        assert_eq!(found.kind, Kind::File);
+    }
+    let here = Found::from(&root, &root);
+    assert_eq!((here.path, here.kind), (root.clone(), Kind::Folder));
+}
+
 #[test]
 fn reasons_say_what_would_happen() {
     let slash = std::path::MAIN_SEPARATOR;
@@ -1704,6 +1726,18 @@ fn odd_input_does_no_harm() {
         "..",
         "*",
         "::",
+        "else {",
+        "try {",
+        "switch (a) {",
+        "$a['",
+        "'{0}{0}' -f ",
+        "$a = $b = ",
+        ".ForEach({",
+        "${a:+",
+        "=([a]=",
+        "for %a in (",
+        "python -c \"os.remove(",
+        "docker run -v /:/a b ",
     ];
     let mut scripts: Vec<String> = parts.iter().map(|part| part.repeat(3_000)).collect();
     // Each one next to each other one, a few times.

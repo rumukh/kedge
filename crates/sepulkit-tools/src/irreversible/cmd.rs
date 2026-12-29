@@ -3,18 +3,29 @@
 
 use std::mem;
 
-use super::{Command, Piece, Reader, Step, Word};
+use super::{Command, DEEPEST, Piece, Reader, SOME, Step, Word};
 
 pub fn parse(script: &str) -> Vec<Step> {
     // `cmd` drops these wherever they are.
     let script = script.replace('\r', "");
     let mut reader = Reader::new(&script);
+    let mut steps = steps(&mut reader, false);
+    reader.admit(&mut steps);
+    steps
+}
+
+/// Up to the end of the line, or of the whole script.
+fn steps(reader: &mut Reader, is_line: bool) -> Vec<Step> {
     let mut steps = Vec::new();
+    reader.depth += 1;
+    if reader.depth > DEEPEST {
+        reader.give_up();
+    }
     let mut commands = Vec::new();
     let mut command = Command::default();
     loop {
         reader.eat_while(|char| is_space(char) || ",;=@()".contains(char));
-        let Some(next) = reader.peek() else {
+        let Some(next) = reader.peek().filter(|next| !is_line || *next != '\n') else {
             break;
         };
         match next {
@@ -33,7 +44,7 @@ pub fn parse(script: &str) -> Vec<Step> {
                     continue;
                 }
                 reader.eat_while(is_space);
-                let target = word(&mut reader);
+                let target = word(reader);
                 match next {
                     '>' if appends => command.additions.push(target),
                     '>' => command.outputs.push(target),
@@ -41,8 +52,19 @@ pub fn parse(script: &str) -> Vec<Step> {
                 }
             }
             _ => {
-                let mut word = word(&mut reader);
+                let mut word = word(reader);
                 let text = word.as_text().unwrap_or_default().to_lowercase();
+                if command.words.is_empty() && next != '"' {
+                    if text == "call" {
+                        continue;
+                    }
+                    if text == "for"
+                        && let Some((name, items)) = each(reader)
+                    {
+                        steps.push(Step::For(name, items, self::steps(reader, true)));
+                        continue;
+                    }
+                }
                 if reader.starts_with(">") && text.len() == 1 && text != "." {
                     // `2>nul`
                     continue;
@@ -65,7 +87,77 @@ pub fn parse(script: &str) -> Vec<Step> {
     }
     commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
     steps.extend(taken(&mut commands).map(Step::Pipeline));
+    reader.depth -= 1;
     steps
+}
+
+/// `/d %a in (b c) do`, after the `for`. Returns the name of the variable and what it goes through,
+/// or `None` if it's something else.
+fn each(reader: &mut Reader) -> Option<(String, Vec<Word>)> {
+    let start = reader.at;
+    let mut folder = None;
+    let mut is_output = false;
+    let mut is_deep = false;
+    let name = loop {
+        reader.eat_while(is_space);
+        let before = reader.at;
+        let text = reader.eat_while(|char| !is_space(char) && !"\n&|()\"".contains(char));
+        match &*text.to_lowercase() {
+            "in" => break None,
+            "/d" | "/l" => {}
+            "/r" => is_deep = true,
+            "/f" => is_output = true,
+            _ if text.starts_with('%') => {
+                break text.trim_start_matches('%').chars().next();
+            }
+            "" if is_output && reader.eat("\"") => drop(reader.eat_until("\"")),
+            "" if !is_deep || !reader.starts_with("\"") => break None,
+            _ => {
+                reader.at = before;
+                folder = Some(word(reader));
+            }
+        }
+        if reader.at == before {
+            break None;
+        }
+    };
+    let Some(name) = name.filter(|_| {
+        reader.eat_while(is_space);
+        reader.eat("in") || reader.eat("IN")
+    }) else {
+        reader.at = start;
+        return None;
+    };
+    let mut items = Vec::new();
+    loop {
+        reader.eat_while(|char| is_space(char) || ",;=(".contains(char));
+        let start = reader.at;
+        match reader.peek() {
+            None | Some('\n') => break,
+            Some(')') => {
+                reader.next();
+                break;
+            }
+            _ => items.push(word(reader)),
+        }
+        if reader.at == start {
+            reader.next();
+        }
+    }
+    if is_output {
+        // Only running it would tell.
+        items.clear();
+    }
+    if is_deep {
+        // Somewhere in that folder.
+        for item in &mut items {
+            let folder = folder.clone().unwrap_or_else(|| Word::text("."));
+            let within = [Piece::Text(format!("/{SOME}/"))];
+            let pieces = folder.pieces.into_iter().chain(within);
+            item.pieces.splice(0..0, pieces);
+        }
+    }
+    Some((format!("%{name}"), items))
 }
 
 /// All that Unicode has, except for the end of a line.
@@ -143,13 +235,24 @@ fn word(reader: &mut Reader) -> Word {
                 }
             }
             '%' => {
+                // `%%i` in a file is `%i` anywhere else.
+                reader.eat("%");
+                let start = reader.at;
                 let name = reader.eat_while(|char| char.is_alphanumeric() || "_()".contains(char));
-                word.pieces.push(if !name.is_empty() && reader.eat("%") {
-                    Piece::Variable(format!("env:{}", name.to_lowercase()))
-                } else {
-                    // The `%i` of a loop.
-                    Piece::Unknown(Vec::new())
-                });
+                if !name.is_empty() && reader.eat("%") {
+                    let name = format!("env:{}", name.to_lowercase());
+                    word.pieces.push(Piece::Variable(name));
+                    continue;
+                }
+                // The `%i` of a loop, or `%~nxi`.
+                reader.at = start;
+                let is_changed = reader.eat("~");
+                let name = match is_changed {
+                    true => reader.eat_while(char::is_alphanumeric).chars().last(),
+                    false => reader.next(),
+                };
+                word.pieces
+                    .extend(name.map(|name| Piece::Variable(format!("%{name}"))));
             }
             _ => word.push(next),
         }
@@ -175,11 +278,21 @@ mod tests {
         check("a ^& b > c 2>&1 >> d", "a & b > c >> d");
         check(
             r#"rd /s "%TEMP%\x" %i %ProgramFiles(x86)%\y"#,
-            r"rd /s $env:temp\x ? $env:programfiles(x86)\y",
+            r"rd /s $env:temp\x $%i $env:programfiles(x86)\y",
         );
         check("if not exist x (rd /s y) else del z", "rd /s y\ndel z");
         check("if a==b del c", "del c");
-        check("for /d %i in (a*) do rd /s %i", "rd /s ?");
+        check("for /d %i in (a*) do rd /s %i", "for %i = a* {rd /s $%i}");
+        check(
+            "for %%i in (a,\"b c\") do @del %%~fi & e\nf",
+            "for %i = a b c {del $%i; e}\nf",
+        );
+        check(
+            "for /r \"%TEMP%\" %f in (*.x) do (del %f) & for /f \"a b\" %g in ('c d') do e %g",
+            "for %f = $env:temp/\0*/*.x {del $%f; for %g =  {e $%g}}",
+        );
+        check("for a b & for", "for a b\nfor");
+        check("call rd /s a & call b.cmd c", "rd /s a\nb.cmd c");
         check("rd a & b", "b");
         check("rd /q/s a & rd /q b", "rd /q/s a");
         check("d\rel a\u{a0}b\u{b}c\r\ne", "del a b c\ne");

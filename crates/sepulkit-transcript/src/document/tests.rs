@@ -673,7 +673,7 @@ fn a_question_says_if_a_file_would_be_replaced() {
         arguments,
         "It's in another folder.",
     );
-    let title = "#? The agent wants to do this: Replace notes.md: It's in another folder.";
+    let title = "#? The agent wants to replace a file: It's in another folder.";
     assert_eq!(show(&Document::new(&chat.state))[1], title);
 }
 

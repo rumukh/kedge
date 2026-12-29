@@ -4,8 +4,8 @@ use super::{
     SOME, UNKNOWN,
     places::Harm,
     programs::{find_option, is_option},
-    rules::{RSYNC_VALUES, words},
-    walk::MOST,
+    rules::{RSYNC_VALUES, drops_rows, words},
+    walk::MOST_VALUES,
 };
 
 /// Whether a pattern stands for everything in a folder.
@@ -36,6 +36,15 @@ pub fn new_items(parameters: &Parameters) -> Vec<String> {
     }
     paths
 }
+
+/// Options with a file that a program writes, whatever was in there.
+const OUTPUTS: &[(&str, &[&str])] = &[
+    ("curl pandoc sort", &["-o", "--output"]),
+    ("wget", &["-O", "--output-document"]),
+    ("openssl", &["-out"]),
+    ("pg_dump pg_dumpall", &["-f", "--file"]),
+    ("mysqldump mariadb-dump", &["-r", "--result-file"]),
+];
 
 /// Returns the paths as they're given. `input` is what comes through the pipe.
 pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, String)> {
@@ -89,16 +98,38 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
                 arguments,
                 "-t -S -m -o -g --target-directory --mode --suffix",
             );
-            (Replaces, replaced_by(from, to))
+            let is_deep = name == "cp" && ["-r", "-R", "-a", "--recursive"].into_iter().any(has);
+            (Replaces, replaced_by(from, to, is_deep))
         }
-        "ln" if has("-f") || has("--force") => (Replaces, replaced_by(plain(arguments, ""), None)),
-        "curl" => (
-            Replaces,
-            Vec::from_iter(value(arguments, &["-o", "--output"])),
-        ),
-        "wget" => {
-            let to = value(arguments, &["-O", "--output-document"]);
-            (Replaces, Vec::from_iter(to))
+        "ln" if has("-f") || has("--force") => {
+            (Replaces, replaced_by(plain(arguments, ""), None, false))
+        }
+        "awk" | "gawk" if value(arguments, &["-i"]).is_some_and(|it| it == "inplace") => {
+            // The first one is the program, unless that's in a file.
+            let files = plain(arguments, "-i -v -F -f");
+            let is_program = usize::from(!has("-f"));
+            (Replaces, files.into_iter().skip(is_program).collect())
+        }
+        "yq" if has("-i") || has("--inplace") => {
+            (Replaces, plain(arguments, "").pop().into_iter().collect())
+        }
+        "sponge" if !has("-a") => (Replaces, plain(arguments, "")),
+        "ffmpeg" if has("-y") => (Replaces, arguments.last().cloned().into_iter().collect()),
+        // Without an answer, it leaves the old one alone.
+        "ssh-keygen" if !input.is_empty() => {
+            (Replaces, value(arguments, &["-f"]).into_iter().collect())
+        }
+        "sqlite3" => {
+            let mut given = plain(arguments, "-cmd -separator -nullvalue -newline").into_iter();
+            let file = given.next();
+            let sql = given.chain(input.iter().cloned()).collect::<Vec<_>>();
+            let file = file.filter(|_| drops_rows(&sql.join(" ")).is_some());
+            (Replaces, file.into_iter().collect())
+        }
+        "tar" | "bsdtar" => return tar(arguments),
+        "sdelete" | "sdelete64" => {
+            let paths = arguments.iter().filter(|it| !is_option(it));
+            (Deletes, paths.cloned().collect())
         }
         "chmod" | "chown" | "chgrp" if has("-R") || has("--recursive") => {
             // The first one says who may do what.
@@ -130,6 +161,7 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             (Deletes, first(1))
         }
         "clear-content" => (Replaces, paths_or_input()),
+        "clear-item" => (Deletes, paths_or_input()),
         "set-content" | "out-file" | "tee-object" | "export-csv" | "export-clixml"
         | "start-transcript"
             if !parameters.has("append") && !parameters.has("noclobber") =>
@@ -154,8 +186,22 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             } else {
                 parameters.paths()
             };
-            (Replaces, replaced_by(from, to))
+            (Replaces, replaced_by(from, to, parameters.has("recurse")))
         }
+        "compress-archive" if parameters.has("force") => {
+            let to = parameters.get("destination").map(Into::into);
+            let to = to.or_else(|| parameters.paths().into_iter().nth(1));
+            (Replaces, to.into_iter().collect())
+        }
+        "start-bitstransfer" => {
+            let to = parameters.get("destination").map(Into::into);
+            let to = to.or_else(|| parameters.paths().into_iter().nth(1));
+            (Replaces, to.into_iter().collect())
+        }
+        ".downloadfile" => (
+            Replaces,
+            arguments.iter().skip(2).take(1).cloned().collect(),
+        ),
         "expand-archive" if parameters.has("force") => {
             let to = parameters.get("destination").map(Into::into);
             let to = to.or_else(|| parameters.paths().into_iter().nth(1));
@@ -172,9 +218,40 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         "[io.file]::copy" | "[io.file]::move" | "[io.file]::replace" if arguments.len() > 2 => {
             (Replaces, first(2).split_off(1))
         }
-        _ => return Vec::new(),
+        _ => {
+            let mut outputs = OUTPUTS.iter();
+            let output = outputs.find(|(names, _)| names.split(' ').any(|it| it == name));
+            let file = output.and_then(|(_, options)| value(arguments, options));
+            (Replaces, file.into_iter().collect())
+        }
     };
     paths.into_iter().map(|path| (harm, path)).collect()
+}
+
+/// The archive that `tar` writes, and what it takes away after that.
+fn tar(arguments: &[String]) -> Vec<(Harm, String)> {
+    let has = |option| find_option(arguments, option).is_some();
+    let first = arguments.first().map(String::as_str).unwrap_or_default();
+    // `czf` is as good as `-czf`.
+    let is_short = !first.is_empty() && first.chars().all(char::is_alphabetic);
+    let archive = match is_short && first.contains('f') {
+        true => arguments.get(1).cloned(),
+        false => value(arguments, &["-f", "--file"]),
+    };
+    let creates = is_short && first.contains('c') || has("-c") || has("--create");
+    let mut harms = Vec::new();
+    if creates {
+        let file = archive.filter(|file| file != "-");
+        harms.extend(file.map(|file| (Harm::Replaces, file)));
+    }
+    if has("--remove-files") {
+        let given = plain(
+            arguments,
+            "-f --file -C --directory -T --files-from --exclude",
+        );
+        harms.extend(given.into_iter().map(|path| (Harm::Deletes, path)));
+    }
+    harms
 }
 
 /// What a program moves or links.
@@ -275,6 +352,9 @@ fn git(arguments: &[String]) -> Vec<(Harm, String)> {
             break;
         }
         rest = others;
+        if let Some(value) = first.strip_prefix("--work-tree=") {
+            folder = join(&folder, value);
+        }
         if [
             "-C",
             "--work-tree",
@@ -305,6 +385,12 @@ fn git(arguments: &[String]) -> Vec<(Harm, String)> {
             vec![(Harm::Resets, folder)]
         }
         ["restore", ..] if !has("--staged") => vec![(Harm::Resets, folder)],
+        ["switch", ..] if is_forced || has("--discard-changes") => vec![(Harm::Resets, folder)],
+        // In the project, an agent may do this with its own ones.
+        ["stash", "clear" | "drop", ..] => vec![(Harm::Resets, folder)],
+        ["branch", ..] if has("-D") || is_forced && (has("-d") || has("--delete")) => {
+            vec![(Harm::Resets, folder)]
+        }
         _ => Vec::new(),
     }
 }
@@ -366,7 +452,7 @@ pub fn found(arguments: &[String]) -> Vec<String> {
     for at in 1..arguments.len() {
         let is_name = ["-name", "-iname"].contains(&&*arguments[at - 1]);
         let is_not = at > 1 && ["!", "-not"].contains(&&*arguments[at - 2]);
-        if is_name && !is_not && ends.len() < MOST {
+        if is_name && !is_not {
             ends.push(arguments[at].clone());
         }
     }
@@ -380,7 +466,7 @@ pub fn found(arguments: &[String]) -> Vec<String> {
     }
     let starts = starts.iter();
     let all = starts.flat_map(|start| ends.iter().map(move |end| within(start, end)));
-    all.take(MOST).collect()
+    all.take(MOST_VALUES).collect()
 }
 
 /// The files that `sed -i` or `perl -i` changes.
@@ -428,7 +514,8 @@ fn join(folder: &str, path: &str) -> String {
 
 /// What copying or moving something may replace. Without a destination, it's the last one. If
 /// that's a folder, something in it is replaced. If there are many, it could be anything in there.
-fn replaced_by(mut sources: Vec<String>, to: Option<String>) -> Vec<String> {
+/// The same goes for a folder that's copied to where another one has its name.
+fn replaced_by(mut sources: Vec<String>, to: Option<String>, is_deep: bool) -> Vec<String> {
     let to = to.or_else(|| {
         if sources.len() > 1 {
             sources.pop()
@@ -444,9 +531,15 @@ fn replaced_by(mut sources: Vec<String>, to: Option<String>) -> Vec<String> {
         .filter_map(|source| source.rsplit(['/', '\\']).find(|name| !name.is_empty()));
     let (many, names): (Vec<&str>, Vec<&str>) =
         names.partition(|name| *name == "." || name.contains(['*', '?', '[']));
+    let is_many = !many.is_empty() || names.len() > MOST_VALUES;
     let names = names.into_iter().filter(|name| !name.contains(UNKNOWN));
-    let mut paths: Vec<String> = names.take(MOST).map(|name| within(&to, name)).collect();
-    paths.extend((!many.is_empty()).then(|| within(&to, "*")));
+    let names = names.take(MOST_VALUES);
+    let mut paths: Vec<String> = names.map(|name| within(&to, name)).collect();
+    if is_deep {
+        let inside: Vec<_> = paths.iter().map(|path| within(path, "*")).collect();
+        paths.extend(inside);
+    }
+    paths.extend(is_many.then(|| within(&to, "*")));
     paths.push(to);
     paths
 }

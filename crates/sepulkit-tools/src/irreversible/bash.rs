@@ -1,5 +1,7 @@
 //! Takes bash scripts apart.
 
+use std::mem;
+
 use super::{Command, DEEPEST, NO_END, Piece, Reader, Step, TOO_LONG, Word};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
@@ -85,7 +87,8 @@ impl<'a> Parser<'a> {
 
     fn steps(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
-        // Whether the next command depends on a test in the same line: `[ -d a ] && A=a`.
+        // Whether the next command depends on the last one in the same line: `[ -d a ] && A=a`. Only
+        // after `&&`, most of them run anyway.
         let mut is_conditional = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
@@ -132,12 +135,13 @@ impl<'a> Parser<'a> {
                     }
                     let new = &steps[count..];
                     let is_test = new.is_empty() || matches!(new, [step] if is_test(step));
-                    if is_conditional && new.iter().any(|step| matches!(step, Step::Assign(..))) {
+                    if is_conditional && new.iter().any(changes_state) {
                         let new = steps.split_off(count);
                         steps.push(Step::Maybe(new));
                     }
-                    let goes_on = self.reader.eat("&&") || self.reader.eat("||");
-                    is_conditional = goes_on && (is_conditional || is_test);
+                    let is_fallback = self.reader.eat("||");
+                    let goes_on = is_fallback || self.reader.eat("&&");
+                    is_conditional = goes_on && (is_conditional || is_test || is_fallback);
                 }
             }
         }
@@ -195,8 +199,10 @@ impl<'a> Parser<'a> {
     fn structure(&mut self) -> Option<Vec<Step>> {
         if self.eat_word("if") {
             let mut steps = self.steps(End::Word("then"));
+            let mut kind: fn(Vec<Step>) -> Step = Step::Maybe;
             loop {
-                steps.push(Step::Maybe(self.steps(End::Branch)));
+                steps.push(kind(self.steps(End::Branch)));
+                kind = Step::Else;
                 if self.eat_word("elif") {
                     steps.extend(self.steps(End::Word("then")));
                 } else if !self.eat_word("else") {
@@ -357,6 +363,7 @@ impl<'a> Parser<'a> {
         }
         self.skip_lines();
         self.eat_word("in");
+        let mut kind: fn(Vec<Step>) -> Step = Step::Maybe;
         loop {
             self.skip_lines();
             if self.reader.peek().is_none() || self.eat_word("esac") {
@@ -380,7 +387,8 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            steps.push(Step::Maybe(self.steps(End::Case)));
+            steps.push(kind(self.steps(End::Case)));
+            kind = Step::Else;
             let _ = self.reader.eat(";;&") || self.reader.eat(";;") || self.reader.eat(";&");
         }
     }
@@ -434,7 +442,8 @@ impl<'a> Parser<'a> {
             assigned.map(|(name, words)| Step::Assign(name, words))
         };
         if declares.is_some_and(|name| DECLARING.contains(&name)) {
-            let given = command.words[1..].iter().filter_map(split_assignment);
+            // The command itself only needs their names.
+            let given = command.words[1..].iter_mut().filter_map(split_assignment);
             steps.extend(to_steps(given.collect()));
             steps.extend(to_steps(assigned));
         } else if command.words.is_empty() {
@@ -502,7 +511,17 @@ impl<'a> Parser<'a> {
                 Some(next) if ends_word(next) => {
                     self.reader.next();
                 }
-                Some(_) => words.push(self.word()),
+                Some(_) => {
+                    // `[key]=value`
+                    let rest = self.reader.rest();
+                    let key = rest
+                        .strip_prefix('[')
+                        .and_then(|rest| rest.split_once("]="));
+                    if let Some((key, _)) = key.filter(|(key, _)| !key.contains(ends_word)) {
+                        self.reader.at += key.len() + 3;
+                    }
+                    words.push(self.word());
+                }
             }
         }
         (name, words)
@@ -837,12 +856,17 @@ impl<'a> Parser<'a> {
                 };
             }
         }
+        for sign in [":+", "+"] {
+            if self.reader.eat(sign) {
+                return Piece::Alternative(name, self.word_in_braces());
+            }
+        }
         let rest = self.word_in_braces();
         if let Some(end) = rest.as_text().and_then(|text| text.strip_prefix('%')) {
             Piece::Without(name, end.trim_start_matches('%').into())
         } else if start.starts_with(['}', '%']) {
             Piece::Variable(name)
-        } else if start.starts_with([':', '?']) && !start.starts_with(":+") {
+        } else if start.starts_with([':', '?']) {
             // `${x:?}` stops the script if it's empty.
             Piece::Default(name, unknown())
         } else {
@@ -943,6 +967,20 @@ fn has_alternatives(text: &str) -> bool {
     false
 }
 
+/// Whether what follows can be different after a step.
+fn changes_state(step: &Step) -> bool {
+    const CHANGING: [&str; 5] = ["cd", "pushd", "popd", "export", "read"];
+    match step {
+        Step::Assign(..) => true,
+        Step::Pipeline(commands) => {
+            let program = commands.first().and_then(|command| command.words.first());
+            let program = program.and_then(Word::as_text).unwrap_or_default();
+            CHANGING.contains(&program)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a step only tests something.
 fn is_test(step: &Step) -> bool {
     let commands = match step {
@@ -991,22 +1029,20 @@ fn unknown() -> Word {
     }
 }
 
-/// Takes `name=value` apart, where it's an argument.
-fn split_assignment(word: &Word) -> Option<(String, Vec<Word>)> {
-    let [Piece::Text(first), rest @ ..] = &*word.pieces else {
+/// Takes the value of `name=value` away, where it's an argument, and returns both.
+fn split_assignment(word: &mut Word) -> Option<(String, Vec<Word>)> {
+    let Some(Piece::Text(first)) = word.pieces.first_mut() else {
         return None;
     };
     let (name, value) = first.split_once('=')?;
     if !name.chars().all(is_name) {
         return None;
     }
-    let mut pieces = vec![Piece::Text(value.into())];
-    pieces.extend_from_slice(rest);
-    let value = Word {
-        pieces,
-        is_quoted: true,
-    };
-    Some((name.into(), vec![value]))
+    let name = name.to_owned();
+    *first = value.into();
+    let mut value = mem::replace(word, Word::text(name.as_str()));
+    value.is_quoted = true;
+    Some((name, vec![value]))
 }
 
 /// What's special in `$'...'`, as far as it matters for paths and options.
@@ -1083,13 +1119,13 @@ mod tests {
         );
         check(
             "A=~/x B=~ c; export D=~/y E=\"~/y\"; dd of=~/z --f=~/z a=b=~",
-            "A={home}/x B={home} c\nD = {home}/y\nE = ~/y\nexport D={home}/y E=~/y\n\
+            "A={home}/x B={home} c\nD = {home}/y\nE = ~/y\nexport D E\n\
              dd of={home}/z --f=~/z a=b=~",
         );
         check(r#"a "$(b "$(c)")" `d \`e\``"#, "a $(b $(c)) $(d $(e))");
         check(
             "A=1 B=\"$A\"; export C=$B D; A=x cmd",
-            "A = 1\nB = $A\nC = $B\nexport C=$B D\nA=x cmd",
+            "A = 1\nB = $A\nC = $B\nexport C D\nA=x cmd",
         );
         check(
             "A=(x 'y z' $B)\nA+=(w); B[1]=2",
@@ -1101,9 +1137,31 @@ mod tests {
         );
         check("A=a; A+=\"b\"$C; D[1=2", "A = a\nA = $Ab$C\nD[1=2");
         check(
-            "local -a A=(\n  x # y\n  'z z'\n) B=c\nd",
-            "A = ''\nB = c\nA = x z z\nlocal -a A= B=c\nd",
+            "declare -A A=([a]=~/x [b c]=d); echo ${A[a]} ${B:+~/y} ${C+$D}",
+            "A = ''\nA = {home}/x [b c]=d\ndeclare -A A\necho $A $B:+{home}/y $C:+$D",
         );
+        check(
+            "local -a A=(\n  x # y\n  'z z'\n) B=c\nd",
+            "A = ''\nB = c\nA = x z z\nlocal -a A B\nd",
+        );
+    }
+
+    /// Within each other, copies would soon take up all memory.
+    #[test]
+    fn nothing_is_there_more_than_once() {
+        for (start, end) in [
+            ("export A=$(", ")"),
+            ("local A=$(readonly B=", ")"),
+            ("a < <(", ")"),
+            ("a 3< <(", ")"),
+            ("${a:-$(", ")}"),
+        ] {
+            let size = |levels: usize| {
+                let script = format!("{}x{}", start.repeat(levels), end.repeat(levels));
+                format!("{:?}", parse(&script, 0)).len()
+            };
+            assert!(size(12) < 3 * size(6), "{start}");
+        }
     }
 
     #[test]
@@ -1141,7 +1199,7 @@ mod tests {
     fn structures_are_transparent() {
         check(
             "if [ -d x ]; then a; elif b; then c; else d; fi; e",
-            "[ -d x ]\nmaybe {a}\nb\nmaybe {c}\nmaybe {d}\ne",
+            "[ -d x ]\nmaybe {a}\nb\nelse {c}\nelse {d}\ne",
         );
         check(
             "[ a ] && A=b; [[ a ]] || A=b && c; d && A=b; [ a ] &&\nb",
@@ -1169,7 +1227,7 @@ mod tests {
         check("if\\\n a; then\\\n b; fi", "a\nmaybe {b}");
         check(
             "case $x in a|b) c;; (*) d ;; esac; e",
-            " = $x\nmaybe {c}\nmaybe {d}\ne",
+            " = $x\nmaybe {c}\nelse {d}\ne",
         );
         check(
             "case x in\n(a) case y in b) c;; esac;;\nesac",
@@ -1189,6 +1247,7 @@ mod tests {
         );
         check("fi; a; } done; b", "a\nb");
         check("[[ $a > b && ( c ) ]] && d", "d");
+        check("cd a || cd b && c; d || e", "cd a\nmaybe {cd b}\nc\nd\ne");
         check("! a && time b; time -p c", "a\nb\nc");
     }
 }

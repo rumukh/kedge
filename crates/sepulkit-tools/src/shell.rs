@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    SESSION_MARK, arguments, call_check, failure,
+    AGENT_MARK, SESSION_MARK, arguments, call_check, failure,
     irreversible::{Found, Situation, Start, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
@@ -183,17 +183,18 @@ impl Shell {
         let start = Start::of(&|name| variables.get(name)?.to_str().map(Into::into));
         variables.change(&call.state.variables);
         let scratch = paths::scratch(&place.scratch);
+        let project = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
         why_ask(
             &call.command,
             &Situation {
                 language: LANGUAGE,
-                project: &paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone()),
+                project: &project,
                 scratch: scratch.as_deref(),
                 folder: call.folder(),
                 variable: &|name| variables.get(name)?.to_str().map(Into::into),
                 start: &start,
                 own_settings: &self.own_settings.get(),
-                look: &Found::at,
+                look: &|path| Found::from(&project, path),
             },
         )
     }
@@ -361,6 +362,8 @@ impl Call {
         let folder = self.folder();
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
+        // Whatever another command has made of them.
+        variables.insert(AGENT_MARK.into(), Some("1".into()));
         variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
         let begun = Instant::now();
         let ran = interpreter.run(

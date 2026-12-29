@@ -10,12 +10,13 @@ use std::{
 };
 
 use super::{
-    Asks, Command, DEEPEST, Kind, Language, Parameter, Piece, SOME, Situation, Step, TOO_LONG,
-    UNKNOWN, Word, bash, cmd,
+    Asks, Command, DEEPEST, Kind, Language, OWN_VARIABLES, Parameter, Piece, SOME, Situation, Step,
+    TOO_LONG, UNKNOWN, Word, bash, cmd,
+    code::{self, Does},
     files::{Moved, Parameters, found, harms, moved, one_of, plain, value, within},
     places::{Harm, Places},
     powershell,
-    programs::{self, Script, find_option, is_option},
+    programs::{self, Container, Script, find_option, is_option},
     rules::{self, Around},
 };
 use crate::trust;
@@ -23,8 +24,18 @@ use crate::trust;
 /// What Windows has in front of paths that may be long.
 const LONG: &str = "//?/";
 
-/// More possible values than this don't tell anything new.
+/// So many of something that isn't written down one by one, such as names of variables.
 pub const MOST: usize = 64;
+
+/// How many values something can have. Nobody writes more of them into a command, and whatever comes
+/// after that isn't looked at.
+pub const MOST_VALUES: usize = 1_000;
+
+/// So many reasons are in a question.
+const MOST_REASONS: usize = 5;
+
+/// How many branches are looked at one by one.
+const MOST_BRANCHES: usize = 20;
 
 /// How many characters all values together may have.
 const LONGEST: usize = 20_000_000;
@@ -50,10 +61,16 @@ pub struct Walker<'a> {
     traps: Vec<String>,
     /// The functions of the current script.
     functions: Vec<Rc<Function>>,
-    /// Whether something behind a condition has replaced the value of a variable.
-    has_conditions: bool,
-    /// Whether such a variable gets its old value back afterwards.
-    forgets: bool,
+    round: Round,
+    /// How many branches there were so far in this round, and which of them have changed something for
+    /// what follows.
+    branches: usize,
+    changing: Vec<usize>,
+    /// Where the shell was before the last branch, for one that runs instead.
+    fork: String,
+    /// Why the user has to be asked.
+    reasons: Vec<String>,
+    has_more_reasons: bool,
     /// What the script has moved or linked so far.
     origins: Vec<Origin>,
     /// Whether it may have made folders or files that aren't there yet.
@@ -65,6 +82,17 @@ pub struct Walker<'a> {
     /// How many more characters to look at, so that this always ends soon and doesn't take much
     /// memory.
     left: usize,
+}
+
+/// Nobody knows which way a script goes. So it's followed several times.
+#[derive(Clone, Copy, PartialEq)]
+enum Round {
+    /// All branches change something for what follows.
+    All,
+    /// No branch does, as if none of the conditions held.
+    None,
+    /// Only one.
+    Only(usize),
 }
 
 /// Something that's at another place for the rest of the script.
@@ -99,6 +127,11 @@ pub struct State {
     has_unseen_variables: bool,
     /// Whether it runs on another computer.
     pub(super) is_remote: bool,
+    /// Whether it runs in a container on this one. Of its files, only those matter that are really
+    /// somewhere else.
+    is_contained: bool,
+    /// Other names for commands in PowerShell.
+    aliases: HashMap<String, String>,
     /// What comes through the pipe to the current script or block. PowerShell calls it `$_`.
     input: Input,
 }
@@ -158,12 +191,18 @@ impl<'a> Walker<'a> {
                 arguments: None,
                 has_unseen_variables: false,
                 is_remote: false,
+                is_contained: false,
+                aliases: HashMap::new(),
                 input: Input::default(),
             },
             traps: Vec::new(),
             functions: Vec::new(),
-            has_conditions: false,
-            forgets: false,
+            round: Round::All,
+            branches: 0,
+            changing: Vec::new(),
+            fork: String::new(),
+            reasons: Vec::new(),
+            has_more_reasons: false,
             origins: Vec::new(),
             makes_things: false,
             unclear: None,
@@ -180,21 +219,61 @@ impl<'a> Walker<'a> {
 
     /// Returns why to ask the user.
     pub fn look_at(mut self, command: &str) -> Option<String> {
-        let language = self.situation.language;
         let start = self.state.clone();
-        let mut reason = self.whole(language, command).err();
-        if reason.is_none() && self.has_conditions {
-            // And once more for the case that none of the conditions holds.
-            self.state = start;
+        self.round_of(command);
+        let changing = mem::take(&mut self.changing);
+        let mut rounds = vec![Round::None];
+        if let [_, _, ..] = &*changing {
+            rounds.extend(changing.into_iter().take(MOST_BRANCHES).map(Round::Only));
+        } else if changing.is_empty() {
+            rounds.clear();
+        }
+        for round in rounds {
+            // The first two say nearly everything.
+            if self.has_more_reasons || matches!(round, Round::Only(_)) && self.left < LONGEST / 2 {
+                break;
+            }
+            self.state = start.clone();
             self.origins.clear();
             self.makes_things = false;
-            self.forgets = true;
-            reason = self.whole(language, command).err();
+            self.round = round;
+            self.branches = 0;
+            self.round_of(command);
         }
         // Nobody has looked at the rest then.
         let is_over = self.left == 0 || self.places.are_enough();
         let unclear = self.unclear.or(is_over.then_some(TOO_LONG));
-        reason.or(unclear.map(Into::into))
+        let more = self.has_more_reasons.then_some(MORE_REASONS).or(unclear);
+        self.reasons.extend(more.map(Into::into));
+        (!self.reasons.is_empty()).then(|| self.reasons.join("\n"))
+    }
+
+    fn round_of(&mut self, command: &str) {
+        if let Err(reason) = self.whole(self.situation.language, command) {
+            self.note(reason);
+        }
+    }
+
+    /// Goes on after something that needs approval, because the question should have everything.
+    fn note(&mut self, reason: String) {
+        // The name of a file can have several lines.
+        let reason = reason.replace(['\r', '\n'], " ");
+        if self.reasons.contains(&reason) {
+            return;
+        }
+        match self.reasons.len() < MOST_REASONS {
+            true => self.reasons.push(reason),
+            false => self.has_more_reasons = true,
+        }
+    }
+
+    /// Nobody writes a longer list.
+    fn limited<T>(&mut self, mut values: Vec<T>) -> Vec<T> {
+        if values.len() > MOST_VALUES {
+            self.unclear = Some(TOO_LONG);
+            values.truncate(MOST_VALUES);
+        }
+        values
     }
 
     /// Follows a script up to its end, and what happens then.
@@ -292,11 +371,12 @@ impl<'a> Walker<'a> {
     fn steps(&mut self, steps: &[Step]) -> Asks<Vec<String>> {
         let mut written = Vec::new();
         if self.depth > DEEPEST {
+            self.unclear = Some(TOO_LONG);
             return Ok(written);
         }
         self.depth += 1;
         for step in steps {
-            if !self.spend(STEP) {
+            if !self.spend(STEP) || self.has_more_reasons {
                 break;
             }
             match step {
@@ -307,13 +387,25 @@ impl<'a> Walker<'a> {
                     if shared.is_some() {
                         self.state.declared.insert(name.into());
                     }
+                    if let Some(reason) = changes_own_variable(name) {
+                        self.note(reason);
+                    }
                     self.set(name, values);
                 }
-                Step::Maybe(steps) => {
+                Step::Maybe(steps) | Step::Else(steps) => {
                     self.spend(self.state.variables.len() * 50);
-                    let before = self.state.variables.clone();
+                    let variables = self.state.variables.clone();
+                    let folder = self.state.folder.clone();
+                    match step {
+                        Step::Else(_) => self.state.folder.clone_from(&self.fork),
+                        _ => self.fork.clone_from(&self.state.folder),
+                    }
+                    let fork = self.fork.clone();
+                    let branch = self.branches;
+                    self.branches += 1;
                     written.extend(self.steps(steps)?);
-                    self.maybe_forget(before);
+                    self.maybe_forget(branch, variables, folder, &fork);
+                    self.fork = fork;
                 }
                 Step::Scope(steps) => written.extend(self.apart(|this| this.steps(steps))?),
                 Step::For(name, words, body) => {
@@ -321,7 +413,7 @@ impl<'a> Walker<'a> {
                     if values.is_empty() {
                         values = unknown();
                     }
-                    for value in values.into_iter().take(MOST) {
+                    for value in self.limited(values) {
                         if !self.spend(STEP) {
                             break;
                         }
@@ -364,20 +456,33 @@ impl<'a> Walker<'a> {
                         flow = Rc::clone(&self.state.input);
                     }
                     for command in commands {
-                        flow = Rc::new(self.command(command, flow)?);
+                        let written = self.command(command, flow).unwrap_or_else(|reason| {
+                            self.note(reason);
+                            unknown()
+                        });
+                        flow = Rc::new(written);
                     }
                     written.extend(Rc::unwrap_or_clone(flow));
                 }
             }
         }
         self.depth -= 1;
-        written.truncate(MOST);
+        written.truncate(MOST_VALUES);
         Ok(written)
     }
 
-    /// After something that may not have run. In the second round, variables get their old values
-    /// back.
-    fn maybe_forget(&mut self, before: Variables) {
+    /// After something that may not have run. If it doesn't count in this round, everything gets its
+    /// old value back.
+    fn maybe_forget(&mut self, branch: usize, before: Variables, folder: String, fork: &str) {
+        let forgets = match self.round {
+            Round::All => false,
+            Round::None => true,
+            Round::Only(only) => only != branch,
+        };
+        let mut changes = self.state.folder != fork;
+        if forgets || !changes {
+            self.state.folder = folder;
+        }
         for (name, values) in before {
             let Some(now) = self.state.variables.get(&name) else {
                 continue;
@@ -385,13 +490,16 @@ impl<'a> Walker<'a> {
             if Rc::ptr_eq(now, &values) {
                 continue;
             }
-            self.has_conditions = true;
+            changes = true;
             // One that was empty is usually meant to get its value there. Only an option can also
             // stay away.
             let is_optional = now.iter().all(|value| is_option(value));
-            if self.forgets && (is_optional || values.iter().any(|value| !value.is_empty())) {
+            if forgets && (is_optional || values.iter().any(|value| !value.is_empty())) {
                 self.state.variables.insert(name, values);
             }
+        }
+        if changes && self.round == Round::All {
+            self.changing.push(branch);
         }
     }
 
@@ -406,8 +514,13 @@ impl<'a> Walker<'a> {
         for path in self.arguments(&command.outputs)? {
             self.judge(Harm::Replaces, ">", &path)?;
         }
-        let additions = self.arguments(&command.additions)?;
-        self.look_for_own_settings(">>", &additions)?;
+        for path in self.arguments(&command.additions)? {
+            self.look_at_addition(&path)?;
+        }
+        let mut names = command.variables.iter().map(|(name, _)| name);
+        if let Some(reason) = names.find_map(|name| changes_own_variable(name)) {
+            self.note(reason);
+        }
 
         let Some((program, arguments)) = command.words.split_first() else {
             if command.blocks.is_empty() && command.input.is_some() {
@@ -447,9 +560,12 @@ impl<'a> Walker<'a> {
                 }
                 written
             } else {
-                let given = given.iter().flat_map(|argument| argument.values.clone());
-                let line = iter::once(program).chain(given).collect();
-                self.line(line, &command.blocks, &input)?
+                let mut written = Vec::new();
+                for given in one_file_each(&program, &given) {
+                    let line = iter::once(program.clone()).chain(given).collect();
+                    written.extend(self.line(line, &command.blocks, &input)?);
+                }
+                written
             });
         }
         Ok(written)
@@ -663,15 +779,31 @@ impl<'a> Walker<'a> {
                     }
                     values
                 }
+                Piece::Alternative(name, word) => {
+                    let is_empty = self.variable(name).iter().all(String::is_empty);
+                    match is_empty {
+                        true => vec![String::new()],
+                        false => self.values(word)?,
+                    }
+                }
                 Piece::Member(of, name) => {
-                    let start = format!("-{name}:");
                     let all = self.variable(of);
-                    let given = all.iter().filter_map(|value| {
-                        let is_it = value.get(..start.len())?.eq_ignore_ascii_case(&start);
-                        is_it.then(|| value[start.len()..].to_owned())
-                    });
-                    let given: Vec<String> = given.collect();
-                    if given.is_empty() { unknown() } else { given }
+                    let entries: Vec<_> = all.iter().filter_map(|value| entry(value)).collect();
+                    let named = entries
+                        .iter()
+                        .filter(|(it, _)| it.eq_ignore_ascii_case(name));
+                    let mut given: Vec<&str> = named.map(|(_, value)| *value).collect();
+                    if given.is_empty() && [powershell::ANY, "value", "values"].contains(&&**name) {
+                        given = entries.iter().map(|(_, value)| *value).collect();
+                    }
+                    if !given.is_empty() {
+                        given.into_iter().map(Into::into).collect()
+                    } else if name == powershell::ANY {
+                        // It's a list.
+                        all
+                    } else {
+                        unknown()
+                    }
                 }
                 Piece::List(words) => self.arguments(words)?,
                 Piece::Table(entries) => {
@@ -715,7 +847,11 @@ impl<'a> Walker<'a> {
                 values.iter_mut().for_each(|value| value.push_str(end));
                 continue;
             }
-            let count = values.len().max(next.len()).min(MOST);
+            let count = values.len().saturating_mul(next.len());
+            if count > MOST_VALUES {
+                self.unclear = Some(TOO_LONG);
+            }
+            let count = count.min(MOST_VALUES);
             let length = |values: &[String]| values.iter().map(String::len).max().unwrap_or(0);
             if !self.spend(count * (length(&values) + length(&next))) {
                 return Ok(unknown());
@@ -723,7 +859,7 @@ impl<'a> Walker<'a> {
             values = values
                 .iter()
                 .flat_map(|start| next.iter().map(move |end| format!("{start}{end}")))
-                .take(MOST)
+                .take(MOST_VALUES)
                 .collect();
         }
         Ok(values)
@@ -732,10 +868,9 @@ impl<'a> Walker<'a> {
     pub(super) fn variable(&self, name: &str) -> Vec<String> {
         let is_powershell = self.state.language == Language::PowerShell;
         if let Some(name) = name.strip_prefix("using:") {
-            let Some(variables) = &self.state.using else {
-                return self.variable(name);
-            };
-            return variables.get(name).map_or_else(unknown, |it| it.to_vec());
+            let variables = self.state.using.as_ref();
+            let values = variables.and_then(|variables| variables.get(name));
+            return values.map_or_else(|| self.variable(name), |values| values.to_vec());
         }
         if let Some(name) = name.strip_suffix(bash::JOINED) {
             return vec![self.variable(name).join(" ")];
@@ -776,6 +911,7 @@ impl<'a> Walker<'a> {
                 }
                 "pwd" => Some(self.state.folder.clone()),
                 "home" => Some(self.home()),
+                "profile" if !self.state.is_remote => return self.profiles(),
                 "true" | "false" | "null" => Some(name.replace("null", "")),
                 // On Linux the case matters, and most names are in capital letters.
                 _ if self.state.is_remote => None,
@@ -808,6 +944,22 @@ impl<'a> Walker<'a> {
             },
             |it| vec![it],
         )
+    }
+
+    /// The files that each PowerShell runs when it starts. Which one is meant depends on its version
+    /// and on where the documents are.
+    fn profiles(&self) -> Vec<String> {
+        const NAME: &str = "Microsoft.PowerShell_profile.ps1";
+        if !cfg!(windows) {
+            return vec![format!("{}/.config/powershell/{NAME}", self.home())];
+        }
+        let cloud = (self.situation.variable)("OneDrive");
+        let homes = iter::once(self.home()).chain(cloud);
+        let both = homes.flat_map(|home| {
+            ["PowerShell", "WindowsPowerShell"]
+                .map(|folder| format!("{home}/Documents/{folder}/{NAME}"))
+        });
+        both.collect()
     }
 
     /// The value of an environment variable for the programs that start now.
@@ -855,14 +1007,14 @@ impl<'a> Walker<'a> {
         if cfg!(windows) || is_powershell {
             path = path.replace('\\', "/");
         }
-        for start in [
-            "microsoft.powershell.core/filesystem::",
-            "filesystem::",
-            LONG,
+        for (start, short) in [
+            ("microsoft.powershell.core/filesystem::", ""),
+            ("filesystem::", ""),
+            ("//?/unc/", "//"),
+            (LONG, ""),
         ] {
-            let is_there = path.get(..start.len());
-            if is_there.is_some_and(|given| given.eq_ignore_ascii_case(start)) {
-                path.drain(..start.len());
+            if starts_with(&path, start) {
+                path.replace_range(..start.len(), short);
             }
         }
         if is_powershell && (path == "~" || path.starts_with("~/")) {
@@ -875,6 +1027,10 @@ impl<'a> Walker<'a> {
         if is_letter(first) && second == Some(':') && (cfg!(windows) || is_powershell) {
             if third != Some('/') {
                 path.insert(2, '/');
+            }
+        } else if self.state.is_remote || self.state.is_contained {
+            if !path.is_empty() && !path.starts_with(['/', UNKNOWN]) {
+                path = within(&self.state.folder, &path);
             }
         } else if path.starts_with('/') && !path.starts_with("//") && cfg!(windows) {
             if is_powershell {
@@ -914,8 +1070,9 @@ impl<'a> Walker<'a> {
         let is_powershell = self.state.language == Language::PowerShell;
         // PowerShell runs them once for each item.
         let rounds = if is_powershell && !input.is_empty() {
-            let items = input.iter().take(MOST);
-            items.map(|item| Rc::new(vec![one_of(item)])).collect()
+            let items = self.limited(input.to_vec());
+            let items = items.iter().map(|item| Rc::new(vec![one_of(item)]));
+            items.collect()
         } else {
             vec![Rc::clone(input)]
         };
@@ -949,8 +1106,10 @@ impl<'a> Walker<'a> {
             };
             arguments.iter().position(is_it)
         };
+        let computers = ["-computername", "-cn", "-session", "-hostname", "-vmname"];
+        // Without a name of a parameter, the first one is a computer.
         let is_remote = name == "invoke-command"
-            && at(&["-computername", "-session", "-hostname", "-vmname"]).is_some();
+            && (at(&computers).is_some() || arguments.first().is_some_and(|it| !is_option(it)));
         let is_apart = is_remote
             || ["start-job", "start-threadjob"].contains(&name)
             || name == "foreach-object" && at(&["-parallel"]).is_some();
@@ -983,7 +1142,11 @@ impl<'a> Walker<'a> {
         input: &Input,
     ) -> Asks<Vec<String>> {
         let length: usize = line.iter().map(String::len).sum();
-        if line.is_empty() || !self.spend(COMMAND + length) || self.depth > DEEPEST {
+        if line.is_empty() || !self.spend(COMMAND + length) {
+            return Ok(Vec::new());
+        }
+        if self.depth > DEEPEST {
+            self.unclear = Some(TOO_LONG);
             return Ok(Vec::new());
         }
         self.depth += 1;
@@ -998,7 +1161,15 @@ impl<'a> Walker<'a> {
         blocks: &[Vec<Step>],
         input: &Input,
     ) -> Asks<Vec<String>> {
-        let program = line.remove(0);
+        let mut program = line.remove(0);
+        if program == "git"
+            && let Some(folder) = self.environment("GIT_WORK_TREE")
+        {
+            line.splice(0..0, ["--work-tree".into(), folder]);
+        }
+        if let Some(full) = self.state.aliases.get(&program.to_lowercase()) {
+            program.clone_from(full);
+        }
         if let Some(function) = self.state.functions.get(&program).cloned() {
             let given = line.iter().map(Argument::new).collect();
             return self.function(&function, given, blocks, input);
@@ -1006,6 +1177,17 @@ impl<'a> Walker<'a> {
 
         let name = programs::name(&program, self.state.language);
         let shown = programs::shown(&program);
+        if programs::changes_variables(&name) {
+            // `NAME=value`, `--unset=NAME` and `env:NAME`
+            let mut names = line.iter().flat_map(|it| it.split(['=', ':', '\\', '/']));
+            if let Some(reason) = names.find_map(changes_own_variable) {
+                self.note(reason);
+            }
+        }
+        if ["echo", "printf", "write-output"].contains(&&*name) && line.len() > MOST_VALUES {
+            // What comes out of it matters more than what goes in.
+            self.unclear = Some(TOO_LONG);
+        }
         let is_only_a_test = rules::is_only_a_test(&name, &line);
         let around = Around {
             variable: &|name| self.environment(name),
@@ -1016,7 +1198,23 @@ impl<'a> Walker<'a> {
             let culprit = format!("{shown} {culprit}");
             return Err(format!("{} {does}.", trust::quote(culprit.trim())));
         }
-        if let Some(written) = self.starts_others(&name, &line, blocks, input)? {
+        // Only the shell itself knows its functions, and none of the programs that it starts.
+        let is_shell = [
+            "eval",
+            "trap",
+            "foreach-object",
+            ".foreach",
+            "invoke-expression",
+        ];
+        let functions = match is_shell.contains(&&*name) {
+            true => None,
+            false => Some(mem::take(&mut self.state.functions)),
+        };
+        let written = self.starts_others(&name, &line, blocks, input);
+        if let Some(functions) = functions {
+            self.state.functions = functions;
+        }
+        if let Some(written) = written? {
             return Ok(written);
         }
         if self.changes_state(&name, &line, input) {
@@ -1030,6 +1228,9 @@ impl<'a> Walker<'a> {
             self.look_for_own_settings(&name, &line)?;
         }
         if !is_only_a_test {
+            if let Some(code) = code::of(&name, &line, input) {
+                self.follow_code(shown, &code, &name)?;
+            }
             for (harm, path) in harms(&name, &line, input) {
                 self.judge(harm, shown, &path)?;
             }
@@ -1045,16 +1246,67 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Judges what code does, as far as it says that itself.
+    fn follow_code(&mut self, program: &str, code: &str, language: &str) -> Asks {
+        const EACH: usize = 20;
+        if !self.spend(code.len() * EACH) {
+            return Ok(());
+        }
+        let home = self.home();
+        let path = |path: String| match path.strip_prefix('~') {
+            Some(rest) => format!("{home}{rest}"),
+            None => path,
+        };
+        self.apart(|this| {
+            for does in code::look_through(code, language) {
+                match does {
+                    Does::Deletes(it) => this.judge(Harm::Deletes, program, &path(it))?,
+                    Does::Replaces(it) => this.judge(Harm::Replaces, program, &path(it))?,
+                    Does::Adds(it) => this.look_at_addition(&path(it))?,
+                    Does::Goes(it) => this.go_to(this.absolute(&path(it))),
+                    Does::Starts(line) => drop(this.line(line, &[], &Input::default())?),
+                    Does::Runs(script) => {
+                        let shell = match cfg!(windows) {
+                            true => ["cmd", "/c"],
+                            false => ["sh", "-c"],
+                        };
+                        let line = shell.map(Into::into).into_iter().chain([script]);
+                        this.line(line.collect(), &[], &Input::default())?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn judge(&self, harm: Harm, program: &str, path: &str) -> Asks {
         let path = self.absolute(path);
         let is_remote = self.state.is_remote;
-        self.places.judge(harm, program, &path, is_remote)?;
+        if !self.state.is_contained {
+            self.places.judge(harm, program, &path, is_remote)?;
+        }
         if !is_remote {
             for path in self.origins_of(path) {
                 self.places.judge(harm, program, &path, false)?;
             }
         }
         Ok(())
+    }
+
+    /// Something is added to a file. That only matters for those that say what an agent may do and
+    /// what it's told, but any name can lead there.
+    fn look_at_addition(&self, path: &str) -> Asks {
+        let path = self.absolute(path);
+        if self.state.is_remote || path.contains(UNKNOWN) {
+            return Ok(());
+        }
+        let own = self.situation.own_settings;
+        let itself = (!self.state.is_contained).then(|| path.clone());
+        let mut all = self.origins_of(path).into_iter().chain(itself);
+        match all.any(|path| own.contain(&self.places.look(Path::new(&path)).path)) {
+            true => Err(trust::OWN.into()),
+            false => Ok(()),
+        }
     }
 
     /// Where everything that will be at a path is now.
@@ -1090,13 +1342,13 @@ impl<'a> Walker<'a> {
     /// Takes note of what's at another place from now on.
     fn follow_moved(&mut self, program: &str, moved: &Moved) -> Asks {
         let to = self.absolute(&moved.to);
-        if self.state.is_remote || to.contains(UNKNOWN) {
+        if self.state.is_remote || self.state.is_contained || to.contains(UNKNOWN) {
             return Ok(());
         }
         let to = to.trim_end_matches('/');
         let discards = !moved.is_link && self.places.are_temporary_in(to);
         let is_folder = self.places.look(Path::new(to)).kind == Kind::Folder;
-        for from in moved.from.iter().take(MOST) {
+        for from in moved.from.iter().take(MOST_VALUES) {
             if discards {
                 self.judge(Harm::Discards, program, from)?;
             }
@@ -1127,6 +1379,11 @@ impl<'a> Walker<'a> {
     /// Asks if a program gets a path to Sepulkit's own settings, unless it's known what it does with
     /// it.
     fn look_for_own_settings(&self, name: &str, arguments: &[String]) -> Asks {
+        if programs::adds(name) {
+            for path in arguments.iter().filter(|argument| !is_option(argument)) {
+                self.look_at_addition(path)?;
+            }
+        }
         if programs::only_reads(name, arguments) {
             return Ok(());
         }
@@ -1161,7 +1418,7 @@ impl<'a> Walker<'a> {
     fn is_own_setting(&self, path: &str) -> bool {
         let own = self.situation.own_settings;
         let path = self.absolute(path);
-        if self.state.is_remote || !own.may_contain(&path) {
+        if self.state.is_remote || self.state.is_contained || !own.may_contain(&path) {
             return false;
         }
         let path = self.places.look(Path::new(&path)).path;
@@ -1261,6 +1518,16 @@ impl<'a> Walker<'a> {
             "unset" => {
                 for name in plain(arguments, "") {
                     self.set(&name, Vec::new());
+                }
+            }
+            "set-alias" | "new-alias" => {
+                let parameters = Parameters::new(arguments);
+                let mut plain = parameters.plain.iter().copied();
+                let name = parameters.get("name").or_else(|| plain.next());
+                let full = parameters.get("value").or_else(|| plain.next());
+                if let Some((name, full)) = name.zip(full) {
+                    let aliases = &mut self.state.aliases;
+                    aliases.insert(name.to_lowercase(), full.into());
                 }
             }
             "set-variable" | "new-variable" => {
@@ -1367,7 +1634,8 @@ impl<'a> Walker<'a> {
 
     /// A shell stays where it is if there's no such folder, and goes on with the next command.
     fn try_to_go_to(&mut self, folder: String) {
-        let is_known = !self.state.is_remote && !folder.contains(UNKNOWN);
+        let is_elsewhere = self.state.is_remote || self.state.is_contained;
+        let is_known = !is_elsewhere && !folder.contains(UNKNOWN);
         let is_missing = is_known
             && !self.makes_things
             && folder.starts_with('/') != cfg!(windows)
@@ -1379,18 +1647,7 @@ impl<'a> Walker<'a> {
 
     fn go_to(&mut self, folder: String) {
         // `a/..` leads back, also through a link.
-        let mut parts: Vec<&str> = Vec::new();
-        for part in folder.split('/') {
-            if part == ".." && parts.len() > 1 && parts.last() != Some(&"..") {
-                parts.pop();
-            } else {
-                parts.push(part);
-            }
-        }
-        let mut folder = parts.join("/");
-        if parts.len() == 1 {
-            folder.push('/');
-        }
+        let folder = without_parents(&folder);
         self.state.previous_folder = mem::replace(&mut self.state.folder, folder);
     }
 
@@ -1403,6 +1660,9 @@ impl<'a> Walker<'a> {
         input: &Input,
     ) -> Asks<Option<Vec<String>>> {
         let nothing = Input::default();
+        if let Some((line, container)) = programs::elsewhere(name, arguments) {
+            return self.elsewhere(line, container, input).map(Some);
+        }
         let written = match name {
             "eval" => {
                 let script = arguments.join(" ");
@@ -1487,23 +1747,6 @@ impl<'a> Walker<'a> {
                     }
                 })?
             }
-            "ssh" => {
-                // The first one is the computer. More options may follow.
-                let line = programs::inner(name, arguments).unwrap_or_default();
-                let line = programs::inner(name, line.get(1..).unwrap_or_default());
-                let line = line.unwrap_or_default();
-                let script = (!line.is_empty()).then(|| line.join(" "));
-                self.process(Language::Bash, script, input, |this| this.go_elsewhere())?
-            }
-            "kubectl" | "oc" if rules::words(name, arguments).first() == Some(&"exec") => {
-                let start = arguments.iter().position(|argument| argument == "--");
-                let line = start.map_or(&[][..], |start| &arguments[start + 1..]);
-                if line.is_empty() || rules::concerns_only_this_computer(name, arguments) {
-                    return Ok(None);
-                }
-                let script = Some(programs::joined(line, '\''));
-                self.process(Language::Bash, script, input, |this| this.go_elsewhere())?
-            }
             "cargo" => {
                 let line = programs::sepulkit_from_cargo(arguments, &self.state.folder);
                 let Some(line) = line else {
@@ -1511,9 +1754,24 @@ impl<'a> Walker<'a> {
                 };
                 self.line(line, &[], input)?
             }
-            "su" | "runuser" => {
-                let script = value(arguments, &["-c", "--command"]);
-                self.process(Language::Bash, script, input, |_| {})?
+            "su" | "runuser" | "flock" | "script" | "nix-shell"
+                if let Some(script) = value(arguments, &["-c", "--command", "--run"]) =>
+            {
+                self.process(Language::Bash, Some(script), input, |_| {})?
+            }
+            "su" => self.process(Language::Bash, None, input, |_| {})?,
+            "forfiles" => {
+                let option = |name: &str| {
+                    let at = arguments
+                        .iter()
+                        .position(|it| it.eq_ignore_ascii_case(name));
+                    at.and_then(|at| arguments.get(at + 1))
+                };
+                let folder = option("/p").map_or(".", String::as_str);
+                let names = option("/m").map_or("*", String::as_str);
+                let line = option("/c").map(|line| programs::split(line));
+                let found = [within(folder, names)];
+                self.for_each(&line.unwrap_or_default(), "@path", &found)?
             }
             "start-process" => {
                 let (line, folder) = programs::started(arguments);
@@ -1577,6 +1835,29 @@ impl<'a> Walker<'a> {
                 }
                 self.for_each(&command, "{}", &found)?
             }
+            // `$x.ForEach({ ... })` and `$x.Where({ ... })`
+            ".foreach" | ".where" if !blocks.is_empty() => {
+                let items = Rc::new(arguments.to_vec());
+                let written = self.blocks(blocks, &items)?;
+                match name {
+                    ".where" => items.iter().map(|item| one_of(item)).collect(),
+                    _ => written,
+                }
+            }
+            // `$x.ForEach('Delete')`
+            ".foreach" => {
+                let Some((method, items)) = arguments.split_last() else {
+                    return Ok(None);
+                };
+                let line = iter::once(format!(".{method}")).chain(items.iter().cloned());
+                self.line(line.collect(), &[], &nothing)?
+            }
+            // Whatever it's for, it runs at some time.
+            "[scriptblock]::create" => {
+                let script = arguments.first().cloned().unwrap_or_default();
+                self.script(Language::PowerShell, &script)?;
+                unknown()
+            }
             "foreach-object" if blocks.is_empty() => {
                 // `% Delete` calls that method, and `% FullName` gets that property.
                 let parameters = Parameters::new(arguments);
@@ -1607,10 +1888,63 @@ impl<'a> Walker<'a> {
                     Some((name, vec![value.to_owned()]))
                 });
                 let variables = variables.filter(|(name, _)| !name.contains('-')).collect();
-                self.with(variables, |this| this.line(line, blocks, input))?
+                let folder = programs::folder_for(name, own).map(|folder| self.absolute(&folder));
+                let line = match programs::takes_script(name) && !line.is_empty() {
+                    true => vec!["sh".into(), "-c".into(), line.join(" ")],
+                    false => line,
+                };
+                self.with(variables, |this| match folder {
+                    None => this.line(line, blocks, input),
+                    Some(folder) => this.apart(|this| {
+                        this.go_to(folder);
+                        this.line(line, blocks, input)
+                    }),
+                })?
             }
         };
         Ok(Some(written))
+    }
+
+    /// Follows what runs on another computer, or in a container on this one.
+    fn elsewhere(
+        &mut self,
+        line: Vec<String>,
+        container: Option<Container>,
+        input: &Input,
+    ) -> Asks<Vec<String>> {
+        let Some(container) = container else {
+            return self.apart(|this| {
+                this.state.language = Language::Bash;
+                this.go_elsewhere();
+                this.line(line, &[], input)
+            });
+        };
+        // Its files are its own, apart from the folders of this computer that it gets.
+        let mut mounts = Vec::new();
+        for (from, to) in container.mounts {
+            if self.is_own_setting(&from) {
+                return Err(trust::OWN.into());
+            }
+            let from = self.absolute(&from);
+            for old in self.origins_of(from.clone()).into_iter().chain([from]) {
+                mounts.push(Origin {
+                    new: to.trim_end_matches('/').into(),
+                    old: old.trim_end_matches('/').into(),
+                    is_link: false,
+                });
+            }
+        }
+        let origins = mem::replace(&mut self.origins, mounts);
+        let written = self.apart(|this| {
+            this.state.language = Language::Bash;
+            this.go_elsewhere();
+            this.state.is_remote = false;
+            this.state.is_contained = true;
+            this.state.folder = container.folder.unwrap_or_else(|| "/\0".into());
+            this.line(line, &[], input)
+        });
+        self.origins = origins;
+        written
     }
 
     /// Follows a program once for each item, which goes where the placeholder is.
@@ -1621,7 +1955,7 @@ impl<'a> Walker<'a> {
         items: &[String],
     ) -> Asks<Vec<String>> {
         let mut written = Vec::new();
-        for item in items.iter().take(MOST) {
+        for item in self.limited(items.to_vec()) {
             let lengths = line.iter().map(|argument| {
                 argument.len() + argument.matches(placeholder).count() * item.len()
             });
@@ -1629,10 +1963,48 @@ impl<'a> Walker<'a> {
                 break;
             }
             let line = line.iter();
-            let line = line.map(|argument| argument.replace(placeholder, item));
+            let line = line.map(|argument| argument.replace(placeholder, &item));
             written.extend(self.line(line.collect(), &[], &Input::default())?);
         }
         Ok(written)
+    }
+}
+
+const MORE_REASONS: &str = "There's more in this that can't be undone.";
+
+/// Why the user has to be asked if this variable gets another value.
+fn changes_own_variable(name: &str) -> Option<String> {
+    let name = match starts_with(name, "env:") {
+        true => &name[4..],
+        false => name,
+    };
+    let mut own = OWN_VARIABLES.iter();
+    let (name, does) = own.find(|(own, _)| own.eq_ignore_ascii_case(name))?;
+    Some(format!("A change of {} {does}.", trust::quote(name)))
+}
+
+/// The arguments of a cmdlet in PowerShell. Of these, the first one can be a list of files, and what
+/// comes after it is the same for all of them. Nothing else would tell where that list ends.
+fn one_file_each(program: &str, given: &[Argument]) -> Vec<Vec<String>> {
+    let name = programs::name(program, Language::PowerShell);
+    let first = given.iter().position(|argument| !argument.is_name);
+    let files = first
+        .filter(|_| ["set-content", "add-content", "out-file"].contains(&&*name))
+        .map(|at| (at, &given[at].values));
+    let all = |chosen: Option<(usize, &String)>| {
+        let arguments = given.iter().enumerate();
+        let values = arguments.flat_map(|(at, argument)| match chosen {
+            Some((first, file)) if first == at => vec![file.clone()],
+            _ => argument.values.clone(),
+        });
+        values.collect()
+    };
+    match files {
+        Some((at, files)) if files.len() > 1 => {
+            let files = files.iter().take(MOST);
+            files.map(|file| all(Some((at, file)))).collect()
+        }
+        _ => vec![all(None)],
     }
 }
 
@@ -1655,6 +2027,28 @@ fn is_parameter(text: &str) -> bool {
                 .chars()
                 .all(|char| char.is_alphanumeric() || char == '_')
     })
+}
+
+/// An entry of a table in PowerShell, as [`Piece::Table`] writes it.
+fn entry(value: &str) -> Option<(&str, &str)> {
+    value.strip_prefix('-')?.split_once(':')
+}
+
+/// `a/b/../c` is `a/c`, also if `b` is a link.
+pub fn without_parents(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        if part == ".." && parts.len() > 1 && parts.last() != Some(&"..") {
+            parts.pop();
+        } else {
+            parts.push(part);
+        }
+    }
+    let mut path = parts.join("/");
+    if parts.len() == 1 {
+        path.push('/');
+    }
+    path
 }
 
 fn starts_with(text: &str, start: &str) -> bool {

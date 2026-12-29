@@ -9,7 +9,7 @@
 //! without a reason. So a command is taken apart like its shell would do it ([`bash`],
 //! [`powershell`]), and then followed step by step ([`walk`]), with its folder and its variables.
 //! What can only be known by running it doesn't lead to a question. What a program does then
-//! depends on its files ([`files`], [`places`]) or its arguments ([`rules`]).
+//! depends on its files ([`files`], [`places`]), its arguments ([`rules`]) or the [`code`] in them.
 
 use std::{
     fs, io, mem,
@@ -22,6 +22,7 @@ use crate::{paths, trust::OwnSettings};
 
 mod bash;
 mod cmd;
+mod code;
 mod files;
 mod outputs;
 mod places;
@@ -121,6 +122,20 @@ pub enum Kind {
 }
 
 impl Found {
+    /// The same for a command that would run in this folder. Nobody looks at another computer before the
+    /// user has agreed, because Windows would sign in there. So it only says that something is there,
+    /// and that it's somewhere else.
+    pub fn from(folder: &Path, path: &Path) -> Self {
+        match paths::away_from(folder, path) {
+            None => Self::at(path),
+            Some(computer) => Self {
+                path: PathBuf::from(format!(r"\\{computer}")),
+                kind: Kind::File,
+                is_recent: false,
+            },
+        }
+    }
+
     pub fn at(path: &Path) -> Self {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -156,7 +171,8 @@ impl Found {
     }
 }
 
-/// Returns why the user has to approve a command, or `None` if it can just run.
+/// Returns why the user has to approve a command, or `None` if it can just run. Each reason has a line
+/// of its own.
 pub fn why_ask(command: &str, situation: &Situation) -> Option<String> {
     walk::Walker::new(situation).look_at(command)
 }
@@ -181,12 +197,25 @@ enum Step {
     While(Vec<Step>),
     /// What's behind a condition. It may run or not.
     Maybe(Vec<Step>),
+    /// The same if the last one before it hasn't run.
+    Else(Vec<Step>),
     Function(String, Rc<[Step]>),
     /// Names for the arguments of the current function.
     Parameters(Vec<Parameter>),
     /// Something is missing here, and this says why.
     Unclear(&'static str),
 }
+
+/// Variables that mean something to `sepulkit`, and what a change of them does.
+const OWN_VARIABLES: [(&str, &str); 3] = [
+    (crate::AGENT_MARK, HIDES),
+    (crate::SESSION_MARK, HIDES),
+    (
+        "SEPULKIT_RELEASES",
+        "decides where Sepulkit gets its next version from",
+    ),
+];
+const HIDES: &str = "hides from Sepulkit that an agent does this";
 
 const TOO_LONG: &str = "This is too long for Sepulkit to check.";
 const NO_END: &str = "A text in this has no end, so Sepulkit can't tell what else would run.";
@@ -248,6 +277,8 @@ enum Piece {
     Default(String, Word),
     /// The same, but the variable also gets that value.
     Assigned(String, Word),
+    /// Something else unless the variable is empty.
+    Alternative(String, Word),
     /// The variable without a certain end, as in `${file%.txt}`.
     Without(String, String),
     /// One value of a table: `$x.name`.
@@ -385,6 +416,7 @@ fn show(steps: &[Step]) -> String {
             }
             Step::While(body) => lines.push(format!("while {{{}}}", inside(body))),
             Step::Maybe(body) => lines.push(format!("maybe {{{}}}", inside(body))),
+            Step::Else(body) => lines.push(format!("else {{{}}}", inside(body))),
             Step::Function(name, body) => lines.push(format!("{name}() {{{}}}", inside(body))),
             Step::Unclear(why) => lines.push(format!("unclear: {why}")),
             Step::Parameters(parameters) => {
@@ -436,6 +468,7 @@ fn show_word(word: &Word) -> String {
         Piece::Variable(name) => format!("${name}"),
         Piece::Default(name, default) => format!("${name}:{}", show_word(default)),
         Piece::Assigned(name, default) => format!("${name}:={}", show_word(default)),
+        Piece::Alternative(name, word) => format!("${name}:+{}", show_word(word)),
         Piece::Without(name, end) => format!("${name}%{end}"),
         Piece::Member(of, name) => format!("${of}.{name}"),
         Piece::List(words) => format!("({})", inner(words)),

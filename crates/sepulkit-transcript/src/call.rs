@@ -251,10 +251,16 @@ impl Call {
         }
         match self.tool {
             Tool::Command => "The agent wants to run a command".into(),
-            // The title says whether there's something that would be lost.
-            Tool::Edit if name(&self.state) != "write" => "The agent wants to change a file".into(),
+            // Only the title says whether there's something that would be lost. The name of the file comes
+            // below. In here, it could go on like something that Sepulkit says.
+            Tool::Edit => match self.title.split(' ').next() {
+                Some("Create") => "The agent wants to create a file".into(),
+                Some("Replace") => "The agent wants to replace a file".into(),
+                _ if name(&self.state) == "write" => "The agent wants to write a file".into(),
+                _ => "The agent wants to change a file".into(),
+            },
             Tool::Read => "The agent wants to read a file".into(),
-            Tool::Edit | Tool::Other => format!("The agent wants to do this: {}", self.title),
+            Tool::Other => format!("The agent wants to do this: {}", self.title),
         }
     }
 
