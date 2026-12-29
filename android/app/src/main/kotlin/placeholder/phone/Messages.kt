@@ -1,0 +1,544 @@
+@file:OptIn(ExperimentalSerializationApi::class)
+
+package placeholder.phone
+
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonClassDiscriminator
+
+/*
+ * What the two halves of the app tell each other. `message.rs` and `rows.rs` have the same types,
+ * and say what everything means. A test reads the same examples as theirs.
+ */
+
+val json = Json {
+    explicitNulls = false
+    encodeDefaults = true
+    // The two halves are always built together. So this is only for the users, if a test has missed
+    // something.
+    ignoreUnknownKeys = true
+}
+
+/** A session, and the device that it's on. */
+@Serializable data class SessionKey(val host: String, val session: String)
+
+/** What the user wants, or what Android says. */
+@Serializable
+@JsonClassDiscriminator("do")
+sealed interface Order {
+    @Serializable @SerialName("look") data class Look(val isVisible: Boolean) : Order
+
+    @Serializable @SerialName("networkChanged") data object NetworkChanged : Order
+
+    @Serializable @SerialName("pair") data class Pair(val address: String, val code: String) : Order
+
+    @Serializable @SerialName("forget") data class Forget(val host: String) : Order
+
+    @Serializable
+    @SerialName("rename")
+    data class Rename(val host: String, val name: String) : Order
+
+    @Serializable @SerialName("list") data class List(val search: String, val most: Int) : Order
+
+    @Serializable @SerialName("open") data class Open(val session: SessionKey) : Order
+
+    @Serializable @SerialName("close") data class Close(val session: SessionKey) : Order
+
+    @Serializable
+    @SerialName("see")
+    data class See(
+        val session: SessionKey,
+        val first: Int,
+        val last: Int,
+        val share: Float,
+        val isEnd: Boolean,
+        val isMoved: Boolean,
+    ) : Order
+
+    @Serializable
+    @SerialName("toggle")
+    data class Toggle(val session: SessionKey, val row: Int) : Order
+
+    @Serializable
+    @SerialName("tryAgain")
+    data class TryAgain(val session: SessionKey, val row: Int) : Order
+
+    @Serializable
+    @SerialName("watch")
+    data class Watch(
+        val session: SessionKey,
+        val question: Int,
+        /** From the left and from the top. */
+        val buttons: kotlin.collections.List<Float>?,
+        val rows: kotlin.collections.List<Seen>,
+        val isWatched: Boolean,
+    ) : Order
+
+    @Serializable
+    @SerialName("answer")
+    data class Answer(
+        val session: SessionKey,
+        val question: Int,
+        val ticket: Int,
+        val allow: Boolean,
+    ) : Order
+
+    @Serializable @SerialName("stop") data class Stop(val session: SessionKey) : Order
+
+    @Serializable
+    @SerialName("resume")
+    data class Resume(val session: SessionKey, val turn: String) : Order
+
+    @Serializable
+    @SerialName("write")
+    data class Write(val session: SessionKey, val text: String) : Order
+
+    @Serializable
+    @SerialName("send")
+    data class Send(val session: SessionKey, val text: String, val `when`: When) : Order
+}
+
+@Serializable
+enum class When {
+    @SerialName("now") Now,
+    @SerialName("later") Later,
+}
+
+@Serializable
+data class Seen(
+    val row: Int,
+    val height: Float,
+    val space: Float,
+    val start: Float,
+    val end: Float,
+)
+
+/** What's different now. */
+@Serializable
+@JsonClassDiscriminator("show")
+sealed interface Show {
+    @Serializable @SerialName("hosts") data class Hosts(val hosts: kotlin.collections.List<Host>) : Show
+
+    @Serializable
+    @SerialName("pairing")
+    data class Pairing(val state: placeholder.phone.Pairing) : Show
+
+    @Serializable @SerialName("list") data class List(val list: Sessions) : Show
+
+    @Serializable
+    @SerialName("talk")
+    data class Talk(val session: SessionKey, val talk: About) : Show
+
+    @Serializable
+    @SerialName("rows")
+    data class Rows(
+        val session: SessionKey,
+        val isNew: Boolean,
+        val changes: kotlin.collections.List<Change>,
+        val place: Place?,
+    ) : Show
+
+    @Serializable
+    @SerialName("ready")
+    data class Ready(
+        val session: SessionKey,
+        val question: Int,
+        val ready: placeholder.phone.Ready,
+    ) : Show
+
+    @Serializable
+    @SerialName("draft")
+    data class Draft(val session: SessionKey, val text: String) : Show
+
+    @Serializable
+    @SerialName("notice")
+    data class Notice(val notice: placeholder.phone.Notice) : Show
+
+    @Serializable @SerialName("noticeOver") data class NoticeOver(val session: SessionKey) : Show
+
+    @Serializable @SerialName("problem") data class Problem(val text: String) : Show
+
+    @Serializable @SerialName("crashed") data object Crashed : Show
+}
+
+@Serializable
+data class Host(
+    val id: String,
+    val name: String,
+    val address: String?,
+    val canChange: Boolean,
+    val connection: Connection,
+    val problem: String?,
+    val seen: Long?,
+    val version: String?,
+)
+
+@Serializable
+enum class Connection {
+    @SerialName("connecting") Connecting,
+    @SerialName("there") There,
+    @SerialName("away") Away,
+    @SerialName("lockedOut") LockedOut,
+}
+
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface Pairing {
+    @Serializable @SerialName("trying") data object Trying : Pairing
+
+    @Serializable @SerialName("done") data class Done(val host: String, val name: String) : Pairing
+
+    @Serializable @SerialName("failed") data class Failed(val problem: String) : Pairing
+}
+
+/** The list of sessions. */
+@Serializable
+data class Sessions(
+    val sessions: List<Session> = emptyList(),
+    val more: Int = 0,
+    val isComing: Boolean = false,
+)
+
+@Serializable
+data class Session(
+    val key: SessionKey,
+    val title: String,
+    val section: Section,
+    val state: State,
+    val project: String?,
+    val place: String,
+    val isThere: Boolean,
+    val activity: String?,
+    val changed: Long,
+    val started: Long,
+    val damage: String?,
+)
+
+@Serializable
+enum class Section {
+    @SerialName("needsYou") NeedsYou,
+    @SerialName("working") Working,
+    @SerialName("new") New,
+    @SerialName("rest") Rest,
+}
+
+@Serializable
+enum class State {
+    @SerialName("asks") Asks,
+    @SerialName("works") Works,
+    @SerialName("failed") Failed,
+    @SerialName("new") New,
+    @SerialName("quiet") Quiet,
+    @SerialName("damaged") Damaged,
+}
+
+/** Everything about a conversation, except for its rows. */
+@Serializable
+data class About(
+    val title: String = "",
+    val project: String? = null,
+    val place: String = "",
+    val folder: String? = null,
+    val isTrusted: Boolean? = null,
+    val model: String? = null,
+    val turn: String? = null,
+    val isAsking: Boolean = false,
+    val isStopping: Boolean = false,
+    val isThere: Boolean = false,
+    val onlyWatched: String? = null,
+    val trouble: String? = null,
+    val isGone: Boolean = false,
+    val isComing: Boolean = false,
+    val notes: List<Note> = emptyList(),
+    val waiting: List<Waiting> = emptyList(),
+)
+
+@Serializable data class Note(val text: String, val isObstacle: Boolean)
+
+@Serializable
+data class Waiting(
+    val id: String,
+    val line: String,
+    val `when`: When,
+    val isThere: Boolean,
+    val problem: String?,
+)
+
+@Serializable data class Change(val at: Int, val remove: Int, val rows: List<Item>)
+
+@Serializable data class Place(val row: Int, val share: Float)
+
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface Ready {
+    @Serializable @SerialName("unseen") data object Unseen : Ready
+
+    @Serializable @SerialName("soon") data object Soon : Ready
+
+    @Serializable @SerialName("now") data class Now(val ticket: Int) : Ready
+}
+
+@Serializable
+data class Notice(
+    val session: SessionKey,
+    val kind: NoticeKind,
+    val title: String,
+    val place: String,
+    val text: String,
+)
+
+@Serializable
+enum class NoticeKind {
+    @SerialName("asks") Asks,
+    @SerialName("failed") Failed,
+    @SerialName("done") Done,
+}
+
+/** A row of a conversation. */
+@Serializable
+data class Item(
+    val id: Int,
+    val gap: Int,
+    val level: Int = 0,
+    val isAsked: Boolean = false,
+    val content: Content,
+)
+
+/** Text with its looks: three numbers for each part, see [Looks]. */
+@Serializable
+class Rich(
+    val text: String = "",
+    val styles: IntArray = IntArray(0),
+    val links: List<Link> = emptyList(),
+)
+
+@Serializable
+data class Link(val start: Int, val end: Int, val address: String? = null, val label: String)
+
+/** The lowest eight bits of a style. The others are what it is in a programming language. */
+object Looks {
+    const val BOLD = 1
+    const val ITALIC = 2
+    const val STRUCK = 4
+    const val CODE = 8
+    const val LINK = 16
+    const val ADDED = 32
+    const val QUOTED = 64
+    const val QUIET = 128
+}
+
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface Content {
+    @Serializable @SerialName("older") data class Older(val problem: String?) : Content
+
+    @Serializable
+    @SerialName("prompt")
+    data class Prompt(
+        val text: Rich,
+        val author: String?,
+        val at: Long?,
+        val isFirst: Boolean,
+        val isLast: Boolean,
+        val isCode: Boolean,
+        val attachments: List<String>,
+        val fold: String?,
+    ) : Content
+
+    @Serializable
+    @SerialName("text")
+    data class Text(
+        val text: Rich,
+        val heading: Int,
+        val isThought: Boolean,
+        val nest: Nested,
+    ) : Content
+
+    @Serializable
+    @SerialName("code")
+    data class Code(
+        val text: Rich,
+        val info: String,
+        val isFirst: Boolean,
+        val isLast: Boolean,
+        val nest: Nested,
+    ) : Content
+
+    @Serializable
+    @SerialName("table")
+    data class Table(
+        val columns: List<TableColumn>,
+        val rows: List<List<Rich>>,
+        val hasHead: Boolean,
+        val nest: Nested,
+    ) : Content
+
+    @Serializable @SerialName("rule") data class Rule(val nest: Nested) : Content
+
+    @Serializable
+    @SerialName("line")
+    data class Line(
+        val what: Doing,
+        val title: Rich,
+        val code: Int?,
+        val note: String,
+        val took: Long?,
+        val since: Long?,
+        val isOpen: Boolean?,
+    ) : Content
+
+    @Serializable @SerialName("caption") data class Caption(val text: Rich) : Content
+
+    @Serializable
+    @SerialName("box")
+    data class Box(
+        val text: Rich,
+        val isCommand: Boolean,
+        val isFirst: Boolean,
+        val isLast: Boolean,
+    ) : Content
+
+    @Serializable
+    @SerialName("diff")
+    data class Diff(
+        val text: Rich,
+        val lines: List<DiffLine>,
+        val isFirst: Boolean,
+        val isLast: Boolean,
+    ) : Content
+
+    @Serializable @SerialName("fold") data class Fold(val text: String) : Content
+
+    @Serializable
+    @SerialName("toggle")
+    data class Toggle(val text: String, val isOpen: Boolean) : Content
+
+    @Serializable @SerialName("remark") data class Remark(val text: Rich, val sign: Sign) : Content
+
+    @Serializable @SerialName("extension") data class Extension(val name: String) : Content
+
+    @Serializable @SerialName("drawing") data object Drawing : Content
+
+    @Serializable
+    @SerialName("question")
+    data class Question(val title: String, val device: String?, val reason: Rich) : Content
+
+    @Serializable
+    @SerialName("choice")
+    data class Choice(
+        val device: String?,
+        val isViewOnly: Boolean,
+        val known: Known,
+        val answer: Boolean?,
+        val problem: String?,
+    ) : Content
+
+    @Serializable
+    @SerialName("failure")
+    data class Failure(
+        val turn: String,
+        val text: Rich,
+        val way: Forward,
+        val isResuming: Boolean,
+        val problem: String?,
+    ) : Content
+
+    @Serializable @SerialName("footer") data class Footer(val end: End, val parts: List<String>) : Content
+
+    @Serializable
+    @SerialName("working")
+    data class Working(
+        val activity: String?,
+        val since: Long?,
+        val asks: Boolean,
+        val isViewOnly: Boolean,
+        val isStopping: Boolean,
+        val problem: String?,
+    ) : Content
+}
+
+@Serializable
+data class Nested(
+    val inside: String = "",
+    val shared: Int = 0,
+    val markers: List<String> = emptyList(),
+)
+
+@Serializable data class TableColumn(val side: Int, val least: Float, val most: Float)
+
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface Doing {
+    @Serializable @SerialName("thought") data class Thought(val isOver: Boolean) : Doing
+
+    @Serializable
+    @SerialName("group")
+    data class Group(val isLive: Boolean, val hasProblem: Boolean) : Doing
+
+    @Serializable @SerialName("call") data class Call(val tool: Tool, val status: Status) : Doing
+}
+
+@Serializable
+enum class Tool {
+    @SerialName("command") Command,
+    @SerialName("edit") Edit,
+    @SerialName("read") Read,
+    @SerialName("other") Other,
+}
+
+@Serializable
+enum class Status {
+    @SerialName("active") Active,
+    @SerialName("asks") Asks,
+    @SerialName("done") Done,
+    @SerialName("failed") Failed,
+    @SerialName("unclear") Unclear,
+    @SerialName("over") Over,
+}
+
+@Serializable
+data class DiffLine(
+    val sign: Char,
+    val goesOn: Boolean = false,
+    val number: Int? = null,
+    val start: Int,
+    val end: Int,
+    val changed: List<Int>? = null,
+)
+
+@Serializable
+enum class Sign {
+    @SerialName("info") Info,
+    @SerialName("warning") Warning,
+    @SerialName("want") Want,
+    @SerialName("change") Change,
+    @SerialName("quote") Quote,
+}
+
+@Serializable
+enum class Known {
+    @SerialName("all") All,
+    @SerialName("coming") Coming,
+    @SerialName("failed") Failed,
+    @SerialName("hidden") Hidden,
+}
+
+@Serializable
+enum class Forward {
+    @SerialName("over") Over,
+    @SerialName("prompt") Prompt,
+    @SerialName("elsewhere") Elsewhere,
+    @SerialName("resume") Resume,
+    @SerialName("signIn") SignIn,
+}
+
+@Serializable
+enum class End {
+    @SerialName("done") Done,
+    @SerialName("stopped") Stopped,
+    @SerialName("failed") Failed,
+    @SerialName("steered") Steered,
+    @SerialName("unfinished") Unfinished,
+}

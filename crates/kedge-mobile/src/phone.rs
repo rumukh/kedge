@@ -7,6 +7,7 @@
 use std::{
     fs, io,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,6 +15,7 @@ use ahp_types::{
     errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND},
     state::{ChatState, ModelSelection, PendingMessageKind},
 };
+use kedge_core::id::PromptId;
 use kedge_desktop::{
     host::{self, Device, Host, News},
     key::{HostId, SessionKey},
@@ -37,6 +39,7 @@ use kedge_link::{
     },
 };
 use kedge_transcript::want::Want;
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::spawn_blocking,
@@ -70,7 +73,8 @@ const NOTICE_PAUSE: Duration = Duration::from_secs(1);
 const AT_ONCE: usize = 200;
 
 /// What Kotlin says at the start.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Start {
     /// Everything that the app saves is in here.
     pub folder: PathBuf,
@@ -86,8 +90,10 @@ pub struct Phone {
 }
 
 impl Phone {
-    /// `show` is called on another thread, and never twice at the same time.
-    pub fn start(start: Start, show: impl Fn(Show) + Send + 'static) -> io::Result<Self> {
+    /// `show` is called on another thread, and never twice at the same time. It mustn't wait.
+    pub fn start(start: Start, show: impl Fn(Show) + Send + Sync + 'static) -> io::Result<Self> {
+        let show: Arc<dyn Fn(Show) + Send + Sync> = Arc::new(show);
+        let last_word = show.clone();
         let engine = Engine::start()?;
         let app = start.folder.join("app");
         let store = Store::new(app)?;
@@ -95,7 +101,7 @@ impl Phone {
         let core = Core {
             known: Known::new(&start.folder),
             start,
-            show: Box::new(show),
+            show,
             events: events.clone(),
             connector: engine.connector(),
             store,
@@ -112,7 +118,15 @@ impl Phone {
             told_hosts: None,
             told_list: None,
         };
-        engine.handle().spawn(core.run(queue));
+        let task = engine.handle().spawn(core.run(queue));
+        engine.handle().spawn(async move {
+            // Without this, the app would look alive, and nothing in it would do anything.
+            if let Err(error) = task.await
+                && error.is_panic()
+            {
+                last_word(Show::Crashed);
+            }
+        });
         Ok(Self {
             events,
             engine: Some(engine),
@@ -142,7 +156,7 @@ enum Event {
 
 struct Core {
     start: Start,
-    show: Box<dyn Fn(Show) + Send>,
+    show: Arc<dyn Fn(Show) + Send + Sync>,
     events: UnboundedSender<Event>,
     connector: Connector,
     store: Store,
@@ -379,10 +393,9 @@ impl Core {
             Order::Write { session, text } => self.write(&session, text),
             Order::Send {
                 session,
-                id,
                 text,
                 when,
-            } => self.send(&session, &id.to_string(), text, when),
+            } => self.send(&session, &PromptId::new().to_string(), text, when),
         }
     }
 

@@ -3,7 +3,12 @@
 //! Each device has a key pair. The private key never leaves it, and whoever is paired with it knows
 //! the public one. So it can prove who it is, and no secret ever goes over the line.
 
-use std::{fmt, fs, io, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use aws_lc_rs::{
     digest,
@@ -128,9 +133,24 @@ pub struct DeviceKey {
     pub(super) certified: Arc<CertifiedKey>,
 }
 
+/// For each folder the key that this process was [given](DeviceKey::keep) for it.
+static KEPT: Mutex<BTreeMap<PathBuf, DeviceKey>> = Mutex::new(BTreeMap::new());
+
 impl DeviceKey {
     /// The first time, this makes one. Blocks.
+    ///
+    /// On Android, there's only the one that was [given](Self::keep) to this process. If something
+    /// is faster than that, it mustn't leave another one in a file, because then nobody would know
+    /// this phone any more.
     pub fn load(folder: &Path) -> io::Result<Self> {
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = kept.get(folder) {
+            return Ok(key.clone());
+        }
+        drop(kept);
+        if cfg!(target_os = "android") {
+            return Err(io::Error::other("the key of this phone isn't there yet"));
+        }
         let path = folder.join(KEY_FILE);
         loop {
             match fs::read(&path) {
@@ -148,12 +168,30 @@ impl DeviceKey {
                 Err(_) => {}
             }
             // If another program is faster, the next round reads that one's.
-            let pair = Ed25519KeyPair::generate().map_err(|_| no_key())?;
-            let der = pair.to_pkcs8().map_err(|_| no_key())?;
-            let text = BASE64_STANDARD.encode(der);
-            let pem = format!("-----BEGIN PRIVATE KEY-----\n{text}\n-----END PRIVATE KEY-----\n");
-            save::create(&path, pem.as_bytes())?;
+            save::create(&path, Self::generate()?.as_bytes())?;
         }
+    }
+
+    /// A new private key, the way in which [`KEY_FILE`] has it. It isn't saved anywhere.
+    pub fn generate() -> io::Result<String> {
+        let pair = Ed25519KeyPair::generate().map_err(|_| no_key())?;
+        let der = pair.to_pkcs8().map_err(|_| no_key())?;
+        let text = BASE64_STANDARD.encode(der);
+        Ok(format!(
+            "-----BEGIN PRIVATE KEY-----\n{text}\n-----END PRIVATE KEY-----\n"
+        ))
+    }
+
+    /// For as long as this process runs, this is the key for `folder`, and nobody looks for a file
+    /// there. That's for systems that have a better place for a secret.
+    pub fn keep(folder: &Path, pem: &[u8]) -> io::Result<Self> {
+        let key = Self::from_pem(pem).ok_or_else(|| {
+            let problem = "the key of this device is damaged";
+            io::Error::new(io::ErrorKind::InvalidData, problem)
+        })?;
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.insert(folder.to_owned(), key.clone());
+        Ok(key)
     }
 
     fn from_pem(pem: &[u8]) -> Option<Self> {
@@ -249,6 +287,22 @@ mod tests {
             assert!(DeviceKey::load(folder.path()).is_err(), "{damaged}");
             assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
         }
+    }
+
+    #[test]
+    fn a_key_doesnt_have_to_be_in_a_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let pem = DeviceKey::generate().unwrap();
+        assert!(DeviceKey::keep(folder.path(), &pem.as_bytes()[..60]).is_err());
+        let kept = DeviceKey::keep(folder.path(), pem.as_bytes()).unwrap();
+        let loaded = DeviceKey::load(folder.path()).unwrap();
+        assert_eq!(loaded.public(), kept.public());
+        assert!(!folder.path().join(KEY_FILE).exists());
+        let other = tempfile::tempdir().unwrap();
+        assert_ne!(
+            DeviceKey::load(other.path()).unwrap().public(),
+            kept.public()
+        );
     }
 
     #[test]

@@ -1,0 +1,182 @@
+package placeholder.phone
+
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+/**
+ * Everything that the screens show. Rust decides about it, and this only remembers what it has said
+ * last. All of it belongs to the main thread.
+ */
+@Stable
+class Phone(private val send: (Order) -> Unit) {
+    /** The devices that this phone knows. Null as long as nobody has said it. */
+    var hosts: List<Host>? by mutableStateOf(null)
+        private set
+
+    var sessions: Sessions? by mutableStateOf(null)
+        private set
+
+    var pairing: Pairing? by mutableStateOf(null)
+
+    /** Why the app can't do anything at all. */
+    var problem: String? by mutableStateOf(null)
+
+    /** What didn't work, for the user. The first one is shown. */
+    val problems = mutableStateListOf<String>()
+
+    val notices = mutableStateMapOf<SessionKey, Notice>()
+
+    /** The last one that was looked at is at the end. */
+    private val conversations = LinkedHashMap<SessionKey, Conversation>()
+
+    fun order(order: Order) = send(order)
+
+    /** It's empty until Rust has said something about it. */
+    fun conversation(session: SessionKey): Conversation =
+        conversations.getOrPut(session) { Conversation(session, send) }
+
+    /** The user looks at it now. */
+    fun open(session: SessionKey): Conversation {
+        val conversation = conversations.remove(session) ?: Conversation(session, send)
+        conversations[session] = conversation
+        val others = conversations.values.filter { it != conversation && !it.isOpen }
+        others.dropLast(KEPT).forEach { conversations.remove(it.key) }
+        conversation.isOpen = true
+        send(Order.Open(session))
+        return conversation
+    }
+
+    fun close(session: SessionKey) {
+        conversations[session]?.let {
+            it.save()
+            it.isOpen = false
+        }
+        send(Order.Close(session))
+    }
+
+    /** Android can end the app at any time after this. */
+    fun save() = conversations.values.forEach(Conversation::save)
+
+    fun take(show: Show) {
+        when (show) {
+            is Show.Hosts -> hosts = show.hosts
+            is Show.Pairing -> pairing = show.state
+            is Show.List -> sessions = show.list
+            is Show.Talk -> conversation(show.session).about = show.talk
+            is Show.Rows -> conversation(show.session).take(show)
+            is Show.Ready -> conversation(show.session).ready[show.question] = show.ready
+            is Show.Draft -> conversation(show.session).start(show.text)
+            is Show.Notice -> notices[show.notice.session] = show.notice
+            is Show.NoticeOver -> notices.remove(show.session)
+            is Show.Problem -> if (show.text !in problems) problems += show.text
+            // It's a bug, and without its other half, the app is only a picture. So it ends in the
+            // way in which Android knows what to do.
+            Show.Crashed -> error("the other half of the app has crashed")
+        }
+    }
+
+    private companion object {
+        /** So many conversations are there at once when the user goes back to them. */
+        const val KEPT = 3
+    }
+}
+
+/** What a screen knows about a conversation. */
+@Stable
+class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
+    /** Null until Rust has said something about it. */
+    var about: About? by mutableStateOf(null)
+
+    val rows = mutableStateListOf<Item>()
+
+    /** Whether the questions can be answered, by the row with their buttons. */
+    val ready = mutableStateMapOf<Int, Ready>()
+
+    /** What's on the screen. */
+    val list = LazyListState()
+
+    /** Whether the view goes along with what's new at the end. */
+    var follows by mutableStateOf(true)
+
+    /** Where the user was the last time. The view has to go there before it shows anything. */
+    var place: Place? by mutableStateOf(null)
+
+    var isOpen = false
+
+    /** What the user is writing. */
+    val draft = TextFieldState()
+
+    /** Whether [draft] is what was there the last time. Before that, nobody can write. */
+    var hasDraft by mutableStateOf(false)
+        private set
+
+    private var saved = ""
+
+    /** The user has written this the last time. */
+    fun start(text: String) {
+        if (!hasDraft) {
+            saved = text
+            draft.setTextAndPlaceCursorAtEnd(text)
+            hasDraft = true
+        }
+    }
+
+    /** Saves the draft, if it's another one than the last time. */
+    fun save() {
+        val text = draft.text.toString()
+        if (hasDraft && text != saved) {
+            saved = text
+            send(Order.Write(key, text))
+        }
+    }
+
+    /** Sends what the user has written. */
+    fun sendDraft(`when`: When) {
+        val text = draft.text.toString()
+        if (text.isBlank()) return
+        // Rust takes both at once: what's sent isn't a draft any more.
+        saved = ""
+        draft.setTextAndPlaceCursorAtEnd("")
+        follows = true
+        send(Order.Send(key, text, `when`))
+    }
+
+    fun take(show: Show.Rows) {
+        if (show.isNew) {
+            rows.clear()
+            ready.clear()
+            place = show.place
+            follows = show.place == null
+        } else if (show.place != null) {
+            place = show.place
+            follows = false
+        }
+        for (change in show.changes) {
+            rows.removeRange(change.at, change.at + change.remove)
+            rows.addAll(change.at, change.rows)
+        }
+        if (follows) goToEnd()
+    }
+
+    /**
+     * The next picture shows the end. While a finger moves the list, it doesn't, because that would
+     * stop it.
+     */
+    fun goToEnd() {
+        if (rows.isNotEmpty() && !list.isScrollInProgress) {
+            list.requestScrollToItem(rows.lastIndex, FAR)
+        }
+    }
+
+    private companion object {
+        /** So far below the start of the last row that its end is there, too. */
+        const val FAR = 1_000_000
+    }
+}

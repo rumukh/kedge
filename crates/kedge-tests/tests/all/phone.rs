@@ -9,7 +9,6 @@ use std::{
     time::Instant,
 };
 
-use kedge_core::id::PromptId;
 use kedge_desktop::{key::SessionKey, work::When};
 use kedge_link::devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing};
 use kedge_mobile::{
@@ -207,7 +206,6 @@ impl App {
     fn send(&self, talk: &Talk, text: &str, when: When) {
         self.order(Order::Send {
             session: self.key(talk),
-            id: PromptId::new(),
             text: text.into(),
             when,
         });

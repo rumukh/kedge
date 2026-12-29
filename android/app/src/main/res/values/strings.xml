@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- This is the only place that knows what the app is called. -->
+    <string name="app_name">Kedge</string>
+</resources>

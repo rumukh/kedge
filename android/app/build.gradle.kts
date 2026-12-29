@@ -1,0 +1,176 @@
+import javax.inject.Inject
+
+plugins {
+    alias(libs.plugins.android)
+    alias(libs.plugins.compose)
+    alias(libs.plugins.roborazzi)
+    alias(libs.plugins.serialization)
+}
+
+// This isn't the last word: the app gets its real name before anybody installs it. Then it changes
+// here, in the folders of the code, in `android.rs`, and in `strings.xml`.
+val packageName = "placeholder.phone"
+
+/** The same version as everything else of it. */
+val appVersion: Provider<String> =
+    providers.fileContents(layout.projectDirectory.file("../../Cargo.toml")).asText.map { text ->
+        Regex("(?m)^version = \"(.+)\"$").find(text)!!.groupValues[1]
+    }
+
+/** The processors of phones, and of the emulator on a PC. `-Pabis=x86_64` builds only that one. */
+val abis: List<String> =
+    providers.gradleProperty("abis").getOrElse("arm64-v8a,x86_64").split(",")
+
+android {
+    namespace = packageName
+    // The app still behaves like one for Android 16, see `targetSdk`.
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
+    ndkVersion = "29.0.14206865"
+
+    defaultConfig {
+        applicationId = packageName
+        minSdk = 29
+        // From 37 on, an app has to ask before it may reach something in the same network.
+        targetSdk = 36
+        versionCode = 1
+        versionName = appVersion.get()
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk { abiFilters += abis }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    lint {
+        warningsAsErrors = true
+        // These depend on the day and not on the code.
+        disable += listOf("AndroidGradlePluginVersion", "GradleDependency", "NewerVersionAvailable")
+        // See `targetSdk`.
+        disable += "OldTargetApi"
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors = true
+    }
+}
+
+dependencies {
+    implementation(platform(libs.compose.bom))
+    implementation(libs.androidx.activity)
+    implementation(libs.androidx.core)
+    implementation(libs.androidx.lifecycle)
+    implementation(libs.androidx.lifecycle.process)
+    implementation(libs.androidx.navigation)
+    implementation(libs.compose.foundation)
+    implementation(libs.compose.material)
+    implementation(libs.compose.ui)
+    implementation(libs.coroutines)
+    implementation(libs.serialization.json)
+
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.compose.test)
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.roborazzi)
+    testImplementation(libs.roborazzi.compose)
+
+    androidTestImplementation(platform(libs.compose.bom))
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.compose.test)
+
+    debugImplementation(libs.compose.test.manifest)
+}
+
+/** Builds the half of the app that's written in Rust. */
+@DisableCachingByDefault(because = "Cargo knows best what it has to do")
+abstract class BuildRust
+@Inject
+constructor(private val exec: ExecOperations, private val files: FileSystemOperations) :
+    DefaultTask() {
+    /** What Android calls a processor, and what Rust calls it. */
+    @get:Input abstract val targets: MapProperty<String, String>
+
+    @get:Input abstract val leastSdk: Property<Int>
+
+    @get:Input abstract val optimizes: Property<Boolean>
+
+    @get:Internal abstract val ndk: DirectoryProperty
+
+    @get:Internal abstract val workspace: DirectoryProperty
+
+    @get:Internal abstract val built: DirectoryProperty
+
+    @get:OutputDirectory abstract val libraries: DirectoryProperty
+
+    init {
+        outputs.upToDateWhen { false }
+    }
+
+    @TaskAction
+    fun build() {
+        val tools = ndk.get().asFile.resolve("toolchains/llvm/prebuilt").listFiles()!!.single()
+        val onWindows = System.getProperty("os.name").startsWith("Windows")
+        val (script, program) = if (onWindows) ".cmd" to ".exe" else "" to ""
+        for (target in targets.get().values) {
+            val clang = tools.resolve("bin/$target${leastSdk.get()}-clang$script").path
+            val name = target.replace('-', '_')
+            exec.exec {
+                workingDir(workspace)
+                commandLine("cargo", "rustc", "--package", "kedge-mobile", "--lib", "--locked")
+                args("--target", target, "--crate-type", "cdylib")
+                if (optimizes.get()) args("--release")
+                environment("ANDROID_NDK_HOME", ndk.get().asFile.path)
+                environment("AR_$name", tools.resolve("bin/llvm-ar$program").path)
+                environment("CC_$name", clang)
+                environment("CARGO_TARGET_${name.uppercase()}_LINKER", clang)
+                environment("CARGO_TARGET_DIR", built.get().asFile.path)
+            }
+        }
+        files.sync {
+            into(libraries)
+            for ((abi, target) in targets.get()) {
+                val folder = if (optimizes.get()) "release" else "debug"
+                from(built.file("$target/$folder/libkedge_mobile.so")) { into(abi) }
+            }
+        }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val name = variant.name.replaceFirstChar(Char::uppercase)
+        val build = tasks.register<BuildRust>("build${name}Rust") {
+            val all =
+                mapOf("arm64-v8a" to "aarch64-linux-android", "x86_64" to "x86_64-linux-android")
+            targets = all.filterKeys { it in abis }
+            leastSdk = variant.minSdk.apiLevel
+            optimizes = variant.buildType == "release"
+            ndk = sdkComponents.ndkDirectory
+            workspace = layout.projectDirectory.dir("../..")
+            built = layout.buildDirectory.dir("../..")
+        }
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(build, BuildRust::libraries)
+    }
+}

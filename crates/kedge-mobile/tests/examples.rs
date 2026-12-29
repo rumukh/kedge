@@ -1,0 +1,605 @@
+//! What the two halves of the app say to each other, with one example of everything.
+//!
+//! The examples are in a file that the tests of the Kotlin half read, too. Each half has to
+//! understand all of them and to write them in the same way. So neither can change alone. After a
+//! change, run this with `KEDGE_WRITE_EXAMPLES=1`, and then change `Messages.kt`.
+
+use std::{collections::BTreeSet, fs, path::Path};
+
+use kedge_desktop::{
+    key::{HostId, SessionKey},
+    work::When,
+};
+use kedge_mobile::{
+    message::{
+        Change, Connection, Host, List, Note, Notice, NoticeKind, Order, Pairing, Place, Ready,
+        Section, Seen, Session, Show, State, Talk, Waiting,
+    },
+    rows::{
+        Column, Content, DiffLine, Doing, End, Forward, Known, Link, Nested, Row, Sign, Status,
+        Text, Tool,
+    },
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+const FILE: &str = "../../android/app/src/test/resources/messages.json";
+
+fn host() -> HostId {
+    serde_json::from_value(json!("3k9q-example")).unwrap()
+}
+
+fn session() -> SessionKey {
+    SessionKey::new(&host(), "ahp-session:/example")
+}
+
+fn some(text: &str) -> Option<String> {
+    Some(text.into())
+}
+
+fn orders() -> Vec<Order> {
+    let session = session();
+    vec![
+        Order::Look { is_visible: true },
+        Order::NetworkChanged,
+        Order::Pair {
+            address: "server.example:4750".into(),
+            code: "abcd-efgh".into(),
+        },
+        Order::Forget { host: host() },
+        Order::Rename {
+            host: host(),
+            name: "Server".into(),
+        },
+        Order::List {
+            search: "two words".into(),
+            most: 50,
+        },
+        Order::Open {
+            session: session.clone(),
+        },
+        Order::Close {
+            session: session.clone(),
+        },
+        Order::See {
+            session: session.clone(),
+            first: 3,
+            last: 9,
+            share: 0.25,
+            is_end: false,
+            is_moved: true,
+        },
+        Order::Toggle {
+            session: session.clone(),
+            row: 4,
+        },
+        Order::TryAgain {
+            session: session.clone(),
+            row: 4,
+        },
+        Order::Watch {
+            session: session.clone(),
+            question: 9,
+            buttons: Some((16.0, 480.5)),
+            rows: vec![Seen {
+                row: 8,
+                height: 40.0,
+                space: 4.0,
+                start: 0.0,
+                end: 40.0,
+            }],
+            is_watched: true,
+        },
+        Order::Watch {
+            session: session.clone(),
+            question: 9,
+            buttons: None,
+            rows: Vec::new(),
+            is_watched: false,
+        },
+        Order::Answer {
+            session: session.clone(),
+            question: 9,
+            ticket: 2,
+            allow: true,
+        },
+        Order::Stop {
+            session: session.clone(),
+        },
+        Order::Resume {
+            session: session.clone(),
+            turn: "turn-1".into(),
+        },
+        Order::Write {
+            session: session.clone(),
+            text: "Half a thou".into(),
+        },
+        Order::Send {
+            session: session.clone(),
+            text: "Hello 🎉".into(),
+            when: When::Now,
+        },
+        Order::Send {
+            session,
+            text: "And then?".into(),
+            when: When::Later,
+        },
+    ]
+}
+
+/// Which kind of an order this is. If there's a new one, this doesn't compile until it has an
+/// example, too.
+fn kind_of_order(order: &Order) -> usize {
+    match order {
+        Order::Look { .. } => 0,
+        Order::NetworkChanged => 1,
+        Order::Pair { .. } => 2,
+        Order::Forget { .. } => 3,
+        Order::Rename { .. } => 4,
+        Order::List { .. } => 5,
+        Order::Open { .. } => 6,
+        Order::Close { .. } => 7,
+        Order::See { .. } => 8,
+        Order::Toggle { .. } => 9,
+        Order::TryAgain { .. } => 10,
+        Order::Watch { .. } => 11,
+        Order::Answer { .. } => 12,
+        Order::Stop { .. } => 13,
+        Order::Resume { .. } => 14,
+        Order::Write { .. } => 15,
+        Order::Send { .. } => 16,
+    }
+}
+
+fn shows() -> Vec<Show> {
+    let session = session();
+    let connections = [
+        Connection::Connecting,
+        Connection::There,
+        Connection::Away,
+        Connection::LockedOut,
+    ];
+    let hosts = connections.map(|connection| Host {
+        id: host(),
+        name: "Server".into(),
+        address: some("server.example:4750"),
+        can_change: true,
+        connection,
+        problem: (connection == Connection::Away).then(|| "Nobody answers.".into()),
+        seen: Some(1_798_500_000_000),
+        version: some("0.3.0"),
+    });
+    let states = [
+        (Section::NeedsYou, State::Asks),
+        (Section::Working, State::Works),
+        (Section::NeedsYou, State::Failed),
+        (Section::New, State::New),
+        (Section::Rest, State::Quiet),
+        (Section::Rest, State::Damaged),
+    ];
+    let sessions = states.map(|(section, state)| Session {
+        key: session.clone(),
+        title: "Fix the build".into(),
+        section,
+        state,
+        project: some("example"),
+        place: "Server".into(),
+        is_there: true,
+        activity: some("Running cargo test"),
+        changed: 1_798_500_000_000,
+        started: 1_798_400_000_000,
+        damage: (state == State::Damaged).then(|| "The file is damaged.".into()),
+    });
+    let talk = Talk {
+        title: "Fix the build".into(),
+        project: some("example"),
+        place: "Server".into(),
+        folder: some("/home/example/code"),
+        is_trusted: Some(true),
+        model: some("Example Large, high"),
+        turn: some("turn-1"),
+        is_asking: true,
+        is_stopping: false,
+        is_there: true,
+        only_watched: some("This phone may only watch."),
+        trouble: some("The session can't be shown."),
+        is_gone: false,
+        is_coming: true,
+        notes: vec![Note {
+            text: "The folder isn't trusted.".into(),
+            is_obstacle: true,
+        }],
+        waiting: vec![Waiting {
+            id: "prompt-1".into(),
+            line: "And then?".into(),
+            when: When::Later,
+            is_there: false,
+            problem: some("Nobody answers."),
+        }],
+    };
+    let rows = contents()
+        .into_iter()
+        .enumerate()
+        .map(|(index, content)| Row {
+            id: index as u32,
+            gap: (index % 6) as u8,
+            level: (index % 2) as u8,
+            is_asked: index % 3 == 0,
+            content,
+        });
+    let readies = [Ready::Unseen, Ready::Soon, Ready::Now { ticket: 2 }];
+    let readies = readies.map(|ready| Show::Ready {
+        session: session.clone(),
+        question: 9,
+        ready,
+    });
+    let notices = [NoticeKind::Asks, NoticeKind::Failed, NoticeKind::Done];
+    let notices = notices.map(|kind| Show::Notice {
+        notice: Notice {
+            session: session.clone(),
+            kind,
+            title: "Fix the build".into(),
+            place: "Server".into(),
+            text: "The agent needs your answer.".into(),
+        },
+    });
+    let pairings = [
+        Pairing::Trying,
+        Pairing::Done {
+            host: host(),
+            name: "Server".into(),
+        },
+        Pairing::Failed {
+            problem: "The code is wrong.".into(),
+        },
+    ];
+    let mut shows = vec![
+        Show::Hosts {
+            hosts: hosts.into(),
+        },
+        Show::Hosts { hosts: Vec::new() },
+        Show::List {
+            list: List {
+                sessions: sessions.into(),
+                more: 12,
+                is_coming: true,
+            },
+        },
+        Show::Talk {
+            session: session.clone(),
+            talk,
+        },
+        Show::Talk {
+            session: session.clone(),
+            talk: Talk::default(),
+        },
+        Show::Rows {
+            session: session.clone(),
+            is_new: true,
+            changes: vec![Change {
+                at: 0,
+                remove: 0,
+                rows: rows.collect(),
+            }],
+            place: Some(Place { row: 3, share: 0.5 }),
+        },
+        Show::Rows {
+            session: session.clone(),
+            is_new: false,
+            changes: vec![Change {
+                at: 7,
+                remove: 2,
+                rows: Vec::new(),
+            }],
+            place: None,
+        },
+        Show::Draft {
+            session: session.clone(),
+            text: "Half a thou".into(),
+        },
+        Show::NoticeOver { session },
+        Show::Problem {
+            text: "That didn't work.".into(),
+        },
+        Show::Crashed,
+    ];
+    shows.extend(pairings.map(|state| Show::Pairing { state }));
+    shows.extend(readies);
+    shows.extend(notices);
+    shows
+}
+
+fn kind_of_show(show: &Show) -> usize {
+    match show {
+        Show::Hosts { .. } => 0,
+        Show::Pairing { .. } => 1,
+        Show::List { .. } => 2,
+        Show::Talk { .. } => 3,
+        Show::Rows { .. } => 4,
+        Show::Ready { .. } => 5,
+        Show::Draft { .. } => 6,
+        Show::Notice { .. } => 7,
+        Show::NoticeOver { .. } => 8,
+        Show::Problem { .. } => 9,
+        Show::Crashed => 10,
+    }
+}
+
+fn plain(text: &str) -> Text {
+    Text {
+        text: text.into(),
+        ..Text::default()
+    }
+}
+
+fn contents() -> Vec<Content> {
+    let styled = Text {
+        text: "Look at main.rs and example.com".into(),
+        styles: vec![8, 15, 24, 20, 31, 16],
+        links: vec![
+            Link {
+                start: 8,
+                end: 15,
+                address: None,
+                label: "src/main.rs:12".into(),
+            },
+            Link {
+                start: 20,
+                end: 31,
+                address: some("https://example.com"),
+                label: "https://example.com".into(),
+            },
+        ],
+    };
+    let nest = Nested {
+        inside: "ql".into(),
+        shared: 1,
+        markers: vec!["2.".into(), "[x]".into()],
+    };
+    let line = |what: Doing| Content::Line {
+        what,
+        title: plain("Ran cargo test"),
+        code: Some(4),
+        note: "exit code 1".into(),
+        took: Some(1_500),
+        since: None,
+        is_open: Some(false),
+    };
+    let tools = [Tool::Command, Tool::Edit, Tool::Read, Tool::Other];
+    let statuses = [
+        Status::Active,
+        Status::Asks,
+        Status::Done,
+        Status::Failed,
+        Status::Unclear,
+        Status::Over,
+    ];
+    let mut contents = vec![
+        Content::Older { problem: None },
+        Content::Older {
+            problem: some("Nobody answers."),
+        },
+        Content::Prompt {
+            text: styled.clone(),
+            author: some("Laptop"),
+            at: Some(1_798_500_000_000),
+            is_first: true,
+            is_last: true,
+            is_code: false,
+            attachments: vec!["picture.png".into()],
+            fold: some("Show all 120 lines"),
+        },
+        Content::Text {
+            text: styled.clone(),
+            heading: 2,
+            is_thought: false,
+            nest: nest.clone(),
+        },
+        Content::Text {
+            text: plain("Plain."),
+            heading: 0,
+            is_thought: true,
+            nest: Nested::default(),
+        },
+        Content::Code {
+            text: plain("fn main() {}"),
+            info: "rust".into(),
+            is_first: true,
+            is_last: false,
+            nest: Nested::default(),
+        },
+        Content::Table {
+            columns: vec![Column {
+                side: 2,
+                least: 3.5,
+                most: 12.0,
+            }],
+            rows: vec![vec![plain("Head")], vec![styled.clone()]],
+            has_head: true,
+            nest: Nested::default(),
+        },
+        Content::Rule { nest },
+        line(Doing::Thought { is_over: true }),
+        line(Doing::Group {
+            is_live: true,
+            has_problem: false,
+        }),
+        Content::Line {
+            what: Doing::Group {
+                is_live: false,
+                has_problem: true,
+            },
+            title: plain("4 calls"),
+            code: None,
+            note: String::new(),
+            took: None,
+            since: Some(1_798_500_000_000),
+            is_open: None,
+        },
+        Content::Caption {
+            text: plain("Output"),
+        },
+        Content::Box {
+            text: plain("cargo test"),
+            is_command: true,
+            is_first: true,
+            is_last: true,
+        },
+        Content::Diff {
+            text: plain("old\nnew"),
+            lines: vec![
+                DiffLine {
+                    sign: '-',
+                    goes_on: false,
+                    number: Some(3),
+                    start: 0,
+                    end: 3,
+                    changed: Some((0, 3)),
+                },
+                DiffLine {
+                    sign: '+',
+                    goes_on: true,
+                    number: None,
+                    start: 4,
+                    end: 7,
+                    changed: None,
+                },
+            ],
+            is_first: true,
+            is_last: false,
+        },
+        Content::Fold {
+            text: "120 more lines".into(),
+        },
+        Content::Toggle {
+            text: "What that means".into(),
+            is_open: true,
+        },
+        Content::Extension {
+            name: "charts".into(),
+        },
+        Content::Drawing,
+        Content::Question {
+            title: "The agent wants to run a command".into(),
+            device: some("Server"),
+            reason: styled,
+        },
+        Content::Footer {
+            end: End::Done,
+            parts: vec!["12 s".into(), "0.3 credits".into()],
+        },
+        Content::Working {
+            activity: some("Running cargo test"),
+            since: Some(1_798_500_000_000),
+            asks: false,
+            is_view_only: false,
+            is_stopping: true,
+            problem: some("Nobody answers."),
+        },
+    ];
+    let calls = tools
+        .iter()
+        .map(|tool| (*tool, Status::Done))
+        .chain(statuses.iter().map(|status| (Tool::Command, *status)));
+    contents.extend(calls.map(|(tool, status)| line(Doing::Call { tool, status })));
+    let signs = [
+        Sign::Info,
+        Sign::Warning,
+        Sign::Want,
+        Sign::Change,
+        Sign::Quote,
+    ];
+    contents.extend(signs.map(|sign| Content::Remark {
+        text: plain("The network"),
+        sign,
+    }));
+    let all = [Known::All, Known::Coming, Known::Failed, Known::Hidden];
+    contents.extend(all.map(|known| Content::Choice {
+        device: some("Server"),
+        is_view_only: known == Known::Hidden,
+        known,
+        answer: (known == Known::All).then_some(true),
+        problem: (known == Known::Failed).then(|| "Nobody answers.".into()),
+    }));
+    let ways = [
+        Forward::Over,
+        Forward::Prompt,
+        Forward::Elsewhere,
+        Forward::Resume,
+        Forward::SignIn,
+    ];
+    contents.extend(ways.map(|way| Content::Failure {
+        turn: "turn-1".into(),
+        text: plain("The model couldn't be reached."),
+        way,
+        is_resuming: way == Forward::Resume,
+        problem: None,
+    }));
+    let ends = [End::Stopped, End::Failed, End::Steered, End::Unfinished];
+    contents.extend(ends.map(|end| Content::Footer {
+        end,
+        parts: Vec::new(),
+    }));
+    contents
+}
+
+fn kind_of_content(content: &Content) -> usize {
+    match content {
+        Content::Older { .. } => 0,
+        Content::Prompt { .. } => 1,
+        Content::Text { .. } => 2,
+        Content::Code { .. } => 3,
+        Content::Table { .. } => 4,
+        Content::Rule { .. } => 5,
+        Content::Line { .. } => 6,
+        Content::Caption { .. } => 7,
+        Content::Box { .. } => 8,
+        Content::Diff { .. } => 9,
+        Content::Fold { .. } => 10,
+        Content::Toggle { .. } => 11,
+        Content::Remark { .. } => 12,
+        Content::Extension { .. } => 13,
+        Content::Drawing => 14,
+        Content::Question { .. } => 15,
+        Content::Choice { .. } => 16,
+        Content::Failure { .. } => 17,
+        Content::Footer { .. } => 18,
+        Content::Working { .. } => 19,
+    }
+}
+
+/// Whether all kinds up to the last one are there.
+fn has_all(kinds: impl Iterator<Item = usize>, last: usize) -> bool {
+    kinds.collect::<BTreeSet<_>>().into_iter().eq(0..=last)
+}
+
+fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all: &[T]) {
+    for one in all {
+        let back: T = serde_json::from_str(&serde_json::to_string(one).unwrap()).unwrap();
+        assert_eq!(&back, one);
+    }
+}
+
+#[test]
+fn both_halves_have_the_same_examples() {
+    let (orders, shows) = (orders(), shows());
+    assert!(has_all(orders.iter().map(kind_of_order), 16));
+    assert!(has_all(shows.iter().map(kind_of_show), 10));
+    assert!(has_all(contents().iter().map(kind_of_content), 19));
+    come_back(&orders);
+    come_back(&shows);
+    let examples = json!({ "orders": orders, "shows": shows });
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE);
+    if std::env::var_os("KEDGE_WRITE_EXAMPLES").is_some() {
+        let text = serde_json::to_string_pretty(&examples).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text + "\n").unwrap();
+    }
+    let written = fs::read(&file).unwrap_or_default();
+    let written: Value = serde_json::from_slice(&written).unwrap_or_default();
+    assert!(
+        written == examples,
+        "the examples have changed. Run this again with KEDGE_WRITE_EXAMPLES=1, and look at \
+         Messages.kt"
+    );
+}

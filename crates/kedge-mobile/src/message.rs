@@ -3,7 +3,6 @@
 //! `Messages.kt` has the same types. The tests of both sides read the same examples, so neither can
 //! change without the other one.
 
-use kedge_core::id::PromptId;
 use kedge_desktop::{
     key::{HostId, SessionKey},
     work::When,
@@ -76,10 +75,9 @@ pub enum Order {
     Resume { session: SessionKey, turn: String },
     /// The user is writing this.
     Write { session: SessionKey, text: String },
-    /// The user has sent it. The same ID never counts twice.
+    /// The user has sent it, so it isn't a draft any more.
     Send {
         session: SessionKey,
-        id: PromptId,
         text: String,
         when: When,
     },
@@ -138,6 +136,8 @@ pub enum Show {
     NoticeOver { session: SessionKey },
     /// Something didn't work. It's a sentence for the user.
     Problem { text: String },
+    /// This half has a bug and is gone, so the app has to end. After that, it can start again.
+    Crashed,
 }
 
 /// Another device with a host.
