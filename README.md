@@ -11,7 +11,7 @@ The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stan
 - **Native and fast.** One Rust codebase, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui). No Electron and no browser engine.
 - **Self-extending.** The agent can add tools, panels, commands and themes to the running app. Broken extensions roll back on their own.
 - **Reliable.** Agents run in a background host that saves every step before acting on it. Closing or crashing the window doesn't stop them.
-- **Remote.** The desktop app can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
+- **Remote.** The desktop app and your phone can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
 - **Small.** Four agent tools: shell, read, edit and write.
 
 The first version uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
@@ -31,6 +31,8 @@ curl -fsSLO https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit
 tar -xzf sepulkit-linux-x86_64.tar.gz
 ./sepulkit-linux-x86_64/sepulkit install
 ```
+
+**Android 10 and later,** to see and answer your agents from your phone: [the app](https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit-android.apk). [docs/android.md](docs/android.md) says how to pair it with a computer.
 
 - **A later release** comes with `sepulkit update`, or with a button in the settings of the window. Your agents go on in it. Sepulkit only looks for one when you ask it to. For another device, it's `sepulkit --on NAME update`, or the button next to it under "Other devices".
 - **Back** to the last version, it's `sepulkit versions back` in any terminal, even if the window doesn't open any more.

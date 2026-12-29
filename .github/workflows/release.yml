@@ -16,6 +16,8 @@ on:
       - crates/sepulkit-cli/src/install.rs
       - crates/sepulkit-cli/src/uninstall.rs
       - crates/sepulkit-cli/src/update.rs
+      - android/sign.sh
+      - android/app/build.gradle.kts
   workflow_dispatch:
 
 permissions:
@@ -369,3 +371,115 @@ jobs:
           # It only becomes visible when all files are there.
           gh release create "v$NUMBER" --draft --verify-tag --title "Sepulkit $NUMBER" --notes-file notes.md "${kind[@]}" release/*
           gh release edit "v$NUMBER" --draft=false
+
+  # The app for phones. Nothing above waits for it, so whatever happens here, computers get the
+  # release.
+  app:
+    name: Build for Android
+    runs-on: ubuntu-latest
+    needs: number
+    timeout-minutes: 60
+    env:
+      NDK: 29.0.14206865
+      GRADLE_OPTS: -Dorg.gradle.daemon=false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain, for Android as well
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+      - name: Choose Java, and get the NDK
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" > /dev/null || true
+          test -d "$ANDROID_HOME/ndk/$NDK"
+      - name: Build it
+        working-directory: android
+        env:
+          NUMBER: ${{ needs.number.outputs.number }}
+        run: ./gradlew --console=plain "-PappVersion=$NUMBER" :app:assembleRelease
+      # Only a tag gets the real key. So this shows with another one that signing works, and that
+      # nobody can publish the app with a wrong key.
+      - name: Try out how it's signed
+        env:
+          ANDROID_KEY_PASSWORD: only-for-this-test
+          BUILT: android/app/build/outputs/apk/release/app-release.apk
+        run: |
+          key="$RUNNER_TEMP/test.p12"
+          keytool="$JAVA_HOME/bin/keytool"
+          "$keytool" -genkeypair -keystore "$key" -storetype PKCS12 -alias release -keyalg RSA -keysize 2048 \
+            -validity 2 -dname CN=Test -storepass:env ANDROID_KEY_PASSWORD
+          ANDROID_KEY=$(base64 --wrap=0 "$key")
+          ANDROID_KEY_FINGERPRINT=$("$keytool" -exportcert -keystore "$key" -alias release \
+            -storepass:env ANDROID_KEY_PASSWORD | sha256sum | cut -d ' ' -f 1)
+          export ANDROID_KEY ANDROID_KEY_FINGERPRINT
+          bash android/sign.sh "$BUILT" "$RUNNER_TEMP/right.apk"
+          if ANDROID_KEY_FINGERPRINT=0 bash android/sign.sh "$BUILT" "$RUNNER_TEMP/wrong.apk"; then
+            echo "::error::It takes any key."
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/wrong.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish-app:
+    name: Publish the app
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: [number, app, publish]
+    # The key is in there, and only tags get in.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - id: key
+        name: Look for the key
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+        run: |
+          if [ -n "$ANDROID_KEY" ]; then
+            echo "is-there=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::There's no key for the app yet, so this release is without it. See android/release-key.ps1."
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.key.outputs.is-there
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.key.outputs.is-there
+        with:
+          name: app
+      - name: Sign it
+        if: steps.key.outputs.is-there
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_FINGERPRINT: ${{ vars.ANDROID_KEY_FINGERPRINT }}
+        run: bash android/sign.sh app-release.apk sepulkit-android.apk
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.key.outputs.is-there
+        with:
+          subject-path: sepulkit-android.apk
+      - name: Add it to the release
+        if: steps.key.outputs.is-there
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.number.outputs.number }}
+        run: |
+          gh release upload "v$NUMBER" sepulkit-android.apk
+          # Now it can say so: below the line about Linux.
+          export LINE="- **Android 10 and later:** \`sepulkit-android.apk\`, see [Sepulkit on a phone](https://github.com/$GH_REPO/blob/v$NUMBER/docs/android.md)."
+          gh release view "v$NUMBER" --json body --jq .body \
+            | awk '{ print } /^- \*\*Linux/ { print ENVIRON["LINE"] }' > notes.md
+          gh release edit "v$NUMBER" --notes-file notes.md

@@ -32,7 +32,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             CompositionLocalProvider(LocalGate provides lock) {
                 Theme {
-                    Main(app.core.phone, app.wishes, app.background, lock::hasLock, wanted) {
+                    Main(
+                        app.core.phone,
+                        app.wishes,
+                        app.updates,
+                        app.background,
+                        lock::hasLock,
+                        wanted,
+                    ) {
                         wanted = null
                     }
                 }

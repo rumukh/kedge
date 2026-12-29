@@ -27,10 +27,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.Asks
-import io.github.rumukh.sepulkit.BuildConfig
 import io.github.rumukh.sepulkit.Gate
 import io.github.rumukh.sepulkit.Hears
 import io.github.rumukh.sepulkit.Host
+import io.github.rumukh.sepulkit.Updates
 import io.github.rumukh.sepulkit.Wishes
 
 /** What makes sure that it's the user before a computer does something. */
@@ -39,9 +39,11 @@ val LocalGate = staticCompositionLocalOf { Gate { act -> act() } }
 @Composable
 fun SettingsScreen(
     wishes: Wishes,
+    updates: Updates,
     hosts: List<Host>,
     hasLock: Boolean,
     hear: (Hears) -> Unit,
+    showLicences: () -> Unit,
     back: () -> Unit,
 ) {
     val gate = LocalGate.current
@@ -68,7 +70,9 @@ fun SettingsScreen(
             } else {
                 Explain("This phone has no screen lock, so there's nothing that it could ask for. Whoever finds it can do everything on your computers that you can.")
             }
-            Explain("Version ${BuildConfig.VERSION_NAME}")
+            Spacer(Modifier.height(20.dp))
+            Head("This app")
+            ThisApp(updates, showLicences)
         }
     }
 }

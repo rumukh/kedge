@@ -40,6 +40,9 @@ class WakeUp : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as App
         if (intent.action == PUT_AWAY) return app.background.putAway(sessionOf(intent))
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED && app.updates.isOwnWork()) {
+            app.background.notices.showUpdate(BuildConfig.VERSION_NAME)
+        }
         AlarmClock.set(context, app.wishes.hears)
         // Until it's over, Android doesn't stop the app.
         val isOver = goAsync()

@@ -14,12 +14,13 @@ use serde::Deserialize;
 
 /// We use these under Apache's licence, and it's not in their packages. Somebody has looked at each
 /// of them, and what they have from others is in the folder `licences`.
-const UNDER_APACHE: [&str; 10] = [
+const UNDER_APACHE: [&str; 11] = [
     "accesskit",
     "accesskit_consumer",
     "accesskit_windows",
     "anes",
     "gpui-kit",
+    "jni",
     "lyon_geom",
     "lyon_path",
     "mac",
@@ -39,6 +40,17 @@ pub struct Source<'a> {
     pub targets: &'a [&'a str],
 }
 
+/// Something in a program that Cargo knows nothing about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Library {
+    /// With the version.
+    pub name: String,
+    /// Its short name, such as `Apache-2.0`.
+    pub licence: String,
+    /// Where to find it.
+    pub address: String,
+}
+
 /// Returns a list of everything that's built into the programs, and then all licences and notices of
 /// that, each text only once. What's only needed to build or to test them isn't in there.
 ///
@@ -46,6 +58,11 @@ pub struct Source<'a> {
 /// to be added to the folder `licences` of this crate, in a file with the name of the package. The
 /// same goes for a package that has something from others in it, but not the licence of that.
 pub fn licences(sources: &[Source]) -> Result<String, String> {
+    licences_with(sources, &[])
+}
+
+/// The same for programs that also have these in them.
+pub fn licences_with(sources: &[Source], libraries: &[Library]) -> Result<String, String> {
     // Every program in Rust has this one in it. Some of its parts need the text of Apache's licence.
     let mut parts = vec![Part {
         name: "The standard library of Rust".into(),
@@ -74,6 +91,9 @@ pub fn licences(sources: &[Source]) -> Result<String, String> {
         }
     }
     parts.extend(packages.into_values());
+    for library in libraries {
+        parts.push(library.part()?);
+    }
 
     let bare = parts.iter().filter(|part| part.texts.is_empty());
     let bare: Vec<_> = bare
@@ -88,6 +108,26 @@ pub fn licences(sources: &[Source]) -> Result<String, String> {
         ));
     }
     Ok(show(&parts))
+}
+
+impl Library {
+    fn part(&self) -> Result<Part, String> {
+        // For any other one, somebody has to find its text first.
+        let texts = match &*self.licence {
+            "Apache-2.0" => apache()?,
+            other => {
+                return Err(format!(
+                    "{} is under {other}, and nobody has its text.",
+                    self.name
+                ));
+            }
+        };
+        Ok(Part {
+            name: self.name.clone(),
+            about: format!("{}, {}", self.licence, self.address),
+            texts: texts.into_iter().collect(),
+        })
+    }
 }
 
 /// The names and versions of all packages that Cargo builds for these programs. `cargo metadata`

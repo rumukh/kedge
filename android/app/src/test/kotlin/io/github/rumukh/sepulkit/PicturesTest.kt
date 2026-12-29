@@ -2,9 +2,12 @@ package io.github.rumukh.sepulkit
 
 import android.app.Application
 import android.graphics.Bitmap
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -21,7 +24,9 @@ import io.github.rumukh.sepulkit.ui.PairScreen
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.SettingsScreen
 import io.github.rumukh.sepulkit.ui.Theme
+import io.github.rumukh.sepulkit.ui.ThisApp
 import io.github.rumukh.sepulkit.ui.ViewerContent
+import io.github.rumukh.sepulkit.ui.look
 import java.io.File
 import org.junit.Rule
 import org.junit.Test
@@ -115,10 +120,10 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                 }
             val others =
                 listOf(
-                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, null, {}) },
+                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, null, null, {}, {}) },
                     "welcome" to
                         Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
-                            SessionsScreen(it, {}, {}, {}, {}, null, {})
+                            SessionsScreen(it, {}, {}, {}, {}, null, null, {}, {})
                         },
                     "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
                     "folders" to Screen({ phone() }) { FolderScreen(it, recentFolders) },
@@ -135,12 +140,19 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
                     "undecided" to
-                        Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}, {}) },
+                        Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}, it.hosts!!.first(), {}, {}) },
                     "hear" to
                         Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, {}, {}) },
                     "settings" to
                         Screen({ phone() }) {
-                            SettingsScreen(Wishes(LocalContext.current), it.hosts!!, true, {}, {})
+                            val context = LocalContext.current
+                            SettingsScreen(Wishes(context), Updates(context), it.hosts!!, true, {}, {}, {})
+                        },
+                    "this-app" to
+                        Screen({ phone() }) {
+                            Column(Modifier.background(look.background)) {
+                                ThisApp(Updates(LocalContext.current)) {}
+                            }
                         },
                 )
             return scenes + others.map { (name, screen) -> arrayOf(name, screen) }

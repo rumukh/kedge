@@ -14,6 +14,8 @@ class App : Application() {
 
     val wishes by lazy { Wishes(this) }
 
+    val updates by lazy { Updates(this) }
+
     override fun onCreate() {
         super.onCreate()
         core = Core(this)
@@ -25,6 +27,7 @@ class App : Application() {
                 override fun onStart(owner: LifecycleOwner) {
                     core.order(Order.Look(true))
                     background.apply()
+                    background.notices.removeUpdate()
                 }
 
                 override fun onStop(owner: LifecycleOwner) {

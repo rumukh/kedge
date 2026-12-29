@@ -10,11 +10,29 @@ plugins {
 /** What Android calls the app. It can never change, or it would be another app. */
 val appId = "io.github.rumukh.sepulkit"
 
-/** The same version as everything else of it. */
-val appVersion: Provider<String> =
-    providers.fileContents(layout.projectDirectory.file("../../Cargo.toml")).asText.map { text ->
-        Regex("(?m)^version = \"(.+)\"$").find(text)!!.groupValues[1]
-    }
+/** The same version as everything else of it. A release says with `-PappVersion=` which one it is. */
+val appVersion: String =
+    providers
+        .gradleProperty("appVersion")
+        .orElse(
+            providers.fileContents(layout.projectDirectory.file("../../Cargo.toml")).asText.map { text ->
+                Regex("(?m)^version = \"(.+)\"$").find(text)!!.groupValues[1]
+            }
+        )
+        .get()
+
+/**
+ * Android only installs what has the same number as what's there, or a higher one. `0.5.0-ci.43` comes
+ * before `0.5.0`, and after every release before that.
+ */
+fun numberOf(version: String): Int {
+    val parts = Regex("""(\d+)\.(\d+)\.(\d+)(?:-ci\.(\d+))?""").matchEntire(version)
+    val numbers = checkNotNull(parts) { "$version isn't a version" }.groupValues.drop(1)
+    val (major, minor, patch) = numbers.take(3).map(String::toInt)
+    check(major < 21 && minor < 100 && patch < 100) { "There's no number for $version" }
+    val build = numbers[3].ifEmpty { "9999" }.toInt().coerceAtMost(9_999)
+    return ((major * 100 + minor) * 100 + patch) * 10_000 + build
+}
 
 /** The processors of phones. The emulator on a PC needs `-Pabis=x86_64`. */
 val abis: List<String> = providers.gradleProperty("abis").getOrElse("arm64-v8a").split(",")
@@ -33,9 +51,14 @@ android {
         minSdk = 29
         // From 37 on, an app has to ask before it may reach something in the same network.
         targetSdk = 36
-        // Android only installs what has a higher number than what's there.
-        versionCode = providers.gradleProperty("number").getOrElse("1").toInt()
-        versionName = appVersion.get()
+        versionCode = numberOf(appVersion)
+        versionName = appVersion
+        // `-PappReleases=` is for trying out an update with a computer that pretends to be GitHub.
+        val releases =
+            providers
+                .gradleProperty("appReleases")
+                .getOrElse("https://api.github.com/repos/rumukh/sepulkit/releases/latest")
+        buildConfigField("String", "RELEASES", "\"$releases\"")
         ndk { abiFilters += abis }
     }
 
@@ -63,6 +86,9 @@ android {
     buildFeatures {
         buildConfig = true
     }
+
+    // It would only be for Google's shop, and nobody else can read it.
+    dependenciesInfo.includeInApk = false
 
     // The library is compressed, so the download is only half as large. Google's shop would do that by
     // itself, but the app isn't there.
@@ -181,9 +207,53 @@ constructor(private val exec: ExecOperations, private val files: FileSystemOpera
     }
 }
 
+/** Writes down the licences of both halves. The app shows them. */
+@CacheableTask
+abstract class WriteLicences @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+    /** What's in the half in Kotlin. */
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val libraries: RegularFileProperty
+
+    /** What decides about the half in Rust. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val packages: ConfigurableFileCollection
+
+    @get:Internal abstract val workspace: DirectoryProperty
+
+    @get:Internal abstract val built: DirectoryProperty
+
+    @get:OutputDirectory abstract val folder: DirectoryProperty
+
+    @TaskAction
+    fun write() {
+        exec.exec {
+            workingDir(workspace)
+            commandLine("cargo", "run", "--quiet", "--locked", "--package", "sepulkit-package", "--")
+            args("phone-licences", "--libraries", libraries.get().asFile.path)
+            args("--file", folder.file("licences.txt").get().asFile.path)
+            environment("CARGO_TARGET_DIR", built.get().asFile.path)
+        }
+    }
+}
+
 androidComponents {
     onVariants { variant ->
         val name = variant.name.replaceFirstChar(Char::uppercase)
+        val top = layout.projectDirectory.dir("../..")
+        val cargo = file(System.getenv("CARGO_TARGET_DIR") ?: "../../target")
+        val licences = tasks.register<WriteLicences>("write${name}Licences") {
+            val report = "reports/licensee/android$name/artifacts.json"
+            libraries = layout.buildDirectory.file(report)
+            dependsOn("licenseeAndroid$name")
+            packages.from(top.file("Cargo.lock"), top.file("Cargo.toml"))
+            packages.from(top.dir("crates").asFileTree.matching { include("*/Cargo.toml") })
+            packages.from(top.dir("crates/sepulkit-package/src"), top.dir("crates/sepulkit-package/licences"))
+            workspace = top
+            built = cargo
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(licences, WriteLicences::folder)
         val build = tasks.register<BuildRust>("build${name}Rust") {
             val all =
                 mapOf("arm64-v8a" to "aarch64-linux-android", "x86_64" to "x86_64-linux-android")
@@ -191,8 +261,8 @@ androidComponents {
             leastSdk = variant.minSdk.apiLevel
             optimizes = variant.buildType == "release"
             ndk = sdkComponents.ndkDirectory
-            workspace = layout.projectDirectory.dir("../..")
-            built = file(System.getenv("CARGO_TARGET_DIR") ?: "../../target")
+            workspace = top
+            built = cargo
         }
         variant.sources.jniLibs?.addGeneratedSourceDirectory(build, BuildRust::libraries)
     }

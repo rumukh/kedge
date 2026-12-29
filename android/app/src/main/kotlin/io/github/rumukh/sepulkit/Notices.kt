@@ -42,8 +42,33 @@ class Notices(private val context: Context) {
                 .setDescription("Android wants the app to show this while it listens. You can turn it off.")
                 .setShowBadge(false)
                 .build()
-        shown.createNotificationChannelsCompat(channels + connection)
+        val app =
+            NotificationChannelCompat.Builder(APP, NotificationManagerCompat.IMPORTANCE_LOW)
+                .setName("This app")
+                .setDescription("It has another version now, because you wanted that.")
+                .setShowBadge(false)
+                .build()
+        shown.createNotificationChannelsCompat(channels + connection + app)
     }
+
+    /** An update ends the app, so this leads back into it. */
+    @SuppressLint("MissingPermission")
+    fun showUpdate(version: String) {
+        if (!shown.areNotificationsEnabled()) return
+        val open = Intent(context, MainActivity::class.java)
+        val notification =
+            NotificationCompat.Builder(context, APP)
+                .setSmallIcon(R.drawable.notice)
+                .setColor(context.getColor(R.color.brand))
+                .setContentTitle("This is version $version now")
+                .setContentText("Tap here to go on.")
+                .setAutoCancel(true)
+                .setContentIntent(PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE))
+                .build()
+        shown.notify(UPDATE, notification)
+    }
+
+    fun removeUpdate() = shown.cancel(UPDATE)
 
     @SuppressLint("MissingPermission") // `areNotificationsEnabled` is the same question.
     fun show(notice: Notice) {
@@ -108,7 +133,9 @@ class Notices(private val context: Context) {
 
     companion object {
         const val CONNECTION = "connection"
+        private const val APP = "app"
         private const val ID = 2
+        private const val UPDATE = 3
 
         private fun tag(session: SessionKey) = "${session.host} ${session.session}"
     }

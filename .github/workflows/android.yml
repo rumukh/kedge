@@ -93,12 +93,13 @@ jobs:
         env:
           SEPULKIT_PICTURES: ${{ runner.temp }}/pictures
         run: ./gradlew --console=plain -Pabis=x86_64 :app:testDebugUnitTest :app:lintRelease :app:licensee
-      # A higher number for each run, so that a later one can take the place of an earlier one.
+      # Each run makes a later version, so that it can take the place of an earlier one.
       - name: The app for phones
         if: ${{ !cancelled() }}
         working-directory: android
         run: |
-          ./gradlew --console=plain -Pnumber=$GITHUB_RUN_NUMBER :app:assembleRelease
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../Cargo.toml | head -n 1)
+          ./gradlew --console=plain "-PappVersion=$version-ci.$GITHUB_RUN_NUMBER" :app:assembleRelease
           "$ANDROID_HOME"/build-tools/36.0.0/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
           ls -l app/build/outputs/apk/release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

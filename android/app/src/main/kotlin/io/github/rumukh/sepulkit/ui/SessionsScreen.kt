@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.rumukh.sepulkit.BuildConfig
 import io.github.rumukh.sepulkit.Connection
 import io.github.rumukh.sepulkit.Host
 import io.github.rumukh.sepulkit.Order
@@ -56,13 +57,16 @@ import io.github.rumukh.sepulkit.Section
 import io.github.rumukh.sepulkit.Session
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.State
+import io.github.rumukh.sepulkit.Wishes
+import io.github.rumukh.sepulkit.isLater
 
 /** So many sessions are in the list at first, besides those that need the user. */
 private const val STEP = 60
 
 /**
  * The sessions of all devices. Those that need the user come first. [chooseHow] is there until the user
- * has decided how they want to hear of those while the app is closed.
+ * has decided how they want to hear of those while the app is closed. [later] is a device that has a
+ * later version of Sepulkit than this app.
  */
 @Composable
 fun SessionsScreen(
@@ -72,6 +76,8 @@ fun SessionsScreen(
     pair: () -> Unit,
     showSettings: () -> Unit,
     chooseHow: (() -> Unit)?,
+    later: Host?,
+    skip: (String) -> Unit,
     start: () -> Unit,
 ) {
     val hosts = phone.hosts
@@ -97,6 +103,9 @@ fun SessionsScreen(
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom + 96.dp)) {
             item("search") { SearchField(search, "Find a session") }
             if (chooseHow != null) item("how") { HowToHear(chooseHow) }
+            if (later?.version != null) {
+                item("later") { LaterVersion(later.name, later.version, showSettings) { skip(later.version) } }
+            }
             items(hosts.filter { it.connection != Connection.There }, { "host ${it.id}" }) {
                 Missing(it, showDevices)
             }
@@ -207,6 +216,36 @@ private fun HowToHear(choose: () -> Unit) {
             Text("Also while this app is closed", style = look.small)
         }
         Picture(Icon.Closed, null)
+    }
+}
+
+/** The device with the latest version, if that's later than this app, unless the user knows it already. */
+fun laterThanThis(hosts: List<Host>, wishes: Wishes): Host? {
+    // What isn't a release yet has something behind its number, and nobody can get the app for that.
+    val released = hosts.filter { host -> host.version?.all { it.isDigit() || it == '.' } == true }
+    val best = released.reduceOrNull { a, b -> if (isLater(b.version!!, a.version!!)) b else a }
+    return best?.takeIf { isLater(it.version!!, BuildConfig.VERSION_NAME) && it.version != wishes.skipped }
+}
+
+/** The app doesn't look for updates by itself, but it sees that a computer has got one. */
+@Composable
+private fun LaterVersion(place: String, version: String, look: () -> Unit, skip: () -> Unit) {
+    val colors = LocalLook.current
+    Row(
+        Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+            .fillMaxWidth()
+            .background(colors.surface, RoundedCornerShape(12.dp))
+            .clickable(onClick = look)
+            .padding(start = 14.dp),
+        Arrangement.spacedBy(12.dp),
+        Alignment.CenterVertically,
+    ) {
+        Picture(Icon.Up, null, size = 22.dp, color = colors.accent)
+        Column(Modifier.weight(1f).padding(vertical = 12.dp)) {
+            Text("This app is older than Sepulkit on $place", style = colors.line)
+            Text("There, it's version $version. The settings can update the app.", style = colors.small)
+        }
+        IconButton(skip) { Picture(Icon.Cross, "Hide this", size = 18.dp) }
     }
 }
 

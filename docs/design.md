@@ -656,6 +656,7 @@ It shows what the agents do on the user's computers, and lets them answer, write
 - **Before a computer does something,** the phone makes sure who's there, unless somebody has unlocked it in the last five minutes. The user can change that. Reading, denying and stopping always work.
 - **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that.
 - **Images** are loaded when somebody is about to see them, and Android may delete them again at any time. The user's own pictures are made ready for a model on the phone, and the place where a photo was taken stays there. Like the text, they wait for a connection.
+- **A release of the rest never waits for the app.** The app follows a few minutes later, signed with a key that only the jobs of a tag can use. It looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
 
 **While nobody looks at it,** only the [small connection](#remote-control) stays. The user chooses how they hear from their agents:
 

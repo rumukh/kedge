@@ -21,6 +21,7 @@ import io.github.rumukh.sepulkit.Background
 import io.github.rumukh.sepulkit.Hears
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
+import io.github.rumukh.sepulkit.Updates
 import io.github.rumukh.sepulkit.Wishes
 import kotlinx.serialization.Serializable
 
@@ -43,6 +44,8 @@ sealed interface Screen : NavKey {
     @Serializable data object Hear : Screen
 
     @Serializable data object Settings : Screen
+
+    @Serializable data object Licences : Screen
 }
 
 /** [wanted] is what the user wants to see now, wherever they are. After that, [hasShown] is called. */
@@ -50,6 +53,7 @@ sealed interface Screen : NavKey {
 fun Main(
     phone: Phone,
     wishes: Wishes,
+    updates: Updates,
     background: Background,
     hasLock: () -> Boolean,
     wanted: SessionKey?,
@@ -90,6 +94,8 @@ fun Main(
                                 pair = { places.add(Screen.Pair) },
                                 showSettings = { places.add(Screen.Settings) },
                                 chooseHow = chooseHow.takeIf { wishes.hears == null },
+                                later = laterThanThis(phone.hosts.orEmpty(), wishes),
+                                skip = wishes::skip,
                                 start = { places.add(Screen.Folder(null)) },
                             )
                         }
@@ -117,8 +123,11 @@ fun Main(
                             HearScreen(wishes.hears, phone.hosts.orEmpty(), hear, back)
                         }
                         entry<Screen.Settings> {
-                            SettingsScreen(wishes, phone.hosts.orEmpty(), hasLock(), hear, back)
+                            val hosts = phone.hosts.orEmpty()
+                            val showLicences: () -> Unit = { places.add(Screen.Licences) }
+                            SettingsScreen(wishes, updates, hosts, hasLock(), hear, showLicences, back)
                         }
+                        entry<Screen.Licences> { LicencesScreen(back) }
                     },
             )
         }

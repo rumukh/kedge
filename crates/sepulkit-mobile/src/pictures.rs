@@ -78,8 +78,13 @@ pub fn write(file: &Path, content: &[u8]) -> Result<(), String> {
 /// Deletes those that nobody has loaded for the longest time, until the others have enough space.
 /// Blocks.
 pub fn make_room(folder: &Path, most: u64) -> io::Result<()> {
+    let files = match fs::read_dir(folder) {
+        // Nobody has looked at a picture yet.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
     let mut all: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
-    for file in fs::read_dir(folder)? {
+    for file in files {
         let file = file?;
         let about = file.metadata()?;
         all.push((about.modified()?, about.len(), file.path()));

@@ -8,7 +8,7 @@ import android.os.PowerManager
  * the user has chosen, and says when somebody is needed.
  */
 class Background(private val context: Context, private val core: Core, private val wishes: Wishes) {
-    private val notices = Notices(context)
+    val notices = Notices(context)
     private val awake = Awake(context)
 
     /**

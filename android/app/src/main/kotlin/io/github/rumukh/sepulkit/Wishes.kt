@@ -38,6 +38,15 @@ class Wishes(context: Context) {
     var hears: Hears? by mutableStateOf(read<Hears>(HEARS))
         private set
 
+    /** The user doesn't want to hear again that there's this version of the app. */
+    var skipped: String? by mutableStateOf(saved.getString(SKIPPED, null))
+        private set
+
+    fun skip(version: String) {
+        skipped = version
+        saved.edit { putString(SKIPPED, version) }
+    }
+
     fun ask(asks: Asks) {
         this.asks = asks
         saved.edit { putString(ASKS, asks.name) }
@@ -54,5 +63,6 @@ class Wishes(context: Context) {
     private companion object {
         const val ASKS = "asks"
         const val HEARS = "hears"
+        const val SKIPPED = "skipped"
     }
 }
