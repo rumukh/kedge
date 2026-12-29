@@ -604,9 +604,11 @@ async fn following_a_conversation_is_the_same_as_opening_it() {
         When::Later,
     );
     app.wait_for_words(&talk, "Really.");
+    // The phone knows that the turn is over before it has the last rows.
     app.until("the end", |screen| {
         let talk = &screen.talks[&talk.session];
-        talk.about.turn.is_none().then_some(())
+        let is_last = matches!(talk.rows.last()?.content, Content::Footer { .. });
+        (is_last && talk.about.turn.is_none()).then_some(())
     });
     let followed = app.rows(&talk);
     app.restart();
