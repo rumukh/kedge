@@ -122,7 +122,7 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             size_now.height * (random.below(100) as f32 / 100.0),
         )
     };
-    match random.below(45) {
+    match random.below(46) {
         0..12 => {
             let before = user.current();
             user.change(|chat| talk.go_on(chat, random));
@@ -244,6 +244,16 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
                 version => Some(Painters::from([painter(version as u32)])),
             };
             user.update(|transcript, cx| transcript.set_painters(painters, cx));
+        }
+        44 => {
+            // The host would refuse answers to what isn't up to date, but nobody plays it here.
+            let is_decided = {
+                let chat = user.chat.borrow();
+                !chat.is_live() && !Talk::has_failed(&chat)
+            };
+            if is_decided {
+                user.open_again(1 + random.below(3));
+            }
         }
         _ => {
             let focus = user.cx.update(|_, cx| user.transcript.focus_handle(cx));
@@ -420,6 +430,9 @@ fn anything_can_happen_at_any_time(cx: &mut TestAppContext) {
             }
             check(&mut user);
         }
+        // Whatever has happened, it's up to date in the end.
+        user.wait(10_000);
+        assert!(!user.is_behind());
     }
     println!("answers {answers}");
     assert!(answers > 0);
