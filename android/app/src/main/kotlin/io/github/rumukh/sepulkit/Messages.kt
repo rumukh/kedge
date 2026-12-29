@@ -166,6 +166,11 @@ sealed interface Order {
     @SerialName("write")
     data class Write(val session: SessionKey, val text: String) : Order
 
+    /** The user has written something for a session that doesn't exist any more, and it goes to this one. */
+    @Serializable
+    @SerialName("moveDraft")
+    data class MoveDraft(val from: SessionKey, val to: SessionKey) : Order
+
     @Serializable
     @SerialName("send")
     data class Send(val session: SessionKey, val text: String, val `when`: When) : Order

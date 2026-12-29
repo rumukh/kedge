@@ -118,6 +118,14 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             return phone.apply { take(Show.Hosts(hosts)) }
         }
 
+        /** Somebody has deleted the session at the computer while the user was writing. */
+        private fun phoneWithDeletedSession(told: List<Show>): Phone {
+            val (session, about) = told.first() as Show.Talk
+            val trouble = "This session doesn't exist any more."
+            val gone = Show.Talk(session, about.copy(trouble = trouble, isGone = true))
+            return phone(told + gone + Show.Draft(session, "And what does the index have to do with it?"))
+        }
+
         /** The computers of [phone] need this. */
         private fun withNeed(phone: Phone, need: Need): Phone {
             val hosts = phone.hosts!!.map { it.copy(need = need.takeIf { _ -> it.canChange }) }
@@ -198,7 +206,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     val shows =
                         if (isRead) told + Show.Ready(session, choice, Ready.Now(1)) else told
                     val screen =
-                        Screen({ phone(shows) }) { ConversationScreen(it, session, null, {}, {}, {}) }
+                        Screen({ phone(shows) }) { ConversationScreen(it, session, null, {}, {}, {}, {}) }
                     arrayOf<Any>(name, screen)
                 }
             val panels =
@@ -222,16 +230,21 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "folder" to Screen({ phone() }) { FolderScreen(it, oneFolder) },
                     "new" to
                         Screen({ phone(listOf(newSession)) }) {
-                            ConversationScreen(it, newSession.session, null, {}, {}, {})
+                            ConversationScreen(it, newSession.session, null, {}, {}, {}, {})
                         },
                     "attached" to
                         Screen(::phoneWithPictures) {
-                            ConversationScreen(it, newSession.session, null, {}, {}, {})
+                            ConversationScreen(it, newSession.session, null, {}, {}, {}, {})
                         },
                     "away" to
                         Screen({ phoneWithoutConnection(scene("reply")) }) {
                             val session = (scene("reply").first() as Show.Talk).session
-                            ConversationScreen(it, session, null, {}, {}, {})
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "deleted" to
+                        Screen({ phoneWithDeletedSession(scene("reply")) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
                     "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
@@ -274,7 +287,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "change" to
                         Screen({ withNeed(phone(scene("work")), change()) }) {
                             val session = (scene("work").first() as Show.Talk).session
-                            ConversationScreen(it, session, null, {}, {}, {})
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
                     "hear" to
                         Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, false, {}, {}) },

@@ -30,7 +30,7 @@ class ConversationTest {
         val session = (told.first() as Show.Talk).session
         val phone = phone(told)
         val screen = StateRestorationTester(compose)
-        screen.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}) } }
+        screen.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
         // With a finger, there would be a magnifier, and that doesn't work without a phone.
         compose.onRoot().performMouseInput {
             dragAndDrop(Offset(width * 0.3f, height * 0.12f), Offset(width * 0.5f, height * 0.5f))

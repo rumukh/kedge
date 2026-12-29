@@ -107,6 +107,12 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
         send(Order.Close(session))
     }
 
+    /** What the user has written for a session that doesn't exist any more goes to another one. */
+    fun moveDraft(from: SessionKey, to: SessionKey) {
+        conversations.remove(from)
+        send(Order.MoveDraft(from, to))
+    }
+
     fun panel(key: PanelKey) = Panel(key, pictures, send)
 
     /** The user looks at it from now on. */

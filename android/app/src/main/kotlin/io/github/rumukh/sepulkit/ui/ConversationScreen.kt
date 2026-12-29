@@ -61,6 +61,7 @@ import io.github.rumukh.sepulkit.PanelKey
 import io.github.rumukh.sepulkit.PanelName
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
+import io.github.rumukh.sepulkit.Shared
 import io.github.rumukh.sepulkit.Word
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -70,7 +71,10 @@ import kotlinx.coroutines.launch
 /** Where the user is in a conversation is told this often at most, in milliseconds. */
 private const val PAUSE = 100L
 
-/** [folder] is only there for a new session. [chooseFolder] leads to where the user can change it. */
+/**
+ * [folder] is only there for a new session. [chooseFolder] leads to where the user can change it. If the
+ * session doesn't exist any more, [giveAway] finds another one for what they've written.
+ */
 @Composable
 fun ConversationScreen(
     phone: Phone,
@@ -79,6 +83,7 @@ fun ConversationScreen(
     back: () -> Unit,
     chooseFolder: () -> Unit,
     showPanel: (PanelKey) -> Unit,
+    giveAway: (Shared) -> Unit,
 ) {
     val conversation = phone.conversation(session)
     DisposableEffect(session) {
@@ -114,7 +119,9 @@ fun ConversationScreen(
                 conversation.about != null -> Hint("Nothing has been said here yet.")
             }
         }
-        if (conversation.about != null && !about.isGone) {
+        if (about.isGone) {
+            Gone(conversation, about, giveAway)
+        } else if (conversation.about != null) {
             val context = LocalContext.current.applicationContext
             val attaching = remember(phone) { Attaching(context, phone) }
             Composer(conversation, about, attaching, chooseModel, chooseFolder)
@@ -126,6 +133,29 @@ fun ConversationScreen(
     }
     if (isChosen) SessionMenu(chosen(session, about), phone, back) { isChosen = false }
     conversation.viewed?.let { Viewer(it, phone.pictures) { conversation.viewed = null } }
+}
+
+/** Nobody can write in a session that doesn't exist any more, but what they've written isn't lost. */
+@Composable
+private fun Gone(conversation: Conversation, about: About, giveAway: (Shared) -> Unit) {
+    val written = about.waiting.map { it.line } + conversation.draft.text.trim().toString()
+    val text = written.filter(String::isNotEmpty).joinToString("\n")
+    val rest = Shared(text, conversation.attached.map { it.file }, from = conversation.key)
+    val hasRest = text.isNotEmpty() || rest.pictures.isNotEmpty()
+    // If nothing is there, the middle of the screen says why.
+    val trouble = about.trouble.takeIf { conversation.rows.isNotEmpty() }
+    val hint = "What you've written is still here:".takeIf { hasRest }
+    if (trouble == null && hint == null) return
+    HorizontalDivider(color = look.border)
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), Arrangement.spacedBy(4.dp)) {
+        Text(listOfNotNull(trouble, hint).joinToString(" "), style = look.small)
+        if (hasRest) {
+            Text(described(rest), style = look.line, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            TextButton({ giveAway(rest) }, Modifier.align(Alignment.End)) {
+                Text("Take it to another session")
+            }
+        }
+    }
 }
 
 /** Leads to what extensions have for this session, also if an agent has just made it. */

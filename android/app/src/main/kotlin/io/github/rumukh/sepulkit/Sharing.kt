@@ -59,12 +59,16 @@ fun nameToShare(name: String): String {
     return plain.trim().take(60).trim().ifEmpty { "image" }
 }
 
-/** What another app has for an agent. The addresses are those of the other app. */
+/**
+ * What another app has for an agent. The addresses are those of the other app. If it was written [for a
+ * session][from] that doesn't exist any more, all of it is there.
+ */
 @Serializable
 data class Shared(
     val text: String = "",
     val pictures: List<String> = emptyList(),
     val texts: List<String> = emptyList(),
+    val from: SessionKey? = null,
 )
 
 /** Nobody wants more pictures than this for one prompt. */

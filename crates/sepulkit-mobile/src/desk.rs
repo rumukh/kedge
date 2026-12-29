@@ -126,6 +126,20 @@ impl Desk {
         self.outbox.add(outgoing, wish, chat);
     }
 
+    /// Everything that the user has written here, also what was on its way. Nothing of it is left, and
+    /// nothing goes to the host any more.
+    pub fn take_all(&mut self) -> Prompt {
+        let sent = self.outbox.give_back();
+        let sent = sent.iter().filter(|sending| !sending.is_removal());
+        for sending in sent.rev() {
+            self.put_back(&sending.prompt);
+        }
+        let all = self.draft();
+        self.text.clear();
+        self.images.clear();
+        all
+    }
+
     /// Puts a prompt that nobody wants before what the user is writing now. Returns its text.
     pub fn put_back(&mut self, prompt: &Prompt) -> String {
         let text = text_of(prompt).trim_end().to_owned();

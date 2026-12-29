@@ -151,6 +151,8 @@ pub enum Order {
     Detach { session: SessionKey, image: String },
     /// The user is writing this.
     Write { session: SessionKey, text: String },
+    /// They've written something for a session that doesn't exist any more, and it goes to this one.
+    MoveDraft { from: SessionKey, to: SessionKey },
     /// The user has sent it, so it isn't a draft any more.
     Send {
         session: SessionKey,

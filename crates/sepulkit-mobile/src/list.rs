@@ -73,10 +73,15 @@ fn show(entry: &Entry, host: &Host, desks: &[Desk], now: Instant) -> Session {
     }
 }
 
-/// A new session that its device doesn't know yet.
-fn show_new(desk: &Desk, host: &Host, now: Instant) -> Option<Session> {
-    let start = desk.start.as_ref().filter(|_| !desk.is_empty())?;
-    let folder = start.folder.as_ref();
+/// What the user has written for a session that isn't on its device: that doesn't know it yet, or
+/// somebody has deleted it. Nobody would find it otherwise.
+fn show_unsent(desk: &Desk, host: &Host, now: Instant) -> Option<Session> {
+    let sessions = &host.sessions;
+    let is_deleted = || sessions.is_complete && sessions.get(&desk.session.session).is_none();
+    if desk.is_empty() || desk.start.is_none() && !is_deleted() {
+        return None;
+    }
+    let folder = desk.start.as_ref().and_then(|start| start.folder.as_ref());
     Some(Session {
         key: desk.session.clone(),
         title: desk.line(),
@@ -128,7 +133,7 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
         });
         let new = desks.iter().filter_map(|desk| {
             let host = hosts.iter().find(|host| host.id == desk.session.host)?;
-            show_new(desk, host, now)
+            show_unsent(desk, host, now)
         });
         let shown = shown.into_iter();
         let shown = shown.map(|(_, entry, host)| show(entry, host, desks, now));

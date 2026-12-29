@@ -255,6 +255,10 @@ fn orders() -> Vec<Order> {
             session: session.clone(),
             text: "Half a thou".into(),
         },
+        Order::MoveDraft {
+            from: session.clone(),
+            to: session.clone(),
+        },
         Order::Send {
             session: session.clone(),
             text: "Hello 🎉".into(),
@@ -385,6 +389,7 @@ fn kind_of_order(order: &Order) -> usize {
             Did::Key { .. } => 50,
         },
         Order::Confirm { .. } => 51,
+        Order::MoveDraft { .. } => 52,
     }
 }
 
@@ -1331,7 +1336,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 51));
+    assert!(has_all(orders.iter().map(kind_of_order), 52));
     assert!(has_all(shows.iter().map(kind_of_show), 24));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.

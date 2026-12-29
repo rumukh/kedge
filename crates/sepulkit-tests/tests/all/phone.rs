@@ -26,7 +26,7 @@ use sepulkit_mobile::{
     rows::{Content, Row},
 };
 use sepulkit_tests::script::{Step, call, prompt, say};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -1536,6 +1536,67 @@ async fn a_new_session_can_be_thrown_away() {
     app.order(Order::NetworkChanged);
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(server.client().await.list().await.len(), 0);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// Somebody deletes a session at the computer while the user writes in it on the phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_was_written_for_a_deleted_session_can_go_to_another_one() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let (old, new) = (
+        there.new_session(&server).await,
+        there.new_session(&server).await,
+    );
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&new);
+    app.order(Order::Write {
+        session: app.key(&new),
+        text: "Look at this.".into(),
+    });
+    app.open(&old);
+    app.attach(&old, "a.png", &picture(1));
+    app.order(Order::Write {
+        session: app.key(&old),
+        text: "Half a thou".into(),
+    });
+    let delete = json!({ "channel": old.session });
+    let delete = there.client.request::<Value>("disposeSession", delete);
+    delete.await.unwrap();
+    app.until("that it's gone", |screen| {
+        screen.talks[&old.session].about.is_gone.then_some(())
+    });
+    app.order(Order::Close {
+        session: app.key(&old),
+    });
+    app.wait_until_saved(|text| text.contains("Half a thou"));
+
+    // Also after a restart, there's a way to it.
+    app.restart();
+    let found = |screen: &Screen| {
+        let mut sessions = screen.list.sessions.iter();
+        let is_it = |it: &&message::Session| it.key.session == old.session;
+        sessions
+            .find(is_it)
+            .map(|it| (it.section, it.title.clone()))
+    };
+    let (section, title) = app.until("what isn't sent", found);
+    assert_eq!(section, Section::Unsent);
+    assert!(title.starts_with("Half a thou"), "{title}");
+    app.open(&old);
+    app.open(&new);
+    app.order(Order::MoveDraft {
+        from: app.key(&old),
+        to: app.key(&new),
+    });
+    app.until("everything in one draft", |screen| {
+        let talk = &screen.talks[&new.session];
+        (talk.draft == "Half a thou" && talk.attached.len() == 1).then_some(())
+    });
+    app.until("an empty list of what isn't sent", |screen| {
+        found(screen).is_none().then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("Half a thou\\n\\nLook at this."));
     assert_eq!(app.screen.problems, [""; 0]);
 }
 

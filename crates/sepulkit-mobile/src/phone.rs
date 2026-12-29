@@ -545,6 +545,7 @@ impl Core {
             }
             Order::Detach { session, image } => self.detach(&session, &image),
             Order::Write { session, text } => self.write(&session, &text),
+            Order::MoveDraft { from, to } => self.move_draft(&from, &to),
             Order::Send {
                 session,
                 text,
@@ -1299,6 +1300,8 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
     let extra = state.map(host::extra).unwrap_or_default();
     let title = entry.map(|entry| &entry.title);
     let title = title.or_else(|| Some(&state?.title));
+    // If somebody has just deleted it, the user still knows what it was.
+    let title = title.or_else(|| Some(&talk.told.as_ref()?.title));
     let folder = entry.and_then(|entry| entry.folder.as_ref());
     let project = entry.map(|entry| entry.project.name.clone());
     let turn = chat.and_then(|chat| Some(chat.active_turn.as_ref()?.id.clone()));

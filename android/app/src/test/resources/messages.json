@@ -326,6 +326,17 @@
       "text": "Half a thou"
     },
     {
+      "do": "moveDraft",
+      "from": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "to": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
       "do": "send",
       "session": {
         "host": "3k9q-example",

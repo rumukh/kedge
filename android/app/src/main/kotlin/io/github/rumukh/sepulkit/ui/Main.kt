@@ -148,18 +148,20 @@ fun Main(
                                 back,
                                 chooseFolder = { places.add(Screen.Folder(place.session)) },
                                 showPanel = { places.add(Screen.Panel(it)) },
+                                giveAway = { places.add(Screen.Share(it)) },
                             )
                             val context = LocalContext.current.applicationContext
                             LaunchedEffect(carried) {
                                 val new = carried ?: return@LaunchedEffect
                                 carried = null
-                                Attaching(context, phone).add(phone.conversation(place.session), new)
+                                if (new.from != null) phone.moveDraft(new.from, place.session)
+                                else Attaching(context, phone).add(phone.conversation(place.session), new)
                             }
                         }
                         entry<Screen.Share> { place ->
                             ShareScreen(phone, place.shared, back) { session ->
                                 carried = place.shared
-                                places.removeLastOrNull()
+                                while (places.size > 1) places.removeAt(places.lastIndex)
                                 places += session?.let { Screen.Conversation(it) } ?: Screen.Folder(null)
                             }
                         }
@@ -194,7 +196,6 @@ fun Main(
     }
     CommandDialogs(phone)
 }
-
 
 /** Android can end the app while the user chooses. */
 private val Carried =
