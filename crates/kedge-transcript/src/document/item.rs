@@ -24,6 +24,7 @@ use crate::{
     call::{self, Call, Detail, Details, Tool},
     contents::Contents,
     drawings::{Drawings, Shown, Subject},
+    gallery::{self, Gallery, Image},
     markdown::{self, Markdown},
     rich::Rich,
     safe, sentence, words,
@@ -74,6 +75,8 @@ pub struct Item {
     /// It's the last call of its tool in this turn that has something for the user. So that's
     /// visible without a click.
     is_newest: bool,
+    /// It's in a group, and that shows its images.
+    is_grouped: bool,
 }
 
 pub enum Kind {
@@ -216,6 +219,7 @@ impl Item {
             used: Vec::new(),
             subjects: Vec::new(),
             is_newest: false,
+            is_grouped: false,
         }
     }
 
@@ -235,6 +239,24 @@ impl Item {
         if self.is_newest != is_newest {
             self.is_newest = is_newest;
             self.forget();
+        }
+    }
+
+    /// See `is_grouped`.
+    pub fn set_grouped(&mut self, is_grouped: bool) {
+        if self.is_grouped != is_grouped {
+            self.is_grouped = is_grouped;
+            if !self.images().is_empty() {
+                self.forget();
+            }
+        }
+    }
+
+    /// The images that it has returned, if it's a call.
+    pub fn images(&self) -> &[Image] {
+        match &self.kind {
+            Kind::Call(call) => call.images.as_ref().map_or(&[], |gallery| &gallery.images),
+            _ => &[],
         }
     }
 
@@ -323,7 +345,11 @@ impl Item {
     pub fn is_step(&self) -> bool {
         match &self.kind {
             // What the user should see isn't hidden in a group.
-            Kind::Call(call) => !call.asks() && !self.is_newest,
+            Kind::Call(call) => {
+                let gallery = call.images.as_ref();
+                let has_made_images = gallery.is_some_and(|it| it.kind == gallery::Kind::Large);
+                !call.asks() && !self.is_newest && !has_made_images
+            }
             Kind::Thought(_) => true,
             _ => false,
         }
@@ -481,6 +507,19 @@ impl Item {
                     rows.extend(detail_rows(details, |place, gap, detail| {
                         row(place, gap, 1, Content::Detail(detail))
                     }));
+                }
+                if let Some(gallery) = &call.images
+                    && (is_open || !self.is_grouped)
+                {
+                    let images = Content::Images(Gallery {
+                        // Whoever has opened it wants to see them.
+                        kind: match is_open {
+                            true => gallery::Kind::Large,
+                            false => gallery.kind,
+                        },
+                        images: gallery.images.clone(),
+                    });
+                    rows.push(row(Place::Images, Gap::Small, 1, images));
                 }
                 if let Some((view, (shown, is_wanted))) = view {
                     let head = Drawn {

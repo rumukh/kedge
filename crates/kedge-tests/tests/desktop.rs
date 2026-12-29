@@ -43,6 +43,8 @@ mod marker;
 #[allow(dead_code)]
 #[path = "all/pair.rs"]
 mod pair;
+#[path = "../../kedge-transcript/examples/sample/pictures.rs"]
+mod pictures;
 #[path = "../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
 #[allow(dead_code)]

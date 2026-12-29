@@ -7,7 +7,7 @@ use ahp_types::{
     state::{ToolCallCancellationReason, ToolCallConfirmationReason},
 };
 
-use crate::{contents::Read, document::Wish, drawings::Order, link::Target};
+use crate::{contents::Read, document::Wish, drawings, gallery, link::Target};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -34,9 +34,12 @@ pub enum Want {
     },
     /// A large content, with AHP's `resourceRead`.
     Read(Read),
+    /// The content of an image, in the same way. The answer goes to
+    /// [`Transcript::image_loaded`](crate::view::Transcript::image_loaded).
+    Image(gallery::Order),
     /// An extension should draw a block of code, with `x-kedge/render`. Its answer goes to
     /// [`Transcript::drawn`](crate::view::Transcript::drawn).
-    Draw(Order),
+    Draw(drawings::Order),
     /// A link, or a file that the agent has named.
     Open(Target),
 }
@@ -73,6 +76,7 @@ impl Want {
             Self::SignIn
             | Self::LoadOlder { .. }
             | Self::Read(_)
+            | Self::Image(_)
             | Self::Draw(_)
             | Self::Open(_) => return None,
         })
@@ -88,6 +92,7 @@ impl Want {
             Self::SignIn
             | Self::LoadOlder { .. }
             | Self::Read(_)
+            | Self::Image(_)
             | Self::Draw(_)
             | Self::Open(_) => None,
         }

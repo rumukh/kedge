@@ -31,6 +31,7 @@ use crate::{
 
 mod anything;
 mod drawings;
+mod images;
 
 /// What an app has around the transcript.
 struct Frame {
@@ -106,8 +107,10 @@ impl<'a> User<'a> {
             let transcript = cx.new(|cx| Transcript::new(document, source, cx));
             cx.subscribe(&transcript, move |_, transcript, want: &Want, cx| {
                 // Whoever may only watch changes nothing, and lets no extension do something.
-                let is_reading =
-                    matches!(want, Want::Read(_) | Want::LoadOlder { .. } | Want::Open(_));
+                let is_reading = matches!(
+                    want,
+                    Want::Read(_) | Want::Image(_) | Want::LoadOlder { .. } | Want::Open(_)
+                );
                 let is_view_only = transcript.read(cx).document.is_view_only();
                 assert!(is_reading || !is_view_only, "{want:?}");
                 all.borrow_mut().push(want.clone());

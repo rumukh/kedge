@@ -627,7 +627,10 @@ impl Pane {
         if let Some(transcript) = &self.transcript {
             // It was there before. Taking a long one apart takes a while.
             cx.background_spawn(async move { drop(document) }).detach();
-            transcript.update(cx, |transcript, cx| transcript.changed(cx));
+            transcript.update(cx, |transcript, cx| {
+                transcript.changed(cx);
+                transcript.try_images_again(cx);
+            });
             return self.chat_changed(cx);
         }
         let Some(document) = document else { return };
@@ -788,6 +791,17 @@ impl Pane {
                     let content = content.await.map_err(|problem| problem.to_string());
                     let _ = transcript
                         .update(cx, |transcript, cx| transcript.loaded(&read, content, cx));
+                })
+                .detach();
+            }
+            Want::Image(order) => {
+                let params = order.params(chat);
+                let content = cx.background_spawn(async move { link.read(params).await });
+                cx.spawn(async move |_, cx| {
+                    let content = content.await.map_err(|problem| problem.to_string());
+                    let _ = transcript.update(cx, |transcript, cx| {
+                        transcript.image_loaded(&order, content, cx);
+                    });
                 })
                 .detach();
             }

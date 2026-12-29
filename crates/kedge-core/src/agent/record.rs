@@ -228,21 +228,33 @@ pub struct LeftOut {
 /// hundreds of calls stays small. It counts for the parts and the details separately, as JSON.
 pub const LARGEST_SHOWN: usize = 2_000;
 
+/// So many images of a call are shown with its turn. They're only references, and people want to see
+/// them without opening anything.
+const MOST_IMAGES_SHOWN: usize = 100;
+
 impl LeftOut {
-    /// Empties whatever is larger than [`LARGEST_SHOWN`].
+    /// Empties whatever is larger than [`LARGEST_SHOWN`]. Only images stay.
     pub fn from_large(parts: &mut Vec<Part>, details: &mut Value) -> Self {
-        fn large<T: Serialize + Default>(value: &mut T) -> u64 {
-            let size = serde_json::to_vec(value).map_or(0, |json| json.len());
-            if size <= LARGEST_SHOWN {
-                return 0;
-            }
-            *value = T::default();
-            size as u64
+        let large = |json: serde_json::Result<Vec<u8>>| {
+            let size = json.map_or(0, |json| json.len());
+            if size > LARGEST_SHOWN { size as u64 } else { 0 }
+        };
+        let images = parts
+            .iter()
+            .filter(|part| matches!(part, Part::Image { .. }));
+        let images: Vec<Part> = images.take(MOST_IMAGES_SHOWN).cloned().collect();
+        let mut left_out = Self::default();
+        if images.len() < parts.len() {
+            left_out.parts = large(serde_json::to_vec(parts));
         }
-        Self {
-            parts: large(parts),
-            details: large(details),
+        if left_out.parts > 0 {
+            *parts = images;
         }
+        left_out.details = large(serde_json::to_vec(details));
+        if left_out.details > 0 {
+            *details = Value::Null;
+        }
+        left_out
     }
 }
 

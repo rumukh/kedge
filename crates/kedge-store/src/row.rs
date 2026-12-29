@@ -270,6 +270,7 @@ fn variant(value: &Value) -> Option<String> {
 mod tests {
     use kedge_core::{
         agent::{CallEnded, Delivery, FailureKind, NoteReason},
+        blob::BlobId,
         id::ExecutionId,
     };
 
@@ -397,6 +398,45 @@ mod tests {
         );
         let full = from_row(&row.kind, &row.body, row.bulk.as_deref()).unwrap();
         assert!(matches!(full, Some(Record::CallEnded(full)) if full == ended));
+    }
+
+    /// Whoever looks at a turn sees its images. An older version ignores them there.
+    #[test]
+    fn images_stay_in_the_light_part() {
+        let image = |number: usize| Part::Image {
+            blob: BlobId(format!("{number:064}")),
+            media_type: "image/png".into(),
+        };
+        let mut ended = CallEnded {
+            call: ExecutionId::new(),
+            end: CallEnd::Finished,
+            is_error: false,
+            parts: vec![image(1), Part::Text("x".repeat(5_000)), image(2)],
+            details: Value::Null,
+            state: None,
+            by: None,
+            left_out: LeftOut::default(),
+        };
+        let row = to_row(&Record::CallEnded(ended.clone())).unwrap();
+        let Some(Record::CallEnded(light)) = from_row(&row.kind, &row.body, None).unwrap() else {
+            panic!();
+        };
+        assert_eq!(light.parts, [image(1), image(2)]);
+        assert!(light.left_out.parts > 5_000);
+        let full = from_row(&row.kind, &row.body, row.bulk.as_deref()).unwrap();
+        assert!(matches!(full, Some(Record::CallEnded(full)) if full == ended));
+
+        // Without any text, there's nothing else to load, unless there are very many.
+        ended.parts = (0..50).map(image).collect();
+        assert!(
+            to_row(&Record::CallEnded(ended.clone()))
+                .unwrap()
+                .bulk
+                .is_none()
+        );
+        ended.parts = (0..500).map(image).collect();
+        let row = to_row(&Record::CallEnded(ended)).unwrap();
+        assert!(row.bulk.is_some() && row.body.len() < 20_000);
     }
 
     #[test]

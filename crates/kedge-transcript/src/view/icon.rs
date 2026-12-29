@@ -29,6 +29,8 @@ pub enum Icon {
     Folder,
     Conversation,
     Extension,
+    /// The place for one that isn't there yet.
+    Image,
     /// The place for panels.
     Panels,
     More,
@@ -72,6 +74,10 @@ impl Icon {
             Self::Extension => {
                 "<path d='M6.3 4.4a1.7 1.7 0 1 1 3.4 0h2.8v2.9a1.7 1.7 0 1 1 0 3.4v2.8H3.5v-2.8a1.7 \
                  1.7 0 1 0 0-3.4V4.4z'/>"
+            }
+            Self::Image => {
+                "<rect x='2.2' y='3' width='11.6' height='10' rx='1.8'/><circle cx='5.8' cy='6.4' \
+                 r='1.1'/><path d='M3 12l3.6-3.2 2 1.7 2.4-2.6 2.6 2.7'/>"
             }
             Self::Panels => {
                 "<rect x='2.2' y='3' width='11.6' height='10' rx='1.8'/><path d='M9.7 3v10'/>"

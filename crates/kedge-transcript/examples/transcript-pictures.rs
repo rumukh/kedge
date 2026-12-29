@@ -38,6 +38,8 @@ mod look {
         time::Duration,
     };
 
+    use ahp_types::commands::{ContentEncoding, ResourceReadResult};
+    use base64::{Engine, prelude::BASE64_STANDARD};
     use gpui_kit::{
         component::{Root, Theme, ThemeMode},
         *,
@@ -50,7 +52,7 @@ mod look {
     };
     use serde_json::{Value, json};
 
-    use crate::sample::{Chat, next_question, question};
+    use crate::sample::{Chat, next_question, pictures, question};
 
     struct Scene {
         name: &'static str,
@@ -210,6 +212,21 @@ mod look {
             scale: 1.6,
             ..scene("prompt-160", prompt)
         },
+        scene("images", images),
+        Scene {
+            keys: "home",
+            ..scene("images-start", images)
+        },
+        Scene {
+            open: &["Read shots/4.png"],
+            ..scene("images-open", few_images)
+        },
+        Scene {
+            width: 420.0,
+            scale: 1.5,
+            ..scene("images-narrow", images)
+        },
+        scene("images-missing", missing_images),
     ];
 
     pub fn draw_all(
@@ -296,6 +313,10 @@ mod look {
                             let problem = "There's no connection to the host.".to_owned();
                             transcript.failed(want, problem, cx);
                         }
+                        Want::Image(order) => {
+                            let content = image(&order.read.uri);
+                            transcript.image_loaded(order, content, cx);
+                        }
                         Want::Draw(order) => {
                             let tree = order.code().map(|(_, code)| chart(code).to_string());
                             transcript.drawn(order, tree, cx);
@@ -338,6 +359,101 @@ mod look {
         }
         cx.capture_screenshot(window.into())?.save(file)?;
         Ok(())
+    }
+
+    /// Such as `x:/window/3/1600x900`. Everything else can't be loaded.
+    fn image(address: &str) -> Result<ResourceReadResult, String> {
+        let parts: Vec<&str> = address.split('/').skip(1).collect();
+        let number = |text: &str| text.parse().unwrap();
+        let size = |text: &str| {
+            let (width, height) = text.split_once('x').unwrap();
+            (width.parse().unwrap(), height.parse().unwrap())
+        };
+        let content = match parts[..] {
+            ["landscape", which, it] => pictures::landscape(number(which), size(it).0, size(it).1),
+            ["window", which, it] => pictures::window(number(which), size(it).0, size(it).1),
+            ["drawing", _, it] => pictures::drawing(size(it).0, size(it).1),
+            ["damaged", ..] => b"\x89PNG\r\n\x1a\n and nothing more".to_vec(),
+            _ => return Err("This content doesn't exist any more.".into()),
+        };
+        Ok(ResourceReadResult {
+            data: BASE64_STANDARD.encode(content),
+            encoding: ContentEncoding::Base64,
+            content_type: Some("image/png".into()),
+            size: None,
+        })
+    }
+
+    fn attached(name: &str, address: &str, size: Option<(u32, u32)>) -> Value {
+        let size = size.map(|(width, height)| json!({ "width": width, "height": height }));
+        json!({
+            "type": "resource",
+            "label": name,
+            "uri": address,
+            "contentType": "image/png",
+            "_meta": { "kedge": size },
+        })
+    }
+
+    fn images(chat: &mut Chat) {
+        chat.start(json!({
+            "text": "The sidebar looks wrong since the last update, see [Image 1: before.png] and \
+                     [Image 2: after.png].\n\nPlease look at **all** themes, and make a new picture \
+                     for the start page, like this:\n\n[Image 3]",
+            "origin": { "kind": "user" },
+            "attachments": [
+                attached("Image 1: before.png", "x:/window/2/1600x900", Some((1_600, 900))),
+                attached("Image 2: after.png", "x:/window/7/1600x900", Some((1_600, 900))),
+                attached("Image 3", "x:/landscape/1/900x600", Some((900, 600))),
+            ],
+        }));
+        chat.say("I'll start with the themes.");
+        for number in 1..=24 {
+            let kind = if number % 4 == 0 {
+                "landscape"
+            } else {
+                "window"
+            };
+            let address = format!("x:/{kind}/{number}/1600x{}", 900 + number % 3 * 300);
+            chat.look_at(&format!("shots/{number}.png"), &address);
+        }
+        chat.edit("src/sidebar.css", DIFF);
+        chat.say("The sidebar had lost its width. Here's the new picture for the start page:");
+        let title = "Generate an image: a quiet landscape in the evening";
+        chat.make_images("image_generation", title, &["x:/landscape/0/1536x1024"]);
+        chat.say("I've kept the colours of yours. Shall I put it into the app?");
+        chat.usage(230_000_000);
+        chat.end(74_000);
+    }
+
+    fn few_images(chat: &mut Chat) {
+        chat.start(json!({
+            "text": "",
+            "origin": { "kind": "user" },
+            "attachments": [attached("logo.png", "x:/drawing/0/600x300", Some((600, 300)))],
+        }));
+        chat.say("I'll compare that with the app.");
+        chat.look_at("shots/4.png", "x:/window/4/1600x1000");
+        chat.look_at("shots/5.png", "x:/window/5/900x1600");
+        chat.say("The app still has the old one.");
+        chat.end(9_000);
+    }
+
+    fn missing_images(chat: &mut Chat) {
+        chat.start(json!({
+            "text": "What's on these?",
+            "origin": { "kind": "user" },
+            "attachments": [
+                attached("holiday.png", "x:/gone", None),
+                attached("A long name of a file, as phones like to make them, 2026-12-28.png",
+                         "x:/damaged", Some((1_200, 900))),
+                attached("tiny.png", "x:/gone", Some((24, 24))),
+            ],
+        }));
+        chat.look_at("one.png", "x:/gone");
+        chat.look_at("two.png", "x:/landscape/3/400x900");
+        chat.look_at("three.png", "x:/damaged");
+        chat.end(9_000);
     }
 
     fn find(document: &Document, name: &str) -> Option<Key> {

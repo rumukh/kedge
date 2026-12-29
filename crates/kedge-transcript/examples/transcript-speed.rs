@@ -3,7 +3,7 @@
 //! top of that.
 //!
 //! ```sh
-//! cargo run --release -p kedge-transcript --example transcript-speed
+//! cargo run --release -p kedge-transcript --example transcript-speed -- [part of a title]
 //! ```
 
 mod sample;
@@ -20,19 +20,29 @@ mod speed {
         time::{Duration, Instant},
     };
 
+    use ahp_types::commands::{ContentEncoding, ResourceReadResult};
+    use base64::{Engine, prelude::BASE64_STANDARD};
     use gpui_kit::{component, prelude::*, *};
     use kedge_transcript::{
         call::Detail,
         document::{Content, Document, Key, What},
         view::{self, Transcript},
+        want::Want,
     };
+    use serde_json::json;
 
-    use crate::sample::Chat;
+    use crate::sample::{Chat, pictures};
 
     /// How often everything is done.
     const RUNS: usize = 5;
 
     pub fn run() {
+        let wanted = std::env::args().nth(1).unwrap_or_default();
+        let repeat = |stage: &mut Stage, title: &str, scenario: fn(&mut Stage) -> Times| {
+            if title.contains(&wanted) {
+                repeat(stage, title, scenario);
+            }
+        };
         let mut stage = Stage::new();
         let first = stage.open(chat(20, 10));
         let fonts = time(|| stage.show(&first));
@@ -56,6 +66,7 @@ mod speed {
         repeat(&mut stage, "A turn with 600 calls", many_calls);
         repeat(&mut stage, "An output with 6,000 lines", long_output);
         repeat(&mut stage, "Moving in 3,000 turns", moving);
+        repeat(&mut stage, "3,000 turns with 21,000 images", images);
     }
 
     /// The time of each step, in milliseconds.
@@ -183,6 +194,25 @@ mod speed {
                 let row = rows.iter().rev().find(|row| is_it(&row.content));
                 row.expect("a row").key
             })
+        }
+
+        /// Whenever the transcript needs an image, it gets this one.
+        fn send_images(&mut self, open: &Open, content: &[u8]) {
+            let result = ResourceReadResult {
+                data: BASE64_STANDARD.encode(content),
+                encoding: ContentEncoding::Base64,
+                content_type: Some("image/png".into()),
+                size: None,
+            };
+            let answer = move |transcript: Entity<Transcript>, want: &Want, cx: &mut App| {
+                if let Want::Image(order) = want {
+                    let result = Ok(result.clone());
+                    transcript.update(cx, |it, cx| it.image_loaded(order, result, cx));
+                }
+            };
+            let transcript = open.transcript.clone();
+            self.cx
+                .update(|cx| cx.subscribe(&transcript, answer).detach());
         }
 
         fn wait(&mut self, milliseconds: u64) {
@@ -444,6 +474,99 @@ mod speed {
             let width = if at % 2 == 0 { 800.0 } else { 1200.0 };
             time(|| stage.change(|shown| shown.width = px(width)))
         });
+        times
+    }
+
+    /// The user sends an image with each prompt, and the agent looks at six others.
+    fn chat_with_images(turns: usize) -> Chat {
+        let mut chat = Chat::default();
+        for turn in 0..turns {
+            chat.start(json!({
+                "text": "What's wrong here?",
+                "origin": { "kind": "user" },
+                "attachments": [{
+                    "type": "resource",
+                    "label": "a.png",
+                    "uri": format!("x:/{turn}"),
+                    "contentType": "image/png",
+                    "_meta": { "kedge": { "width": 1_600, "height": 900 } },
+                }],
+            }));
+            for number in 0..6 {
+                chat.look_at("shots/1.png", &format!("x:/{turn}/{number}"));
+            }
+            chat.say(REPLY);
+            chat.end(133_000);
+        }
+        chat
+    }
+
+    fn images(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
+        let small = pictures::window(3, 400, 225);
+        let mut opened = Vec::new();
+        measure(&mut times, "Open them, prepared", 2, |at| {
+            let chat = chat_with_images(3_000);
+            let document = Document::new(&chat.state);
+            time(|| {
+                opened.push(stage.open_prepared(chat, document));
+                stage.show(&opened[at]);
+            })
+        });
+        let open = opened.pop().unwrap();
+        stage.send_images(&open, &small);
+        stage.wait(16);
+        // The others have to stop for that, but not the thread of the window.
+        measure(&mut times, "The wheel, while images come in", 1_000, |_| {
+            stage.wait(16);
+            time(|| stage.update(&open, |transcript, cx| transcript.scroll_by(px(-78.0), cx)))
+        });
+        measure(&mut times, "One page, while images come in", 200, |_| {
+            stage.wait(16);
+            time(|| {
+                stage.update(&open, |transcript, cx| {
+                    transcript.scroll_by(px(-1_100.0), cx)
+                })
+            })
+        });
+
+        let mut chat = chat_with_images(20);
+        chat.prompt("Look at everything.");
+        for number in 0..2_000 {
+            chat.look_at("shots/2.png", &format!("x:/more/{number}"));
+        }
+        let open = stage.open(chat);
+        stage.send_images(&open, &small);
+        stage.show(&open);
+        stage.wait(16);
+        measure(
+            &mut times,
+            "One more in a group of 2,000 images",
+            100,
+            |at| {
+                let mut chat = open.chat.borrow_mut();
+                chat.look_at("shots/3.png", &format!("x:/last/{at}"));
+                drop(chat);
+                stage.wait(16);
+                time(|| stage.update(&open, |transcript, cx| transcript.changed(cx)))
+            },
+        );
+
+        let large = pictures::window(3, 3_840, 2_160);
+        for (name, large) in [
+            ("Decode a screen of 3840 x 2160 (any thread)", &large),
+            ("Decode one of 400 x 225 (any thread)", &small),
+        ] {
+            measure(&mut times, name, 5, |_| {
+                let mut chat = Chat::default();
+                chat.prompt("Look");
+                chat.look_at("a.png", "x:/1");
+                let open = stage.open(chat);
+                stage.send_images(&open, large);
+                stage.show(&open);
+                time(|| stage.wait(16))
+            });
+        }
         times
     }
 }

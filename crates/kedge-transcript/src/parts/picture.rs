@@ -3,20 +3,13 @@
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
-    io::Cursor,
     sync::Arc,
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use gpui_kit::RenderImage;
-use image::{
-    DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType,
-    metadata::Orientation,
-};
 
-/// A small file can claim to be a huge picture, and that mustn't take all of the memory. This is
-/// enough for a photo with 50 million pixels.
-const MOST_MEMORY: u64 = 200 * 1024 * 1024;
+use crate::pixels;
 
 /// No picture is shown larger than this, in pixels.
 const LARGEST: f32 = 2_000.0;
@@ -86,24 +79,10 @@ impl Pictures {
 
 impl Picture {
     fn new(data: &str, width: Option<f64>, source: u64) -> Result<Self, &'static str> {
-        const DAMAGED: &str = "This picture is damaged.";
-        let content = BASE64_STANDARD.decode(data.trim()).map_err(|_| DAMAGED)?;
-        let format = image::guess_format(&content).map_err(|_| DAMAGED)?;
-        let is_known = matches!(
-            format,
-            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
-        );
-        if !is_known {
-            return Err("Kedge can't show this kind of picture.");
-        }
-        let reader = ImageReader::with_format(Cursor::new(&content), format);
-        let mut decoder = reader.into_decoder().map_err(|_| DAMAGED)?;
-        if decoder.total_bytes() > MOST_MEMORY {
-            return Err("This picture is too large.");
-        }
-        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-        let mut decoded = DynamicImage::from_decoder(decoder).map_err(|_| DAMAGED)?;
-        decoded.apply_orientation(orientation);
+        let content = BASE64_STANDARD
+            .decode(data.trim())
+            .map_err(|_| "This picture is damaged.")?;
+        let mut decoded = pixels::decode(&content)?;
 
         let real = (decoded.width() as f32, decoded.height() as f32);
         let wanted = width.map_or(real.0, |width| width as f32);
@@ -112,18 +91,12 @@ impl Picture {
         // The graphics card shouldn't get more than anybody can see.
         let dense = (width * DENSITY, height * DENSITY);
         if dense.0 < real.0 {
-            let (width, height) = (dense.0.ceil() as u32, dense.1.ceil() as u32);
-            decoded = decoded.resize_exact(width, height, FilterType::Triangle);
-        }
-        let mut pixels = decoded.into_rgba8();
-        // GPUI wants blue first.
-        for pixel in pixels.pixels_mut() {
-            pixel.0.swap(0, 2);
+            decoded = pixels::shrink(decoded, dense.0.ceil() as u32, dense.1.ceil() as u32);
         }
         Ok(Self {
             width,
             height,
-            image: Arc::new(RenderImage::new(vec![Frame::new(pixels)])),
+            image: pixels::for_screen(decoded.into_rgba8()),
             source,
         })
     }
@@ -131,16 +104,10 @@ impl Picture {
 
 #[cfg(test)]
 mod tests {
-    use image::RgbImage;
+    use image::ImageFormat;
 
     use super::*;
-
-    fn encoded(width: u32, height: u32, format: ImageFormat) -> String {
-        let pixels = RgbImage::from_fn(width, height, |x, _| image::Rgb([x as u8, 0, 200]));
-        let mut content = Cursor::new(Vec::new());
-        pixels.write_to(&mut content, format).unwrap();
-        BASE64_STANDARD.encode(content.into_inner())
-    }
+    use crate::pixels::samples::{claims_to_be_huge, encoded};
 
     fn size(picture: &Picture) -> (f32, f32, i32) {
         let pixels = picture.image.size(0);
@@ -169,29 +136,9 @@ mod tests {
         for data in ["", "no Base64!", "aGVsbG8="] {
             assert!(pictures.get(data, None, None).is_err(), "{data}");
         }
-        // The head of a PNG that claims to have 100,000 x 100,000 pixels.
-        let mut content = BASE64_STANDARD
-            .decode(encoded(2, 2, ImageFormat::Png))
-            .unwrap();
-        let side = 100_000_u32.to_be_bytes();
-        content[16..20].copy_from_slice(&side);
-        content[20..24].copy_from_slice(&side);
-        let sum = checksum(&content[12..29]);
-        content[29..33].copy_from_slice(&sum.to_be_bytes());
-        let huge = BASE64_STANDARD.encode(content);
+        let huge = claims_to_be_huge(100_000);
         let problem = pictures.get(&huge, None, None).unwrap_err();
         assert_eq!(problem, "This picture is too large.");
-    }
-
-    /// The one that PNG has for each of its parts.
-    fn checksum(bytes: &[u8]) -> u32 {
-        let step = |sum: u32, byte: &u8| {
-            (0..8).fold(sum ^ u32::from(*byte), |sum, _| {
-                let is_odd = sum & 1 == 1;
-                (sum >> 1) ^ if is_odd { 0xEDB8_8320 } else { 0 }
-            })
-        };
-        !bytes.iter().fold(!0, step)
     }
 
     #[test]

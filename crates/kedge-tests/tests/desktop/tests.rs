@@ -32,7 +32,7 @@ use crate::{
     boards,
     copilot::Copilot,
     driver::{Driver, Part as Process, Test, play as play_with},
-    extensions,
+    extensions, pictures,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
@@ -1081,6 +1081,8 @@ async fn drops(app: &mut Driver) {
     })
     .await;
     assert!(!is_busy(app));
+    app.until_images(1).await;
+    app.picture("image");
 }
 
 async fn trust(app: &mut Driver) {
@@ -1522,7 +1524,14 @@ fn write_session(copilot: &Copilot, rig: &Rig) {
         folder.display()
     );
     std::fs::write(log.folder.join("workspace.yaml"), about).unwrap();
-    log.prompt("Ask somebody");
+    let image = log.image(&pictures::landscape(1, 900, 600));
+    let ask = json!({ "content": "Ask somebody", "attachments": [image] });
+    log.add("user.message", ask);
+    log.call("0", "view", json!({ "path": "shot.png" }));
+    let image = log.image(&pictures::window(1, 1_200, 800));
+    let seen = json!({ "content": "It's an image.", "binaryResultsForLlm": [image] });
+    let done = json!({ "toolCallId": "0", "success": true, "result": seen });
+    log.add("tool.execution_complete", done);
     log.call("1", "task", json!({ "prompt": "Look." }));
     let started = json!({ "toolCallId": "1", "agentDescription": "The one who looks" });
     log.add_for("a", "subagent.started", started);
@@ -1548,6 +1557,7 @@ async fn imported(app: &mut Driver) {
     })
     .await;
     app.until_turns(1).await;
+    app.until_images(2).await;
     app.picture("notes");
 
     // What a sub-agent did can be read, and that's all.

@@ -1,6 +1,6 @@
 //! What a tool call is about: one line when it's closed, and everything when it's open.
 
-use std::{ops::Range, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 use ahp_types::state::{
     ContentRef, ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent,
@@ -19,6 +19,7 @@ use crate::{
     contents::{Content, Contents, Read},
     diff::{self, Maker},
     drawings::Subject,
+    gallery::{self, Gallery, Image, Source},
     link::Target,
     rich::Rich,
     safe, sentence, words,
@@ -106,6 +107,8 @@ pub struct Call {
     privileges: Option<Privileges>,
     /// What the user should see of it.
     pub view: Option<ToolView>,
+    /// The images in what it has returned.
+    pub images: Option<Gallery>,
 }
 
 /// What a tool of an extension has for the user.
@@ -209,6 +212,7 @@ impl Call {
             note: String::new(),
             took: extra.duration,
             view: None,
+            images: None,
             privileges: extra.question.and_then(Privileges::new),
             state: state.clone(),
         };
@@ -218,6 +222,7 @@ impl Call {
             call.code = Some("Run ".len());
         }
         call.note = call.find_note();
+        call.images = call.find_images();
         call
     }
 
@@ -360,14 +365,68 @@ impl Call {
             }
             (None, None) => return None,
         };
-        // The host says `Use todo.add {"text": "Milk"}`.
-        let tool = self.title.split_whitespace().nth(1).unwrap_or_default();
+        let tool = name_of_extension_tool(&self.title).unwrap_or_default();
         let extension = tool.split('.').next().unwrap_or_default();
         Some(ToolView {
             extension: extension.to_owned(),
             tool: tool.to_owned(),
             subject: Arc::new(subject),
         })
+    }
+
+    fn find_images(&self) -> Option<Gallery> {
+        let count = self.output().iter().filter(|part| is_image(part)).count();
+        if count == 0 {
+            return None;
+        }
+        let title = self.file_name().unwrap_or_else(|| self.title.clone());
+        let parts = self.output().iter().filter(|part| is_image(part));
+        let images = parts.enumerate().filter_map(|(index, part)| match count {
+            1 => Image::returned(part, &title),
+            _ => Image::returned(part, &format!("{title} ({} of {count})", index + 1)),
+        });
+        // The host says `Use images.generate {"text": "A cat"}`.
+        let tool = match name_of_extension_tool(&self.title) {
+            Some(tool) if name(&self.state) == input::EXTENSION => tool,
+            _ => name(&self.state),
+        };
+        Some(Gallery {
+            kind: gallery::Kind::of_tool(tool),
+            images: images.collect(),
+        })
+    }
+
+    /// The name of the file that it has looked at, if it's about one.
+    fn file_name(&self) -> Option<String> {
+        let Some(ToolInput::Inline(json)) = self.input() else {
+            return None;
+        };
+        let arguments: Value = serde_json::from_str(json).ok()?;
+        let name = arguments
+            .get("path")?
+            .as_str()?
+            .rsplit(['/', '\\'])
+            .next()?;
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
+    /// Where a long output had an image, the host has written its address. The images come below
+    /// that, so nobody needs to see it.
+    fn without_addresses<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let Some(gallery) = &self.images else {
+            return Cow::Borrowed(text);
+        };
+        let is_address = |line: &str| {
+            let address = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'));
+            address.is_some_and(|address| {
+                let mut images = gallery.images.iter();
+                images.any(|it| matches!(&it.source, Source::Far(read) if read.uri == address))
+            })
+        };
+        let lines = text.split_inclusive('\n');
+        lines.filter(|line| !is_address(line.trim_end())).collect()
     }
 
     /// What Kedge's tools say about what they did.
@@ -596,7 +655,8 @@ impl Call {
                 false => safe::text(part),
             });
         };
-        for part in self.output() {
+        // The images have a row of their own.
+        for part in self.output().iter().filter(|part| !is_image(part)) {
             match part {
                 ToolResultContent::Text(part) => add(&part.text),
                 ToolResultContent::Resource(part) => {
@@ -608,8 +668,10 @@ impl Call {
                     }
                     match contents.get(&part.uri, part.nonce.as_deref(), part.size_hint) {
                         Content::Coming => others.push(note("Loading…")),
-                        Content::Text(start, None) => add(start),
+                        Content::Text(start, None) => add(&self.without_addresses(start)),
                         Content::Text(start, Some((missing, end))) => {
+                            let (start, end) =
+                                (self.without_addresses(start), self.without_addresses(end));
                             let size = words::size(*missing);
                             add(&format!("{start}\n[{size} aren't shown here]\n{end}"));
                         }
@@ -825,6 +887,23 @@ pub(crate) fn open_file(path: &str, line: Option<u32>) -> Rich {
     match Target::file(path, line) {
         Some(target) => Rich::linked(&target.describe(), target),
         None => Rich::title(&safe::code_line(path)),
+    }
+}
+
+/// The tool of an extension that a call uses. The host says `Use todo.add {"text": "Milk"}`.
+fn name_of_extension_tool(title: &str) -> Option<&str> {
+    title.split_whitespace().nth(1)
+}
+
+/// Whether it's an image that can be shown.
+fn is_image(part: &ToolResultContent) -> bool {
+    match part {
+        ToolResultContent::Resource(part) => {
+            let kind = part.content_type.as_deref();
+            kind.is_some_and(gallery::is_image) && Source::new(&part.uri, None).is_some()
+        }
+        ToolResultContent::EmbeddedResource(part) => gallery::is_image(&part.content_type),
+        _ => false,
     }
 }
 

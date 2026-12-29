@@ -4532,6 +4532,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "gpui-kit",
+ "image",
  "kedge-cli",
  "kedge-core",
  "kedge-desktop",

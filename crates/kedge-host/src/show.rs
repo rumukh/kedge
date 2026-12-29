@@ -478,37 +478,31 @@ impl ShowCall<'_> {
                 text: text.to_owned(),
             })
         };
-        let content = match result.left_out.parts {
-            0 => result.parts.iter().map(|part| match part {
-                Part::Text(part) => text(part),
-                Part::Image { blob, media_type } => {
-                    ToolResultContent::Resource(ToolResultResourceContent {
-                        uri: Content::Blob(blob.clone()).uri(),
-                        size_hint: None,
-                        content_type: Some(media_type.clone()),
-                        nonce: None,
-                    })
-                }
-            }),
-            size => {
-                let content = Content::Output {
-                    talk: self.talk,
-                    call: self.call.id,
-                };
-                let output = ToolResultContent::Resource(ToolResultResourceContent {
-                    uri: content.uri(),
-                    size_hint: i64::try_from(size).ok(),
-                    content_type: Some("text/plain".into()),
-                    nonce: None,
-                });
-                return ToolCallResult {
-                    content: Some(vec![output]),
-                    ..self.bare_result(result)
-                };
-            }
+        let resource = |content: &Content, size: Option<u64>, content_type: &str| {
+            ToolResultContent::Resource(ToolResultResourceContent {
+                uri: content.uri(),
+                size_hint: size.and_then(|size| i64::try_from(size).ok()),
+                content_type: Some(content_type.to_owned()),
+                nonce: None,
+            })
         };
+        let mut content = Vec::with_capacity(result.parts.len());
+        if result.left_out.parts > 0 {
+            let output = Content::Output {
+                talk: self.talk,
+                call: self.call.id,
+            };
+            content.push(resource(&output, Some(result.left_out.parts), "text/plain"));
+        }
+        // If the rest is left out, the images are still there.
+        content.extend(result.parts.iter().map(|part| match part {
+            Part::Text(part) => text(part),
+            Part::Image { blob, media_type } => {
+                resource(&Content::Blob(blob.clone()), None, media_type)
+            }
+        }));
         ToolCallResult {
-            content: Some(content.collect()),
+            content: Some(content),
             ..self.bare_result(result)
         }
     }

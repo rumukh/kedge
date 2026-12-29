@@ -14,6 +14,8 @@ use jiff::Timestamp;
 use kedge_link::extensions::{Manifest, Question};
 use serde_json::{Value, json};
 
+pub mod pictures;
+
 pub struct Chat {
     pub state: ChatState,
     /// How many names were given.
@@ -343,6 +345,41 @@ impl Chat {
             12,
         );
         id
+    }
+
+    /// The agent looks at a file that's an image. Its content is at this address.
+    pub fn look_at(&mut self, path: &str, uri: &str) -> String {
+        let id = self.plan("read");
+        self.run(&id, &format!("Read {path}"), json!({ "path": path }));
+        self.finish_with_images(&id, "It's a picture.", &[uri]);
+        id
+    }
+
+    /// The agent makes images, or takes them, with another tool than Kedge's.
+    pub fn make_images(&mut self, tool: &str, title: &str, uris: &[&str]) -> String {
+        let id = self.plan(tool);
+        self.run(&id, title, json!({ "prompt": "something" }));
+        self.finish_with_images(&id, "Done.", uris);
+        id
+    }
+
+    pub fn finish_with_images(&mut self, id: &str, output: &str, uris: &[&str]) {
+        let mut content = vec![json!({ "type": "text", "text": output })];
+        content.extend(
+            uris.iter()
+                .map(|uri| json!({ "type": "resource", "uri": uri, "contentType": "image/png" })),
+        );
+        self.act(json!({
+            "type": "chat/toolCallComplete",
+            "turnId": self.turn,
+            "toolCallId": id,
+            "result": {
+                "success": true,
+                "pastTenseMessage": self.title(id),
+                "content": content,
+            },
+            "_meta": self.meta(id, json!({ "duration": 100 })),
+        }));
     }
 
     pub fn edit(&mut self, path: &str, diff: &str) -> String {
