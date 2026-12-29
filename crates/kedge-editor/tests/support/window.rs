@@ -30,7 +30,7 @@ thread_local! {
 }
 
 pub struct Subject {
-    window: AnyWindowHandle,
+    pub window: AnyWindowHandle,
     pub handle: HWND,
     pub editor: Entity<Editor>,
     checks: usize,

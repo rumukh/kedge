@@ -3,11 +3,13 @@
 use std::{
     fmt::Write as _,
     fs::{self, File, OpenOptions},
-    io::Write as _,
+    io::{Cursor, Write as _},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use image::{ImageFormat, RgbImage};
 use kedge_core::{blob::BlobId, id::SessionId};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -49,6 +51,20 @@ impl Copilot {
             json!({ "selectedModel": "m-1", "reasoningEffort": "high" }),
         );
         log
+    }
+
+    /// Writes a file that Copilot can name in a log. It's older than all of those.
+    pub fn file(&self, name: &str, content: &[u8]) -> String {
+        let path = self.path(name);
+        fs::write(&path, content).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        file.set_modified(time).unwrap();
+        path
+    }
+
+    pub fn path(&self, name: &str) -> String {
+        self.home().join(name).to_str().unwrap().to_owned()
     }
 
     /// The database of the desktop app.
@@ -179,6 +195,24 @@ impl Log {
     }
 }
 
+/// An image with this size.
+pub fn drawn(width: u32, height: u32) -> Vec<u8> {
+    let mut content = Cursor::new(Vec::new());
+    let image = RgbImage::new(width, height);
+    image.write_to(&mut content, ImageFormat::Png).unwrap();
+    content.into_inner()
+}
+
+/// What a result says about something that was published. The file is as it was, unless `content`
+/// says something else.
+pub fn published(kind: &str, title: &str, path: &str, content: Option<&[u8]>) -> Value {
+    let content = content.map_or_else(|| fs::read(path).unwrap_or_default(), <[u8]>::to_vec);
+    json!({ "kind": kind, "title": title, "file": {
+        "absolutePath": path, "contentHash": format!("sha256:{}", blob(&content).0),
+        "size": content.len(),
+    } })
+}
+
 pub fn blob(content: &[u8]) -> BlobId {
     let mut hash = String::new();
     for byte in Sha256::digest(content) {
@@ -200,7 +234,7 @@ pub fn write_everything(log: &mut Log) {
         "user.message",
         json!({ "content": "Look at this.\nPlease.", "transformedContent": "<now/>Look at this.",
             "attachments": [{ "type": "file", "path": "C:\\work\\a.txt", "displayName": "a.txt" },
-                image] }),
+                image, { "type": "file", "path": "C:\\work\\gone.png" }] }),
     );
     log.add("session.usage_record", json!({ "usage": usage }));
     let request = |id: &str, tool: &str, arguments: Value| json!({ "toolCallId": id, "name": tool, "arguments": arguments });

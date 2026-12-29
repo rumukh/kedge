@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use futures_channel::oneshot;
 use gpui_kit::{App, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -40,7 +41,10 @@ use windows_sys::Win32::{
 };
 
 use super::clipboard::{Content, System, Text};
-use crate::{html, images::Source};
+use crate::{
+    html,
+    images::{self, Source},
+};
 
 /// The clipboard that all programs share.
 pub struct Shared;
@@ -83,6 +87,11 @@ impl System for Shared {
     ) -> oneshot::Receiver<bool> {
         let window = Handle::of(window);
         Self::run(move || write_clipboard(&text, &ticket, window))
+    }
+
+    fn write_image(&self, content: Bytes, window: &Window, _: &App) -> oneshot::Receiver<bool> {
+        let window = Handle::of(window);
+        Self::run(move || write_image(content, window))
     }
 
     /// Leaves a thread alone that some other program doesn't let go on.
@@ -302,6 +311,20 @@ fn write_clipboard(text: &str, ticket: &str, window: Handle) -> bool {
     // Without the ticket, it's still a text.
     clipboard.write(ticket_format(), ticket.as_bytes());
     is_written
+}
+
+/// The same for an image. It's there in two ways: some programs only understand one of them.
+fn write_image(content: Bytes, window: Handle) -> bool {
+    let Some(image) = images::for_others(content) else {
+        return false;
+    };
+    let Some(clipboard) = Clipboard::open(window) else {
+        return false;
+    };
+    unsafe { EmptyClipboard() };
+    let has_png = clipboard.write(format("PNG"), &image.png);
+    // Windows makes other kinds of bitmaps from this one.
+    clipboard.write(CF_DIB.into(), &image.bitmap) || has_png
 }
 
 /// Tells the input method that its preview is history.

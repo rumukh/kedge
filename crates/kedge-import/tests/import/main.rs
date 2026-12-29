@@ -1,6 +1,7 @@
 //! What the importer makes of a made-up Copilot folder.
 
 mod copilot;
+mod images;
 mod kill;
 
 use std::{
@@ -178,7 +179,8 @@ fn everything_that_can_be_shown() {
     let unknown = "Outcome unknown: Copilot has no result for this. It may have";
     let expected = [
         format!(
-            "Look at this./Please. Attached: C:\\work\\a.txt <{}> [m-1 high]",
+            "Look at this./Please./Attached: C:\\work\\a.txt <{}> Attached: C:\\work\\gone.png \
+             [An image was here, but Copilot hasn't kept it.] [m-1 high]",
             &screenshot.0[..4]
         ),
         "  thinks: Hm.".into(),
@@ -278,7 +280,7 @@ fn everything_that_can_be_shown() {
     assert_eq!(totals, imported.totals);
     assert_eq!(
         totals.missing().unwrap(),
-        "Missing: an image that Copilot hasn't kept."
+        "Missing: 2 images that Copilot hasn't kept."
     );
     assert_eq!(Totals::default().missing(), None);
     let left_out = totals
@@ -303,7 +305,7 @@ fn everything_that_can_be_shown() {
         agents: 3,
         empty_replies: 2,
         calls_without_result: 2,
-        images_missing: 1,
+        images_missing: 2,
         left_out: totals.left_out.clone(),
         ..Totals::default()
     };
@@ -402,9 +404,13 @@ fn assert_same_rows(found: &[String], expected: &[String], when: &str) {
 /// At any moment, someone could import a session that Copilot is still writing.
 #[test]
 fn two_imports_are_as_good_as_one() {
+    import_twice(|_, log| write_everything(log));
+}
+
+fn import_twice(write: impl Fn(&Copilot, &mut Log)) {
     let copilot = Copilot::new();
     let mut log = copilot.session(1);
-    write_everything(&mut log);
+    write(&copilot, &mut log);
     let text = log.text();
     let at_once = Kedge::new(&copilot);
     at_once.import(log.id).unwrap();
@@ -666,7 +672,7 @@ fn sessions_from_earlier_versions_get_their_context() {
                     WHERE kind = 'stretch_started'",
                 "UPDATE info SET value = json_remove(value, '$.state.main.long_context')
                     WHERE key = 'import'",
-                "UPDATE info SET value = json_replace(value, '$.version', 2)
+                "UPDATE info SET value = json_replace(value, '$.version', 3)
                     WHERE key = 'extra:import'",
             ] {
                 assert!(db.execute(sql, []).unwrap() > 0, "{sql}");
@@ -684,12 +690,38 @@ fn sessions_from_earlier_versions_get_their_context() {
 
     let kedge = as_before();
     kedge.prompt(id, "In Kedge");
-    assert_eq!(state(&kedge), FoundState::Imported);
+    for _ in 0..2 {
+        let imported = kedge.import(id).unwrap();
+        assert_eq!((imported.session, imported.what), (id, What::Unchanged));
+        assert_eq!(state(&kedge), FoundState::Imported);
+        // It's new, but nobody sees it.
+        log.add("session.shutdown", json!({}));
+        assert_eq!(state(&kedge), FoundState::Outdated);
+    }
+    assert_eq!(kedge.store.list().unwrap().len(), 1);
+}
+
+/// A newer Kedge would import everything once more. That's no reason to have a session twice.
+#[test]
+fn an_update_of_kedge_makes_no_copies() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    let id = log.id;
+    log.prompt("One");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(id).unwrap();
+    kedge.prompt(id, "In Kedge");
+    let kedge = kedge.restart(&copilot, |folder| {
+        let db = Connection::open(folder.join(format!("sessions/{id}.db"))).unwrap();
+        let sql = "UPDATE info SET value = json_replace(value, '$.version', 2)
+            WHERE key IN ('import', 'extra:import')";
+        assert_eq!(db.execute(sql, []).unwrap(), 2);
+    });
     log.add("session.shutdown", json!({}));
-    assert_eq!(state(&kedge), FoundState::Outdated);
     let imported = kedge.import(id).unwrap();
     assert_eq!((imported.session, imported.what), (id, What::Unchanged));
-    assert_eq!(kedge.store.list().unwrap().len(), 1);
+    log.prompt("Two");
+    assert_eq!(kedge.import(id).unwrap().what, What::Copied);
 }
 
 #[test]
@@ -868,7 +900,8 @@ fn the_model_knows_what_has_happened() {
     });
     let history: Vec<String> = history.collect();
     let expected = [
-        "Look at this./Please. Attached: C:\\work\\a.txt [An image was here. It was cleared to save space.]",
+        "Look at this./Please./Attached: C:\\work\\a.txt [An image was here. It was cleared to save \
+         space.] Attached: C:\\work\\gone.png [An image was here, but Copilot hasn't kept it.]",
         "Now the other one.",
         "Faster!",
         "Ask the others.",
@@ -1190,13 +1223,7 @@ fn a_crash_after_going_back_loses_nothing() {
         new.import(id).unwrap();
         // What was left says which version has imported it.
         let found = dump(new.folder.path()).into_iter();
-        let found = found.map(|line| {
-            let version = match line.starts_with("info extra:") {
-                true => "\"version\":3",
-                false => "\"version\":2",
-            };
-            line.replace("\"version\":0", version)
-        });
+        let found = found.map(|line| line.replace("\"version\":0", "\"version\":4"));
         assert_same_rows(&found.collect::<Vec<_>>(), &expected, "");
     };
 

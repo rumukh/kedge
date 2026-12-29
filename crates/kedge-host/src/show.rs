@@ -32,12 +32,14 @@ use kedge_core::{
         ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
     },
     id::{ExecutionId, PromptId},
-    message::{Cost, CostUnit, Part, Usage, UserMessage},
+    message::{Cost, CostUnit, Part, Picture, Usage, UserMessage},
     time::Timestamp,
 };
 use kedge_extensions::plain_title;
 use kedge_link::{
-    extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra, select_model},
+    extension::{
+        self, CallEnding, CallExtra, ImageExtra, NoteExtra, ShownPicture, UsageExtra, select_model,
+    },
     extensions::Question,
 };
 use serde::Deserialize;
@@ -559,8 +561,20 @@ impl ShowCall<'_> {
                 CallEnd::Denied | CallEnd::Skipped | CallEnd::Finished => None,
             },
             details: (size > 0).then(|| reference(&details, size, "application/json")),
+            pictures: result.pictures.iter().map(picture).collect(),
             ..CallExtra::default()
         })
+    }
+}
+
+fn picture(picture: &Picture) -> ShownPicture {
+    let content = picture.blob.clone().map_or(Content::Missing, Content::Blob);
+    ShownPicture {
+        uri: content.uri(),
+        name: picture.name.clone(),
+        size: picture
+            .size
+            .map(|(width, height)| ImageExtra { width, height }),
     }
 }
 

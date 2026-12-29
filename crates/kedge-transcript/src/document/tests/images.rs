@@ -56,17 +56,18 @@ fn an_image_is_where_the_user_has_put_it() {
         json!({ "type": "simple", "label": "notes" }),
         attached("Image 3", "cc"),
     ];
-    let chips = [
+    let mut chips = [
         json!({ "start": 0, "end": 3, "pasted": null }),
         chip(text, "[Image 1: a.png]", "aa"),
         chip(text, "[Image 2]", "bb"),
         chip(text, "[Image 3]", "cc"),
     ];
+    chips[1]["image"]["name"] = "a.png".into();
     let first = "=> [U+202E]Look at [Image 1: a.png] and [Image 2],";
     check(
         &prompt(text, &images, &chips),
         &[
-            &format!("{first} <Image 1: a.png 400x300> <Image 2 400x300>"),
+            &format!("{first} <a.png 400x300> <Image 2 400x300>"),
             "> or at this:\n\n[Image 3] <Image 3 400x300>",
             "> \nBye [notes]",
         ],
@@ -254,6 +255,35 @@ fn images_that_the_agent_has_made_are_large() {
             ",  Large <Generate an image>",
             ":> Done: Read cat.png 100 ms",
             ",  Strip <cat.png>",
+        ],
+    );
+}
+
+/// Nobody would look for them in what a call has returned.
+#[test]
+fn images_that_the_agent_shows_are_large() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    chat.command("ls", "", 0, 100);
+    chat.look_at("a.png", "x:/a");
+    chat.publish(
+        "Publish it",
+        &json!([
+            { "name": "Page", "uri": "x:/page", "width": 400, "height": 300 },
+            { "name": "Gone", "uri": "x-kedge-content:/missing" },
+            { "name": "Web", "uri": "https://example.com/a.png" },
+        ]),
+    );
+    chat.end(1_000);
+    check(
+        &Document::new(&chat.state),
+        &[
+            "=> Go",
+            "#> Done: Run ls 100 ms",
+            ".> Done: Read a.png 100 ms",
+            ",  Strip <a.png>",
+            ",> Done: Publish it 100 ms",
+            ",  Large <Page 400x300> <Gone>",
         ],
     );
 }

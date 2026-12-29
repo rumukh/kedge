@@ -19,20 +19,105 @@ const MOST_MEMORY: u64 = 200 * 1024 * 1024;
 /// Several images are decoded at the same time, but not if they need more memory than this.
 const LARGE: u64 = 40 * 1024 * 1024;
 
-const DAMAGED: &str = "This picture is damaged.";
+pub const DAMAGED: &str = "This picture is damaged.";
+const UNKNOWN: &str = "Kedge can't show this kind of picture.";
+
+/// For a closer look, an image has no more pixels than this, and no longer side. Graphics cards don't
+/// take much more.
+const MOST_PIXELS: f32 = 16_000_000.0;
+const LONGEST_SIDE: u32 = 8_192;
+
+/// The kinds of images that Kedge shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Png,
+    Jpeg,
+    Gif,
+    WebP,
+}
+
+impl Format {
+    /// Only the content says it. A name can say anything.
+    pub fn of(content: &[u8]) -> Option<Self> {
+        Some(match image::guess_format(content).ok()? {
+            ImageFormat::Png => Self::Png,
+            ImageFormat::Jpeg => Self::Jpeg,
+            ImageFormat::Gif => Self::Gif,
+            ImageFormat::WebP => Self::WebP,
+            _ => return None,
+        })
+    }
+
+    /// How the names of such files end.
+    pub fn ending(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Gif => "gif",
+            Self::WebP => "webp",
+        }
+    }
+}
+
+impl From<Format> for ImageFormat {
+    fn from(format: Format) -> Self {
+        match format {
+            Format::Png => Self::Png,
+            Format::Jpeg => Self::Jpeg,
+            Format::Gif => Self::Gif,
+            Format::WebP => Self::WebP,
+        }
+    }
+}
+
+/// An image for a closer look.
+#[derive(Clone, Debug)]
+pub struct Large {
+    pub image: Arc<RenderImage>,
+    /// Its real size. Only a huge one has fewer pixels here.
+    pub size: (u32, u32),
+    pub behind: Option<Behind>,
+    pub format: Format,
+}
+
+impl Large {
+    pub fn read(content: &[u8]) -> Result<Self, &'static str> {
+        let format = Format::of(content).ok_or(UNKNOWN)?;
+        let decoded = decode(content)?;
+        let size = (decoded.width(), decoded.height());
+        let (width, height) = (size.0 as f32, size.1 as f32);
+        let factor = (MOST_PIXELS / (width * height)).sqrt();
+        let factor = factor.min(LONGEST_SIDE as f32 / width.max(height));
+        let shown = match factor < 1.0 {
+            true => shrink(decoded, (width * factor) as u32, (height * factor) as u32),
+            false => decoded,
+        };
+        let shown = shown.into_rgba8();
+        Ok(Self {
+            behind: behind(&shown),
+            image: for_screen(shown),
+            size,
+            format,
+        })
+    }
+
+    /// With fewer pixels, for a place that has only so many. The graphics card would leave out some of
+    /// them, and then small letters are hard to read.
+    pub fn smaller(&self, width: u32, height: u32) -> Option<Arc<RenderImage>> {
+        let size = self.image.size(0);
+        let (wide, high) = (size.width.0 as u32, size.height.0 as u32);
+        let pixels = RgbaImage::from_raw(wide, high, self.image.as_bytes(0)?.to_vec())?;
+        let shrunk = shrink(pixels.into(), width, height).into_rgba8();
+        // Blue is first already.
+        Some(Arc::new(RenderImage::new(vec![Frame::new(shrunk)])))
+    }
+}
 
 /// The pixels of an image as it should be seen. The error is for the user.
 pub fn decode(content: &[u8]) -> Result<DynamicImage, &'static str> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let format = image::guess_format(content).map_err(|_| UNKNOWN)?;
-    let is_known = matches!(
-        format,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
-    );
-    if !is_known {
-        return Err(UNKNOWN);
-    }
-    let reader = ImageReader::with_format(Cursor::new(content), format);
+    let format = Format::of(content).ok_or(UNKNOWN)?;
+    let reader = ImageReader::with_format(Cursor::new(content), format.into());
     let mut decoder = reader.into_decoder().map_err(|_| DAMAGED)?;
     let needed = decoder.total_bytes();
     if needed > MOST_MEMORY {
@@ -45,8 +130,6 @@ pub fn decode(content: &[u8]) -> Result<DynamicImage, &'static str> {
     decoded.apply_orientation(orientation);
     Ok(decoded)
 }
-
-const UNKNOWN: &str = "Kedge can't show this kind of picture.";
 
 /// Makes an image smaller. It never gets larger.
 pub fn shrink(image: DynamicImage, width: u32, height: u32) -> DynamicImage {
@@ -104,6 +187,8 @@ pub fn for_screen(mut pixels: RgbaImage) -> Arc<RenderImage> {
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine, prelude::BASE64_STANDARD};
+
     use super::*;
 
     /// Black writing on nothing can't be read in a dark window, and white writing not in a light one.
@@ -122,6 +207,28 @@ mod tests {
         assert_eq!(drawn([0, 0, 0, 255], 99), None);
         assert_eq!(drawn([0, 0, 0, 255], 100), None);
         assert_eq!(behind(&RgbaImage::new(4, 4)), Some(Behind::Light));
+    }
+
+    #[test]
+    fn a_closer_look_shows_every_pixel() {
+        let encoded = |width: u32, height: u32, format: ImageFormat| {
+            BASE64_STANDARD
+                .decode(samples::encoded(width, height, format))
+                .unwrap()
+        };
+        for format in [Format::Png, Format::Jpeg, Format::Gif, Format::WebP] {
+            let content = encoded(300, 200, format.into());
+            let large = Large::read(&content).unwrap();
+            assert_eq!((large.size, large.format), ((300, 200), format));
+            assert_eq!(large.image.size(0).width.0, 300);
+            let smaller = large.smaller(30, 20).unwrap();
+            assert_eq!(smaller.size(0).height.0, 20);
+        }
+        let wide = Large::read(&encoded(10_000, 100, ImageFormat::Png)).unwrap();
+        assert_eq!(wide.size, (10_000, 100));
+        assert_eq!(wide.image.size(0).width.0, 8_192);
+        assert!(Large::read(b"BM is something else").is_err());
+        assert!(Large::read(b"<svg/>").is_err());
     }
 
     #[test]

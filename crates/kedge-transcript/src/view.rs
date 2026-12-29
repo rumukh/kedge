@@ -42,7 +42,7 @@ use crate::{
     parts::{Entry, Part, Sheet, View},
     scroll::{Item, Scroll},
     select::{Selected, Selection},
-    spot::{Spot, spots},
+    spot::{self, Spot},
     want::Want,
 };
 
@@ -167,6 +167,9 @@ pub struct Transcript {
     resting: Option<Task<()>>,
     /// What the keyboard has reached.
     current: Option<(Key, Spot)>,
+    /// The user is looking at an image above all of this, and then goes on at the same place. See
+    /// [`Self::has_come_back`].
+    comes_back: bool,
     /// One for each question that waits for an answer.
     guards: HashMap<Key, Guard<Key>>,
     bar: Bar,
@@ -271,6 +274,7 @@ impl Transcript {
             rests: None,
             resting: None,
             current: None,
+            comes_back: false,
             guards: HashMap::new(),
             bar: Bar::default(),
             bounds: Bounds::default(),
@@ -827,7 +831,7 @@ impl Transcript {
             return;
         };
         let content = self.document.rows()[index].content.clone();
-        if !spots(&content).contains(&spot) {
+        if !spot::has(&content, spot) {
             return;
         }
         match (spot, &*content) {
@@ -862,6 +866,12 @@ impl Transcript {
             }
             (Spot::Stop, _) => self.stop(cx),
             (Spot::SignIn, _) => cx.emit(Want::SignIn),
+            (Spot::Image(at), _) => {
+                if let Some(look) = self.document.look_at(index, at) {
+                    self.comes_back = true;
+                    cx.emit(Want::Look(look));
+                }
+            }
             (Spot::LoadOlder, _) => self.load_older(cx),
             (Spot::Approve | Spot::Deny | Spot::Resume, _) => {}
             // They need the window, see `touch`.
@@ -897,7 +907,7 @@ impl Render for Transcript {
                     // Whoever comes back to the window goes on at the same place, and so does
                     // whoever writes something in a field.
                     let is_inside = this.focus.contains_focused(window, cx);
-                    if window.is_window_active() && !is_inside {
+                    if window.is_window_active() && !is_inside && !this.comes_back {
                         this.set_current(None, cx);
                     }
                 });

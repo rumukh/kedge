@@ -45,6 +45,20 @@ pub enum Part {
     Image { blob: BlobId, media_type: String },
 }
 
+/// An image that somebody shows to the user, and that no model gets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    pub name: String,
+    /// Missing if nobody could find it. Then the user learns at least that there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobId>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub media_type: String,
+    /// Width and height in pixels, when it's the right way up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u32, u32)>,
+}
+
 /// A complete reply of a model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AssistantMessage {

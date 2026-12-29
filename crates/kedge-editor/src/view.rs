@@ -44,6 +44,7 @@ mod tests;
 mod windows;
 
 use clipboard::{Clipboard, Private};
+pub use clipboard::{IN_USE, copy_image};
 use fonts::{Fonts, Typeface};
 use keys::{Copy, Cut, Paste, PastePlain, Run};
 use paint::Surface;

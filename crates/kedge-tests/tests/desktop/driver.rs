@@ -30,6 +30,7 @@ use kedge_desktop::{
         hosts::Hosts,
         list::List,
         pane::Pane,
+        viewer::Seen,
     },
     work::When,
 };
@@ -398,6 +399,21 @@ impl Driver {
                 start.elapsed() < self.patience,
                 "{found:?} instead of {count} images"
             );
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Waits until all of an image is there, over the whole window.
+    pub async fn until_large_image(&mut self) -> Seen {
+        let start = Instant::now();
+        loop {
+            self.window(Window::render_frame);
+            let viewer = self.frame_now(|frame, _| frame.open_viewer().cloned());
+            let seen = viewer.map(|it| self.window(|window, cx| it.read(cx).seen(window, cx)));
+            match seen {
+                Some(seen) if seen.is_whole => return seen,
+                seen => assert!(start.elapsed() < self.patience, "{seen:?}"),
+            }
             self.wait(Duration::from_millis(5)).await;
         }
     }

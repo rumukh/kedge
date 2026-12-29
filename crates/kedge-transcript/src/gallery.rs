@@ -13,10 +13,11 @@ use std::{
 };
 
 use ahp_types::{
-    commands::{ContentEncoding, ResourceReadParams},
+    commands::{ContentEncoding, ResourceReadParams, ResourceReadResult},
     common::Uri,
     state::{MessageAttachment, ToolResultContent},
 };
+use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_link::extension::{self, ImageExtra};
 
 use crate::{contents::Read, safe};
@@ -67,7 +68,7 @@ pub enum Kind {
 }
 
 /// What's known about an image without its content.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     pub source: Source,
     /// It's never empty, and it can be shown as it is.
@@ -101,6 +102,23 @@ impl Data {
             hash: hasher.finish(),
         }
     }
+
+    /// `None` if it's damaged.
+    pub fn content(&self) -> Option<Vec<u8>> {
+        from_base64(&self.base64)
+    }
+}
+
+/// The content of an image that the host has sent, or `None` if it's damaged.
+pub fn content(result: &ResourceReadResult) -> Option<Vec<u8>> {
+    match result.encoding {
+        ContentEncoding::Utf8 => Some(result.data.clone().into_bytes()),
+        _ => from_base64(&result.data),
+    }
+}
+
+fn from_base64(data: &str) -> Option<Vec<u8>> {
+    BASE64_STANDARD.decode(data.trim()).ok()
 }
 
 impl PartialEq for Data {
@@ -136,6 +154,15 @@ impl Order {
     pub fn params(&self, channel: Uri) -> ResourceReadParams {
         self.read.params_for(channel, ContentEncoding::Base64)
     }
+}
+
+/// Images that the user wants to see large, one after the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// Never empty.
+    pub images: Vec<Image>,
+    /// The one that comes first.
+    pub at: usize,
 }
 
 /// The place of an image, from the left and the top of its gallery.

@@ -7,7 +7,7 @@ use std::io::Cursor;
 
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
-    imageops::FilterType,
+    imageops::FilterType, metadata::Orientation,
 };
 use memchr::memmem;
 
@@ -37,6 +37,25 @@ pub fn format(start: &[u8]) -> Option<ImageFormat> {
     // Some kinds are recognised by letters that a text can start with, too, such as `BM`.
     let is_certain = matches!(format, ImageFormat::Png | ImageFormat::Jpeg);
     (is_certain || text::is_binary(start)).then_some(format)
+}
+
+/// How wide and how high an image is when it's the right way up. Only its first bytes count, so the
+/// rest of it can still be damaged.
+pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader = ImageReader::with_format(Cursor::new(bytes), format(bytes)?);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let is_on_its_side = matches!(
+        decoder.orientation(),
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    );
+    Some(match is_on_its_side {
+        true => (height, width),
+        false => (width, height),
+    })
 }
 
 /// Whether nothing is missing at the end. Decoders can be more tolerant than a model's server.

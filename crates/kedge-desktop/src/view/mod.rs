@@ -35,6 +35,7 @@ pub mod start;
 pub mod system;
 #[cfg(windows)]
 pub mod system;
+pub mod viewer;
 
 #[cfg(not(windows))]
 use system::rest;

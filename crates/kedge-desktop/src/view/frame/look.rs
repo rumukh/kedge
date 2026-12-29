@@ -34,10 +34,10 @@ use crate::{
 };
 
 /// Where the user can take the window. It's as high as in other programs of Windows 11.
-const STRIP: Pixels = px(40.0);
+pub(super) const STRIP: Pixels = px(40.0);
 
 /// macOS draws its own buttons there, at the left end.
-const LIGHTS: Pixels = px(72.0);
+pub(super) const LIGHTS: Pixels = px(72.0);
 
 const CAPTION_BUTTON: Pixels = px(46.0);
 
@@ -98,7 +98,7 @@ impl Frame {
 
     /// With this, the user can move the window and make it as large as the screen. On Windows and
     /// macOS, the system does the work.
-    fn handle_of_window(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn handle_of_window(&self, cx: &mut Context<Self>) -> Div {
         let handle = div().window_control_area(WindowControlArea::Drag);
         if !cfg!(target_os = "linux") {
             return handle;
@@ -451,13 +451,13 @@ fn session_menu(menu: PopupMenu, is_here: bool, can_change: bool) -> PopupMenu {
 }
 
 /// On macOS, the system draws them. On Linux, some window managers do, whatever the app asks for.
-fn has_own_buttons(window: &Window) -> bool {
+pub(super) fn has_own_buttons(window: &Window) -> bool {
     let is_own_frame = matches!(window.window_decorations(), Decorations::Client { .. });
     cfg!(windows) || is_own_frame
 }
 
 /// As Windows draws them. It also does what they stand for, but Linux doesn't.
-fn caption_buttons(window: &Window, cx: &App) -> Div {
+pub(super) fn caption_buttons(window: &Window, cx: &App) -> Div {
     let theme = cx.theme();
     let color = match window.is_window_active() {
         true => theme.foreground,
@@ -544,6 +544,7 @@ impl Render for Frame {
         let handle = self.state.list.is_open.then(|| self.handle(cx));
         let strip = self.strip(window, cx);
         let body = self.body(window, cx);
+        let viewer = self.viewer(window, cx);
         let theme = cx.theme();
         div()
             .id("kedge")
@@ -583,6 +584,7 @@ impl Render for Frame {
             )
             .children(handle)
             .children(self.picker(cx))
+            .children(viewer)
             .children(self.overlay.clone())
             .child(Self::feel_mouse(cx))
     }

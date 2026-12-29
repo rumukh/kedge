@@ -8,7 +8,7 @@ use ahp_types::state::{
 use jiff::Timestamp;
 use kedge_highlight::{Kind, Language, Span};
 use kedge_link::{
-    extension::{self, CallEnding, CallExtra},
+    extension::{self, CallEnding, CallExtra, ShownPicture},
     extensions::PrivilegeKind,
 };
 use kedge_text::tricks;
@@ -222,7 +222,7 @@ impl Call {
             call.code = Some("Run ".len());
         }
         call.note = call.find_note();
-        call.images = call.find_images();
+        call.images = shown(&extra.pictures).or_else(|| call.find_images());
         call
     }
 
@@ -374,6 +374,7 @@ impl Call {
         })
     }
 
+    /// Those in its output, which are for the model.
     fn find_images(&self) -> Option<Gallery> {
         let count = self.output().iter().filter(|part| is_image(part)).count();
         if count == 0 {
@@ -924,6 +925,20 @@ fn describe(kind: &str, size: Option<u64>) -> String {
         Some(size) => format!("{what} ({kind}, {})", words::size(size)),
         None => format!("{what} ({kind})"),
     }
+}
+
+/// The images that a call shows to the user.
+fn shown(pictures: &[ShownPicture]) -> Option<Gallery> {
+    let images = pictures.iter().filter_map(|picture| {
+        let source = Source::new(&picture.uri, None)?;
+        let size = picture.size.map(|size| (size.width, size.height));
+        Some(Image::new(source, &picture.name, size))
+    });
+    let images: Vec<Image> = images.collect();
+    (!images.is_empty()).then_some(Gallery {
+        kind: gallery::Kind::Large,
+        images,
+    })
 }
 
 fn status(state: &ToolCallState, extra: &CallExtra) -> Status {

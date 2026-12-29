@@ -109,7 +109,11 @@ impl<'a> User<'a> {
                 // Whoever may only watch changes nothing, and lets no extension do something.
                 let is_reading = matches!(
                     want,
-                    Want::Read(_) | Want::Image(_) | Want::LoadOlder { .. } | Want::Open(_)
+                    Want::Read(_)
+                        | Want::Image(_)
+                        | Want::LoadOlder { .. }
+                        | Want::Open(_)
+                        | Want::Look(_)
                 );
                 let is_view_only = transcript.read(cx).document.is_view_only();
                 assert!(is_reading || !is_view_only, "{want:?}");

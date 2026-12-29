@@ -2,7 +2,7 @@
 // size. The window that gives out slow content is only used by the thread that made it.
 #![allow(unsafe_code)]
 
-use std::{ptr, slice, sync::mpsc, thread, time::Duration};
+use std::{io::Cursor, ptr, slice, sync::mpsc, thread, time::Duration};
 
 use gpui_kit::AsyncApp;
 use kedge_editor::{Part, Prompt};
@@ -67,20 +67,36 @@ fn copy(content: &[(u32, Vec<u8>)]) {
     unsafe { CloseClipboard() };
 }
 
-fn text() -> String {
+/// What's on the clipboard in this format.
+fn read(format: u32) -> Vec<u8> {
     open(ptr::null_mut());
-    let text = unsafe {
-        let memory = GetClipboardData(CF_UNICODETEXT.into());
-        assert!(!memory.is_null(), "there's no text");
-        let start = GlobalLock(memory).cast::<u16>();
-        let units = slice::from_raw_parts(start, GlobalSize(memory) / 2);
-        let end = units.iter().position(|unit| *unit == 0);
-        let text = String::from_utf16_lossy(&units[..end.unwrap_or(units.len())]);
+    let content = unsafe {
+        let memory = GetClipboardData(format);
+        assert!(!memory.is_null(), "there's nothing like that");
+        let start = GlobalLock(memory).cast::<u8>();
+        let content = slice::from_raw_parts(start, GlobalSize(memory)).to_vec();
         GlobalUnlock(memory);
-        text
+        content
     };
     unsafe { CloseClipboard() };
-    text
+    content
+}
+
+fn text() -> String {
+    let content = read(CF_UNICODETEXT.into());
+    let units = content.as_chunks().0.iter();
+    let units = units.map(|unit| u16::from_le_bytes(*unit));
+    let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// A PNG that's three pixels wide and two high.
+fn drawing() -> Vec<u8> {
+    let mut content = Cursor::new(Vec::new());
+    let drawn = image::RgbImage::from_pixel(3, 2, image::Rgb([200, 40, 0]));
+    let written = drawn.write_to(&mut content, image::ImageFormat::Png);
+    written.expect("it can be written");
+    content.into_inner()
 }
 
 /// Three pixels wide and two high. The rows go from bottom to top, and take 12 bytes each.
@@ -176,6 +192,14 @@ impl Subject {
             }
         }
         self.check(what, expected, cx);
+    }
+
+    /// Copies an image as the app does it. Returns whether that has worked.
+    async fn copy_image(&self, content: Vec<u8>, cx: &mut AsyncApp) -> bool {
+        let done = self.window.update(cx, |_, window, cx| {
+            kedge_editor::copy_image(content.into(), window, cx)
+        });
+        done.expect("the window is open").await.unwrap_or(false)
     }
 
     async fn clear(&self, cx: &mut AsyncApp) {
@@ -276,6 +300,20 @@ pub async fn test(subject: &mut Subject, cx: &mut AsyncApp) {
     subject.wait_for("an image", "image ", cx).await;
     let found = kinds(&subject.prompt(cx));
     subject.compare("what the image is", &found, "image 3x2, \" \"");
+    subject.clear(cx).await;
+
+    // The other way round, it's there in two ways, because some programs only understand one.
+    let is_copied = subject.copy_image(drawing(), cx).await;
+    subject.compare("whether it's copied", &is_copied.to_string(), "true");
+    let is_png = read(format("PNG")).starts_with(b"\x89PNG");
+    subject.compare("whether it's a PNG, too", &is_png.to_string(), "true");
+    let bitmap = read(CF_DIB.into());
+    let size = format!("{}x{}", bitmap[4], bitmap[8]);
+    subject.compare("the bitmap for other programs", &size, "3x2");
+    subject.key("ctrl-v", cx).await;
+    subject.wait_for("an image from Kedge", "image ", cx).await;
+    let found = kinds(&subject.prompt(cx));
+    subject.compare("what that image is", &found, "image 3x2, \" \"");
     subject.clear(cx).await;
 
     // While another program has the clipboard, the user goes on typing.

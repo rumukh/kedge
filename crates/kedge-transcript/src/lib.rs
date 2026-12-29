@@ -32,7 +32,7 @@ pub mod guard;
 pub mod link;
 pub mod markdown;
 pub mod parts;
-mod pixels;
+pub mod pixels;
 pub mod rich;
 pub mod scroll;
 pub mod select;

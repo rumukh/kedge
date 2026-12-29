@@ -92,6 +92,8 @@ pub enum Content {
         call: ExecutionId,
     },
     Blob(BlobId),
+    /// An image that nobody could find any more when a session of another program was copied.
+    Missing,
 }
 
 impl Content {
@@ -101,6 +103,7 @@ impl Content {
             Self::Output { talk, call } => format!("{SCHEME}output/{talk}/{call}"),
             Self::Details { talk, call } => format!("{SCHEME}details/{talk}/{call}"),
             Self::Blob(id) => format!("{SCHEME}blob/{id}"),
+            Self::Missing => format!("{SCHEME}missing"),
         }
     }
 
@@ -122,6 +125,7 @@ impl Content {
                 call: ExecutionId(id(call)?),
             },
             ["blob", id] => Self::Blob(BlobId(id.to_owned())),
+            ["missing"] => Self::Missing,
             _ => return None,
         })
     }
@@ -132,7 +136,7 @@ impl Content {
             Self::Input { talk, .. } | Self::Output { talk, .. } | Self::Details { talk, .. } => {
                 Some(talk.session)
             }
-            Self::Blob(_) => None,
+            Self::Blob(_) | Self::Missing => None,
         }
     }
 
@@ -178,6 +182,10 @@ impl Content {
                 let media_type = image_type(&content).unwrap_or("application/octet-stream");
                 Ok((content.into(), media_type.into()))
             }
+            Self::Missing => {
+                let message = "It was gone already when Kedge copied this session.";
+                Err(Fault::new(code::NOT_FOUND, message))
+            }
         }
     }
 }
@@ -200,7 +208,8 @@ pub fn read(
     };
     let start = Instant::now();
     let (bytes, content_type) = loop {
-        let is_coming = || content.session().is_none() && host.imports.is_any_coming();
+        let is_blob = matches!(content, Content::Blob(_));
+        let is_coming = || is_blob && host.imports.is_any_coming();
         match content.read(&host.store) {
             Err(_) if is_coming() && start.elapsed() < LONGEST_WAIT => {
                 thread::sleep(Duration::from_millis(50));
@@ -308,6 +317,7 @@ mod tests {
                 Content::Output { talk, call },
                 Content::Details { talk, call },
                 Content::Blob(BlobId("ab12".into())),
+                Content::Missing,
             ];
             for content in all {
                 assert_eq!(Content::parse(&content.uri()), Some(content));

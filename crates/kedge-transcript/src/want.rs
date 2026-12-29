@@ -42,6 +42,9 @@ pub enum Want {
     Draw(drawings::Order),
     /// A link, or a file that the agent has named.
     Open(Target),
+    /// An image, above everything else. When it's closed, the transcript wants to know that, see
+    /// [`Transcript::has_come_back`](crate::view::Transcript::has_come_back).
+    Look(gallery::Look),
 }
 
 impl Want {
@@ -78,7 +81,8 @@ impl Want {
             | Self::Read(_)
             | Self::Image(_)
             | Self::Draw(_)
-            | Self::Open(_) => return None,
+            | Self::Open(_)
+            | Self::Look(_) => return None,
         })
     }
 
@@ -94,7 +98,8 @@ impl Want {
             | Self::Read(_)
             | Self::Image(_)
             | Self::Draw(_)
-            | Self::Open(_) => None,
+            | Self::Open(_)
+            | Self::Look(_) => None,
         }
     }
 }

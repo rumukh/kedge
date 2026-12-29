@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::copilot::plain;
+use crate::{copilot::plain, published::PUBLISH};
 
 /// The longest title, in characters.
 const LONGEST: usize = 120;
@@ -31,6 +31,8 @@ pub(crate) fn describe(tool: &str, arguments: &Value, hint: Option<&str>, folder
         "skill" => argument(&["skill"]).map(|name| format!("Use the skill {name}")),
         "ask_user" => argument(&["question", "message"]).map(|text| format!("Ask: {text}")),
         "task_complete" => Some("Finish the task".into()),
+        // Its message is right before it.
+        PUBLISH => Some("Publish it".into()),
         _ => None,
     };
     let title = title.or_else(|| hint.map(first_line).filter(|hint| !hint.is_empty()));

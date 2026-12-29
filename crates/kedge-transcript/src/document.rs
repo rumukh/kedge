@@ -18,6 +18,7 @@ use crate::{
     call::{Detail, Section},
     contents::{Contents, Read},
     drawings::{Drawings, Order, Painters, Shown, Subject},
+    gallery::{Image, Look},
     markdown::Kind,
     parts::Sheet,
     safe,
@@ -250,6 +251,36 @@ impl Document {
             _ => false,
         });
         first + same.count()
+    }
+
+    /// The images that belong together with one of this row: those of the call or of the group, or all
+    /// of the prompt. `at` is its number in the row.
+    pub fn look_at(&self, index: usize, at: usize) -> Option<Look> {
+        let images = |row: &Row| -> Vec<Image> {
+            let images = row.content.images();
+            images.map_or(Vec::new(), |(_, images)| images.to_vec())
+        };
+        let row = self.rows.get(index)?;
+        let at = Some(at).filter(|at| *at < images(row).len())?;
+        if !matches!(&*row.content, Content::Prompt(_)) {
+            let images = images(row);
+            return Some(Look { images, at });
+        }
+        let is_same = |other: &&Row| {
+            let is_prompt = matches!(&*other.content, Content::Prompt(_));
+            is_prompt && other.key.turn == row.key.turn
+        };
+        let before = self.rows[..index].iter().rev().take_while(is_same);
+        let start = index - before.count();
+        let all = self.rows[start..].iter().take_while(is_same);
+        Some(Look {
+            at: at
+                + self.rows[start..index]
+                    .iter()
+                    .map(|it| images(it).len())
+                    .sum::<usize>(),
+            images: all.flat_map(images).collect(),
+        })
     }
 
     /// The row with the buttons of the first question that waits for an answer.

@@ -28,6 +28,7 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_viewer(window, cx);
         if let Some(open) = self.picker.take()
             && open.placeholder == placeholder
         {

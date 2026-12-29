@@ -21,6 +21,7 @@ use kedge_desktop::{
     folder::Folder,
     sessions::State,
     settings::{Appearance, Settings, TextSize},
+    store::Store,
     view::{frame::Frame, next::Here, pane::Pane},
 };
 use kedge_editor::Part;
@@ -1112,6 +1113,27 @@ async fn drops(app: &mut Driver) {
     assert!(!is_busy(app));
     app.until_images(1).await;
     app.picture("image");
+
+    for key in ["f6", "home", "tab", "enter"] {
+        app.press(key);
+    }
+    let seen = app.until_large_image().await;
+    let label = "picture.bmp, 1280 × 860 · ";
+    assert!(seen.label.starts_with(label), "{}", seen.label);
+    app.picture("large-image");
+    // It lies in the folder of the app then, for another program. In tests, nobody starts that.
+    app.press("ctrl-o");
+    let store = app.window(|_, cx| cx.global::<Store>().folder().join("opened"));
+    let copies = || {
+        let folders = std::fs::read_dir(&store).into_iter().flatten().flatten();
+        let files = folders.flat_map(|it| std::fs::read_dir(it.path()).into_iter().flatten());
+        let names = files.flatten().map(|it| it.file_name().into_string());
+        names.flatten().collect::<Vec<_>>()
+    };
+    app.until_it("a copy", |_, _| copies() == ["picture.png"])
+        .await;
+    app.press("escape");
+    assert!(app.frame_now(|frame, _| frame.open_viewer().is_none()));
 }
 
 async fn trust(app: &mut Driver) {

@@ -8,11 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use futures_channel::oneshot;
-use gpui_kit::{App, ClipboardEntry, ClipboardItem, Window};
+use gpui_kit::{App, AppContext as _, ClipboardEntry, ClipboardItem, Image, ImageFormat, Window};
 
 use super::clipboard::{Content, System, Text, answered};
-use crate::images::Source;
+use crate::images::{self, Source};
 
 /// The clipboard that all programs share.
 pub struct Shared;
@@ -26,6 +27,23 @@ impl System for Shared {
     fn write(&self, text: String, ticket: String, _: &Window, cx: &App) -> oneshot::Receiver<bool> {
         cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(text, ticket));
         answered(true)
+    }
+
+    fn write_image(&self, content: Bytes, _: &Window, cx: &App) -> oneshot::Receiver<bool> {
+        let (sender, receiver) = oneshot::channel();
+        let image = cx.background_spawn(async move { images::for_others(content) });
+        cx.spawn(async move |cx| {
+            let image = image.await;
+            let is_there = image.is_some();
+            if let Some(image) = image {
+                let image = Image::from_bytes(ImageFormat::Png, image.png.to_vec());
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
+            }
+            // Maybe nobody waits for it any more.
+            let _ = sender.send(is_there);
+        })
+        .detach();
+        receiver
     }
 }
 

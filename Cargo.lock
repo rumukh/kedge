@@ -4377,8 +4377,10 @@ name = "kedge-import"
 version = "0.4.0"
 dependencies = [
  "base64",
+ "image",
  "kedge-core",
  "kedge-store",
+ "kedge-tools",
  "memchr",
  "rusqlite",
  "serde",

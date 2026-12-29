@@ -115,6 +115,7 @@ impl Recording {
                 is_error,
                 parts,
                 details: Value::Null,
+                pictures: Vec::new(),
                 state: None,
                 by: None,
                 left_out: LeftOut::default(),

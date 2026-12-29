@@ -363,6 +363,24 @@ impl Chat {
         id
     }
 
+    /// The agent shows images to the user, see [`kedge_link::extension::ShownPicture`].
+    pub fn publish(&mut self, title: &str, images: &Value) -> String {
+        let id = self.plan("publish_chat_update");
+        self.run(&id, title, json!({ "message": "something" }));
+        self.act(json!({
+            "type": "chat/toolCallComplete",
+            "turnId": self.turn,
+            "toolCallId": id,
+            "result": {
+                "success": true,
+                "pastTenseMessage": title,
+                "content": [{ "type": "text", "text": "{}" }],
+            },
+            "_meta": self.meta(&id, json!({ "duration": 100, "pictures": images })),
+        }));
+        id
+    }
+
     pub fn finish_with_images(&mut self, id: &str, output: &str, uris: &[&str]) {
         let mut content = vec![json!({ "type": "text", "text": output })];
         content.extend(

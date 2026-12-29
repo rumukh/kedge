@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::{
     folder::Folder,
     host::Skill,
+    image_file,
     key::{HostId, SessionKey},
     outbox::OnItsWay,
     sessions::By,
@@ -358,6 +359,7 @@ pub struct Late {
 pub fn load(folder: &Path) -> Loaded {
     let loaded = read_all(folder, true);
     remove_old_images(folder, Duration::ZERO, &mut HashSet::new());
+    image_file::tidy_up(folder);
     loaded
 }
 

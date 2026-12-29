@@ -8,7 +8,7 @@ use bytes::Bytes;
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbaImage,
     codecs::{
-        bmp::BmpDecoder,
+        bmp::{BmpDecoder, BmpEncoder},
         jpeg::JpegEncoder,
         png::{CompressionType, FilterType as PngFilter, PngEncoder},
     },
@@ -56,22 +56,59 @@ pub enum Source {
     Bitmap(Bytes),
 }
 
+/// An image as other programs want it.
+pub struct ForOthers {
+    pub png: Bytes,
+    /// For those that only know bitmaps. It's like [`Source::Bitmap`], and nothing in it is transparent,
+    /// because they'd show that in black.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub bitmap: Bytes,
+}
+
+/// `None` if it's not an image, or a damaged one.
+pub fn for_others(content: Bytes) -> Option<ForOthers> {
+    let (decoded, original) = decode(content)?;
+    let opaque = on_white(&decoded);
+    let mut bitmap = Vec::new();
+    let encoder = BmpEncoder::new(&mut bitmap);
+    let (width, height) = (opaque.width(), opaque.height());
+    encoder
+        .write_image(&opaque, width, height, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    let png = match original {
+        Some((content, "image/png")) => content,
+        _ => png(&decoded)?.into(),
+    };
+    Some(ForOthers {
+        png,
+        bitmap: Bytes::from(bitmap).slice(FILE_HEADER..),
+    })
+}
+
+/// The first bytes of a BMP file, which a copied bitmap doesn't have.
+const FILE_HEADER: usize = 14;
+
+/// The pixels of an image file, the right way round. The second part is the file with its type, if
+/// models can take it as it is.
+fn decode(content: Bytes) -> Option<(DynamicImage, Option<(Bytes, &'static str)>)> {
+    let format = image::guess_format(&content).ok()?;
+    let reader = ImageReader::with_format(Cursor::new(&content), format);
+    let mut decoder = reader.into_decoder().ok()?;
+    fits_into_memory(&decoder)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
+    decoded.apply_orientation(orientation);
+    // Not every model turns photos the right way round.
+    let is_upright = orientation == Orientation::NoTransforms;
+    let media_type = known_type(format).filter(|_| is_upright);
+    let original = media_type.map(|media_type| (content, media_type));
+    Some((decoded, original))
+}
+
 /// `None` if it's not an image, or a damaged one.
 pub fn load(source: Source, name: Option<String>) -> Option<Loaded> {
     let (decoded, original) = match source {
-        Source::File(content) => {
-            let format = image::guess_format(&content).ok()?;
-            let reader = ImageReader::with_format(Cursor::new(&content), format);
-            let mut decoder = reader.into_decoder().ok()?;
-            fits_into_memory(&decoder)?;
-            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-            let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
-            decoded.apply_orientation(orientation);
-            // Not every model turns photos the right way round.
-            let is_upright = orientation == Orientation::NoTransforms;
-            let media_type = known_type(format).filter(|_| is_upright);
-            (decoded, media_type.map(|media_type| (content, media_type)))
-        }
+        Source::File(content) => decode(content)?,
         Source::Bitmap(content) => {
             let decoder = BmpDecoder::new_without_file_header(Cursor::new(&content)).ok()?;
             fits_into_memory(&decoder)?;
@@ -297,6 +334,31 @@ mod tests {
         let image = load(Source::Bitmap(file.slice(14..)), None).unwrap().image;
         let decoded = image::load_from_memory(&image.content.unwrap()).unwrap();
         assert_eq!(decoded.to_rgb8(), drawn(30, 20).to_rgb8());
+    }
+
+    #[test]
+    fn other_programs_get_an_image_in_two_ways() {
+        let photo = saved(&drawn(31, 20), ImageFormat::Jpeg);
+        let pixels = image::load_from_memory(&photo).unwrap().to_rgb8();
+        let copied = for_others(photo).unwrap();
+        let png = image::load_from_memory(&copied.png).unwrap();
+        assert_eq!(png.to_rgb8(), pixels);
+        let read = |bitmap: Bytes| {
+            let image = load(Source::Bitmap(bitmap), None).unwrap().image;
+            image::load_from_memory(&image.content.unwrap()).unwrap()
+        };
+        assert_eq!(read(copied.bitmap).to_rgb8(), pixels);
+
+        // What's transparent stays so where that's possible.
+        let mut glass = RgbaImage::from_pixel(3, 3, image::Rgba([9, 8, 7, 0]));
+        glass.put_pixel(0, 0, image::Rgba([200, 0, 0, 255]));
+        let content = saved(&glass.into(), ImageFormat::Png);
+        let copied = for_others(content.clone()).unwrap();
+        assert_eq!(copied.png, content);
+        let opaque = read(copied.bitmap).to_rgb8();
+        assert_eq!(opaque.get_pixel(0, 0).0, [200, 0, 0]);
+        assert_eq!(opaque.get_pixel(1, 1).0, [255, 255, 255]);
+        assert!(for_others(Bytes::from_static(b"no image")).is_none());
     }
 
     #[test]

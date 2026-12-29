@@ -19,7 +19,7 @@
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
-//! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, and which privileges an extension wants |
+//! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Kedge runs |
@@ -594,6 +594,20 @@ pub struct CallExtra {
     /// have [other reasons](crate::extensions::other_reasons), too, and those have to be shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<Box<Question>>,
+    /// The images that the call shows to the user. Those in its `content` are for the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<ShownPicture>,
+}
+
+/// An image that's for the user. If nobody could find it when it was copied, reading it says so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownPicture {
+    pub uri: Uri,
+    pub name: String,
+    /// So that a client can keep the right place for it.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<ImageExtra>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

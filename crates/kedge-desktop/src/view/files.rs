@@ -46,14 +46,44 @@ pub fn is_choosing(cx: &App) -> bool {
     choosing.is_some_and(|choosing| choosing.0.get() > 0)
 }
 
+impl Choice {
+    fn begin(cx: &mut App) -> Self {
+        let count = cx.default_global::<Choosing>().0.clone();
+        count.set(count.get() + 1);
+        Self(count)
+    }
+}
+
+/// Asks with the dialog of the system where to save a file that has this name for now. Without an
+/// answer, it's nowhere.
+pub fn choose_new(name: &str, cx: &mut App) -> Task<Option<PathBuf>> {
+    if cx.global::<IsTest>().0 {
+        return Task::ready(None);
+    }
+    let choice = Choice::begin(cx);
+    // Without a folder, the system takes the one from the last time.
+    let path = cx.prompt_for_new_path(Path::new(""), Some(name));
+    cx.spawn(async move |_| {
+        let path = path.await.ok().and_then(Result::ok);
+        drop(choice);
+        path.flatten()
+    })
+}
+
+/// In the program that the user has for this kind of file. Only for files that Kedge has made itself,
+/// because some kinds are programs.
+pub fn open_file(path: &Path, cx: &App) {
+    if !cx.global::<IsTest>().0 {
+        cx.open_with_system(path);
+    }
+}
+
 /// Asks with the dialog of the system. Without an answer, it's none.
 pub fn choose(options: PathPromptOptions, cx: &mut App) -> Task<Vec<PathBuf>> {
     if cx.global::<IsTest>().0 {
         return Task::ready(Vec::new());
     }
-    let count = cx.default_global::<Choosing>().0.clone();
-    count.set(count.get() + 1);
-    let choice = Choice(count);
+    let choice = Choice::begin(cx);
     let paths = cx.prompt_for_paths(options);
     cx.spawn(async move |_| {
         let paths = paths.await.ok().and_then(Result::ok);
