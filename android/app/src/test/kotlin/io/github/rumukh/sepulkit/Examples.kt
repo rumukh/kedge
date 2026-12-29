@@ -173,6 +173,8 @@ private fun sessions(): List<Session> {
             isThere = host.connection == Connection.There,
             activity = activity,
             unsent = unsent,
+            isRead = state != State.New,
+            isArchived = false,
             changed = System.currentTimeMillis() - ago,
             started = System.currentTimeMillis() - ago,
             damage = if (state == State.Damaged) "The file is damaged." else null,

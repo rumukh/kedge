@@ -21,6 +21,8 @@ needs for that is in [Sepulkit on a server](server.md).
 
 - **What needs you comes first,** in the list and in the notifications. A tap leads straight to the
   question. "Allow" only works once you've seen all of it.
+- **Hold a session** to rename it, to mark it as new, to put it away or to delete it. A search also finds
+  what's in the archive.
 - **Without a connection,** you can still write, add pictures and start sessions. That goes out as soon
   as a computer is there again, and only once.
 - **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an

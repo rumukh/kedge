@@ -17,6 +17,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.Density
+import io.github.rumukh.sepulkit.ui.Chosen
 import io.github.rumukh.sepulkit.ui.ConversationScreen
 import io.github.rumukh.sepulkit.ui.DevicesScreen
 import io.github.rumukh.sepulkit.ui.FolderScreen
@@ -25,6 +26,7 @@ import io.github.rumukh.sepulkit.ui.Models
 import io.github.rumukh.sepulkit.ui.News
 import io.github.rumukh.sepulkit.ui.PairScreen
 import io.github.rumukh.sepulkit.ui.Scanner
+import io.github.rumukh.sepulkit.ui.SessionActions
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.SettingsScreen
 import io.github.rumukh.sepulkit.ui.Theme
@@ -218,6 +220,17 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                             val wishes = Wishes(LocalContext.current)
                             SessionsScreen(phone, {}, {}, {}, {}, {}) {
                                 News(hosts, wishes, stoppedTwice(LocalContext.current), {}, {})
+                            }
+                        },
+                    "menu" to
+                        Screen({ phone() }) {
+                            val key = SessionKey("server", "1")
+                            val title = "Make the cache faster, and add a test for a damaged index"
+                            val chosen = Chosen(key, title, "server", false, false, false, null)
+                            Column(Modifier.background(look.background)) {
+                                SessionActions(chosen, {}, {}) {}
+                                val away = "laptop isn't there, so nothing about this can be changed."
+                                SessionActions(chosen.copy(refusal = away), {}, {}) {}
                             }
                         },
                     "sign-in" to

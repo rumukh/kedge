@@ -51,6 +51,37 @@
       }
     },
     {
+      "do": "retitle",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "title": "Another title"
+    },
+    {
+      "do": "archive",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isArchived": true
+    },
+    {
+      "do": "markRead",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isRead": false
+    },
+    {
+      "do": "delete",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
       "do": "list",
       "search": "two words",
       "most": 50
@@ -503,6 +534,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -520,6 +553,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -537,6 +572,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -554,6 +591,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -571,6 +610,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -588,6 +629,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": false,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -605,6 +648,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": true,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -622,6 +667,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": "The file is damaged."
@@ -717,6 +764,7 @@
         "folder": "/home/example/code",
         "isTrusted": true,
         "isNew": true,
+        "isArchived": true,
         "model": "Example Large, high",
         "choice": {
           "model": "example-large",
@@ -789,6 +837,7 @@
         "folder": null,
         "isTrusted": null,
         "isNew": false,
+        "isArchived": false,
         "model": null,
         "choice": null,
         "price": null,

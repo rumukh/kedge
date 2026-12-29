@@ -91,6 +91,21 @@ fn orders() -> Vec<Order> {
             host: host(),
             way: notice::Way::SignIn { plain_text: None },
         },
+        Order::Retitle {
+            session: session.clone(),
+            title: "Another title".into(),
+        },
+        Order::Archive {
+            session: session.clone(),
+            is_archived: true,
+        },
+        Order::MarkRead {
+            session: session.clone(),
+            is_read: false,
+        },
+        Order::Delete {
+            session: session.clone(),
+        },
         Order::List {
             search: "two words".into(),
             most: 50,
@@ -284,6 +299,10 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Detach { .. } => 30,
         Order::PairWith { .. } => 31,
         Order::Settle { .. } => 32,
+        Order::Retitle { .. } => 33,
+        Order::Archive { .. } => 34,
+        Order::MarkRead { .. } => 35,
+        Order::Delete { .. } => 36,
     }
 }
 
@@ -373,6 +392,8 @@ fn shows() -> Vec<Show> {
         is_there: true,
         activity: some("Running cargo test"),
         unsent: 1,
+        is_read: state != State::New,
+        is_archived: state == State::Quiet,
         changed: 1_798_500_000_000,
         started: 1_798_400_000_000,
         damage: (state == State::Damaged).then(|| "The file is damaged.".into()),
@@ -397,6 +418,7 @@ fn shows() -> Vec<Show> {
         folder: some("/home/example/code"),
         is_trusted: Some(true),
         is_new: true,
+        is_archived: true,
         model: some("Example Large, high"),
         choice: Some(choice()),
         price: some("Another level costs about 2 credits."),
@@ -902,7 +924,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 32));
+    assert!(has_all(orders.iter().map(kind_of_order), 36));
     assert!(has_all(shows.iter().map(kind_of_show), 18));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     come_back(&orders);

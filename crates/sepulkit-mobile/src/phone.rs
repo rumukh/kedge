@@ -6,6 +6,7 @@
 
 mod ears;
 mod images;
+mod manage;
 mod start;
 
 use std::{
@@ -388,6 +389,13 @@ impl Core {
                     None => self.try_to(way.go(host.link.clone())),
                 }
             }
+            Order::Retitle { session, title } => self.retitle(&session, &title),
+            Order::Archive {
+                session,
+                is_archived,
+            } => self.archive(&session, is_archived),
+            Order::MarkRead { session, is_read } => self.mark_read(&session, is_read),
+            Order::Delete { session } => self.delete(&session),
             Order::List { search, most } => {
                 self.wanted = Wanted { search, most };
                 self.list_news.note();
@@ -832,6 +840,7 @@ impl Core {
         self.talks.insert(0, talk);
         let talk = &mut self.talks[0];
         talk.is_open = true;
+        talk.stays_new = false;
         talk.told = None;
         talk.about.note();
         talk.show_from_start();
@@ -1268,6 +1277,7 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,
         is_new: false,
+        is_archived: entry.is_some_and(|entry| entry.is_archived),
         model: choice.map(|choice| describe(choice, host)),
         price: start::price(&extra),
         choice: choice.map(|choice| start::describe_choice(choice, host)),

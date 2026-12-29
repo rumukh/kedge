@@ -2,6 +2,7 @@ package io.github.rumukh.sepulkit.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +33,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -75,6 +78,7 @@ fun SessionsScreen(
     val sessions = phone.sessions
     val search = rememberTextFieldState()
     var most by rememberSaveable { mutableIntStateOf(STEP) }
+    var chosen by remember { mutableStateOf<Session?>(null) }
     LaunchedEffect(phone) {
         snapshotFlow { Order.List(search.text.toString().trim(), most) }.collect(phone::order)
     }
@@ -107,7 +111,7 @@ fun SessionsScreen(
                     // If somebody looks for something, how it fits matters more than what it does.
                     if (!isSearching) item("head $section") { Head(section) }
                     items(all, { "${it.key.host} ${it.key.session}" }) {
-                        SessionRow(it, now) { open(it.key) }
+                        SessionRow(it, now, { open(it.key) }) { chosen = it }
                     }
                 }
                 if (sessions.sessions.isEmpty()) {
@@ -139,6 +143,23 @@ fun SessionsScreen(
             }
         }
     }
+    chosen?.let { session ->
+        val host = hosts?.find { it.id == session.key.host }
+        SessionMenu(chosen(session, host), phone, leave = {}) { chosen = null }
+    }
+}
+
+private fun chosen(session: Session, host: Host?): Chosen {
+    val refusal =
+        when {
+            session.section == Section.Unsent -> null
+            !session.isThere -> "${session.place} isn't there, so nothing about this can be changed."
+            host?.canChange != true -> "This phone can only watch there."
+            else -> null
+        }
+    val isUnsent = session.section == Section.Unsent
+    val (key, title, place) = Triple(session.key, session.title, session.place)
+    return Chosen(key, title, place, isUnsent, session.isRead, session.isArchived, refusal)
 }
 
 @Composable
@@ -247,13 +268,18 @@ private fun Head(section: Section) {
 }
 
 @Composable
-private fun SessionRow(session: Session, now: Long, open: () -> Unit) {
+private fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: () -> Unit) {
     val look = look
     val isNews = session.isThere && (session.state == State.New || session.section == Section.NeedsYou)
     val isQuiet = !session.isThere || session.state == State.Damaged
     Row(
         Modifier.fillMaxWidth()
-            .clickable(enabled = session.damage == null, onClick = open)
+            .combinedClickable(
+                onLongClick = choose,
+                onLongClickLabel = "More",
+                // Nobody can read this one, but it can still be deleted.
+                onClick = if (session.damage == null) open else choose,
+            )
             .heightIn(min = 60.dp)
             .padding(horizontal = 16.dp, vertical = 9.dp),
         Arrangement.spacedBy(12.dp),
@@ -268,7 +294,9 @@ private fun SessionRow(session: Session, now: Long, open: () -> Unit) {
                 Text(session.title, fill, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (session.section != Section.Unsent) Text(age(session.changed, now), style = look.small)
             }
-            val place = listOfNotNull(session.project, session.place).joinToString(" · ")
+            // Only a search finds such a one.
+            val archived = if (session.isArchived) "in the archive" else null
+            val place = listOfNotNull(session.project, session.place, archived).joinToString(" · ")
             Text(place, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val more =
                 when {

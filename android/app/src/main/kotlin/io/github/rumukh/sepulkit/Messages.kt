@@ -54,6 +54,20 @@ sealed interface Order {
     @SerialName("settle")
     data class Settle(val host: String, val way: HostWay) : Order
 
+    @Serializable
+    @SerialName("retitle")
+    data class Retitle(val session: SessionKey, val title: String) : Order
+
+    @Serializable
+    @SerialName("archive")
+    data class Archive(val session: SessionKey, val isArchived: Boolean) : Order
+
+    @Serializable
+    @SerialName("markRead")
+    data class MarkRead(val session: SessionKey, val isRead: Boolean) : Order
+
+    @Serializable @SerialName("delete") data class Delete(val session: SessionKey) : Order
+
     @Serializable @SerialName("list") data class List(val search: String, val most: Int) : Order
 
     @Serializable
@@ -366,6 +380,8 @@ data class Session(
     val isThere: Boolean,
     val activity: String?,
     val unsent: Int = 0,
+    val isRead: Boolean,
+    val isArchived: Boolean,
     val changed: Long,
     val started: Long,
     val damage: String?,
@@ -401,6 +417,7 @@ data class About(
     val folder: String? = null,
     val isTrusted: Boolean? = null,
     val isNew: Boolean = false,
+    val isArchived: Boolean = false,
     val model: String? = null,
     val choice: Choice? = null,
     val price: String? = null,
