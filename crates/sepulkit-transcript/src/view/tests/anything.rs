@@ -19,6 +19,11 @@ struct Witness {
     buttons: HashMap<Key, ((f32, f32), Instant)>,
 }
 
+/// Whether a row with this height was visible from its top to its bottom.
+fn is_all(height: f32, part: &Range<f32>) -> bool {
+    part.start < 2.0 && part.end > height - 2.0
+}
+
 impl Witness {
     /// Looks at each picture, and now and then in between.
     fn watch(user: &mut User) -> Rc<RefCell<Self>> {
@@ -62,8 +67,12 @@ impl Witness {
                 let part = above.unwrap_or(0.0)..(height - placed.top).min(placed.height);
                 let new = (row.content.clone(), placed.height, part.clone());
                 let (content, before, all) = self.seen.entry(row.key).or_insert(new.clone());
-                if Arc::ptr_eq(content, &row.content) && (*before - placed.height).abs() < 2.0 {
+                let is_same = Arc::ptr_eq(content, &row.content);
+                if is_same && (*before - placed.height).abs() < 2.0 {
                     *all = all.start.min(part.start)..all.end.max(part.end);
+                } else if is_same && is_all(*before, all) {
+                    // Its lines are at other places now, but none of them is new.
+                    (*before, *all) = (placed.height, 0.0..placed.height);
                 } else {
                     self.seen.insert(row.key, new);
                 }
@@ -95,7 +104,7 @@ impl Witness {
             };
             let is_seen = document.rows()[rows].iter().all(|row| {
                 let seen = self.seen.get(&row.key);
-                seen.is_some_and(|(_, height, all)| all.start < 2.0 && all.end > height - 2.0)
+                seen.is_some_and(|(_, height, all)| is_all(*height, all))
             });
             let now = cx.background_executor().now();
             // It should be 900. Between two looks, it has missed some of that.
