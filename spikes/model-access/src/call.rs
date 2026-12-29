@@ -115,7 +115,7 @@ pub struct Http {
 
 impl Http {
     pub fn new(scrubber: Scrubber, way: Way) -> Result<Self, String> {
-        #[expect(deprecated, reason = "good enough here, but Kedge should use aws-lc")]
+        #[expect(deprecated, reason = "good enough here, but Sepulkit should use aws-lc")]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))

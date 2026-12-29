@@ -1,5 +1,5 @@
 // Expect TestFailed.
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 const answer: number = 41;
 

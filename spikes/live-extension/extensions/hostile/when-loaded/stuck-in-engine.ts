@@ -1,5 +1,5 @@
 // Expect NoReply. See the other one.
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 export const reversed = new Array(4_294_967_295).reverse();
 

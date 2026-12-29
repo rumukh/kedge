@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn a_write_cut_short_is_dropped_and_the_rest_survives() {
-        let path = std::env::temp_dir().join(format!("kedge-convo-{}.jsonl", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sepulkit-convo-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let first = Item::Prompt { text: "one".into() };
         let second = Item::Prompt { text: "two".into() };

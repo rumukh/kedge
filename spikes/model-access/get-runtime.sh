@@ -14,4 +14,4 @@ tar -xzf "$archive" --strip-components=3 \
   package/prebuilds/linux-x64/copilot-runtime package/prebuilds/linux-x64/runtime.node
 tar -xzf "$archive" --strip-components=1 package/LICENSE.md
 rm "$archive"
-echo "export KEDGE_RUNTIME='$folder/copilot-runtime'"
+echo "export SEPULKIT_RUNTIME='$folder/copilot-runtime'"

@@ -1,0 +1,29 @@
+[package]
+name = "sepulkit-contain"
+description = "Starts a program of Sepulkit with limits it can't escape"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sepulkit-contain-hog"
+test = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+rustix = { workspace = true, features = ["event", "param", "process", "thread", "time"] }
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
 // Expect BadPanel. Unlike a list, the app would lay all of it out on every frame.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 export default panel({
   title: "Hostile",

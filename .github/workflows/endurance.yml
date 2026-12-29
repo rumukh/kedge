@@ -1,7 +1,7 @@
 name: endurance
 
-# Is Kedge still as good after hours as it was at the start? See
-# crates/kedge-tests/tests/desktop/endurance.rs. The summary of a run has a table with all numbers.
+# Is Sepulkit still as good after hours as it was at the start? See
+# crates/sepulkit-tests/tests/desktop/endurance.rs. The summary of a run has a table with all numbers.
 
 on:
   workflow_dispatch:
@@ -52,28 +52,28 @@ jobs:
       - name: Build everything
         shell: bash
         run: |
-          (cd crates/kedge-builder && cargo build --release --locked)
-          cargo build --release --locked -p kedge-engine
-          cargo test --release --locked -p kedge-tests --test desktop --no-run
+          (cd crates/sepulkit-builder && cargo build --release --locked)
+          cargo build --release --locked -p sepulkit-engine
+          cargo test --release --locked -p sepulkit-tests --test desktop --no-run
       - name: The endurance test
         shell: bash
         env:
-          KEDGE_ENDURANCE: ${{ inputs.minutes || 285 }}
-          KEDGE_TEST_LEAK: ${{ inputs.leak != 'nothing' && inputs.leak || '' }}
-          # The desktop app may open its window here, see crates/kedge-tests/tests/desktop.rs.
-          KEDGE_WINDOWS: 1
+          SEPULKIT_ENDURANCE: ${{ inputs.minutes || 285 }}
+          SEPULKIT_TEST_LEAK: ${{ inputs.leak != 'nothing' && inputs.leak || '' }}
+          # The desktop app may open its window here, see crates/sepulkit-tests/tests/desktop.rs.
+          SEPULKIT_WINDOWS: 1
           # So that the log says what somebody has done before something goes wrong.
-          KEDGE_TEST_TRACE: 1
+          SEPULKIT_TEST_TRACE: 1
         run: |
           mkdir report
           here="$GITHUB_WORKSPACE"
-          export KEDGE_REPORT="$here/report" KEDGE_PICTURES="$here/report/pictures"
-          export KEDGE_ENGINE="$here/target/release/kedge-engine"
-          export KEDGE_BUILDER="$here/crates/kedge-builder/target/release/kedge-builder"
-          test="cargo test --release --locked -p kedge-tests --test desktop -- endurance"
+          export SEPULKIT_REPORT="$here/report" SEPULKIT_PICTURES="$here/report/pictures"
+          export SEPULKIT_ENGINE="$here/target/release/sepulkit-engine"
+          export SEPULKIT_BUILDER="$here/crates/sepulkit-builder/target/release/sepulkit-builder"
+          test="cargo test --release --locked -p sepulkit-tests --test desktop -- endurance"
           case "$RUNNER_OS" in
             Windows)
-              export KEDGE_ENGINE="$KEDGE_ENGINE.exe" KEDGE_BUILDER="$KEDGE_BUILDER.exe"
+              export SEPULKIT_ENGINE="$SEPULKIT_ENGINE.exe" SEPULKIT_BUILDER="$SEPULKIT_BUILDER.exe"
               $test ;;
             # It has no screen, and without a window manager, no window would ever get the focus.
             Linux)

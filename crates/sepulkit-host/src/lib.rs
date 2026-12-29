@@ -1,0 +1,111 @@
+//! The background process that runs all agents of a user on one machine.
+//!
+//! Clients talk to it through the Agent Host Protocol (AHP) 1.1, see [`connection`] for what they
+//! can ask and `sepulkit_link::extension` for what Sepulkit adds. Every message ends up with whoever
+//! owns what it's about:
+//!
+//! - [`session`]: one thread for each open session, with its agent. [`sessions`] knows them all.
+//! - [`imports`]: the sessions that other programs have recorded.
+//! - [`branches`]: the chats of sub-agents, which can only be read.
+//! - [`extensions`]: programs in TypeScript that change Sepulkit while it runs.
+//! - [`shared`]: the channels that belong to no session.
+//! - [`hub`]: who gets which message, in which order, and what a client has missed.
+//! - [`devices`]: the other devices that may connect, and [`network`]: how they get in.
+//!   [`take_back`]: what ends when one of them loses its rights.
+//! - [`handover`]: how it goes on in another version of Sepulkit. [`updates`]: how another device gets
+//!   this one to the latest release.
+//!
+//! [`show`] and [`prompts`] translate between Sepulkit's agent and AHP.
+//!
+//! A crash at any moment loses nothing that a client was told about, because agents save every
+//! step before anyone hears of it. When the host starts again, unfinished sessions go on.
+
+mod branches;
+mod catalogue;
+mod connection;
+mod content;
+mod costs;
+mod customizations;
+mod devices;
+mod extensions;
+mod files;
+mod finder;
+mod handover;
+mod history;
+mod host;
+mod hub;
+mod imports;
+mod log;
+mod memory;
+mod models;
+mod names;
+mod network;
+mod once;
+mod program;
+mod prompts;
+mod rpc;
+mod session;
+mod sessions;
+mod settings;
+mod shared;
+#[doc(hidden)]
+pub mod show;
+mod sign_in;
+mod start;
+mod take_back;
+mod updates;
+mod websocket;
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use sepulkit_core::{model::ModelProvider, tool::Tool};
+pub use sepulkit_extensions::Programs;
+use sepulkit_instructions::UserFolders;
+use sepulkit_tools::Access;
+
+pub use self::{
+    program::main,
+    sign_in::{Account, SignedIn, User},
+    start::{main_with, main_with_check},
+};
+
+/// What a host works with. Tests use others.
+pub struct Parts {
+    pub models: Arc<dyn ModelProvider>,
+    pub account: Arc<dyn Account>,
+    /// What users should know while they wait for the first list of models.
+    pub first_use: &'static str,
+    /// Without the one for extensions, which comes last.
+    pub tools: Vec<Arc<dyn Tool>>,
+    /// What runs commands, in words for a model.
+    pub shell: &'static str,
+    /// Sepulkit's own programs that build and run extensions.
+    pub programs: Programs,
+    /// What extensions can do with files and programs, as far as the user has allowed it.
+    pub access: Access,
+    /// Where the user's own instructions and skills are.
+    pub user_folders: UserFolders,
+    /// The folder of GitHub Copilot's own programs. Their sessions are in the list, too. `None` if
+    /// there's none on this computer.
+    pub copilot: Option<PathBuf>,
+    /// Called with [`UserFolders::files`] after each start of a turn, because the user may have
+    /// linked other files by then. It may block for some milliseconds.
+    pub protect: Protect,
+    /// Called whenever it's likely that a tool is needed soon. It has to return at once.
+    pub warm_up: WarmUp,
+    /// A session that nobody watches is closed after this long without work.
+    pub linger: Duration,
+    /// Before Sepulkit changes to another version, commands that are running get this long. After
+    /// that, the user is asked about them.
+    pub patience: Duration,
+    /// How long images and the like stay on the disk after the last session that had them.
+    pub keep_content: Duration,
+}
+
+/// What users get.
+pub const LINGER: Duration = Duration::from_secs(60);
+pub const PATIENCE: Duration = Duration::from_secs(60);
+pub const KEEP_CONTENT: Duration = Duration::from_secs(24 * 3600);
+
+pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
+pub type WarmUp = Box<dyn Fn() + Send + Sync>;

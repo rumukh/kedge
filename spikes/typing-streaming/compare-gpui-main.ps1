@@ -5,7 +5,7 @@
 # declare the same native library, which Cargo rejects even though gpui-fast is never built.
 param(
     [string]$Revision = '9b5c8f975d1888f4d4c343af726f7a463d027bba',
-    [string]$Folder = "$env:TEMP\kedge-gpui-main"
+    [string]$Folder = "$env:TEMP\sepulkit-gpui-main"
 )
 $ErrorActionPreference = 'Stop'
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"

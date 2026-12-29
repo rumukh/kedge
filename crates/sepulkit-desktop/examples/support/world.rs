@@ -1,0 +1,555 @@
+//! A made-up host with made-up sessions. It says everything as [`Update`]s, like a real one.
+
+#![allow(dead_code)]
+
+use std::time::Duration;
+
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use jiff::Timestamp;
+use sepulkit_desktop::link::{Connection, Update};
+use sepulkit_transcript::document::Document;
+use serde_json::{Value, json};
+
+use crate::sample::{Chat, pictures};
+
+const IDLE: u32 = 1;
+const FAILED: u32 = 2;
+const WORKS: u32 = 8;
+const ASKS: u32 = 24;
+const READ: u32 = 32;
+const ARCHIVED: u32 = 64;
+
+/// What the user is looking at. Its chat has the name that a [`Chat`] gives to itself.
+pub const SESSION: &str = "ahp-session:/1";
+const CHAT: &str = "ahp-chat:/1";
+
+fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).expect("it's what the host would send")
+}
+
+fn ago(minutes: u64) -> String {
+    let time = Timestamp::now() - Duration::from_secs(60 * minutes);
+    time.to_string()
+}
+
+pub fn connected() -> Update {
+    Update::Connection(Connection::Connected { restarted: false })
+}
+
+pub fn about(sign_in: Value) -> Update {
+    about_with(sign_in, json!(null))
+}
+
+/// `change` is a change to another version that's on its way.
+pub fn about_with(sign_in: Value, change: Value) -> Update {
+    let since = Timestamp::now() - Duration::from_secs(40 * 60);
+    Update::About(from(json!({
+        "instance": "018f0000-0000-7000-8000-000000000000",
+        "version": "0.1.0",
+        "process": 1,
+        "signIn": sign_in,
+        "trustedFolders": [r"C:\work\sepulkit", r"C:\work\recipes"],
+        "model": { "id": "claude-opus-5.6", "config": { "thinkingLevel": "high" } },
+        "running": {
+            "name": VERSION,
+            "about": NEWS,
+            "since": since.as_millisecond(),
+        },
+        "change": change,
+    })))
+}
+
+pub const VERSION: &str = "20261228-0412-3f0c2b7";
+pub const NEWS: &str = "The list of sessions shows how long each agent has been working.";
+
+/// Another version is ready, but some commands are still running.
+pub fn waiting() -> Value {
+    json!({
+        "id": "018f0000-0000-7000-8000-000000000001",
+        "to": "20261228-0655-9d1e4a0",
+        "waiting": {
+            "commands": [
+                { "session": "ahp-session:/2", "title": "Run all tests five times" },
+                { "session": "ahp-session:/3", "title": "Build the site" },
+            ],
+            "asks": true,
+        },
+    })
+}
+
+pub fn signed_in() -> Value {
+    json!({ "state": "signedIn", "account": "ada", "through": null })
+}
+
+pub fn models() -> Update {
+    let model = |id: &str, name: &str, levels: &[&str], context: u64| {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "thinkingLevel": { "type": "string", "title": "Thinking", "enum": levels },
+            },
+        });
+        let mut model = json!({
+            "id": id, "provider": "sepulkit", "name": name, "maxPromptTokens": context,
+        });
+        if !levels.is_empty() {
+            model["configSchema"] = schema;
+        }
+        model
+    };
+    let all = ["low", "medium", "high", "xhigh", "max"];
+    Update::Models(from(json!([
+        model("claude-opus-5.6", "Claude Opus 5.6", &all, 200_000),
+        model("claude-sonnet-5.6", "Claude Sonnet 5.6", &all, 200_000),
+        model("claude-haiku-5.5", "Claude Haiku 5.5", &all, 200_000),
+        model("gpt-6.3-astra", "GPT-6.3 Astra", &all, 272_000),
+        model("gpt-6.2-sol", "GPT-6.2 Sol", &all, 272_000),
+        model("gpt-6-luna", "GPT-6 Luna", &all[..3], 128_000),
+        model("gemini-4-neon", "Gemini 4 Neon", &all[..3], 1_000_000),
+        model("mai-code-2-flash", "MAI Code 2 Flash", &[], 128_000),
+    ])))
+}
+
+fn summary(id: &str, title: &str, status: u32, minutes: u64, project: &str) -> Value {
+    json!({
+        "resource": format!("ahp-session:/{id}"),
+        "title": title,
+        "status": status,
+        "provider": "sepulkit",
+        "createdAt": ago(minutes + 60),
+        "modifiedAt": ago(minutes),
+        "project": { "uri": format!("file:///C:/work/{project}"), "displayName": project },
+        "workingDirectories": [format!("file:///C:/work/{project}")],
+    })
+}
+
+/// `status` is the one of the session that the user is looking at.
+pub fn sessions(status: u32) -> Update {
+    let day = 24 * 60;
+    Update::Sessions(from(json!([
+        summary("1", "Drafts survive a crash", status, 3, "sepulkit"),
+        summary(
+            "2",
+            "Measure how long the start takes",
+            WORKS,
+            11,
+            "sepulkit"
+        ),
+        summary("3", "Release notes for 0.1", ASKS, 26, "sepulkit"),
+        summary("4", "Why does the pipe close early?", IDLE, 48, "sepulkit"),
+        summary(
+            "5",
+            "Read the crash reports of last week",
+            FAILED,
+            95,
+            "sepulkit"
+        ),
+        summary(
+            "6",
+            "Rename `Place` to `Spot`",
+            IDLE | READ,
+            190,
+            "sepulkit"
+        ),
+        summary(
+            "7",
+            "Shorter words in the command line",
+            IDLE | READ,
+            day,
+            "sepulkit"
+        ),
+        summary(
+            "8",
+            "Tidy up the tests of the store",
+            IDLE | READ,
+            day + 90,
+            "sepulkit"
+        ),
+        summary(
+            "9",
+            "Try another allocator",
+            IDLE | READ,
+            2 * day,
+            "sepulkit"
+        ),
+        summary(
+            "10",
+            "Licences of all crates",
+            IDLE | READ,
+            3 * day,
+            "sepulkit"
+        ),
+        summary("11", "Draw the anchor", IDLE | READ, 4 * day, "sepulkit"),
+        summary("20", "Move the site to static pages", IDLE, 70, "website"),
+        summary(
+            "21",
+            "The menu jumps on small screens",
+            IDLE | READ,
+            5 * day,
+            "website"
+        ),
+        summary(
+            "22",
+            "Compress the pictures",
+            IDLE | READ,
+            9 * day,
+            "website"
+        ),
+        summary(
+            "30",
+            "Sort the recipes by season",
+            IDLE | READ,
+            2 * day + 50,
+            "recipes"
+        ),
+        summary(
+            "31",
+            "Import from the old app",
+            FAILED | READ,
+            12 * day,
+            "recipes"
+        ),
+        summary(
+            "40",
+            "Summary of the interviews",
+            IDLE | READ,
+            16 * day,
+            "notes"
+        ),
+        summary(
+            "50",
+            "First try with GPUI",
+            IDLE | READ | ARCHIVED,
+            40 * day,
+            "sepulkit"
+        ),
+    ])))
+}
+
+/// The devices that get in somewhere.
+pub fn guests() -> Update {
+    Update::Guests(from(json!({
+        "devices": [
+            {
+                "id": "a1", "name": "laptop", "rights": "full", "pairedAt": ago(60 * 24 * 12),
+                "connectedSince": ago(95), "lastSeen": ago(0),
+            },
+            {
+                "id": "b2", "name": "living room", "rights": "viewOnly",
+                "pairedAt": ago(60 * 24 * 3), "pairedBy": "laptop", "lastSeen": ago(60 * 26),
+            },
+        ],
+        "network": { "port": 7373 },
+    })))
+}
+
+/// The sessions on another device, which has other paths. The user is looking at the first one.
+pub fn sessions_there(status: u32) -> Update {
+    let day = 24 * 60;
+    let summary = |id: &str, title: &str, status: u32, minutes: u64, project: &str| {
+        let mut summary = summary(id, title, status, minutes, project);
+        let uri = json!(format!("file:///home/ada/{project}"));
+        summary["workingDirectories"] = json!([uri]);
+        summary["project"]["uri"] = uri;
+        summary
+    };
+    Update::Sessions(from(json!([
+        summary("1", "Drafts survive a crash", status, 5, "sepulkit"),
+        summary(
+            "2",
+            "Why is the nightly build so slow?",
+            IDLE,
+            40,
+            "sepulkit"
+        ),
+        summary("3", "Renew the certificate", IDLE | READ, 100, "gateway"),
+        summary("4", "Backups to the new disk", IDLE | READ, day, "gateway"),
+    ])))
+}
+
+/// `rights` is `full` or `viewOnly`.
+pub fn welcome(rights: &str) -> Update {
+    Update::Welcome(from(json!({
+        "instance": "018f0000-0000-7000-8000-000000000001",
+        "version": "0.1.0",
+        "process": 1,
+        "rights": rights,
+        "home": "file:///home/ada",
+        "pathStyle": "posix",
+    })))
+}
+
+pub fn away() -> Update {
+    let problem = "Can't reach server. It doesn't answer. Maybe it's off, or one of the two isn't \
+                   in the network.";
+    Update::Connection(Connection::NoHost(problem.into()))
+}
+
+/// So many quiet sessions in a few projects.
+pub fn many_sessions(count: usize) -> Update {
+    let projects = [
+        "sepulkit", "website", "recipes", "notes", "garden", "tools", "travel",
+    ];
+    let sessions = (1..=count).map(|index| {
+        let title = format!("Something that was done a while ago, number {index}");
+        let project = projects[index * index % projects.len()];
+        let status = if index % 17 == 0 { WORKS } else { IDLE | READ };
+        summary(
+            &index.to_string(),
+            &title,
+            status,
+            7 * index as u64,
+            project,
+        )
+    });
+    Update::Sessions(from(sessions.collect()))
+}
+
+/// The state of [`SESSION`]. `details` are what only Sepulkit says about it.
+pub fn session(title: &str, details: Value) -> Update {
+    Update::Session {
+        session: SESSION.into(),
+        state: from(json!({
+            "provider": "sepulkit",
+            "title": title,
+            "status": 1,
+            "lifecycle": "ready",
+            "activeClients": [],
+            "defaultChat": CHAT,
+            "chats": [{ "resource": CHAT, "title": "Chat", "status": 1, "modifiedAt": ago(3) }],
+            "workingDirectories": ["file:///C:/work/sepulkit"],
+            "_meta": { "sepulkit": details },
+        })),
+    }
+}
+
+/// A session that comes from Copilot's own app, with what its sub-agents did.
+pub fn imported(title: &str, more: Value) -> Update {
+    let mut update = session(title, more);
+    let Update::Session { state, .. } = &mut update else {
+        return update;
+    };
+    let names = [
+        "Find out where drafts are saved",
+        "Look for other places with the same mistake",
+        "Review the change",
+    ];
+    for (index, name) in (2_u64..).zip(names) {
+        state.chats.push(from(json!({
+            "resource": format!("ahp-chat:/1/{index}"),
+            "title": name,
+            "status": if index == 4 { WORKS } else { IDLE },
+            "modifiedAt": ago(40 - 5 * index),
+            "origin": { "kind": "tool", "chat": CHAT, "toolCallId": index.to_string() },
+            "interactivity": "read-only",
+        })));
+    }
+    update
+}
+
+pub fn details(is_trusted: bool, used: u64) -> Value {
+    json!({
+        "trusted": is_trusted,
+        "model": { "id": "claude-opus-5.6", "config": { "thinkingLevel": "high" } },
+        "context": { "used": used, "limit": 200_000 },
+        "cost": { "nanos": 12_400_000_000_u64, "unit": "copilot_ai_credit" },
+    })
+}
+
+pub fn chat(chat: &Chat) -> Update {
+    Update::Chat {
+        chat: CHAT.into(),
+        state: Box::new(chat.state.clone()),
+        document: Box::new(Document::new(&chat.state)),
+    }
+}
+
+/// Another level isn't free with this model.
+pub fn details_with_price() -> Value {
+    json!({
+        "trusted": true,
+        "model": { "id": "gemini-4-neon", "config": { "thinkingLevel": "medium" } },
+        "context": { "used": 214_000, "limit": 1_000_000 },
+        "cost": { "nanos": 91_300_000_000_u64, "unit": "copilot_ai_credit" },
+        "costOfNewLevel": { "nanos": 64_200_000_000_u64, "unit": "copilot_ai_credit" },
+    })
+}
+
+/// A conversation that has come to an end.
+pub fn conversation() -> Chat {
+    let start = Timestamp::now() - Duration::from_secs(34 * 60);
+    let mut chat = Chat::starting(start);
+    chat.prompt(
+        "When the app is killed while I'm typing, the last words are gone. Please make sure that \
+         a draft is **never older than a second**, and add a test.",
+    );
+    let id = chat.think("");
+    chat.thought(
+        &id,
+        "The draft is saved when the editor loses the focus. So a crash while typing loses \
+         everything since then.",
+        Some(6_000),
+    );
+    chat.say("I'll look at how drafts are saved now.");
+    chat.read(
+        "crates/sepulkit-desktop/src/store.rs",
+        "pub fn save(&self, draft: &Draft) {\n    self.sender.send(draft.clone());\n}\n",
+    );
+    chat.command(
+        "rg -n \"fn save\" crates",
+        "crates/sepulkit-desktop/src/store.rs:41",
+        0,
+        90,
+    );
+    chat.say(
+        "`Store::save` is only called when the editor loses the focus. I'll save after every \
+         change instead, but at most every 400 ms, and never on the UI thread.",
+    );
+    chat.edit(
+        "crates/sepulkit-desktop/src/store.rs",
+        "@@ -38,7 +38,13 @@\n impl Store {\n-    /// Saves the draft when the editor loses the \
+         focus.\n-    pub fn save(&self, draft: &Draft) {\n-        self.sender.send(draft.clone());\
+         \n+    /// Saves it soon, and waits for nothing.\n+    pub fn save_soon(&self, draft: Draft) \
+         {\n+        self.next.lock().replace(draft);\n+        self.wake.notify_one();\n     }\n",
+    );
+    chat.command(
+        "cargo test -p sepulkit-desktop store",
+        "running 4 tests\ntest store::a_draft_is_there_after_a_kill ... ok\ntest result: ok. 4 \
+         passed; 0 failed",
+        0,
+        8_400,
+    );
+    chat.say(
+        "A draft is now on the disk **at most 400 ms** after you've typed it.\n\n- The store \
+         keeps only the newest draft of each session and writes it on its own thread.\n- It \
+         writes to a new file first and then replaces the old one, so a crash can't leave half \
+         a draft.\n- The new test kills the app while somebody is typing:\n\n```rust\n#[test]\nfn \
+         a_draft_is_there_after_a_kill() {\n    let app = App::start();\n    app.type_text(\"half \
+         a sen\");\n    app.kill_after(Duration::from_millis(500));\n    \
+         assert_eq!(App::start().draft(), \"half a sen\");\n}\n```\n\nIt has passed 200 times in a \
+         row.",
+    );
+    chat.usage(2_100_000_000);
+    chat.end(96_000);
+    chat.prompt("Does that also work for pictures in a prompt?");
+    chat.say(
+        "Yes. A picture is saved once, under the hash of its content, before the draft that \
+         mentions it. So the draft stays small, and a picture that you've pasted is there again \
+         after a restart.",
+    );
+    chat.usage(400_000_000);
+    chat.end(7_000);
+    chat
+}
+
+/// A made-up image, right in the chat. So nobody has to load it.
+fn image(content: &[u8]) -> String {
+    format!("data:image/png;base64,{}", BASE64_STANDARD.encode(content))
+}
+
+/// A conversation about images.
+pub fn images() -> Chat {
+    let start = Timestamp::now() - Duration::from_secs(12 * 60);
+    let mut chat = Chat::starting(start);
+    let attached = |name: &str, content: &[u8]| {
+        json!({
+            "type": "resource", "label": name, "uri": image(content), "contentType": "image/png",
+        })
+    };
+    chat.start(json!({
+        "text": "The sidebar has another width since the last update. What has changed?",
+        "origin": { "kind": "user" },
+        "attachments": [
+            attached("before.png", &pictures::window(2, 1_920, 1_080)),
+            attached("after.png", &pictures::window(7, 1_920, 1_080)),
+        ],
+    }));
+    chat.say("I'll look at it in all themes.");
+    for number in 1..=9 {
+        let size = (1_600, 900 + number % 3 * 200);
+        let content = pictures::window(number as usize, size.0, size.1);
+        chat.look_at(&format!("shots/theme-{number}.png"), &image(&content));
+    }
+    chat.say("The sidebar had lost its width. And here's a picture for the start page:");
+    let landscape = image(&pictures::landscape(0, 1_536, 1_024));
+    let title = "Generate an image: a quiet landscape in the evening";
+    chat.make_images("image_generation", title, &[&landscape]);
+    chat.say("Shall I put it into the app?");
+    chat.usage(230_000_000);
+    chat.end(74_000);
+    chat.start(json!({
+        "text": "And this one?",
+        "origin": { "kind": "user" },
+        "attachments": [
+            attached("logo on nothing.png", &pictures::drawing(600, 300)),
+            attached("half of it.png", &pictures::drawing(600, 300)[..900]),
+        ],
+    }));
+    chat.say("The first one is a drawing without a background. The second one is damaged.");
+    chat.usage(40_000_000);
+    chat.end(9_000);
+    chat
+}
+
+/// The agent is at work, and two more prompts wait.
+pub fn at_work() -> Chat {
+    let mut chat = conversation();
+    chat.prompt("Then do the same for the scroll position of every session.");
+    let id = chat.think("");
+    chat.thought(&id, "Where is the scroll position?", Some(3_000));
+    chat.say(
+        "The transcript knows the position as a turn and an offset, so it can be saved next to \
+         the draft. I'll add it to the store and then run all tests.",
+    );
+    chat.read(
+        "crates/sepulkit-transcript/src/scroll.rs",
+        "pub struct Scroll {}\n",
+    );
+    let id = chat.plan("shell");
+    chat.run(
+        &id,
+        "Run cargo test --workspace",
+        json!({ "command": "cargo test --workspace" }),
+    );
+    chat.print(
+        &id,
+        "   Compiling sepulkit-desktop v0.1.0\n    Finished in 12.41s\n     Running 212 tests",
+    );
+    let wait = |chat: &mut Chat, id: &str, kind: &str, text: &str| {
+        chat.act(json!({
+            "type": "chat/pendingMessageSet",
+            "kind": kind,
+            "id": id,
+            "message": { "text": text, "origin": { "kind": "user" } },
+        }));
+    };
+    wait(&mut chat, "w1", "queued", "Update the README, too");
+    wait(
+        &mut chat,
+        "w2",
+        "queued",
+        "And then commit everything with a short message",
+    );
+    wait(
+        &mut chat,
+        "w0",
+        "steering",
+        "Leave out the archived sessions",
+    );
+    chat
+}
+
+/// The agent wants to do something that the user has to allow.
+pub fn asking() -> Chat {
+    let mut chat = conversation();
+    chat.prompt("Fine. Publish it.");
+    chat.say("Everything is committed. I'd now push the branch and make a release from it.");
+    let id = chat.plan("shell");
+    chat.ask(
+        &id,
+        "Run git push origin main --tags",
+        json!({ "command": "git push origin main --tags" }),
+        "This publishes commits and tags. Other people may have them right after that.",
+    );
+    chat
+}

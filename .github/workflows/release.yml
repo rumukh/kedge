@@ -10,12 +10,12 @@ on:
       - .github/workflows/release.yml
       - Cargo.toml
       - installer/**
-      - crates/kedge-package/**
-      - crates/kedge-launcher/**
-      - crates/kedge-supervisor/**
-      - crates/kedge-cli/src/install.rs
-      - crates/kedge-cli/src/uninstall.rs
-      - crates/kedge-cli/src/update.rs
+      - crates/sepulkit-package/**
+      - crates/sepulkit-launcher/**
+      - crates/sepulkit-supervisor/**
+      - crates/sepulkit-cli/src/install.rs
+      - crates/sepulkit-cli/src/uninstall.rs
+      - crates/sepulkit-cli/src/update.rs
   workflow_dispatch:
 
 permissions:
@@ -46,7 +46,7 @@ jobs:
         run: rustup toolchain install
       - id: number
         run: |
-          number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kedge-cli").version')
+          number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sepulkit-cli").version')
           IFS=. read -r major minor patch <<< "${number%%-*}"
           if [[ "$GITHUB_REF" != refs/tags/* ]]; then
             released=$(git ls-remote --tags origin "refs/tags/v$number")
@@ -99,10 +99,10 @@ jobs:
           ISCC: ${{ steps.inno.outputs.program }}
         run: |
           make() {
-            cargo run --quiet --locked --package kedge-package -- release --target x86_64-pc-windows-msvc \
+            cargo run --quiet --locked --package sepulkit-package -- release --target x86_64-pc-windows-msvc \
               --folder "$1" --number "$2" --commit "$GITHUB_SHA" ${3:+--about "$3"}
-            MSYS2_ARG_CONV_EXCL="*" "$ISCC" /Q "/DNumber=$2" "/DRelease=$(cygpath -w "$PWD/$1/kedge-windows-x86_64")" \
-              "/O$(cygpath -w "$PWD/$1")" installer/kedge.iss
+            MSYS2_ARG_CONV_EXCL="*" "$ISCC" /Q "/DNumber=$2" "/DRelease=$(cygpath -w "$PWD/$1/sepulkit-windows-x86_64")" \
+              "/O$(cygpath -w "$PWD/$1")" installer/sepulkit.iss
           }
           make release "$NUMBER" "$ABOUT"
           make next "$NEXT" "Only for a test."
@@ -110,14 +110,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
-          path: release/kedge-*.*
+          path: release/sepulkit-*.*
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: only-for-tests-windows
-          path: next/kedge-*.*
+          path: next/sepulkit-*.*
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -147,7 +147,7 @@ jobs:
           ABOUT: ${{ needs.number.outputs.about }}
         run: |
           make() {
-            cargo run --quiet --locked --package kedge-package -- release --target x86_64-unknown-linux-gnu \
+            cargo run --quiet --locked --package sepulkit-package -- release --target x86_64-unknown-linux-gnu \
               --folder "$1" --number "$2" --commit "$GITHUB_SHA" ${3:+--about "$3"}
           }
           make release "$NUMBER" "$ABOUT"
@@ -156,14 +156,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux
-          path: release/kedge-*.*
+          path: release/sepulkit-*.*
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: only-for-tests-linux
-          path: next/kedge-*.*
+          path: next/sepulkit-*.*
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -210,8 +210,8 @@ jobs:
           NEXT: ${{ needs.number.outputs.next }}
           ABOUT: ${{ needs.number.outputs.about }}
         run: |
-          cargo run --quiet --locked --package kedge-package -- list --folder release --number "$NUMBER" ${ABOUT:+--about "$ABOUT"}
-          cargo run --quiet --locked --package kedge-package -- list --folder next --number "$NEXT" --about "Only for a test."
+          cargo run --quiet --locked --package sepulkit-package -- list --folder release --number "$NUMBER" ${ABOUT:+--about "$ABOUT"}
+          cargo run --quiet --locked --package sepulkit-package -- list --folder next --number "$NEXT" --about "Only for a test."
           cat release/release.json release/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -304,7 +304,7 @@ jobs:
       - name: Leave out what nobody has
         shell: bash
         run: "[ ! -f both/before/none.txt ] || rm -r both/before"
-      - name: As a service, for somebody who has never used Kedge
+      - name: As a service, for somebody who has never used Sepulkit
         env:
           FIRST: ${{ needs.number.outputs.number }}
           NEXT: ${{ needs.number.outputs.next }}
@@ -359,13 +359,13 @@ jobs:
           {
             echo "$ABOUT"
             echo
-            echo "- **Windows:** \`kedge-windows-x86_64-setup.exe\`. It isn't signed, so Windows asks whether you want to run it: *More info*, then *Run anyway*."
-            echo "- **Linux, without a screen:** \`kedge-linux-x86_64.tar.gz\`, see [Kedge on a server](https://github.com/$GH_REPO/blob/v$NUMBER/docs/server.md)."
-            echo "- **You have Kedge already?** \`kedge update\`"
+            echo "- **Windows:** \`sepulkit-windows-x86_64-setup.exe\`. It isn't signed, so Windows asks whether you want to run it: *More info*, then *Run anyway*."
+            echo "- **Linux, without a screen:** \`sepulkit-linux-x86_64.tar.gz\`, see [Sepulkit on a server](https://github.com/$GH_REPO/blob/v$NUMBER/docs/server.md)."
+            echo "- **You have Sepulkit already?** \`sepulkit update\`"
             echo
             echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has the hashes of all files."
           } > notes.md
           kind=(); [[ "$NUMBER" != *-* ]] || kind=(--prerelease)
           # It only becomes visible when all files are there.
-          gh release create "v$NUMBER" --draft --verify-tag --title "Kedge $NUMBER" --notes-file notes.md "${kind[@]}" release/*
+          gh release create "v$NUMBER" --draft --verify-tag --title "Sepulkit $NUMBER" --notes-file notes.md "${kind[@]}" release/*
           gh release edit "v$NUMBER" --draft=false

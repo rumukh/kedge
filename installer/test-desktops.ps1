@@ -1,7 +1,7 @@
-# Whether the window of Kedge stays on its virtual desktop when Kedge changes to another version.
+# Whether the window of Sepulkit stays on its virtual desktop when Sepulkit changes to another version.
 #
 # Windows only answers questions about these desktops to the user who sees them. On the computers of
-# CI, that's an administrator, so here, Kedge gets a folder of its own and is allowed to run as one.
+# CI, that's an administrator, so here, Sepulkit gets a folder of its own and is allowed to run as one.
 
 param(
     # These have the archives of both releases, see `test.ps1`.
@@ -14,10 +14,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $env:CI) { throw 'This opens windows and virtual desktops. Only CI should do that.' }
 
-$place = Join-Path ([IO.Path]::GetTempPath()) 'kedge-desktops'
-New-Item -ItemType Directory "$place\kedge", $Results -Force | Out-Null
-$env:KEDGE_FOLDER = "$place\kedge"
-'{ "administrator": true }' | Set-Content "$env:KEDGE_FOLDER\settings.json"
+$place = Join-Path ([IO.Path]::GetTempPath()) 'sepulkit-desktops'
+New-Item -ItemType Directory "$place\sepulkit", $Results -Force | Out-Null
+$env:SEPULKIT_FOLDER = "$place\sepulkit"
+'{ "administrator": true }' | Set-Content "$env:SEPULKIT_FOLDER\settings.json"
 
 function Say([string] $what) { Write-Host "$((Get-Date).ToString('HH:mm:ss')) $what" }
 function Assert([bool] $isTrue, [string] $what) {
@@ -74,7 +74,7 @@ public static class Desktops {
 function Get-Window([string] $version) {
     $end = (Get-Date).AddSeconds(90)
     while ((Get-Date) -lt $end) {
-        $apps = @(Get-Process | Where-Object { $_.Path -like "$place\*\kedge-desktop.exe" -and $_.MainWindowHandle -ne 0 })
+        $apps = @(Get-Process | Where-Object { $_.Path -like "$place\*\sepulkit-desktop.exe" -and $_.MainWindowHandle -ne 0 })
         if ($apps.Count -eq 1 -and $apps[0].Path -like "*\versions\$version\*") {
             Say "- the window of $version is the only one"
             return $apps[0].MainWindowHandle
@@ -86,15 +86,15 @@ function Get-Window([string] $version) {
 
 function Install([string] $which) {
     New-Item -ItemType Directory "$place\$which" | Out-Null
-    tar -xzf "$Folder\$which\kedge-windows-x86_64.tar.gz" -C "$place\$which"
-    & "$place\$which\kedge-windows-x86_64\kedge.exe" install 2>&1 | Write-Host
+    tar -xzf "$Folder\$which\sepulkit-windows-x86_64.tar.gz" -C "$place\$which"
+    & "$place\$which\sepulkit-windows-x86_64\sepulkit.exe" install 2>&1 | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "$which can't be installed." }
     (Get-Content "$Folder\$which\release.json" | ConvertFrom-Json).number
 }
 
 try {
     $first = Install 'first'
-    Start-Process "$env:KEDGE_FOLDER\bin\kedge-desktop.exe"
+    Start-Process "$env:SEPULKIT_FOLDER\bin\sepulkit-desktop.exe"
     $window = Get-Window $first
     Start-Sleep 2
     $desktop = [Desktops]::Of($window)
@@ -116,10 +116,10 @@ try {
     Save-Picture 'back'
 } catch {
     try { Save-Picture 'failed' } catch { Say "no picture: $_" }
-    Copy-Item "$env:KEDGE_FOLDER\logs" "$Results\desktops-logs" -Recurse -Force -ErrorAction SilentlyContinue
+    Copy-Item "$env:SEPULKIT_FOLDER\logs" "$Results\desktops-logs" -Recurse -Force -ErrorAction SilentlyContinue
     throw
 } finally {
-    & "$place\first\kedge-windows-x86_64\kedge.exe" uninstall --yes --with-data 2>&1 | Write-Host
-    Remove-Item Env:KEDGE_FOLDER
+    & "$place\first\sepulkit-windows-x86_64\sepulkit.exe" uninstall --yes --with-data 2>&1 | Write-Host
+    Remove-Item Env:SEPULKIT_FOLDER
 }
 Say 'All is well.'

@@ -1,4 +1,4 @@
-import { button, column, list, panel, row } from "kedge";
+import { button, column, list, panel, row } from "sepulkit";
 
 /** Changed by the measurement, so that every version is new. */
 const VERSION: number = 0;

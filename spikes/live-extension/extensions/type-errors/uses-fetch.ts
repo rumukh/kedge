@@ -1,4 +1,4 @@
-import { button, panel } from "kedge";
+import { button, panel } from "sepulkit";
 
 export default panel({
   title: "Broken",

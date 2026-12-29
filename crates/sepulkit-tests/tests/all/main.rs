@@ -1,0 +1,36 @@
+//! Tests of the whole of Sepulkit. Every test starts a real host, see `rig`.
+
+mod beyond;
+mod boards;
+mod changes;
+mod cli;
+mod connections;
+#[allow(dead_code)]
+#[path = "../../../sepulkit-import/tests/import/copilot.rs"]
+mod copilot;
+mod extension_commands;
+mod extension_kills;
+mod extensions;
+mod imports;
+mod kills;
+mod leaks;
+mod lockout;
+#[cfg(target_os = "linux")]
+mod network;
+mod outbox;
+mod pair;
+#[path = "../../../sepulkit-extensions/tests/all/programs.rs"]
+mod programs;
+mod published;
+mod raw;
+mod real;
+mod releases;
+mod remote;
+mod rig;
+#[cfg(unix)]
+mod service;
+mod sessions;
+mod speed;
+mod terminal;
+mod updates;
+mod versions;
