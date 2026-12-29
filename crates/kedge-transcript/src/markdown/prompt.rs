@@ -20,29 +20,38 @@ const LONG_LINE: usize = 4_000;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Piece {
     pub text: Rich,
+    /// Where it is in the prompt.
+    pub range: Range<usize>,
     /// Its first line started in the piece before.
     pub continues: bool,
     /// If it's in a block of code: whether it's the first and the last piece of that.
     pub code: Option<(bool, bool)>,
 }
 
-/// Everything of a prompt. There's always at least one piece.
-pub fn pieces(text: &str) -> Vec<Piece> {
+/// Everything of a prompt. There's always at least one piece. `stops` are places in there, in order.
+/// After a line with one of them, something else begins a new piece, but a block of code stays as it
+/// is.
+pub fn pieces(text: &str, stops: &[usize]) -> Vec<Piece> {
     let mut pieces = Vec::new();
     for Part {
+        start,
         text,
         is_code,
         has_end,
-    } in parts(text)
+    } in parts(text, stops)
     {
         let cuts = match is_code {
             true => code::pieces(text, Some(Language::Markdown)),
             false => ordinary(text),
         };
         let last = cuts.len() - 1;
+        let mut end = start;
         for (index, piece) in cuts.into_iter().enumerate() {
             let (is_first, is_last) = (index == 0, index == last);
             let mut text = piece.text;
+            // Between two lines, there's the end of the first one.
+            let start = end + usize::from(!is_first && !piece.continues);
+            end = start + text.source().len();
             if is_code {
                 // Only what's between the two lines with the backticks is code.
                 let whole = text.text().len();
@@ -55,6 +64,7 @@ pub fn pieces(text: &str) -> Vec<Piece> {
             }
             pieces.push(Piece {
                 text,
+                range: start..end,
                 continues: piece.continues,
                 code: is_code.then_some((is_first, is_last)),
             });
@@ -63,39 +73,56 @@ pub fn pieces(text: &str) -> Vec<Piece> {
     pieces
 }
 
-/// A block of code, with the lines that surround it, or everything between two of them.
+/// A block of code, with the lines that surround it, or some lines between two of them.
 struct Part<'a> {
+    /// Where it is.
+    start: usize,
     text: &'a str,
     is_code: bool,
     /// The end of the block is there.
     has_end: bool,
 }
 
-fn parts(text: &str) -> Vec<Part<'_>> {
+fn parts<'a>(text: &'a str, stops: &[usize]) -> Vec<Part<'a>> {
+    let part = |range: Range<usize>, code: Option<bool>| Part {
+        start: range.start,
+        text: &text[range],
+        is_code: code.is_some(),
+        has_end: code == Some(true),
+    };
+    let others = |range: Range<usize>| {
+        let lines = lines_up_to(text, range, stops).into_iter();
+        lines.map(|lines| part(lines, None))
+    };
     let mut parts = Vec::new();
     let mut start = 0;
     for (block, has_end) in blocks(text) {
         if block.start > start {
-            parts.push(Part {
-                text: &text[start..block.start - 1],
-                is_code: false,
-                has_end: true,
-            });
+            parts.extend(others(start..block.start - 1));
         }
         start = block.end + 1;
-        parts.push(Part {
-            text: &text[block],
-            is_code: true,
-            has_end,
-        });
+        parts.push(part(block, Some(has_end)));
     }
-    if let Some(rest) = text.get(start..) {
-        parts.push(Part {
-            text: rest,
-            is_code: false,
-            has_end: false,
-        });
+    if start <= text.len() {
+        parts.extend(others(start..text.len()));
     }
+    parts
+}
+
+/// Cuts a part of a text after each line that has a stop.
+fn lines_up_to(text: &str, range: Range<usize>, stops: &[usize]) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
+    let mut start = range.start;
+    for &stop in stops.iter().filter(|stop| **stop <= range.end) {
+        // There can be another one in the same line.
+        if stop >= start
+            && let Some(end) = text[stop..range.end].find('\n')
+        {
+            parts.push(start..stop + end);
+            start = stop + end + 1;
+        }
+    }
+    parts.push(start..range.end);
     parts
 }
 
@@ -221,7 +248,7 @@ mod tests {
             }
             shown + if before == Style::default() { "" } else { "}" }
         };
-        pieces(text).iter().map(show).collect()
+        pieces(text, &[]).iter().map(show).collect()
     }
 
     #[test]
@@ -294,14 +321,27 @@ mod tests {
             let text: String = (0..count)
                 .map(|_| parts[random.below(parts.len())])
                 .collect();
+            let mut stops: Vec<usize> = (0..random.below(4))
+                .map(|_| text.floor_char_boundary(random.below(text.len() + 1)))
+                .collect();
+            stops.sort_unstable();
             let mut written = String::new();
-            for (index, piece) in pieces(&text).iter().enumerate() {
+            let pieces = pieces(&text, &stops);
+            for (index, piece) in pieces.iter().enumerate() {
                 if index > 0 && !piece.continues {
                     written.push('\n');
                 }
+                assert_eq!(piece.range.start, written.len());
                 written.push_str(piece.text.source());
+                assert_eq!(piece.range.end, written.len());
             }
             assert_eq!(written, text);
+            // Nothing comes between a stop and the end of its line, except in a block of code.
+            for stop in stops {
+                let piece = pieces.iter().find(|piece| piece.range.end >= stop).unwrap();
+                let rest = &text[stop..piece.range.end];
+                assert!(piece.code.is_some() || !rest.contains('\n'), "{rest:?}");
+            }
         }
     }
 
@@ -322,7 +362,7 @@ mod tests {
         ] {
             let text = part.repeat(100_000 / part.len());
             let start = Instant::now();
-            pieces(&text);
+            pieces(&text, &[]);
             let took = start.elapsed();
             assert!(took < Duration::from_secs(10), "{part:?} took {took:?}");
         }
@@ -332,7 +372,7 @@ mod tests {
     fn what_was_written_can_be_copied() {
         let code: String = (0..100).map(|line| format!("\tline {line}\n")).collect();
         let text = format!("See **this**:\n\n```\n{code}```\n\nand\n- more\n\n```\nx");
-        let pieces = pieces(&text);
+        let pieces = pieces(&text, &[]);
         let edges: Vec<_> = pieces.iter().map(|piece| piece.code).collect();
         let (first, middle, last) = (
             Some((true, false)),

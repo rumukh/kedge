@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use crate::{
     call::{Detail, Known, Section, Status, Tool},
     drawings::Subject,
+    gallery::{Gallery, Image, Kind},
     markdown::Block,
     parts::View,
     rich::Rich,
@@ -30,6 +31,10 @@ pub(super) enum Place {
     Block(u32),
     Line,
     Detail(Section, u32),
+    /// The images of a call.
+    Images,
+    /// Those of all calls in a group.
+    Strip,
     /// Something that an extension has drawn, see `parts`. If that's a block of code in a text, this
     /// has its number.
     Drawn(u32, u64),
@@ -131,6 +136,8 @@ pub enum Content {
     Line(Line),
     /// A part of an open call, or of what the user is asked about.
     Detail(Detail),
+    /// What calls have returned that can be seen.
+    Images(Gallery),
     /// The start of something that an extension has drawn.
     Drawn(Drawn),
     /// Something in there. It can have several texts.
@@ -164,6 +171,9 @@ pub struct Prompt {
     pub continues: bool,
     /// If it's in a block of code: whether it's the first and the last piece of that.
     pub code: Option<(bool, bool)>,
+    /// They're below the text of this piece, and large.
+    pub images: Vec<Image>,
+    /// The names of everything else that came with it, in the last piece.
     pub attachments: Vec<String>,
     /// If it's long: what a click on its last line does.
     pub fold: Option<String>,
@@ -351,10 +361,22 @@ impl Content {
             Self::Failure(failure) => Some(&failure.text),
             Self::View(_)
             | Self::Drawn(_)
+            | Self::Images(_)
             | Self::Older(_)
             | Self::Choice(_)
             | Self::Footer(_)
             | Self::Working(_) => None,
+        }
+    }
+
+    /// The images in there, if there are any, and how they're shown.
+    pub fn images(&self) -> Option<(Kind, &[Image])> {
+        match self {
+            Self::Images(gallery) => Some((gallery.kind, &gallery.images)),
+            Self::Prompt(prompt) if !prompt.images.is_empty() => {
+                Some((Kind::Large, &prompt.images))
+            }
+            _ => None,
         }
     }
 }

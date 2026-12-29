@@ -7,6 +7,7 @@ use super::*;
 use crate::{
     call::{Detail, Known},
     drawings::{Painter, Painters},
+    gallery::Image,
     markdown::Kind,
     random::{Random, Talk},
     sample::{Chat, question},
@@ -14,6 +15,7 @@ use crate::{
 };
 
 mod drawings;
+mod images;
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
 fn show(document: &Document) -> Vec<String> {
@@ -58,7 +60,10 @@ fn show_content(content: &Content) -> String {
             for attachment in &prompt.attachments {
                 shown.push_str(&format!(" [{attachment}]"));
             }
-            shown
+            shown + &show_images(&prompt.images)
+        }
+        Content::Images(gallery) => {
+            format!("{:?}{}", gallery.kind, show_images(&gallery.images))
         }
         Content::Block { block, is_thought } => {
             let kind = match &block.kind {
@@ -146,6 +151,16 @@ fn show_content(content: &Content) -> String {
                 .to_owned()
         }
     }
+}
+
+fn show_images(images: &[Image]) -> String {
+    let show = |image: &Image| {
+        let size = image
+            .size
+            .map(|(width, height)| format!(" {width}x{height}"));
+        format!(" <{}{}>", image.name, size.unwrap_or_default())
+    };
+    images.iter().map(show).collect()
 }
 
 /// Follows a chat, and checks after each step that everything is right.

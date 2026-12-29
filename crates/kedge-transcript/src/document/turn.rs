@@ -3,21 +3,21 @@
 use std::{ops::Range, slice, sync::Arc};
 
 use ahp_types::state::{
-    ActiveTurn, Message, MessageAttachment, MessageKind, ResponsePart, Turn as EndedTurn,
-    TurnState, UsageInfo,
+    ActiveTurn, Message, MessageKind, ResponsePart, Turn as EndedTurn, TurnState, UsageInfo,
 };
 use jiff::Timestamp;
-use kedge_link::extension::{self, MessageExtra, UsageExtra};
+use kedge_link::extension::{self, UsageExtra};
 
 use super::{
     Around, Models, Sent, Wish,
     item::{self, About, Context, Item, Kind},
-    row::{Content, End, Footer, Frame, Gap, Key, Line, Place, Prompt, Row, Time, What, Working},
+    prompt,
+    row::{Content, End, Footer, Frame, Gap, Key, Line, Place, Row, Time, What, Working},
 };
 use crate::{
     call::{Status, Tool},
     drawings::Subject,
-    markdown::prompt,
+    gallery::{self, Gallery, Image},
     rich::Rich,
     safe, words,
 };
@@ -27,14 +27,6 @@ const LEAST_IN_GROUP: usize = 3;
 
 /// How many failures of a closed group are shown. The others are only counted.
 const MOST_PROBLEMS: usize = 3;
-
-/// A prompt with more lines than this is folded, and then so many are left.
-const LONG_PROMPT: usize = 24;
-const START_OF_PROMPT: usize = 16;
-
-/// How much is shown of the name of who has written a prompt, in characters. The prompt itself
-/// needs the space.
-const LONGEST_NAME: usize = 40;
 
 /// A turn, whether it's over or not.
 pub struct View<'a> {
@@ -115,8 +107,15 @@ struct Chunk {
     is_last: bool,
     count: usize,
     last: Option<Row>,
-    /// The line of a group.
-    head: Option<Row>,
+    head: Option<Head>,
+}
+
+/// What stands for several steps, whether they're visible or not.
+#[derive(Clone)]
+struct Head {
+    line: Row,
+    /// The images that the agent has looked at.
+    images: Option<Row>,
 }
 
 impl Turn {
@@ -309,7 +308,8 @@ impl Turn {
         if is_same {
             rows.keep(self.prompt.len(), self.prompt.last());
         } else {
-            self.prompt = self.prompt_rows(context);
+            let is_open = context.open.contains(&prompt::key(self.number, 0));
+            self.prompt = prompt::rows(self.number, &self.message, self.since, is_open);
             rows.add(&self.prompt, 0);
         }
 
@@ -336,16 +336,22 @@ impl Turn {
                 let line = group(&self.items[at..end], is_last);
                 head = line.map(|line| {
                     let key = self.items[at].key(self.number, Place::Group);
-                    let old = old.iter().filter_map(|chunk| chunk.head.as_ref());
-                    let is_open = context.open.contains(&key);
-                    let line = Content::Line(Line {
-                        is_open: Some(is_open),
-                        ..line
+                    let is_open = Some(context.open.contains(&key));
+                    let line = Content::Line(Line { is_open, ..line });
+                    let old = || old.iter().filter_map(|chunk| chunk.head.as_ref());
+                    let images = self.strip(at..end).map(|images| {
+                        let key = self.items[at].key(self.number, Place::Strip);
+                        other(key, images, old().filter_map(|head| head.images.as_ref()))
                     });
-                    other(key, line, old)
+                    Head {
+                        line: other(key, line, old().map(|head| &head.line)),
+                        images,
+                    }
                 });
                 self.lay_out_steps(at..end, head.as_ref(), is_last, context, &mut rows);
             } else {
+                // It may have been a step until it returned something for the user.
+                self.items[at].set_grouped(false);
                 let (made, same) = self.items[at].rows(context);
                 match before {
                     Some(_) if same > 0 => {
@@ -380,81 +386,41 @@ impl Turn {
         (rows.kept, rows.rows)
     }
 
-    /// The rows of several steps in a row. `head` is the line of their group, if they are one.
+    /// All images that the agent has looked at in these steps.
+    fn strip(&self, items: Range<usize>) -> Option<Content> {
+        let images = self.items[items].iter().flat_map(Item::images);
+        let images: Vec<Image> = images.cloned().collect();
+        let kind = gallery::Kind::Strip;
+        (!images.is_empty()).then(|| Content::Images(Gallery { kind, images }))
+    }
+
+    /// The rows of several steps in a row, below what stands for their group, if they are one.
     fn lay_out_steps(
         &mut self,
         items: Range<usize>,
-        head: Option<&Row>,
+        head: Option<&Head>,
         is_last: bool,
         context: &mut Context,
         rows: &mut Rows,
     ) {
-        rows.add(head.map_or(&[], slice::from_ref), 0);
-        let is_open = head.is_none_or(|head| context.open.contains(&head.key));
+        if let Some(head) = head {
+            rows.add(slice::from_ref(&head.line), 0);
+            rows.add(head.images.as_slice(), 1);
+        }
+        let is_open = head.is_none_or(|head| context.open.contains(&head.line.key));
         let level = head.is_some().into();
         let visible = match is_open {
             true => vec![true; items.len()],
             false => outstanding(&self.items[items.clone()], self.number, context, is_last),
         };
         for (item, is_visible) in self.items[items].iter_mut().zip(visible) {
+            item.set_grouped(head.is_some());
             if is_visible && !item.is_invisible() {
                 rows.add(item.rows(context).0, level);
             } else {
                 item.hide();
             }
         }
-    }
-
-    fn prompt_rows(&self, context: &Context) -> Vec<Row> {
-        let text = safe::text(self.message.text.trim_end());
-        let count = text.split('\n').count();
-        let key = |number| Key {
-            turn: self.number,
-            part: 0,
-            place: Place::Prompt(number),
-        };
-        let is_long = count > LONG_PROMPT;
-        let is_open = context.open.contains(&key(0));
-        let mut shown = &*text;
-        if is_long && !is_open {
-            let mut ends = text.match_indices('\n').map(|(end, _)| end);
-            shown = &text[..ends.nth(START_OF_PROMPT - 1).unwrap_or(text.len())];
-        }
-        let author = author(&self.message);
-        let attachments = self.message.attachments.iter().flatten();
-        let mut attachments: Vec<String> = attachments.map(label).collect();
-        let pieces = prompt::pieces(shown);
-        let last = pieces.len() - 1;
-        let pieces = pieces.into_iter().enumerate().map(|(index, piece)| {
-            let is_last = index == last;
-            let prompt = Prompt {
-                text: piece.text,
-                author: author.clone(),
-                at: self.since,
-                is_first: index == 0,
-                is_last,
-                continues: piece.continues,
-                code: piece.code,
-                attachments: match is_last {
-                    true => std::mem::take(&mut attachments),
-                    false => Vec::new(),
-                },
-                fold: (is_last && is_long).then(|| match is_open {
-                    true => "Show less".into(),
-                    false => format!("Show all {}", words::count(count, "line", "lines")),
-                }),
-            };
-            Row {
-                key: key(index as u32),
-                gap: if index == 0 { Gap::Turn } else { Gap::None },
-                level: 0,
-                frame: Frame::None,
-                subject: None,
-                is_wanted: false,
-                content: Arc::new(Content::Prompt(prompt)),
-            }
-        });
-        pieces.collect()
     }
 
     fn working(&self, around: &Around) -> Option<Content> {
@@ -568,6 +534,11 @@ impl Rows {
 fn gap(before: &Row, row: &Row) -> Gap {
     match (&*before.content, &*row.content) {
         (Content::Line(_), Content::Line(_)) => Gap::Tiny,
+        // They're about the line above them.
+        (Content::Line(_), Content::Images(_)) => Gap::Small,
+        (Content::Images(gallery), Content::Line(_)) if gallery.kind == gallery::Kind::Strip => {
+            Gap::Small
+        }
         (Content::Prompt(_), _) => Gap::Large,
         (_, Content::Block { .. }) if row.gap == Gap::Large => Gap::Large,
         _ => Gap::Medium,
@@ -663,37 +634,4 @@ fn outstanding(items: &[Item], turn: u32, context: &Context, is_last: bool) -> V
         }
     }
     visible
-}
-
-/// Who has written a prompt, if it wasn't the user.
-fn author(message: &Message) -> Option<String> {
-    let (who, extension) = match &message.origin.kind {
-        MessageKind::User => return None,
-        MessageKind::Agent => ("Another agent", None),
-        MessageKind::Tool => ("A tool", Some("The extension")),
-        MessageKind::Automation => ("An automation", None),
-        MessageKind::SystemNotification => ("Kedge", None),
-        MessageKind::Unknown(_) => ("Somebody else", None),
-    };
-    let extra: Option<MessageExtra> = extension::from_meta(message.meta.as_ref());
-    let name = extra.map_or(String::new(), |extra| {
-        safe::joined(&extra.sender, LONGEST_NAME)
-    });
-    Some(match extension {
-        _ if name.is_empty() => who.to_owned(),
-        Some(extension) => format!("{extension} {name}"),
-        None => format!("{who}, “{name}”"),
-    })
-}
-
-fn label(attachment: &MessageAttachment) -> String {
-    let label = match attachment {
-        MessageAttachment::Simple(it) => &it.label,
-        MessageAttachment::EmbeddedResource(it) => &it.label,
-        MessageAttachment::Resource(it) => &it.label,
-        MessageAttachment::Annotations(it) => &it.label,
-        MessageAttachment::Chat(it) => &it.label,
-        MessageAttachment::Unknown(_) => "Something that this version of Kedge doesn't know",
-    };
-    safe::line(label)
 }

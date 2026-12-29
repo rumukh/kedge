@@ -40,6 +40,7 @@ impl Talk {
                 0 => chat.forget_older(1 + random.below(3)),
                 1 => chat.load_older(1 + random.below(4)),
                 2 if Self::has_failed(chat) => chat.resume(),
+                3 => chat.start(any_images(random)),
                 _ => chat.prompt(["Go", "More\nlines", ""][random.below(3)]),
             }
             return;
@@ -95,7 +96,16 @@ impl Talk {
             }
             return;
         }
-        match random.below(23) {
+        match random.below(26) {
+            23 | 24 => {
+                let number = random.below(4);
+                chat.look_at(&format!("{number}.png"), &format!("x:/image/{number}"));
+            }
+            25 => {
+                let images = ["x:/image/5", "x:/image/6", "x:/image/7"];
+                let some = &images[random.below(images.len())..];
+                chat.make_images(["draw_image", "look"][random.below(2)], "Do it", some);
+            }
             20 | 21 => {
                 let tool = ["charts.costs", "charts.days", "todo.list"][random.below(3)];
                 chat.show(tool, any_view(random));
@@ -172,6 +182,37 @@ impl Talk {
             chat.finish_large(&id, &format!("x:/{id}"), 90_000);
         }
     }
+}
+
+/// Something that the user has sent with images.
+fn any_images(random: &mut Random) -> Value {
+    let count = 1 + random.below(5);
+    let images = (0..count).map(|number| {
+        let mut image = json!({
+            "type": "resource",
+            "label": format!("Image {number}"),
+            "uri": format!("x:/image/{number}"),
+            "contentType": "image/png",
+        });
+        if random.below(2) == 0 {
+            let side = |random: &mut Random| 1 + random.below(900);
+            let (width, height) = (side(random), side(random));
+            image["_meta"] = json!({ "kedge": { "width": width, "height": height } });
+        }
+        image
+    });
+    let images: Vec<Value> = images.collect();
+    let texts = [
+        "",
+        "Look",
+        "See [Image 0] and\n[Image 1].\n\nBye",
+        "```\n[Image 0]\n```\nx",
+    ];
+    json!({
+        "text": texts[random.below(texts.len())],
+        "origin": { "kind": "user" },
+        "attachments": images,
+    })
 }
 
 /// What an extension wants the user to see. Not all of it can be drawn.

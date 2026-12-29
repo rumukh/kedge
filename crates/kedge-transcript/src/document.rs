@@ -26,6 +26,7 @@ use crate::{
 mod drawing;
 mod item;
 mod position;
+mod prompt;
 mod row;
 mod turn;
 

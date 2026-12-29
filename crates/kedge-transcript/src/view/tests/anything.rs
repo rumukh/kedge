@@ -326,6 +326,13 @@ fn follow(
                 };
                 user.update(|transcript, cx| transcript.loaded(&read, Ok(result), cx));
             }
+            Want::Image(order) => {
+                let result = match random.below(3) {
+                    0 => images::damaged(),
+                    _ => images::content(1 + random.below(90) as u32, 30),
+                };
+                user.update(|transcript, cx| transcript.image_loaded(&order, Ok(result), cx));
+            }
             Want::Draw(order) => {
                 let tree = (random.below(4) > 0).then(|| any_view(random).to_string());
                 user.update(|transcript, cx| transcript.drawn(&order, tree, cx));

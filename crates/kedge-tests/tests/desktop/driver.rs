@@ -382,6 +382,26 @@ impl Driver {
         .await;
     }
 
+    /// Waits until so many images of the conversation are on the screen, and can be seen.
+    pub async fn until_images(&mut self, count: usize) {
+        let start = Instant::now();
+        loop {
+            // Only what's drawn is loaded.
+            self.window(Window::render_frame);
+            let transcript = self.look(|pane, _| pane.transcript().cloned());
+            let transcript = transcript.expect("a conversation");
+            let found = transcript.update(&mut self.cx, |it, cx| it.images_on_screen(cx));
+            if found == (count, count) {
+                return;
+            }
+            assert!(
+                start.elapsed() < self.patience,
+                "{found:?} instead of {count} images"
+            );
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Waits until the window shows something with this name.
     pub async fn until_there(&mut self, id: impl Into<ElementId>) {
         let (id, start) = (id.into(), Instant::now());

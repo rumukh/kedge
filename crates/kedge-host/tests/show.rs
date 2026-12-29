@@ -387,13 +387,15 @@ impl Conversation {
         let index = self.dice.below(self.running.len());
         let call = self.running.swap_remove(index);
         let long = if self.dice.one_in(3) { 1_500 } else { 5 };
+        let image = Part::Image {
+            blob: BlobId("cd".into()),
+            media_type: "image/png".into(),
+        };
         let outcome = ToolOutcome {
-            parts: match self.dice.below(4) {
+            parts: match self.dice.below(5) {
                 0 => Vec::new(),
-                1 => vec![Part::Image {
-                    blob: BlobId("cd".into()),
-                    media_type: "image/png".into(),
-                }],
+                1 => vec![image; 1 + self.dice.below(30)],
+                2 => vec![image.clone(), Part::Text(self.words(long)), image],
                 _ => vec![Part::Text(self.words(long))],
             },
             is_error: self.dice.one_in(4),
