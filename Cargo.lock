@@ -4582,6 +4582,7 @@ dependencies = [
  "kedge-core",
  "libc",
  "memchr",
+ "pulldown-cmark",
  "rustix",
  "serde",
  "serde_json",

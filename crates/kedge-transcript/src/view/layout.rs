@@ -444,7 +444,7 @@ pub fn estimate(row: &Row, width: Pixels, palette: &Palette) -> f32 {
     let columns = (f32::from(width) / (f32::from(look.size) * 0.5)).max(10.0);
     let lines = match &*row.content {
         Content::View(view) => view.lines(),
-        Content::Images(_) => 0.0,
+        content if content.is_only_images() => 0.0,
         Content::Block { block, .. } if let Kind::Table(table) = &block.kind => {
             table.rows.len() as f32 * 1.4
         }

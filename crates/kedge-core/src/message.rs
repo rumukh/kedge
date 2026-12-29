@@ -59,6 +59,17 @@ pub struct Picture {
     pub size: Option<(u32, u32)>,
 }
 
+/// A picture that a text names, as in `![A chart](out/chart.png)`, and where it belongs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InText {
+    /// How much of the text comes before it, in bytes. What the text calls it is in there.
+    pub at: usize,
+    /// In the example, that's `out/chart.png`.
+    pub address: String,
+    #[serde(flatten)]
+    pub picture: Picture,
+}
+
 /// A complete reply of a model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AssistantMessage {

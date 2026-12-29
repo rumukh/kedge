@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use super::{
     output::Event,
-    record::{Thinking, Thought},
+    record::{Pictures, Thinking, Thought},
     state::CUT_SHORT,
     turn::{Call, CallState, Item, PartId, Shown, reply_items, shown},
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
-    message::{AssistantMessage, AssistantPart, StopReason},
+    message::{AssistantMessage, AssistantPart, InText, Picture, StopReason},
     model::ReplyEvent,
     time::Timestamp,
 };
@@ -24,7 +24,10 @@ pub(super) struct Draft {
 
 #[derive(Clone, Debug)]
 enum Written {
-    Text(String),
+    Text {
+        text: String,
+        pictures: Vec<InText>,
+    },
     Thinking {
         text: String,
         started: Timestamp,
@@ -43,7 +46,15 @@ enum Written {
 pub(super) struct Settled {
     pub calls: Vec<ExecutionId>,
     pub thinking: Thinking,
+    pub pictures: Pictures,
     pub events: Vec<Event>,
+}
+
+/// What's left of a reply that was stopped.
+pub(super) struct Said {
+    pub reply: AssistantMessage,
+    pub thinking: Thinking,
+    pub pictures: Pictures,
 }
 
 impl Draft {
@@ -65,11 +76,12 @@ impl Draft {
         match piece {
             ReplyEvent::Text(text) | ReplyEvent::Thinking(text) if text.is_empty() => Vec::new(),
             ReplyEvent::Text(text) => {
-                if let Some(Written::Text(last)) = self.parts.last_mut() {
+                if let Some(Written::Text { text: last, .. }) = self.parts.last_mut() {
                     last.push_str(&text);
                     return vec![self.grew(turn, text)];
                 }
-                self.push(turn, now, Written::Text(text))
+                let pictures = Vec::new();
+                self.push(turn, now, Written::Text { text, pictures })
             }
             ReplyEvent::Thinking(text) => {
                 if let Some(Written::Thinking { text: last, .. }) = self.parts.last_mut() {
@@ -112,6 +124,26 @@ impl Draft {
         }
     }
 
+    /// The last text names this picture. If something else has come after that text, nothing says
+    /// where the picture would belong.
+    pub fn show(&mut self, turn: PromptId, address: String, picture: Picture) -> Option<Event> {
+        let part = self.part_id(self.parts.len().checked_sub(1)?);
+        let Some(Written::Text { text, pictures }) = self.parts.last_mut() else {
+            return None;
+        };
+        let picture = InText {
+            at: text.len(),
+            address,
+            picture,
+        };
+        pictures.push(picture.clone());
+        Some(Event::PictureAdded {
+            turn,
+            part,
+            picture,
+        })
+    }
+
     fn grew(&self, turn: PromptId, text: String) -> Event {
         Event::TextAdded {
             turn,
@@ -151,9 +183,10 @@ impl Draft {
     fn item(&self, index: usize) -> Item {
         let id = self.part_id(index);
         match &self.parts[index] {
-            Written::Text(text) => Item::Text {
+            Written::Text { text, pictures } => Item::Text {
                 id,
                 text: text.clone(),
+                pictures: pictures.clone(),
             },
             Written::Thinking {
                 text,
@@ -223,6 +256,17 @@ impl Draft {
             .collect()
     }
 
+    fn pictures(&self) -> Pictures {
+        let parts = self.parts.iter().zip(0..);
+        let pictures = parts.filter_map(|(part, index)| match part {
+            Written::Text { pictures, .. } if !pictures.is_empty() => {
+                Some((index, pictures.clone()))
+            }
+            _ => None,
+        });
+        pictures.collect()
+    }
+
     /// The reply is complete. Clients must end up with the same items as someone who reads it
     /// from the disk, whatever arrived before.
     pub fn settle(
@@ -234,14 +278,27 @@ impl Draft {
     ) -> Settled {
         let mut events = Vec::from_iter(self.end_thinking(turn, now));
         let complete = shown(reply);
+        let last = self.parts.len().saturating_sub(1);
+        let mut parts = self.parts.iter().zip(&complete).enumerate();
         let fits = self.parts.len() <= complete.len()
-            && self
-                .parts
-                .iter()
-                .zip(&complete)
-                .all(|(part, complete)| part.is_start_of(complete));
+            && parts.all(|(index, (part, complete))| {
+                part.is_start_of(complete) && (index == last || !part.splits(complete))
+            });
+        let mut pictures = self.pictures();
         if !fits {
             events.extend(self.drop_from(turn, 0));
+            // They only stay if they still make sense.
+            pictures.retain(|index, pictures| {
+                let Some(Shown::Text(text)) = complete.get(*index as usize) else {
+                    return false;
+                };
+                let is_named = |picture: &InText| {
+                    let before = text.get(..picture.at);
+                    before.is_some_and(|before| before.contains(&picture.address))
+                };
+                pictures.retain(is_named);
+                !pictures.is_empty()
+            });
         }
 
         let calls: Vec<ExecutionId> = complete
@@ -255,14 +312,14 @@ impl Draft {
             .collect();
         let thinking = self.thinking();
 
-        let items = reply_items(self.request, reply, &calls, &thinking);
+        let items = reply_items(self.request, reply, &calls, &thinking, pictures.clone());
         for (index, item) in items.into_iter().enumerate() {
             let Some(written) = self.parts.get(index) else {
                 events.push(Event::ItemAdded { turn, item });
                 continue;
             };
             let (part, rest) = match (written, &item) {
-                (Written::Text(start), Item::Text { id, text })
+                (Written::Text { text: start, .. }, Item::Text { id, text, .. })
                 | (Written::Thinking { text: start, .. }, Item::Thinking { id, text, .. }) => {
                     (*id, &text[start.len()..])
                 }
@@ -281,6 +338,7 @@ impl Draft {
         Settled {
             calls,
             thinking,
+            pictures,
             events,
         }
     }
@@ -292,7 +350,7 @@ impl Draft {
         turn: PromptId,
         now: Timestamp,
         model: String,
-    ) -> (Option<(AssistantMessage, Thinking)>, Vec<Event>) {
+    ) -> (Option<Said>, Vec<Event>) {
         let mut events = Vec::from_iter(self.end_thinking(turn, now));
         let is_call = |part: &Written| matches!(part, Written::Call { .. });
         if let Some(first_call) = self.parts.iter().position(is_call) {
@@ -303,7 +361,7 @@ impl Draft {
             .parts
             .iter()
             .filter_map(|part| match part {
-                Written::Text(text) => Some(AssistantPart::Text(text.clone())),
+                Written::Text { text, .. } => Some(AssistantPart::Text(text.clone())),
                 Written::Thinking { text, .. } => Some(AssistantPart::Thinking(text.clone())),
                 Written::Call { .. } => None,
             })
@@ -318,14 +376,30 @@ impl Draft {
             stop: StopReason::Other(CUT_SHORT.into()),
             usage: None,
         };
-        (Some((reply, self.thinking())), events)
+        let said = Said {
+            reply,
+            thinking: self.thinking(),
+            pictures: self.pictures(),
+        };
+        (Some(said), events)
     }
 }
 
 impl Written {
+    /// Whether the complete text goes on after a picture. That's a part of its own then, and clients
+    /// can only add those at the end.
+    fn splits(&self, complete: &Shown<'_>) -> bool {
+        match (self, complete) {
+            (Self::Text { text, pictures }, Shown::Text(complete)) => {
+                !pictures.is_empty() && text.len() < complete.len()
+            }
+            _ => false,
+        }
+    }
+
     fn is_start_of(&self, complete: &Shown<'_>) -> bool {
         match (self, complete) {
-            (Self::Text(start), Shown::Text(text))
+            (Self::Text { text: start, .. }, Shown::Text(text))
             | (Self::Thinking { text: start, .. }, Shown::Thinking(text)) => {
                 text.starts_with(start.as_str())
             }

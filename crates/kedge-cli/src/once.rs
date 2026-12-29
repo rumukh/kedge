@@ -29,7 +29,7 @@ use crate::{
     extensions::{self, asked_by},
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
     screen::{self, Page, Script, Silent, has_user, print},
-    transcript::{Input, Progress, Question, Screen, question, show_turn},
+    transcript::{Input, Progress, Question, Screen, gap, question, show_turn},
     versions::{describe_end, describe_running},
     work::{self, Answer, End, Prompt},
 };
@@ -795,14 +795,21 @@ pub fn code_of(turn: &Turn) -> u8 {
 fn last_words(turn: &Turn) -> String {
     let parts = turn.response_parts.iter().rev();
     let parts = parts.take_while(|part| !matches!(part, ResponsePart::ToolCall(_)));
-    let mut texts: Vec<&str> = parts
+    let texts: Vec<&str> = parts
         .filter_map(|part| match part {
             ResponsePart::Markdown(text) => Some(text.content.as_str()),
             _ => None,
         })
         .collect();
-    texts.reverse();
-    texts.join("\n\n")
+    texts
+        .into_iter()
+        .rev()
+        .fold(String::new(), |mut all, text| {
+            if !all.is_empty() {
+                all.push_str(gap(&all));
+            }
+            all + text
+        })
 }
 
 const NO_QUESTION: &str = "The agent doesn't ask anything at the moment.";

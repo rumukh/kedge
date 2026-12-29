@@ -42,6 +42,7 @@ pub fn spots(content: &Content) -> Vec<Spot> {
             spots.extend((0..prompt.images.len()).map(Spot::Image));
             spots.extend(prompt.fold.is_some().then_some(Spot::Toggle));
         }
+        Content::Block { images, .. } => spots.extend((0..images.len()).map(Spot::Image)),
         Content::Images(gallery) => {
             let last = gallery.images.len().saturating_sub(1);
             spots.extend(
@@ -87,6 +88,9 @@ pub fn has(content: &Content, spot: Spot) -> bool {
 }
 
 fn links(content: &Content) -> Vec<Spot> {
+    if content.is_only_images() {
+        return Vec::new();
+    }
     let in_text = |start: usize, text: &Rich| -> Vec<Spot> {
         let links = text.links().iter();
         links

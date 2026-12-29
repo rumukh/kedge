@@ -59,8 +59,8 @@ pub struct Progress {
     parts: Vec<Shown>,
     /// How it had ended then. A failed turn can go on.
     end: Option<TurnState>,
-    /// The text that may still go on.
-    in_text: Option<String>,
+    /// The text that may still go on, and what has to come after it.
+    in_text: Option<(String, &'static str)>,
     activity: Option<String>,
     /// The call whose lines were shown last, if nothing has come after them.
     last_call: Option<String>,
@@ -241,9 +241,9 @@ impl Progress {
                 if !new.is_empty() {
                     self.last_call = None;
                     screen.say(new);
-                    self.in_text = Some(text.id.clone());
+                    self.in_text = Some((text.id.clone(), gap(&text.content)));
                 }
-                if !is_last && self.in_text.as_ref() == Some(&text.id) {
+                if !is_last && self.in_text.as_ref().is_some_and(|(id, _)| *id == text.id) {
                     self.end_text(screen);
                 }
                 text.content.len()
@@ -289,9 +289,22 @@ impl Progress {
     }
 
     fn end_text(&mut self, screen: &mut dyn Screen) {
-        if self.in_text.take().is_some() {
-            screen.say("\n\n");
+        if let Some((_, gap)) = self.in_text.take()
+            && !gap.is_empty()
+        {
+            screen.say(gap);
         }
+    }
+}
+
+/// What's missing after this text to have an empty line there. Where a picture divides a text, there
+/// already is one.
+pub fn gap(text: &str) -> &'static str {
+    let end = &text[text.trim_end().len()..];
+    match end.matches('\n').count() {
+        0 => "\n\n",
+        1 => "\n",
+        _ => "",
     }
 }
 
@@ -984,6 +997,26 @@ mod tests {
         progress.complete(&whole);
         progress.follow(&whole, &mut paper);
         assert_eq!(paper.0, "> prompt 2\nNew.");
+    }
+
+    /// A picture divides a text into several parts, but it's still one text.
+    #[test]
+    fn a_text_with_pictures_is_shown_as_it_was_written() {
+        let picture = json!({ "kind": "contentRef", "uri": "x:/a?address=a.png" });
+        let start = text("a", "One:\n\n![](a.png)\n\n");
+        let steps = [
+            json!([start]),
+            json!([start, picture]),
+            json!([start, picture, text("a+1", "Two\n")]),
+            json!([start, picture, text("a+1", "Two\n"), text("b", "Three")]),
+        ];
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        for parts in steps {
+            progress.follow(&chat(json!([]), turn("1", "", parts)), &mut paper);
+        }
+        let expected = "> prompt 1\nOne:\n\n![](a.png)\n\nTwo\n\nThree";
+        assert_eq!(paper.0, expected);
     }
 
     #[test]

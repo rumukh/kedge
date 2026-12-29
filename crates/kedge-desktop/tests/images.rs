@@ -22,6 +22,7 @@ use kedge_desktop::{
     settings::Settings,
     view::{
         self,
+        commands::on_this_system,
         frame::Frame,
         hosts::Hosts,
         look::Fonts,
@@ -150,9 +151,10 @@ impl User {
         self.cx.run_until_parked();
     }
 
+    /// Presses one after the other. On a Mac, that's Cmd instead of Ctrl.
     fn press(&mut self, keys: &str) {
         for key in keys.split(' ') {
-            self.cx.simulate_keystrokes(key);
+            self.cx.simulate_keystrokes(&on_this_system(key));
             self.settle();
         }
     }
@@ -376,9 +378,20 @@ fn a_copied_image_can_go_into_a_prompt(cx: &mut TestAppContext) {
     user.click_with(MouseButton::Right, MIDDLE, 1);
     user.press("down enter");
     assert_eq!(user.seen().said, "copied");
-    user.cx.executor().advance_clock(Duration::from_secs(3));
-    user.settle();
+    let wait = |user: &User| {
+        user.cx.executor().advance_clock(Duration::from_secs(3));
+        user.settle();
+    };
+    wait(&user);
     assert_eq!(user.seen().said, "");
+    // The key is written out here, so that it's surely the one that people know from their system.
+    let copy = match cfg!(target_os = "macos") {
+        true => "cmd-c",
+        false => "ctrl-c",
+    };
+    user.cx.simulate_keystrokes(copy);
+    assert_eq!(user.seen().said, "copied");
+    wait(&user);
     // Nothing happens with one that nobody can see.
     user.press("end ctrl-c");
     assert_eq!(user.seen().said, "");

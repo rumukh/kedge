@@ -166,12 +166,20 @@ fn attach(image: &Image, label: String) -> MessageAttachment {
 
 /// How the agent's last answer starts.
 pub fn last_words(chat: &ChatState) -> Option<String> {
-    let parts = &chat.turns.last()?.response_parts;
-    let answer = parts.iter().rev().find_map(|part| match part {
+    // Images divide an answer into several parts.
+    let is_answer = |part: &&ResponsePart| {
+        matches!(
+            part,
+            ResponsePart::Markdown(_) | ResponsePart::ContentRef(_)
+        )
+    };
+    let parts = chat.turns.last()?.response_parts.iter().rev();
+    let answer = parts.skip_while(|part| !is_answer(part));
+    let texts = answer.take_while(is_answer).filter_map(|part| match part {
         ResponsePart::Markdown(text) => Some(&text.content),
         _ => None,
     });
-    let line = words::first_line(answer?, LINE);
+    let line = words::first_line(texts.last()?, LINE);
     Some(line).filter(|line| !line.is_empty())
 }
 
@@ -376,6 +384,31 @@ mod tests {
         assert_eq!(line(&"\n\n## **Fix** it\nnow".into()), "Fix it");
         let long = line(&"word ".repeat(1_000_000).as_str().into());
         assert!(long.ends_with("word…") && long.chars().count() <= LINE + 1);
+    }
+
+    #[test]
+    fn an_answer_with_images_starts_before_them() {
+        let text = |text: &str| json!({ "kind": "markdown", "id": text, "content": text });
+        let image = json!({ "kind": "contentRef", "uri": format!("{BLOB}aa?address=a.png") });
+        let error = json!({ "kind": "error", "error": { "errorType": "x", "message": "y" } });
+        let start = "# It's **done**\n\n![](a.png)\n\n";
+        let parts = json!([
+            text("I'll look."),
+            error,
+            text(start),
+            image,
+            text("More."),
+            error
+        ]);
+        let chat: ChatState = serde_json::from_value(json!({
+            "resource": "", "title": "", "status": 1, "modifiedAt": "", "turns": [{
+                "id": "1", "startedAt": "2026-01-01T00:00:00.000Z", "state": "complete",
+                "message": { "text": "Go", "origin": { "kind": "user" } },
+                "responseParts": parts,
+            }],
+        }))
+        .unwrap();
+        assert_eq!(last_words(&chat).as_deref(), Some("It's done"));
     }
 
     #[test]

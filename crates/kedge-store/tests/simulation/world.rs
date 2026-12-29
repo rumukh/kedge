@@ -13,6 +13,7 @@ use kedge_core::{
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{Author, Part, StopReason, UserMessage},
+    model::ReplyEvent,
     time::Timestamp,
 };
 use serde_json::{Value, json};
@@ -646,8 +647,17 @@ impl<D: Disk> World<D> {
                 for (after, event) in stream.pieces {
                     time += after;
                     let request = id;
+                    let is_text = matches!(event, ReplyEvent::Text(_));
                     let input = Input::Reply { request, event };
                     self.report(time, life, input);
+                    if is_text && self.rng.percent(10) {
+                        let input = Input::Picture {
+                            request,
+                            address: "a.png".into(),
+                            picture: fakes::picture(),
+                        };
+                        self.report(time, life, input);
+                    }
                 }
                 if let Some((after, error)) = stream.failure {
                     let request = id;

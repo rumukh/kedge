@@ -18,7 +18,8 @@ use kedge_core::{
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Part, StopReason, ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Part, Picture, StopReason, ToolCall, Usage,
+        UserMessage,
     },
     model::{ModelError, ModelErrorKind, ReplyEvent},
     time::Timestamp,
@@ -416,6 +417,34 @@ impl Conversation {
         };
         let request = writing.request;
         let count = writing.parts.len();
+        if let Some(AssistantPart::Text(text)) = writing.parts.last_mut()
+            && self.dice.one_in(5)
+        {
+            let address = self.dice.pick(&["a b.png", "yes", "?"]);
+            // What was said before stays the same, also if it's in the middle of a word.
+            let is_known = self.dice.one_in(2);
+            let event = (!is_known).then(|| {
+                let more = format!("![]({address})\n");
+                text.push_str(&more);
+                ReplyEvent::Text(more)
+            });
+            let picture = Picture {
+                name: self.words(2),
+                blob: self.dice.one_in(2).then(|| BlobId("ef".into())),
+                media_type: "image/png".into(),
+                size: self.dice.one_in(2).then_some((40, 30)),
+            };
+            self.writing = Some(writing);
+            if let Some(event) = event {
+                self.give(Input::Reply { request, event });
+            }
+            let address = address.into();
+            return self.give(Input::Picture {
+                request,
+                address,
+                picture,
+            });
+        }
         let event = match self.dice.below(12) {
             0..=2 => {
                 let text = self.words(3);
@@ -580,6 +609,7 @@ fn live_clients_and_newcomers_see_the_same() {
     assert!(turns > count * 5, "only {turns} turns");
     for kind in [
         "markdown ",
+        "contentRef ",
         "reasoning ",
         "toolCall completed",
         "toolCall cancelled",

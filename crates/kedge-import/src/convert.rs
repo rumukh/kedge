@@ -14,7 +14,7 @@
 //! | A notification, or autopilot telling the agent to go on | A note |
 //! | A summary of the conversation | A fresh stretch |
 //! | What a sub-agent did | A conversation of its own |
-//! | An image, also if it's only a file | A blob |
+//! | An image, also if it's only a file, or one that a reply names | A blob |
 //!
 //! Copilot has no event for the end of a turn. It only shows in hindsight, when the next one
 //! starts. So a turn stays open here, and [`Converter::ending`] says how it would end now. If the
@@ -25,7 +25,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -36,13 +36,13 @@ use base64::{
 use kedge_core::{
     agent::{
         CallEnd, CallEnded, Delivery, Entry, Failure, FailureKind, LeftOut, ModelChoice,
-        NoteReason, Prompt, Record, Stretch, TurnEnd,
+        NoteReason, Pictures, Prompt, Record, Stretch, TurnEnd, texts_of,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
     message::{
-        self, AssistantMessage, AssistantPart, Author, Cost, CostUnit, Part, Picture, StopReason,
-        ToolCall, UserMessage,
+        self, AssistantMessage, AssistantPart, Author, Cost, CostUnit, InText, Part, Picture,
+        StopReason, ToolCall, UserMessage,
     },
     time::Timestamp,
 };
@@ -90,7 +90,8 @@ pub(crate) trait Output {
 pub(crate) struct ImageFile<'a> {
     /// Always the same for the same image of the same event.
     pub key: String,
-    pub path: &'a str,
+    /// Where it could be. The first one counts.
+    pub paths: Vec<PathBuf>,
     /// The name of its content, if the event knows it.
     pub blob: Option<&'a BlobId>,
     /// When the event happened.
@@ -112,7 +113,8 @@ impl ImageFile<'_> {
     /// Looks for the file. Also returns its content.
     pub fn find(&self) -> Option<(Copied, Vec<u8>)> {
         let read = |path: &Path| read_small(path, pictures::LARGEST);
-        let found = pictures::find(Path::new(self.path), read)?;
+        let mut paths = self.paths.iter();
+        let found = paths.find_map(|path| pictures::find(path, read))?;
         // An agent can use the same name again and again, so this may be a later image.
         let is_it = match self.blob {
             Some(blob) => *blob == blob_id(&found.content),
@@ -1063,6 +1065,13 @@ impl<O: Output> Speaker<'_, O> {
             },
             usage: used,
         };
+        let mut pictures = Pictures::new();
+        for (index, text) in texts_of(&reply) {
+            let named = self.pictures_in(index, &text)?;
+            if !named.is_empty() {
+                pictures.insert(index, named);
+            }
+        }
         self.add(
             self.at,
             Record::Replied {
@@ -1070,6 +1079,7 @@ impl<O: Output> Speaker<'_, O> {
                 reply,
                 calls: calls.iter().map(|(_, call)| call.id).collect(),
                 thinking: BTreeMap::new(),
+                pictures,
             },
         )?;
         if let Some(turn) = &mut self.talk.turn {
@@ -1215,7 +1225,7 @@ impl<O: Output> Speaker<'_, O> {
         {
             let copied = self.output.copy_image(&ImageFile {
                 key: format!("{} {number}", self.id),
-                path: &image.path,
+                paths: vec![image.path.into()],
                 blob: image.blob.as_ref(),
                 at: self.at,
                 is_for_models: false,
@@ -1237,6 +1247,49 @@ impl<O: Output> Speaker<'_, O> {
             });
         }
         Ok(pictures)
+    }
+
+    /// Those that a reply names. `index` is the number of the text in it.
+    fn pictures_in(&mut self, index: u32, text: &str) -> Result<Vec<InText>, ImportError> {
+        let mut finder = pictures::Finder::default();
+        let mut found = finder.add(text);
+        found.push((text.len(), finder.finish()));
+        let found = found.into_iter();
+        let found = found.flat_map(|(at, images)| images.into_iter().map(move |it| (at, it)));
+        let mut named = Vec::new();
+        for (number, (at, image)) in found.enumerate() {
+            let paths = image.places(Path::new(self.folder));
+            if paths.is_empty() {
+                continue;
+            }
+            let copied = self.output.copy_image(&ImageFile {
+                key: format!("{} {index}.{number}", self.id),
+                paths,
+                blob: None,
+                at: self.at,
+                is_for_models: false,
+            })?;
+            let (blob, media_type, size) = match copied {
+                Some(copied) => {
+                    self.count_image(true);
+                    (Some(copied.blob), copied.media_type, copied.size)
+                }
+                // Maybe it never was there, so nobody counts it.
+                None if image.is_image() => (None, String::new(), None),
+                None => continue,
+            };
+            named.push(InText {
+                at,
+                picture: Picture {
+                    name: image.name(),
+                    blob,
+                    media_type,
+                    size,
+                },
+                address: image.address,
+            });
+        }
+        Ok(named)
     }
 
     fn count_image(&mut self, is_there: bool) {
@@ -1291,7 +1344,7 @@ impl<O: Output> Speaker<'_, O> {
             let path = path.unwrap_or_default();
             let copied = self.output.copy_image(&ImageFile {
                 key: format!("{} {number}", self.id),
-                path: &path,
+                paths: vec![(&path).into()],
                 blob: None,
                 at: self.at,
                 is_for_models: true,

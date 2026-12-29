@@ -422,6 +422,7 @@ impl Divider<'_> {
                     let content = Content::Block {
                         block: block.clone(),
                         is_thought: false,
+                        images: Vec::new(),
                     };
                     self.add(inside(place, index), gap, content);
                 }

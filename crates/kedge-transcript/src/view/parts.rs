@@ -130,7 +130,7 @@ impl RowView {
             }
             Node::Block { gap, block, start } => {
                 let space = palette.gap(*gap);
-                self.block(block, *start, false, space, place.width)
+                self.block(block, *start, false, space, place.width, None)
                     .into_any_element()
             }
             Node::Code { text } => {

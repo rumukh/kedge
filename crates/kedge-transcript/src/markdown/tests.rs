@@ -311,6 +311,61 @@ fn links_say_where_they_lead() {
     );
 }
 
+/// They can take the place of the words that stand for them. So lines with nothing else are blocks of
+/// their own.
+#[test]
+fn a_text_knows_its_images() {
+    let show = |text: &str| -> Vec<String> {
+        let markdown = Markdown::new(text, true);
+        let blocks = markdown.blocks().iter().map(|block| {
+            let images = block.images.iter();
+            let images = images.map(|image| format!(" <{}|{}>", image.text, image.address));
+            let text = block.text().map_or("table", |text| text.text());
+            let only = if block.is_images { "!" } else { "" };
+            format!("{only}{text}{}", images.collect::<String>())
+        });
+        blocks.collect()
+    };
+    for (text, expected) in [
+        (
+            "![A chart](out/a.png \"Title\")",
+            &["!Image: A chart <A chart|out/a.png>"][..],
+        ),
+        ("![](a.png)", &["!Image: a.png <|a.png>"]),
+        (
+            "Look:\n![A](a.png)\n ![B](<b c.png>) ![*C*](c.png)\nThey're **nice\n![D](d.png)**.",
+            &[
+                "Look:",
+                "!Image: A\nImage: B Image: C <A|a.png> <B|b c.png> <C|c.png>",
+                "They're nice\nImage: D. <D|d.png>",
+            ],
+        ),
+        ("See ![A](a.png) here", &["See Image: A here <A|a.png>"]),
+        ("## ![A](a.png)", &["Image: A <A|a.png>"]),
+        (
+            "1. One\n\n   ![A](C:\\work\\a.png)\n2. Two",
+            &["One", "!Image: A <A|C:\\work\\a.png>", "Two"],
+        ),
+        (
+            "|a|b|\n|-|-|\n|![A](a.png)|![B](b.png)|",
+            &["table <A|a.png> <B|b.png>"],
+        ),
+        (
+            "`![A](a.png)`\n\n```\n![B](b.png)\n```",
+            &["![A](a.png)", "![B](b.png)"],
+        ),
+        (
+            "[![A](https://a.b/c.png)](d.md)",
+            &["!Image: A <A|https://a.b/c.png>"],
+        ),
+    ] {
+        assert_eq!(show(text), expected, "{text}");
+    }
+    // As long as an address isn't complete, nobody knows what it is.
+    let growing = Markdown::new("![A](a.p", false);
+    assert!(growing.blocks().iter().all(|block| block.images.is_empty()));
+}
+
 #[test]
 fn a_link_leads_where_the_writer_wanted() {
     for (text, expected) in [

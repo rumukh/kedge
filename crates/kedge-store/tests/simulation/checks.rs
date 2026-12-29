@@ -739,12 +739,26 @@ impl Client {
                     .items
                     .iter_mut()
                     .find_map(|item| match item {
-                        Item::Text { id, text } | Item::Thinking { id, text, .. } if id == part => {
+                        Item::Text { id, text, .. } | Item::Thinking { id, text, .. }
+                            if id == part =>
+                        {
                             Some(text)
                         }
                         _ => None,
                     });
                 item.expect("text for something unknown").push_str(more);
+            }
+            Event::PictureAdded {
+                turn,
+                part,
+                picture,
+            } => {
+                let Some(Item::Text { id, text, pictures }) = self.turn(*turn).items.last_mut()
+                else {
+                    panic!("only the last text can have a new picture");
+                };
+                assert_eq!((*id, text.len()), (*part, picture.at));
+                pictures.push(picture.clone());
             }
             Event::ThinkingEnded { turn, part, took } => {
                 let item = self
