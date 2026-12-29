@@ -322,6 +322,9 @@ pub struct Session {
     /// Whether that's there at the moment. If it isn't, everything here is from the last time.
     pub is_there: bool,
     pub activity: Option<String>,
+    /// So many prompts for it are still on this phone, because the device isn't there.
+    #[serde(default)]
+    pub unsent: usize,
     /// When something has happened in it, and when the last turn has started. In milliseconds since
     /// 1970.
     pub changed: i64,
@@ -499,6 +502,9 @@ pub struct Waiting {
     pub id: String,
     /// The start of it.
     pub line: String,
+    /// So many pictures belong to it.
+    #[serde(default)]
+    pub pictures: usize,
     pub when: When,
     /// The host has it. If not, it's still on this phone.
     pub is_there: bool,

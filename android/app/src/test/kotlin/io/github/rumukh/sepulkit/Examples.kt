@@ -159,6 +159,7 @@ private fun sessions(): List<Session> {
         host: Host,
         ago: Long,
         activity: String? = null,
+        unsent: Int = 0,
     ) =
         Session(
             key = SessionKey(host.id, "ahp-session:/${count++}"),
@@ -169,13 +170,14 @@ private fun sessions(): List<Session> {
             place = host.name,
             isThere = host.connection == Connection.There,
             activity = activity,
+            unsent = unsent,
             changed = System.currentTimeMillis() - ago,
             started = System.currentTimeMillis() - ago,
             damage = if (state == State.Damaged) "The file is damaged." else null,
         )
     return listOf(
         session("Compare both parsers", Section.Unsent, State.Draft, server, 0),
-        session("Look for dead links", Section.Unsent, State.Waits, laptop, 0),
+        session("Look for dead links", Section.Unsent, State.Waits, laptop, 0, unsent = 1),
         session("Publish the crate", Section.NeedsYou, State.Asks, server, MINUTE / 2),
         session("Translate the manual", Section.NeedsYou, State.Failed, server, 12 * MINUTE),
         session(
@@ -188,7 +190,7 @@ private fun sessions(): List<Session> {
         ),
         session("Why the cache is slow", Section.New, State.New, server, HOUR),
         session("Update the dependencies", Section.Rest, State.Quiet, server, 5 * HOUR),
-        session("Rename the settings page", Section.Rest, State.Quiet, laptop, 26 * HOUR),
+        session("Rename the settings page", Section.Rest, State.Quiet, laptop, 26 * HOUR, unsent = 1),
         session("An old experiment", Section.Rest, State.Damaged, server, 400 * HOUR),
         session("Try the new parser", Section.Rest, State.Quiet, laptop, 900 * HOUR),
     )

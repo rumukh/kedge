@@ -52,7 +52,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.rumukh.sepulkit.About
 import io.github.rumukh.sepulkit.Attaching
+import io.github.rumukh.sepulkit.Connection
 import io.github.rumukh.sepulkit.Conversation
+import io.github.rumukh.sepulkit.Host
 import io.github.rumukh.sepulkit.Link
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
@@ -82,13 +84,16 @@ fun ConversationScreen(
     val chooseModel = { choosesModel = true }
     val about = conversation.about ?: About()
     Column(Modifier.fillMaxSize().background(look.background).navigationBarsPadding().imePadding()) {
-        Bar(about.title, listOfNotNull(about.project, about.place).joinToString(" · "), back)
+        val host = phone.hosts?.find { it.id == session.host }
+        val isMissing = host?.connection == Connection.Away || host?.connection == Connection.LockedOut
+        Bar(about.title, whereItIs(host, about, conversation.rows.isNotEmpty()), back, isMissing)
         val trouble = about.trouble
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
                 conversation.rows.isNotEmpty() -> Rows(conversation, about)
                 about.isNew -> NewSession(conversation, about, chooseModel, chooseFolder)
                 trouble != null -> Hint(trouble)
+                about.isComing && isMissing -> Hint("You'll see it here as soon as ${host.name} is back.")
                 about.isComing -> Hint("Loading…")
                 conversation.about != null -> Hint("Nothing has been said here yet.")
             }
@@ -104,6 +109,15 @@ fun ConversationScreen(
         ModelSheet(models, about, conversation::use) { choosesModel = false }
     }
     conversation.viewed?.let { Viewer(it, phone.pictures) { conversation.viewed = null } }
+}
+
+/** Where a session is, or why what the user sees of it isn't the latest. */
+private fun whereItIs(host: Host?, about: About, hasRows: Boolean): String {
+    val absence = host?.let(::absence)
+    if (absence == null) return listOfNotNull(about.project, about.place).joinToString(" · ")
+    val seen = host.seen?.takeIf { hasRows && host.connection != Connection.Connecting }
+    val since = seen?.let { "This is from ${time(it, System.currentTimeMillis())}." }
+    return listOfNotNull(absence, since).joinToString(" ")
 }
 
 /** What the user can decide before the first prompt. */
@@ -132,12 +146,13 @@ private fun NewSession(
     }
 }
 
-/** What's at the top of a screen. */
+/** What's at the top of a screen. A warning has all the space that it needs. */
 @Composable
 fun Bar(
     title: String,
     note: String,
     back: (() -> Unit)?,
+    isWarning: Boolean = false,
     actions: @Composable () -> Unit = {},
 ) {
     Column(Modifier.background(look.background).statusBarsPadding()) {
@@ -148,14 +163,17 @@ fun Bar(
             if (back != null) {
                 IconButton(back) { Picture(Icon.Back, "Back", size = 24.dp, color = look.text) }
             }
-            Column(Modifier.weight(1f).padding(start = if (back == null) 16.dp else 0.dp)) {
+            val start = if (back == null) 16.dp else 0.dp
+            Column(Modifier.weight(1f).padding(start = start, top = 6.dp, bottom = 6.dp)) {
                 val weight = FontWeight.SemiBold
                 val style = look.body.copy(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = weight)
                 val isHead = Modifier.semantics { heading() }
                 Text(title, isHead, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (note.isNotEmpty()) {
-                    val small = look.small.copy(lineHeight = 17.sp)
-                    Text(note, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val color = if (isWarning) look.warning else look.quiet
+                    val small = look.small.copy(lineHeight = 17.sp, color = color)
+                    val most = if (isWarning) 3 else 1
+                    Text(note, style = small, maxLines = most, overflow = TextOverflow.Ellipsis)
                 }
             }
             actions()

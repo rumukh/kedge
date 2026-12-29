@@ -472,6 +472,36 @@ impl From<&Rich> for Text {
     }
 }
 
+/// Leaves out the last lines of a prompt that only stand for its images. Those are right below.
+fn without_labels(rich: &Rich) -> Text {
+    let text = rich.text();
+    let length = |text: &str| text.split_whitespace().map(str::len).sum::<usize>();
+    let is_only_labels = |line: Range<usize>| {
+        let quiet = rich.styles().iter().filter(|(_, style)| style.quiet);
+        let quiet = quiet.filter(|(it, _)| line.start <= it.start && it.end <= line.end);
+        let labels = quiet.map(|(range, _)| &text[range.clone()]);
+        let labels = labels.filter(|it| it.starts_with('[') && it.ends_with(']'));
+        let labels: usize = labels.map(length).sum();
+        labels > 0 && labels == length(&text[line])
+    };
+    let mut end = text.len();
+    while end > 0 {
+        let start = text[..end].rfind('\n').map_or(0, |at| at + 1);
+        if !is_only_labels(start..end) {
+            break;
+        }
+        end = text[..start].trim_end().len();
+    }
+    let mut shown = Text::from(rich);
+    let last = Counter::new(text).at(end);
+    shown.text.truncate(end);
+    shown.links.retain(|link| link.end <= last);
+    let (styles, _) = shown.styles.as_chunks::<3>();
+    let styles = styles.iter().filter(|[_, end, _]| *end <= last);
+    shown.styles = styles.flatten().copied().collect();
+    shown
+}
+
 /// A row for Kotlin. `id` is what the two halves call it, and `host` is the device that it's from.
 pub fn row(row: &document::Row, id: u32, host: &HostId) -> Row {
     Row {
@@ -508,7 +538,10 @@ fn content(content: &document::Content, host: &HostId) -> Content {
             },
         },
         From::Prompt(prompt) => Content::Prompt {
-            text: (&prompt.text).into(),
+            text: match prompt.images.is_empty() || prompt.code.is_some() {
+                true => (&prompt.text).into(),
+                false => without_labels(&prompt.text),
+            },
             author: prompt.author.clone(),
             at: prompt.at.map(millis),
             is_first: prompt.is_first,
@@ -804,6 +837,32 @@ mod tests {
 
         let mut counter = Counter::new(text);
         assert_eq!((counter.at(6), counter.at(2)), (3, 1), "also backwards");
+    }
+
+    #[test]
+    fn lines_that_only_stand_for_images_are_left_out() {
+        let shown = |text: &str| {
+            let mut rich = Rich::literal(text);
+            for (start, label) in text.match_indices("[Image") {
+                let end = start + text[start..].find(']').unwrap() + 1;
+                assert!(!label.is_empty());
+                rich.make_quiet(start..end);
+            }
+            without_labels(&rich)
+        };
+        let text = |text| shown(text).text;
+        assert_eq!(text("Lööks\n[Image 1] [Image 2]"), "Lööks");
+        assert_eq!(text("Look\n\n[Image 1]\n[Image 2: a.png]"), "Look");
+        assert_eq!(text("[Image]"), "");
+        assert_eq!(text("Look at [Image]"), "Look at [Image]");
+        assert_eq!(text("[Image 1]\nand [Image 2]"), "[Image 1]\nand [Image 2]");
+        assert_eq!(
+            text("A list:\n[x]"),
+            "A list:\n[x]",
+            "the user has written that"
+        );
+        let text = shown("ä [Image 1]\n[Image 2]");
+        assert_eq!(text.styles, [2, 11, looks::QUIET], "of the first one only");
     }
 
     #[test]

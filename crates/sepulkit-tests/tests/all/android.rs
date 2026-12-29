@@ -401,6 +401,7 @@ async fn nothing_gets_lost_if_android_ends_the_app() {
     phone.write("Sent from below");
     phone.tap("Send");
     phone.find("Waits for the connection");
+    phone.find(" isn't there. This is from ");
     phone.tap("What should it do?");
     phone.write("Half a thou");
     phone.end_app();
@@ -408,6 +409,10 @@ async fn nothing_gets_lost_if_android_ends_the_app() {
     // It comes back to where it was.
     phone.find("Half a thou");
     phone.find("Sent from below");
+    phone.find("You'll see it here as soon as ");
+    phone.tap("Back");
+    phone.find("A prompt waits for the connection");
+    phone.tap("Hello");
 
     line.set(Weather::Fine);
     let sent = there.until("the prompt", |it| {
@@ -441,6 +446,7 @@ async fn somebody_goes_out_and_comes_back() {
     phone.write("From a lift");
     phone.tap("Send");
     phone.find("Waits for the connection");
+    phone.find(" isn't there. This is from ");
     networks.turn("wifi", true);
     networks.wait();
     let sent = there.until("the prompt", |it| {
@@ -448,6 +454,10 @@ async fn somebody_goes_out_and_comes_back() {
         (turns.len() == 3).then(|| turns[2].message.text.clone())
     });
     assert_eq!(sent.await, "From a lift");
+    phone.until("the end of the warning", |nodes| {
+        let is_over = |node: &Node| !node.text.contains(" isn't there");
+        nodes.iter().all(is_over).then_some(())
+    });
 }
 
 /// The phone is in a pocket, and an agent needs somebody. Nothing that usually happens to a phone

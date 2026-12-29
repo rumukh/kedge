@@ -1011,6 +1011,7 @@ impl Core {
             outbox::PATIENCE + Duration::from_millis(20),
         );
         self.spawn(async move { sleep(pause).await }, move |core, ()| {
+            core.list_news.note();
             if let Some(talk) = core.talk(&session) {
                 talk.about.note();
             }
@@ -1272,17 +1273,22 @@ fn waiting(chat: Option<&ChatState>, desk: Option<&Desk>) -> Vec<message::Waitin
     let there = chat.and_then(|chat| chat.queued_messages.as_ref());
     let mut there: Vec<_> = there.into_iter().flatten().collect();
     there.sort_by_key(|it| it.kind != Some(PendingMessageKind::Steering));
-    let there = there.into_iter().map(|waiting| message::Waiting {
-        id: waiting.id.clone(),
-        line: prompts::line(&prompts::prompt(&waiting.message)),
-        when: When::of(waiting.kind),
-        is_there: true,
-        problem: None,
+    let there = there.into_iter().map(|waiting| {
+        let prompt = prompts::prompt(&waiting.message);
+        message::Waiting {
+            id: waiting.id.clone(),
+            line: prompts::line(&prompt),
+            pictures: prompt.images().count(),
+            when: When::of(waiting.kind),
+            is_there: true,
+            problem: None,
+        }
     });
     let here = desk.into_iter().flat_map(|desk| desk.outbox.slow(chat));
     let here = here.map(|sending| message::Waiting {
         id: sending.name.clone(),
         line: sending.line.clone(),
+        pictures: sending.prompt.images().count(),
         when: sending.when,
         is_there: false,
         problem: sending.problem.clone(),

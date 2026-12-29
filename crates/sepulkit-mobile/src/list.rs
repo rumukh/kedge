@@ -45,8 +45,9 @@ fn section(entry: &Entry) -> Section {
     }
 }
 
-fn show(entry: &Entry, host: &Host, now: Instant) -> Session {
+fn show(entry: &Entry, host: &Host, desks: &[Desk], now: Instant) -> Session {
     let project = Some(&entry.project.name).filter(|name| !name.is_empty());
+    let desk = desks.iter().find(|desk| desk.session == entry.key);
     Session {
         key: entry.key.clone(),
         title: entry.title.clone(),
@@ -63,6 +64,7 @@ fn show(entry: &Entry, host: &Host, now: Instant) -> Session {
         place: host.place().unwrap_or_default().to_owned(),
         is_there: host.is_there(now),
         activity: entry.activity.clone(),
+        unsent: desk.map_or(0, |desk| desk.outbox.slow(None).count()),
         changed: entry.changed.as_millisecond(),
         started: entry.started.as_millisecond(),
         damage: entry.damage.clone(),
@@ -85,6 +87,7 @@ fn show_new(desk: &Desk, host: &Host, now: Instant) -> Option<Session> {
         place: host.place().unwrap_or_default().to_owned(),
         is_there: host.is_there(now),
         activity: None,
+        unsent: desk.outbox.slow(None).count(),
         changed: 0,
         started: 0,
         damage: None,
@@ -98,7 +101,7 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
         let found = find(hosts, &wanted.search).into_iter();
         let found = found.filter_map(|key| {
             let host = hosts.iter().find(|host| host.id == key.host)?;
-            Some(show(host.sessions.get(&key.session)?, host, now))
+            Some(show(host.sessions.get(&key.session)?, host, desks, now))
         });
         found.collect()
     } else {
@@ -124,7 +127,7 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
             show_new(desk, host, now)
         });
         let shown = shown.into_iter();
-        let shown = shown.map(|(_, entry, host)| show(entry, host, now));
+        let shown = shown.map(|(_, entry, host)| show(entry, host, desks, now));
         new.chain(shown).collect()
     };
     let urgent = match is_searching {

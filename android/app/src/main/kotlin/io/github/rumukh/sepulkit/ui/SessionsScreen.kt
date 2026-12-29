@@ -88,7 +88,7 @@ fun SessionsScreen(
         snapshotFlow { Order.List(search.text.toString().trim(), most) }.collect(phone::order)
     }
     Column(Modifier.fillMaxSize().background(look.background)) {
-        Bar("Sessions", "", back = null) {
+        Bar("Sessions", hosts?.takeIf { it.isNotEmpty() }?.let(::whoIsThere).orEmpty(), back = null) {
             IconButton(showDevices) {
                 Picture(Icon.Device, "Devices", size = 24.dp, color = look.text)
             }
@@ -106,7 +106,8 @@ fun SessionsScreen(
             if (later?.version != null) {
                 item("later") { LaterVersion(later.name, later.version, showSettings) { skip(later.version) } }
             }
-            items(hosts.filter { it.connection != Connection.There }, { "host ${it.id}" }) {
+            val missing = setOf(Connection.Away, Connection.LockedOut)
+            items(hosts.filter { it.connection in missing }, { "host ${it.id}" }) {
                 Missing(it, showDevices)
             }
             val isSearching = search.text.isNotBlank()
@@ -249,18 +250,33 @@ private fun LaterVersion(place: String, version: String, look: () -> Unit, skip:
     }
 }
 
+/** Most connections only take a moment, so this has a place where it doesn't move the list. */
+private fun whoIsThere(hosts: List<Host>): String {
+    fun names(connection: Connection) =
+        hosts.filter { it.connection == connection }.joinToString { it.name }
+    val (coming, there) = names(Connection.Connecting) to names(Connection.There)
+    return when {
+        coming.isNotEmpty() -> "Connecting to $coming…"
+        there.isNotEmpty() -> "Connected to $there"
+        else -> "Not connected"
+    }
+}
+
+/** Why what's known about a device is from before. `null` if it's there. */
+fun absence(host: Host): String? =
+    when (host.connection) {
+        Connection.There -> null
+        Connection.Connecting -> "Connecting to ${host.name}…"
+        Connection.Away -> "${host.name} isn't there."
+        Connection.LockedOut -> "${host.name} doesn't let this phone in any more."
+    }
+
 /** A device that isn't there. What's in the list about it is from before. */
 @Composable
 private fun Missing(host: Host, showDevices: () -> Unit) {
-    val text =
-        when (host.connection) {
-            Connection.LockedOut -> "${host.name} doesn't let this phone in any more."
-            Connection.Connecting -> "Connecting to ${host.name}…"
-            else -> {
-                val seen = host.seen?.let { ". Last seen: ${time(it, System.currentTimeMillis())}" }
-                "${host.name} isn't there${seen.orEmpty()}"
-            }
-        }
+    val seen = host.seen?.takeIf { host.connection == Connection.Away }
+    val last = seen?.let { "Last seen: ${time(it, System.currentTimeMillis())}" }
+    val text = listOfNotNull(absence(host), last).joinToString(" ")
     Row(
         Modifier.fillMaxWidth()
             .clickable(onClick = showDevices)
@@ -313,10 +329,12 @@ private fun SessionRow(session: Session, now: Long, open: () -> Unit) {
             val place = listOfNotNull(session.project, session.place).joinToString(" · ")
             Text(place, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val more =
-                when (session.state) {
-                    State.Damaged -> session.damage
-                    State.Works -> session.activity
-                    State.Waits -> if (session.isThere) null else "Waits for the connection"
+                when {
+                    session.state == State.Damaged -> session.damage
+                    session.state == State.Waits && session.unsent > 0 -> "Waits for the connection"
+                    session.unsent == 1 -> "A prompt waits for the connection"
+                    session.unsent > 1 -> "${session.unsent} prompts wait for the connection"
+                    session.state == State.Works -> session.activity
                     else -> null
                 }
             if (more != null) {

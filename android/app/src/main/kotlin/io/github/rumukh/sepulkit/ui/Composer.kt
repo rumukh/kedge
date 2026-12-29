@@ -144,7 +144,13 @@ private fun WaitingPrompt(prompt: Waiting, takeBack: () -> Unit) {
                     prompt.`when` == When.Now -> "At the agent's next step"
                     else -> "After this turn"
                 }
-            Text(state, style = look.small)
+            val pictures =
+                when (prompt.pictures) {
+                    0 -> null
+                    1 -> "1 picture"
+                    else -> "${prompt.pictures} pictures"
+                }
+            Text(listOfNotNull(state, pictures).joinToString(" · "), style = look.small)
         }
         IconButton(takeBack) { Picture(Icon.Cross, "Don't send it", size = 18.dp) }
     }

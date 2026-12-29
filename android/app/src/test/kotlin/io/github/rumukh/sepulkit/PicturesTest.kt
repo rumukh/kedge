@@ -87,6 +87,16 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             return phone
         }
 
+        /** The connection got lost in the middle of a conversation, and a prompt is still here. */
+        private fun phoneWithoutConnection(told: List<Show>): Phone {
+            val (session, about) = told.first() as Show.Talk
+            val prompt = Waiting("1", "And what does this say?", 1, When.Now, isThere = false, null)
+            val phone = phone(told + Show.Talk(session, about.copy(waiting = listOf(prompt))))
+            val seen = System.currentTimeMillis() - 7 * 60_000
+            val hosts = phone.hosts!!.map { it.copy(connection = Connection.Away, seen = seen) }
+            return phone.apply { take(Show.Hosts(hosts)) }
+        }
+
         private fun viewed(): Viewed {
             val shown = { name: String ->
                 Viewed.Shown(Pictures.Source.Here(drawing(name, 900, 1_600)), name)
@@ -135,6 +145,11 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "attached" to
                         Screen(::phoneWithPictures) {
                             ConversationScreen(it, newSession.session, null, {}, {})
+                        },
+                    "away" to
+                        Screen({ phoneWithoutConnection(scene("reply")) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {})
                         },
                     "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },

@@ -303,6 +303,7 @@ fn shows() -> Vec<Show> {
         place: "Server".into(),
         is_there: true,
         activity: some("Running cargo test"),
+        unsent: 1,
         changed: 1_798_500_000_000,
         started: 1_798_400_000_000,
         damage: (state == State::Damaged).then(|| "The file is damaged.".into()),
@@ -340,6 +341,7 @@ fn shows() -> Vec<Show> {
         is_coming: true,
         notes: ways.map(note).into(),
         waiting: vec![Waiting {
+            pictures: 2,
             id: "prompt-1".into(),
             line: "And then?".into(),
             when: When::Later,

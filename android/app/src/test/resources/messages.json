@@ -391,6 +391,7 @@
             "place": "Server",
             "isThere": true,
             "activity": "Running cargo test",
+            "unsent": 1,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -407,6 +408,7 @@
             "place": "Server",
             "isThere": true,
             "activity": "Running cargo test",
+            "unsent": 1,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -423,6 +425,7 @@
             "place": "Server",
             "isThere": true,
             "activity": "Running cargo test",
+            "unsent": 1,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -439,6 +442,7 @@
             "place": "Server",
             "isThere": true,
             "activity": "Running cargo test",
+            "unsent": 1,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -455,6 +459,7 @@
             "place": "Server",
             "isThere": true,
             "activity": "Running cargo test",
+            "unsent": 1,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -471,6 +476,7 @@
             "place": "Server",
             "isThere": true,
             "activity": "Running cargo test",
+            "unsent": 1,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -487,6 +493,7 @@
             "place": "Server",
             "isThere": true,
             "activity": "Running cargo test",
+            "unsent": 1,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -503,6 +510,7 @@
             "place": "Server",
             "isThere": true,
             "activity": "Running cargo test",
+            "unsent": 1,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": "The file is damaged."
@@ -649,6 +657,7 @@
           {
             "id": "prompt-1",
             "line": "And then?",
+            "pictures": 2,
             "when": "later",
             "isThere": false,
             "problem": "Nobody answers."

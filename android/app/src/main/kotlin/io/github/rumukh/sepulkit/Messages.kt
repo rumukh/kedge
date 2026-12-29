@@ -321,6 +321,7 @@ data class Session(
     val place: String,
     val isThere: Boolean,
     val activity: String?,
+    val unsent: Int = 0,
     val changed: Long,
     val started: Long,
     val damage: String?,
@@ -427,6 +428,7 @@ sealed interface Folders {
 data class Waiting(
     val id: String,
     val line: String,
+    val pictures: Int = 0,
     val `when`: When,
     val isThere: Boolean,
     val problem: String?,
