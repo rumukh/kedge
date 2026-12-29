@@ -1,4 +1,4 @@
-import { assert, button, column, input, list, panel, row, text } from "kedge";
+import { assert, button, column, input, list, panel, row, text } from "sepulkit";
 
 interface Todo {
   id: number;

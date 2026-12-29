@@ -9,7 +9,7 @@
 
 Measured on 25 and 26 December 2026 with a release build of GPUI 0.3.0 and gpui-kit 1.1.0, on Windows 11 with a Ryzen 7 5800X, an RTX 4070 Ti SUPER and a 2560x1440 display at 60 Hz. The PC wasn't quiet: the CPU was 45 % and 53 % busy on average, and other programs used about 20 % of the GPU.
 
-GPUI only gets this close with the measures listed [below](#what-kedge-has-to-do). With almost all cores busy, p99 was 31 to 46 ms in short runs.
+GPUI only gets this close with the measures listed [below](#what-sepulkit-has-to-do). With almost all cores busy, p99 was 31 to 46 ms in short runs.
 
 ## The first criterion: 1 ms too slow
 
@@ -43,7 +43,7 @@ In the first run, the measuring program was held up and missed updates in its tw
 
 - In the second run, Windows' window system stood still for 17 to 29 ms within each of the four gaps of three frames. There were only 17 stalls of 14 ms or more in the whole run, so that's no coincidence.
 - In a 5-minute run that recorded what the UI thread was doing, there were 12 pauses in which the window drew nothing for more than 26 ms. In 8 of them, the UI thread was waiting for a lock inside Windows' own window functions, such as `GetMessage`. In the other 4 it had nothing to do, because key presses and new text both arrived late.
-- **The same stalls happen without Kedge.** With no Kedge window open, a small program that only sends messages to itself was held up for 14 to 36 ms about once a minute, and more often for 5 to 9 ms. That was the same in three runs of 5 minutes ([times](../../spikes/typing-streaming/results/stalls-without-kedge.txt)).
+- **The same stalls happen without Sepulkit.** With no Sepulkit window open, a small program that only sends messages to itself was held up for 14 to 36 ms about once a minute, and more often for 5 to 9 ms. That was the same in three runs of 5 minutes ([times](../../spikes/typing-streaming/results/stalls-without-sepulkit.txt)).
 - In five pauses looked at in detail, a key press waited 25 to 28 ms for the UI thread. The next frame then missed the compositor's deadline as well, so the press took three refreshes to show.
 
 **Not shown:**
@@ -62,7 +62,7 @@ In the first run, the measuring program was held up and missed updates in its tw
 
 "Key press to screen" ends when the compositor presents the picture. The display starts drawing it at its next refresh, 7 to 10 ms later.
 
-## What Kedge has to do
+## What Sepulkit has to do
 
 The planned comparisons on a quiet PC were dropped. The numbers in this section come from runs of 15 seconds while other sessions were compiling, with 72 to 100 % of the CPU busy. The variants took turns, so compare them with each other and not with the limit. All of them are in [`results/loaded-pc.txt`](../../spikes/typing-streaming/results/loaded-pc.txt).
 
@@ -148,12 +148,12 @@ Everything is permissively licensed except three crates under MPL-2.0, which `de
 | `dwrote` 0.11.5 | Windows fonts, through GPUI's `font-kit` | Listed, but never compiled for our targets |
 | `cbindgen` 0.28.0 | Build tool of GPUI's macOS part | macOS builds only, not part of the program |
 
-For Windows, the check passes without the `assets` feature. **For the Linux and macOS previews the owner has to decide** whether to allow `option-ext` as an exception. MPL-2.0 applies per file, so Kedge's own code would keep its licence.
+For Windows, the check passes without the `assets` feature. **For the Linux and macOS previews the owner has to decide** whether to allow `option-ext` as an exception. MPL-2.0 applies per file, so Sepulkit's own code would keep its licence.
 
 ## What it means for the design
 
 - **Recommendation: stay with GPUI and gpui-kit.** What's missing is 1 ms, and most of the time passes while the finished picture waits for the compositor. I expect that any toolkit that draws through the compositor would wait there, too, but haven't measured it. The decision is the owner's, because the first criterion isn't met reliably.
-- **Windows can hold up every window for 14 to 36 ms.** Kedge can't prevent that, because it also happens without Kedge.
+- **Windows can hold up every window for 14 to 36 ms.** Sepulkit can't prevent that, because it also happens without Sepulkit.
 - **The 500 ms start budget is at risk.** The window alone needs about 630 ms on a busy PC.
 - **Extension panels belong next to the transcript, not around it.** When a cached view changes, GPUI draws everything inside it again, even parts that are cached themselves.
 - **Very long lines are slow in gpui-kit.** Its text area wraps the whole edited line again on each key press. With 18,000 characters in one line, p99 while streaming was 43 and 46 ms on the loaded PC, compared with 30 and 32 ms in an empty editor.

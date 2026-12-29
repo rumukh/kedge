@@ -49,7 +49,7 @@ const USAGE: &str = "usage: model-access <command> [model...]
   compare    HTTP and WebSocket for one GPT model: <model> <rounds>
   socket     a lost and an idle WebSocket: <GPT model> <minutes>
   soak       how long one credential keeps working: <model> <minutes>
-KEDGE_RUNTIME has to name the copilot-runtime program. WAY=socket or WAY=socket-only-new uses a
+SEPULKIT_RUNTIME has to name the copilot-runtime program. WAY=socket or WAY=socket-only-new uses a
 WebSocket for GPT.";
 
 #[tokio::main]
@@ -70,13 +70,13 @@ async fn run(command: &str, models: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let program = std::env::var_os("KEDGE_RUNTIME")
+    let program = std::env::var_os("SEPULKIT_RUNTIME")
         .map(PathBuf::from)
         .ok_or(USAGE)?;
     let options = Options {
         program,
-        home: std::env::var_os("KEDGE_RUNTIME_HOME").map(PathBuf::from),
-        allow_endpoint: std::env::var_os("KEDGE_NO_OPT_IN").is_none(),
+        home: std::env::var_os("SEPULKIT_RUNTIME_HOME").map(PathBuf::from),
+        allow_endpoint: std::env::var_os("SEPULKIT_NO_OPT_IN").is_none(),
     };
     let effort = std::env::var("EFFORT").unwrap_or_else(|_| "low".to_owned());
     match (command, models) {

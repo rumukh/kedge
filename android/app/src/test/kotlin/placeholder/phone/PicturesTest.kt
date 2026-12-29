@@ -32,7 +32,7 @@ import placeholder.phone.ui.Theme
 import placeholder.phone.ui.ViewerContent
 
 /**
- * Draws all screens into the folder that `KEDGE_PICTURES` names, so that somebody can look at them
+ * Draws all screens into the folder that `SEPULKIT_PICTURES` names, so that somebody can look at them
  * without a phone. Without that, it only makes sure that they can be drawn.
  */
 @RunWith(ParameterizedRobolectricTestRunner::class)
@@ -62,7 +62,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
         val picture = compose.onRoot().captureToImage().asAndroidBitmap()
-        val folder = File(System.getenv("KEDGE_PICTURES") ?: return).apply { mkdirs() }
+        val folder = File(System.getenv("SEPULKIT_PICTURES") ?: return).apply { mkdirs() }
         folder.resolve("$name-$look.png").outputStream().use {
             picture.compress(Bitmap.CompressFormat.PNG, 100, it)
         }

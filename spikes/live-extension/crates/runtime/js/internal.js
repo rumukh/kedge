@@ -1,4 +1,4 @@
-// Runs inside QuickJS next to every extension. `kedge` re-exports the public part. The rest is
+// Runs inside QuickJS next to every extension. `sepulkit` re-exports the public part. The rest is
 // called by the extension process and can't be imported by an extension.
 
 export const column = (children, options) => ({ kind: "column", children, ...options });

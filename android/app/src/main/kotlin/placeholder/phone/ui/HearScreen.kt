@@ -118,7 +118,7 @@ fun HearOptions(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit) {
         Obstacle(text, "Let it run") { open(allowed.askToRun()) }
     }
     for (host in hosts.filter { it.alerts == Alerts.TooOld }) {
-        Obstacle("Kedge on ${host.name} is too old for this. It works after an update.")
+        Obstacle("Sepulkit on ${host.name} is too old for this. It works after an update.")
     }
     if (Build.MANUFACTURER.lowercase() in STRICT) {
         val text =

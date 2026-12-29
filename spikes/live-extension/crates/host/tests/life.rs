@@ -152,7 +152,7 @@ fn todo() -> String {
 /// A counter that is easy to tell apart from other versions.
 fn counter(name: &str) -> String {
     format!(
-        r#"import {{ button, column, panel, text }} from "kedge";
+        r#"import {{ button, column, panel, text }} from "sepulkit";
         export default panel({{
           title: "Counter",
           state: {{ clicks: 0 }},

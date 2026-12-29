@@ -1,0 +1,52 @@
+[package]
+name = "sepulkit-transcript"
+description = "Shows a conversation in Sepulkit's desktop app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[example]]
+name = "transcript-pictures"
+required-features = ["view"]
+
+[[example]]
+name = "transcript-speed"
+required-features = ["view"]
+
+[features]
+default = ["view"]
+# Draws everything with GPUI. Without it, there's only what decides something. The Android app draws
+# that in its own way.
+view = ["dep:gpui", "dep:gpui-kit"]
+
+[dependencies]
+ahp-types.workspace = true
+base64.workspace = true
+gpui = { workspace = true, optional = true }
+gpui-kit = { workspace = true, optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jiff.workspace = true
+sepulkit-highlight.workspace = true
+sepulkit-link.workspace = true
+sepulkit-text.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
+
+
+[dev-dependencies]
+ahp.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+uuid.workspace = true
+
+
+[lints]
+workspace = true

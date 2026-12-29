@@ -146,7 +146,7 @@ private fun DeviceDialog(host: Host, order: (Order) -> Unit, close: () -> Unit) 
                 Text("${state(host)}. ${rights(host)}")
                 host.problem?.let { Text(it, color = look.quiet) }
                 if (host.alerts == Alerts.TooOld) {
-                    Text("Kedge there is too old to say on this phone that an agent needs you.")
+                    Text("Sepulkit there is too old to say on this phone that an agent needs you.")
                 }
                 val more = listOfNotNull(host.address, host.version?.let { "version $it" })
                 if (more.isNotEmpty()) Text(more.joinToString(" · "), style = look.small)
@@ -175,7 +175,7 @@ fun PairScreen(phone: Phone, back: () -> Unit, done: () -> Unit) {
         ) {
             val how = buildAnnotatedString {
                 append("On the computer, run ")
-                withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append("kedge pair") }
+                withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append("sepulkit pair") }
                 append(", or choose Devices in its window. Then type what it shows.")
             }
             Text(how, style = look.body)

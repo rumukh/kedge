@@ -12,15 +12,15 @@ autobins = false
 default-run = "gate"
 
 [[bin]]
-name = "kedge-supervisor"
+name = "sepulkit-supervisor"
 path = "src/bin/supervisor.rs"
 
 [[bin]]
-name = "kedge-host"
+name = "sepulkit-host"
 path = "src/bin/host.rs"
 
 [[bin]]
-name = "kedge"
+name = "sepulkit"
 path = "src/bin/cli.rs"
 
 # Run by the scripted commands.

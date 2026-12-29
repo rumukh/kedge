@@ -11,7 +11,7 @@ import androidx.annotation.Keep
 @Keep
 internal object Border {
     init {
-        System.loadLibrary("kedge_mobile")
+        System.loadLibrary("sepulkit_mobile")
     }
 
     /** Rust calls this on a thread of its own, one thing after the other. It has to return at once. */

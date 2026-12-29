@@ -88,7 +88,7 @@ try {
     if ($Tsc) {
         Step "Microsoft's compiler, one check of the todo panel" {
             $options = '--noEmit --strict --target esnext --module esnext --moduleResolution bundler --lib es2026,esnext.disposable --isolatedModules --skipLibCheck --ignoreConfig'.Split(' ')
-            $times = 1..20 | ForEach-Object { (Measure-Command { & $Tsc @options --types '' api/kedge.d.ts extensions/good/todo.ts }).TotalMilliseconds } | Sort-Object
+            $times = 1..20 | ForEach-Object { (Measure-Command { & $Tsc @options --types '' api/sepulkit.d.ts extensions/good/todo.ts }).TotalMilliseconds } | Sort-Object
             'p50 {0:N0} ms, p95 {1:N0} ms' -f $times[9], $times[18]
         }
     }

@@ -150,9 +150,9 @@ fn main() {
         .map(|name| root.join(format!("extensions/good/{name}.ts")))
         .map(|path| std::fs::read_to_string(path).expect("read a good extension"))
         .collect();
-    let folder = std::env::temp_dir().join(format!("kedge-compare-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("sepulkit-compare-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("make a folder");
-    let api = root.join("api/kedge.d.ts");
+    let api = root.join("api/sepulkit.d.ts");
 
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let files: Vec<String> = (0..count)

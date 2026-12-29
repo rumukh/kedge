@@ -1,5 +1,5 @@
 // Expect Threw. Sorting by a language's rules would be wrong without a word.
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 export const names = ["Zoe", "Ärzte", "Anna"].sort((a, b) => a.localeCompare(b));
 

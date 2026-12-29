@@ -1,0 +1,24 @@
+[package]
+name = "sepulkit-easel"
+description = "Pictures of what Sepulkit would show, without a window and without a graphics card"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# GPUI's traits need this one, and the next.
+anyhow = "1"
+futures-channel = "0.3"
+gpui-kit.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+raw-window-handle = "0.6.2"
+
+[target.'cfg(windows)'.dependencies]
+# The same version as in GPUI.
+windows = { version = "0.62.2", features = ["Win32_Foundation"] }
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
 // Expect TooSlow. Runs when the state is turned into JSON.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 export default panel({
   title: "Hostile",

@@ -596,7 +596,7 @@ async fn play(
     let busy: &[&str] = &["probe effect && probe sleep 40"];
     client.prompt("other", &script(&[busy; 10]));
 
-    let ask: &[&str] = &["probe effect && kedge handover v2"];
+    let ask: &[&str] = &["probe effect && sepulkit handover v2"];
     let quick: &[&str] = &["probe effect"];
     match plan {
         Plan::Handover => {
@@ -811,7 +811,7 @@ async fn play(
         Plan::SameVersion => {
             client.prompt(
                 "agent",
-                &script(&[&["probe effect && kedge handover v1"], quick]),
+                &script(&[&["probe effect && sepulkit handover v1"], quick]),
             );
             while_typing(client, settle(rig, client, 1)).await?;
             if rig.finished() != [(true, String::new())]
@@ -828,7 +828,7 @@ async fn play(
                 client.prompt("agent", &script(&[ask, quick]));
                 client.prompt(
                     "long",
-                    &script(&[&["probe effect && kedge handover v3"], quick]),
+                    &script(&[&["probe effect && sepulkit handover v3"], quick]),
                 );
                 settle(rig, client, 2).await
             })
@@ -899,7 +899,7 @@ async fn play(
             while_typing(client, async {
                 client.prompt(
                     "agent",
-                    &script(&[ask, &["probe effect && kedge handover v3"], quick]),
+                    &script(&[ask, &["probe effect && sepulkit handover v3"], quick]),
                 );
                 rig.until("the second request", 60, || {
                     rig.journal()
@@ -958,7 +958,7 @@ async fn play(
             rig.install("v2", "next")?;
             let folder = rig.root.0.join("supervisor-2");
             fs::create_dir(&folder)?;
-            let name = program_name("kedge-supervisor");
+            let name = program_name("sepulkit-supervisor");
             fs::copy(
                 rig.root.0.join("supervisor").join(&name),
                 folder.join(&name),
@@ -999,7 +999,7 @@ async fn play(
                 .root
                 .0
                 .join("supervisor")
-                .join(program_name("kedge-supervisor"));
+                .join(program_name("sepulkit-supervisor"));
             let root = ["--root".to_owned(), rig.root.0.display().to_string()];
             let second = rig.launch(&supervisor, &root, "second-supervisor")?;
             let mut arguments = root.to_vec();
@@ -1061,7 +1061,7 @@ async fn play(
             }
             let steps: Vec<Value> = versions
                 .iter()
-                .map(|version| json!({"commands": [format!("probe effect && kedge handover {version}")]}))
+                .map(|version| json!({"commands": [format!("probe effect && sepulkit handover {version}")]}))
                 .collect();
             let played = while_typing(client, async {
                 client.prompt("agent", &json!({"steps": steps}).to_string());
@@ -1080,7 +1080,7 @@ async fn play(
             metrics.insert("operations_repeated".into(), json!(rig.retries().len()));
             played?;
             gone?;
-            // If the scanner locks `kedge` itself, the shell can't start it. The agent is told, and that's fine.
+            // If the scanner locks `sepulkit` itself, the shell can't start it. The agent is told, and that's fine.
             metrics.insert("handovers".into(), json!(rig.finished().len()));
             if rig.finished().iter().any(|(ok, _)| !ok) || rig.finished().len() < 3 {
                 return Err(format!("not every handover worked: {:?}", rig.finished()).into());
@@ -1113,7 +1113,7 @@ async fn play(
         Plan::NotAProgram => {
             let folder = rig.root.0.join("fake");
             fs::create_dir(&folder)?;
-            let program = folder.join(program_name("kedge-host"));
+            let program = folder.join(program_name("sepulkit-host"));
             fs::write(&program, "this isn't a program")?;
             install(&rig.root, "v2", &[program])?;
             client.prompt("agent", &script(&[ask, quick]));
@@ -1431,11 +1431,11 @@ async fn self_build(rig: &Rig, client: &Client, metrics: &mut Map<String, Value>
     let project = env!("CARGO_MANIFEST_DIR");
     let work = target()?.join("flavours");
     let work = work.display();
-    let programs = ["kedge-host", "kedge"]
+    let programs = ["sepulkit-host", "sepulkit"]
         .map(|name| format!("\"{work}/release/{}\"", program_name(name)))
         .join(" ");
     let cargo = format!(
-        "cargo build --release --locked --offline --bin kedge-host --bin kedge --target-dir \"{work}\""
+        "cargo build --release --locked --offline --bin sepulkit-host --bin sepulkit --target-dir \"{work}\""
     );
     let (copy, change, build) = if cfg!(windows) {
         (
@@ -1443,7 +1443,7 @@ async fn self_build(rig: &Rig, client: &Client, metrics: &mut Map<String, Value>
             "probe effect && powershell -NoProfile -Command \"$f = 'work\\src\\bin\\host.rs'; \
              (Get-Content -Raw $f).Replace('ok: {prompt}', 'changed by the session: {prompt}') | Set-Content $f\""
                 .to_owned(),
-            format!("probe effect && cd work && set KEDGE_BUILD=self-built&& set KEDGE_FLAVOUR=next&& {cargo}"),
+            format!("probe effect && cd work && set SEPULKIT_BUILD=self-built&& set SEPULKIT_FLAVOUR=next&& {cargo}"),
         )
     } else {
         (
@@ -1451,10 +1451,10 @@ async fn self_build(rig: &Rig, client: &Client, metrics: &mut Map<String, Value>
                 "probe effect && mkdir work && cp -r \"{project}/src\" \"{project}/Cargo.toml\" \"{project}/Cargo.lock\" work"
             ),
             "probe effect && sed -i 's/ok: {prompt}/changed by the session: {prompt}/' work/src/bin/host.rs".to_owned(),
-            format!("probe effect && cd work && KEDGE_BUILD=self-built KEDGE_FLAVOUR=next {cargo}"),
+            format!("probe effect && cd work && SEPULKIT_BUILD=self-built SEPULKIT_FLAVOUR=next {cargo}"),
         )
     };
-    let hand_over = format!("probe effect && kedge install v2 {programs} && kedge handover v2");
+    let hand_over = format!("probe effect && sepulkit install v2 {programs} && sepulkit handover v2");
     let start = Instant::now();
     client.prompt("agent", "before");
     client.prompt(
@@ -1554,7 +1554,7 @@ async fn soak(
         rig.install(&format!("n{number}"), &format!("n{number}"))?;
     }
     let commands: Vec<[String; 1]> = (1..=count)
-        .map(|number| [format!("probe effect && kedge handover n{number}")])
+        .map(|number| [format!("probe effect && sepulkit handover n{number}")])
         .collect();
     let steps: Vec<Value> = commands
         .iter()
@@ -1598,7 +1598,7 @@ async fn chaos(
     for round in 1..=rounds {
         let version = format!("c{round}");
         rig.install(&version, "next")?;
-        let ask = format!("probe effect && kedge handover {version}");
+        let ask = format!("probe effect && sepulkit handover {version}");
         let moments: Vec<(u64, Who)> = (0..1 + next(3))
             .map(|_| {
                 (

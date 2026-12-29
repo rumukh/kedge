@@ -6,5 +6,5 @@ node_modules/
 
 # Logs say much about the computer that they come from.
 *.log
-# What tests see. It belongs somewhere else, see KEDGE_PICTURES.
-/crates/kedge-tests/**/*.png
+# What tests see. It belongs somewhere else, see SEPULKIT_PICTURES.
+/crates/sepulkit-tests/**/*.png

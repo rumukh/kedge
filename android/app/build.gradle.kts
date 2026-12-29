@@ -165,7 +165,7 @@ constructor(private val exec: ExecOperations, private val files: FileSystemOpera
             val name = target.replace('-', '_')
             exec.exec {
                 workingDir(workspace)
-                commandLine("cargo", "rustc", "--package", "kedge-mobile", "--lib", "--locked")
+                commandLine("cargo", "rustc", "--package", "sepulkit-mobile", "--lib", "--locked")
                 args("--target", target, "--crate-type", "cdylib")
                 if (optimizes.get()) args("--profile", "phone")
                 environment("ANDROID_NDK_HOME", ndk.get().asFile.path)
@@ -179,7 +179,7 @@ constructor(private val exec: ExecOperations, private val files: FileSystemOpera
             into(libraries)
             for ((abi, target) in targets.get()) {
                 val folder = if (optimizes.get()) "phone" else "debug"
-                from(built.file("$target/$folder/libkedge_mobile.so")) { into(abi) }
+                from(built.file("$target/$folder/libsepulkit_mobile.so")) { into(abi) }
             }
         }
     }

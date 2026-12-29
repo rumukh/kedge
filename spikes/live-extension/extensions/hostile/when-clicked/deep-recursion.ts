@@ -1,5 +1,5 @@
 // Expect a report and no rollback. Running out of stack is an ordinary error.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 function deeper(depth: number): number {
   return deeper(depth + 1) + 1;

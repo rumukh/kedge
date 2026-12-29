@@ -9,7 +9,7 @@ use tsrs_vfs::{bundled, vfstest};
 
 use crate::{API, Problem};
 
-const API_PATH: &str = "/kedge.d.ts";
+const API_PATH: &str = "/sepulkit.d.ts";
 const SOURCE_PATH: &str = "/extension.ts";
 /// The checker recurses deeply. This is what its own command line reserves. Only the part that is
 /// used takes up memory.
@@ -22,7 +22,7 @@ pub struct Checked {
     pub javascript: Option<String>,
 }
 
-/// Type-checks one extension file against the Kedge API.
+/// Type-checks one extension file against the Sepulkit API.
 ///
 /// The checker keeps everything it allocates until the process ends, so this belongs in a process
 /// that does one job and exits.

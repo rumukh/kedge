@@ -1,5 +1,5 @@
 // Expect TooMuchMemory.
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 const kept: string[] = [];
 while (true) kept.push("x".repeat(1000) + kept.length);

@@ -64,7 +64,7 @@ impl Runtime {
                 "connect",
                 Some(json!({
                     "clientInfo": {
-                        "editorName": "kedge",
+                        "editorName": "sepulkit",
                         "editorVersion": env!("CARGO_PKG_VERSION"),
                     },
                 })),
@@ -221,7 +221,7 @@ impl Runtime {
 /// The smallest session there is. It's never used to talk to a model.
 fn session_options(model: Option<&str>) -> CreateSessionOptions {
     let mut session = CreateSessionOptions::default();
-    session.client_name = Some("kedge".to_owned());
+    session.client_name = Some("sepulkit".to_owned());
     session.working_directory = Some(std::env::temp_dir());
     session.tools.available_tools = Some(Vec::new());
     session.model = model.map(str::to_owned);

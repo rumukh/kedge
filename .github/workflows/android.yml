@@ -12,20 +12,20 @@ on:
       - Cargo.toml
       - deny.toml
       - rust-toolchain.toml
-      - crates/kedge-core/**
-      - crates/kedge-desktop/**
-      - "!crates/kedge-desktop/src/view/**"
-      - crates/kedge-editor/src/content.rs
-      - crates/kedge-editor/src/text.rs
-      - crates/kedge-extension-messages/**
-      - crates/kedge-highlight/**
-      - crates/kedge-link/**
-      - crates/kedge-mobile/**
-      - crates/kedge-panels/src/names.rs
-      - crates/kedge-tests/tests/all/android.rs
-      - crates/kedge-text/**
-      - crates/kedge-transcript/**
-      - "!crates/kedge-transcript/src/view/**"
+      - crates/sepulkit-core/**
+      - crates/sepulkit-desktop/**
+      - "!crates/sepulkit-desktop/src/view/**"
+      - crates/sepulkit-editor/src/content.rs
+      - crates/sepulkit-editor/src/text.rs
+      - crates/sepulkit-extension-messages/**
+      - crates/sepulkit-highlight/**
+      - crates/sepulkit-link/**
+      - crates/sepulkit-mobile/**
+      - crates/sepulkit-panels/src/names.rs
+      - crates/sepulkit-tests/tests/all/android.rs
+      - crates/sepulkit-text/**
+      - crates/sepulkit-transcript/**
+      - "!crates/sepulkit-transcript/src/view/**"
   pull_request:
     paths: *paths
   workflow_dispatch:
@@ -82,16 +82,16 @@ jobs:
       # notice that these don't fit together without it.
       - name: The half in Rust, without GPUI and for Android
         run: |
-          cargo clippy -p kedge-desktop --lib --no-default-features --locked -- -D warnings
+          cargo clippy -p sepulkit-desktop --lib --no-default-features --locked -- -D warnings
           tools="$ANDROID_HOME/ndk/$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_x86_64_linux_android="$tools/x86_64-linux-android29-clang"
           export AR_x86_64_linux_android="$tools/llvm-ar"
-          cargo clippy -p kedge-mobile --lib --target x86_64-linux-android --locked -- -D warnings
+          cargo clippy -p sepulkit-mobile --lib --target x86_64-linux-android --locked -- -D warnings
       - name: The half in Kotlin
         if: ${{ !cancelled() }}
         working-directory: android
         env:
-          KEDGE_PICTURES: ${{ runner.temp }}/pictures
+          SEPULKIT_PICTURES: ${{ runner.temp }}/pictures
         run: ./gradlew --console=plain -Pabis=x86_64 :app:testDebugUnitTest :app:lintRelease :app:licensee
       # A higher number for each run, so that a later one can take the place of an earlier one.
       - name: The app for phones
@@ -186,7 +186,7 @@ jobs:
           for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
             "$adb" -s emulator-5554 shell settings put global "$scale" 0
           done
-      # `kedge-tests` needs what GPUI needs, even though nothing here has a window.
+      # `sepulkit-tests` needs what GPUI needs, even though nothing here has a window.
       - name: Install what GPUI needs
         run: |
           sudo apt-get update --quiet
@@ -194,13 +194,13 @@ jobs:
       - name: Build the app and the tests
         run: |
           (cd android && ./gradlew --console=plain -Pabis=x86_64 :app:assembleRelease)
-          cargo test -p kedge-tests --test all --locked --no-run
+          cargo test -p sepulkit-tests --test all --locked --no-run
       - name: Use the app
         env:
-          KEDGE_PHONE: emulator-5554
+          SEPULKIT_PHONE: emulator-5554
         run: |
           "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 install android/app/build/outputs/apk/release/app-release.apk
-          cargo test -p kedge-tests --test all --locked -- --ignored --test-threads=1 android::
+          cargo test -p sepulkit-tests --test all --locked -- --ignored --test-threads=1 android::
       - name: What the phone says about it
         if: failure()
         run: |
@@ -228,5 +228,5 @@ jobs:
       - run: sed '/^all-features/d' deny.toml > deny-android.toml
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          manifest-path: crates/kedge-mobile/Cargo.toml
+          manifest-path: crates/sepulkit-mobile/Cargo.toml
           arguments: --target aarch64-linux-android --config deny-android.toml
