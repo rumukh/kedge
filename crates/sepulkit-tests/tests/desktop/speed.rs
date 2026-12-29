@@ -190,7 +190,7 @@ fn starting(rig: &Rig) {
 }
 
 /// The higher the number, the later the session was started.
-fn new_log(copilot: &Copilot, rig: &Rig, number: u128, name: &str) -> Log {
+pub fn new_log(copilot: &Copilot, rig: &Rig, number: u128, name: &str) -> Log {
     let mut log = copilot.session(number);
     log.model = "scripted-large";
     let about = format!(
@@ -222,7 +222,7 @@ fn write_session(copilot: &Copilot, rig: &Rig, number: u128) {
     }
 }
 
-fn write_turns(log: &mut Log, turns: usize, calls: usize, output: &str) {
+pub fn write_turns(log: &mut Log, turns: usize, calls: usize, output: &str) {
     let answer = "The position is saved **twice**, once in the frame and once in the pane.\n\n\
                   - `Frame::save` writes it at the end.\n- `Pane::place` knows it all the time.\n\n\
                   ```rust\nfn place(&self) -> Option<Position> {\n    self.transcript.position()\n\
@@ -282,7 +282,7 @@ pub fn play_measure() {
         // Otherwise, a project only shows a few of its sessions.
         let list = app.list();
         app.window(|_, cx| list.update(cx, |list, cx| list.group_by(By::Time, cx)));
-        opening(app).await;
+        opening(app, &format!("Session {COUNT}"), "the session with 800 MB").await;
         switching(app).await;
         typing(app).await;
         restarting(app).await;
@@ -294,8 +294,9 @@ pub fn play_measure() {
     });
 }
 
-/// Opens one session after the other. Each comes from the host's disk.
-async fn opening(app: &mut Driver) {
+/// Opens one session after the other. Each comes from the host's disk. The one with this title is
+/// `what`, and it isn't like the others.
+pub async fn opening(app: &mut Driver, title: &str, what: &str) {
     let (frames, chats) = (Times::default(), Times::default());
     let start = Rc::new(Cell::new(Instant::now()));
     let heard = {
@@ -321,18 +322,27 @@ async fn opening(app: &mut Driver) {
         app.wait(Duration::from_millis(60)).await;
     };
     // The first one is large, and it's opened again when it isn't in the window any more.
-    let mut large = Vec::new();
+    let (mut large, mut images) = (Vec::new(), Vec::new());
     for _ in 0..8 {
         app.press("ctrl-k");
-        app.write(&format!("Session {COUNT}"));
+        app.write(title);
         open(app, "enter").await;
         large.push(chats.borrow_mut().pop().unwrap());
+        app.until_all_images().await;
+        images.push(start.get().elapsed());
+        app.wait(Duration::from_millis(500)).await;
         for _ in 0..14 {
             open(app, "ctrl-pagedown").await;
         }
     }
     drop(heard);
-    sum_up("opening the session with 800 MB", large);
+    sum_up(&format!("opening {what}"), large);
+    if title.contains("images") {
+        // The wait of 60 ms in between isn't for that.
+        let wait = Duration::from_millis(60);
+        let images = images.into_iter().map(|time| time.saturating_sub(wait));
+        sum_up("until its images are there, too", images.collect());
+    }
     sum_up("opening any other session", chats.take());
     sum_up(
         "until the window shows that something happens",

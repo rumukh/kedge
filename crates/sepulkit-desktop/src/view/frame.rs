@@ -156,6 +156,11 @@ impl Frame {
                 this.paint_soon();
                 this.touched(window, cx);
             }),
+            // Whatever changes the title also asks for a new picture. But nobody draws a minimized
+            // window, and the taskbar shows its title all the same.
+            cx.observe_in(&cx.entity(), window, |this, _, window, cx| {
+                this.tell_title(window, cx);
+            }),
             // What had it isn't there any more.
             cx.on_focus_lost(window, |this, window, cx| this.find_focus(window, cx)),
             // The kit draws its short notices outside of this. They go away by themselves, so the
@@ -900,7 +905,7 @@ impl Frame {
         for notable in news {
             let notification = match notable {
                 Notable::New(about) => Notification::new()
-                    .icon(Icon::Anchor.in_button())
+                    .icon(Icon::Sepulka.in_button())
                     .title("Sepulkit has changed")
                     .message(about),
                 Notable::Failed(problem) => Notification::error(problem)
@@ -926,7 +931,7 @@ impl Frame {
                     None => format!("It's the version {} now.", safe::line(&running.name)),
                 });
                 Notification::new()
-                    .icon(Icon::Anchor.in_button())
+                    .icon(Icon::Sepulka.in_button())
                     .title(format!("Sepulkit on {name} has changed"))
                     .message(about.unwrap_or_default())
             }

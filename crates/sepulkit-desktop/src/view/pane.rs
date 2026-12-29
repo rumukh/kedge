@@ -801,8 +801,12 @@ impl Pane {
                 .detach();
             }
             Want::Image(order) => {
-                let params = order.params(chat);
-                let content = cx.background_spawn(async move { link.read(params).await });
+                let is_far = self.host(cx).device.is_some();
+                let read = {
+                    let order = order.clone();
+                    async move { link.read_image(order, chat, is_far).await }
+                };
+                let content = cx.background_spawn(read);
                 cx.spawn(async move |_, cx| {
                     let content = content.await.map_err(|problem| problem.to_string());
                     let _ = transcript.update(cx, |transcript, cx| {

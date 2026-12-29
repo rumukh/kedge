@@ -115,6 +115,16 @@ fn images() -> Vec<Update> {
     )
 }
 
+fn answer_with_images() -> Vec<Update> {
+    with(
+        host(),
+        [
+            world::session("A wider start page", world::details(true, 34_000)),
+            world::chat(&world::answer_with_images()),
+        ],
+    )
+}
+
 fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     let key = SessionKey::new(&HostId::here(), world::SESSION);
     frame.open(key, window, cx);
@@ -283,6 +293,14 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "images",
         updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "images-in-answer",
+        updates: answer_with_images,
         there: nothing,
         then: open,
         typed: "",

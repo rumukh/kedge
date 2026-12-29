@@ -1,7 +1,5 @@
-//! An image from a conversation as a file, for whatever the user wants to do with it.
-//!
-//! Its name can come from anywhere, so it's made harmless first. How it ends is never up to the name,
-//! but to what's really in the file. So no other program ever takes it for anything but an image.
+//! An image from a conversation as a file, for whatever the user wants to do with it. Its name is
+//! from [`name_of_image`](sepulkit_link::files::name_of_image).
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -18,51 +16,6 @@ const LENT: &str = "opened";
 
 /// Nobody knows when another program doesn't need its copy any more.
 const KEEP_LENT: Duration = Duration::from_secs(24 * 3_600);
-
-/// How long a name is at most, in characters. The folders before it take some of the space, too.
-const LONGEST_NAME: usize = 80;
-
-/// How image files end. Another ending belongs to the name.
-const ENDINGS: [&str; 14] = [
-    "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "tif", "tiff", "ico", "svg", "avif",
-    "heic", "apng",
-];
-
-/// A name for the file that every system takes.
-pub fn name(name: &str, format: Format) -> String {
-    // It's often a path.
-    let name = name.trim_end_matches(['/', '\\']);
-    let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let name = match name.rsplit_once('.') {
-        Some((name, ending)) if ENDINGS.contains(&&*ending.to_ascii_lowercase()) => name,
-        _ => name,
-    };
-    let harmless = name.chars().map(|char| match char {
-        '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-        char if char.is_control() => '_',
-        char => char,
-    });
-    let harmless: String = harmless.take(LONGEST_NAME).collect();
-    // Windows leaves out what's at the end, and elsewhere, a point at the start hides a file.
-    let harmless = harmless.trim_matches(|char: char| char == '.' || char.is_whitespace());
-    let ending = format.ending();
-    match harmless {
-        "" => format!("Image.{ending}"),
-        name if is_device(name) => format!("_{name}.{ending}"),
-        name => format!("{name}.{ending}"),
-    }
-}
-
-/// Whether Windows would take a file with this name for something else, such as a printer.
-fn is_device(name: &str) -> bool {
-    let name = name.split('.').next().unwrap_or_default();
-    let name = name.trim_end().to_ascii_uppercase();
-    let is_numbered = |kind: &str| {
-        let number = name.strip_prefix(kind);
-        number.is_some_and(|it| it.chars().count() == 1 && !it.starts_with(char::is_alphabetic))
-    };
-    ["CON", "PRN", "AUX", "NUL"].contains(&&*name) || is_numbered("COM") || is_numbered("LPT")
-}
 
 /// Saves an image where the user wants it. If the path has no ending, it gets the right one. Returns
 /// where it is, or why that didn't work.
@@ -163,36 +116,6 @@ fn set_read_only(path: &Path, is_read_only: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_name_is_harmless_and_says_what_is_in_there() {
-        for (given, expected) in [
-            ("a drawing.png", "a drawing.png"),
-            ("photo.JPEG", "photo.png"),
-            (r"C:\work\shots\one.webp", "one.png"),
-            ("/home/ada/shots/", "shots.png"),
-            ("v1.2", "v1.2.png"),
-            // Whatever its name says, it's an image.
-            ("invoice.exe", "invoice.exe.png"),
-            ("run.png.bat", "run.png.bat.png"),
-            (r"..\..\Startup\a.lnk", "a.lnk.png"),
-            ("what? \"this\": <a|b>*", "what_ _this__ _a_b__.png"),
-            ("a\nb\u{7}", "a_b_.png"),
-            ("", "Image.png"),
-            (".png", "Image.png"),
-            (". .", "Image.png"),
-            (".hidden", "hidden.png"),
-            ("con", "_con.png"),
-            ("Lpt1.txt", "_Lpt1.txt.png"),
-            ("com¹", "_com¹.png"),
-            ("command", "command.png"),
-            ("Снимок экрана", "Снимок экрана.png"),
-        ] {
-            assert_eq!(name(given, Format::Png), expected, "{given:?}");
-        }
-        let long = name(&"ж".repeat(400), Format::Jpeg);
-        assert_eq!(long.chars().count(), LONGEST_NAME + ".jpg".len());
-    }
 
     #[test]
     fn an_image_is_saved_where_the_user_wants_it() {
