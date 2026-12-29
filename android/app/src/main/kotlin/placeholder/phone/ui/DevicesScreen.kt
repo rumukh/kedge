@@ -39,6 +39,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import placeholder.phone.Alerts
 import placeholder.phone.Connection
 import placeholder.phone.Host
 import placeholder.phone.Order
@@ -144,6 +145,9 @@ private fun DeviceDialog(host: Host, order: (Order) -> Unit, close: () -> Unit) 
                 )
                 Text("${state(host)}. ${rights(host)}")
                 host.problem?.let { Text(it, color = look.quiet) }
+                if (host.alerts == Alerts.TooOld) {
+                    Text("Kedge there is too old to say on this phone that an agent needs you.")
+                }
                 val more = listOfNotNull(host.address, host.version?.let { "version $it" })
                 if (more.isNotEmpty()) Text(more.joinToString(" · "), style = look.small)
             }

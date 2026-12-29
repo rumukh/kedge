@@ -9,15 +9,23 @@ class App : Application() {
     lateinit var core: Core
         private set
 
+    lateinit var background: Background
+        private set
+
     val wishes by lazy { Wishes(this) }
 
     override fun onCreate() {
         super.onCreate()
         core = Core(this)
-        core.start()
+        background = Background(this, core, wishes)
+        core.start(background::take)
+        background.apply()
         val look =
             object : DefaultLifecycleObserver {
-                override fun onStart(owner: LifecycleOwner) = core.order(Order.Look(true))
+                override fun onStart(owner: LifecycleOwner) {
+                    core.order(Order.Look(true))
+                    background.apply()
+                }
 
                 override fun onStop(owner: LifecycleOwner) {
                     core.phone.save()

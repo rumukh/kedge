@@ -32,7 +32,6 @@ class Phone(private val send: (Order) -> Unit) {
     /** What didn't work, for the user. The first one is shown. */
     val problems = mutableStateListOf<String>()
 
-    val notices = mutableStateMapOf<SessionKey, Notice>()
 
     /** The last one that was looked at is at the end. */
     private val conversations = LinkedHashMap<SessionKey, Conversation>()
@@ -75,9 +74,12 @@ class Phone(private val send: (Order) -> Unit) {
             is Show.Ready -> conversation(show.session).ready[show.question] = show.ready
             is Show.Draft -> conversation(show.session).start(show.text)
             is Show.Returned -> conversations[show.session]?.takeBack(show.text)
-            is Show.Notice -> notices[show.notice.session] = show.notice
-            is Show.NoticeOver -> notices.remove(show.session)
             is Show.Problem -> if (show.text !in problems) problems += show.text
+            // These are for the background, see there.
+            is Show.Notice,
+            is Show.NoticeOver,
+            is Show.Awake,
+            Show.Checked -> {}
             // It's a bug, and without its other half, the app is only a picture. So it ends in the
             // way in which Android knows what to do.
             Show.Crashed -> error("the other half of the app has crashed")

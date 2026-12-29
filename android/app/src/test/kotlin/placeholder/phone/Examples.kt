@@ -28,6 +28,7 @@ private val server =
         problem = null,
         seen = null,
         version = "0.3.0",
+        alerts = Alerts.TooOld,
     )
 
 private val laptop =
@@ -40,6 +41,7 @@ private val laptop =
         problem = "Nobody answers at 192.0.2.7:4750.",
         seen = System.currentTimeMillis() - 5 * HOUR,
         version = "0.3.0",
+        alerts = Alerts.Away,
     )
 
 private const val MINUTE = 60_000L

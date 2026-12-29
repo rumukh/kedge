@@ -4,8 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -27,17 +29,28 @@ import androidx.compose.ui.unit.dp
 import placeholder.phone.Asks
 import placeholder.phone.BuildConfig
 import placeholder.phone.Gate
+import placeholder.phone.Hears
+import placeholder.phone.Host
 import placeholder.phone.Wishes
 
 /** What makes sure that it's the user before a computer does something. */
 val LocalGate = staticCompositionLocalOf { Gate { act -> act() } }
 
 @Composable
-fun SettingsScreen(wishes: Wishes, hasLock: Boolean, back: () -> Unit) {
+fun SettingsScreen(
+    wishes: Wishes,
+    hosts: List<Host>,
+    hasLock: Boolean,
+    hear: (Hears) -> Unit,
+    back: () -> Unit,
+) {
     val gate = LocalGate.current
     Column(Modifier.fillMaxSize().background(look.background).navigationBarsPadding()) {
         Bar("Settings", "", back)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp)) {
+            Head("Hear from your agents when this app is closed")
+            HearOptions(wishes.hears ?: Hears.WhileOpen, hosts, hear)
+            Spacer(Modifier.height(20.dp))
             Head("Before a computer does something")
             if (hasLock) {
                 Column(Modifier.selectableGroup()) {
@@ -68,7 +81,7 @@ private fun Head(text: String) {
 }
 
 @Composable
-private fun Option(text: String, isChosen: Boolean, choose: () -> Unit) {
+fun Option(text: String, isChosen: Boolean, about: String? = null, choose: () -> Unit) {
     Row(
         Modifier.fillMaxWidth()
             .selectable(isChosen, role = Role.RadioButton, onClick = choose)
@@ -78,7 +91,10 @@ private fun Option(text: String, isChosen: Boolean, choose: () -> Unit) {
         Alignment.CenterVertically,
     ) {
         RadioButton(isChosen, onClick = null)
-        Text(text, style = look.line)
+        Column {
+            Text(text, style = look.line)
+            if (about != null) Text(about, style = look.small)
+        }
     }
 }
 

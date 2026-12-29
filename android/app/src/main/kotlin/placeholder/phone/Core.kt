@@ -27,7 +27,8 @@ class Core(private val context: Context) {
     private val orders = Channel<Order>(Channel.UNLIMITED)
     private val shows = Channel<ByteArray>(Channel.UNLIMITED)
 
-    fun start() {
+    /** [hear] gets everything first, on another thread, and says whether the screen needs it, too. */
+    fun start(hear: (Show) -> Boolean) {
         scope.launch {
             val problem =
                 try {
@@ -47,11 +48,13 @@ class Core(private val context: Context) {
         scope.launch {
             for (first in shows) {
                 // While the screen was busy, more may have come. It gets all of that at once.
-                val news = mutableListOf(read(first))
-                while (true) {
-                    news += read(shows.tryReceive().getOrNull() ?: break)
+                val news = mutableListOf<Show>()
+                var next: ByteArray? = first
+                while (next != null) {
+                    read(next).takeIf(hear)?.let(news::add)
+                    next = shows.tryReceive().getOrNull()
                 }
-                withContext(Dispatchers.Main) { news.forEach(phone::take) }
+                if (news.isNotEmpty()) withContext(Dispatchers.Main) { news.forEach(phone::take) }
             }
         }
     }

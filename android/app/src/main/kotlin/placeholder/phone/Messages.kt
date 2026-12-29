@@ -30,6 +30,14 @@ val json = Json {
 sealed interface Order {
     @Serializable @SerialName("look") data class Look(val isVisible: Boolean) : Order
 
+    @Serializable @SerialName("touched") data object Touched : Order
+
+    @Serializable @SerialName("listen") data class Listen(val always: Boolean) : Order
+
+    @Serializable @SerialName("check") data object Check : Order
+
+    @Serializable @SerialName("putAway") data class PutAway(val session: SessionKey) : Order
+
     @Serializable @SerialName("networkChanged") data object NetworkChanged : Order
 
     @Serializable @SerialName("pair") data class Pair(val address: String, val code: String) : Order
@@ -166,6 +174,10 @@ sealed interface Show {
 
     @Serializable @SerialName("noticeOver") data class NoticeOver(val session: SessionKey) : Show
 
+    @Serializable @SerialName("awake") data class Awake(val isNeeded: Boolean) : Show
+
+    @Serializable @SerialName("checked") data object Checked : Show
+
     @Serializable @SerialName("problem") data class Problem(val text: String) : Show
 
     @Serializable @SerialName("crashed") data object Crashed : Show
@@ -181,7 +193,19 @@ data class Host(
     val problem: String?,
     val seen: Long?,
     val version: String?,
+    val alerts: Alerts,
 )
+
+/** Whether this phone hears when somebody is needed on a device. */
+@Serializable
+enum class Alerts {
+    @SerialName("off") Off,
+    @SerialName("looking") Looking,
+    @SerialName("on") On,
+    @SerialName("away") Away,
+    @SerialName("lockedOut") LockedOut,
+    @SerialName("tooOld") TooOld,
+}
 
 @Serializable
 enum class Connection {
@@ -295,6 +319,8 @@ data class Notice(
     val title: String,
     val place: String,
     val text: String,
+    val at: Long,
+    val rings: Boolean,
 )
 
 @Serializable

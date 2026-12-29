@@ -54,6 +54,7 @@ enum class Icon(private val lines: String, private val isFilled: Boolean = false
     Stop("M5 4.4h6a.6.6 0 0 1 .6.6v6a.6.6 0 0 1-.6.6H5a.6.6 0 0 1-.6-.6V5a.6.6 0 0 1 .6-.6z", isFilled = true),
     Clock("M2.6 8a5.4 5.4 0 1 0 10.8 0a5.4 5.4 0 1 0-10.8 0M8 5v3.2l2.1 1.3"),
     Folder("M2.5 12.5v-9h4L8 5.2h5.5v7.3z"),
+    Bell("M3.6 11.3h8.8c-.8-.9-1.2-2-1.2-4.6a3.2 3.2 0 0 0-6.4 0c0 2.6-.4 3.7-1.2 4.6zM6.9 13.4h2.2"),
     Settings(
         "M2.5 5h5.4M11.1 5h2.4M2.5 11h2.4M8.1 11h5.4" +
             "M7.9 5a1.6 1.6 0 1 0 3.2 0a1.6 1.6 0 1 0-3.2 0M4.9 11a1.6 1.6 0 1 0 3.2 0a1.6 1.6 0 1 0-3.2 0"

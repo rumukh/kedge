@@ -18,6 +18,8 @@ import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
 import kotlinx.serialization.Serializable
+import placeholder.phone.Background
+import placeholder.phone.Hears
 import placeholder.phone.Phone
 import placeholder.phone.SessionKey
 import placeholder.phone.Wishes
@@ -33,13 +35,38 @@ sealed interface Screen : NavKey {
 
     @Serializable data object Pair : Screen
 
+    @Serializable data object Hear : Screen
+
     @Serializable data object Settings : Screen
 }
 
+/** [wanted] is what the user wants to see now, wherever they are. After that, [hasShown] is called. */
 @Composable
-fun Main(phone: Phone, wishes: Wishes, hasLock: () -> Boolean) {
-    val places = rememberNavBackStack(Screen.Sessions)
+fun Main(
+    phone: Phone,
+    wishes: Wishes,
+    background: Background,
+    hasLock: () -> Boolean,
+    wanted: SessionKey?,
+    hasShown: () -> Unit,
+) {
+    val first = remember { listOfNotNull(Screen.Sessions, wanted?.let(Screen::Conversation)) }
+    val places = rememberNavBackStack(*first.toTypedArray())
     val back: () -> Unit = { places.removeLastOrNull() }
+    val chooseHow: () -> Unit = { places.add(Screen.Hear) }
+    val hear = { hears: Hears ->
+        wishes.hear(hears)
+        background.apply()
+    }
+    LaunchedEffect(wanted) {
+        val place = Screen.Conversation(wanted ?: return@LaunchedEffect)
+        if (places.lastOrNull() != place) {
+            // From there, it goes back to the list.
+            while (places.size > 1) places.removeAt(places.lastIndex)
+            places += place
+        }
+        hasShown()
+    }
     Box(Modifier.fillMaxSize().background(look.background)) {
         val problem = phone.problem
         if (problem != null) {
@@ -57,14 +84,25 @@ fun Main(phone: Phone, wishes: Wishes, hasLock: () -> Boolean) {
                                 showDevices = { places.add(Screen.Devices) },
                                 pair = { places.add(Screen.Pair) },
                                 showSettings = { places.add(Screen.Settings) },
+                                chooseHow = chooseHow.takeIf { wishes.hears == null },
                             )
                         }
                         entry<Screen.Conversation> { ConversationScreen(phone, it.session, back) }
                         entry<Screen.Devices> {
                             DevicesScreen(phone, back) { places.add(Screen.Pair) }
                         }
-                        entry<Screen.Pair> { PairScreen(phone, back, done = back) }
-                        entry<Screen.Settings> { SettingsScreen(wishes, hasLock(), back) }
+                        entry<Screen.Pair> {
+                            PairScreen(phone, back) {
+                                back()
+                                if (wishes.hears == null) chooseHow()
+                            }
+                        }
+                        entry<Screen.Hear> {
+                            HearScreen(wishes.hears, phone.hosts.orEmpty(), hear, back)
+                        }
+                        entry<Screen.Settings> {
+                            SettingsScreen(wishes, phone.hosts.orEmpty(), hasLock(), hear, back)
+                        }
                     },
             )
         }

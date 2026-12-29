@@ -27,6 +27,7 @@ use crate::{
 /// What Android calls the app, unless `KEDGE_PHONE_APP` says something else, and where its code is.
 const APP: &str = "placeholder.phone";
 const ACTIVITY: &str = "placeholder.phone.MainActivity";
+const WAKE_UP: &str = "placeholder.phone.WakeUp";
 
 /// An emulator in CI can take its time.
 const PATIENCE: Duration = Duration::from_secs(90);
@@ -77,6 +78,53 @@ impl Phone {
     fn start(&self) {
         let activity = format!("{}/{ACTIVITY}", self.app);
         self.shell(["am", "start", "-W", "-n", &activity]);
+    }
+
+    /// The user has already said yes to what Android asks when the app wants to work in the
+    /// background.
+    fn allow_everything(&self) {
+        let notifications = "android.permission.POST_NOTIFICATIONS";
+        self.shell(["pm", "grant", &self.app, notifications]);
+        let app = format!("+{}", self.app);
+        self.shell(["cmd", "deviceidle", "whitelist", &app]);
+    }
+
+    /// The alarm of the app goes off.
+    fn wake_app(&self) {
+        let receiver = format!("{}/{WAKE_UP}", self.app);
+        self.shell(["su", "0", "am", "broadcast", "-a", "check", "-n", &receiver]);
+    }
+
+    /// Android ends the app from one moment to the next, because it needs the memory for something
+    /// more important.
+    fn kill_app(&self) {
+        let process = self.shell(["pidof", &self.app]);
+        self.shell(["su", "0", "kill", "-9", process.trim()]);
+    }
+
+    /// The texts of its notifications.
+    fn notices(&self) -> Vec<String> {
+        let all = self.shell(["dumpsys", "notification", "--noredact"]);
+        texts_of(&all, &self.app)
+    }
+
+    fn wait_for_notice(&self, words: &str) {
+        self.wait_for_notices(|notices| notices.iter().any(|text| text == words));
+    }
+
+    fn wait_for_notices(&self, is_it: impl Fn(&[String]) -> bool) {
+        let start = Instant::now();
+        loop {
+            let notices = self.notices();
+            if is_it(&notices) {
+                return;
+            }
+            assert!(
+                start.elapsed() < PATIENCE,
+                "waited too long. There's only {notices:?}"
+            );
+            sleep(Duration::from_millis(300));
+        }
     }
 
     /// The user does something else, and Android needs the memory.
@@ -133,8 +181,9 @@ impl Phone {
         self.shell(["input", "text", &text.replace(' ', "%s")]);
     }
 
-    /// Pairs it like somebody who reads the code from the computer's screen.
-    async fn pair(&self, there: &Follower, line: &Line) {
+    /// Pairs it like somebody who reads the code from the computer's screen. `hears` is what they
+    /// choose for the time when the app is closed.
+    async fn pair(&self, there: &Follower, line: &Line, hears: &str) {
         let params = StartPairing {
             channel: DEVICES.into(),
             rights: Rights::Full,
@@ -146,7 +195,32 @@ impl Phone {
         self.tap("Code");
         self.write(&code.code.to_lowercase());
         self.tap("Pair");
+        self.tap(hears);
+        self.tap("Done");
         self.find("Find a session");
+    }
+}
+
+/// A phone that lies on a table for a while. Android cuts off most apps then.
+struct Asleep<'a>(&'a Phone);
+
+impl<'a> Asleep<'a> {
+    fn new(phone: &'a Phone) -> Self {
+        phone.shell(["dumpsys", "battery", "unplug"]);
+        phone.shell(["input", "keyevent", "KEYCODE_SLEEP"]);
+        phone.shell(["dumpsys", "deviceidle", "force-idle"]);
+        let state = phone.shell(["dumpsys", "deviceidle", "get", "deep"]);
+        assert_eq!(state.trim(), "IDLE");
+        Self(phone)
+    }
+}
+
+impl Drop for Asleep<'_> {
+    fn drop(&mut self) {
+        self.0.shell(["dumpsys", "deviceidle", "unforce"]);
+        self.0.shell(["dumpsys", "battery", "reset"]);
+        self.0.shell(["input", "keyevent", "KEYCODE_WAKEUP"]);
+        self.0.shell(["wm", "dismiss-keyguard"]);
     }
 }
 
@@ -165,6 +239,23 @@ impl Drop for Networks<'_> {
         self.turn("wifi", true);
         self.turn("data", true);
     }
+}
+
+/// Reads the texts of an app's notifications from what `dumpsys notification` says about all.
+fn texts_of(all: &str, app: &str) -> Vec<String> {
+    let head = format!(": pkg={app} ");
+    let records = all.split("NotificationRecord(").skip(1);
+    let records =
+        records.filter(|record| record.lines().next().unwrap_or_default().contains(&head));
+    let texts = records.filter_map(|record| {
+        let start = "android.text=String (";
+        let line = record
+            .lines()
+            .map(str::trim)
+            .find(|it| it.starts_with(start))?;
+        Some(line[start.len()..].strip_suffix(')')?.to_owned())
+    });
+    texts.collect()
 }
 
 /// An emulator reaches the computer that it runs on in its own way.
@@ -218,7 +309,7 @@ async fn somebody_pairs_and_answers_and_asks() {
     there.question(&talk).await;
 
     let phone = Phone::with_new_app();
-    phone.pair(&there, &line).await;
+    phone.pair(&there, &line, "Not at all").await;
     phone.find("Needs you");
     phone.tap("Write it down");
     phone.until("a button that counts", |nodes| {
@@ -250,7 +341,7 @@ async fn nothing_gets_lost_if_android_ends_the_app() {
     let talk = there.new_session(&server).await;
     there.ask(&talk, &prompt("Hello", &[say("Hi.")])).await;
     let phone = Phone::with_new_app();
-    phone.pair(&there, &line).await;
+    phone.pair(&there, &line, "Not at all").await;
     phone.tap("Hello");
     phone.find("Hi.");
 
@@ -286,7 +377,7 @@ async fn somebody_goes_out_and_comes_back() {
     let talk = there.new_session(&server).await;
     there.ask(&talk, &prompt("Hello", &[say("Hi.")])).await;
     let phone = Phone::with_new_app();
-    phone.pair(&there, &line).await;
+    phone.pair(&there, &line, "Not at all").await;
     phone.tap("Hello");
     phone.find("Hi.");
 
@@ -306,6 +397,81 @@ async fn somebody_goes_out_and_comes_back() {
         (turns.len() == 3).then(|| turns[2].message.text.clone())
     });
     assert_eq!(sent.await, "From a lift");
+}
+
+/// The phone is in a pocket, and an agent needs somebody. Nothing that usually happens to a phone
+/// there may keep it from ringing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn a_phone_in_a_pocket_rings() {
+    let (server, line, mut there) = server().await;
+    let phone = Phone::with_new_app();
+    phone.allow_everything();
+    phone.pair(&there, &line, "At once").await;
+    phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
+    let mut talks = Vec::new();
+    let mut ask = async |name: &str| {
+        let file = format!("{name}.txt");
+        let write = call("write", json!({ "path": file, "content": "x" }));
+        let talk = there.new_session(&server).await;
+        let text = prompt(&format!("Write {name}"), &[write, say("It's done.")]);
+        there.prompt(&talk, name, &text).await.unwrap();
+        talks.push(talk);
+        format!("Needs your answer: Write {file}")
+    };
+    phone.wait_for_notice(&ask("first").await);
+
+    let asleep = Asleep::new(&phone);
+    phone.wait_for_notice(&ask("second").await);
+    // The network has forgotten the connection, and nobody has told the phone.
+    line.forget();
+    let third = ask("third").await;
+    sleep(Duration::from_secs(5));
+    assert!(!phone.notices().contains(&third));
+    phone.wake_app();
+    phone.wait_for_notice(&third);
+    drop(asleep);
+
+    phone.kill_app();
+    let fourth = ask("fourth").await;
+    phone.wait_for_notice(&fourth);
+    for name in ["first", "second", "third"] {
+        let known = format!("Needs your answer: Write {name}.txt");
+        assert!(phone.notices().contains(&known), "{name} is still open");
+    }
+    // Whoever is at the computer has stopped the others. From four on, Android would also bundle
+    // them.
+    for (talk, name) in talks.iter().zip(["first", "second", "third"]) {
+        there.stop(talk, name).await.unwrap();
+    }
+    phone.wait_for_notices(|notices| {
+        let mut questions = notices.iter().filter(|it| it.starts_with("Needs"));
+        questions.next() == Some(&fourth) && questions.next().is_none()
+    });
+
+    phone.shell(["cmd", "statusbar", "expand-notifications"]);
+    phone.tap("Write fourth");
+    phone.find("Allow on");
+    assert!(!phone.notices().contains(&fourth), "they're looking at it");
+    let last = &talks[3];
+    let question = there.question(last).await;
+    there.answer(last, &question, true, None).await.unwrap();
+    phone.find("It's done.");
+}
+
+#[test]
+fn a_notification_can_be_read() {
+    let all = "  NotificationRecord(0x06: pkg=other.app user=UserHandle{0} id=1 tag=null
+        extras={
+            android.text=String (Not this one)
+        }
+      NotificationRecord(0x07: pkg=our.app user=UserHandle{0} id=2 tag=a
+        extras={
+            android.title=String (Title)
+            android.text=String (Needs you (now))
+            android.bigText=String (Needs you (now) and more)
+        }";
+    assert_eq!(texts_of(all, "our.app"), ["Needs you (now)"]);
 }
 
 #[test]

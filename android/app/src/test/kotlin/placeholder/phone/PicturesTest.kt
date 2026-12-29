@@ -21,6 +21,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import placeholder.phone.ui.ConversationScreen
 import placeholder.phone.ui.DevicesScreen
+import placeholder.phone.ui.HearScreen
 import placeholder.phone.ui.PairScreen
 import placeholder.phone.ui.SessionsScreen
 import placeholder.phone.ui.SettingsScreen
@@ -83,16 +84,20 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                 }
             val others =
                 listOf(
-                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}) },
+                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, null) },
                     "welcome" to
                         Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
-                            SessionsScreen(it, {}, {}, {}, {})
+                            SessionsScreen(it, {}, {}, {}, {}, null)
                         },
                     "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
+                    "undecided" to
+                        Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}) },
+                    "hear" to
+                        Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, {}, {}) },
                     "settings" to
                         Screen({ phone() }) {
-                            SettingsScreen(Wishes(LocalContext.current), hasLock = true, back = {})
+                            SettingsScreen(Wishes(LocalContext.current), it.hosts!!, true, {}, {})
                         },
                 )
             return scenes + others.map { (name, screen) -> arrayOf(name, screen) }

@@ -59,7 +59,10 @@ import placeholder.phone.State
 /** So many sessions are in the list at first, besides those that need the user. */
 private const val STEP = 60
 
-/** The sessions of all devices. Those that need the user come first. */
+/**
+ * The sessions of all devices. Those that need the user come first. [chooseHow] is there until the user
+ * has decided how they want to hear of those while the app is closed.
+ */
 @Composable
 fun SessionsScreen(
     phone: Phone,
@@ -67,6 +70,7 @@ fun SessionsScreen(
     showDevices: () -> Unit,
     pair: () -> Unit,
     showSettings: () -> Unit,
+    chooseHow: (() -> Unit)?,
 ) {
     val hosts = phone.hosts
     val sessions = phone.sessions
@@ -89,6 +93,7 @@ fun SessionsScreen(
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom + 24.dp)) {
             item("search") { SearchField(search) }
+            if (chooseHow != null) item("how") { HowToHear(chooseHow) }
             items(hosts.filter { it.connection != Connection.There }, { "host ${it.id}" }) {
                 Missing(it, showDevices)
             }
@@ -167,6 +172,27 @@ private fun SearchField(search: TextFieldState) {
                 Picture(Icon.Cross, "Clear", size = 18.dp)
             }
         }
+    }
+}
+
+/** Without an answer to this, the phone stays silent while the app is closed. */
+@Composable
+private fun HowToHear(choose: () -> Unit) {
+    Row(
+        Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+            .fillMaxWidth()
+            .background(look.surface, RoundedCornerShape(12.dp))
+            .clickable(onClick = choose)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        Arrangement.spacedBy(12.dp),
+        Alignment.CenterVertically,
+    ) {
+        Picture(Icon.Bell, null, size = 22.dp, color = look.accent)
+        Column(Modifier.weight(1f)) {
+            Text("Hear when an agent needs you", style = look.line)
+            Text("Also while this app is closed", style = look.small)
+        }
+        Picture(Icon.Closed, null)
     }
 }
 

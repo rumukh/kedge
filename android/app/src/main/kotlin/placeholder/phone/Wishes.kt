@@ -16,13 +16,26 @@ enum class Asks {
     Never,
 }
 
+/** How the user hears from their agents while the app isn't open. */
+enum class Hears {
+    /** The phone stays connected. */
+    AtOnce,
+    /** It has a look about every 15 minutes. */
+    NowAndThen,
+    /** Not at all. */
+    WhileOpen,
+}
+
 /** What the user has chosen for this phone. */
 @Stable
 class Wishes(context: Context) {
     private val saved = context.getSharedPreferences("wishes", Context.MODE_PRIVATE)
 
-    var asks: Asks by
-        mutableStateOf(Asks.entries.find { it.name == saved.getString(ASKS, null) } ?: Asks.AfterAWhile)
+    var asks: Asks by mutableStateOf(read<Asks>(ASKS) ?: Asks.AfterAWhile)
+        private set
+
+    /** Null as long as nobody has asked the user. */
+    var hears: Hears? by mutableStateOf(read<Hears>(HEARS))
         private set
 
     fun ask(asks: Asks) {
@@ -30,7 +43,16 @@ class Wishes(context: Context) {
         saved.edit { putString(ASKS, asks.name) }
     }
 
+    fun hear(hears: Hears) {
+        this.hears = hears
+        saved.edit { putString(HEARS, hears.name) }
+    }
+
+    private inline fun <reified T : Enum<T>> read(name: String): T? =
+        enumValues<T>().find { it.name == saved.getString(name, null) }
+
     private companion object {
         const val ASKS = "asks"
+        const val HEARS = "hears"
     }
 }
