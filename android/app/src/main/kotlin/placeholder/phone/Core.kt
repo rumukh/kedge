@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -63,9 +64,25 @@ class Core(private val context: Context) {
         // None of it is ever in a backup: what's in there is only good for this phone.
         val folder = context.noBackupFilesDir
         val key = Vault(folder).open(Border::newKey)
-        val settings = Start(folder.resolve("core").path, nameOfPhone(), BuildConfig.VERSION_NAME)
+        for (old in listOf("new", "shared")) tidy(context.cacheDir.resolve(old))
+        val settings =
+            Start(
+                folder.resolve("core").path,
+                context.cacheDir.resolve("images").path,
+                nameOfPhone(),
+                BuildConfig.VERSION_NAME,
+            )
         val listener = Border.Listener { show -> shows.trySend(show) }
         return Border.start(json.encodeToString(settings).encodeToByteArray(), key, listener)
+    }
+
+    /**
+     * Pictures were in here on their way to somewhere else. The new ones may still be needed: while
+     * somebody takes a photo, Android can end the app.
+     */
+    private fun tidy(folder: File) {
+        val yesterday = System.currentTimeMillis() - DAY
+        folder.listFiles().orEmpty().filter { it.lastModified() < yesterday }.forEach(File::delete)
     }
 
     /** What the user has called this phone, or what its maker calls it. */
@@ -81,9 +98,17 @@ class Core(private val context: Context) {
 
     /** What Rust wants to know at the start. */
     @Serializable
-    private data class Start(val folder: String, val name: String, val version: String)
+    private data class Start(
+        val folder: String,
+        val pictures: String,
+        val name: String,
+        val version: String,
+    )
 
     private companion object {
         const val TAG = "phone"
+
+        /** In milliseconds. */
+        const val DAY = 24L * 60 * 60 * 1_000
     }
 }

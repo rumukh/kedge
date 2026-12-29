@@ -14,6 +14,7 @@ use kedge_desktop::key::SessionKey;
 use kedge_transcript::{
     contents::Read,
     document::{self, Content, Document, Key, Models, Older, Position},
+    gallery::Source,
     guard::{self, Guard, Visible},
     want::Want,
 };
@@ -21,7 +22,7 @@ use kedge_transcript::{
 use crate::{
     message::{self, Change, Place, Ready, Seen},
     pace::Pace,
-    rows,
+    pictures, rows,
 };
 
 /// How often the rows can change on the screen. More often would only cost the battery something.
@@ -112,6 +113,8 @@ pub struct Talk {
     /// Where the user is. Without a place, that's the end.
     place: Option<Position>,
     questions: HashMap<Key, Asked>,
+    /// Where the images in the rows are, by what Kotlin calls them.
+    images: HashMap<String, Source>,
     wants: Vec<Want>,
     /// The chat has changed, but not the rows yet.
     news: Pace,
@@ -154,6 +157,7 @@ impl Talk {
             looking_for: place.clone(),
             place,
             questions: HashMap::new(),
+            images: HashMap::new(),
             wants: Vec::new(),
             news: Pace::new(ROWS_PAUSE),
             since_restart: None,
@@ -279,13 +283,25 @@ impl Talk {
 
     /// The rows from `at` on that take the place of so many others.
     fn replace(&mut self, at: usize, remove: usize, count: usize) -> Change {
+        let host = &self.key.host;
         let rows = self.document.rows()[at..at + count].iter();
-        let rows = rows.map(|row| rows::row(row, self.names.number(row.key)));
+        let rows = rows.map(|row| {
+            for image in row.content.images().into_iter().flat_map(|(_, all)| all) {
+                let id = pictures::id(host, &image.source);
+                self.images.insert(id, image.source.clone());
+            }
+            rows::row(row, self.names.number(row.key), host)
+        });
         Change {
             at,
             remove,
             rows: rows.collect(),
         }
+    }
+
+    /// Where an image is that Kotlin wants to show.
+    pub fn image(&self, id: &str) -> Option<&Source> {
+        self.images.get(id)
     }
 
     /// Something has changed in the document.

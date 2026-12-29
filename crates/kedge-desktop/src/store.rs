@@ -463,7 +463,8 @@ pub fn load_images(folder: &Path, draft: &mut Draft) {
     }
 }
 
-fn image_path(folder: &Path, blob: &BlobId) -> Option<PathBuf> {
+/// Where the content of an image is. `None` if this can't be its name.
+pub fn image_path(folder: &Path, blob: &BlobId) -> Option<PathBuf> {
     let is_plain = !blob.0.is_empty() && blob.0.bytes().all(|byte| byte.is_ascii_alphanumeric());
     is_plain.then(|| folder.join(IMAGES).join(&blob.0))
 }

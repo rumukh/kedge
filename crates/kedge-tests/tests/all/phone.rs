@@ -13,8 +13,8 @@ use kedge_desktop::{key::SessionKey, work::When};
 use kedge_link::devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing};
 use kedge_mobile::{
     message::{
-        self, Alerts, Choice, Connection, Folders, List, Model, Notice, NoticeKind, Order, Pairing,
-        Ready, Section, Seen, Show, State, Way,
+        self, Alerts, Attached, Choice, Connection, Folders, List, Model, Notice, NoticeKind,
+        Order, Pairing, Picture, Ready, Section, Seen, Show, State, Way,
     },
     phone::{Phone, Start},
     rows::{Content, Row},
@@ -22,6 +22,7 @@ use kedge_mobile::{
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 use tempfile::TempDir;
+use uuid::Uuid;
 
 use crate::{
     pair::{self, Line, Weather},
@@ -39,6 +40,7 @@ struct Screen {
     /// A new session, and its folder.
     begun: Option<(SessionKey, String)>,
     talks: HashMap<String, Conversation>,
+    pictures: HashMap<String, Picture>,
     notices: Vec<Notice>,
     /// What it has rung for.
     rings: Vec<(NoticeKind, String)>,
@@ -53,6 +55,9 @@ struct Conversation {
     rows: Vec<Row>,
     ready: HashMap<u32, Ready>,
     draft: String,
+    /// The pictures that belong to it, and the file that became one the last time.
+    attached: Vec<Attached>,
+    done: Option<PathBuf>,
     /// Where it was told to go.
     place: Option<message::Place>,
 }
@@ -97,6 +102,18 @@ impl Screen {
             Show::Draft { session, text } => {
                 self.talks.entry(name(&session)).or_default().draft = text;
             }
+            Show::Attached {
+                session,
+                images,
+                done,
+            } => {
+                let talk = self.talks.entry(name(&session)).or_default();
+                talk.attached = images;
+                talk.done = done.or(talk.done.take());
+            }
+            Show::Image { image, picture } => {
+                self.pictures.insert(image, picture);
+            }
             Show::Returned { session, text } => {
                 let talk = self.talks.entry(name(&session)).or_default();
                 talk.draft = text;
@@ -124,9 +141,13 @@ struct App {
     folder: TempDir,
 }
 
+/// Android may delete what's in here.
+const PICTURES: &str = "cache";
+
 fn start(folder: PathBuf) -> (Phone, Receiver<String>) {
     let (sender, shows) = channel();
     let start = Start {
+        pictures: folder.join(PICTURES),
         folder,
         name: "phone".into(),
         version: "1".into(),
@@ -276,6 +297,42 @@ impl App {
             text: text.into(),
             when,
         });
+    }
+
+    /// The user adds a picture to what they're writing.
+    fn attach(&mut self, talk: &Talk, name: &str, content: &[u8]) {
+        let file = self.folder.path().join(Uuid::now_v7().to_string());
+        fs::write(&file, content).unwrap();
+        let session = self.key(talk);
+        self.order(Order::Attach {
+            session,
+            file: file.clone(),
+            name: Some(name.into()),
+            media_type: "image/png".into(),
+            width: 3,
+            height: 2,
+        });
+        self.until(name, |screen| {
+            let talk = &screen.talks[&talk.session];
+            (talk.done.as_ref() == Some(&file)).then_some(())
+        });
+        assert!(!file.exists());
+        let attached = self.screen.talks[&talk.session].attached.last().unwrap();
+        assert_eq!(attached.name.as_deref(), Some(name));
+    }
+
+    /// The user sees this image, so it gets loaded.
+    fn image(&mut self, talk: &Talk, image: &str) -> Result<Vec<u8>, String> {
+        self.screen.pictures.remove(image);
+        self.order(Order::LoadImage {
+            session: self.key(talk),
+            image: image.into(),
+        });
+        let picture = self.until("an image", |screen| screen.pictures.get(image).cloned());
+        match picture {
+            Picture::There { file } => Ok(fs::read(file).unwrap()),
+            Picture::Failed { problem } => Err(problem),
+        }
     }
 
     /// Everything that a conversation says.
@@ -738,6 +795,124 @@ async fn whatever_was_written_is_there_after_a_restart() {
     });
     app.open(&talk);
     assert_eq!(app.screen.talks[&talk.session].draft, "Half a thou");
+}
+
+/// Made-up pictures. The host only looks at their first bytes.
+fn picture(number: u8) -> Vec<u8> {
+    let mut picture = b"\x89PNG\r\n\x1A\n".to_vec();
+    picture.resize(50_000, number);
+    picture
+}
+
+/// The names of all images in the rows, and what they're called on the way to Kotlin.
+fn images(screen: &Screen, talk: &Talk) -> Vec<(String, String)> {
+    let rows = screen.talks[&talk.session].rows.iter();
+    let images = rows.flat_map(|row| match &row.content {
+        Content::Prompt { images, .. } | Content::Images { images, .. } => images.clone(),
+        _ => Vec::new(),
+    });
+    images.map(|image| (image.name, image.id)).collect()
+}
+
+/// Somebody takes pictures where there's no network, and Android ends the app in the meantime.
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_arrive_with_their_prompt() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    for number in [1, 2, 3] {
+        app.attach(&talk, &format!("{number}.png"), &picture(number));
+    }
+    // The same one again changes nothing.
+    app.attach(&talk, "3.png", &picture(3));
+    let attached = |screen: &Screen| -> Vec<Attached> {
+        let attached = &screen.talks[&talk.session].attached;
+        attached.clone()
+    };
+    let second = attached(&app.screen)[1].clone();
+    app.order(Order::Detach {
+        session: app.key(&talk),
+        image: second.id,
+    });
+    app.until("two of them", |screen| {
+        (attached(screen).len() == 2).then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("3.png") && !text.contains("2.png"));
+    app.restart();
+    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.open(&talk);
+    app.until("the pictures", |screen| {
+        (attached(screen).len() == 2).then_some(())
+    });
+    let last = &attached(&app.screen)[1];
+    assert_eq!(fs::read(&last.file).unwrap(), picture(3));
+
+    app.send(&talk, &prompt("Look", &[say("I see.")]), When::Now);
+    app.until("an empty field", |screen| {
+        attached(screen).is_empty().then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("I see."));
+    app.restart();
+    line.set(Weather::Fine);
+    app.until_there();
+    app.open(&talk);
+    app.wait_for_words(&talk, "I see.");
+    assert_eq!(server.requests().len(), 1);
+    let shown = images(&app.screen, &talk);
+    let names: Vec<_> = shown.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(names, ["Image 1: 1.png", "Image 2: 3.png"]);
+
+    // The phone had them already. And when Android has deleted them, the host still has them.
+    let before = line.passed();
+    assert_eq!(app.image(&talk, &shown[0].1).unwrap(), picture(1));
+    assert!(line.passed() - before < 20_000);
+    fs::remove_dir_all(app.folder.path().join(PICTURES)).unwrap();
+    for (number, (_, image)) in [1, 3].into_iter().zip(&shown) {
+        assert_eq!(app.image(&talk, image).unwrap(), picture(number));
+    }
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// What the agent has looked at can be seen, too, and only that gets loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_sees_what_the_agent_has_seen() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut content = std::io::Cursor::new(Vec::new());
+    let blue = image::RgbaImage::from_pixel(60, 40, image::Rgba([20, 40, 200, 255]));
+    blue.write_to(&mut content, image::ImageFormat::Png)
+        .unwrap();
+    let content = content.into_inner();
+    fs::write(server.project().join("blue.png"), &content).unwrap();
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let read = call("read", json!({ "path": "blue.png" }));
+    app.send(&talk, &prompt("Look", &[read, say("Blue.")]), When::Now);
+    app.wait_for_words(&talk, "Blue.");
+    let shown = images(&app.screen, &talk);
+    let [(_, image)] = &shown[..] else {
+        panic!("{:?}", app.rows(&talk));
+    };
+    assert_eq!(app.image(&talk, image).unwrap(), content);
+
+    fs::remove_dir_all(app.folder.path().join(PICTURES)).unwrap();
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    app.order(Order::LoadImage {
+        session: app.key(&talk),
+        image: image.clone(),
+    });
+    line.set(Weather::Fine);
+    let picture = app.until("the image", |screen| screen.pictures.get(image).cloned());
+    assert!(matches!(picture, Picture::There { .. }), "{picture:?}");
 }
 
 /// Somebody writes in the underground, and Android ends the app before there's a network again.

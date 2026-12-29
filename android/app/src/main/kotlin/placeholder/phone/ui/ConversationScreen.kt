@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +55,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import placeholder.phone.About
+import placeholder.phone.Attaching
 import placeholder.phone.Conversation
 import placeholder.phone.Link
 import placeholder.phone.Phone
@@ -92,13 +94,16 @@ fun ConversationScreen(
             }
         }
         if (conversation.about != null && !about.isGone) {
-            Composer(conversation, about, chooseModel, chooseFolder)
+            val context = LocalContext.current.applicationContext
+            val attaching = remember(phone) { Attaching(context, phone) }
+            Composer(conversation, about, attaching, chooseModel, chooseFolder)
         }
     }
     if (choosesModel) {
         val models = phone.models[session.host].orEmpty()
         ModelSheet(models, about, conversation::use) { choosesModel = false }
     }
+    conversation.viewed?.let { Viewer(it, phone.pictures) { conversation.viewed = null } }
 }
 
 /** What the user can decide before the first prompt. */

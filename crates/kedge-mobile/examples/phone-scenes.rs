@@ -28,7 +28,7 @@ struct Scene {
     open: &'static [&'static str],
 }
 
-const SCENES: [Scene; 5] = [
+const SCENES: [Scene; 6] = [
     Scene {
         name: "reply",
         title: "Why the cache is slow",
@@ -59,6 +59,12 @@ const SCENES: [Scene; 5] = [
         fill: failure,
         open: &[],
     },
+    Scene {
+        name: "images",
+        title: "The sidebar looks wrong",
+        fill: images,
+        open: &[],
+    },
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -84,9 +90,9 @@ fn draw(scene: &Scene) -> [Show; 2] {
             document.toggle(key);
         }
     }
-    let rows = document.rows().iter().enumerate();
-    let rows = rows.map(|(index, row)| rows::row(row, index as u32));
     let host: HostId = serde_json::from_value(json!("3k9q-example")).unwrap();
+    let rows = document.rows().iter().enumerate();
+    let rows = rows.map(|(index, row)| rows::row(row, index as u32, &host));
     let session = SessionKey::new(&host, &format!("ahp-session:/{}", scene.name));
     let talk = Talk {
         title: scene.title.into(),
@@ -222,6 +228,35 @@ fn long_question(chat: &mut Chat) {
         json!({ "command": command }),
         "It deletes files outside of the project.",
     );
+}
+
+/// The tests of Kotlin make up what these show.
+fn images(chat: &mut Chat) {
+    let attached = |label: &str, width: u32, height: u32| {
+        json!({
+            "type": "resource",
+            "label": label,
+            "uri": format!("example:/{label}"),
+            "contentType": "image/png",
+            "displayKind": "image",
+            "_meta": { "kedge": { "width": width, "height": height } },
+        })
+    };
+    chat.start(json!({
+        "text": "The sidebar looks wrong since the last update.\n[Image 1: before.png] \
+                 [Image 2: after.png]",
+        "origin": { "kind": "user" },
+        "attachments": [attached("Image 1: before.png", 900, 1_600), attached("Image 2: after.png", 900, 1_600)],
+    }));
+    chat.say("I'll look at all themes first.");
+    for theme in ["light", "dark", "contrast", "large", "small", "czech"] {
+        chat.look_at(&format!("shots/{theme}.png"), &format!("example:/{theme}"));
+    }
+    chat.say("The list was drawn over the edge. Now it looks like this:");
+    let title = "Generate an image: the sidebar as it should be";
+    chat.make_images("image_generation", title, &["example:/new"]);
+    chat.say("Is that what you want?");
+    chat.end(34_000);
 }
 
 fn failure(chat: &mut Chat) {

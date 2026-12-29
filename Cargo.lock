@@ -4438,6 +4438,7 @@ version = "0.4.0"
 dependencies = [
  "ahp",
  "ahp-types",
+ "base64",
  "image",
  "jiff 0.2.46",
  "jni",
@@ -4449,6 +4450,7 @@ dependencies = [
  "kedge-transcript",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

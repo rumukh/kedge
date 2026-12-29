@@ -7,17 +7,20 @@
 use std::ops::Range;
 
 use jiff::Timestamp;
+use kedge_desktop::key::HostId;
 use kedge_highlight::Kind;
 use kedge_transcript::{
     call::{self, Detail},
     diff::{self, Change},
     document::{self, Frame, Gap, Older, Tone, Way, What},
-    gallery::Image,
+    gallery,
     link::Target,
     markdown::{self, Alignment, Block, Marker, Nest},
     rich::{Rich, Style},
 };
 use serde::{Deserialize, Serialize};
+
+use crate::pictures::Image;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +86,9 @@ pub enum Content {
         is_first: bool,
         is_last: bool,
         is_code: bool,
+        /// They're below the text, and large.
+        images: Vec<Image>,
+        /// The names of everything else that came with it.
         attachments: Vec<String>,
         /// What a tap on its last line does, if it's long.
         fold: Option<String>,
@@ -130,6 +136,13 @@ pub enum Content {
     },
     Caption {
         text: Text,
+    },
+    /// What calls have returned that can be seen.
+    Images {
+        images: Vec<Image>,
+        /// The agent has only looked at them. So they're small, and one line is enough. The newest
+        /// ones are at its end.
+        is_strip: bool,
     },
     /// A part of an open call that's code: a command, values, an output, or a file.
     Box {
@@ -452,8 +465,8 @@ impl From<&Rich> for Text {
     }
 }
 
-/// A row for Kotlin. `id` is what the two halves call it.
-pub fn row(row: &document::Row, id: u32) -> Row {
+/// A row for Kotlin. `id` is what the two halves call it, and `host` is the device that it's from.
+pub fn row(row: &document::Row, id: u32, host: &HostId) -> Row {
     Row {
         id,
         gap: match row.gap {
@@ -466,7 +479,7 @@ pub fn row(row: &document::Row, id: u32) -> Row {
         },
         level: row.level,
         is_asked: row.frame == Frame::Question,
-        content: content(&row.content),
+        content: content(&row.content, host),
     }
 }
 
@@ -474,8 +487,12 @@ fn millis(at: Timestamp) -> i64 {
     at.as_millisecond()
 }
 
-fn content(content: &document::Content) -> Content {
+fn content(content: &document::Content, host: &HostId) -> Content {
     use document::Content as From;
+    let show = |images: &[gallery::Image]| -> Vec<Image> {
+        let images = images.iter();
+        images.map(|image| Image::new(image, host)).collect()
+    };
     match content {
         From::Older(older) => Content::Older {
             problem: match older {
@@ -490,21 +507,17 @@ fn content(content: &document::Content) -> Content {
             is_first: prompt.is_first,
             is_last: prompt.is_last,
             is_code: prompt.code.is_some(),
-            attachments: names(&prompt.images)
-                .chain(prompt.attachments.iter().cloned())
-                .collect(),
+            images: show(&prompt.images),
+            attachments: prompt.attachments.clone(),
             fold: prompt.fold.clone(),
         },
         From::Block { block, is_thought } => from_block(block, *is_thought),
         From::Line(line) => from_line(line),
         From::Detail(detail) => from_detail(detail),
-        From::Images(gallery) => {
-            let names: Vec<_> = names(&gallery.images).collect();
-            Content::Remark {
-                text: (&Rich::literal(&names.join("\n"))).into(),
-                sign: Sign::Info,
-            }
-        }
+        From::Images(gallery) => Content::Images {
+            images: show(&gallery.images),
+            is_strip: gallery.kind == gallery::Kind::Strip,
+        },
         From::Drawn(drawn) => Content::Extension {
             name: drawn.extension.clone(),
         },
@@ -565,11 +578,6 @@ fn content(content: &document::Content) -> Content {
             problem: working.problem.clone(),
         },
     }
-}
-
-/// The app can't show images yet, so it only says that they're there.
-fn names(images: &[Image]) -> impl Iterator<Item = String> {
-    images.iter().map(|image| format!("Image: {}", image.name))
 }
 
 fn from_block(block: &Block, is_thought: bool) -> Content {

@@ -29,6 +29,7 @@ import placeholder.phone.ui.PairScreen
 import placeholder.phone.ui.SessionsScreen
 import placeholder.phone.ui.SettingsScreen
 import placeholder.phone.ui.Theme
+import placeholder.phone.ui.ViewerContent
 
 /**
  * Draws all screens into the folder that `KEDGE_PICTURES` names, so that somebody can look at them
@@ -68,6 +69,26 @@ class PicturesTest(private val name: String, private val screen: Screen) {
     }
 
     companion object {
+        /** The user is about to send two of them, and a third one isn't ready yet. */
+        private fun phoneWithPictures(): Phone {
+            val pictures =
+                listOf(
+                    Attached("1", "before.png", drawing("before", 900, 1_600)),
+                    Attached("2", null, drawing("after", 1_600, 900)),
+                )
+            val session = newSession.session
+            val phone = phone(listOf(newSession, Show.Attached(session, pictures, null)))
+            phone.conversation(session).isComing("3")
+            return phone
+        }
+
+        private fun viewed(): Viewed {
+            val shown = { name: String ->
+                Viewed.Shown(Pictures.Source.Here(drawing(name, 900, 1_600)), name)
+            }
+            return Viewed(listOf(shown("shots/before.png"), shown("shots/after.png")), 1)
+        }
+
         /** The screen asks for the folders by itself, and this is the answer. */
         @Composable
         private fun FolderScreen(phone: Phone, answer: Show) {
@@ -79,7 +100,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         @Parameters(name = "{0}")
         fun screens(): List<Array<Any>> {
             val scenes =
-                listOf("reply", "work", "question", "long-question", "failure").map { name ->
+                listOf("reply", "work", "question", "long-question", "failure", "images").map { name ->
                     val told = scene(name)
                     val session = (told.first() as Show.Talk).session
                     val rows = told.filterIsInstance<Show.Rows>().flatMap { it.changes }.flatMap { it.rows }
@@ -106,6 +127,11 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         Screen({ phone(listOf(newSession)) }) {
                             ConversationScreen(it, newSession.session, null, {}, {})
                         },
+                    "attached" to
+                        Screen(::phoneWithPictures) {
+                            ConversationScreen(it, newSession.session, null, {}, {})
+                        },
+                    "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
                     "undecided" to

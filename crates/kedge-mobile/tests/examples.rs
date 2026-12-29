@@ -12,10 +12,11 @@ use kedge_desktop::{
 };
 use kedge_mobile::{
     message::{
-        Alerts, Change, Choice, Connection, Context, Folder, Folders, Host, List, Model, Note,
-        Notice, NoticeKind, Order, Pairing, Place, Ready, Section, Seen, Session, Show, State,
-        Talk, Waiting, Way,
+        Alerts, Attached, Change, Choice, Connection, Context, Folder, Folders, Host, List, Model,
+        Note, Notice, NoticeKind, Order, Pairing, Picture, Place, Ready, Section, Seen, Session,
+        Show, State, Talk, Waiting, Way,
     },
+    pictures::Image,
     rows::{
         Column, Content, DiffLine, Doing, End, Forward, Known, Link, Nested, Row, Sign, Status,
         Text, Tool,
@@ -179,6 +180,30 @@ fn orders() -> Vec<Order> {
         Order::Again {
             session: session.clone(),
         },
+        Order::LoadImage {
+            session: session.clone(),
+            image: "ab12".into(),
+        },
+        Order::Attach {
+            session: session.clone(),
+            file: "/data/new/1.jpg".into(),
+            name: some("holiday.jpg"),
+            media_type: "image/jpeg".into(),
+            width: 2048,
+            height: 1536,
+        },
+        Order::Attach {
+            session: session.clone(),
+            file: "/data/new/2.png".into(),
+            name: None,
+            media_type: "image/png".into(),
+            width: 40,
+            height: 30,
+        },
+        Order::Detach {
+            session: session.clone(),
+            image: "cd34".into(),
+        },
         Order::Write {
             session: session.clone(),
             text: "Half a thou".into(),
@@ -232,6 +257,9 @@ fn kind_of_order(order: &Order) -> usize {
         Order::UseModel { .. } => 25,
         Order::HideNote { .. } => 26,
         Order::Again { .. } => 27,
+        Order::LoadImage { .. } => 28,
+        Order::Attach { .. } => 29,
+        Order::Detach { .. } => 30,
     }
 }
 
@@ -441,6 +469,39 @@ fn shows() -> Vec<Show> {
             session: session.clone(),
             text: "And then?".into(),
         },
+        Show::Attached {
+            session: session.clone(),
+            images: vec![
+                Attached {
+                    id: "cd34".into(),
+                    name: some("holiday.jpg"),
+                    file: "/data/images/cd34".into(),
+                },
+                Attached {
+                    id: "ef56".into(),
+                    name: None,
+                    file: "/data/images/ef56".into(),
+                },
+            ],
+            done: Some("/data/new/2.png".into()),
+        },
+        Show::Attached {
+            session: session.clone(),
+            images: Vec::new(),
+            done: None,
+        },
+        Show::Image {
+            image: "ab12".into(),
+            picture: Picture::There {
+                file: "/cache/images/ab12".into(),
+            },
+        },
+        Show::Image {
+            image: "ab12".into(),
+            picture: Picture::Failed {
+                problem: "This picture is damaged.".into(),
+            },
+        },
         Show::NoticeOver { session },
         Show::Awake { is_needed: true },
         Show::Checked,
@@ -474,6 +535,16 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Models { .. } => 14,
         Show::Folders { .. } => 15,
         Show::Begun { .. } => 16,
+        Show::Attached { .. } => 17,
+        Show::Image { .. } => 18,
+    }
+}
+
+fn image(name: &str, size: Option<(u32, u32)>) -> Image {
+    Image {
+        id: "ab12".into(),
+        name: name.into(),
+        size,
     }
 }
 
@@ -538,7 +609,8 @@ fn contents() -> Vec<Content> {
             is_first: true,
             is_last: true,
             is_code: false,
-            attachments: vec!["picture.png".into()],
+            images: vec![image("before.png", Some((1200, 800))), image("after", None)],
+            attachments: vec!["notes.txt".into()],
             fold: some("Show all 120 lines"),
         },
         Content::Text {
@@ -590,6 +662,14 @@ fn contents() -> Vec<Content> {
         },
         Content::Caption {
             text: plain("Output"),
+        },
+        Content::Images {
+            images: vec![image("chart.png", Some((640, 480)))],
+            is_strip: false,
+        },
+        Content::Images {
+            images: vec![image("shot.png", None); 3],
+            is_strip: true,
         },
         Content::Box {
             text: plain("cargo test"),
@@ -717,6 +797,7 @@ fn kind_of_content(content: &Content) -> usize {
         Content::Failure { .. } => 17,
         Content::Footer { .. } => 18,
         Content::Working { .. } => 19,
+        Content::Images { .. } => 20,
     }
 }
 
@@ -735,9 +816,9 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 27));
-    assert!(has_all(shows.iter().map(kind_of_show), 16));
-    assert!(has_all(contents().iter().map(kind_of_content), 19));
+    assert!(has_all(orders.iter().map(kind_of_order), 30));
+    assert!(has_all(shows.iter().map(kind_of_show), 18));
+    assert!(has_all(contents().iter().map(kind_of_content), 20));
     come_back(&orders);
     come_back(&shows);
     let examples = json!({ "orders": orders, "shows": shows });

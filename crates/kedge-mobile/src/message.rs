@@ -3,6 +3,8 @@
 //! `Messages.kt` has the same types. The tests of both sides read the same examples, so neither can
 //! change without the other one.
 
+use std::path::PathBuf;
+
 use kedge_desktop::{
     key::{HostId, SessionKey},
     work::When,
@@ -111,6 +113,20 @@ pub enum Order {
     HideNote { session: SessionKey, text: String },
     /// Asks the host once more for a conversation that it couldn't show.
     Again { session: SessionKey },
+    /// An image of this conversation is about to be seen. There's always a [`Show::Image`] for it.
+    LoadImage { session: SessionKey, image: String },
+    /// The user adds a picture to what they're writing. Kotlin has made it ready for a model. This
+    /// takes the file away. [`Show::Attached`] says when it's there.
+    Attach {
+        session: SessionKey,
+        file: PathBuf,
+        name: Option<String>,
+        media_type: String,
+        width: u32,
+        height: u32,
+    },
+    /// The user doesn't want to send this picture. It's the ID from [`Attached`].
+    Detach { session: SessionKey, image: String },
     /// The user is writing this.
     Write { session: SessionKey, text: String },
     /// The user has sent it, so it isn't a draft any more.
@@ -181,8 +197,18 @@ pub enum Show {
     },
     /// What the user was writing there the last time. It only comes when a conversation is opened.
     Draft { session: SessionKey, text: String },
+    /// The pictures that belong to it.
+    Attached {
+        session: SessionKey,
+        images: Vec<Attached>,
+        /// The file of the [`Order::Attach`] that this answers. It may not have worked.
+        done: Option<PathBuf>,
+    },
     /// The host didn't want this prompt. So it's a part of the draft again, before the rest of it.
+    /// If there were pictures in it, [`Self::Attached`] follows.
     Returned { session: SessionKey, text: String },
+    /// An image that was [asked for](Order::LoadImage), whichever conversation it's in.
+    Image { image: String, picture: Picture },
     /// Something that the user may want to know, wherever they are. It can take the place of what was
     /// said about this session before.
     Notice { notice: Notice },
@@ -196,6 +222,24 @@ pub enum Show {
     Problem { text: String },
     /// This half has a bug and is gone, so the app has to end. After that, it can start again.
     Crashed,
+}
+
+/// A picture that the user is about to send.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attached {
+    pub id: String,
+    pub name: Option<String>,
+    pub file: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Picture {
+    /// In this file, as long as Android doesn't delete it.
+    There { file: PathBuf },
+    /// It couldn't be loaded, for this reason. Maybe it can the next time.
+    Failed { problem: String },
 }
 
 /// Another device with a host.

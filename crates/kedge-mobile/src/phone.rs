@@ -5,10 +5,11 @@
 //! with what follows from it.
 
 mod ears;
+mod images;
 mod start;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::PathBuf,
     sync::Arc,
@@ -48,7 +49,7 @@ use tokio::{
     time::{sleep, sleep_until, timeout},
 };
 
-use self::ears::Ear;
+use self::{ears::Ear, images::Added};
 use crate::{
     desk::Desk,
     list::{self, Wanted},
@@ -85,6 +86,8 @@ const AT_ONCE: usize = 200;
 pub struct Start {
     /// Everything that the app saves is in here.
     pub folder: PathBuf,
+    /// Images that can be loaded again are in here. Android may delete them.
+    pub pictures: PathBuf,
     /// What this phone is called.
     pub name: String,
     pub version: String,
@@ -127,6 +130,8 @@ impl Phone {
             is_awake: false,
             watches: 0,
             looks: 0,
+            loading: HashSet::new(),
+            loaded: 0,
             wanted: Wanted::default(),
             notices: HashMap::new(),
             hosts_news: Pace::new(HOSTS_PAUSE),
@@ -207,6 +212,10 @@ struct Core {
     watches: u64,
     /// How often the user has asked for folders, and how often they've got an answer.
     looks: u64,
+    /// The images that are on their way here.
+    loading: HashSet<String>,
+    /// How many have arrived since the app has looked last whether they need too much space.
+    loaded: usize,
     wanted: Wanted,
     /// The notifications that are there, as Kotlin knows them.
     notices: HashMap<SessionKey, Notice>,
@@ -470,6 +479,25 @@ impl Core {
                     talk.resume(turn);
                 }
             }
+            Order::LoadImage { session, image } => self.load_image(&session, image),
+            Order::Attach {
+                session,
+                file,
+                name,
+                media_type,
+                width,
+                height,
+            } => {
+                let added = Added {
+                    file,
+                    name,
+                    media_type,
+                    width,
+                    height,
+                };
+                self.attach(session, added);
+            }
+            Order::Detach { session, image } => self.detach(&session, &image),
             Order::Write { session, text } => self.write(&session, &text),
             Order::Send {
                 session,
@@ -519,8 +547,12 @@ impl Core {
     fn load(&mut self) {
         let loaded = store::load(self.store.folder());
         self.state = loaded.state;
-        self.desks = loaded.drafts.into_iter().map(Desk::unpack).collect();
+        for mut saved in loaded.drafts {
+            store::load_images(self.store.folder(), &mut saved.draft);
+            self.desks.push(Desk::unpack(saved));
+        }
         self.store.started_well();
+        self.make_room();
         match self.known.list() {
             Ok(devices) => self.set_devices(&devices),
             Err(error) => {
@@ -784,11 +816,12 @@ impl Core {
         talk.about.note();
         talk.show_from_start();
         let desk = self.desks.iter().find(|desk| desk.session == session);
-        let text = desk.map(|desk| desk.draft.plain_text());
+        let text = desk.map(|desk| desk.text.clone());
         self.tell(Show::Draft {
             session: session.clone(),
             text: text.unwrap_or_default(),
         });
+        self.tell_attached(&session, None);
         self.follow(&session);
         self.has_seen();
         if self.put_away(&session) {
@@ -955,9 +988,12 @@ impl Core {
     }
 
     fn write(&mut self, session: &SessionKey, text: &str) {
-        let desk = self.desk(session);
-        desk.write(text);
-        let saved = desk.pack();
+        text.clone_into(&mut self.desk(session).text);
+        self.draft_changed(session);
+    }
+
+    fn draft_changed(&mut self, session: &SessionKey) {
+        let saved = self.desk(session).pack();
         self.store.save_draft(saved);
         // A new session is in the list as soon as there's something in it.
         self.list_news.note();
@@ -968,6 +1004,7 @@ impl Core {
         let chat = chat.and_then(|host| host.chat(&session.chat())).cloned();
         self.desk(session).send(text, when, chat.as_ref());
         self.desk_changed(session);
+        self.tell_attached(session, None);
         // It only gets a word if it takes a while.
         let (session, pause) = (
             session.clone(),
@@ -1070,6 +1107,7 @@ impl Core {
                     session: session.clone(),
                     text,
                 });
+                self.tell_attached(session, None);
                 self.tell(Show::Problem { text: problem });
             }
         }

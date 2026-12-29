@@ -2,6 +2,12 @@ package placeholder.phone.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +47,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.FlowPreview
 import placeholder.phone.About
+import placeholder.phone.Attaching
 import placeholder.phone.Conversation
 import placeholder.phone.Note
 import placeholder.phone.Waiting
@@ -56,6 +63,7 @@ private const val PAUSE = 400L
 fun Composer(
     conversation: Conversation,
     about: About,
+    attaching: Attaching,
     chooseModel: () -> Unit,
     chooseFolder: () -> Unit,
 ) {
@@ -80,7 +88,7 @@ fun Composer(
                 about.notes.forEach { NoteView(it, conversation, chooseModel, chooseFolder) }
             }
             about.waiting.forEach { WaitingPrompt(it) { conversation.takeBack(it) } }
-            Field(conversation, about, chooseModel)
+            Field(conversation, about, attaching, chooseModel)
         }
     }
 }
@@ -142,21 +150,42 @@ private fun WaitingPrompt(prompt: Waiting, takeBack: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Field(conversation: Conversation, about: About, chooseModel: () -> Unit) {
+private fun Field(
+    conversation: Conversation,
+    about: About,
+    attaching: Attaching,
+    chooseModel: () -> Unit,
+) {
     val draft = conversation.draft
     val isWorking = about.turn != null
-    val isEmpty = draft.text.isBlank()
-    val canSend = !isEmpty && about.notes.none { it.isObstacle }
+    val isEmpty = conversation.isEmpty
+    val canSend = !isEmpty && conversation.coming.isEmpty() && about.notes.none { it.isObstacle }
     val gate = LocalGate.current
     val touches = remember { MutableInteractionSource() }
     val isFocused by touches.collectIsFocusedAsState()
     val shape = RoundedCornerShape(22.dp)
+    // From the clipboard, the keyboard, or another app beside this one.
+    val receive =
+        remember(conversation, attaching) {
+            ReceiveContentListener { content ->
+                if (!content.hasMediaType(MediaType.Image)) return@ReceiveContentListener content
+                content.consume { item ->
+                    item.uri?.let { attaching.add(conversation, it) } != null
+                }
+            }
+        }
     Column(Modifier.fillMaxWidth().border(1.dp, look.border, shape).background(look.surface, shape)) {
+        AttachedPictures(conversation)
         Row(Modifier.padding(4.dp), verticalAlignment = Alignment.Bottom) {
+            Attach(conversation, attaching)
             BasicTextField(
                 draft,
-                Modifier.weight(1f).heightIn(min = 40.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+                Modifier.weight(1f)
+                    .heightIn(min = 40.dp)
+                    .contentReceiver(receive)
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
                 enabled = conversation.hasDraft,
                 textStyle = look.body,
                 keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),

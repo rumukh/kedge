@@ -35,4 +35,10 @@ class App : Application() {
         ProcessLifecycleOwner.get().lifecycle.addObserver(look)
         Networks { core.order(Order.NetworkChanged) }.watch(this)
     }
+
+    /** The less it needs in the background, the longer Android lets it live. */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) core.phone.pictures.forget()
+    }
 }

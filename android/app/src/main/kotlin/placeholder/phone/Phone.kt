@@ -16,7 +16,7 @@ import androidx.compose.runtime.setValue
  * last. All of it belongs to the main thread.
  */
 @Stable
-class Phone(private val send: (Order) -> Unit) {
+class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures(send)) {
     /** The devices that this phone knows. Null as long as nobody has said it. */
     var hosts: List<Host>? by mutableStateOf(null)
         private set
@@ -41,7 +41,6 @@ class Phone(private val send: (Order) -> Unit) {
     /** What didn't work, for the user. The first one is shown. */
     val problems = mutableStateListOf<String>()
 
-
     /** The last one that was looked at is at the end. */
     private val conversations = LinkedHashMap<SessionKey, Conversation>()
 
@@ -49,11 +48,11 @@ class Phone(private val send: (Order) -> Unit) {
 
     /** It's empty until Rust has said something about it. */
     fun conversation(session: SessionKey): Conversation =
-        conversations.getOrPut(session) { Conversation(session, send) }
+        conversations.getOrPut(session) { Conversation(session, pictures, send) }
 
     /** The user looks at it now. If it's new and still empty, only its [folder] says what it is. */
     fun open(session: SessionKey, folder: String? = null): Conversation {
-        val conversation = conversations.remove(session) ?: Conversation(session, send)
+        val conversation = conversations.remove(session) ?: Conversation(session, pictures, send)
         conversations[session] = conversation
         val others = conversations.values.filter { it != conversation && !it.isOpen }
         others.dropLast(KEPT).forEach { conversations.remove(it.key) }
@@ -85,6 +84,8 @@ class Phone(private val send: (Order) -> Unit) {
             is Show.Rows -> conversation(show.session).take(show)
             is Show.Ready -> conversation(show.session).ready[show.question] = show.ready
             is Show.Draft -> conversation(show.session).start(show.text)
+            is Show.Attached -> conversation(show.session).take(show)
+            is Show.Image -> pictures.take(show)
             is Show.Returned -> conversations[show.session]?.takeBack(show.text)
             is Show.Problem -> if (show.text !in problems) problems += show.text
             // These are for the background, see there.
@@ -106,7 +107,11 @@ class Phone(private val send: (Order) -> Unit) {
 
 /** What a screen knows about a conversation. */
 @Stable
-class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
+class Conversation(
+    val key: SessionKey,
+    val pictures: Pictures,
+    private val send: (Order) -> Unit,
+) {
     /** Null until Rust has said something about it. */
     var about: About? by mutableStateOf(null)
 
@@ -138,6 +143,16 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
 
     private var saved = ""
 
+    /** The pictures that belong to [draft]. */
+    var attached: List<Attached> by mutableStateOf(emptyList())
+        private set
+
+    /** The files of those that aren't ready yet. Until they are, nobody can send the prompt. */
+    val coming = mutableStateListOf<String>()
+
+    /** What the user looks at in full size. */
+    var viewed: Viewed? by mutableStateOf(null)
+
     /** The user has written this the last time. */
     fun start(text: String) {
         if (!hasDraft) {
@@ -166,13 +181,33 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
         }
     }
 
+    fun isComing(file: String) {
+        coming += file
+    }
+
+    fun isNotComing(file: String) {
+        coming -= file
+    }
+
+    fun take(show: Show.Attached) {
+        attached = show.images
+        show.done?.let(::isNotComing)
+    }
+
+    fun detach(picture: Attached) = send(Order.Detach(key, picture.id))
+
+    /** Whether there's nothing to send. */
+    val isEmpty: Boolean
+        get() = draft.text.isBlank() && attached.isEmpty() && coming.isEmpty()
+
     /** Sends what the user has written. */
     fun sendDraft(`when`: When) {
+        if (isEmpty || coming.isNotEmpty()) return
         val text = draft.text.toString()
-        if (text.isBlank()) return
-        // Rust takes both at once: what's sent isn't a draft any more.
+        // Rust takes all of it at once: what's sent isn't a draft any more.
         saved = ""
         draft.setTextAndPlaceCursorAtEnd("")
+        attached = emptyList()
         follows = true
         send(Order.Send(key, text, `when`))
     }
@@ -225,6 +260,28 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
     fun answer(question: Int, ticket: Int, allow: Boolean) =
         send(Order.Answer(key, question, ticket, allow))
 
+    /**
+     * Shows an image in full size, and those that belong to it beside it: all of the same prompt, or of
+     * the same call or group.
+     */
+    fun view(row: Int, index: Int) {
+        val at = rows.indexOfFirst { it.id == row }
+        val images = { it: Int ->
+            when (val content = rows.getOrNull(it)?.content) {
+                is Content.Prompt -> content.images
+                is Content.Images -> content.images
+                else -> emptyList()
+            }
+        }
+        var (first, last) = at to at
+        while ((rows.getOrNull(first)?.content as? Content.Prompt)?.isFirst == false) first--
+        while ((rows.getOrNull(last)?.content as? Content.Prompt)?.isLast == false) last++
+        val all = (first..last).flatMap(images)
+        val before = (first until at).sumOf { images(it).size }
+        val shown = all.map { Viewed.Shown(Pictures.Source.There(key, it.id), it.name) }
+        if (shown.isNotEmpty()) viewed = Viewed(shown, before + index)
+    }
+
     /** The places of the first and of the last row of a question that nobody has answered yet. */
     fun openQuestion(): IntRange? {
         // It's always one of the last things that have happened.
@@ -268,4 +325,9 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
 
         const val NEAR = 400
     }
+}
+
+/** Images that the user looks at in full size, one after the other. */
+class Viewed(val images: List<Shown>, val start: Int) {
+    class Shown(val source: Pictures.Source, val name: String)
 }

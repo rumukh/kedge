@@ -4,6 +4,7 @@
 //! that no part of Kedge ever touches. So the ledger says what has really happened.
 
 use std::{
+    io,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -201,13 +202,22 @@ impl Tool for Files {
             true => {
                 let content = arguments["content"].as_str().unwrap_or_default();
                 let written = tokio::fs::write(&path, content).await;
-                written.map(|()| "Written.".to_owned())
+                written.map(|()| Part::Text("Written.".to_owned()))
             }
-            false => tokio::fs::read_to_string(&path).await,
+            false => tokio::fs::read(&path).await.and_then(|content| {
+                if content.starts_with(b"\x89PNG") {
+                    return Ok(Part::Image {
+                        blob: context.blobs.write(&content)?,
+                        media_type: "image/png".into(),
+                    });
+                }
+                let text = String::from_utf8(content).map_err(io::Error::other)?;
+                Ok(Part::Text(text))
+            }),
         };
         match result {
-            Ok(text) => ToolOutcome {
-                parts: vec![Part::Text(text)],
+            Ok(part) => ToolOutcome {
+                parts: vec![part],
                 ..ToolOutcome::default()
             },
             Err(error) => failed(error.to_string()),

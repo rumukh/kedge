@@ -131,7 +131,7 @@ private fun Modifier.lineBeside(color: Color): Modifier = drawBehind {
 private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
     when (val content = item.content) {
         is Content.Older -> Older(content) { conversation.tryAgain(item.id) }
-        is Content.Prompt -> Prompt(content) { conversation.toggle(item.id) }
+        is Content.Prompt -> Prompt(content, item.id, conversation)
         is Content.Text -> {
             var style = if (content.heading > 0) look.heading(content.heading) else look.body
             if (content.isThought) {
@@ -154,6 +154,11 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
             Nest(content.nest, gap) { HorizontalDivider(Modifier.padding(vertical = space(0.4f))) }
         is Content.Line -> Line(content) { conversation.toggle(item.id) }
         is Content.Caption -> RichText(content.text, look.small)
+        is Content.Images -> {
+            val view = { index: Int -> conversation.view(item.id, index) }
+            if (content.isStrip) Strip(content.images, conversation, view)
+            else Album(content.images, conversation, view = view)
+        }
         is Content.Box -> {
             val color = if (content.isCommand) look.background else look.surface
             CodeBox(content.isFirst, content.isLast, color) {
@@ -207,7 +212,7 @@ private fun Older(older: Content.Older, tryAgain: () -> Unit) {
 }
 
 @Composable
-private fun Prompt(prompt: Content.Prompt, toggle: () -> Unit) {
+private fun Prompt(prompt: Content.Prompt, row: Int, conversation: Conversation) {
     val top = if (prompt.isFirst) 14.dp else 0.dp
     val bottom = if (prompt.isLast) 14.dp else 0.dp
     val color = look.surface
@@ -228,13 +233,18 @@ private fun Prompt(prompt: Content.Prompt, toggle: () -> Unit) {
         }
         if (prompt.isCode) {
             CodeText(prompt.text, space(0.9f))
-        } else {
+        } else if (prompt.text.text.isNotEmpty() || prompt.images.isEmpty()) {
             RichText(prompt.text, look.body, padding)
+        }
+        if (prompt.images.isNotEmpty()) {
+            Album(prompt.images, conversation, padding.padding(vertical = space(0.4f))) {
+                conversation.view(row, it)
+            }
         }
         if (prompt.attachments.isNotEmpty()) {
             Text("Attached: ${prompt.attachments.joinToString()}", padding, style = look.small)
         }
-        prompt.fold?.let { TextButton(toggle) { Text(it) } }
+        prompt.fold?.let { TextButton({ conversation.toggle(row) }) { Text(it) } }
     }
 }
 

@@ -10,12 +10,15 @@ use kedge_desktop::{
     store::{Saved, Start},
     work::When,
 };
-use kedge_editor::{Draft, Outgoing, Prompt};
+use kedge_editor::{Draft, Image, Outgoing, Part, Prompt};
 
 pub struct Desk {
     pub session: SessionKey,
     pub chat: Uri,
-    pub draft: Prompt,
+    /// What the user is writing.
+    pub text: String,
+    /// The pictures that belong to it.
+    pub images: Vec<Image>,
     pub outbox: Outbox,
     /// What the user has chosen for a new session. It's gone as soon as the host has the session.
     pub start: Option<Start>,
@@ -26,25 +29,27 @@ impl Desk {
         Self {
             chat: session.chat(),
             session,
-            draft: Prompt::default(),
+            text: String::new(),
+            images: Vec::new(),
             outbox: Outbox::default(),
             start: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.draft.is_empty() && self.outbox.is_empty()
+        self.text.trim().is_empty() && self.images.is_empty() && self.outbox.is_empty()
     }
 
     /// What a new session is about, in one line.
     pub fn line(&self) -> String {
         let first = self.outbox.iter().next();
-        first.map_or_else(|| message::line(&self.draft), |sent| sent.line.clone())
+        first.map_or_else(|| message::line(&self.draft()), |sent| sent.line.clone())
     }
 
-    /// What was on its way when the app ended goes out again.
+    /// What was on its way when the app ended goes out again. Its images need their content.
     pub fn unpack(saved: Saved) -> Self {
-        let draft = saved.draft.prompt().clone();
+        let draft = saved.draft.prompt();
+        let (text, images) = (text_of(draft), draft.images().cloned().collect());
         let mut outbox = Outbox::default();
         outbox.restore(Packed::from_draft(
             &saved.draft,
@@ -55,7 +60,8 @@ impl Desk {
         Self {
             session: saved.session,
             chat: saved.chat,
-            draft,
+            text,
+            images,
             outbox,
             start: saved.start,
         }
@@ -72,7 +78,7 @@ impl Desk {
         Saved {
             session: self.session.clone(),
             chat: self.chat.clone(),
-            draft: Draft::from(self.draft.clone()).with_sent(sent.collect()),
+            draft: Draft::from(self.draft()).with_sent(sent.collect()),
             later: Vec::new(),
             outbox: self.outbox.saved(),
             orders: Vec::new(),
@@ -80,20 +86,36 @@ impl Desk {
         }
     }
 
-    pub fn write(&mut self, text: &str) {
-        self.draft = match text.is_empty() {
-            true => Prompt::default(),
-            false => text.into(),
-        };
+    fn draft(&self) -> Prompt {
+        let text = Some(&self.text).filter(|text| !text.is_empty());
+        let text = text.map(|text| Part::Text(text.clone()));
+        let images = self.images.iter().cloned().map(Part::Image);
+        Prompt {
+            parts: text.into_iter().chain(images).collect(),
+        }
     }
 
-    /// The user sends this, so it isn't a draft any more.
+    /// The user sends this with all the pictures, so it isn't a draft any more.
     pub fn send(&mut self, text: &str, when: When, chat: Option<&ChatState>) {
-        self.draft = Prompt::default();
+        self.text.clear();
+        let mut parts = Vec::new();
+        let text = text.trim_end();
+        if !text.is_empty() {
+            parts.push(Part::Text(text.to_owned()));
+        }
+        // The pictures are in one line below the text, so they're shown beside each other.
+        let mut before = if text.is_empty() { "" } else { "\n" };
+        for image in std::mem::take(&mut self.images) {
+            if !before.is_empty() {
+                parts.push(Part::Text(before.to_owned()));
+            }
+            parts.push(Part::Image(image));
+            before = " ";
+        }
         let outgoing = Outgoing {
             id: PromptId::new(),
             replaces: None,
-            prompt: text.into(),
+            prompt: Prompt { parts },
         };
         let start = self.start.as_ref();
         let wish = Wish {
@@ -106,19 +128,30 @@ impl Desk {
 
     /// Puts a prompt that nobody wants before what the user is writing now. Returns its text.
     pub fn put_back(&mut self, prompt: &Prompt) -> String {
-        let text = prompt.plain_text();
-        let rest = self.draft.plain_text();
-        let whole = match rest.trim().is_empty() {
+        let text = text_of(prompt).trim_end().to_owned();
+        self.text = match self.text.trim().is_empty() {
             true => text.clone(),
-            false => format!("{text}\n\n{rest}"),
+            false => format!("{text}\n\n{}", self.text),
         };
-        self.write(&whole);
+        self.images.splice(0..0, prompt.images().cloned());
         text
     }
 }
 
+/// What the user has typed in a prompt.
+fn text_of(prompt: &Prompt) -> String {
+    let parts = prompt.parts.iter().filter_map(|part| match part {
+        Part::Image(_) => None,
+        Part::Text(text) => Some(text.as_str()),
+        Part::File(file) => Some(file.label.as_str()),
+        Part::Session(session) => Some(session.title.as_str()),
+        Part::Pasted(text) => Some(text),
+    });
+    parts.collect()
+}
 #[cfg(test)]
 mod tests {
+    use kedge_core::blob::BlobId;
     use kedge_desktop::{folder::Folder, key::HostId};
     use kedge_link::extension::select_model;
 
@@ -134,15 +167,15 @@ mod tests {
     fn a_prompt_is_never_only_in_memory() {
         let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
         assert!(desk.pack().is_empty());
-        desk.write("One");
-        assert_eq!(restart(&desk).draft.plain_text(), "One");
+        desk.text = "One".into();
+        assert_eq!(restart(&desk).text, "One");
         desk.send("One", When::Now, None);
         desk.send("Two", When::Later, None);
-        desk.write("Three");
+        desk.text = "Three".into();
 
         let id = desk.outbox.iter().next().unwrap().id;
         let mut desk = restart(&restart(&desk));
-        assert_eq!(desk.draft.plain_text(), "Three");
+        assert_eq!(desk.text, "Three");
         let sent = desk.outbox.iter().map(|it| (it.line.as_str(), it.when));
         assert_eq!(
             sent.collect::<Vec<_>>(),
@@ -152,7 +185,40 @@ mod tests {
         assert_eq!(desk.outbox.iter().next().unwrap().id, id);
 
         assert_eq!(desk.put_back(&"One".into()), "One");
-        assert_eq!(desk.draft.plain_text(), "One\n\nThree");
+        assert_eq!(desk.text, "One\n\nThree");
+    }
+
+    #[test]
+    fn pictures_go_along_with_the_text() {
+        let image = |blob: &str| Image {
+            blob: BlobId(blob.into()),
+            media_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            name: None,
+            content: None,
+        };
+        let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
+        desk.text = "Look".into();
+        desk.images = vec![image("aa"), image("bb")];
+        let mut desk = restart(&desk);
+        assert_eq!((&*desk.text, desk.images.len()), ("Look", 2));
+        desk.send("Look ", When::Now, None);
+        assert!(desk.text.is_empty() && desk.images.is_empty());
+        desk.images = vec![image("cc")];
+        desk.send("", When::Later, None);
+        let desk = restart(&desk);
+        let sent: Vec<_> = desk.outbox.iter().map(|it| it.prompt.clone()).collect();
+        let text = |prompt: &Prompt| message::message(prompt, None, Vec::new()).text;
+        assert_eq!(text(&sent[0]), "Look\n[Image 1] [Image 2]");
+        assert_eq!(text(&sent[1]), "[Image]");
+
+        let mut other = Desk::new(SessionKey::fresh(&HostId::here()));
+        (other.text, other.images) = ("More".into(), vec![image("dd")]);
+        assert_eq!(other.put_back(&sent[0]), "Look");
+        assert_eq!(other.text, "Look\n\nMore");
+        let images = other.images.iter().map(|image| &*image.blob.0);
+        assert_eq!(images.collect::<Vec<_>>(), ["aa", "bb", "dd"]);
     }
 
     #[test]
@@ -164,7 +230,7 @@ mod tests {
             model: Some(select_model("large", Some("high"))),
             ..Start::default()
         });
-        desk.write("Half a thou");
+        desk.text = "Half a thou".into();
         let mut desk = restart(&desk);
         assert_eq!(desk.line(), "Half a thou");
         desk.send("Fix it\nnow", When::Later, None);

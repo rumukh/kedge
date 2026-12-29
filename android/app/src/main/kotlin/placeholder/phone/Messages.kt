@@ -124,6 +124,25 @@ sealed interface Order {
     @Serializable @SerialName("again") data class Again(val session: SessionKey) : Order
 
     @Serializable
+    @SerialName("loadImage")
+    data class LoadImage(val session: SessionKey, val image: String) : Order
+
+    @Serializable
+    @SerialName("attach")
+    data class Attach(
+        val session: SessionKey,
+        val file: String,
+        val name: String?,
+        val mediaType: String,
+        val width: Int,
+        val height: Int,
+    ) : Order
+
+    @Serializable
+    @SerialName("detach")
+    data class Detach(val session: SessionKey, val image: String) : Order
+
+    @Serializable
     @SerialName("write")
     data class Write(val session: SessionKey, val text: String) : Order
 
@@ -201,8 +220,20 @@ sealed interface Show {
     data class Draft(val session: SessionKey, val text: String) : Show
 
     @Serializable
+    @SerialName("attached")
+    data class Attached(
+        val session: SessionKey,
+        val images: kotlin.collections.List<placeholder.phone.Attached>,
+        val done: String?,
+    ) : Show
+
+    @Serializable
     @SerialName("returned")
     data class Returned(val session: SessionKey, val text: String) : Show
+
+    @Serializable
+    @SerialName("image")
+    data class Image(val image: String, val picture: Loaded) : Show
 
     @Serializable
     @SerialName("notice")
@@ -217,6 +248,17 @@ sealed interface Show {
     @Serializable @SerialName("problem") data class Problem(val text: String) : Show
 
     @Serializable @SerialName("crashed") data object Crashed : Show
+}
+
+/** A picture that the user is about to send. */
+@Serializable data class Attached(val id: String, val name: String?, val file: String)
+
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface Loaded {
+    @Serializable @SerialName("there") data class There(val file: String) : Loaded
+
+    @Serializable @SerialName("failed") data class Failed(val problem: String) : Loaded
 }
 
 @Serializable
@@ -469,6 +511,7 @@ sealed interface Content {
         val isFirst: Boolean,
         val isLast: Boolean,
         val isCode: Boolean,
+        val images: List<Image>,
         val attachments: List<String>,
         val fold: String?,
     ) : Content
@@ -516,6 +559,10 @@ sealed interface Content {
     ) : Content
 
     @Serializable @SerialName("caption") data class Caption(val text: Rich) : Content
+
+    @Serializable
+    @SerialName("images")
+    data class Images(val images: List<Image>, val isStrip: Boolean) : Content
 
     @Serializable
     @SerialName("box")
@@ -584,6 +631,9 @@ sealed interface Content {
         val problem: String?,
     ) : Content
 }
+
+/** An image in a conversation. Its [size] is the width and the height, if somebody has said it. */
+@Serializable data class Image(val id: String, val name: String, val size: List<Int>? = null)
 
 @Serializable
 data class Nested(

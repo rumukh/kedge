@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 ahp-types.workspace = true
+base64.workspace = true
 jiff.workspace = true
 kedge-core.workspace = true
 kedge-desktop.workspace = true
@@ -19,6 +20,7 @@ kedge-link.workspace = true
 kedge-transcript.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 

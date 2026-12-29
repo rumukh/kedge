@@ -20,6 +20,7 @@
 //! - [`talk`]: one conversation.
 //! - [`list`]: the list of sessions.
 //! - [`bell`]: what's worth a notification.
+//! - [`pictures`]: the images of conversations.
 //! - [`phone`]: the task that has all of it.
 
 pub mod bell;
@@ -28,6 +29,7 @@ pub mod list;
 pub mod message;
 mod pace;
 pub mod phone;
+pub mod pictures;
 pub mod rows;
 pub mod talk;
 

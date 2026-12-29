@@ -225,6 +225,46 @@
       }
     },
     {
+      "do": "loadImage",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "image": "ab12"
+    },
+    {
+      "do": "attach",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "file": "/data/new/1.jpg",
+      "name": "holiday.jpg",
+      "mediaType": "image/jpeg",
+      "width": 2048,
+      "height": 1536
+    },
+    {
+      "do": "attach",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "file": "/data/new/2.png",
+      "name": null,
+      "mediaType": "image/png",
+      "width": 40,
+      "height": 30
+    },
+    {
+      "do": "detach",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "image": "cd34"
+    },
+    {
       "do": "write",
       "session": {
         "host": "3k9q-example",
@@ -708,8 +748,22 @@
                 "isFirst": true,
                 "isLast": true,
                 "isCode": false,
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "before.png",
+                    "size": [
+                      1200,
+                      800
+                    ]
+                  },
+                  {
+                    "id": "ab12",
+                    "name": "after"
+                  }
+                ],
                 "attachments": [
-                  "picture.png"
+                  "notes.txt"
                 ],
                 "fold": "Show all 120 lines"
               }
@@ -940,6 +994,47 @@
               "gap": 0,
               "isAsked": true,
               "content": {
+                "is": "images",
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "chart.png",
+                    "size": [
+                      640,
+                      480
+                    ]
+                  }
+                ],
+                "isStrip": false
+              }
+            },
+            {
+              "id": 13,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "images",
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "shot.png"
+                  },
+                  {
+                    "id": "ab12",
+                    "name": "shot.png"
+                  },
+                  {
+                    "id": "ab12",
+                    "name": "shot.png"
+                  }
+                ],
+                "isStrip": true
+              }
+            },
+            {
+              "id": 14,
+              "gap": 2,
+              "content": {
                 "is": "box",
                 "text": {
                   "text": "cargo test"
@@ -950,9 +1045,10 @@
               }
             },
             {
-              "id": 13,
-              "gap": 1,
+              "id": 15,
+              "gap": 3,
               "level": 1,
+              "isAsked": true,
               "content": {
                 "is": "diff",
                 "text": {
@@ -981,30 +1077,11 @@
               }
             },
             {
-              "id": 14,
-              "gap": 2,
-              "content": {
-                "is": "fold",
-                "text": "120 more lines"
-              }
-            },
-            {
-              "id": 15,
-              "gap": 3,
-              "level": 1,
-              "isAsked": true,
-              "content": {
-                "is": "toggle",
-                "text": "What that means",
-                "isOpen": true
-              }
-            },
-            {
               "id": 16,
               "gap": 4,
               "content": {
-                "is": "extension",
-                "name": "charts"
+                "is": "fold",
+                "text": "120 more lines"
               }
             },
             {
@@ -1012,13 +1089,31 @@
               "gap": 5,
               "level": 1,
               "content": {
-                "is": "drawing"
+                "is": "toggle",
+                "text": "What that means",
+                "isOpen": true
               }
             },
             {
               "id": 18,
               "gap": 0,
               "isAsked": true,
+              "content": {
+                "is": "extension",
+                "name": "charts"
+              }
+            },
+            {
+              "id": 19,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "drawing"
+              }
+            },
+            {
+              "id": 20,
+              "gap": 2,
               "content": {
                 "is": "question",
                 "title": "The agent wants to run a command",
@@ -1050,9 +1145,10 @@
               }
             },
             {
-              "id": 19,
-              "gap": 1,
+              "id": 21,
+              "gap": 3,
               "level": 1,
+              "isAsked": true,
               "content": {
                 "is": "footer",
                 "end": "done",
@@ -1063,8 +1159,8 @@
               }
             },
             {
-              "id": 20,
-              "gap": 2,
+              "id": 22,
+              "gap": 4,
               "content": {
                 "is": "working",
                 "activity": "Running cargo test",
@@ -1076,48 +1172,6 @@
               }
             },
             {
-              "id": 21,
-              "gap": 3,
-              "level": 1,
-              "isAsked": true,
-              "content": {
-                "is": "line",
-                "what": {
-                  "is": "call",
-                  "tool": "command",
-                  "status": "done"
-                },
-                "title": {
-                  "text": "Ran cargo test"
-                },
-                "code": 4,
-                "note": "exit code 1",
-                "took": 1500,
-                "since": null,
-                "isOpen": false
-              }
-            },
-            {
-              "id": 22,
-              "gap": 4,
-              "content": {
-                "is": "line",
-                "what": {
-                  "is": "call",
-                  "tool": "edit",
-                  "status": "done"
-                },
-                "title": {
-                  "text": "Ran cargo test"
-                },
-                "code": 4,
-                "note": "exit code 1",
-                "took": 1500,
-                "since": null,
-                "isOpen": false
-              }
-            },
-            {
               "id": 23,
               "gap": 5,
               "level": 1,
@@ -1125,7 +1179,7 @@
                 "is": "line",
                 "what": {
                   "is": "call",
-                  "tool": "read",
+                  "tool": "command",
                   "status": "done"
                 },
                 "title": {
@@ -1146,7 +1200,7 @@
                 "is": "line",
                 "what": {
                   "is": "call",
-                  "tool": "other",
+                  "tool": "edit",
                   "status": "done"
                 },
                 "title": {
@@ -1167,8 +1221,8 @@
                 "is": "line",
                 "what": {
                   "is": "call",
-                  "tool": "command",
-                  "status": "active"
+                  "tool": "read",
+                  "status": "done"
                 },
                 "title": {
                   "text": "Ran cargo test"
@@ -1187,8 +1241,8 @@
                 "is": "line",
                 "what": {
                   "is": "call",
-                  "tool": "command",
-                  "status": "asks"
+                  "tool": "other",
+                  "status": "done"
                 },
                 "title": {
                   "text": "Ran cargo test"
@@ -1210,7 +1264,7 @@
                 "what": {
                   "is": "call",
                   "tool": "command",
-                  "status": "done"
+                  "status": "active"
                 },
                 "title": {
                   "text": "Ran cargo test"
@@ -1230,7 +1284,7 @@
                 "what": {
                   "is": "call",
                   "tool": "command",
-                  "status": "failed"
+                  "status": "asks"
                 },
                 "title": {
                   "text": "Ran cargo test"
@@ -1251,7 +1305,7 @@
                 "what": {
                   "is": "call",
                   "tool": "command",
-                  "status": "unclear"
+                  "status": "done"
                 },
                 "title": {
                   "text": "Ran cargo test"
@@ -1272,7 +1326,7 @@
                 "what": {
                   "is": "call",
                   "tool": "command",
-                  "status": "over"
+                  "status": "failed"
                 },
                 "title": {
                   "text": "Ran cargo test"
@@ -1289,22 +1343,40 @@
               "gap": 1,
               "level": 1,
               "content": {
-                "is": "remark",
-                "text": {
-                  "text": "The network"
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "unclear"
                 },
-                "sign": "info"
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
               }
             },
             {
               "id": 32,
               "gap": 2,
               "content": {
-                "is": "remark",
-                "text": {
-                  "text": "The network"
+                "is": "line",
+                "what": {
+                  "is": "call",
+                  "tool": "command",
+                  "status": "over"
                 },
-                "sign": "warning"
+                "title": {
+                  "text": "Ran cargo test"
+                },
+                "code": 4,
+                "note": "exit code 1",
+                "took": 1500,
+                "since": null,
+                "isOpen": false
               }
             },
             {
@@ -1317,7 +1389,7 @@
                 "text": {
                   "text": "The network"
                 },
-                "sign": "want"
+                "sign": "info"
               }
             },
             {
@@ -1328,7 +1400,7 @@
                 "text": {
                   "text": "The network"
                 },
-                "sign": "change"
+                "sign": "warning"
               }
             },
             {
@@ -1340,13 +1412,36 @@
                 "text": {
                   "text": "The network"
                 },
-                "sign": "quote"
+                "sign": "want"
               }
             },
             {
               "id": 36,
               "gap": 0,
               "isAsked": true,
+              "content": {
+                "is": "remark",
+                "text": {
+                  "text": "The network"
+                },
+                "sign": "change"
+              }
+            },
+            {
+              "id": 37,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "remark",
+                "text": {
+                  "text": "The network"
+                },
+                "sign": "quote"
+              }
+            },
+            {
+              "id": 38,
+              "gap": 2,
               "content": {
                 "is": "choice",
                 "device": "Server",
@@ -1357,9 +1452,10 @@
               }
             },
             {
-              "id": 37,
-              "gap": 1,
+              "id": 39,
+              "gap": 3,
               "level": 1,
+              "isAsked": true,
               "content": {
                 "is": "choice",
                 "device": "Server",
@@ -1370,8 +1466,8 @@
               }
             },
             {
-              "id": 38,
-              "gap": 2,
+              "id": 40,
+              "gap": 4,
               "content": {
                 "is": "choice",
                 "device": "Server",
@@ -1382,45 +1478,15 @@
               }
             },
             {
-              "id": 39,
-              "gap": 3,
+              "id": 41,
+              "gap": 5,
               "level": 1,
-              "isAsked": true,
               "content": {
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": true,
                 "known": "hidden",
                 "answer": null,
-                "problem": null
-              }
-            },
-            {
-              "id": 40,
-              "gap": 4,
-              "content": {
-                "is": "failure",
-                "turn": "turn-1",
-                "text": {
-                  "text": "The model couldn't be reached."
-                },
-                "way": "over",
-                "isResuming": false,
-                "problem": null
-              }
-            },
-            {
-              "id": 41,
-              "gap": 5,
-              "level": 1,
-              "content": {
-                "is": "failure",
-                "turn": "turn-1",
-                "text": {
-                  "text": "The model couldn't be reached."
-                },
-                "way": "prompt",
-                "isResuming": false,
                 "problem": null
               }
             },
@@ -1434,7 +1500,7 @@
                 "text": {
                   "text": "The model couldn't be reached."
                 },
-                "way": "elsewhere",
+                "way": "over",
                 "isResuming": false,
                 "problem": null
               }
@@ -1449,8 +1515,8 @@
                 "text": {
                   "text": "The model couldn't be reached."
                 },
-                "way": "resume",
-                "isResuming": true,
+                "way": "prompt",
+                "isResuming": false,
                 "problem": null
               }
             },
@@ -1463,7 +1529,7 @@
                 "text": {
                   "text": "The model couldn't be reached."
                 },
-                "way": "signIn",
+                "way": "elsewhere",
                 "isResuming": false,
                 "problem": null
               }
@@ -1474,18 +1540,28 @@
               "level": 1,
               "isAsked": true,
               "content": {
-                "is": "footer",
-                "end": "stopped",
-                "parts": []
+                "is": "failure",
+                "turn": "turn-1",
+                "text": {
+                  "text": "The model couldn't be reached."
+                },
+                "way": "resume",
+                "isResuming": true,
+                "problem": null
               }
             },
             {
               "id": 46,
               "gap": 4,
               "content": {
-                "is": "footer",
-                "end": "failed",
-                "parts": []
+                "is": "failure",
+                "turn": "turn-1",
+                "text": {
+                  "text": "The model couldn't be reached."
+                },
+                "way": "signIn",
+                "isResuming": false,
+                "problem": null
               }
             },
             {
@@ -1494,7 +1570,7 @@
               "level": 1,
               "content": {
                 "is": "footer",
-                "end": "steered",
+                "end": "stopped",
                 "parts": []
               }
             },
@@ -1502,6 +1578,25 @@
               "id": 48,
               "gap": 0,
               "isAsked": true,
+              "content": {
+                "is": "footer",
+                "end": "failed",
+                "parts": []
+              }
+            },
+            {
+              "id": 49,
+              "gap": 1,
+              "level": 1,
+              "content": {
+                "is": "footer",
+                "end": "steered",
+                "parts": []
+              }
+            },
+            {
+              "id": 50,
+              "gap": 2,
               "content": {
                 "is": "footer",
                 "end": "unfinished",
@@ -1547,6 +1642,51 @@
         "session": "ahp-session:/example"
       },
       "text": "And then?"
+    },
+    {
+      "show": "attached",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "images": [
+        {
+          "id": "cd34",
+          "name": "holiday.jpg",
+          "file": "/data/images/cd34"
+        },
+        {
+          "id": "ef56",
+          "name": null,
+          "file": "/data/images/ef56"
+        }
+      ],
+      "done": "/data/new/2.png"
+    },
+    {
+      "show": "attached",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "images": [],
+      "done": null
+    },
+    {
+      "show": "image",
+      "image": "ab12",
+      "picture": {
+        "is": "there",
+        "file": "/cache/images/ab12"
+      }
+    },
+    {
+      "show": "image",
+      "image": "ab12",
+      "picture": {
+        "is": "failed",
+        "problem": "This picture is damaged."
+      }
     },
     {
       "show": "noticeOver",

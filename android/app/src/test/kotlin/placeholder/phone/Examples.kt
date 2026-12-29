@@ -1,5 +1,34 @@
 package placeholder.phone
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import java.io.File
+import kotlin.random.Random
+import kotlinx.coroutines.Dispatchers
+
+/** The file of a made-up picture: a window with something in it. Each [name] has another one. */
+fun drawing(name: String, width: Int, height: Int): String {
+    val picture = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val random = Random(name.hashCode())
+    val paint = Paint()
+    Canvas(picture).run {
+        drawColor(Color.rgb(250, 250, 252))
+        val line = height / 30f
+        paint.color = Color.HSVToColor(floatArrayOf(random.nextFloat() * 360, 0.5f, 0.5f))
+        drawRect(0f, 0f, width.toFloat(), line * 2, paint)
+        paint.color = Color.rgb(205, 210, 220)
+        for (row in 2..13) {
+            val top = row * line * 2
+            drawRect(width * 0.08f, top, width * (0.3f + 0.6f * random.nextFloat()), top + line, paint)
+        }
+    }
+    val file = File.createTempFile("drawing", ".png").apply { deleteOnExit() }
+    file.outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    return file.path
+}
+
 /** What Rust has said in a made-up conversation. `phone-scenes.rs` writes them. */
 fun scene(name: String): List<Show> {
     val text = Show::class.java.getResourceAsStream("/scenes/$name.json")!!.readBytes()
@@ -8,7 +37,15 @@ fun scene(name: String): List<Show> {
 
 /** A phone with two devices and some sessions, which has heard all of this. */
 fun phone(shows: List<Show> = emptyList(), orders: MutableList<Order> = mutableListOf()): Phone {
-    val phone = Phone(orders::add)
+    lateinit var phone: Phone
+    val send = { order: Order ->
+        orders += order
+        if (order is Order.LoadImage) {
+            val picture = Loaded.There(drawing(order.image, 900, 1_600))
+            phone.take(Show.Image(order.image, picture))
+        }
+    }
+    phone = Phone(send, Pictures(send, Dispatchers.Unconfined))
     phone.take(Show.Hosts(listOf(server, laptop)))
     phone.take(Show.List(Sessions(sessions(), more = 34)))
     shows.forEach(phone::take)
