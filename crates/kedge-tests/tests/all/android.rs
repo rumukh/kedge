@@ -24,13 +24,17 @@ use crate::{
     rig::{Follower, Rig, hide_window},
 };
 
-/// What Android calls the app.
+/// What Android calls the app, unless `KEDGE_PHONE_APP` says something else, and where its code is.
 const APP: &str = "placeholder.phone";
+const ACTIVITY: &str = "placeholder.phone.MainActivity";
 
 /// An emulator in CI can take its time.
 const PATIENCE: Duration = Duration::from_secs(90);
 
-struct Phone(String);
+struct Phone {
+    name: String,
+    app: String,
+}
 
 /// Something on the screen that has words.
 #[derive(Clone, Debug)]
@@ -47,8 +51,9 @@ impl Phone {
         let name = std::env::var("KEDGE_PHONE").expect("KEDGE_PHONE says which emulator");
         // Somebody's own phone may be connected to this computer, too.
         assert!(name.starts_with("emulator-"), "{name} isn't an emulator");
-        let phone = Self(name);
-        phone.shell(["pm", "clear", APP]);
+        let app = std::env::var("KEDGE_PHONE_APP").unwrap_or_else(|_| APP.into());
+        let phone = Self { name, app };
+        phone.shell(["pm", "clear", &phone.app]);
         phone.start();
         phone
     }
@@ -57,7 +62,7 @@ impl Phone {
         let folder = std::env::var_os("ANDROID_HOME").map(PathBuf::from);
         let program = folder.map(|folder| folder.join("platform-tools").join("adb"));
         let mut command = Command::new(program.unwrap_or_else(|| "adb".into()));
-        command.args(["-s", &self.0]).args(arguments);
+        command.args(["-s", &self.name]).args(arguments);
         hide_window(&mut command);
         let output = command
             .output()
@@ -70,7 +75,7 @@ impl Phone {
     }
 
     fn start(&self) {
-        let activity = format!("{APP}/.MainActivity");
+        let activity = format!("{}/{ACTIVITY}", self.app);
         self.shell(["am", "start", "-W", "-n", &activity]);
     }
 
@@ -79,10 +84,10 @@ impl Phone {
         self.shell(["input", "keyevent", "KEYCODE_HOME"]);
         // Android only does this to apps that nobody looks at.
         let start = Instant::now();
-        while !self.shell(["pidof", APP]).trim().is_empty() {
+        while !self.shell(["pidof", &self.app]).trim().is_empty() {
             assert!(start.elapsed() < PATIENCE, "the app doesn't end");
             sleep(Duration::from_millis(500));
-            self.shell(["am", "kill", APP]);
+            self.shell(["am", "kill", &self.app]);
         }
     }
 

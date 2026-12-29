@@ -11,6 +11,9 @@ plugins {
 // here, in the folders of the code, in `android.rs`, and in `strings.xml`.
 val packageName = "placeholder.phone"
 
+/** What Android calls the app. `-PappId=` and `-PappName=` are for trying out how it will be called. */
+val appId: String = providers.gradleProperty("appId").getOrElse(packageName)
+
 /** The same version as everything else of it. */
 val appVersion: Provider<String> =
     providers.fileContents(layout.projectDirectory.file("../../Cargo.toml")).asText.map { text ->
@@ -29,7 +32,8 @@ android {
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
-        applicationId = packageName
+        applicationId = appId
+        manifestPlaceholders["name"] = providers.gradleProperty("appName").getOrElse("@string/app_name")
         minSdk = 29
         // From 37 on, an app has to ask before it may reach something in the same network.
         targetSdk = 36

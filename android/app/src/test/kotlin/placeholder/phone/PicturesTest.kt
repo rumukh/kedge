@@ -69,8 +69,14 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         fun screens(): List<Array<Any>> {
             val scenes =
                 listOf("reply", "work", "question", "long-question", "failure").map { name ->
-                    val shows = scene(name)
-                    val session = (shows.first() as Show.Talk).session
+                    val told = scene(name)
+                    val session = (told.first() as Show.Talk).session
+                    val rows = told.filterIsInstance<Show.Rows>().flatMap { it.changes }.flatMap { it.rows }
+                    val choice = rows.find { it.content is Content.Choice }?.id
+                    // The user has read the short one, and the long one has just come.
+                    val isRead = choice != null && name == "question"
+                    val shows =
+                        if (isRead) told + Show.Ready(session, choice, Ready.Now(1)) else told
                     val screen =
                         Screen({ phone(shows) }) { ConversationScreen(it, session, back = {}) }
                     arrayOf<Any>(name, screen)
