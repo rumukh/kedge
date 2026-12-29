@@ -6,8 +6,9 @@
 use std::path::Path;
 
 use super::{
-    Kind, Language, UNKNOWN,
-    files::{Parameters, found, new_items, one_of, plain, value},
+    Kind, Language, SOME, UNKNOWN,
+    files::{Parameters, found, new_items, one_of, plain, value, within},
+    programs::find_option,
     rules::words,
     walk::{MOST_VALUES, Walker},
 };
@@ -190,6 +191,23 @@ impl Walker<'_> {
 
             "cat" | "get-content" | "tee" | "tee-object" | "sort-object" | "get-unique"
             | "out-string" | "sort" | "uniq" | "tac" | "column" | "shuf" => passes_on(),
+            // The names of files that have something in them.
+            "grep" | "egrep" | "fgrep" | "rg"
+                if ["-l", "-L", "--files-with-matches", "--files-without-match"]
+                    .iter()
+                    .any(|it| find_option(arguments, it).is_some()) =>
+            {
+                let given = plain(
+                    arguments,
+                    "-e -f -A -B -C -m -g -t --include --exclude --glob",
+                );
+                let is_pattern = usize::from(find_option(arguments, "-e").is_none());
+                let mut places: Vec<String> = given.into_iter().skip(is_pattern).collect();
+                if places.is_empty() {
+                    places.push(".".into());
+                }
+                places.iter().map(|place| within(place, SOME)).collect()
+            }
             "where-object" | "select-object" | "grep" | "egrep" | "fgrep" | "rg" | "head"
             | "tail" | "sed" | "gsed" | "awk" | "gawk" | "tr" | "cut" => passes_some_on(),
             _ => unknown(),

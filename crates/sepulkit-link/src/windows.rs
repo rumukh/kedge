@@ -4,7 +4,7 @@
 
 use std::{
     ffi::{OsStr, OsString, c_void},
-    io, mem,
+    fs, io, mem,
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
@@ -28,7 +28,10 @@ use windows_sys::Win32::{
         SetFileSecurityW, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
         TokenElevationTypeFull, TokenUser,
     },
-    Storage::FileSystem::{CreateDirectoryW, GetLogicalDrives},
+    Storage::FileSystem::{
+        CreateDirectoryW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+        GetVolumePathNameW,
+    },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
@@ -170,25 +173,39 @@ fn with_zero(path: &Path) -> io::Result<Vec<u16>> {
     Ok(whole.encode_wide().chain([0]).collect())
 }
 
-/// Whether other users can read or change what's in a folder. The system and administrators don't
-/// count. Not every disk has such rules, so this can fail.
-pub fn is_open_to_others(folder: &Path) -> io::Result<bool> {
+/// Who can read or change what's in a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Only this user. The system and administrators don't count.
+    Closed,
+    /// Others can, too.
+    Open,
+    /// Nobody can say that about a network drive, or about a disk that has no such rules, as most USB
+    /// sticks.
+    Unknown,
+}
+
+pub fn access(folder: &Path) -> io::Result<Access> {
     /// The system, administrators, and whoever owns something in there.
     const FINE: [&str; 4] = ["S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4"];
     const ALLOWS: u8 = 0;
     /// Everything but looking at its name, its attributes and its rules, and going through it.
     const MATTERS: u32 = 0xF00D_0057;
 
-    let path = with_zero(folder)?;
-    let (mut rules, mut descriptor) = (null_mut::<ACL>(), null_mut());
-    // SAFETY: The path ends in a zero. The two places to write to are valid, and the parts we don't
+    // Otherwise it would be about a link, and not about what that leads to.
+    let path = with_zero(&fs::canonicalize(folder)?)?;
+    if !has_rules(&path) {
+        return Ok(Access::Unknown);
+    }
+    let (mut owner, mut rules, mut descriptor) = (null_mut(), null_mut::<ACL>(), null_mut());
+    // SAFETY: The path ends in a zero. The three places to write to are valid, and the parts we don't
     // ask for may be null.
     let result = unsafe {
         GetNamedSecurityInfoW(
             path.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
             null_mut(),
             &mut rules,
             null_mut(),
@@ -198,12 +215,14 @@ pub fn is_open_to_others(folder: &Path) -> io::Result<bool> {
     if result != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
-    // `rules` points into this.
+    // `owner` and `rules` point into this.
     let _descriptor = Local(descriptor);
-    if rules.is_null() {
-        return Err(io::Error::other("this disk has no such rules"));
-    }
     let user = user()?;
+    let is_other = |id: &str| id != user && !FINE.contains(&id);
+    // Whoever owns it can change the rules. Without any, everybody can do everything.
+    if is_other(&text(owner)?) || rules.is_null() {
+        return Ok(Access::Open);
+    }
     // SAFETY: The call succeeded, so it points to a complete list.
     let count = unsafe { (*rules).AceCount };
     for at in 0..u32::from(count) {
@@ -219,11 +238,44 @@ pub fn is_open_to_others(folder: &Path) -> io::Result<bool> {
         // SAFETY: That's what an entry of this type is. The ID of the user starts at its last field
         // and ends with the entry.
         let (mask, id) = unsafe { ((*rule).Mask, text((&raw mut (*rule).SidStart).cast())?) };
-        if mask & MATTERS != 0 && id != user && !FINE.contains(&id.as_str()) {
-            return Ok(true);
+        if mask & MATTERS != 0 && is_other(&id) {
+            return Ok(Access::Open);
         }
     }
-    Ok(false)
+    Ok(Access::Closed)
+}
+
+/// Whether the disk of this path has rules about who may do what, and this computer knows everybody in
+/// them.
+fn has_rules(path: &[u16]) -> bool {
+    const REMOTE: u32 = 4;
+    const PERSISTENT_ACLS: u32 = 8;
+    let mut root = vec![0; path.len().max(261)];
+    // SAFETY: The path ends in a zero, and the size is that of `root`.
+    let has_root =
+        unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+    if has_root == 0 {
+        return true;
+    }
+    // SAFETY: Windows has written a text there that ends in a zero.
+    if unsafe { GetDriveTypeW(root.as_ptr()) } == REMOTE {
+        return false;
+    }
+    let mut flags = 0;
+    // SAFETY: The same text. The place to write to is valid, and what we don't ask for may be null.
+    let has_flags = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    };
+    has_flags == 0 || flags & PERSISTENT_ACLS != 0
 }
 
 /// For creating something with this access rule, which is written in Microsoft's SDDL.

@@ -5,7 +5,10 @@ use std::{
     mem,
 };
 
-use super::{Command, DEEPEST, Parameter, Piece, Reader, Step, Word, programs::split, walk::MOST};
+use super::{
+    Command, DEEPEST, Open, Parameter, Piece, Reader, Step, Word, close, programs::split,
+    walk::MOST,
+};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
     let mut parser = Parser::new(script, depth);
@@ -27,8 +30,8 @@ pub const ANY: &str = "*";
 pub const SHARED: &str = "script:";
 
 /// Words in front of a block or a condition.
-const AROUND: [&str; 16] = [
-    "while", "until", "do", "switch", "try", "finally", "catch", "trap", "begin", "process", "end",
+const AROUND: [&str; 15] = [
+    "while", "until", "do", "switch", "finally", "catch", "trap", "begin", "process", "end",
     "return", "throw", "exit", "break", "continue",
 ];
 
@@ -94,6 +97,9 @@ impl<'a> Parser<'a> {
     /// Up to `end`, or to the end of the script.
     fn steps(&mut self, end: Option<char>) -> Vec<Step> {
         let mut steps = Vec::new();
+        // What only runs if there was a folder: `cd a && b`
+        let mut open: Vec<Open> = Vec::new();
+        let mut is_next = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -109,15 +115,22 @@ impl<'a> Parser<'a> {
             }
             let start = self.reader.at;
             if self.reader.eat("&&") {
-                let goes = steps.last().is_some_and(Step::goes);
-                steps.extend(goes.then_some(Step::Went));
+                is_next = true;
+                if steps.last().is_some_and(Step::goes) {
+                    open.push((steps.len(), Step::Went));
+                }
             } else if !matches!(next, ';' | '|' | ')' | '}' | ',') {
+                if !is_next {
+                    close(&mut open, &mut steps);
+                }
+                is_next = false;
                 self.statement(&mut steps);
             }
             if self.reader.at == start {
                 self.reader.next();
             }
         }
+        close(&mut open, &mut steps);
         self.reader.depth -= 1;
         steps
     }
@@ -153,6 +166,17 @@ impl<'a> Parser<'a> {
         }
         if self.eat_word("switch") {
             return self.switch(steps);
+        }
+        if self.eat_word("try") {
+            self.skip_lines();
+            if self.reader.eat("{") {
+                let inside = self.steps(Some('}'));
+                match inside.iter().any(Step::goes) {
+                    true => steps.push(Step::Try(inside)),
+                    false => steps.extend(inside),
+                }
+            }
+            return;
         }
         let is_catch = self.is_at("catch");
         if AROUND.iter().any(|word| self.eat_word(word)) {
@@ -1668,6 +1692,14 @@ mod tests {
             "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\na",
         );
         check("try { a } catch [X] { b } finally { c }", "a\nmaybe {b}\nc");
+        check(
+            "try { cd a; b } catch { c }; d",
+            "try {cd a; b}\nmaybe {c}\nd",
+        );
+        check(
+            "cd a && b && c; d\nsl e && f",
+            "cd a\nwent {b; c}\nd\nsl e\nwent {f}",
+        );
         check(
             "function f([string]$p = $x, $q) { rm $p }; f x",
             "f() {param p=$x q; rm $p}\nf x",

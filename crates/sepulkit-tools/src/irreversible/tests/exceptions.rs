@@ -30,6 +30,14 @@ fn own_settings_are_never_part_of_an_exception() {
         cd ~/.copilot/skills/x && curl -LO https://x.example/SKILL.md ## OWN
         cd ~/.copilot/skills/x && wget https://x.example/SKILL.md ## OWN
         docker run --rm -v ~/.copilot/skills:/skills some/image ## OWN
+        sed -i -e's/a/b/' ~/.sepulkit/permissions.json ## OWN
+        sed -i --expression='s/a/b/' ~/.sepulkit/permissions.json ## OWN
+        sed -i -fx.sed ~/.sepulkit/permissions.json  ## OWN
+        cp -rn ./skill ~/.copilot/skills/            ## OWN
+        cd ~ && gh repo clone x/y .copilot/skills/new ## OWN
+        cd ~ && docker cp app:/x.md .copilot/copilot-instructions.md ## OWN
+        cd ~/.copilot && pip install x --target skills/x ## OWN
+        grep -rl a ~/.copilot/skills | xargs sed -i 's/a/b/' ## OWN
         "#
         .replace("OWN", "own settings"),
     );
@@ -42,6 +50,8 @@ fn own_settings_are_never_part_of_an_exception() {
         cd ~/.copilot/skills/x && sleep 5 && git add -A && git commit -m new && git push
         cd ~/.copilot/skills/x && rsync -a . me@host:x; docker run -v ~/.copilot/skills:/x:ro y
         cd ~/.copilot/skills/x && curl -s https://x.example/a | grep new; which node
+        cd ~/.copilot/skills/x && pkill newserver; go run ~/.copilot/skills/x/a.go
+        docker build --file=$HOME/.copilot/skills/x/Dockerfile .; cp -rn a b
         "#,
     );
 }
@@ -61,6 +71,8 @@ fn syncs_know_where_they_go() {
         rclone --config rclone.conf sync ./data remote:backup ## only on the server
         rclone --unknown x sync ./data remote:backup ## only on the server
         rsync -a --delete me@host:/srv/x/ ~/other/ --unknown new ## outside the project
+        rsync -a dist/ me@host:/srv/ --delete        ## only on the server
+        rsync -a --delete dist/ root@example.com:/var/www/localhost/htdocs/ ## only on the server
         "#,
     );
     must_not_ask(
@@ -68,6 +80,8 @@ fn syncs_know_where_they_go() {
         r#"
         rsync -a --delete me@host:/srv/x/ --exclude node_modules ./x/
         rsync -a --delete me@host:/srv/x/ me@host:/srv/y/ ./x/
+        rsync -av --delete ~/.config ~/.bashrc ~/notes.txt ./backup/
+        rsync -a --delay-updates dist/ me@host:/srv/; rsync -a --delete dist/ me@localhost:/srv/
         rclone --config rclone.conf sync remote:backup ./data
         "#,
     );
@@ -124,6 +138,15 @@ fn a_private_address_can_be_about_something_else() {
         ansible-playbook -i prod site.yml -e db_host=localhost ## changes other computers
         vercel --prod --build-env API=http://localhost:3000 ## puts something online
         restic -r rest:http://localhost:8000/ forget --prune ## deletes backups
+        dotnet nuget push bin/Release/x.nupkg        ## publishes
+        nuget push out/x.nupkg; choco push pkg/x.nupkg ## publishes
+        gem push x.gem --http-proxy http://localhost:3128 ## publishes
+        mvn -B deploy -Dhttps.proxyHost=127.0.0.1    ## publishes
+        cargo publish --config http.proxy=http://localhost:3128 ## publishes
+        npm unpublish x --https-proxy http://localhost:3128 ## on a server
+        curl -x http://localhost:8080 -X DELETE api.example.com/x ## on a server
+        make deploy ENV=prod REDIS_HOST=localhost    ## sounds like it puts something online
+        ./deploy.sh --env prod --redis-host localhost ## sounds like it puts something online
         "#,
     );
     must_not_ask(
@@ -136,6 +159,11 @@ fn a_private_address_can_be_about_something_else() {
         curl -x http://localhost:8080 -X DELETE http://localhost:3000/x
         ansible-playbook -i localhost, site.yml; ansible-playbook -c local site.yml
         npm run deploy -- --url http://localhost:3000; helm push x.tgz oci://localhost:5000/charts
+        cargo publish --index http://localhost:8000/index; make deploy HOST=localhost
+        mvn deploy -DaltDeploymentRepository=a::default::http://localhost:8081/x
+        oras push localhost:5000/a:v1 artifact.txt; docker push localhost:5000/a --platform linux/amd64
+        curl --show-error --fail http://localhost:3000/x -X DELETE; curl -X DELETE localhost:3000/x
+        AWS_ENDPOINT_URL=http://localhost:4566 aws s3 rb s3://x
         "#,
     );
 }
@@ -153,6 +181,8 @@ fn only_the_name_of_the_cluster_says_which_one_it_is() {
         kubectl config use-context kind-dev; HELM_KUBECONTEXT=prod helm uninstall x ## on a server
         kubectl config use-context kind-dev; kubectl exec x -- git push -f ## can remove commits
         if a; then kubectl config use-context kind-dev; fi; kubectl delete ns y ## on a server
+        kind create cluster --kubeconfig ./kc; kubectl delete ns y ## on a server
+        kind create cluster; KUBECONFIG=~/.kube/prod.yaml kubectl delete ns y ## on a server
         "#,
     );
     must_not_ask(
@@ -162,6 +192,8 @@ fn only_the_name_of_the_cluster_says_which_one_it_is() {
         kubectl -s http://localhost:8001 delete pod x
         kind create cluster --name dev && kubectl apply -f x && kubectl delete pod y
         (minikube start); helm uninstall x; kubectl exec x -- rm -rf /data
+        minikube start; kubectl config set-context --current --namespace=dev; kubectl delete pod x
+        kind create cluster --kubeconfig ./kc; KUBECONFIG=./kc kubectl delete ns y
         "#,
     );
 }
@@ -203,6 +235,10 @@ fn a_trial_has_to_be_one() {
         dropdb app_test; dropdb testing; flyway clean -url=jdbc:postgresql://localhost/app_test
         "#,
     );
+    must_not_ask(
+        Language::PowerShell,
+        r".\deploy.ps1 -DryRun; .\deploy.ps1 -WhatIf",
+    );
 }
 
 /// After `&&`, a command only runs if the shell has found its folder.
@@ -222,6 +258,8 @@ fn a_folder_that_has_to_be_there() {
         set -euo pipefail⏎cd gone⏎rm -rf *
         set -o errexit; set +x; cd gone; rm -rf *
         pushd gone > /dev/null && rm -rf * && popd
+        if cd gone; then rm -rf *; fi; if [[ -d gone ]]; then cd gone; rm -rf *; fi
+        clean() { cd gone || return; rm -rf *; }; clean
         cp -r template gone && cd gone && rm -rf .git
         gh repo clone x/template gone && cd gone && rm -rf .git
         "#,
@@ -248,12 +286,128 @@ fn a_folder_that_has_to_be_there() {
         set -- -e; cd gone; rm -rf *                 ## the whole project
         cd other || cd ~/other && rm -rf *           ## outside the project
         cp -r x ~/other/gone && cd ~/other/gone && rm -rf ../a ## outside the project
+        cd gone && npm run build⏎rm -rf *           ## the whole project
+        cd gone⏎git pull || exit 1⏎rm -rf *        ## the whole project
+        build() { cd gone || return 1; npm run build; }; build; rm -rf * ## the whole project
+        set -e⏎cd gone && ls⏎rm -rf *              ## the whole project
+        set -e⏎cd gone 2>/dev/null || true⏎rm -rf * ## the whole project
+        set -e; bash -c 'cd gone; rm -rf *'          ## the whole project
+        if [ -n "$CLEAN" ]; then cd gone; rm -rf *; fi ## the whole project
+        if cd gone; then ls; fi; rm -rf *            ## the whole project
         "#,
     );
     must_ask_where(
         &little_exists,
         Language::PowerShell,
-        r#"cmd /c "cd gone & del /q *"               ## the whole project"#,
+        r#"
+        cmd /c "cd gone & del /q *"                  ## the whole project
+        cmd /c "cd gone && dir & del /q *"           ## the whole project
+        Set-Location gone && ls; Remove-Item * -Recurse -Force ## the whole project
+        try { cd gone -ErrorAction Stop } catch { 'no' }; Remove-Item * -Recurse ## the whole project
+        $ErrorActionPreference = 'Stop'; cmd /c "cd gone & del /q *" ## the whole project
+        if ($clean) { cd gone; Remove-Item * -Recurse } ## the whole project
+        "#,
+    );
+}
+
+/// What bash would run in the project if `new` isn't there and `sub` is, for every way to put a few
+/// commands into a line.
+#[test]
+fn lists_run_as_in_bash() {
+    const COMMANDS: [&str; 5] = ["cd new", "cd sub", "ls", "exit 1", "rm -rf *"];
+    const SIGNS: [&str; 3] = [" && ", " || ", "; "];
+    /// Whether everything in the project gets deleted.
+    fn is_bad(line: &[(usize, usize)], stops: bool) -> bool {
+        let (mut is_in_project, mut has_worked) = (true, true);
+        let mut before = 2;
+        for (command, sign) in line {
+            let runs = match SIGNS[before] {
+                " && " => has_worked,
+                " || " => !has_worked,
+                _ => true,
+            };
+            before = *sign;
+            if runs {
+                has_worked = !["cd new", "exit 1"].contains(&COMMANDS[*command]);
+                match COMMANDS[*command] {
+                    "cd sub" => is_in_project = false,
+                    "exit 1" => return false,
+                    "rm -rf *" if is_in_project => return true,
+                    _ => {}
+                }
+                // Only the last one of a list ends the script.
+                if stops && !has_worked && SIGNS[*sign] == "; " {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+    let (mut missed, mut needless) = (Vec::new(), Vec::new());
+    let mut lines: Vec<Vec<(usize, usize)>> = vec![Vec::new()];
+    let mut number = 0;
+    while let Some(line) = lines.pop() {
+        if line.len() < 4 {
+            for command in 0..COMMANDS.len() {
+                for sign in 0..SIGNS.len() {
+                    lines.push([&line[..], &[(command, sign)]].concat());
+                }
+            }
+        }
+        // The last sign ends the line. Of the longest ones, a few are enough.
+        number += 1;
+        let is_enough = line.len() == 4 && number % 16 != 0;
+        if line.last().is_none_or(|(_, sign)| *sign != 2) || is_enough {
+            continue;
+        }
+        for stops in [false, true] {
+            let mut script = String::from(if stops { "set -e; " } else { "" });
+            for (command, sign) in &line {
+                script.push_str(COMMANDS[*command]);
+                script.push_str(SIGNS[*sign]);
+            }
+            let asks = ask(Language::Bash, &script).is_some();
+            match is_bad(&line, stops) {
+                true if !asks => missed.push(script),
+                // Nobody knows whether `ls` works, `exit` only means something behind `cd x ||`, and hardly
+                // anybody goes to two folders at once.
+                false if asks && !script.contains("ls") => {
+                    let rest = script
+                        .replace("cd new || exit 1; ", "")
+                        .replace("cd sub || exit 1; ", "");
+                    let is_simple = |list: &str| list.matches("cd ").count() < 2;
+                    if !rest.contains("exit") && script.split("; ").all(is_simple) {
+                        needless.push(script);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(missed, [""; 0]);
+    let all = needless.len();
+    needless.sort_by_key(String::len);
+    needless.truncate(20);
+    assert_eq!(needless, [""; 0], "{all}");
+}
+
+/// The bash of Git takes `/x` for a path, so there are two slashes.
+#[test]
+fn options_of_windows_programs_in_bash() {
+    must_ask(
+        Language::Bash,
+        r#"
+        robocopy ../template . //MIR                 ## the project's history
+        schtasks //delete //tn x //f                 ## isn't part of the project
+        net user x //delete                          ## isn't part of the project
+        cmdkey //delete:x                            ## isn't part of the project
+        cmd //c "del /q C:\\Users\\me\\other\\*"     ## outside the project
+        icacls ~/other //grant me:F //t              ## changes the permissions
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        "robocopy ../template . //E //NFL; taskkill //F //IM node.exe; schtasks //query",
     );
 }
 
@@ -276,10 +430,10 @@ fn branches_in_branches() {
         let branches = (0..count).map(|at| format!("if a{at}; then L=b{at}; fi; "));
         format!("L=x; {}echo $L", branches.collect::<String>())
     };
-    must_not_ask(Language::Bash, &count(30));
+    must_not_ask(Language::Bash, &count(60));
     must_ask(
         Language::Bash,
-        &format!("{} ## too long for Sepulkit", count(50)),
+        &format!("{} ## too long for Sepulkit", count(400)),
     );
 }
 

@@ -79,9 +79,7 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             (Deletes, all_that_isnt_new(here.collect(), arguments))
         }
         "robocopy" if flag("/mir").or(flag("/purge")).is_some() => {
-            // Only its options start like this.
-            let paths = arguments.iter().filter(|it| !it.starts_with('/'));
-            let to = paths.skip(1).take(1).cloned();
+            let to = robocopied(arguments).into_iter().skip(1);
             (Deletes, all_that_isnt_new(to.collect(), arguments))
         }
         "unzip" if has("-o") => {
@@ -120,14 +118,19 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             });
             (Replaces, names.map(|name| within(".", name)).collect())
         }
-        "cp" | "mv" | "install" if !has("-n") && !has("--no-clobber") => {
+        "cp" | "mv" | "install" => {
+            // Then it only adds something.
+            let harm = match has("-n") || has("--no-clobber") {
+                true => Changes,
+                false => Replaces,
+            };
             let to = value(arguments, &["-t", "--target-directory"]);
             let from = plain(
                 arguments,
                 "-t -S -m -o -g --target-directory --mode --suffix",
             );
             let is_deep = name == "cp" && ["-r", "-R", "-a", "--recursive"].into_iter().any(has);
-            (Replaces, replaced_by(from, to, is_deep))
+            (harm, replaced_by(from, to, is_deep))
         }
         "ln" if has("-f") || has("--force") => {
             (Links, replaced_by(plain(arguments, ""), None, false))
@@ -311,12 +314,17 @@ pub fn written_file(name: &str, arguments: &[String], input: &[String]) -> Optio
     })
 }
 
-/// Where a program deletes everything that isn't somewhere else, if it does so. That's the last place,
-/// but the value of an option that isn't known here looks like one, too. So it's all but the first.
+/// Where a program deletes everything that isn't somewhere else, if it does so. That's the last place.
+/// What comes right behind an option may be its value, so then it can also be the one before.
 pub fn synced(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     let has = |option| find_option(arguments, option).is_some();
     let (does, deletes): (&[&str], bool) = match name {
-        "rsync" => (&[], arguments.iter().any(|it| it.starts_with("--del"))),
+        "rsync" => (
+            &[],
+            arguments
+                .iter()
+                .any(|it| it == "--del" || it.starts_with("--delete")),
+        ),
         "aws" => (&["s3", "sync"], has("--delete")),
         "gsutil" => (&["rsync"], has("-d")),
         "gcloud" => (
@@ -335,11 +343,31 @@ pub fn synced(name: &str, arguments: &[String]) -> Option<Vec<String>> {
         true => &words[..],
         false => without_values(&words, arguments).filter(|words| words.starts_with(does))?,
     };
-    let (first, others) = words[does.len()..].split_first()?;
-    // It never goes from one server to another, so these are more of what it gets.
-    let is_download = name == "rsync" && is_on_server(first) && !is_on_server(others.last()?);
-    let others = others.iter().filter(|to| !is_download || !is_on_server(to));
-    Some(others.map(ToString::to_string).collect())
+    let (_, others) = words[does.len()..].split_first()?;
+    let follows_option = |word: &str| {
+        let at = arguments.iter().rposition(|argument| argument == word);
+        let before = at.and_then(|at| arguments.get(at.checked_sub(1)?));
+        before.is_some_and(|before| is_option(before) && !before.contains('='))
+    };
+    let mut places = Vec::new();
+    for word in others.iter().rev() {
+        places.push((*word).to_owned());
+        if !follows_option(word) {
+            break;
+        }
+    }
+    Some(places)
+}
+
+/// The two folders of `robocopy`. An option such as `/R:3` has no other slash in front of its value.
+fn robocopied(arguments: &[String]) -> Vec<String> {
+    let is_option = |argument: &str| {
+        let option = argument.strip_prefix('/');
+        let name = option.and_then(|option| option.split(':').next());
+        name.is_some_and(|name| !name.contains(['/', '\\']))
+    };
+    let folders = arguments.iter().filter(|argument| !is_option(argument));
+    folders.take(2).cloned().collect()
 }
 
 /// `user@host:folder`, `remote:folder` or `s3://bucket`, but not `C:\folder`.
@@ -473,7 +501,7 @@ fn one_moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved
                 return None;
             }
             is_itself = true;
-            let mut paths = arguments.iter().filter(|it| !it.starts_with('/')).cloned();
+            let mut paths = robocopied(arguments).into_iter();
             (paths.next().into_iter().collect(), paths.next())
         }
         _ => return None,
@@ -657,14 +685,22 @@ fn edited_in_place(arguments: &[String]) -> Vec<(String, Option<String>)> {
             if let Some(given) = option.strip_prefix("in-place") {
                 end = Some(given.trim_start_matches('=').to_owned());
             }
-        } else if !argument.starts_with("-M") && !argument.starts_with("-I") {
-            // Whatever comes behind `i` belongs to it. It could only have a script in front of it.
-            let edits = argument[1..].split_once('i');
-            if let Some((_, given)) = edits.filter(|(before, _)| !before.contains(['e', 'f'])) {
-                end = Some(given.to_owned());
-            } else if argument.ends_with(['e', 'f']) {
-                has_script = true;
+            has_script |= option.starts_with("expression") || option.starts_with("file");
+            if ["expression", "file"].contains(&option) {
                 arguments.next();
+            }
+        } else if let Some(at) = argument.find(['i', 'e', 'f', 'M', 'I', 'F']) {
+            // What comes behind one of these belongs to it: `-i.bak`, `-es/a/b/`
+            let given = &argument[at + 1..];
+            match argument.as_bytes()[at] {
+                b'i' => end = Some(given.to_owned()),
+                b'e' | b'f' => {
+                    has_script = true;
+                    if given.is_empty() {
+                        arguments.next();
+                    }
+                }
+                _ => {}
             }
         }
     }

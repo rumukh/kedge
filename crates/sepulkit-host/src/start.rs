@@ -148,9 +148,9 @@ pub fn main_with_check(
     if let Err(error) = &log {
         eprintln!("Can't write a log: {error}");
     }
-    if place.is_open_to_others() {
+    if place.may_be_open() {
         let folder = place.folder.display();
-        tracing::warn!("other users of this computer can open {folder}, with all sessions in it");
+        tracing::warn!("other users may be able to open {folder}, with all sessions in it");
     }
     let ran = || {
         let supervised = instance.map(|instance| Supervised::start(&place, instance));

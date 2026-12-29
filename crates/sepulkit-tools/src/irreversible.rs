@@ -243,8 +243,12 @@ enum Step {
     Maybe(Vec<Step>),
     /// The same if the last one before it hasn't run.
     Else(Vec<Step>),
-    /// What follows only runs if the command before it has gone to another folder: `cd x && ls`.
-    Went,
+    /// What comes behind `cd x &&`. None of it runs if there's no such folder.
+    Went(Vec<Step>),
+    /// What comes behind `cd x ||`. It runs if there's no such folder.
+    Or(Vec<Step>),
+    /// Something that can fail, and then it goes on after it: `try { ... }`
+    Try(Vec<Step>),
     Function(String, Rc<[Step]>),
     /// Names for the arguments of the current function.
     Parameters(Vec<Parameter>),
@@ -270,7 +274,7 @@ impl Step {
         GOING.split(' ').any(|name| name == program)
     }
 
-    /// Whether nothing that follows runs after it.
+    /// Whether nothing that follows in the same block runs after it.
     fn leaves(&self) -> bool {
         ["exit", "return", "break", "continue"].contains(&self.program())
     }
@@ -389,6 +393,18 @@ impl Word {
     }
 }
 
+/// Something that only runs after something else has worked, and that isn't over yet: where it starts,
+/// and what it becomes.
+type Open = (usize, fn(Vec<Step>) -> Step);
+
+/// Everything that has started ends here.
+fn close(open: &mut Vec<Open>, steps: &mut Vec<Step>) {
+    while let Some((start, kind)) = open.pop() {
+        let inside = steps.split_off(start);
+        steps.push(kind(inside));
+    }
+}
+
 /// Goes through a script character by character. Both parsers are built on it.
 struct Reader<'a> {
     text: &'a str,
@@ -489,7 +505,9 @@ fn show(steps: &[Step]) -> String {
             Step::Else(body) => lines.push(format!("else {{{}}}", inside(body))),
             Step::Function(name, body) => lines.push(format!("{name}() {{{}}}", inside(body))),
             Step::Unclear(why) => lines.push(format!("unclear: {why}")),
-            Step::Went => lines.push("went".into()),
+            Step::Went(body) => lines.push(format!("went {{{}}}", inside(body))),
+            Step::Or(body) => lines.push(format!("or {{{}}}", inside(body))),
+            Step::Try(body) => lines.push(format!("try {{{}}}", inside(body))),
             Step::Parameters(parameters) => {
                 let parameters = parameters.iter().map(|parameter| {
                     let switch = if parameter.is_switch { "!" } else { "" };

@@ -2,7 +2,7 @@
 
 use std::mem;
 
-use super::{Command, DEEPEST, NO_END, Piece, Reader, Step, TOO_LONG, Word};
+use super::{Command, DEEPEST, NO_END, Open, Piece, Reader, Step, TOO_LONG, Word, close};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
     // On Windows, bash mostly comes with Git, and that one drops them wherever they are. Elsewhere
@@ -90,10 +90,14 @@ impl<'a> Parser<'a> {
         // Whether the next command depends on the last one in the same line: `[ -d a ] && A=a`. Only
         // after `&&`, most of them run anyway.
         let mut is_conditional = false;
-        // Where such a branch starts, if it changes something for what follows. All of the line
-        // belongs to it: `[ -d a ] && cd a && b`.
-        let mut branch = None;
+        // All that follows in the line belongs to such a branch if something in it changes: `[ -d a ]
+        // && cd a && b`. It's the same after `cd a &&`.
+        let mut open: Vec<Open> = Vec::new();
+        let mut is_branch = false;
         let mut is_fallback = false;
+        // Whether that's instead of going to a folder: `cd a || b`
+        let mut is_instead = false;
+        let mut has_fallback = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -139,35 +143,34 @@ impl<'a> Parser<'a> {
                     }
                     let new = &steps[count..];
                     let is_test = new.is_empty() || matches!(new, [step] if is_test(step));
-                    if is_conditional && new.iter().any(changes_state) {
-                        branch.get_or_insert(count);
+                    let goes = new.last().is_some_and(Step::goes);
+                    let changes = is_conditional && new.iter().any(changes_state);
+                    if is_instead {
+                        let new = steps.split_off(count);
+                        steps.push(Step::Or(new));
+                    } else if changes && !is_branch {
+                        open.push((count, Step::Maybe));
+                        is_branch = true;
                     }
                     let was_fallback = is_fallback;
                     is_fallback = self.reader.eat("||");
                     let is_next = !is_fallback && self.reader.eat("&&");
-                    // `cd a && b` and `cd a || exit`
-                    let last = new.last();
-                    if is_next && last.is_some_and(Step::goes)
-                        || was_fallback && last.is_some_and(Step::leaves)
-                    {
-                        steps.push(Step::Went);
-                    }
+                    // In `a || cd b || c`, neither of the others may run.
+                    is_instead = is_fallback && goes && !has_fallback;
+                    has_fallback = is_fallback || is_next && has_fallback;
                     // In `a || b && c`, the last one also runs after the first one.
-                    if (!is_next || was_fallback)
-                        && let Some(start) = branch.take()
-                    {
-                        let new = steps.split_off(start);
-                        steps.push(Step::Maybe(new));
+                    if !is_next || was_fallback {
+                        close(&mut open, &mut steps);
+                        is_branch = false;
+                    } else if goes {
+                        open.push((steps.len(), Step::Went));
                     }
                     let goes_on = is_fallback || is_next;
                     is_conditional = goes_on && (is_conditional || is_test || is_fallback);
                 }
             }
         }
-        if let Some(start) = branch {
-            let new = steps.split_off(start);
-            steps.push(Step::Maybe(new));
-        }
+        close(&mut open, &mut steps);
         self.reader.depth -= 1;
         steps
     }
@@ -224,7 +227,12 @@ impl<'a> Parser<'a> {
             let mut steps = self.steps(End::Word("then"));
             let mut kind: fn(Vec<Step>) -> Step = Step::Maybe;
             loop {
-                steps.push(kind(self.steps(End::Branch)));
+                let mut branch = self.steps(End::Branch);
+                if steps.last().is_some_and(Step::goes) {
+                    // `if cd a; then b; fi`
+                    branch = vec![Step::Went(branch)];
+                }
+                steps.push(kind(branch));
                 kind = Step::Else;
                 if self.eat_word("elif") {
                     steps.extend(self.steps(End::Word("then")));
@@ -258,9 +266,10 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// The rest of `[[ ... ]]`. It only matters if commands run in there.
+    /// The rest of `[[ ... ]]`. It only matters if commands run in there, or if it's about a folder.
     fn test(&mut self) -> Vec<Step> {
         let mut steps = Vec::new();
+        let mut is_folder = false;
         loop {
             self.reader.eat_while(|char| char.is_ascii_whitespace());
             let start = self.reader.at;
@@ -268,6 +277,17 @@ impl<'a> Parser<'a> {
                 return steps;
             }
             let word = self.word();
+            if is_folder {
+                let words = ["[", "-d"]
+                    .map(Word::text)
+                    .into_iter()
+                    .chain([word.clone()]);
+                steps.push(Step::Pipeline(vec![Command {
+                    words: words.collect(),
+                    ..Command::default()
+                }]));
+            }
+            is_folder = ["-d", "-e"].contains(&word.as_text().unwrap_or_default());
             if self.reader.at == start {
                 self.reader.next();
             }
@@ -1276,17 +1296,18 @@ mod tests {
         );
         check("fi; a; } done; b", "a\nb");
         check("[[ $a > b && ( c ) ]] && d", "d");
-        check(
-            "cd a || cd b && c; d || e",
-            "cd a\nmaybe {cd b; went}\nc\nd\ne",
-        );
+        check("cd a || cd b && c; d || e", "cd a\nor {cd b}\nc\nd\ne");
         check(
             "cd a && b; cd c || exit 1; cd d; e || { f; exit; }",
-            "cd a\nwent\nb\ncd c\nexit 1\nwent\ncd d\ne\nf\nexit\nwent",
+            "cd a\nwent {b}\ncd c\nor {exit 1}\ncd d\ne\nf\nexit",
         );
         check(
             "[ -d a ] && cd a && b || c; [ d ] && e && F=g && h",
-            "[ -d a ]\nmaybe {cd a; went; b}\nc\n[ d ]\ne\nmaybe {F = g; h}",
+            "[ -d a ]\nmaybe {cd a; went {b}}\nc\n[ d ]\ne\nmaybe {F = g; h}",
+        );
+        check(
+            "cd a && cd b && c\nd && cd e && f; if cd g; then h; fi; [[ -d i ]] && cd i",
+            "cd a\nwent {cd b; went {c}}\nd\ncd e\nwent {f}\ncd g\nmaybe {went {h}}\n[ -d i\nmaybe {cd i}",
         );
         check("! a && time b; time -p c", "a\nb\nc");
     }

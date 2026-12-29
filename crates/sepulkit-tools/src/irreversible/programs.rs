@@ -3,7 +3,7 @@
 
 use super::{
     Language,
-    files::value,
+    files::{value, values},
     rules::{is_in_local_cluster, words},
 };
 
@@ -146,6 +146,21 @@ pub fn builds(name: &str) -> bool {
     BUILDING.split_whitespace().any(|it| it == name)
 }
 
+/// Whether a program makes something new with the names that it gets.
+pub fn creates(name: &str) -> bool {
+    const CREATING: &str = "ln mkdir touch mklink new-item cp mv install copy-item move-item tee \
+         truncate git";
+    CREATING.split_whitespace().any(|it| it == name)
+}
+
+/// Where a program that builds something puts it, if it's told.
+pub fn built_in(arguments: &[String]) -> Vec<String> {
+    values(
+        arguments,
+        &["--target", "-t", "--prefix", "-C", "--directory", "--root"],
+    )
+}
+
 /// The arguments with which a program can change something.
 pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Vec<&'a str> {
     /// What these name is only read.
@@ -170,9 +185,11 @@ pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Vec<&'a str> {
             let mut arguments = arguments.iter();
             let mut changed = Vec::new();
             while let Some(argument) = arguments.next() {
-                match GIVEN.split_whitespace().any(|it| it == argument) {
-                    true => drop(arguments.next()),
-                    false => changed.push(argument.as_str()),
+                let option = argument.split('=').next().unwrap_or_default();
+                if !GIVEN.split_whitespace().any(|it| it == option) {
+                    changed.push(argument.as_str());
+                } else if option == argument {
+                    arguments.next();
                 }
             }
             changed
@@ -345,6 +362,7 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         0,
     ),
     ("deno", "run", "", 0),
+    ("go", "run", "-C -exec -tags -ldflags -gcflags -mod", 0),
     (
         "doppler op infisical",
         "run",

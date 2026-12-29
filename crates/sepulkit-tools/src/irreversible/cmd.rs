@@ -3,7 +3,7 @@
 
 use std::mem;
 
-use super::{Command, DEEPEST, Piece, Reader, SOME, Step, Word};
+use super::{Command, DEEPEST, Open, Piece, Reader, SOME, Step, Word, close};
 
 pub fn parse(script: &str) -> Vec<Step> {
     // `cmd` drops these wherever they are.
@@ -23,6 +23,8 @@ fn steps(reader: &mut Reader, is_line: bool) -> Vec<Step> {
     }
     let mut commands = Vec::new();
     let mut command = Command::default();
+    // What only runs if there was a folder: `cd a && b`
+    let mut open: Vec<Open> = Vec::new();
     loop {
         reader.eat_while(|char| is_space(char) || ",;=@()".contains(char));
         let Some(next) = reader.peek().filter(|next| !is_line || *next != '\n') else {
@@ -35,9 +37,11 @@ fn steps(reader: &mut Reader, is_line: bool) -> Vec<Step> {
                 if next != '|' || reader.eat("|") {
                     steps.extend(taken(&mut commands).map(Step::Pipeline));
                 }
-                if next == '&' && reader.eat("&") {
-                    let goes = steps.last().is_some_and(Step::goes);
-                    steps.extend(goes.then_some(Step::Went));
+                let is_next = next == '&' && reader.eat("&");
+                if is_next && steps.last().is_some_and(Step::goes) {
+                    open.push((steps.len(), Step::Went));
+                } else if !is_next && commands.is_empty() {
+                    close(&mut open, &mut steps);
                 }
             }
             '<' | '>' => {
@@ -91,6 +95,7 @@ fn steps(reader: &mut Reader, is_line: bool) -> Vec<Step> {
     }
     commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
     steps.extend(taken(&mut commands).map(Step::Pipeline));
+    close(&mut open, &mut steps);
     reader.depth -= 1;
     steps
 }
@@ -277,7 +282,7 @@ mod tests {
     fn commands_are_told_apart() {
         check(
             r#"cd /d "C:\a b" && rd /s /q x 2>nul & del y | z"#,
-            "cd /d C:\\a b\nwent\nrd /s /q x > nul\ndel y | z",
+            "cd /d C:\\a b\nwent {rd /s /q x > nul}\ndel y | z",
         );
         check("a ^& b > c 2>&1 >> d", "a & b > c >> d");
         check(
