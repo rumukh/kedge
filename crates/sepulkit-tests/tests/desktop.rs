@@ -22,6 +22,9 @@ mod changes;
 #[path = "../../sepulkit-import/tests/import/copilot.rs"]
 mod copilot;
 #[cfg(windows)]
+#[path = "desktop/demo.rs"]
+mod demo;
+#[cfg(windows)]
 #[path = "../../sepulkit-editor/examples/support/desktop.rs"]
 mod desktop;
 #[cfg(not(windows))]

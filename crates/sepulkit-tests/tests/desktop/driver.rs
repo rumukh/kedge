@@ -10,6 +10,13 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use std::{
+    cell::RefCell,
+    fmt::Write as _,
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
+};
 
 use ahp_types::state::{ChatState, ToolCallState, TurnState};
 use gpui_kit::{
@@ -286,6 +293,40 @@ fn scroll_to(id: &ElementId, window: &mut Window, cx: &mut App) {
             return;
         }
         has_gone_up = !is_below;
+    }
+}
+
+/// Pictures of the window, one for each change that somebody could see. Their names are the
+/// milliseconds since the first one.
+#[cfg(windows)]
+pub struct Recording {
+    folder: PathBuf,
+    start: Instant,
+    /// What has happened when, one in each line.
+    marks: RefCell<String>,
+    frames: gpui_kit::Task<()>,
+    writers: Vec<JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Recording {
+    pub fn mark(&self, what: &str) {
+        let at = self.start.elapsed().as_millis();
+        println!("{:7.1} s  {what}", at as f64 / 1000.0);
+        writeln!(self.marks.borrow_mut(), "{at}\t{what}").unwrap();
+        std::fs::write(self.folder.join("marks.txt"), &*self.marks.borrow()).unwrap();
+    }
+
+    /// Returns when all pictures are there.
+    pub async fn finish(self, app: &Driver) {
+        drop(self.frames);
+        // It only ends once this thread has time for it.
+        while !self.writers.iter().all(JoinHandle::is_finished) {
+            app.wait(Duration::from_millis(10)).await;
+        }
+        for writer in self.writers {
+            writer.join().unwrap();
+        }
     }
 }
 
@@ -760,6 +801,60 @@ impl Driver {
             self.press("down");
         }
         self.press("enter");
+    }
+
+    /// Takes pictures of everything that changes from now on, in a folder that it empties first.
+    #[cfg(windows)]
+    pub fn record(&mut self, folder: &Path) -> Recording {
+        use image::{ExtendedColorType, RgbaImage, save_buffer};
+        const PAUSE: Duration = Duration::from_millis(66);
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder).unwrap();
+        // If the disk doesn't keep up, the window waits. Pictures need a lot of memory.
+        let (pictures, taken) = mpsc::sync_channel::<(u128, Arc<RgbaImage>)>(12);
+        let taken = Arc::new(Mutex::new(taken));
+        let writers = (0..3).map(|_| {
+            let (taken, folder) = (taken.clone(), folder.to_owned());
+            thread::spawn(move || {
+                loop {
+                    let next = taken.lock().unwrap().recv();
+                    let Ok((at, picture)) = next else { return };
+                    let file = folder.join(format!("{at:07}.png"));
+                    let (width, height) = picture.dimensions();
+                    save_buffer(file, &picture, width, height, ExtendedColorType::Rgba8).unwrap();
+                }
+            })
+        });
+        let (writers, window, start) = (writers.collect(), self.running.window, Instant::now());
+        let frames = self.cx.spawn(async move |cx| {
+            let (mut last, mut next) = (None, start);
+            loop {
+                let at = start.elapsed().as_millis();
+                let picture = window.update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.render_to_image()
+                });
+                let Ok(Ok(picture)) = picture else { return };
+                let picture = Arc::new(picture);
+                if last.as_ref() != Some(&picture) {
+                    pictures.send((at, picture.clone())).unwrap();
+                    last = Some(picture);
+                }
+                next += PAUSE;
+                // Everything else needs time, too.
+                let soon = Instant::now() + PAUSE / 3;
+                next = next.max(soon);
+                let pause = next.saturating_duration_since(Instant::now());
+                cx.background_executor().timer(pause).await;
+            }
+        });
+        Recording {
+            folder: folder.to_owned(),
+            start,
+            marks: RefCell::default(),
+            frames,
+            writers,
+        }
     }
 
     /// For people who want to see what a test sees.
