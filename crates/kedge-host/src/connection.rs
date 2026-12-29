@@ -44,6 +44,7 @@ use kedge_link::{
         StartSignIn, StopHost, TrustFolder, UseModel,
     },
     files::STYLE,
+    frugal::Frugal,
     pipe::{self, LONGEST_REQUEST, Lines, Moment, Stream, Traffic},
     remote::key::DeviceId,
     versions::{self, ChangeVersion, DecideChange, UpdateKedge, WindowWorks},
@@ -218,18 +219,20 @@ impl Who {
     }
 }
 
+pub type WebSocket = WebSocketStream<Frugal<TcpStream>>;
+
 pub enum Source {
     Pipe(Lines<ReadHalf<Stream>>),
     /// Also when something has arrived. With another device, the connection can end without a word.
     Network(Lines<ReadHalf<Stream>>, Moment),
-    Web(SplitStream<WebSocketStream<TcpStream>>),
+    Web(SplitStream<WebSocket>),
 }
 
 pub enum Target {
     /// Also when something has moved.
     Pipe(BufWriter<WriteHalf<Stream>>, Traffic),
     Network(BufWriter<WriteHalf<Stream>>, Traffic),
-    Web(SplitSink<WebSocketStream<TcpStream>, Message>),
+    Web(SplitSink<WebSocket, Message>),
 }
 
 pub fn over_pipe(stream: Stream) -> (Source, Target) {
@@ -263,7 +266,7 @@ fn split(stream: Stream, longest: usize) -> Parts {
     (Lines::new(read, longest), traffic, write)
 }
 
-pub fn over_websocket(stream: WebSocketStream<TcpStream>) -> (Source, Target) {
+pub fn over_websocket(stream: WebSocket) -> (Source, Target) {
     let (write, read) = stream.split();
     (Source::Web(read), Target::Web(write))
 }
