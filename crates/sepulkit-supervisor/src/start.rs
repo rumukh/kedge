@@ -8,10 +8,10 @@ use std::{
 };
 
 use sepulkit_link::{
-    client::{HostProgram, IN_USE, start_host},
+    client::{HostProgram, IN_USE, start_host, wake_host},
     place::Place,
 };
-use tokio::process::Child;
+use tokio::{process::Child, runtime::Builder};
 
 use crate::{
     state::{self, Version},
@@ -64,6 +64,14 @@ pub fn host_program(place: &Place, own: &Path) -> HostProgram {
     }
     let (place, own) = (place.clone(), own.to_owned());
     HostProgram::Supervisor(Arc::new(move |failures| supervisor(&place, &own, failures)))
+}
+
+/// Makes sure that everything works in the background, like every client that finds no host. Returns
+/// when the host is there, or with what's wrong. `own` is the folder of this program. Blocks.
+pub fn in_background(place: &Place, own: &Path) -> Result<(), String> {
+    let runtime = Builder::new_current_thread().enable_all().build();
+    let runtime = runtime.map_err(|error| error.to_string())?;
+    runtime.block_on(wake_host(place, &host_program(place, own)))
 }
 
 /// Where a program can always be found, for whoever remembers that for longer: the launcher in

@@ -80,7 +80,9 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
         link_into_path(&place);
     }
     #[cfg(windows)]
-    if let Err(error) = sepulkit_supervisor::platform::set_listed_version(&place.folder, &number) {
+    if let Err(error) =
+        sepulkit_supervisor::platform::registry::set_listed_version(&place.folder, &number)
+    {
         crate::screen::note(&format!(
             "! The list of apps in the settings of Windows still has the last version: {error}."
         ));

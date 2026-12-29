@@ -1,12 +1,13 @@
 //! Images: those of a conversation on their way here, and those of the user on their way there.
 
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use sepulkit_core::blob::BlobId;
-use sepulkit_desktop::{key::SessionKey, store};
+use sepulkit_desktop::{key::SessionKey, link::Link, store};
 use sepulkit_editor::{Draft, Image, Part, Prompt};
 use sepulkit_transcript::{
     gallery::{self, Source},
+    parts::Picture as Drawn,
     pixels::DAMAGED,
 };
 
@@ -18,6 +19,12 @@ use crate::{
 
 /// After so many new ones, it's time to look whether they need too much space.
 const OFTEN: usize = 20;
+
+/// Where an image is.
+enum Origin {
+    Talk(Source, Link),
+    Extension(Arc<Drawn>),
+}
 
 /// What Kotlin says about a picture that the user adds.
 pub(super) struct Added {
@@ -31,10 +38,18 @@ pub(super) struct Added {
 impl Core {
     /// Kotlin is about to show this image, with so many pixels at most on its longer side.
     pub(super) fn load_image(&mut self, session: &SessionKey, name: String, most: Option<u32>) {
-        let source = self.talk(session).and_then(|talk| talk.image(&name));
-        let source = source.cloned();
-        let link = self.host(&session.host).map(|host| host.link.clone());
-        let (Some(source), Some(link)) = (source, link) else {
+        let source = match self.picture(session, &name) {
+            Some(picture) => Some(Origin::Extension(picture)),
+            None => {
+                let talk = self.talk(session);
+                let source = talk.and_then(|talk| talk.image(&name).cloned());
+                let link = self.host(&session.host).map(|host| host.link.clone());
+                source
+                    .zip(link)
+                    .map(|(source, link)| Origin::Talk(source, link))
+            }
+        };
+        let Some(source) = source else {
             let problem = "It isn't there any more.".to_owned();
             return self.tell(Show::Image {
                 image: name,
@@ -50,7 +65,10 @@ impl Core {
         let chat = session.chat();
         let folder = self.start.pictures.clone();
         let file = folder.join(pictures::file_name(&name, most));
-        let own = pictures::own(&source).map(str::to_owned);
+        let own = match &source {
+            Origin::Talk(source, _) => pictures::own(source).map(str::to_owned),
+            Origin::Extension(_) => None,
+        };
         let larger = pictures::names_of_larger(&name, most);
         let known: Vec<_> = own.into_iter().chain(larger).collect();
         let work = async move {
@@ -60,7 +78,7 @@ impl Core {
                 return Ok((file, false));
             }
             let content = match source {
-                Source::Far(read) => {
+                Origin::Talk(Source::Far(read), link) => {
                     let side = most.unwrap_or_default();
                     let order = gallery::Order {
                         read,
@@ -69,7 +87,8 @@ impl Core {
                     let answer = link.read_image(order, chat, most.is_some()).await;
                     gallery::content(&answer.map_err(|problem| problem.to_string())?)
                 }
-                Source::Here(data) => data.content(),
+                Origin::Talk(Source::Here(data), _) => data.content(),
+                Origin::Extension(picture) => Some(picture.content.clone()),
             };
             let content = content.ok_or(DAMAGED)?;
             let new = file.clone();

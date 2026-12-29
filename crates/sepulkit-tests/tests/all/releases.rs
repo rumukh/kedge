@@ -21,6 +21,8 @@ use sepulkit_tests::{
 };
 use serde_json::{Value, json};
 
+#[cfg(windows)]
+use crate::lists::add_launcher;
 use crate::{
     published::{LAUNCHER_NAME, PLACE, Releases, system, unpacked},
     rig::{CLI, Rig, is_complete, wait_until},
@@ -256,6 +258,12 @@ async fn sepulkit_can_be_removed_while_it_works() {
     let mut wait = rig.command_for(program::path(&bin, program::CLI));
     let mut wait = wait.args(["wait", talk.session.as_str()]).spawn().unwrap();
 
+    #[cfg(windows)]
+    {
+        add_launcher(&rig.place.folder);
+        works(&sepulkit(&rig, &["autostart", "on"]));
+    }
+
     // Without an answer, nothing happens.
     assert!(fails(&sepulkit(&rig, &["uninstall"])).contains("Nothing has changed"));
     assert!(rig.is_running());
@@ -270,6 +278,8 @@ async fn sepulkit_can_be_removed_while_it_works() {
     let left: Vec<_> = left.collect();
     let is_there = |name: &str| left.iter().any(|it| it == name);
     assert!(is_there("sessions") && is_there("device-key"));
+    #[cfg(windows)]
+    assert_eq!(rig.lists.command(), None);
     // Not even Sepulkit's own folder is empty.
     assert!(linked.link.exists());
     assert!(!is_there("logs") && !is_there("lock"), "{left:?}");
@@ -309,8 +319,16 @@ async fn a_copy_of_sepulkit_removes_everything() {
         }
     }
     let linked = Linked::new(&rig);
+    #[cfg(windows)]
+    {
+        // It's wanted, but some programs are gone, such as what Windows would start.
+        rig.lists.start(&add_launcher(&linked.link));
+        fs::remove_dir_all(rig.place.folder.join("bin")).unwrap();
+    }
     let remove = ["uninstall", "--yes", "--with-data"];
     assert!(works(&linked.run(&rig, &copy, &remove)).contains("Sepulkit is gone."));
+    #[cfg(windows)]
+    assert_eq!(rig.lists.command(), None);
     assert!(!rig.place.folder.exists());
     assert!(fs::symlink_metadata(&linked.link).is_err());
 }

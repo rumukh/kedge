@@ -24,6 +24,7 @@ use ahp_types::{
     },
     commands::ListSessionsResult,
     common::Uri,
+    errors::ahp_error_codes::SESSION_ALREADY_EXISTS,
     state::{
         ChatState, Message, PendingMessageKind, ResponsePart, SessionState, SessionSummary,
         ToolCallState, Turn, TurnState,
@@ -38,6 +39,8 @@ use sepulkit_link::{
     pipe,
     place::Place,
 };
+#[cfg(windows)]
+use sepulkit_supervisor::platform::registry::OTHER_LISTS;
 use sepulkit_supervisor::{
     platform,
     state::{State, Version},
@@ -59,6 +62,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[cfg(windows)]
+use crate::lists::{Lists, check_the_real_ones};
 use crate::programs;
 
 pub const APP: &str = env!("CARGO_BIN_EXE_sepulkit-test-desktop");
@@ -87,6 +92,9 @@ pub struct Rig {
     /// Those that clients have started.
     started: Mutex<Hosts>,
     client_logs: PathBuf,
+    /// Which programs start with Windows, and which are installed.
+    #[cfg(windows)]
+    pub lists: Lists,
     /// Goes last.
     folder: TempDir,
 }
@@ -112,6 +120,8 @@ impl Rig {
             host: Mutex::new(None),
             started: Mutex::default(),
             client_logs,
+            #[cfg(windows)]
+            lists: Lists::of_a_test(),
             folder,
         }
     }
@@ -212,6 +222,15 @@ impl Rig {
         self
     }
 
+    /// Like the computer of a user: with a supervisor, GitHub Copilot, and everything that extensions
+    /// need. Without a host yet.
+    #[allow(dead_code, reason = "only the endurance test needs it")]
+    pub fn with_everything(home: &Path) -> Self {
+        let mut rig = Self::supervised().and_extensions();
+        rig.copilot = Some(home.to_owned());
+        rig
+    }
+
     /// Writes a file into the folder of the project.
     pub fn file(&self, name: &str, text: &str) {
         fs::write(self.project().join(name), text).unwrap();
@@ -245,6 +264,8 @@ impl Rig {
             ("SEPULKIT_LOG", "debug".as_ref()),
             (CLIENT_LOGS, self.client_logs.as_os_str()),
         ];
+        #[cfg(windows)]
+        variables.push((OTHER_LISTS, self.lists.path().as_ref()));
         if !self.is_supervised {
             variables.push(("SEPULKIT_HOST", HOST.as_ref()));
         }
@@ -365,6 +386,19 @@ impl Rig {
         }
     }
 
+    /// Like the first program of the day: with a supervisor if there should be one, which then starts
+    /// the host.
+    #[allow(dead_code, reason = "only the endurance test needs it")]
+    pub fn start_with(&self, variables: &[(&str, &str)]) {
+        if !self.is_supervised {
+            return self.start_host_with(variables);
+        }
+        let mut list = self.sepulkit(&["list"]);
+        let output = list.envs(variables.iter().copied()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Starts a host that nobody looks after.
     pub fn start_host(&self) {
         self.start_host_with(&[]);
     }
@@ -401,6 +435,21 @@ impl Rig {
         let mut host = self.host();
         host.take_if(|host| host.try_wait().unwrap().is_some());
         host.is_some()
+    }
+
+    /// The number of its process.
+    pub fn host_id(&self) -> u32 {
+        if let Some(host) = &*self.host() {
+            return host.id();
+        }
+        let host = self.state().active.and_then(|host| host.process);
+        host.expect("a host").number
+    }
+
+    /// The same for its supervisor.
+    #[allow(dead_code, reason = "only the endurance test needs it")]
+    pub fn supervisor_id(&self) -> u32 {
+        self.state().process.expect("a supervisor").number
     }
 
     /// Waits until the host has ended by itself. Returns its exit code.
@@ -542,6 +591,9 @@ impl Drop for Rig {
             if let Ok(log) = fs::read_to_string(log) {
                 println!("----- the supervisor's log -----\n{log}");
             }
+        } else {
+            #[cfg(windows)]
+            check_the_real_ones(self.folder.path());
         }
     }
 }
@@ -697,7 +749,12 @@ impl Follower {
 
     pub async fn new_session(&mut self, rig: &Rig) -> Talk {
         let talk = Talk::named(&Uuid::now_v7().to_string());
-        self.create(&talk, &rig.project()).await.unwrap();
+        let created = self.create(&talk, &rig.project()).await;
+        // If the network has lost the answer, the client has asked once more.
+        let is_there = |failure: &Failure| failure.code() == Some(SESSION_ALREADY_EXISTS);
+        if !created.as_ref().is_err_and(is_there) {
+            created.unwrap();
+        }
         self.open(&talk, Some(20)).await;
         talk
     }

@@ -6,9 +6,10 @@
 
 use std::{
     future::{Future, pending, poll_fn},
-    io,
+    io, mem,
     path::Path,
     pin::{Pin, pin},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -30,6 +31,7 @@ use sepulkit_link::{
     client::{Client, Event, Failure, Options},
     devices::{DEVICES, DevicesState},
     extension::{self, Dispatched, HostState, Welcome},
+    pipe,
 };
 use sepulkit_panels::{door, reader};
 use sepulkit_transcript::document::Document;
@@ -41,7 +43,8 @@ use tokio::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
         oneshot,
     },
-    time::{sleep, sleep_until},
+    task::JoinSet,
+    time::{sleep, sleep_until, timeout},
 };
 
 use crate::{folder::Paths, memory::Notebook};
@@ -118,6 +121,7 @@ pub enum Update {
 /// The threads for all connections.
 pub struct Engine {
     runtime: Runtime,
+    connector: Connector,
 }
 
 impl Engine {
@@ -127,7 +131,11 @@ impl Engine {
             .thread_name("hosts")
             .enable_all()
             .build()?;
-        Ok(Self { runtime })
+        let connector = Connector {
+            runtime: runtime.handle().clone(),
+            work: Arc::default(),
+        };
+        Ok(Self { runtime, connector })
     }
 
     /// For other work that has to wait for something.
@@ -136,23 +144,49 @@ impl Engine {
     }
 
     pub fn connector(&self) -> Connector {
-        Connector(self.runtime.handle().clone())
+        self.connector.clone()
     }
 
     /// Ends all connections. Only waits for a moment, so that nobody talks to an app that's gone:
     /// Windows may take long to clean up after a program.
     pub fn stop(self) {
+        let mut work = mem::take(&mut *self.connector.work());
+        let end = self.runtime.spawn(async move {
+            work.shutdown().await;
+            pipe::settle().await;
+        });
+        let _ = wait_for(LONGEST_STOP, end);
         self.runtime.shutdown_timeout(LONGEST_STOP);
     }
 }
 
+/// Blocks until the work is done. Returns `None` if that takes longer than this, whatever all other
+/// threads are doing.
+pub fn wait_for<T>(longest: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let runtime = runtime::Builder::new_current_thread().enable_time().build();
+    let done = async { timeout(longest, work).await };
+    runtime.ok()?.block_on(done).ok()
+}
+
 /// Makes connections. They end with the [`Engine`]. It's cheap to clone.
 #[derive(Clone)]
-pub struct Connector(Handle);
+pub struct Connector {
+    runtime: Handle,
+    /// What the engine has to end. It can't rely on others for that: at the end of the window, GPUI
+    /// doesn't let go of whoever has a [`Link`].
+    work: Arc<Mutex<JoinSet<()>>>,
+}
 
 impl Connector {
+    fn work(&self) -> MutexGuard<'_, JoinSet<()>> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
-        self.0.spawn(work);
+        let mut all = self.work();
+        // Some have ended by themselves in the meantime.
+        while all.try_join_next().is_some() {}
+        all.spawn_on(work, &self.runtime);
     }
 
     /// Goes on trying for as long as somebody takes the updates. With a `notebook`, the app
@@ -164,8 +198,7 @@ impl Connector {
     ) -> (Link, UnboundedReceiver<Update>) {
         let (updates, received) = unbounded_channel();
         let (answered, answers) = unbounded_channel();
-        let _here = self.0.enter();
-        let (client, events) = Client::start(options);
+        let (client, events, connection) = Client::prepare(options);
         let follower = Follower {
             updates,
             root: None,
@@ -173,11 +206,11 @@ impl Connector {
             extensions: reader::Reader::default(),
             notebook,
         };
-        self.0
-            .spawn(follower.follow(client.clone(), events, answers));
+        self.spawn(connection);
+        self.spawn(follower.follow(client.clone(), events, answers));
         let link = Link(Some(There {
             client,
-            tokio: self.0.clone(),
+            tokio: self.runtime.clone(),
             answered,
         }));
         (link, received)

@@ -33,7 +33,11 @@ const LONGEST_START: Duration = Duration::from_secs(60);
 
 pub async fn run(change: Option<ServiceChange>, json: bool) -> Result<()> {
     if !cfg!(target_os = "linux") {
-        return Err("This is only for Linux. Here, the host starts when you use Sepulkit.".into());
+        return Err(match cfg!(windows) {
+            true => "This is only for Linux. Here, `sepulkit autostart on` does it.",
+            false => "This is only for Linux. Here, the host starts when you use Sepulkit.",
+        }
+        .into());
     }
     match change {
         None => status(json).await,

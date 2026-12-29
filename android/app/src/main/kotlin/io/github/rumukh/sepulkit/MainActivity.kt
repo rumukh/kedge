@@ -64,6 +64,11 @@ class MainActivity : ComponentActivity() {
         return super.dispatchTouchEvent(event)
     }
 
+    override fun onStop() {
+        super.onStop()
+        lock.leave()
+    }
+
     override fun onUserInteraction() {
         super.onUserInteraction()
         val now = SystemClock.uptimeMillis()

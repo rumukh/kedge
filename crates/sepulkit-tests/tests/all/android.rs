@@ -21,6 +21,7 @@ use serde_json::json;
 
 use crate::{
     pair::{self, Line, Weather},
+    phone::server_with_kit,
     rig::{Follower, Rig, Talk, hide_window},
 };
 
@@ -472,6 +473,66 @@ async fn somebody_goes_out_and_comes_back() {
         let is_over = |node: &Node| !node.text.contains(" isn't there");
         nodes.iter().all(is_over).then_some(())
     });
+}
+
+/// An extension has a panel, and somebody uses it with their fingers.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn somebody_uses_a_panel() {
+    let (_server, line, there, _) = server_with_kit().await;
+    let phone = Phone::with_new_app();
+    phone.pair(&there, &line, "Not at all").await;
+    phone.tap("Make a kit");
+    phone.find("It's live.");
+    phone.tap("Kit");
+    phone.find("Last: nothing.");
+    phone.tap("Tap");
+    phone.find("Last: a tap.");
+    phone.tap("Clear");
+    phone.find("The extension kit asks");
+    phone.tap("Yes, do it");
+    phone.find("Last: nothing at all.");
+    phone.tap("Size: small");
+    phone.tap("large");
+    phone.find("Size: large");
+
+    phone.tap("Name");
+    phone.write("ADA");
+    phone.find("ada");
+    phone.tap("Note");
+    phone.write("milk");
+    phone.shell(["input", "keyevent", "KEYCODE_ENTER"]);
+    phone.find("Last: milk.");
+    phone.shell(["input", "keyevent", "KEYCODE_BACK"]);
+
+    // The cell in the middle of the lower row.
+    let (x, y) = phone.find("Field").middle;
+    let (x, y) = (x.to_string(), (y + 40).to_string());
+    phone.shell(["input", "tap", &x, &y]);
+    phone.find("Last: a tap on 1/1.");
+    phone.shell(["input", "swipe", &x, &y, &x, &y, "1000"]);
+    phone.find("Last: 1/1 was held.");
+    phone.tap("Show the keyboard");
+    phone.write("7");
+    phone.find("Last: 7 at 1/1.");
+    phone.shell(["input", "keyevent", "KEYCODE_BACK"]);
+
+    // From the hundredth on, its rows only come when somebody gets there.
+    let number = phone.until("the next rows", |nodes| {
+        let numbers = nodes
+            .iter()
+            .filter_map(|node| node.text.strip_prefix("Item "));
+        let number = numbers.filter_map(|it| it.parse::<u32>().ok()).max();
+        let number = number.filter(|number| *number > 120);
+        if number.is_none() {
+            phone.shell(["input", "swipe", "500", "1600", "500", "300", "80"]);
+        }
+        number.map(|number| number - 2)
+    });
+    phone.tap(&format!("Item {number}"));
+    phone.tap("Back");
+    phone.tap("Kit");
+    phone.find(&format!("Last: item {number}."));
 }
 
 /// The phone is in a pocket, and an agent needs somebody. Nothing that usually happens to a phone

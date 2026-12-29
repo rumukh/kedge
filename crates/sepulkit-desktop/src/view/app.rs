@@ -36,7 +36,7 @@ use crate::{
     devices,
     host::{Host, News},
     key::HostId,
-    link::{Engine, Link},
+    link::{Engine, Link, wait_for},
     settings::Settings,
     single::{self, Shown},
     store::{self, Loaded, Store},
@@ -106,7 +106,7 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         })
     };
     let engine = Engine::start()?;
-    let mut starts = Starts::new(engine.handle(), &place.pipe);
+    let starts = Starts::new(engine.handle(), &place.pipe);
     if !is_later {
         starts.listen();
     }
@@ -131,6 +131,7 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         .with_quit_mode(QuitMode::LastWindowClosed);
     system::mark_start("GPUI's platform");
     let (writer, at_the_end) = (store.clone(), store.clone());
+    let (door, lock) = (starts.clone(), changer.as_ref().map(|it| it.lock.clone()));
     let failed = Rc::new(RefCell::new(None));
     let problem = failed.clone();
     let here = changer.as_ref().map(|changer| Here {
@@ -159,6 +160,14 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         if let Some(here) = here {
             cx.set_global(here);
         }
+        let closing = starts.clone();
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() {
+                tracing::info!("the window is closed");
+                closing.shown().has_gone();
+            }
+        })
+        .detach();
         let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), link)));
         hosts.update(cx, |hosts, cx| {
             hosts.follow(HostId::here(), updates, cx);
@@ -178,12 +187,18 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
             cx.set_app_identity(APP_ID, "Sepulkit");
         }
         let then = async move |window: Result<Running, String>, cx: &mut AsyncApp| {
+            // Before it waits for anything, because the user can close the window at any moment.
+            if let Ok(running) = &window
+                && !is_later
+            {
+                hear_of_other_starts(running, starts.shown(), is_test, cx);
+            }
             if let (Some(changer), Ok(running)) = (&changer, &window) {
                 say_what_starts_it(changer, running, cx).await;
             }
             let ready = match (window, &changer, last) {
                 (Ok(running), Some(changer), Some(last)) => {
-                    let taken = changer.take_over(&last, &running, &mut starts, cx).await;
+                    let taken = changer.take_over(&last, &running, &starts, cx).await;
                     taken.map(|()| running)
                 }
                 (window, ..) => window,
@@ -200,7 +215,9 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
                 let show = |_, window: &mut Window, cx: &mut App| super::come_to_front(window, cx);
                 let _ = running.window.update(cx, show);
             }
-            hear_of_other_starts(&running, starts.shown(), is_test, cx);
+            if is_later {
+                hear_of_other_starts(&running, starts.shown(), is_test, cx);
+            }
             then(running.clone(), cx);
             let own = changer.as_ref().map(|it| it.versioned.own.name.clone());
             let works = {
@@ -217,25 +234,31 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         };
         open(hosts, loaded, !is_later, then, cx);
     });
-    if let Some(problem) = problem.take() {
-        return Err(io::Error::other(problem));
-    }
-    finish(&writer);
+    // The next app doesn't wait until this process is gone, because that can take Windows long. So
+    // before it gets the folder, nobody comes to this one any more, and nothing writes in there. Some
+    // of GPUI's threads still work.
+    let _ = wait_for(LONGEST_END, door.stop());
+    let is_saved = finish(&writer);
+    writer.hold(true);
     engine.stop();
-    Ok(())
+    if let Some(lock) = lock.filter(|_| is_saved)
+        && let Err(error) = lock.let_go()
+    {
+        tracing::warn!("can't let go of the app's folder: {error}");
+    }
+    problem
+        .take()
+        .map_or(Ok(()), |it| Err(io::Error::other(it)))
 }
 
-/// The window is gone, and everything is given to the store. Now it goes to the disk.
-fn finish(store: &Store) {
-    let written = store.written();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build();
-    let Ok(runtime) = runtime else { return };
-    let end = runtime.block_on(async { tokio::time::timeout(LONGEST_END, written).await });
-    if end.is_err() {
+/// The window is gone, and everything is given to the store. Now it goes to the disk. Returns
+/// whether that has worked.
+fn finish(store: &Store) -> bool {
+    let is_saved = matches!(wait_for(LONGEST_END, store.written()), Some(Ok(())));
+    if !is_saved {
         tracing::error!("not everything could be saved at the end");
     }
+    is_saved
 }
 
 /// For whoever pins the window to the taskbar.
@@ -257,7 +280,7 @@ async fn say_what_starts_it(changer: &Changer, running: &Running, cx: &mut Async
 fn hear_of_other_starts(running: &Running, shown: &Shown, is_test: bool, cx: &AsyncApp) {
     let window = running.window;
     let (starts, mut started_again) = unbounded_channel::<single::Again>();
-    let _ = shown.set(starts);
+    shown.has_come(starts);
     cx.spawn(async move |cx| {
         while let Some(again) = started_again.recv().await {
             let show = |_, window: &mut Window, cx: &mut App| {

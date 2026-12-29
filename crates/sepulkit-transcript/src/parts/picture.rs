@@ -16,6 +16,7 @@ use crate::pixels;
 const LARGEST: f32 = 2_000.0;
 
 /// Some screens have two pixels where others have one.
+#[cfg(feature = "view")]
 const DENSITY: f32 = 2.0;
 
 pub struct Picture {
@@ -24,6 +25,9 @@ pub struct Picture {
     pub height: f32,
     #[cfg(feature = "view")]
     pub image: Arc<RenderImage>,
+    /// The file that it was made from, for whoever draws it in another way.
+    #[cfg(feature = "files")]
+    pub content: Vec<u8>,
     /// How many bytes its pixels need.
     memory: usize,
     /// What it was made from.
@@ -78,34 +82,53 @@ impl Pictures {
 }
 
 impl Picture {
+    /// What tells it apart from others.
+    pub fn source(&self) -> u64 {
+        self.source
+    }
+
     fn new(data: &str, width: Option<f64>, source: u64) -> Result<Self, &'static str> {
         let content = BASE64_STANDARD
             .decode(data.trim())
             .map_err(|_| "This picture is damaged.")?;
+        #[cfg_attr(not(feature = "view"), expect(unused_mut))]
         let mut decoded = pixels::decode(&content)?;
 
         let real = (decoded.width() as f32, decoded.height() as f32);
         let wanted = width.map_or(real.0, |width| width as f32);
         let factor = (wanted.clamp(1.0, LARGEST) / real.0).min(LARGEST / real.1);
         let (width, height) = ((real.0 * factor).max(1.0), (real.1 * factor).max(1.0));
-        // The graphics card shouldn't get more than anybody can see.
-        let dense = (width * DENSITY, height * DENSITY);
-        if dense.0 < real.0 {
-            decoded = pixels::shrink(decoded, dense.0.ceil() as u32, dense.1.ceil() as u32);
+        #[cfg(feature = "view")]
+        {
+            // The graphics card shouldn't get more than anybody can see.
+            let dense = (width * DENSITY, height * DENSITY);
+            if dense.0 < real.0 {
+                decoded = pixels::shrink(decoded, dense.0.ceil() as u32, dense.1.ceil() as u32);
+            }
+            let pixels = decoded.into_rgba8();
+            Ok(Self {
+                width,
+                height,
+                memory: pixels.len(),
+                image: pixels::for_screen(pixels),
+                #[cfg(feature = "files")]
+                content,
+                source,
+            })
         }
-        let pixels = decoded.into_rgba8();
+        #[cfg(not(feature = "view"))]
         Ok(Self {
             width,
             height,
-            memory: pixels.len(),
-            #[cfg(feature = "view")]
-            image: pixels::for_screen(pixels),
+            memory: content.len(),
+            #[cfg(feature = "files")]
+            content,
             source,
         })
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "view"))]
 mod tests {
     use image::ImageFormat;
 

@@ -42,15 +42,20 @@ fun phone(shows: List<Show> = emptyList(), orders: MutableList<Order> = mutableL
         orders += order
         if (order is Order.LoadImage) {
             val rows = shows.filterIsInstance<Show.Rows>().flatMap { it.changes }.flatMap { it.rows }
-            val image = rows.flatMap { it.content.images() }.first { it.id == order.image }
-            val (width, height) = image.size ?: listOf(900, 1_600)
+            val image = rows.flatMap { it.content.images() }.find { it.id == order.image }
+            val usual = if (order.image.startsWith("part-")) listOf(900, 300) else listOf(900, 1_600)
+            val (width, height) = image?.size ?: usual
             val picture =
-                if (image.isMissing) Loaded.Failed("Sepulkit didn't find this image.")
+                if (image?.isMissing == true) Loaded.Failed("Sepulkit didn't find this image.")
                 else Loaded.There(drawing(order.image, width, height))
             phone.take(Show.Image(order.image, order.most, picture))
         }
     }
-    phone = Phone(send, Pictures(send, Dispatchers.Unconfined))
+    phone = Phone({
+        send(it)
+        // Somebody has opened a panel.
+        if (it is Order.OpenPanel) shows.filterIsInstance<Show.Panel>().forEach(phone::take)
+    }, Pictures(send, Dispatchers.Unconfined))
     phone.take(Show.Hosts(listOf(server, laptop)))
     phone.take(Show.List(Sessions(sessions(), more = 34)))
     shows.forEach(phone::take)

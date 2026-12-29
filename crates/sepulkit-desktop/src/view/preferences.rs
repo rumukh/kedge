@@ -17,6 +17,7 @@ use sepulkit_supervisor::by_hand::{self, Listed};
 use sepulkit_transcript::safe;
 
 use super::{
+    autostart::StartWithWindows,
     change_settings,
     commands::ShowDevices,
     frame::offered,
@@ -40,6 +41,7 @@ pub struct Preferences {
     extensions: Vec<(HostId, Entity<Extensions>)>,
     /// The versions on this computer: the one that counts, and the ones before it.
     versions: Vec<Listed>,
+    autostart: Entity<StartWithWindows>,
     /// Something that the user wanted here didn't work.
     problem: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
@@ -53,9 +55,11 @@ impl Preferences {
         cx: &mut App,
     ) {
         hosts.update(cx, |hosts, _| hosts.forget_latest());
+        let autostart = StartWithWindows::new(window, cx);
         let page = cx.new(|cx| {
             Self::list_versions(cx);
             let mut subscriptions = vec![
+                cx.observe(&autostart, |_, _, cx| cx.notify()),
                 cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
                     if matches!(changed.news, News::About | News::Connection) {
                         Self::list_versions(cx);
@@ -70,6 +74,7 @@ impl Preferences {
                 hosts: hosts.clone(),
                 extensions: extensions.to_vec(),
                 versions: Vec::new(),
+                autostart,
                 problem: None,
                 _subscriptions: subscriptions,
             }
@@ -493,6 +498,11 @@ impl Preferences {
         row("Other devices", Some(text.into()), open, cx)
     }
 
+    fn autostart(&self, cx: &App) -> Option<Div> {
+        let (name, about, switch) = StartWithWindows::setting(&self.autostart, cx)?;
+        Some(row(name, Some(about), switch, cx))
+    }
+
     fn host(&self, cx: &mut Context<Self>) -> Div {
         let link = self.hosts.read(cx).here().link.clone();
         let text = "Agents work in a program of its own, so they go on without this window. If \
@@ -573,6 +583,7 @@ impl Render for Preferences {
             .child(self.devices(cx))
             .child(line())
             .child(self.version(cx))
+            .children(self.autostart(cx))
             .child(self.host(cx))
             .children(problem)
     }

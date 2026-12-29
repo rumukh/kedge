@@ -63,6 +63,10 @@ Name: "{autoprograms}\Sepulkit"; Filename: "{code:SepulkitFolder}\bin\sepulkit-d
 ; Sepulkit and Windows make these when there's something to notify the user of.
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#AppUserModel}"; Flags: dontcreatekey uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{#AppUserModel}"; Flags: dontcreatekey uninsdeletekey
+; The user can let Sepulkit start with Windows. `sepulkit uninstall` ends that, but maybe nothing of it
+; works any more.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Sepulkit"; Flags: dontcreatekey uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "Sepulkit"; Flags: dontcreatekey uninsdeletevalue
 
 [Run]
 Filename: "{code:SepulkitFolder}\bin\sepulkit-desktop.exe"; WorkingDir: "{%USERPROFILE}"; Description: "Open Sepulkit"; Flags: nowait postinstall skipifsilent

@@ -13,11 +13,16 @@ use sepulkit_mobile::{
     message::{Change, Show, Talk},
     rows,
 };
-use sepulkit_transcript::document::{Content, Document, Key};
-use serde_json::json;
+use sepulkit_transcript::{
+    document::{Content, Document, Key},
+    drawings::{self, Painter, Painters, Subject},
+};
+use serde_json::{Value, json};
 
 use crate::sample::Chat;
 
+#[path = "scenes/panels.rs"]
+mod panels;
 #[path = "../../sepulkit-transcript/examples/sample/mod.rs"]
 mod sample;
 
@@ -29,7 +34,7 @@ struct Scene {
     open: &'static [&'static str],
 }
 
-const SCENES: [Scene; 6] = [
+const SCENES: [Scene; 7] = [
     Scene {
         name: "reply",
         title: "Why the cache is slow",
@@ -66,6 +71,12 @@ const SCENES: [Scene; 6] = [
         fill: images,
         open: &[],
     },
+    Scene {
+        name: "drawn",
+        title: "What this has cost",
+        fill: drawn,
+        open: &[],
+    },
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -76,6 +87,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let file = Path::new(&folder).join(format!("{}.json", scene.name));
         fs::write(file, text + "\n")?;
     }
+    for (name, show) in panels::all() {
+        let file = Path::new(&folder).join(format!("{name}.json"));
+        fs::write(file, serde_json::to_string(&[show])? + "\n")?;
+    }
     Ok(())
 }
 
@@ -85,7 +100,19 @@ fn draw(scene: &Scene) -> [Show; 2] {
     let mut document = Document::new(&chat.state);
     document.set_device(Some("server"));
     document.set_shows_stop(false);
-    document.set_painters(None);
+    let painter = Painter {
+        extension: "costs".into(),
+        version: 1,
+    };
+    document.set_painters(Some(Painters::from([("chart".into(), painter)])));
+    for order in document.see(0..document.rows().len()) {
+        let json = match (order.code(), &*order.subject) {
+            (Some((_, code)), _) => chart(code).to_string(),
+            (_, Subject::Details(json)) => json.clone(),
+            _ => continue,
+        };
+        document.drawn(&order, drawings::make(&order.subject, &json));
+    }
     for title in scene.open {
         for key in with_title(&document, title) {
             document.toggle(key);
@@ -265,6 +292,42 @@ fn images(chat: &mut Chat) {
     chat.find_image("shots/phone.png", "example:/phone", Some((900, 1_200)));
     chat.find_image("old.png", NOT_FOUND, None);
     chat.end(34_000);
+}
+
+/// The result of a tool, and a block of code.
+fn drawn(chat: &mut Chat) {
+    chat.prompt("What has my week cost?");
+    let week = "day,credits\nMon,12\nTue,30\nWed,21\nThu,44\nFri,17";
+    chat.show("costs.week", chart(week));
+    chat.say(
+        "Most of it was on Thursday. The weekend looks different:\n\n```chart\nday,credits\nSat,4\n\
+         Sun,9\n```\n\nShall I look for the reason?",
+    );
+    chat.usage(80_000_000);
+    chat.end(4_000);
+}
+
+/// A bar for each line of a table.
+fn chart(code: &str) -> Value {
+    let lines = code.lines().skip(1).filter_map(|line| line.split_once(','));
+    let mut shapes = Vec::new();
+    for (index, (day, credits)) in lines.enumerate() {
+        let (x, height) = (8 + index * 64, 1.6 * credits.parse::<f64>().unwrap_or(0.0));
+        shapes.push(json!({
+            "kind": "rectangle", "x": x, "y": 90.0 - height, "width": 48, "height": height,
+            "radius": 3, "fill": "accent",
+        }));
+        for (y, text, tone) in [(84.0 - height, credits, "normal"), (108.0, day, "muted")] {
+            shapes.push(json!({
+                "kind": "text", "x": x + 24, "y": y, "text": text, "align": "center", "fill": tone,
+            }));
+        }
+    }
+    let title = json!({ "kind": "text", "value": "Credits", "style": "heading" });
+    let bars = json!({
+        "kind": "drawing", "width": 336, "height": 116, "label": "A chart", "shapes": shapes,
+    });
+    json!({ "kind": "column", "children": [title, bars] })
 }
 
 fn failure(chat: &mut Chat) {

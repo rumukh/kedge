@@ -27,6 +27,7 @@ use sepulkit_link::{
 use sepulkit_transcript::safe;
 
 use super::{
+    autostart::StartWithWindows,
     commands,
     files::open_address,
     hosts::{Changed, Hosts, Show},
@@ -76,6 +77,7 @@ pub struct DevicesPage {
     /// Who this computer is for the others.
     me: Option<DeviceId>,
     asking: Option<Task<()>>,
+    autostart: Entity<StartWithWindows>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -158,7 +160,9 @@ impl DevicesPage {
         };
         let address = field("Address, such as 192.168.1.20", cx);
         let code = field("Code, such as K7QF-3M9T-XW2B-8HNC", cx);
+        let autostart = StartWithWindows::new(window, cx);
         let subscriptions = vec![
+            cx.observe(&autostart, |_, _, cx| cx.notify()),
             cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
                 match changed.news {
                     News::Guests => this.look_at_code(cx),
@@ -195,6 +199,7 @@ impl DevicesPage {
             followed: HashMap::new(),
             me: None,
             asking: None,
+            autostart,
             _subscriptions: subscriptions,
         };
         page.follow(cx);
@@ -887,6 +892,14 @@ impl DevicesPage {
             (true, false) => "So far, only you can work here.",
             (false, _) => "These devices get in:",
         };
+        let restart = (!guests.is_empty()).then(|| {
+            StartWithWindows::line(
+                &self.autostart,
+                "After a restart of this computer, they only reach it once Sepulkit is open.",
+                "After a restart of this computer, they reach it as soon as you've signed in.",
+                cx,
+            )
+        });
         // The user should know why.
         let warning = ASKS.filter(|_| is_closed && !matches!(self.shown, Some(Shown::Code { .. })));
         let warning = warning.map(|system| {
@@ -902,6 +915,7 @@ impl DevicesPage {
             ))
             .child(Self::about(about, cx))
             .children(guests)
+            .children(restart.flatten())
             .children(warning)
             .children(code)
             .children(problem.map(|problem| {

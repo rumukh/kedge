@@ -62,6 +62,10 @@ enum class Icon(private val lines: String, private val isFilled: Boolean = false
     Delete("M3 4.5h10M6.2 4.5V3h3.6v1.5M4.4 4.5l.6 8.5h6l.6-8.5M6.9 7l.1 3.6M9.1 7L9 10.6"),
     New("M5 8a3 3 0 1 0 6 0a3 3 0 1 0-6 0", isFilled = true),
     Person("M5.4 5.6a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0-5.2 0M3 13.4c.4-2.4 2.3-3.7 5-3.7s4.6 1.3 5 3.7"),
+    Keys(
+        "M2.5 4.5h11v7h-11zM5 7v.1M7 7v.1M9 7v.1M11 7v.1M5.6 9.4h4.8"
+    ),
+    Refresh("M12.8 6.6A5.2 5.2 0 1 0 13.2 9M13.2 3.4v3.4H9.8"),
     Settings(
         "M2.5 5h5.4M11.1 5h2.4M2.5 11h2.4M8.1 11h5.4" +
             "M7.9 5a1.6 1.6 0 1 0 3.2 0a1.6 1.6 0 1 0-3.2 0M4.9 11a1.6 1.6 0 1 0 3.2 0a1.6 1.6 0 1 0-3.2 0"

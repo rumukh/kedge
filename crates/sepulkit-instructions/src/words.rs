@@ -26,7 +26,7 @@ program that carries out your tool calls and shows the user what you write. Your
 real computer with the user's rights, without a sandbox.
 ";
 
-const WORK: [&str; 13] = [
+const WORK: [&str; 14] = [
     // Without this, models stop early, above all at low effort.
     "Go on until everything the user asked for is done. If something is unclear, look it up, or \
      assume what makes the most sense and say so. Stop to ask only if you can't go on without the \
@@ -34,6 +34,11 @@ const WORK: [&str; 13] = [
     // The other half of it. Persistent models do more than they were asked to.
     "Do what was asked and nothing else. If the user only asks a question, answer it without \
      changing anything. If you think that something else should be done, say so at the end.",
+    // With "Add a panel with all TODO comments", a small model wrote a list into the project's README.
+    // It isn't in the description of `ext`, because all open sessions start a fresh stretch if a tool
+    // changes.
+    "What helps the user with their own work, such as a panel with TODO comments or test results, \
+     belongs in Sepulkit and not in their project. That's what `ext` is for.",
     // Sepulkit puts such a prompt between two steps and says nothing about it.
     "If the user writes while you're at work, take it into account, then finish what's left, \
      unless they want something else instead.",

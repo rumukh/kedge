@@ -1,7 +1,7 @@
 //! Hands and eyes for the desktop app.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     env,
     ffi::OsStr,
     panic,
@@ -9,6 +9,12 @@ use std::{
     process::{Child, Command},
     rc::Rc,
     time::{Duration, Instant},
+};
+#[cfg(windows)]
+use std::{
+    fmt::Write as _,
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
 };
 
 use ahp_types::state::{ChatState, ToolCallState, TurnState};
@@ -138,13 +144,12 @@ impl Part {
         assert!(end.success(), "a part of the test has failed: {end}");
     }
 
-    #[cfg(not(target_os = "macos"))]
+    /// The number of its process.
     pub fn id(&self) -> u32 {
         self.0.id()
     }
 
     /// Whether it has gone well, once it has come to its end.
-    #[cfg(not(target_os = "macos"))]
     pub fn end(&mut self) -> Option<bool> {
         let end = self.0.try_wait().unwrap();
         end.map(|end| end.success())
@@ -178,27 +183,35 @@ pub fn play_on_screen(part: impl AsyncFnOnce(&mut Driver) + 'static) {
     play_with(|window, _| window.activate_window(), part);
 }
 
+/// What the app has written into its log.
+pub fn log() -> String {
+    let log = Place::from_env().unwrap().logs().join("desktop.log");
+    std::fs::read_to_string(log).unwrap_or_default()
+}
+
+/// Says why a part of a test has failed, with the end of the app's log.
+pub fn show_failure(problem: &panic::PanicHookInfo) {
+    eprintln!("{problem}\n----- the end of the app's log -----");
+    let log = log();
+    // Next to the pictures, there's all of it.
+    if let Some(folder) = pictures() {
+        let part = env::var(PART).unwrap_or_default().replace('/', "-");
+        let _ = std::fs::write(folder.join(format!("{part}.log")), &log);
+    }
+    let lines: Vec<&str> = log.lines().collect();
+    for line in &lines[lines.len().saturating_sub(30)..] {
+        eprintln!("{line}");
+    }
+}
+
 fn play_with(
     activate: impl FnOnce(&mut Window, &mut App) + 'static,
     part: impl AsyncFnOnce(&mut Driver) + 'static,
 ) {
     let place = Place::from_env().unwrap();
     program::start_log(&place.logs());
-    let log = place.logs().join("desktop.log");
-    let log = move || std::fs::read_to_string(&log).unwrap_or_default();
-    let all_of_it = log.clone();
-    panic::set_hook(Box::new(move |problem| {
-        eprintln!("{problem}\n----- the end of the app's log -----");
-        let log = log();
-        // Next to the pictures, there's all of it.
-        if let Some(folder) = pictures() {
-            let part = env::var(PART).unwrap_or_default().replace('/', "-");
-            let _ = std::fs::write(folder.join(format!("{part}.log")), &log);
-        }
-        let lines: Vec<&str> = log.lines().collect();
-        for line in &lines[lines.len().saturating_sub(30)..] {
-            eprintln!("{line}");
-        }
+    panic::set_hook(Box::new(|problem| {
+        show_failure(problem);
         std::process::exit(101);
     }));
     let host = HostProgram::Host(env::var_os("SEPULKIT_HOST").unwrap().into());
@@ -224,7 +237,7 @@ fn play_with(
             driver.find_screen().await;
             part(&mut driver).await;
             // There's nothing where an icon should be, and nobody else would notice.
-            let log = all_of_it();
+            let log = log();
             let blank = log.lines().find(|line| line.contains("renders blank"));
             assert_eq!(blank, None);
             driver.may_end.set(true);
@@ -236,12 +249,20 @@ fn play_with(
     assert!(may_end.get(), "the app has ended before its part was over");
 }
 
+/// A number from the environment.
+pub fn number(name: &str) -> Option<u64> {
+    env::var(name).ok()?.parse().ok()
+}
+
 /// With `SEPULKIT_TEST_TRACE`, a test says what it's doing.
 pub fn trace(what: &str) {
     if env::var_os("SEPULKIT_TEST_TRACE").is_some() {
         eprintln!("- {what}");
     }
 }
+
+/// How long it took from a key until the window had painted.
+pub type Times = Rc<RefCell<Vec<Duration>>>;
 
 /// The first call for which the agent waits.
 fn question(pane: &Pane, cx: &App) -> Option<String> {
@@ -286,6 +307,40 @@ fn scroll_to(id: &ElementId, window: &mut Window, cx: &mut App) {
             return;
         }
         has_gone_up = !is_below;
+    }
+}
+
+/// Pictures of the window, one for each change that somebody could see. Their names are the
+/// milliseconds since the first one.
+#[cfg(windows)]
+pub struct Recording {
+    folder: PathBuf,
+    start: Instant,
+    /// What has happened when, one in each line.
+    marks: RefCell<String>,
+    frames: gpui_kit::Task<()>,
+    writers: Vec<JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Recording {
+    pub fn mark(&self, what: &str) {
+        let at = self.start.elapsed().as_millis();
+        println!("{:7.1} s  {what}", at as f64 / 1000.0);
+        writeln!(self.marks.borrow_mut(), "{at}\t{what}").unwrap();
+        std::fs::write(self.folder.join("marks.txt"), &*self.marks.borrow()).unwrap();
+    }
+
+    /// Returns when all pictures are there.
+    pub async fn finish(self, app: &Driver) {
+        drop(self.frames);
+        // It only ends once this thread has time for it.
+        while !self.writers.iter().all(JoinHandle::is_finished) {
+            app.wait(Duration::from_millis(10)).await;
+        }
+        for writer in self.writers {
+            writer.join().unwrap();
+        }
     }
 }
 
@@ -516,6 +571,20 @@ impl Driver {
         })
     }
 
+    /// Waits until this one of several buttons is the chosen one.
+    #[cfg(windows)]
+    pub async fn until_chosen(&mut self, id: impl Into<ElementId>) {
+        let (id, start) = (id.into(), Instant::now());
+        self.until_there(id.clone()).await;
+        while self.window(|window, _| window.find(id.clone()).checked()) != Some(true) {
+            assert!(start.elapsed() < self.patience, "{id} isn't chosen");
+            self.wait(Duration::from_millis(5)).await;
+            self.window(Window::render_frame);
+        }
+        // The page may still be opening.
+        self.wait(Duration::from_millis(400)).await;
+    }
+
     /// Waits until the keys go to the prompt.
     pub async fn until_editor(&mut self) {
         let start = Instant::now();
@@ -575,6 +644,17 @@ impl Driver {
                 window.key_down(keys, true, cx);
             }
             window.key_up(keys, cx);
+        });
+    }
+
+    /// Presses a key and notes when the window has painted what comes of it.
+    pub fn time(&mut self, keys: &'static str, times: &Times) {
+        let times = times.clone();
+        let keys = Keystroke::parse(keys).expect("a key");
+        self.window(|window, cx| {
+            let start = Instant::now();
+            window.dispatch_keystroke(keys, cx);
+            app::after_paint(window, move || times.borrow_mut().push(start.elapsed()));
         });
     }
 
@@ -760,6 +840,60 @@ impl Driver {
             self.press("down");
         }
         self.press("enter");
+    }
+
+    /// Takes pictures of everything that changes from now on, in a folder that it empties first.
+    #[cfg(windows)]
+    pub fn record(&mut self, folder: &Path) -> Recording {
+        use image::{ExtendedColorType, RgbaImage, save_buffer};
+        const PAUSE: Duration = Duration::from_millis(66);
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder).unwrap();
+        // If the disk doesn't keep up, the window waits. Pictures need a lot of memory.
+        let (pictures, taken) = mpsc::sync_channel::<(u128, Arc<RgbaImage>)>(12);
+        let taken = Arc::new(Mutex::new(taken));
+        let writers = (0..3).map(|_| {
+            let (taken, folder) = (taken.clone(), folder.to_owned());
+            thread::spawn(move || {
+                loop {
+                    let next = taken.lock().unwrap().recv();
+                    let Ok((at, picture)) = next else { return };
+                    let file = folder.join(format!("{at:07}.png"));
+                    let (width, height) = picture.dimensions();
+                    save_buffer(file, &picture, width, height, ExtendedColorType::Rgba8).unwrap();
+                }
+            })
+        });
+        let (writers, window, start) = (writers.collect(), self.running.window, Instant::now());
+        let frames = self.cx.spawn(async move |cx| {
+            let (mut last, mut next) = (None, start);
+            loop {
+                let at = start.elapsed().as_millis();
+                let picture = window.update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.render_to_image()
+                });
+                let Ok(Ok(picture)) = picture else { return };
+                let picture = Arc::new(picture);
+                if last.as_ref() != Some(&picture) {
+                    pictures.send((at, picture.clone())).unwrap();
+                    last = Some(picture);
+                }
+                next += PAUSE;
+                // Everything else needs time, too.
+                let soon = Instant::now() + PAUSE / 3;
+                next = next.max(soon);
+                let pause = next.saturating_duration_since(Instant::now());
+                cx.background_executor().timer(pause).await;
+            }
+        });
+        Recording {
+            folder: folder.to_owned(),
+            start,
+            marks: RefCell::default(),
+            frames,
+            writers,
+        }
     }
 
     /// For people who want to see what a test sees.

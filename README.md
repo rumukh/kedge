@@ -2,11 +2,20 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
+<!-- crates/sepulkit-tests/tests/desktop/demo.rs says how to record this again. -->
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/pictures/demo-still.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/demo-dark.webp">
+  <img src="docs/pictures/demo-light.webp" width="868" alt="An agent runs the 240 tests of a small shop, which takes minutes. Meanwhile, somebody asks for a panel with a small square for each test, and it's there without a restart. The panel's next version is all red and hangs, and a few seconds later, the one before is back by itself. The tests went on all the time, and in the end, all of them have passed.">
+</picture>
+
+<sub>The app, the agent (GPT-6 Luna) and its extension are real. The tea shop is made up, and a script does the typing. All of it took almost four minutes. Where you'd only wait, time runs faster or is cut, as the clock shows.</sub>
+
 > **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. It's new, so expect rough edges, and tell us about them in the [issues](https://github.com/rumukh/sepulkit/issues).
 
 The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stanisław Lem's *The Star Diaries*. The encyclopedia there only says *see Sepulkaria*, which says *see Sepuling*, which says *see Sepulka*. An app that builds itself seemed to belong in that circle.
 
-## What it will be
+## What it is
 
 - **Native and fast.** One Rust codebase, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui). No Electron and no browser engine.
 - **Self-extending.** The agent can add tools, panels, commands and themes to the running app. Broken extensions roll back on their own.
@@ -14,7 +23,7 @@ The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stan
 - **Remote.** The desktop app and your phone can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
 - **Small.** Four agent tools: shell, read, edit and write.
 
-The first version uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
+So far, it uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
 
 The full design is in [docs/design.md](docs/design.md).
 
@@ -36,6 +45,7 @@ tar -xzf sepulkit-linux-x86_64.tar.gz
 
 - **A later release** comes with `sepulkit update`, or with a button in the settings of the window. Your agents go on in it. Sepulkit only looks for one when you ask it to. For another device, it's `sepulkit --on NAME update`, or the button next to it under "Other devices".
 - **Back** to the last version, it's `sepulkit versions back` in any terminal, even if the window doesn't open any more.
+- **After a restart of Windows,** nothing of Sepulkit runs until you open it. With "Start with Windows" in the settings, or `sepulkit autostart on`, it works in the background once you've signed in. Then your agents go on, and your phone reaches the computer.
 - **To remove Sepulkit,** use the list of apps in the settings of Windows, or `sepulkit uninstall`. Your sessions and settings stay, unless you want them to go.
 - **To see that a file really comes from here,** run `gh attestation verify FILE --repo rumukh/sepulkit`. Each release also has the SHA-256 of all its files.
 
