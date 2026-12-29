@@ -41,12 +41,19 @@ fun LinkDialog(link: Link, close: () -> Unit) {
         }
         close()
     }
+    val title =
+        when {
+            address == null -> "A file on the computer"
+            // Here, `localhost` would be the phone.
+            link.isOnlyThere -> "This only works on the computer itself"
+            else -> "Open this link?"
+        }
     AlertDialog(
         close,
-        title = { Text(if (address == null) "A file on the computer" else "Open this link?") },
+        title = { Text(title) },
         text = { Text(address ?: link.label, style = look.mono) },
         confirmButton = {
-            if (address != null) TextButton(open) { Text("Open") }
+            if (address != null && !link.isOnlyThere) TextButton(open) { Text("Open") }
             else TextButton(close) { Text("Close") }
         },
         dismissButton = { TextButton({ copy() }) { Text("Copy") } },

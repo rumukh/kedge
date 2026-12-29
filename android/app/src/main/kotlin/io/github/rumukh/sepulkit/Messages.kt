@@ -487,7 +487,16 @@ class Rich(
 )
 
 @Serializable
-data class Link(val start: Int, val end: Int, val address: String? = null, val label: String)
+data class Link(
+    val start: Int,
+    val end: Int,
+    /** For the browser. Without it, it leads to a file on the computer. */
+    val address: String? = null,
+    /** Where it leads, for the user. */
+    val label: String,
+    /** The address only works on the computer itself. */
+    val isOnlyThere: Boolean = false,
+)
 
 /** The lowest eight bits of a style. The others are what it is in a programming language. */
 object Looks {
