@@ -418,11 +418,11 @@ impl Pane {
         let start = start.and_then(|start| {
             let start = start.read(cx);
             let folder = start.folder()?.clone();
-            let uri = self.host(cx).paths.uri(&folder)?;
+            let uri = folder.uri()?;
             Some((folder, uri, start.has_trusted()))
         });
         let host = self.host(cx);
-        let (link, paths) = (host.link.clone(), host.paths.clone());
+        let link = host.link.clone();
         let place = host.place().map(str::to_owned);
         let (session, chat) = (self.key.session.clone(), self.chat.clone());
         let written = cx.try_global::<Store>().map(Store::written);
@@ -463,7 +463,7 @@ impl Pane {
                 let place = place.as_deref().unwrap_or("the host");
                 trouble(format!("Copying {file} to {place}…"));
             };
-            let brought = link.bring_files(&session, &mut prompt, &paths, tell).await;
+            let brought = link.bring_files(&session, &mut prompt, tell).await;
             brought.map_err(NotSent::Refused)?;
             let (name, when) = (about.name, about.when);
             let prompt = message::message(&prompt, about.model, about.kept);

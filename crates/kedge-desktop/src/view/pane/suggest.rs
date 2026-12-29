@@ -87,11 +87,10 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         let (id, text) = (query.id, query.text.clone());
-        let host = self.host(cx);
-        let Some(uri) = host.paths.uri(&folder) else {
+        let Some(uri) = folder.uri() else {
             return self.answer_query(id, sessions, true, cx);
         };
-        let link = host.link.clone();
+        let link = self.host(cx).link.clone();
         // These are known already, however far away the device is.
         self.answer_query(id, sessions.clone(), false, cx);
         self.looking = cx.spawn(async move |this, cx| {

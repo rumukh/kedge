@@ -40,7 +40,7 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::{
-    folder::{Folder, Paths},
+    folder::{self, Folder},
     link::Link,
     words,
 };
@@ -211,7 +211,6 @@ impl Link {
         &self,
         session: &str,
         prompt: &mut Prompt,
-        paths: &Paths,
         mut tell: impl FnMut(&str),
     ) -> Result<(), String> {
         let files = prompt.parts.iter_mut().filter_map(|part| match part {
@@ -221,7 +220,7 @@ impl Link {
         for file in files {
             tell(&file.label);
             let there = self.add_file(session, Path::new(&file.path)).await?;
-            let path = paths.path(&there);
+            let path = folder::path_of(&there);
             file.path = path.ok_or("The host has the file, but says strange things about it.")?;
             file.is_here = false;
         }
