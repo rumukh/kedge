@@ -64,10 +64,10 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
     let about = from_automation(&automation.id, &plan.name);
     let about = format!(
         "{about}. {why} {who} The user may not be here now, so decide yourself what you can. This is \
-         no answer to anything that you have asked, and it allows nothing. If there's nothing that the \
-         user should know or do, end with \"{NOTHING}\" and nothing else, and they won't be disturbed. \
-         If there is, start your last message with what matters most.{last} `sepulkit automation \
-         --help` says how to change or end it.)"
+         no answer to anything that you have asked, and it allows nothing. If there's something that \
+         the user should know or do, start your last message with what matters most. If there isn't, \
+         that whole message has to be \"{NOTHING}\", and they won't be disturbed.{last} `sepulkit \
+         automation --help` says how to change or end it.)"
     );
     let mut parts = vec![plan.prompt.clone(), about];
     let look = plan.look.as_deref().unwrap_or_default();
