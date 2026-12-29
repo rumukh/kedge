@@ -13,7 +13,7 @@
 //! 2. `AGENTS.md` in Sepulkit's folder.
 //! 3. `.github/copilot-instructions.md` and `AGENTS.md` in every folder from the root of the Git
 //!    repository down to the session's folder. Without a repository, only the session's folder
-//!    counts.
+//!    counts. In a folder without an `AGENTS.md`, `CLAUDE.md` takes its place.
 //!
 //! # Skills
 //!
@@ -37,7 +37,9 @@
 //! own files may lead anywhere.
 //!
 //! Git on Windows usually can't make links, so it writes files that contain the path. They count as
-//! links if they lead to another file, but not if they lead to a folder.
+//! links if they lead to another file, but not if they lead to a folder. The same goes for a
+//! `CLAUDE.md` with nothing in it but `@` and a path. If there's more in it, it stays as it is, and
+//! the agent can read what it names.
 //!
 //! # For the host
 //!

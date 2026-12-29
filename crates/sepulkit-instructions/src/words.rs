@@ -72,8 +72,8 @@ const WORK: [&str; 14] = [
 
 /// Only in a folder that the user trusts. Sepulkit doesn't look for these files itself, because that
 /// would take too long in a large project.
-const SUBFOLDERS: &str = "Before you change something in a subfolder, look for an `AGENTS.md` there \
-     and in the folders on the way, and follow it.";
+const SUBFOLDERS: &str = "Before you change something in a subfolder, look for an `AGENTS.md` (or else \
+     a `CLAUDE.md`) there and in the folders on the way, and follow it.";
 
 const WRITING: [&str; 4] = [
     // Otherwise some models work for minutes without a word.
