@@ -468,18 +468,16 @@ mod tests {
                                 return Some(lock);
                             }
                             Ok(None) => {}
-                            Err(problem) => {
-                                // All of it is gone, and the folder, too.
-                                assert_eq!(problem.kind(), io::ErrorKind::NotFound);
-                                return None;
-                            }
+                            // The folder is gone. If that's just happening, macOS calls it an
+                            // invalid argument.
+                            Err(_) => return None,
                         }
                     }
                 });
                 remove(&place, with_data, locks);
                 let is_there = next.join().unwrap().is_some();
                 assert_eq!(is_there, state.exists(), "round {round}");
-                assert!(is_there || with_data);
+                assert!(is_there || !place.folder.exists(), "round {round}");
             });
         }
     }

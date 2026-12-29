@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
     process::{Command, Output},
     thread,
@@ -13,7 +13,7 @@ use std::{
 
 use kedge_supervisor::{
     state::Version,
-    version::{hash, program},
+    version::{self, hash, program},
 };
 use kedge_tests::{
     Flavour,
@@ -358,6 +358,47 @@ async fn kedge_can_come_and_go_at_the_same_time() {
             } else {
                 works(&removed);
                 assert_eq!(versions, 0);
+            }
+        });
+    }
+}
+
+/// The new version is in its place, but it doesn't count yet. Either it was there when the
+/// uninstaller came, or it came right after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn kedge_is_removed_just_when_a_new_version_comes() {
+    for is_gone in [true, false] {
+        let rig = Rig::without_versions();
+        let linked = Linked::new(&rig);
+        works(&install(&rig, &unpacked(&rig, "0.1.0"), &[]));
+        let release = unpacked(&rig, "0.2.0");
+        // The new one waits for this before it takes over.
+        let launchers = File::create(rig.place.folder.join("versions/launchers.lock")).unwrap();
+        launchers.lock().unwrap();
+        thread::scope(|scope| {
+            let installed = scope.spawn(|| install(&rig, &release, &[]));
+            let new = Version::named("0.2.0");
+            wait_until("the new version", || {
+                rig.versions().manifest(&new).is_some()
+            });
+            works(&linked.run(&rig, Path::new(CLI), &["uninstall", "--yes"]));
+            assert_eq!(rig.versions().all().len(), 0);
+            if !is_gone {
+                let (manifest, sources) = version::unpacked(&release).unwrap();
+                rig.versions().add(manifest, &sources).unwrap();
+            }
+            drop(launchers);
+            let installed = installed.join().unwrap();
+            if is_gone {
+                let problem = fails(&installed);
+                assert!(problem.contains("isn't there any more"), "{problem}");
+                assert!(!rig.is_running());
+            } else {
+                assert!(works(&installed).contains("Kedge runs now"));
+                assert_eq!(counts(&rig), "0.2.0");
+                // The folder of the release isn't needed any more.
+                assert_eq!(rig.state().before, []);
+                works(&kedge(&rig, &["list"]));
             }
         });
     }
