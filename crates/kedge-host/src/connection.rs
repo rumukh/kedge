@@ -72,7 +72,7 @@ use crate::{
     extensions, files,
     history::Limit,
     host::Host,
-    hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox},
+    hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox, tell_end},
     models::{self, PROVIDER},
     names::{self, Channel},
     network,
@@ -402,7 +402,8 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
     };
     let waiting = who.share().map(|share| share.waiting.clone());
     let (outbox, outgoing) = outbox(end.clone(), waiting);
-    let writer = write(outgoing, target, end.clone());
+    let id = host.hub.connect(outbox.clone(), who.rights());
+    let writer = write(id, outgoing, target, end.clone());
     let writer = tokio::spawn({
         let stop = host.stop.clone();
         async move {
@@ -422,7 +423,6 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
             }
         }
     });
-    let id = host.hub.connect(outbox.clone(), who.rights());
     let mut client = Client {
         host,
         id,
@@ -465,7 +465,11 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(connection = id, %error, "a connection broke");
+                if error.kind() == io::ErrorKind::TimedOut {
+                    tell_end(Some(id), "nothing came from it any more", "");
+                }
                 if error.kind() == io::ErrorKind::InvalidData {
+                    tell_end(Some(id), "it sent something wrong", &error);
                     is_too_long = true;
                     let limit = longest_from(client.who.rights()) / (1024 * 1024);
                     let message = format!("This message is too long. The limit is {limit} MB.");
@@ -486,7 +490,12 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
     tracing::debug!(connection = id, "a client has gone");
 }
 
-async fn write(mut outgoing: Outgoing, mut target: Target, end: CancellationToken) {
+async fn write(
+    id: ConnectionId,
+    mut outgoing: Outgoing,
+    mut target: Target,
+    end: CancellationToken,
+) {
     let work = async {
         loop {
             let frame = tokio::select! {
@@ -498,11 +507,15 @@ async fn write(mut outgoing: Outgoing, mut target: Target, end: CancellationToke
             let Some(frame) = frame else { break };
             let more = !outgoing.is_empty();
             if let Err(error) = target.send(frame, more).await {
-                match error.kind() {
-                    io::ErrorKind::TimedOut => {
-                        tracing::warn!("dropped a client that doesn't take what it gets");
-                    }
-                    _ => tracing::debug!(%error, "couldn't write to a client"),
+                use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, TimedOut};
+                let reason = match error.kind() {
+                    TimedOut => "it took nothing any more",
+                    BrokenPipe | ConnectionAborted | ConnectionReset => "nobody was there any more",
+                    _ => "the host couldn't write to it",
+                };
+                // Otherwise, it's over anyway.
+                if !end.is_cancelled() {
+                    tell_end(Some(id), reason, &error);
                 }
                 end.cancel();
                 return;
@@ -639,6 +652,7 @@ impl Client {
             let is_hopeless = fault.code == ahp::UNSUPPORTED_PROTOCOL_VERSION;
             reply.send(Err::<(), _>(fault));
             if is_hopeless {
+                tell_end(Some(self.id), "it speaks another version of AHP", "");
                 self.outbox.end.cancel();
             }
         }
@@ -1499,7 +1513,7 @@ mod tests {
         let (_, target) = over_pipe(Stream::new(here));
         let end = CancellationToken::new();
         let (outbox, outgoing) = outbox(end.clone(), None);
-        let writing = tokio::spawn(write(outgoing, target, end.clone()));
+        let writing = tokio::spawn(write(1, outgoing, target, end.clone()));
         outbox.send("x".repeat(50_000_000).into());
         let taking = tokio::spawn(async move {
             let mut some = [0; 1024];
