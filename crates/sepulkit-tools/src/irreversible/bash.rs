@@ -1027,9 +1027,9 @@ fn has_alternatives(text: &str) -> bool {
 
 /// Whether what follows can be different after a step.
 fn changes_state(step: &Step) -> bool {
-    const CHANGING: [&str; 5] = ["cd", "pushd", "popd", "export", "read"];
+    const CHANGING: [&str; 6] = ["cd", "pushd", "popd", "export", "read", "set"];
     match step {
-        Step::Assign(..) => true,
+        Step::Assign(..) | Step::Function(..) => true,
         _ => CHANGING.contains(&step.program()) || chooses_cluster(step),
     }
 }
@@ -1038,8 +1038,8 @@ fn changes_state(step: &Step) -> bool {
 fn can_excuse(step: &Step) -> bool {
     match step {
         Step::Assign(name, words) => can_be_an_excuse(name, &texts(words)),
-        // `$(a && echo --dry-run)`
-        Step::Pipeline(commands) if ["echo", "printf"].contains(&step.program()) => {
+        // `$(a && echo --dry-run)` and `set -- --dry-run`
+        Step::Pipeline(commands) if ["echo", "printf", "set"].contains(&step.program()) => {
             can_be_an_excuse("", &texts(&commands[0].words[1..]))
         }
         _ => chooses_cluster(step),

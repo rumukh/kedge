@@ -408,6 +408,11 @@ fn what_may_not_have_happened_is_no_excuse() {
         npm publish $([ -n "$X" ] && echo --dry-run) ## publishes
         F=$(if a; then echo --dry-run; fi); npm publish $F ## publishes
         git push $([ -n "$X" ] && echo --force)      ## can remove commits
+        if [ -n "$X" ]; then set -- "$@" --dry-run; fi; npm publish "$@" ## publishes
+        [ -n "$X" ] && set -- --dry-run; npm publish "$@" ## publishes
+        if [ -n "$X" ]; then npm() { echo "$@"; }; fi; npm publish ## publishes
+        [ -n "$X" ] && npm() { echo "$@"; }; npm publish ## publishes
+        if a; then run() { "$@"; }; else run() { echo "$@"; }; fi; run npm publish ## publishes
         "#,
     );
     must_ask(
@@ -418,6 +423,8 @@ fn what_may_not_have_happened_is_no_excuse() {
         $a = if ($DryRun) { '--dry-run' } else { '' }; npm publish $a ## publishes
         npm publish $(if ($DryRun) { '--dry-run' })  ## publishes
         $a = if ($Force) { '--force' } else { '' }; git push $a ## can remove commits
+        if ($DryRun) { function npm { "$args" } }; npm publish ## publishes
+        if ($DryRun) { Set-Alias npm Write-Output }; npm publish ## publishes
         "#,
     );
     must_not_ask(
@@ -428,6 +435,7 @@ fn what_may_not_have_happened_is_no_excuse() {
         minikube start && kubectl config use-context minikube && helm uninstall x
         npm run build && export DRY_RUN=1 && ./deploy.sh
         npm publish $(echo --dry-run) $([ -n "$X" ] && echo --tag=x); rm -rf a $([ -d b ] && echo b)
+        set -- "$@" --dry-run; npm publish "$@"; run() { if a; then echo "$@"; else "$@"; fi; }; run npm test
         "#,
     );
 }

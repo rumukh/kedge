@@ -335,12 +335,17 @@ impl<'a> Walker<'a> {
         written
     }
 
-    /// Follows something that doesn't change anything for the commands after it.
-    fn apart<T>(&mut self, follow: impl FnOnce(&mut Self) -> T) -> T {
+    /// A copy to go back to.
+    fn state_so_far(&self) -> State {
         let state = &self.state;
         let names = state.variables.len() + state.exported.len();
         self.spend((names + state.functions.len() + state.aliases.len()) * 50);
-        let before = self.state.clone();
+        state.clone()
+    }
+
+    /// Follows something that doesn't change anything for the commands after it.
+    fn apart<T>(&mut self, follow: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.state_so_far();
         let result = follow(self);
         let after = mem::replace(&mut self.state, before);
         // That's written down in a file, so everybody gets to know it.
@@ -548,15 +553,13 @@ impl<'a> Walker<'a> {
 
     /// Follows something that may not run. It starts where the shell was before the first of these.
     fn branch(&mut self, steps: &[Step]) -> Asks<Vec<String>> {
-        self.spend(self.state.variables.len() * 50);
-        let variables = self.state.variables.clone();
-        let folder = self.state.folder.clone();
+        let before = self.state_so_far();
         self.state.folder.clone_from(&self.fork);
         let fork = self.fork.clone();
         let branch = self.branches;
         self.branches += 1;
         let written = self.steps(steps)?;
-        let written = self.maybe_forget(branch, variables, folder, &fork, written);
+        let written = self.maybe_forget(branch, before, &fork, written);
         self.fork = fork;
         Ok(written)
     }
@@ -566,8 +569,7 @@ impl<'a> Walker<'a> {
     fn maybe_forget(
         &mut self,
         branch: usize,
-        before: Variables,
-        folder: String,
+        before: State,
         fork: &str,
         mut written: Vec<String>,
     ) -> Vec<String> {
@@ -579,7 +581,7 @@ impl<'a> Walker<'a> {
         };
         let mut changes = self.state.folder != fork;
         if forgets || !changes {
-            self.state.folder = folder;
+            self.state.folder = before.folder;
         }
         // Most scripts only use a new variable if they've set it. But what speaks against a question
         // has to be there for sure.
@@ -589,8 +591,24 @@ impl<'a> Walker<'a> {
                 written.clear();
             }
         }
+        let is_same = |(name, function): (&String, &Rc<Function>)| {
+            let before = before.functions.get(name);
+            before.is_some_and(|before| Rc::ptr_eq(before, function))
+        };
+        let count = |arguments: &Option<Arguments>| arguments.as_ref().map_or(0, |it| it.len());
+        if !self.state.functions.iter().all(is_same)
+            || self.state.aliases != before.aliases
+            || count(&self.state.arguments) > count(&before.arguments)
+        {
+            changes = true;
+            if forgets {
+                self.state.functions = before.functions;
+                self.state.aliases = before.aliases;
+                self.state.arguments = before.arguments;
+            }
+        }
         let is_excuse = |name: &String, values: &[String]| {
-            !before.contains_key(name)
+            !before.variables.contains_key(name)
                 && (name.starts_with(CLUSTER) || rules::can_be_an_excuse(name, values))
         };
         let mut variables = self.state.variables.iter();
@@ -601,7 +619,7 @@ impl<'a> Walker<'a> {
                 variables.retain(|name, values| !is_excuse(name, values));
             }
         }
-        for (name, values) in before {
+        for (name, values) in before.variables {
             let Some(now) = self.state.variables.get(&name) else {
                 continue;
             };
