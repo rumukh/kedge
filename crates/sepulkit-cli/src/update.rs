@@ -47,7 +47,7 @@ const RELEASES: &str = "https://github.com/rumukh/sepulkit/releases";
 const OTHER_PLACE: &str = "SEPULKIT_RELEASES";
 
 /// What's in the latest release. Each one has a file with this name.
-const LIST: &str = "release.json";
+const LIST: &str = "latest.json";
 
 /// So often, a download is tried.
 const TRIES: u32 = 3;

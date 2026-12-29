@@ -89,7 +89,7 @@ function Install([string] $which) {
     tar -xzf "$Folder\$which\sepulkit-windows-x86_64.tar.gz" -C "$place\$which"
     & "$place\$which\sepulkit-windows-x86_64\sepulkit.exe" install 2>&1 | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "$which can't be installed." }
-    (Get-Content "$Folder\$which\release.json" | ConvertFrom-Json).number
+    (Get-Content "$Folder\$which\latest.json" | ConvertFrom-Json).number
 }
 
 try {
