@@ -227,7 +227,7 @@ mod tests {
         for (long, short) in [
             (r"~\work\sepulkit", r"~\work\sepulkit"),
             (r"~\work\clients\b\c\sepulkit", r"~\…\b\c\sepulkit"),
-            ("/home/me/work/projects/sepulkit", "/…/projects/sepulkit"),
+            ("/home/me/work/code/sepulkit", "/…/code/sepulkit"),
             (
                 r"C:\a\a-very-long-name-that-says-a-lot",
                 r"C:\…\a-very-long-name-that-says-a-lot",
