@@ -95,7 +95,7 @@ fun ConversationScreen(
         Bar(about.title, whereItIs(host, about, conversation.rows.isNotEmpty()), back, isMissing) {
             // The computer doesn't know a new session yet, so there's nothing for it.
             if (conversation.about != null && !about.isGone && !about.isNew) {
-                Panels(phone, session, showPanel)
+                Extensions(phone, conversation, showPanel)
             }
             if (conversation.about != null && !about.isGone) {
                 IconButton({ isChosen = true }) { Picture(Icon.More, "More", size = 24.dp, color = look.text) }
@@ -131,22 +131,30 @@ fun ConversationScreen(
 /** Leads to what extensions have for this session, also if an agent has just made it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Panels(phone: Phone, session: SessionKey, show: (PanelKey) -> Unit) {
-    val names = phone.panels[session.host].orEmpty()
+private fun Extensions(phone: Phone, conversation: Conversation, show: (PanelKey) -> Unit) {
+    val session = conversation.key
+    val offers = phone.extensions[session.host]
     var chooses by remember { mutableStateOf(false) }
     val open = { name: PanelName -> show(PanelKey(session, name.extension, name.panel)) }
-    if (names.isNotEmpty()) {
-        IconButton({ if (names.size == 1) open(names.single()) else chooses = true }) {
-            val label = names.singleOrNull()?.title ?: "Panels of extensions"
-            Picture(Icon.Extension, label, size = 24.dp, color = look.text)
+    if (offers != null && (offers.panels.isNotEmpty() || offers.commands.isNotEmpty())) {
+        val only = offers.panels.singleOrNull()?.takeIf { offers.commands.isEmpty() }
+        IconButton({ if (only != null) open(only) else chooses = true }) {
+            Picture(Icon.Extension, only?.title ?: "Extensions", size = 24.dp, color = look.text)
         }
     }
-    if (chooses) {
+    if (chooses && offers != null) {
         ModalBottomSheet({ chooses = false }, containerColor = look.background) {
-            PanelNames(names) {
-                chooses = false
-                open(it)
-            }
+            Offers(
+                offers,
+                open = {
+                    chooses = false
+                    open(it)
+                },
+                begin = {
+                    chooses = false
+                    conversation.begin(it)
+                },
+            )
         }
     }
     val suggested = phone.suggested?.takeIf { it.panel.session == session }

@@ -14,10 +14,10 @@ use sepulkit_desktop::{
 use sepulkit_link::{remote::invitation::Invitation, versions::Decision};
 use sepulkit_mobile::{
     message::{
-        Alerts, Attached, Change, Choice, Connection, Context, Did, Field, Folder, Folders, Host,
-        List, Model, Need, Note, Notice, NoticeKind, Order, Page, Pairing, Panel, PanelKey,
-        PanelName, Picture, Piece, Place, Ready, Section, Seen, Session, Show, State, Talk,
-        Waiting, Way, WayOut,
+        Alerts, Attached, Change, Choice, Command, Connection, Context, Did, Field, Folder,
+        Folders, Host, List, Model, Need, Note, Notice, NoticeKind, Order, Page, Pairing, Panel,
+        PanelKey, PanelName, Picture, Piece, Place, Ready, Section, Seen, Session, Show, State,
+        Talk, Waiting, Way, WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -271,6 +271,10 @@ fn orders() -> Vec<Order> {
         },
         Order::OpenPanel { panel: panel() },
         Order::ClosePanel { panel: panel() },
+        Order::Confirm {
+            number: 1,
+            is_yes: true,
+        },
     ];
     orders.extend(dids().map(|what| Order::InPanel {
         panel: panel(),
@@ -380,6 +384,7 @@ fn kind_of_order(order: &Order) -> usize {
             Did::See { .. } => 49,
             Did::Key { .. } => 50,
         },
+        Order::Confirm { .. } => 51,
     }
 }
 
@@ -676,7 +681,7 @@ fn shows() -> Vec<Show> {
             },
         },
         Show::NoticeOver { session },
-        Show::Panels {
+        Show::Extensions {
             host: host(),
             panels: vec![PanelName {
                 extension: "charts".into(),
@@ -684,6 +689,19 @@ fn shows() -> Vec<Show> {
                 title: "Charts".into(),
                 can_refresh: true,
             }],
+            commands: vec![Command {
+                name: "charts.clear".into(),
+                title: "Remove all charts".into(),
+            }],
+        },
+        Show::Said {
+            extension: "charts".into(),
+            text: "All are gone.".into(),
+        },
+        Show::Asks {
+            number: 1,
+            extension: "charts".into(),
+            question: "\"Remove all?\"".into(),
         },
         Show::Panel {
             panel: panel(),
@@ -736,9 +754,11 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Begun { .. } => 16,
         Show::Attached { .. } => 17,
         Show::Image { .. } => 18,
-        Show::Panels { .. } => 20,
+        Show::Extensions { .. } => 20,
         Show::Panel { .. } => 21,
         Show::Suggested { .. } => 22,
+        Show::Said { .. } => 23,
+        Show::Asks { .. } => 24,
     }
 }
 
@@ -1311,8 +1331,8 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 50));
-    assert!(has_all(shows.iter().map(kind_of_show), 22));
+    assert!(has_all(orders.iter().map(kind_of_order), 51));
+    assert!(has_all(shows.iter().map(kind_of_show), 24));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.
     let nodes = nodes().iter().map(kind_of_node).collect::<Vec<_>>();

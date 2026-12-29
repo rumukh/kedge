@@ -484,6 +484,13 @@ async fn somebody_uses_a_panel() {
     phone.pair(&there, &line, "Not at all").await;
     phone.tap("Make a kit");
     phone.find("It's live.");
+    phone.tap("Extensions");
+    phone.tap("Greet somebody");
+    phone.tap("/kit.greet");
+    phone.write("Ada");
+    phone.tap("Send");
+    phone.find("Hello, Ada!");
+    phone.tap("Extensions");
     phone.tap("Kit");
     phone.find("Last: nothing.");
     phone.tap("Tap");
@@ -531,6 +538,7 @@ async fn somebody_uses_a_panel() {
     });
     phone.tap(&format!("Item {number}"));
     phone.tap("Back");
+    phone.tap("Extensions");
     phone.tap("Kit");
     phone.find(&format!("Last: item {number}."));
 }

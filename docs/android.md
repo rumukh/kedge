@@ -27,8 +27,9 @@ needs for that is in [Sepulkit on a server](server.md).
   as a computer is there again, and only once.
 - **After a restart of a PC,** the phone only reaches it once Sepulkit is open there. With "Start with
   Windows" in its settings, signing in is enough.
-- **Panels of extensions** are behind the puzzle piece of a conversation. Hold a cell of a board for what a
-  right click does on a computer. If a panel wants keys, it has a button for the keyboard.
+- **Panels of extensions** are behind the puzzle piece of a conversation, and so are their commands, such
+  as `/todo.add Buy milk`. Hold a cell of a board for what a right click does on a computer. If a panel
+  wants keys, it has a button for the keyboard.
 - **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an
   hour, or not at all while the app is closed. "At once" needs a small notification that's always there,
   because Android ends such an app otherwise. No push service of anybody is involved. Some phones, such

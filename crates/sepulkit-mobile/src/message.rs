@@ -166,6 +166,8 @@ pub enum Order {
     ClosePanel { panel: PanelKey },
     /// They do something in it.
     InPanel { panel: PanelKey, what: Did },
+    /// Whether they say yes to [`Show::Asks`].
+    Confirm { number: u64, is_yes: bool },
 }
 
 /// A panel of an extension, in one session.
@@ -322,10 +324,19 @@ pub enum Show {
     Awake { is_needed: bool },
     /// The phone has done what an [`Order::Check`] was for.
     Checked,
-    /// The panels that extensions of this device have for each of its sessions.
-    Panels {
+    /// What extensions of this device have for each of its sessions.
+    Extensions {
         host: HostId,
         panels: Vec<PanelName>,
+        commands: Vec<Command>,
+    },
+    /// An extension says this after a command of the user.
+    Said { extension: String, text: String },
+    /// It wants to know something before it does what the user wants.
+    Asks {
+        number: u64,
+        extension: String,
+        question: String,
     },
     /// Everything about a panel that's open.
     Panel { panel: PanelKey, state: Box<Panel> },
@@ -347,6 +358,15 @@ pub struct PanelName {
     pub title: String,
     /// The user can have it load what's new.
     pub can_refresh: bool,
+}
+
+/// The user writes these into a prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Command {
+    /// Such as `todo.add`.
+    pub name: String,
+    pub title: String,
 }
 
 /// What the user sees of a panel.

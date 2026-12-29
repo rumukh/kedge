@@ -51,8 +51,15 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** What the user should hear, one after the other. */
     val words = mutableStateListOf<Word>()
 
-    /** The panels that extensions have for the sessions of each device, by the ID of the device. */
-    val panels = mutableStateMapOf<String, List<PanelName>>()
+    /** What extensions have for the sessions of each device, by the ID of the device. */
+    val extensions = mutableStateMapOf<String, Show.Extensions>()
+
+    /** What an extension has said that's too long for a [Word]. */
+    var said: Show.Said? by mutableStateOf(null)
+
+    /** What an extension wants to know before it does something. */
+    var asks: Show.Asks? by mutableStateOf(null)
+        private set
 
     /** What an agent has made for the user to look at. Whoever says so takes it away. */
     var suggested: Show.Suggested? by mutableStateOf(null)
@@ -68,6 +75,14 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     fun say(word: Word) {
         if (words.none { it.text == word.text }) words += word
     }
+
+    /** The user has read what an extension [asks]. */
+    fun answer(isYes: Boolean) {
+        asks?.let { send(Order.Confirm(it.number, isYes)) }
+        asks = null
+    }
+
+    private fun isShort(text: String) = text.length <= 160 && text.count { it == '\n' } < 3
 
     /** It's empty until Rust has said something about it. */
     fun conversation(session: SessionKey): Conversation =
@@ -126,7 +141,9 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             is Show.Attached -> conversation(show.session).take(show)
             is Show.Image -> pictures.take(show)
             is Show.Returned -> conversations[show.session]?.takeBack(show.text)
-            is Show.Panels -> panels[show.host] = show.panels
+            is Show.Extensions -> extensions[show.host] = show
+            is Show.Said -> if (isShort(show.text)) say(Word(show.text)) else said = show
+            is Show.Asks -> asks = show
             is Show.Panel -> opened[show.panel]?.take(show.state)
             // Whoever comes there later sees it in the conversation.
             is Show.Suggested ->
@@ -212,6 +229,11 @@ class Conversation(
         if (hasDraft) {
             draft.edit { insert(0, if (length == 0) text else "$text\n\n") }
         }
+    }
+
+    /** The user has chosen this instead of writing it, and may add something. */
+    fun begin(command: Command) {
+        if (hasDraft) draft.setTextAndPlaceCursorAtEnd("/${command.name} ${draft.text.trimStart()}")
     }
 
     /** The user doesn't want to send this prompt any more. */

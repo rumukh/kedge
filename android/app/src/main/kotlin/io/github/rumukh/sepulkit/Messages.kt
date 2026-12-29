@@ -181,6 +181,10 @@ sealed interface Order {
     @Serializable
     @SerialName("inPanel")
     data class InPanel(val panel: PanelKey, val what: Did) : Order
+
+    @Serializable
+    @SerialName("confirm")
+    data class Confirm(val number: Long, val isYes: Boolean) : Order
 }
 
 /** A panel of an extension, in one session. */
@@ -317,9 +321,24 @@ sealed interface Show {
 
     @Serializable @SerialName("noticeOver") data class NoticeOver(val session: SessionKey) : Show
 
+    /** What extensions of this device have for each of its sessions. */
     @Serializable
-    @SerialName("panels")
-    data class Panels(val host: String, val panels: kotlin.collections.List<PanelName>) : Show
+    @SerialName("extensions")
+    data class Extensions(
+        val host: String,
+        val panels: kotlin.collections.List<PanelName>,
+        val commands: kotlin.collections.List<Command>,
+    ) : Show
+
+    /** An extension says this after a command of the user. */
+    @Serializable
+    @SerialName("said")
+    data class Said(val extension: String, val text: String) : Show
+
+    /** It wants to know something before it does what the user wants. */
+    @Serializable
+    @SerialName("asks")
+    data class Asks(val number: Long, val extension: String, val question: String) : Show
 
     @Serializable
     @SerialName("panel")
@@ -348,6 +367,9 @@ data class PanelName(
     val title: String,
     val canRefresh: Boolean = false,
 )
+
+/** The user writes these into a prompt, with a `/` before the [name]. */
+@Serializable data class Command(val name: String, val title: String)
 
 /** What the user sees of a panel. */
 @Serializable

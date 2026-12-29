@@ -57,6 +57,11 @@ struct Screen {
     problems: Vec<String>,
     not_saved: Option<String>,
     panels: Vec<PanelName>,
+    commands: Vec<message::Command>,
+    /// What commands have answered.
+    said: Vec<String>,
+    /// What one of them wants to know first, and its number.
+    asked: Option<(u64, String)>,
     /// The one that's open.
     panel: message::Panel,
     suggested: Option<(PanelKey, String)>,
@@ -147,7 +152,13 @@ impl Screen {
             Show::Checked => self.checks += 1,
             Show::Problem { text } => self.problems.push(text),
             Show::NotSaved { problem } => self.not_saved = problem,
-            Show::Panels { panels, .. } => self.panels = panels,
+            Show::Extensions {
+                panels, commands, ..
+            } => (self.panels, self.commands) = (panels, commands),
+            Show::Said { text, .. } => self.said.push(text),
+            Show::Asks {
+                number, question, ..
+            } => self.asked = Some((number, question)),
             Show::Panel { state, .. } => self.panel = *state,
             Show::Suggested { panel, title } => self.suggested = Some((panel, title)),
             Show::Crashed => panic!("the core has crashed"),
@@ -1668,6 +1679,16 @@ export default extension({
     bars: { description: "Draws a bar.", run: () => ({ text: "Drawn.", view: bars(42) }) },
   },
   renderers: { shout: (code) => text(code.toUpperCase()) },
+  commands: {
+    greet: {
+      title: "Greet somebody",
+      run(name) {
+        if (!name) throw new Error("Whom?");
+        return `Hello, ${name}!`;
+      },
+    },
+    wipe: { title: "Wipe it", confirm: "Everything?", run: () => "Gone." },
+  },
   panels: {
     main: {
       title: "Kit",
@@ -1991,4 +2012,59 @@ async fn extensions_draw_in_conversations_on_the_phone() {
     watching.wait_for_words(&talk, "42 %");
     watching.wait_for_words(&talk, "hey you");
     assert_eq!(watching.screen.panels, []);
+}
+
+/// As in the window, it isn't for the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_of_extensions_work_on_the_phone() {
+    let (server, line, _there, talk) = server_with_kit().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let commands = app.until("the commands", |screen| {
+        (!screen.commands.is_empty()).then(|| screen.commands.clone())
+    });
+    let names: Vec<_> = commands.iter().map(|command| &*command.name).collect();
+    assert_eq!(names, ["kit.greet", "kit.wipe"]);
+    let asked = server.requests().len();
+    app.send(&talk, "/kit.greet Ada", When::Now);
+    let said = app.until("an answer", |screen| screen.said.first().cloned());
+    assert_eq!(said, "Hello, Ada!");
+
+    for is_yes in [false, true] {
+        app.screen.asked = None;
+        app.send(&talk, "/kit.wipe", When::Now);
+        let (number, question) = app.until("a question", |screen| screen.asked.clone());
+        assert!(question.contains("Everything?"), "{question}");
+        app.order(Order::Confirm { number, is_yes });
+    }
+    app.until("its end", |screen| {
+        (screen.said == ["Hello, Ada!", "Gone."]).then_some(())
+    });
+
+    // What didn't work can be tried again.
+    let is_back =
+        |screen: &Screen, text: &str| (screen.talks[&talk.session].draft == text).then_some(());
+    app.send(&talk, "/kit.greet", When::Now);
+    app.until("the text", |screen| is_back(screen, "/kit.greet"));
+    let problem = app.until("the reason", |screen| screen.problems.last().cloned());
+    assert!(problem.contains("Whom?"), "{problem}");
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    app.send(&talk, "/kit.greet Bob", When::Now);
+    app.until("the text", |screen| is_back(screen, "/kit.greet Bob"));
+    line.set(Weather::Fine);
+    app.until_there();
+    assert_eq!(
+        server.requests().len(),
+        asked,
+        "the agent hears nothing of it"
+    );
+
+    // Everything else is for the agent.
+    let unknown = prompt("/kit.gone", &[say("I don't know that.")]);
+    app.send(&talk, &unknown, When::Now);
+    app.wait_for_words(&talk, "I don't know that.");
 }

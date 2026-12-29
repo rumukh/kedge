@@ -374,6 +374,11 @@
       }
     },
     {
+      "do": "confirm",
+      "number": 1,
+      "isYes": true
+    },
+    {
       "do": "inPanel",
       "panel": {
         "session": {
@@ -2136,7 +2141,7 @@
       }
     },
     {
-      "show": "panels",
+      "show": "extensions",
       "host": "3k9q-example",
       "panels": [
         {
@@ -2145,7 +2150,24 @@
           "title": "Charts",
           "canRefresh": true
         }
+      ],
+      "commands": [
+        {
+          "name": "charts.clear",
+          "title": "Remove all charts"
+        }
       ]
+    },
+    {
+      "show": "said",
+      "extension": "charts",
+      "text": "All are gone."
+    },
+    {
+      "show": "asks",
+      "number": 1,
+      "extension": "charts",
+      "question": "\"Remove all?\""
     },
     {
       "show": "panel",

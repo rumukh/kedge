@@ -153,6 +153,7 @@ fun Main(
         }
         Words(phone, Modifier.align(Alignment.BottomCenter))
     }
+    CommandDialogs(phone)
 }
 
 

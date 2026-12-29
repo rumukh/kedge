@@ -25,6 +25,7 @@ import io.github.rumukh.sepulkit.ui.FolderScreen
 import io.github.rumukh.sepulkit.ui.HearScreen
 import io.github.rumukh.sepulkit.ui.Models
 import io.github.rumukh.sepulkit.ui.News
+import io.github.rumukh.sepulkit.ui.Offers
 import io.github.rumukh.sepulkit.ui.PairScreen
 import io.github.rumukh.sepulkit.ui.PanelScreen
 import io.github.rumukh.sepulkit.ui.Scanner
@@ -204,7 +205,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     val told = scene(name).filterIsInstance<Show.Panel>()
                     val key = told.single().panel
                     val names = listOf(PanelName(key.extension, key.panel, "Panel", canRefresh = true))
-                    val known = Show.Panels(key.session.host, names)
+                    val known = Show.Extensions(key.session.host, names, emptyList())
                     val screen = Screen({ phone(told + known) }) { PanelScreen(it, key) {} }
                     arrayOf<Any>(name, screen)
                 }
@@ -251,6 +252,15 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                                 SessionActions(chosen, {}, {}) {}
                                 val away = "laptop isn't there, so nothing about this can be changed."
                                 SessionActions(chosen.copy(refusal = away), {}, {}) {}
+                            }
+                        },
+                    "extensions" to
+                        Screen({ phone() }) {
+                            val panels =
+                                listOf(PanelName("todo", "todos", "Todo"), PanelName("dots", "picture", "Dots"))
+                            val commands = listOf(Command("todo.add", "Add a todo"), Command("todo.clear", "Remove what's done"))
+                            Column(Modifier.background(look.background)) {
+                                Offers(Show.Extensions("server", panels, commands), {}, {})
                             }
                         },
                     "sign-in" to

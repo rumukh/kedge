@@ -4,6 +4,7 @@
 //! anything in between. Work that takes a while happens in other tasks, and comes back as an event
 //! with what follows from it.
 
+mod commands;
 mod ears;
 mod images;
 mod manage;
@@ -43,7 +44,7 @@ use sepulkit_link::{
         reach::Way,
     },
 };
-use sepulkit_transcript::{drawings::Painters, want::Want};
+use sepulkit_transcript::want::Want;
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -51,11 +52,11 @@ use tokio::{
     time::{sleep, sleep_until, timeout},
 };
 
-use self::{ears::Ear, images::Added};
+use self::{commands::Unsure, ears::Ear, images::Added, panels::Offers};
 use crate::{
     desk::Desk,
     list::{self, Wanted},
-    message::{self, Alerts, Connection, Notice, Order, Pairing, PanelName, Show},
+    message::{self, Alerts, Connection, Notice, Order, Pairing, Show},
     pace::Pace,
     panel::Panel,
     talk::{Talk, Trouble},
@@ -136,8 +137,8 @@ impl Phone {
             loading: HashSet::new(),
             loaded: 0,
             with_extensions: HashSet::new(),
-            painters: HashMap::new(),
-            panel_names: HashMap::new(),
+            offers: HashMap::new(),
+            unsure: HashMap::new(),
             panels: Vec::new(),
             wanted: Wanted::default(),
             notices: HashMap::new(),
@@ -223,10 +224,11 @@ struct Core {
     loading: HashSet<(String, Option<u32>)>,
     /// How many have arrived since the app has looked last whether they need too much space.
     loaded: usize,
-    /// The devices whose extensions this follows, what those draw, and which panels they have.
+    /// The devices whose extensions this follows, and what those have for the user.
     with_extensions: HashSet<HostId>,
-    painters: HashMap<HostId, Painters>,
-    panel_names: HashMap<HostId, Vec<PanelName>>,
+    offers: HashMap<HostId, Offers>,
+    /// The commands of extensions that need a yes first.
+    unsure: HashMap<u64, Unsure>,
     /// The panels that were open lately. The last one comes first.
     panels: Vec<Panel>,
     wanted: Wanted,
@@ -552,6 +554,7 @@ impl Core {
             Order::OpenPanel { panel } => self.open_panel(panel),
             Order::ClosePanel { panel } => self.close_panel(&panel),
             Order::InPanel { panel, what } => self.in_panel(&panel, what),
+            Order::Confirm { number, is_yes } => self.confirm(number, is_yes),
         }
     }
 
@@ -865,10 +868,11 @@ impl Core {
             }
         };
         self.talks.insert(0, talk);
-        let painters = self.painters.get(&session.host);
+        let offers = self.offers.get(&session.host);
+        let painters = offers.map(|offers| offers.painters.clone());
         let talk = &mut self.talks[0];
         if index.is_none() {
-            talk.set_painters(painters.cloned().unwrap_or_default());
+            talk.set_painters(painters.unwrap_or_default());
         }
         talk.is_open = true;
         talk.stays_new = false;
@@ -1062,6 +1066,11 @@ impl Core {
     }
 
     fn send(&mut self, session: &SessionKey, text: &str, when: When) {
+        if let Some(command) = self.read_command(session, text) {
+            // It isn't a draft any more.
+            self.write(session, "");
+            return self.run_command(command, None);
+        }
         let chat = self.host(&session.host);
         let chat = chat.and_then(|host| host.chat(&session.chat())).cloned();
         self.desk(session).send(text, when, chat.as_ref());

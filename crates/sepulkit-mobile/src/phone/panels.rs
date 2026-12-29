@@ -25,7 +25,7 @@ use tokio::time::sleep;
 
 use super::{Core, blocking};
 use crate::{
-    message::{Did, PanelKey, PanelName, Show},
+    message::{Command, Did, PanelKey, PanelName, Show},
     panel::Panel,
 };
 
@@ -41,6 +41,14 @@ const KEPT: usize = 3;
 
 /// So many texts that the user hasn't sent are kept. After that, the oldest ones go.
 const MOST_TEXTS: usize = 50;
+
+/// What the extensions of a device have for the user.
+#[derive(Default)]
+pub(super) struct Offers {
+    pub painters: Painters,
+    panels: Vec<PanelName>,
+    pub commands: Vec<Command>,
+}
 
 impl Core {
     /// Whoever looks at a conversation also sees what extensions draw there, and which panels they
@@ -92,19 +100,19 @@ impl Core {
             panel.is_followed = false;
             panel.set_trouble(Some(reason.clone()));
         }
-        self.set_extensions(id, Painters::new(), Vec::new());
+        self.set_extensions(id, Offers::default());
     }
 
-    fn set_extensions(&mut self, id: &HostId, painters: Painters, panels: Vec<PanelName>) {
+    fn set_extensions(&mut self, id: &HostId, offers: Offers) {
         for talk in self.talks.iter_mut().filter(|talk| talk.key.host == *id) {
-            talk.set_painters(painters.clone());
+            talk.set_painters(offers.painters.clone());
         }
-        self.painters.insert(id.clone(), painters);
-        self.tell(Show::Panels {
+        self.tell(Show::Extensions {
             host: id.clone(),
-            panels: panels.clone(),
+            panels: offers.panels.clone(),
+            commands: offers.commands.clone(),
         });
-        self.panel_names.insert(id.clone(), panels);
+        self.offers.insert(id.clone(), offers);
     }
 
     pub(super) fn hear_extensions(&mut self, id: &HostId, update: Update) {
@@ -116,11 +124,16 @@ impl Core {
             Update::Extensions(state) => {
                 let live = state.extensions.iter();
                 let live = live.filter(|it| it.status == ListedStatus::On);
-                let mut painters = Painters::new();
-                let mut panels = Vec::new();
+                let mut offers = Offers::default();
                 for listed in live {
                     let name = &listed.manifest.name;
-                    panels.extend(listed.manifest.panels.iter().map(|panel| PanelName {
+                    let commands = listed.manifest.commands.iter();
+                    offers.commands.extend(commands.map(|command| Command {
+                        name: format!("{name}.{}", command.name),
+                        title: safe::line(&command.title),
+                    }));
+                    let panels = listed.manifest.panels.iter();
+                    offers.panels.extend(panels.map(|panel| PanelName {
                         extension: name.clone(),
                         panel: panel.name.clone(),
                         title: safe::line(&panel.title),
@@ -128,14 +141,14 @@ impl Core {
                     }));
                     for language in &listed.manifest.renderers {
                         // If there are several, the host takes the first one, too.
-                        let painter = painters.entry(language.to_lowercase());
+                        let painter = offers.painters.entry(language.to_lowercase());
                         painter.or_insert_with(|| Painter {
                             extension: name.clone(),
                             version: listed.version,
                         });
                     }
                 }
-                self.set_extensions(id, painters, panels);
+                self.set_extensions(id, offers);
             }
             Update::Suggested(suggested) => self.suggest(id, suggested),
             Update::Panel {
@@ -165,7 +178,8 @@ impl Core {
     /// An agent has made something that somebody has asked for.
     fn suggest(&self, id: &HostId, suggested: Suggested) {
         let Some(panel) = suggested.panel else { return };
-        let names = self.panel_names.get(id).into_iter().flatten();
+        let offers = self.offers.get(id);
+        let names = offers.into_iter().flat_map(|offers| &offers.panels);
         let mut names = names.filter(|it| it.extension == suggested.extension && it.panel == panel);
         self.tell(Show::Suggested {
             title: names
