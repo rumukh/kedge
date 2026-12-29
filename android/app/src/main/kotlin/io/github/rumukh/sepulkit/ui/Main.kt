@@ -2,9 +2,14 @@ package io.github.rumukh.sepulkit.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -77,7 +82,9 @@ fun Main(
         }
         hasShown()
     }
-    Box(Modifier.fillMaxSize().background(look.background)) {
+    // If somebody holds the phone sideways, its buttons and the hole for its camera are at the sides.
+    val sides = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+    Box(Modifier.fillMaxSize().background(look.background).windowInsetsPadding(sides)) {
         val problem = phone.problem
         if (problem != null) {
             Hint("The app can't start. $problem")

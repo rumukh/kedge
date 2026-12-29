@@ -102,10 +102,12 @@ fun PairScreen(phone: Phone, back: () -> Unit, done: () -> Unit) {
                 Modifier.fillMaxWidth(),
                 label = { Text("Code") },
                 lineLimits = TextFieldLineLimits.SingleLine,
+                // It's only good for a few minutes. As a password, some phones would show a keyboard of
+                // their own for it, and others the letters of another language.
                 keyboardOptions =
                     plain.copy(
                         capitalization = KeyboardCapitalization.Characters,
-                        keyboardType = KeyboardType.Password,
+                        keyboardType = KeyboardType.Ascii,
                     ),
             )
             (pairing as? Pairing.Failed)?.let {
