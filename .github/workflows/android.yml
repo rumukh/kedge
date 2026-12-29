@@ -155,6 +155,37 @@ jobs:
             ~/.gradle/wrapper
           key: *gradle
           restore-keys: v1-gradle-
+      # First, because the rest takes long, and it isn't needed if this doesn't work.
+      - name: Start a phone
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          # Otherwise, the two programs look for it in different places.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/phones"
+          mkdir "$ANDROID_AVD_HOME"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null || true
+          echo no | "$tools/avdmanager" create avd --force --name phone --package "$IMAGE" --device pixel_7
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -port 5554 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -no-metrics -gpu swiftshader_indirect -memory 3072 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator=$!
+          adb="$ANDROID_HOME/platform-tools/adb"
+          end=$((SECONDS + 400))
+          until [ "$(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2> /dev/null)" = 1 ]; do
+            if ! kill -0 "$emulator" || [ "$SECONDS" -gt "$end" ]; then
+              echo "::error::The phone doesn't start."
+              tail -n 100 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "It took $SECONDS s."
+          # The tests don't have to wait for things that only look nice.
+          for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
+            "$adb" -s emulator-5554 shell settings put global "$scale" 0
+          done
       # `kedge-tests` needs what GPUI needs, even though nothing here has a window.
       - name: Install what GPUI needs
         run: |
@@ -164,36 +195,18 @@ jobs:
         run: |
           (cd android && ./gradlew --console=plain -Pabis=x86_64 :app:assembleRelease)
           cargo test -p kedge-tests --test all --locked --no-run
-      - name: Start a phone
-        env:
-          IMAGE: ${{ matrix.image }}
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
-          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          yes | "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null || true
-          echo no | "$tools/avdmanager" create avd --force --name phone --package "$IMAGE" --device pixel_7
-          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -port 5554 -no-window -no-audio -no-boot-anim \
-            -no-snapshot -no-metrics -gpu swiftshader_indirect -memory 3072 > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          adb="$ANDROID_HOME/platform-tools/adb"
-          timeout 300 "$adb" -s emulator-5554 wait-for-device shell \
-            'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
-          # The tests don't have to wait for things that only look nice.
-          for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
-            "$adb" -s emulator-5554 shell settings put global "$scale" 0
-          done
-          "$adb" -s emulator-5554 install android/app/build/outputs/apk/release/app-release.apk
       - name: Use the app
         env:
           KEDGE_PHONE: emulator-5554
         run: |
+          "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 install android/app/build/outputs/apk/release/app-release.apk
           cargo test -p kedge-tests --test all --locked -- --ignored --test-threads=1 android::
       - name: What the phone says about it
         if: failure()
         run: |
-          adb="$ANDROID_HOME/platform-tools/adb"
-          "$adb" -s emulator-5554 exec-out screencap -p > "$RUNNER_TEMP/screen.png" || true
-          "$adb" -s emulator-5554 logcat -d -b crash,main | tail -n 400 || true
+          adb="timeout 30 $ANDROID_HOME/platform-tools/adb -s emulator-5554"
+          $adb exec-out screencap -p > "$RUNNER_TEMP/screen.png" || true
+          $adb logcat -d -b crash,main | tail -n 400 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
