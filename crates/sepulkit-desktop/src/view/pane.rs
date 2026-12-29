@@ -634,7 +634,7 @@ impl Pane {
             // It was there before. Taking a long one apart takes a while.
             cx.background_spawn(async move { drop(document) }).detach();
             transcript.update(cx, |transcript, cx| {
-                transcript.changed(cx);
+                transcript.opened_again(cx);
                 transcript.try_images_again(cx);
             });
             return self.chat_changed(cx);

@@ -36,7 +36,7 @@ $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sepulkit_is
 # What starts with Windows, and what the user has said about that in the Task Manager.
 $starting = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
-$startup = "`"$bin\sepulkit-desktop.exe`" --background"
+$startup = "`"$bin\sepulkit-supervisor.exe`""
 $logs = 0
 $pictures = 0
 
@@ -116,7 +116,22 @@ function Get-Autostart { (Invoke-Sepulkit @('autostart', '--json') | ConvertFrom
 
 function Assert-Startup {
     Assert ((Get-Autostart) -eq 'on' -and (Get-Startup) -eq $startup) 'it starts with Windows'
-    Assert (Test-Path "$bin\sepulkit-desktop.exe") 'and Windows finds what to start'
+    Assert (Test-Path "$bin\sepulkit-supervisor.exe") 'and Windows finds what to start'
+}
+
+# After a restart of the computer, the user signs in. Then Windows runs exactly what's in its list.
+function Assert-SignIn {
+    $log = "$sepulkitFolder\logs\started-with-windows.log"
+    Get-Programs | Where-Object Name -EQ 'sepulkit-desktop' | ForEach-Object { Stop-Process -Id $_.Id -Force }
+    Invoke-Sepulkit @('stop-host') | Write-Host
+    Wait-Until 'nothing runs any more' { @(Get-Programs).Count -eq 0 }
+    Remove-Item $log -ErrorAction SilentlyContinue
+    Assert ((Get-Startup) -match '^"(.+?)"(.*)$') 'Windows has a command'
+    $seen = @([Native]::Start($Matches[1], $Matches[2]))
+    $seen | ForEach-Object { Say "a window: $_" }
+    Assert (-not ($seen -match '^(sepulkit|conhost|openconsole|windowsterminal)')) 'nobody sees anything of it'
+    Assert (@(Get-Hosts).Count -eq 1 -and @(Get-Windows).Count -eq 0) 'it works in the background'
+    Assert ("$(Get-Content $log)" -match 'works in the background') 'the log says so'
 }
 
 # The windows of Sepulkit's app, by the version that they belong to.
@@ -369,21 +384,21 @@ try {
     Invoke-Sepulkit @('autostart', 'on') | Write-Host
     Assert-Startup
 
-    # Like after a restart of the computer, when the user signs in.
-    Get-Programs | Where-Object Name -EQ 'sepulkit-desktop' | Stop-Process -Force
-    Invoke-Sepulkit @('stop-host') | Write-Host
-    Wait-Until 'nothing runs any more' { @(Get-Programs).Count -eq 0 }
-    Assert ((Get-Startup) -match '^"(.+)" (.+)$') 'Windows has a command'
-    $seen = @([Native]::Start($Matches[1], $Matches[2]))
-    $seen | ForEach-Object { Say "a window: $_" }
-    Assert (-not ($seen -match '^(sepulkit|conhost|openconsole|windowsterminal)')) 'nobody sees anything of it'
-    $hosts = @(Get-Hosts)
-    Assert ($hosts.Count -eq 1 -and @(Get-Windows).Count -eq 0) 'it works in the background'
-    Assert ("$(Get-Content "$sepulkitFolder\logs\started-with-windows.log")" -match 'works in the background') 'the log says so'
+    Assert-SignIn
     Assert-Path
+    if (Test-Path "$Folder\before") {
+        Say "== Back to $last, which may not know anything about that"
+        Invoke-Sepulkit @('versions', 'back', $last) | Write-Host
+        Wait-Settled $last
+        Assert-SignIn
+        Assert ((Invoke-Setup (Setup 'first')) -eq 0) "$First installs again"
+        Wait-Settled $First
+        Assert-Startup
+    }
+    $hosts = "$(Get-Hosts)"
     Start-Process $shortcut
     Wait-Window $First
-    Assert ("$(Get-Hosts)" -eq "$hosts") 'the window comes when the user wants it, and finds everything'
+    Assert ("$(Get-Hosts)" -eq $hosts) 'the window comes when the user wants it, and finds everything'
 
     Say '== The same again'
     Remove-Item "$bin\sepulkit.exe"

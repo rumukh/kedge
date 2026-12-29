@@ -2,8 +2,10 @@
 //! only opens when they want one. It's off until they turn it on.
 //!
 //! What counts is only what Windows itself has written down, so nobody has to keep that and a setting
-//! of ours the same. Windows starts the launcher of the window, because its path never changes, and
-//! because a program for terminals would open one.
+//! of ours the same. Windows starts the launcher of the supervisor, because its path never changes, see
+//! [`Launcher::wake`](crate::launch::Launcher::wake). The one of the window would be wrong: while it's
+//! running, no other can take its place. So right after an update, it may still be from a version that
+//! would open the window.
 //!
 //! On Linux, `sepulkit service` does more than this. On the Mac, nobody has asked for it yet.
 
@@ -17,9 +19,6 @@ use crate::{
     platform::registry::{Startup, leads_into, program_in},
     version::{LAUNCHERS, program},
 };
-
-/// The launcher opens no window with this.
-pub const BACKGROUND: &str = "--background";
 
 /// Whether Sepulkit starts with Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,14 +118,15 @@ fn turn(startup: &Startup, place: &Place, is_on: bool) -> Result<(), String> {
     if startup.is_forbidden() {
         return Err(FORBIDDEN.into());
     }
-    let launcher = program::path(&place.folder.join(LAUNCHERS), program::DESKTOP);
+    let launcher = program::path(&place.folder.join(LAUNCHERS), program::SUPERVISOR);
     if !launcher.is_file() {
         let launcher = launcher.display();
         return Err(format!(
-            "There's no {launcher}, and that's what Windows would start."
+            "There's no {launcher}, and that's what Windows would start. If Sepulkit has just been \
+             updated, try it again in a minute."
         ));
     }
-    let command = format!("\"{}\" {BACKGROUND}", launcher.display());
+    let command = format!("\"{}\"", launcher.display());
     startup.put(&command).map_err(refused)?;
     match state(startup, place) {
         Autostart::On => Ok(()),
@@ -187,7 +187,7 @@ mod tests {
         }
 
         fn launcher(&self) -> std::path::PathBuf {
-            self.place.folder.join(r"bin\sepulkit-desktop.exe")
+            self.place.folder.join(r"bin\sepulkit-supervisor.exe")
         }
 
         fn state(&self) -> Autostart {
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(rig.state(), Autostart::Off);
         rig.turn(true).unwrap();
         assert_eq!(rig.state(), Autostart::On);
-        let command = format!("\"{}\" --background", rig.launcher().display());
+        let command = format!("\"{}\"", rig.launcher().display());
         assert_eq!(rig.startup.command(), Some(command));
 
         // In the Task Manager, a user has switched it off and on.
@@ -241,7 +241,8 @@ mod tests {
     fn it_says_what_is_in_the_way() {
         let rig = Rig::new();
         fs::remove_file(rig.launcher()).unwrap();
-        assert!(rig.turn(true).unwrap_err().contains("sepulkit-desktop.exe"));
+        let problem = rig.turn(true).unwrap_err();
+        assert!(problem.contains("sepulkit-supervisor.exe"), "{problem}");
         assert_eq!(rig.startup.command(), None);
         fs::write(rig.launcher(), "").unwrap();
         rig.turn(true).unwrap();
@@ -257,7 +258,7 @@ mod tests {
         let rig = Rig::new();
         assert_eq!(rig.mend(), Autostart::Off, "nobody wanted it");
 
-        let lost = r#""C:\nowhere\Sepulkit\bin\sepulkit-desktop.exe" --background"#;
+        let lost = r#""C:\nowhere\Sepulkit\bin\sepulkit-supervisor.exe""#;
         rig.lists.start(lost);
         assert_eq!(rig.state(), Autostart::Off, "Windows starts nothing");
         rig.lists.mark(3);

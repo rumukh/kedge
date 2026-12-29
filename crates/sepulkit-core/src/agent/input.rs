@@ -144,7 +144,8 @@ pub struct Prompt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
-    /// At the end of the current step, before all queued ones.
+    /// As soon as whatever is running has ended. Nothing else begins before that: calls that
+    /// haven't run yet are [skipped](super::CallEnd::Skipped), and a question about one goes away.
     Steer,
     /// Together with the next request, whenever that is. It never starts a turn. Meant for notes
     /// from Sepulkit itself.

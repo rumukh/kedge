@@ -91,9 +91,9 @@ impl Drop for Lists {
 pub fn add_launcher(sepulkit: &Path) -> String {
     let bin = sepulkit.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let launcher = bin.join("sepulkit-desktop.exe");
+    let launcher = bin.join("sepulkit-supervisor.exe");
     fs::write(&launcher, "").unwrap();
-    format!("\"{}\" --background", launcher.display())
+    format!("\"{}\"", launcher.display())
 }
 
 /// Fails if a program of this test starts with Windows from now on. `folder` is the one of the test.

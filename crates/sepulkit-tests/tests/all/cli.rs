@@ -1145,7 +1145,7 @@ fn a_talk_can_do_everything() {
         "Done writing.",
         "> Run",
         "The agent gets this when it's done.",
-        "The agent gets this at its next step.",
+        "The agent gets this before it starts anything else.",
         "1. Faster (steers)",
         "2. Later",
         "3. Never",

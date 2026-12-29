@@ -248,7 +248,7 @@ pub fn rows(frame: &Frame, cx: &App) -> Vec<String> {
 
 /// The same in the transcript, without prompts, because those have the script of the model. What an
 /// extension has drawn starts with its name.
-fn transcript(pane: &Pane, cx: &App) -> Vec<String> {
+pub fn transcript(pane: &Pane, cx: &App) -> Vec<String> {
     let Some(transcript) = pane.transcript() else {
         return Vec::new();
     };
