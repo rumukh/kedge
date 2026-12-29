@@ -867,6 +867,40 @@ fn failed_requests_wait_longer_each_time_until_the_budget_is_used_up() {
 }
 
 #[test]
+fn a_turn_that_has_reached_its_limit_ends_after_its_step() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let halt = |number| Input::Halt {
+        turn: id(number),
+        message: "It has cost enough.".into(),
+    };
+    assert_eq!(rig.send(halt(2)), Err(Refusal::NotRunning));
+    rig.reply(vec![call("shell", "{}")]);
+    let running = rig.check(false, None);
+    rig.send(halt(1)).unwrap();
+    // What runs may come to its end.
+    assert_eq!(rig.agent.status(), Status::Working);
+    assert_eq!(rig.runs().len(), 1);
+    rig.ran(running, outcome("done", false));
+    assert!(rig.asks_nothing());
+    let [(_, TurnEnd::Failed(failure))] = &rig.ends()[..] else {
+        panic!("{:?}", rig.ends());
+    };
+    assert_eq!(failure.kind, FailureKind::Limit);
+    assert_eq!(failure.message, "It has cost enough.");
+
+    // Whoever raises the limit lets it go on. If it's done anyway, there's nothing to stop.
+    rig.events.clear();
+    rig.send(Input::Resume { turn: id(1) }).unwrap();
+    rig.send(halt(1)).unwrap();
+    assert_eq!(rig.reply(vec![text("ok")]).last().unwrap(), "Result: done");
+    assert_eq!(rig.ends(), [(id(1), TurnEnd::Completed)]);
+    rig.send(say(2, "next", Delivery::Queue)).unwrap();
+    rig.reply(vec![text("ok")]);
+    assert_eq!(rig.ends().len(), 2);
+}
+
+#[test]
 fn a_reply_that_breaks_off_is_taken_back() {
     let mut rig = Rig::new();
     rig.send(say(1, "go", Delivery::Queue)).unwrap();

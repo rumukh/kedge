@@ -41,6 +41,13 @@ pub enum Input {
     Stop {
         turn: PromptId,
     },
+    /// The turn has used up what it may cost. When its current step has ended, it fails with
+    /// [`FailureKind::Limit`](super::FailureKind::Limit) and this message, unless it's done anyway. A
+    /// crash before that forgets it.
+    Halt {
+        turn: PromptId,
+        message: String,
+    },
     /// Goes on with the last turn after it [failed](super::TurnEnd::Failed).
     Resume {
         turn: PromptId,

@@ -158,6 +158,40 @@ fn a_decision_outlives_a_long_night() {
     }
 }
 
+/// It would be the same thing hundreds of times, and at some point nothing else.
+#[test]
+fn only_the_last_prompt_of_an_automation_counts() {
+    let mut rig = Rig::long_talk();
+    rig.work(1, RULE, Long::Replies);
+    let watch = |number: u128, id: &str| {
+        let about = sepulkit_core::agent::from_automation(id, "Watch, please");
+        let Input::Prompt(mut prompt) = say(number, "Look at the build.", Delivery::Queue) else {
+            unreachable!()
+        };
+        let time = Part::Text(format!("{about}. It was due at {number}.)"));
+        prompt.message.parts.push(time);
+        Input::Prompt(prompt)
+    };
+    for number in 2..=200 {
+        let id = if number % 2 == 0 { "ci" } else { "docs" };
+        rig.send(watch(number, id)).unwrap();
+        let reply = "lorem ipsum ".repeat(390);
+        rig.says(vec![text(&reply)], StopReason::EndTurn);
+        rig.actions.clear();
+    }
+    let morning = rig.next_morning(201, "Which time zone?");
+    // The end of the conversation stays as it was. Before that, there's one of each.
+    let sent = morning.sent.concat();
+    let is_there = |number: &u128| sent.contains(&format!("due at {number}."));
+    let left: Vec<u128> = (2..=200).filter(is_there).collect();
+    let gaps = left.windows(2).filter(|pair| pair[1] - pair[0] > 1);
+    assert!(gaps.count() <= 1, "{left:?}");
+    assert!(left.len() < 100 && left.contains(&200), "{left:?}");
+    assert!(sent.contains(RULE));
+    let told = morning.told.unwrap();
+    assert!(told.contains(RULE), "{told}");
+}
+
 /// Each night, there's another summary, and what's in the last one is all that the next one knows.
 #[test]
 fn a_decision_outlives_many_nights() {

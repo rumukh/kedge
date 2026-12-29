@@ -239,6 +239,13 @@ impl Cron {
             }
     }
 
+    /// Whether it has only one time in a year.
+    pub fn is_on_one_day(&self) -> bool {
+        let is_one = |set: Set| set.0.count_ones() == 1;
+        let fields = [self.minutes, self.hours, self.days, self.months];
+        fields.into_iter().all(is_one) && !self.picks_weekdays
+    }
+
     /// Every time that belongs to this day, in the order in which they come.
     fn times(&self, day: Date, zone: &TimeZone) -> Vec<Timestamp> {
         if !self.is_on(day) {
@@ -270,6 +277,35 @@ impl Cron {
         hours.flat_map(move |hour| minutes.iter().map(move |minute| hour * 60 + minute))
     }
 
+    /// The first time of this day that comes after `after`.
+    fn first_of(&self, day: Date, after: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
+        if !self.is_on(day) {
+            return None;
+        }
+        let Some(start) = start_of_steady(day, zone) else {
+            return self.times(day, zone).into_iter().find(|it| *it > after);
+        };
+        let passed = after.as_second() - start;
+        let mut minutes = self.minutes_of_day().map(i64::from);
+        let minute = minutes.find(|minute| minute * 60 > passed)?;
+        Timestamp::from_second(start + minute * 60).ok()
+    }
+
+    /// The last one that comes no later than `until`.
+    fn last_of(&self, day: Date, until: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
+        if !self.is_on(day) {
+            return None;
+        }
+        let Some(start) = start_of_steady(day, zone) else {
+            let times = self.times(day, zone);
+            return times.into_iter().rfind(|it| *it <= until);
+        };
+        let passed = until.as_second() - start;
+        let minutes = self.minutes_of_day().map(i64::from);
+        let minute = minutes.take_while(|minute| minute * 60 <= passed).last()?;
+        Timestamp::from_second(start + minute * 60).ok()
+    }
+
     /// The first time after this one.
     pub fn next(&self, after: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
         let today = after.to_zoned(zone.clone()).date();
@@ -277,7 +313,7 @@ impl Cron {
         // the next one. So this always looks at the days around, too.
         let days = today.yesterday().ok()?.series(1.day());
         let days = days.take(usize::try_from(LONGEST_PAUSE).unwrap_or_default());
-        let first = |day| self.times(day, zone).into_iter().find(|it| *it > after);
+        let first = |day| self.first_of(day, after, zone);
         let mut found = days.skip_while(|day| first(*day).is_none()).take(2);
         found.by_ref().filter_map(first).min()
     }
@@ -288,14 +324,27 @@ impl Cron {
         let end = day_of(since).yesterday().ok()?;
         let days = day_of(until).tomorrow().ok()?.series(-1.day());
         let days = days.take_while(|day| *day >= end);
-        let last = |day| {
-            let times = self.times(day, zone);
-            times.into_iter().rfind(|it| *it <= until)
-        };
+        let last = |day| self.last_of(day, until, zone);
         let mut found = days.skip_while(|day| last(*day).is_none()).take(2);
         let last = found.by_ref().filter_map(last).max();
         last.filter(|it| *it > since)
     }
+}
+
+/// When this day begins, in seconds since 1970. `None` if the clock changes on that day. On all others,
+/// an hour after 8:00 is 9:00, and nobody has to look into the time zone for each of them.
+fn start_of_steady(day: Date, zone: &TimeZone) -> Option<i64> {
+    let start = |day: Date| zone.to_ambiguous_timestamp(day.at(0, 0, 0, 0));
+    let (today, tomorrow) = (start(day), start(day.tomorrow().ok()?));
+    let is_same = match (today.offset(), tomorrow.offset()) {
+        (
+            AmbiguousOffset::Unambiguous { offset: today },
+            AmbiguousOffset::Unambiguous { offset: tomorrow },
+        ) => today == tomorrow,
+        _ => false,
+    };
+    let start = today.compatible().ok().filter(|_| is_same)?;
+    Some(start.as_second())
 }
 
 /// The time zone with this name.
@@ -645,6 +694,15 @@ pub fn words(expressions: &[&str]) -> String {
     let crons: Option<Vec<Cron>> = crons.collect();
     let words = crons.and_then(|crons| in_words(&crons));
     words.unwrap_or_else(|| expressions.join(" and "))
+}
+
+/// Whether it depends on the time zone when these are due. `every 10 minutes` doesn't.
+pub fn has_times(expressions: &[&str]) -> bool {
+    let words = words(expressions);
+    !words.starts_with("every ")
+        || [" at ", " from ", " on "]
+            .iter()
+            .any(|it| words.contains(it))
 }
 
 fn in_words(crons: &[Cron]) -> Option<String> {

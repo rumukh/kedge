@@ -16,7 +16,7 @@ base64.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 if-addrs.workspace = true
 ignore.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 sepulkit-contain.workspace = true
 sepulkit-core.workspace = true
 sepulkit-extensions.workspace = true

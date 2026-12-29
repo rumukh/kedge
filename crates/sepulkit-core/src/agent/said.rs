@@ -12,6 +12,9 @@
 //! Some of it means little alone. A "Yes" needs its question, and what the user has stopped is no
 //! longer a wish. So notes say that, too.
 //!
+//! An automation says the same again and again, and all of that together could crowd out the rest. So
+//! only its last prompt counts.
+//!
 //! Not all of it is in prompts. When users don't allow a call, they can say why, and that's part of
 //! its result. Only the [state](super::state::State::against) knows which results these are. Any file
 //! could have a text in it that looks the same.
@@ -120,6 +123,9 @@ impl Said {
         for (at, message) in history.iter().enumerate() {
             match &**message {
                 Message::User(message) if message.author == Author::User => {
+                    if let Some(automation) = words::automation_of(message) {
+                        said.forget_automation(automation);
+                    }
                     let parts = replace_images(&message.parts, instead_of_image);
                     let mut statement = Statement::new(at, parts);
                     statement.question = question_before(message, &history[..at]);
@@ -147,6 +153,15 @@ impl Said {
             }
         }
         said
+    }
+
+    fn forget_automation(&mut self, id: &str) {
+        let is_from_it = |it: &Statement| words::automation_of(&it.message) == Some(id);
+        if let Some(gap) = &mut self.gap {
+            let before = self.all[..*gap].iter();
+            *gap -= before.filter(|it| is_from_it(it)).count();
+        }
+        self.all.retain(|it| !is_from_it(it));
     }
 
     pub fn is_empty(&self) -> bool {

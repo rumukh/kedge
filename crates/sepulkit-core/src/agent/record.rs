@@ -332,6 +332,8 @@ pub enum FailureKind {
     OutputLimit,
     /// The agent kept making the same failing call.
     Repeating,
+    /// Somebody had set a limit for what it may cost, see [`Input::Halt`](super::Input::Halt).
+    Limit,
     /// Something that only a newer version knows.
     #[serde(other)]
     Other,

@@ -1,0 +1,436 @@
+//! Automations: prompts that start by themselves.
+//!
+//! AHP has nearly everything for them: what an automation is, when it's due, what came of its runs, and
+//! the actions that add and change one. What's here is the rest, in the same way as in
+//! [`extension`](crate::extension):
+//!
+//! | Addition | Why AHP isn't enough |
+//! |---|---|
+//! | [`DefinitionExtra`] in definitions | A run can also wake a session that's there already. A command can look first, so that no model is asked if there's nothing to do. And there's a limit for what it may cost |
+//! | [`EntryExtra`] in entries | Why it has stopped, which times were left out, and what it costs |
+//! | [`RunExtra`] in runs | What came of it, in one line, and what it has cost |
+//! | [`CHANGE_AUTOMATION`] | Whoever adds or changes one gets to know what its command has printed. And agents have to say who they are |
+
+use ahp_types::{
+    actions::StateAction,
+    common::{JsonObject, Uri},
+    state::{
+        AutomationAfterRunsCondition, AutomationDefinition, AutomationDisableCondition,
+        AutomationEntry, AutomationSchedule, AutomationScheduleTrigger, AutomationSessionTemplate,
+        AutomationTrigger, Message, MessageKind, MessageOrigin,
+    },
+};
+use jiff::{Timestamp, Zoned};
+use serde::{Deserialize, Serialize};
+use serde_json::Map;
+
+use crate::{
+    extension::{Cost, from_meta, to_meta},
+    when::{self, Cron, When},
+};
+
+/// AHP's channel for the list of all automations.
+pub const AUTOMATIONS: &str = "ahp-automations://";
+
+/// What the URI of an automation starts with. The rest is a name that whoever adds it makes up.
+pub const AUTOMATION: &str = "ahp-automation:/";
+
+/// The same for a run. The host makes up the rest.
+pub const RUN: &str = "ahp-automation-run:/";
+
+/// How many credits an automation may use in a day if nobody has said anything else.
+pub const LIMIT: u32 = 200;
+
+/// If this is all that the agent has to say at the end of a run, nobody has to look at it.
+pub const NOTHING: &str = "Nothing to report.";
+
+/// Under [`META`](crate::extension::META) in the definition of an automation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionExtra {
+    /// Each run is a prompt for this session. Without it, each gets a session of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uri>,
+    /// A command that looks first, in the folder of the session. The agent only starts if it prints a
+    /// line that it didn't print the last time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<String>,
+    /// So many credits may it use in a day. `null` means as many as it wants.
+    #[serde(default = "usual_limit")]
+    pub limit: Option<u32>,
+    /// It's gone once it has run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
+    /// The time zone of whoever has set it up. A day of the limit goes by this one, and the agent hears
+    /// in it when a run was due. Without it, it's the one of the first schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+}
+
+fn usual_limit() -> Option<u32> {
+    Some(LIMIT)
+}
+
+impl Default for DefinitionExtra {
+    fn default() -> Self {
+        Self {
+            session: None,
+            look: None,
+            limit: usual_limit(),
+            once: false,
+            zone: None,
+        }
+    }
+}
+
+impl DefinitionExtra {
+    pub fn of(definition: &AutomationDefinition) -> Self {
+        from_meta(definition.meta.as_ref()).unwrap_or_default()
+    }
+
+    /// What others have in there stays.
+    pub fn put_into(&self, definition: &mut AutomationDefinition) {
+        let own = to_meta(self).unwrap_or_default();
+        let meta: &mut JsonObject = definition.meta.get_or_insert_default();
+        meta.extend(own);
+    }
+}
+
+/// Under [`META`](crate::extension::META) in the entry of an automation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryExtra {
+    /// Why it has stopped by itself, in words for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// When its command has looked last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked_at: Option<String>,
+    /// The times that were left out since it has begun with its last run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<LeftOut>,
+    /// What it has cost today, and in the last 30 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_of_day: Option<Cost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_of_month: Option<Cost>,
+    /// It has used up what it may use in a day. So it doesn't run any more today.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_at_limit: bool,
+}
+
+impl EntryExtra {
+    pub fn of(entry: &AutomationEntry) -> Self {
+        from_meta(entry.meta.as_ref()).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftOut {
+    pub count: u32,
+    /// When the last one was due.
+    pub last: String,
+    /// Why that one was left out.
+    pub why: LeaveReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LeaveReason {
+    /// The last run wasn't over yet.
+    Running,
+    /// It had reached its limit for the day.
+    Limit,
+    /// It was late, and it only runs in time.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Late,
+}
+
+/// Under [`META`](crate::extension::META) in the summary and in the state of a run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunExtra {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+    /// How the last answer of the agent starts. Empty as long as there's none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub said: String,
+    /// The agent had [nothing](NOTHING) to report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_quiet: bool,
+}
+
+/// A request to [`AUTOMATIONS`] with [`ChangeAutomation`], answered with [`ChangedAutomation`] once
+/// it's saved. If the automation has a new command, that one looks first, and if it doesn't work,
+/// nothing has changed.
+///
+/// It can be repeated like [`DISPATCH`](crate::extension::DISPATCH).
+pub const CHANGE_AUTOMATION: &str = "x-sepulkit/changeAutomation";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeAutomation {
+    pub channel: Uri,
+    /// One of AHP's `automation/createRequested`, `automation/updateRequested` and
+    /// `automation/removed`.
+    pub action: StateAction,
+    /// The session of the agent that wants this. Missing if it's the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uri>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedAutomation {
+    /// Missing if it's gone now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<AutomationEntry>,
+    /// What its command has printed just now. Missing if it didn't look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printed: Option<String>,
+}
+
+/// An automation that starts a new session in some folder. Everything else can be changed after this.
+pub fn define(name: &str, prompt: &str) -> AutomationDefinition {
+    let mut definition = AutomationDefinition {
+        title: name.to_owned(),
+        message: message(prompt),
+        session: AutomationSessionTemplate::default(),
+        enabled: true,
+        triggers: Vec::new(),
+        disable_conditions: None,
+        meta: None,
+    };
+    DefinitionExtra::default().put_into(&mut definition);
+    definition
+}
+
+/// The prompt of an automation.
+pub fn message(prompt: &str) -> Message {
+    Message {
+        text: prompt.to_owned(),
+        origin: MessageOrigin {
+            kind: MessageKind::Automation,
+            extra: Map::new(),
+        },
+        attachments: None,
+        model: None,
+        agent: None,
+        meta: None,
+        extra: Map::new(),
+    }
+}
+
+/// From now on, it's due at these times. With `once`, only until it has run.
+pub fn set_when(definition: &mut AutomationDefinition, when: &When, once: bool) {
+    let triggers = when.expressions.iter().enumerate();
+    let triggers = triggers.map(|(index, expression)| {
+        AutomationTrigger::Schedule(AutomationScheduleTrigger {
+            id: format!("time-{}", index + 1),
+            schedule: AutomationSchedule {
+                expression: expression.clone(),
+                time_zone: when.zone.clone(),
+                extra: Map::new(),
+            },
+            misfire_policy: None,
+            extra: Map::new(),
+        })
+    });
+    definition.triggers = triggers.collect();
+    let once = once || when.once;
+    // Other clients understand this one.
+    let only_once = AutomationDisableCondition::AfterRuns(AutomationAfterRunsCondition {
+        max: 1,
+        extra: Map::new(),
+    });
+    definition.disable_conditions = once.then(|| vec![only_once]);
+    let extra = DefinitionExtra {
+        once,
+        ..DefinitionExtra::of(definition)
+    };
+    extra.put_into(definition);
+}
+
+/// Whether it can run more than once by itself. The user has to know about these.
+pub fn repeats(definition: &AutomationDefinition) -> bool {
+    let is_single = |it: &AutomationDisableCondition| match it {
+        AutomationDisableCondition::AfterRuns(it) => it.max <= 1,
+        _ => false,
+    };
+    let mut conditions = definition.disable_conditions.iter().flatten();
+    !definition.triggers.is_empty() && !conditions.any(is_single)
+}
+
+/// When it's due, in words: `every weekday at 9:00`, `every 2 minutes, until it has run once` or
+/// `tomorrow at 18:00`. `next` is its next time. `now` is for whoever reads this. If that's another
+/// time zone, it says which one it means.
+pub fn describe_when(
+    definition: &AutomationDefinition,
+    next: Option<Timestamp>,
+    now: &Zoned,
+) -> String {
+    let schedules = definition.triggers.iter().filter_map(|it| match it {
+        AutomationTrigger::Schedule(it) => Some(&it.schedule),
+        _ => None,
+    });
+    let schedules: Vec<&AutomationSchedule> = schedules.collect();
+    let is_single = |it: &&AutomationSchedule| {
+        let cron = it.expression.parse::<Cron>();
+        cron.is_ok_and(|cron| cron.is_on_one_day())
+    };
+    let once = !repeats(definition);
+    if once && schedules.len() == 1 && schedules.iter().all(is_single) {
+        // It's saved in UTC, but nobody has said it like that.
+        return next.map_or_else(|| "once".into(), |next| when::moment(next, now));
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut rest = &schedules[..];
+    while let Some(first) = rest.first() {
+        let is_same = |it: &&&AutomationSchedule| it.time_zone == first.time_zone;
+        let (same, others) = rest.split_at(rest.iter().take_while(is_same).count());
+        let expressions: Vec<&str> = same.iter().map(|it| it.expression.as_str()).collect();
+        let is_here = when::name_of(now.time_zone()) == first.time_zone;
+        let zone = match is_here || !when::has_times(&expressions) {
+            true => String::new(),
+            false => format!(" ({})", first.time_zone),
+        };
+        words.push(format!("{}{zone}", when::words(&expressions)));
+        rest = others;
+    }
+    match words.is_empty() {
+        true => "only when somebody runs it".into(),
+        false if once => format!("{}, until it has run once", words.join(" and ")),
+        false => words.join(" and "),
+    }
+}
+
+/// Whether somebody who has said this has nothing to report. Agents don't always write it exactly like
+/// this.
+pub fn is_nothing(answer: &str) -> bool {
+    let plain = |text: &str| {
+        let letters = text.chars().filter(|it| it.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect::<String>()
+    };
+    plain(answer) == plain(NOTHING)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::extension::META;
+
+    fn now() -> Zoned {
+        "2026-12-29T18:53:36+01:00[Europe/Berlin]".parse().unwrap()
+    }
+
+    #[test]
+    fn an_automation_says_when_it_is_due() {
+        for (text, once, expected) in [
+            ("every weekday at 9", false, "every weekday at 9:00"),
+            (
+                "every 2 minutes",
+                true,
+                "every 2 minutes, until it has run once",
+            ),
+            ("tomorrow at 18:00", false, "tomorrow at 18:00"),
+            ("in 20 minutes", false, "today at 19:14"),
+        ] {
+            let when = When::read(text, &now()).unwrap();
+            let mut definition = define("CI", "Look at it");
+            set_when(&mut definition, &when, once);
+            let next = when.next(now().timestamp());
+            assert_eq!(describe_when(&definition, next, &now()), expected);
+            assert_eq!(repeats(&definition), !once && !when.once, "{text}");
+            // Whatever is in it travels as JSON.
+            let sent = serde_json::to_string(&definition).unwrap();
+            let received: AutomationDefinition = serde_json::from_str(&sent).unwrap();
+            assert_eq!(received, definition);
+        }
+        let by_hand = define("CI", "Look at it");
+        let expected = "only when somebody runs it";
+        assert_eq!(describe_when(&by_hand, None, &now()), expected);
+        assert!(!repeats(&by_hand));
+    }
+
+    #[test]
+    fn whoever_is_elsewhere_sees_whose_time_it_is() {
+        let mut definition = define("Issues", "Look at the new ones");
+        let there: Zoned = "2026-12-29T09:00:00-08:00[America/Los_Angeles]"
+            .parse()
+            .unwrap();
+        for (text, expected) in [
+            (
+                "every weekday at 9:00",
+                "every weekday at 9:00 (Europe/Berlin)",
+            ),
+            // That's the same everywhere.
+            ("every 10 minutes", "every 10 minutes"),
+            // It's a single moment, so it's shown in the time of whoever looks.
+            ("tomorrow at 18:00", "tomorrow at 9:00"),
+        ] {
+            let when = When::read(text, &now()).unwrap();
+            set_when(&mut definition, &when, false);
+            let next = when.next(now().timestamp());
+            assert_eq!(describe_when(&definition, next, &there), expected);
+        }
+        // Another client can mix several.
+        let mut definition = define("Issues", "Look at the new ones");
+        let schedule = |expression: &str, zone: &str| {
+            json!({
+                "kind": "schedule",
+                "id": expression,
+                "schedule": { "expression": expression, "timeZone": zone },
+            })
+        };
+        let triggers = json!([
+            schedule("0 9 * * *", "Europe/Berlin"),
+            schedule("0 17 * * *", "Europe/Berlin"),
+            schedule("0 9 * * *", "Asia/Tokyo"),
+        ]);
+        definition.triggers = serde_json::from_value(triggers).unwrap();
+        assert_eq!(
+            describe_when(&definition, None, &now()),
+            "every day at 9:00 and 17:00 and every day at 9:00 (Asia/Tokyo)"
+        );
+    }
+
+    #[test]
+    fn without_a_word_about_it_there_is_a_limit() {
+        let read = |own: serde_json::Value| {
+            let mut definition = define("CI", "Look at it");
+            definition.meta = Some(Map::from_iter([
+                (META.into(), own),
+                ("other".into(), 1.into()),
+            ]));
+            definition
+        };
+        let limit = |own| DefinitionExtra::of(&read(own)).limit;
+        assert_eq!(limit(json!({})), Some(LIMIT));
+        assert_eq!(limit(json!({ "limit": 5 })), Some(5));
+        assert_eq!(limit(json!({ "limit": null })), None);
+
+        // What it says stays the same on its way, and so does what others have in there.
+        let mut definition = read(json!({}));
+        let without = DefinitionExtra {
+            limit: None,
+            ..DefinitionExtra::default()
+        };
+        without.put_into(&mut definition);
+        assert_eq!(DefinitionExtra::of(&definition), without);
+        assert_eq!(definition.meta.unwrap()["other"], 1);
+    }
+
+    #[test]
+    fn nothing_can_be_said_in_several_ways() {
+        for answer in [NOTHING, "nothing to report", "**Nothing to report.**\n"] {
+            assert!(is_nothing(answer), "{answer}");
+        }
+        for answer in ["", "Nothing to report, except for the build."] {
+            assert!(!is_nothing(answer), "{answer}");
+        }
+    }
+}

@@ -72,6 +72,8 @@ struct Live {
     refreshing: Option<RequestId>,
     asking: Option<Asking>,
     work: HashMap<ExecutionId, Progress>,
+    /// This turn has to end after its step, see [`Input::Halt`].
+    halted: Option<(PromptId, String)>,
     /// When the host wakes us.
     wake: Option<Timestamp>,
 }
@@ -408,8 +410,16 @@ impl Agent {
                 Some(running) if running.id == turn => Ok(Taken::Already),
                 _ => Err(Refusal::NotRunning),
             },
+            Input::Halt { turn, message } => match &self.state.carried.turn {
+                Some(running) if running.id == turn => {
+                    self.live.halted = Some((turn, message));
+                    Ok(Taken::Done)
+                }
+                _ => Err(Refusal::NotRunning),
+            },
             Input::Resume { turn } => match &self.state.carried.failed {
                 Some(failed) if failed.id == turn => {
+                    self.live.halted = None;
                     self.save(fx, Record::TurnResumed { turn, by: fx.by });
                     fx.events.push(Event::TurnResumed { turn });
                     Ok(Taken::Done)
@@ -1092,6 +1102,12 @@ impl Agent {
                 return self.consult(fx);
             }
             self.end_turn(fx, TurnEnd::Completed);
+            return Next::Again;
+        }
+        if let Some((halted, message)) = self.live.halted.take()
+            && halted == turn.id
+        {
+            self.fail_turn(fx, FailureKind::Limit, message);
             return Next::Again;
         }
         let limits = &self.setup.limits;

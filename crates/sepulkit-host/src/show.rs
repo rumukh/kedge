@@ -348,6 +348,7 @@ fn error(failure: &Failure) -> ErrorResponsePart {
         FailureKind::Protocol => "protocol",
         FailureKind::OutputLimit => "outputLimit",
         FailureKind::Repeating => "repeating",
+        FailureKind::Limit => "limit",
         FailureKind::Other => "other",
     };
     ErrorResponsePart {
