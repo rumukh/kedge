@@ -1,9 +1,12 @@
-//! Makes images fit for every model.
+//! Makes images fit for every model, and small enough for a client that's far away.
 //!
 //! A server refuses a request with an image that's too large, and the image stays in the history.
 //! So the session would be stuck for good.
 
-use std::io::Cursor;
+use std::{
+    io::Cursor,
+    sync::{Mutex, PoisonError},
+};
 
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
@@ -140,6 +143,102 @@ pub fn prepare(bytes: Vec<u8>, format: ImageFormat) -> Result<Picture, String> {
     }
 }
 
+/// An image for a screen.
+#[derive(Debug)]
+pub struct Smaller {
+    pub bytes: Vec<u8>,
+    pub media_type: &'static str,
+    /// How large the original is.
+    pub size: (u32, u32),
+}
+
+/// The same limit as in the desktop app, so that both show the same images. It's enough for a photo
+/// with 50 million pixels.
+const MEMORY_FOR_SCREEN: u64 = 200 << 20;
+
+/// If they need more than this, only one is decoded at a time.
+const LARGE: u64 = 40 << 20;
+
+/// Makes an image so small that it fits into `most`. The result is always a PNG, a JPEG or a WebP,
+/// because every client can show those. If the image is one of them and fits already, it stays as it
+/// is. The error is for the user.
+pub fn shrink(bytes: Vec<u8>, most: (u32, u32)) -> Result<Smaller, &'static str> {
+    const UNKNOWN: &str = "Kedge can't show this kind of picture.";
+    const DAMAGED: &str = "This picture is damaged.";
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    let most = (most.0.max(1), most.1.max(1));
+    let format = format(&bytes).ok_or(UNKNOWN)?;
+    let media_type = match format {
+        ImageFormat::Png => Some("image/png"),
+        ImageFormat::Jpeg => Some("image/jpeg"),
+        ImageFormat::WebP => Some("image/webp"),
+        ImageFormat::Gif => None,
+        _ => return Err(UNKNOWN),
+    };
+    let size = size(&bytes).ok_or(DAMAGED)?;
+    if let Some(media_type) = media_type
+        && size.0 <= most.0
+        && size.1 <= most.1
+    {
+        return Ok(Smaller {
+            bytes,
+            media_type,
+            size,
+        });
+    }
+    let reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    let mut decoder = reader.into_decoder().map_err(|_| DAMAGED)?;
+    let needed = decoder.total_bytes();
+    if needed > MEMORY_FOR_SCREEN {
+        return Err("This picture is too large.");
+    }
+    let _alone =
+        (needed > LARGE).then(|| ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner));
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| DAMAGED)?;
+    image.apply_orientation(orientation);
+    let (bytes, media_type) = encode_small(&fit(image, most)).map_err(|_| DAMAGED)?;
+    Ok(Smaller {
+        bytes,
+        media_type,
+        size,
+    })
+}
+
+/// Keeps the proportions, and never makes an image larger.
+fn fit(image: DynamicImage, most: (u32, u32)) -> DynamicImage {
+    let (width, height) = (image.width(), image.height());
+    let share = |most: u32, side: u32| f64::from(most) / f64::from(side.max(1));
+    let factor = share(most.0, width).min(share(most.1, height));
+    if factor >= 1.0 {
+        return image;
+    }
+    let side = |side: u32| ((f64::from(side) * factor).round() as u32).max(1);
+    let (new_width, new_height) = (side(width), side(height));
+    // This one takes next to no memory, but it isn't as good. So the last step is another one.
+    let image = match factor < 0.25 {
+        true => image.thumbnail_exact((new_width * 2).min(width), (new_height * 2).min(height)),
+        false => image,
+    };
+    image.resize_exact(new_width, new_height, FilterType::Triangle)
+}
+
+/// A JPEG is the smallest, but nothing in it can be transparent.
+fn encode_small(image: &DynamicImage) -> Result<(Vec<u8>, &'static str), image::ImageError> {
+    let mut bytes = Vec::new();
+    if image.color().has_alpha() {
+        let image = image.to_rgba8();
+        if image.pixels().any(|pixel| pixel.0[3] < u8::MAX) {
+            image.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)?;
+            return Ok((bytes, "image/png"));
+        }
+    }
+    let encoder = JpegEncoder::new_with_quality(&mut bytes, 85);
+    image.to_rgb8().write_with_encoder(encoder)?;
+    Ok((bytes, "image/jpeg"))
+}
+
 /// Screenshots stay sharp, photos stay small.
 fn encode(
     image: &DynamicImage,
@@ -201,6 +300,67 @@ mod tests {
         assert_eq!(format(&result.bytes), Some(ImageFormat::Png));
         assert_eq!(result.media_type, "image/png");
         assert_eq!(result.note, "Image, 20 x 10 pixels");
+    }
+
+    /// Every client can show these, and none of them gets more pixels than it can use.
+    #[test]
+    fn a_client_gets_an_image_in_its_size() {
+        use ImageFormat::{Gif, Jpeg, Png, WebP};
+        for (from, most, expected, new_size) in [
+            // It fits, so it's the original.
+            (Png, (300, 200), "image/png", (300, 200)),
+            (Jpeg, (999, 999), "image/jpeg", (300, 200)),
+            (WebP, (300, 999), "image/webp", (300, 200)),
+            (Png, (150, 999), "image/jpeg", (150, 100)),
+            (WebP, (999, 50), "image/jpeg", (75, 50)),
+            (Jpeg, (30, 30), "image/jpeg", (30, 20)),
+            (Gif, (999, 999), "image/jpeg", (300, 200)),
+            (Gif, (0, 0), "image/jpeg", (1, 1)),
+        ] {
+            let original = picture(300, 200, from);
+            let smaller = shrink(original.clone(), most).unwrap();
+            assert_eq!(smaller.size, (300, 200));
+            assert_eq!(smaller.media_type, expected, "{from:?} in {most:?}");
+            assert_eq!(size(&smaller.bytes), Some(new_size), "{from:?} in {most:?}");
+            let is_same = new_size == (300, 200) && from != Gif;
+            assert_eq!(smaller.bytes == original, is_same, "{from:?} in {most:?}");
+        }
+
+        // What's transparent stays like that.
+        let clear = image::RgbaImage::from_fn(300, 200, |x, _| image::Rgba([9, 9, 9, x as u8]));
+        let mut bytes = Vec::new();
+        let mut file = Cursor::new(&mut bytes);
+        clear.write_to(&mut file, Png).unwrap();
+        assert_eq!(shrink(bytes, (30, 30)).unwrap().media_type, "image/png");
+
+        for (bytes, expected) in [
+            (b"<svg/>".to_vec(), "Kedge can't show this kind of picture."),
+            (
+                b"BM\0\0\0\0".to_vec(),
+                "Kedge can't show this kind of picture.",
+            ),
+            (b"\x89PNG\r\n\x1a\n".to_vec(), "This picture is damaged."),
+            (
+                picture(300, 200, Png)[..500].to_vec(),
+                "This picture is damaged.",
+            ),
+        ] {
+            assert_eq!(shrink(bytes, (30, 30)).unwrap_err(), expected);
+        }
+    }
+
+    /// The camera was held upright, and only a note in the file says so.
+    #[test]
+    fn a_photo_is_the_right_way_up() {
+        let mut photo = Vec::new();
+        let mut encoder = JpegEncoder::new(&mut photo);
+        // An EXIF note with nothing but the orientation 6: turn it by 90 degrees.
+        let note = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+        image::ImageEncoder::set_exif_metadata(&mut encoder, note).unwrap();
+        encoder.encode_image(&RgbImage::new(300, 200)).unwrap();
+        let smaller = shrink(photo, (100, 100)).unwrap();
+        assert_eq!(smaller.size, (200, 300));
+        assert_eq!(size(&smaller.bytes), Some((67, 100)));
     }
 
     #[test]
@@ -267,6 +427,7 @@ mod tests {
                 bytes.extend(content);
                 bytes.extend((!checksum).to_be_bytes());
             }
+            assert!(shrink(bytes.clone(), (100, 100)).is_err());
             let problem = prepare(bytes, ImageFormat::Png).err().unwrap();
             let expected = format!("too large: {width} x {height}");
             assert!(problem.contains(&expected), "{problem}");

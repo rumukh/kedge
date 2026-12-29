@@ -99,7 +99,7 @@ ahp-types.workspace = true
 base64.workspace = true
 flate2.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 kedge-editor.workspace = true
 kedge-package.workspace = true
 kedge-panels.workspace = true

@@ -16,6 +16,7 @@ use kedge_link::{
         CHANGE_DEVICE, ChangeDevice, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, RemoveDevice,
         Rights, StartPairing,
     },
+    extension::READ_IMAGE,
     remote::{
         key::DeviceKey,
         known::Known,
@@ -33,7 +34,7 @@ use tokio::runtime;
 use crate::{
     driver::{Driver, Part, Test, play as play_with},
     pair::{self, Pair, Weather, introduce},
-    published,
+    pictures, published,
     rig::{Follower, Rig, calls, eventually, options},
     tests::{
         asked, beside_the_text, change_first_line, data, draft, into_the_text, is_called, project,
@@ -47,10 +48,15 @@ pub const ALL: &[Test] = &[
             let mut owner = pair.server.client().await;
             make_session(&mut owner, &pair.server, "Made there").await;
             pair.server.file("only-there.txt", "");
+            let page = pictures::window(3, 1_200, 800);
+            fs::write(pair.server.project().join("page.png"), page).unwrap();
             let part = Part::start(&pair.laptop, "devices/there");
             pair.laptop.wait_for_file("works");
             assert!(pair.server.ledger().contains_key("mark"));
             assert!(pair.laptop.ledger().is_empty());
+            // The image came in the size in which it was shown.
+            let log = pair.laptop.place.logs().join("desktop.log");
+            assert!(fs::read_to_string(log).unwrap().contains(READ_IMAGE));
             pair.line.set(Weather::Gone);
             pair.laptop.wait_for_file("waits");
             assert!(!pair.server.ledger().contains_key("later"));
@@ -391,7 +397,8 @@ async fn work_there(app: &mut Driver) {
     assert!(app.is_there("device"));
 
     let ask = call("run", json!({ "id": "mark", "ask": true }));
-    send(app, "Do it there", &[ask, say("Done")]).await;
+    let answer = say("This is the page there:\n\n![The page](page.png)");
+    send(app, "Do it there", &[ask, answer]).await;
     app.until_it("a question", |frame, cx| {
         state_of(frame, "Made there", cx) == Some(State::Asks)
     })
@@ -404,6 +411,8 @@ async fn work_there(app: &mut Driver) {
     app.picture("question");
     app.answer(true).await;
     app.until_turns(2).await;
+    app.until_images(1).await;
+    app.picture("image");
 
     // The files are those of the server.
     app.write("@only-th");

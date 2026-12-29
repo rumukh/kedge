@@ -43,6 +43,7 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | `x-kedge/import` | Kedge looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
 | `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 | `x-kedge/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
+| `x-kedge/readImage` | An image of a conversation with as many pixels as the client can use, always as PNG, JPEG or WebP. `resourceRead` has all of it, and a screenshot can take seconds on a slow line |
 | The channel `x-kedge-extensions://`, and one for each open panel that starts with `x-kedge-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
 | The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, which version of Kedge runs, and restarting the host |
 | `x-kedge/changeVersion` and `x-kedge/decideChange` | [Changing Kedge to another version](design.md#handover-to-a-new-version), and what to do about commands that are still running. If another version has come in since the client looked, nothing happens, and the answer says which one. How it goes on is in the state of the host, and clients connect again to the next one |

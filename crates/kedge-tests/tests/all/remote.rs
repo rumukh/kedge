@@ -13,14 +13,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::errors::ahp_error_codes::PERMISSION_DENIED;
+use ahp_types::{
+    errors::{ahp_error_codes::PERMISSION_DENIED, json_rpc_error_codes::INVALID_PARAMS},
+    state::ResponsePart,
+};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_link::{
     client::{Event, Failure, NOT_WELCOME, Target},
     devices::{
         CHANGE_DEVICE, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, Rights, STOP_PAIRING,
         StartPairing,
     },
-    extension::{self, HOST, SignIn},
+    extension::{self, HOST, ImageExtra, ReadImage, SignIn, SmallerImage},
     extensions::{self, EXTENSIONS, Panel},
     files,
     remote::{
@@ -41,7 +45,7 @@ use tokio::{
 
 use crate::{
     cli::{Done, end, start},
-    copilot::Copilot,
+    copilot::{Copilot, drawn},
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
     pair::{self, Pair, Weather},
     raw::Raw,
@@ -596,6 +600,58 @@ async fn a_lost_device_is_out_at_once() {
     let phone_id = DeviceKey::load(&phone.place.folder).unwrap().public().id();
     fine(&mut phone.kedge(&["--on", "server", "devices", "revoke", phone_id.as_str()]));
     assert_eq!(run(&mut phone.kedge(&["--on", "server", "list"])).code, 1);
+}
+
+/// A screenshot can have several megabytes, and a phone shows a tenth of its pixels.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_gets_images_in_its_size() {
+    let pair = Pair::with_rights(Rights::ViewOnly).await;
+    let mut owner = pair.server.client().await;
+    let talk = owner.new_session(&pair.server).await;
+    let large = drawn(3_000, 2_000);
+    std::fs::write(pair.server.project().join("page.png"), &large).unwrap();
+    let answer = say("![The page](page.png)\n\n![Nothing](nothing.png)");
+    let turn = owner.ask(&talk, &prompt("Show it", &[answer])).await;
+    let images = turn.response_parts.iter().filter_map(|part| match part {
+        ResponsePart::ContentRef(image) => Some(image.uri.clone()),
+        _ => None,
+    });
+    let images: Vec<String> = images.collect();
+    let [page, nothing] = &images[..] else {
+        panic!("{images:?}");
+    };
+
+    let phone = pair.client().await;
+    let read = |uri: &str, width: u32, height: u32| {
+        let params = ReadImage {
+            channel: talk.chat.clone(),
+            uri: uri.to_owned(),
+            width,
+            height,
+        };
+        phone
+            .client
+            .request::<SmallerImage>(extension::READ_IMAGE, params)
+    };
+    let size = ImageExtra {
+        width: 3_000,
+        height: 2_000,
+    };
+    let content = |image: &SmallerImage| BASE64_STANDARD.decode(&image.data).unwrap();
+    let small = read(page, 300, 300).await.unwrap();
+    assert_eq!((&*small.content_type, small.size), ("image/jpeg", size));
+    let decoded = image::load_from_memory(&content(&small)).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (300, 200));
+    let whole = read(page, 3_000, 2_000).await.unwrap();
+    assert_eq!((&*whole.content_type, whole.size), ("image/png", size));
+    assert_eq!(content(&whole), large);
+
+    let missing = read(nothing, 300, 300).await.unwrap_err();
+    assert_eq!(missing.to_string(), "Kedge didn't find this image.");
+    for other in ["file:///etc/passwd", "https://example.com/a.png", ""] {
+        let refused = read(other, 300, 300).await.unwrap_err();
+        assert_eq!(refused.code(), Some(INVALID_PARAMS), "{other}");
+    }
 }
 
 /// Each of these requests takes half a minute, because the image may still be imported. Together,

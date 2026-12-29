@@ -12,6 +12,7 @@
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 //! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
+//! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
@@ -205,6 +206,33 @@ pub struct FoundFile {
     /// From the folder on, with `/`.
     pub path: String,
     pub is_folder: bool,
+}
+
+/// A request with [`ReadImage`], answered with [`SmallerImage`]. It's for images of conversations, and
+/// for clients on other devices above all. Here, `resourceRead` is quicker.
+pub const READ_IMAGE: &str = "x-kedge/readImage";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadImage {
+    pub channel: Uri,
+    pub uri: Uri,
+    /// How many pixels the client can use at most. The image keeps its proportions.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// If the original is a PNG, a JPEG or a WebP and small enough, it's that. Otherwise, it's a smaller
+/// one, and always one of these three.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmallerImage {
+    /// In Base64.
+    pub data: String,
+    pub content_type: String,
+    /// How large the original is.
+    #[serde(flatten)]
+    pub size: ImageExtra,
 }
 
 /// A request with [`AddFile`], answered with [`AddedFile`]. It gives the agent of a session a file

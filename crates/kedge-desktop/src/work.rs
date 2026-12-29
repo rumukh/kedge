@@ -8,13 +8,13 @@ use std::{fs, io, path::Path, time::Duration};
 use ahp_types::{
     actions::StateAction,
     commands::{
-        ResourceListResult, ResourceReadParams, ResourceReadResult, ResourceResolveResult,
-        ResourceType,
+        ContentEncoding, ResourceListResult, ResourceReadParams, ResourceReadResult,
+        ResourceResolveResult, ResourceType,
     },
     common::Uri,
     errors::{
         ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
-        json_rpc_error_codes::INTERNAL_ERROR,
+        json_rpc_error_codes::{INTERNAL_ERROR, METHOD_NOT_FOUND},
     },
     state::{Message, ModelSelection, PendingMessageKind},
 };
@@ -27,8 +27,8 @@ use kedge_link::{
         Rights, STOP_PAIRING, StartPairing, StopPairing, TakenBack,
     },
     extension::{
-        self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder,
-        UseModel,
+        self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, ReadImage, SmallerImage,
+        StartSignIn, TrustFolder, UseModel,
     },
     files,
     remote::key::DeviceId,
@@ -37,6 +37,7 @@ use kedge_link::{
         Updated, WINDOW_WORKS, WindowWorks,
     },
 };
+use kedge_transcript::gallery::Order;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
@@ -276,6 +277,38 @@ impl Link {
 
     pub async fn read(&self, params: ResourceReadParams) -> Result<ResourceReadResult, Failure> {
         self.request("resourceRead", params).await
+    }
+
+    /// An image for a conversation. If the host `is_far`, only as many pixels come as anybody can see,
+    /// because all of a screenshot can take seconds on a slow line.
+    pub async fn read_image(
+        &self,
+        order: Order,
+        chat: Uri,
+        is_far: bool,
+    ) -> Result<ResourceReadResult, Failure> {
+        if is_far {
+            let params = ReadImage {
+                channel: chat.clone(),
+                uri: order.read.uri.clone(),
+                width: order.most.0,
+                height: order.most.1,
+            };
+            let smaller = self.request::<SmallerImage>(extension::READ_IMAGE, params);
+            match smaller.await {
+                // An older version of Kedge runs there.
+                Err(failure) if failure.code() == Some(METHOD_NOT_FOUND) => {}
+                smaller => {
+                    return smaller.map(|image| ResourceReadResult {
+                        data: image.data,
+                        encoding: ContentEncoding::Base64,
+                        content_type: Some(image.content_type),
+                        size: None,
+                    });
+                }
+            }
+        }
+        self.read(order.params(chat)).await
     }
 
     /// What fits to this text in a folder of the host. If it isn't complete, there may be more the
