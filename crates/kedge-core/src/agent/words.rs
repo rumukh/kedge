@@ -1,10 +1,14 @@
 //! Everything Kedge itself says to a model.
 //!
-//! Changing a text is safe. What was already sent is saved word for word and stays as it was.
+//! What was already sent is saved word for word and stays as it was. So changing a text is safe, except
+//! for those that [`said`](super::said) looks for: [`NOT_ALLOWED`], [`STOPPED`], [`ASKED`] and
+//! [`PROMPTS_MISSING`]. It wouldn't recognise the old ones any more, and then the next fresh stretch
+//! wouldn't have what they say.
 
 use std::path::Path;
 
-use crate::message::{Author, Part, UserMessage};
+use super::context::shorten;
+use crate::message::{Author, Part, ToolCall, UserMessage};
 
 pub(super) fn note(text: impl Into<String>) -> UserMessage {
     UserMessage {
@@ -48,11 +52,26 @@ pub(super) const APPROVAL_IS_GONE: &str = "Not run: this was approved from a dev
      allowed to do that any more. If you still need it, make the same call again, so that the user \
      can decide.";
 
+/// What they've said follows.
+const NOT_ALLOWED: &str = "Not run: the user didn't allow it. They say: ";
+
 pub(super) fn denied(message: Option<&str>) -> String {
     match message {
-        Some(message) => format!("Not run: the user didn't allow it. They say: {message}"),
+        Some(message) => format!("{NOT_ALLOWED}{message}"),
         None => "Not run: the user didn't allow it.".into(),
     }
+}
+
+/// What the user has said against a call, as a prompt. `result` is what the model has got instead of
+/// an output. `None` if they haven't said anything.
+pub(super) fn said_against(call: Option<&ToolCall>, result: &str) -> Option<String> {
+    let said = result.strip_prefix(NOT_ALLOWED)?;
+    let call = call.map_or("something".into(), |call| {
+        format!("`{}` with {}", call.name, shorten(&call.arguments, 200))
+    });
+    Some(format!(
+        "When you wanted to call {call}, I didn't allow it: {said}"
+    ))
 }
 
 pub(super) fn broken_arguments(problem: &str) -> String {
@@ -129,13 +148,37 @@ fn size(bytes: usize) -> String {
     }
 }
 
+/// In the place of prompts in the middle of a very long conversation.
+pub(super) const PROMPTS_MISSING: &str =
+    "[Some of the user's prompts are missing here, because there were too many of them.]";
+
+/// The question follows, or whatever the agent had said last.
+const ASKED: &str = "Before the user's next prompt, you had asked:\n";
+
+/// Comes before an answer when everything else from that time is gone.
+pub(super) fn asked(question: &str) -> String {
+    format!("{ASKED}{question}")
+}
+
+/// The question in such a note.
+pub(super) fn asked_in(note: &UserMessage) -> Option<&str> {
+    match &note.parts[..] {
+        [Part::Text(text)] => text.strip_prefix(ASKED),
+        _ => None,
+    }
+}
+
 pub(super) const SUMMARISE: &str = "\
 This conversation has become too long. Write a summary that replaces everything up to here. You'll \
-go on working with nothing but this summary, the user's latest prompts and your most recent steps.
+go on working with nothing but this summary, your most recent steps and the user's prompts. Long \
+prompts are cut in the middle, and if there are very many, some are missing.
 
 Don't call any tools, and write only the summary. It has to say:
 
-- What the user wants, including every wish, decision and limit they have named.
+- What the user has decided: every wish, rule and limit that still counts, and what it's about. That \
+includes small things, things from long ago, and everything that an earlier summary says about it. \
+If a later decision changes an earlier one, say what counts now, and for what. Often, only a part \
+changes, and the earlier one still counts for the rest.
 - What has been done and found out, with exact file paths, commands, names, numbers and error \
 messages.
 - What didn't work and why, so that nobody tries it again.
@@ -146,8 +189,8 @@ Leave out what can easily be looked up again, such as the content of files.";
 /// For a model that hasn't got the conversation itself.
 pub(super) fn summarise_told(told: &str) -> String {
     format!(
-        "This is what has happened in this conversation so far. Long texts and most outputs are cut \
-         or missing.\n\n<conversation>\n{told}\n</conversation>\n\n{SUMMARISE}"
+        "This is what has happened in this conversation so far. Long texts are cut, and most outputs \
+         are missing.\n\n<conversation>\n{told}\n</conversation>\n\n{SUMMARISE}"
     )
 }
 
@@ -176,13 +219,57 @@ pub(super) fn told_call(tool: &str, arguments: &str, output: &str, has_failed: b
 
 pub(super) const TOLD_IMAGE: &str = "[An image.]";
 
-pub(super) const TOLD_GAP: &str = "[There was more here, but it's too long.]";
+/// Before the first thing that isn't missing.
+pub(super) const TOLD_GAP: &str =
+    "[What else has happened up to here is missing, because it's too long.]";
 
-pub(super) fn summary(text: &str) -> String {
+/// The user's prompts that come before a summary.
+#[derive(Clone, Copy)]
+pub(super) enum Older {
+    Nothing,
+    Prompts,
+    /// What follows after the summary has no other prompt, so it belongs to the last one of these.
+    /// Most of the time, the agent is still at work on it.
+    AtWork,
+}
+
+impl Older {
+    /// Whether there are prompts before the summary, and after it.
+    pub fn new(before: bool, after: bool) -> Self {
+        match (before, after) {
+            (false, _) => Self::Nothing,
+            (true, true) => Self::Prompts,
+            (true, false) => Self::AtWork,
+        }
+    }
+
+    /// How to read them. Otherwise, an agent could begin again with something that was done long ago.
+    fn about(self) -> &'static str {
+        match self {
+            Self::Nothing => "",
+            Self::Prompts | Self::AtWork => {
+                " The messages before this one are the user's prompts from the older part, in their \
+                 own words and in this order. What they decide still counts, except for what a later \
+                 one has changed. What they ask for may be done already, so check that before you \
+                 begin with any of it."
+            }
+        }
+    }
+
+    /// Goes behind the last sentence about what follows.
+    fn about_the_rest(self) -> &'static str {
+        match self {
+            Self::Nothing | Self::Prompts => "",
+            Self::AtWork => " All of that belongs to the last of these prompts.",
+        }
+    }
+}
+
+pub(super) fn summary(text: &str, older: Older) -> String {
+    let (prompts, rest) = (older.about(), older.about_the_rest());
     format!(
-        "The conversation became too long. This summary replaces its older part. The user's \
-         prompts before this message are in their own words.\n\n{text}\n\nThe most recent steps \
-         follow unchanged."
+        "The conversation became too long, so this summary replaces its older part.{prompts}\n\n\
+         {text}\n\nThe most recent steps follow unchanged.{rest}"
     )
 }
 
@@ -199,16 +286,14 @@ pub(super) fn adopted(
     from: &str,
     summary: Option<&str>,
     is_cut: bool,
-    has_prompts: bool,
+    older: Older,
     files: &str,
 ) -> String {
     let mut text = format!(
         "This conversation began in {from}, and now it goes on in Kedge. You're the same agent, but \
          your tools are different ones. Notes like this one say what the old tools did.{files}"
     );
-    if has_prompts {
-        text += " The prompts before this message are older ones, in the user's own words.";
-    }
+    text += older.about();
     match (summary, is_cut) {
         (Some(summary), _) => {
             text += &format!(
@@ -228,7 +313,7 @@ pub(super) fn adopted(
         }
         (None, false) => {}
     }
-    text
+    text + older.about_the_rest()
 }
 
 pub(super) fn adopted_files(from: &str, folder: &str, names: &[&str]) -> String {

@@ -108,6 +108,44 @@ fn nothing_moves_when_an_image_arrives(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_answer_shows_its_images(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Draw");
+        chat.say("Above\n![Cat](cat.png)\nBetween\n\n- One\n\n  ![Dog](dog.png)\n\nBelow");
+    });
+    let line = user.place("Between").y - user.place("Above").y;
+    let find = |chat: &mut Chat| {
+        chat.find_image("cat.png", "x:/cat", Some((90, 60)));
+        chat.find_image("dog.png", "x:/dog", Some((30, 30)));
+        chat.end(10);
+    };
+    user.change(find);
+    // Two rows have an image with this number, and the last one is drawn last.
+    let [above, between, one, below] =
+        ["Above", "Between", "One", "Below"].map(|text| user.place(text));
+    let dog = user.button("image 0").unwrap();
+    assert_eq!(dog.size, size(px(30.0), px(30.0)));
+    assert!(one.y < dog.top() && dog.bottom() < below.y);
+    // It's a part of the item.
+    assert!(above.x < dog.left() && dog.left() <= one.x + px(1.0));
+    // The image has taken the place of the line with its name.
+    let space = between.y - above.y - line;
+    assert!(
+        px(60.0) - line / 2.0 < space && space < px(90.0),
+        "{space:?}"
+    );
+    assert_eq!(send_all(&mut user), ["x:/cat", "x:/dog"]);
+    assert_eq!(user.place("Below"), below);
+
+    // With the keyboard, nobody gets to a link that isn't visible.
+    user.keys("home tab");
+    user.wait(100);
+    assert_eq!(user.current().map(|(_, spot)| spot), Some(Spot::Image(0)));
+    user.keys("enter");
+    assert_eq!(look(&mut user), (vec!["Cat".into(), "Dog".into()], 0));
+}
+
+#[gpui::test]
 fn only_what_somebody_is_about_to_see_is_loaded(cx: &mut TestAppContext) {
     let mut user = User::new(cx, |chat| {
         for turn in 0..300 {

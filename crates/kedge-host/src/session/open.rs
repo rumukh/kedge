@@ -489,7 +489,8 @@ impl Open {
             Action::Ask { id, request } => {
                 (self.host.warm_up)();
                 self.sign_in = self.host.sign_in_number();
-                let asking = work::ask(&self.host, id, request, cancel, reports);
+                let folder = self.agent.info().folder.clone();
+                let asking = work::ask(&self.host, id, request, folder, cancel, reports);
                 self.asks.insert(id, asking);
             }
             Action::Refresh { id, request, until } => {

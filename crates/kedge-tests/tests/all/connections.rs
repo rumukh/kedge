@@ -587,6 +587,34 @@ async fn plain_ahp_clients_get_one_answer_for_each_action() {
     assert_eq!(answers, expected);
 }
 
+/// Somebody comes back again and again, and has to go each time. The log says why and how often, but
+/// it doesn't get full of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_says_why_the_host_ends_connections() {
+    let rig = Rig::with_host();
+    let hello = json!({
+        "channel": "ahp-root://",
+        "protocolVersions": ["0.1.0"],
+        "clientId": "from long ago",
+    });
+    for _ in 0..6 {
+        let mut old = crate::raw::Raw::connect(&rig).await;
+        let answer = old.request("initialize", hello.clone()).await;
+        assert!(answer["error"].is_object(), "{answer}");
+        assert_eq!(old.next().await, None);
+    }
+    let counts = || {
+        let log = rig.log();
+        let is_it = |line: &&str| line.contains("because it speaks another version of AHP");
+        let counts = log.lines().filter(is_it);
+        let counts = counts.map(|line| line.split_once("times=").unwrap().1.to_owned());
+        counts.collect::<Vec<_>>()
+    };
+    let has_four = async || counts().contains(&"4".into()).then_some(());
+    eventually("the reason", has_four).await;
+    assert_eq!(counts(), ["1", "2", "4"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_leaves_and_comes_back_at_once_misses_nothing() {
     let rig = Rig::with_host();

@@ -44,6 +44,7 @@ mod look {
         component::{Root, Theme, ThemeMode},
         *,
     };
+    use kedge_link::extension::{MISSING, NOT_FOUND};
     use kedge_transcript::{
         document::{Content, Document, Key, What},
         drawings::{Painter, Painters},
@@ -227,6 +228,12 @@ mod look {
             ..scene("images-narrow", images)
         },
         scene("images-missing", missing_images),
+        scene("images-answer", images_of_an_answer),
+        Scene {
+            width: 420.0,
+            scale: 1.5,
+            ..scene("images-answer-narrow", images_of_an_answer)
+        },
     ];
 
     pub fn draw_all(
@@ -374,7 +381,14 @@ mod look {
             ["window", which, it] => pictures::window(number(which), size(it).0, size(it).1),
             ["drawing", _, it] => pictures::drawing(size(it).0, size(it).1),
             ["damaged", ..] => b"\x89PNG\r\n\x1a\n and nothing more".to_vec(),
-            _ => return Err("This content doesn't exist any more.".into()),
+            _ => {
+                let why = match address {
+                    MISSING => "It was gone already when Kedge copied this session.",
+                    NOT_FOUND => "Kedge didn't find this image.",
+                    _ => "This content doesn't exist any more.",
+                };
+                return Err(why.into());
+            }
         };
         Ok(ResourceReadResult {
             data: BASE64_STANDARD.encode(content),
@@ -444,7 +458,7 @@ mod look {
             "text": "What's on these?",
             "origin": { "kind": "user" },
             "attachments": [
-                attached("holiday.png", "x:/gone", None),
+                attached("holiday.png", MISSING, None),
                 attached("A long name of a file, as phones like to make them, 2026-12-28.png",
                          "x:/damaged", Some((1_200, 900))),
                 attached("tiny.png", "x:/gone", Some((24, 24))),
@@ -454,6 +468,37 @@ mod look {
         chat.look_at("two.png", "x:/landscape/3/400x900");
         chat.look_at("three.png", "x:/damaged");
         chat.end(9_000);
+    }
+
+    fn images_of_an_answer(chat: &mut Chat) {
+        chat.prompt("Please make the charts for the report.");
+        let size = Some((1_600, 900));
+        chat.say(
+            "The charts are done. This is how the traffic has grown:\n\n\
+             ![Traffic in 2026](charts/traffic.png)\n\n",
+        );
+        chat.find_image("charts/traffic.png", "x:/landscape/2/1600x900", size);
+        chat.say(
+            "And here's the page before and after the change:\n\n\
+             ![Before](shots/before.png) ![After](shots/after.png)\n\n",
+        );
+        chat.find_image("shots/before.png", "x:/window/2/1600x900", size);
+        chat.find_image("shots/after.png", "x:/window/7/1600x900", size);
+        chat.say(
+            "What's still open:\n\n\
+             1. The start page needs a smaller one:\n\n   \
+                ![The start page](shots/start.png)\n\n\
+             2. The report doesn't have a cover yet. ![The cover](report/cover.png)\n\n",
+        );
+        chat.find_image(
+            "shots/start.png",
+            "x:/window/4/1000x500",
+            Some((1_000, 500)),
+        );
+        chat.find_image("report/cover.png", NOT_FOUND, None);
+        chat.say("Shall I draw one?");
+        chat.usage(230_000_000);
+        chat.end(74_000);
     }
 
     fn find(document: &Document, name: &str) -> Option<Key> {

@@ -23,11 +23,12 @@ use super::{
     input::ModelChoice,
     record::{Stretch, StretchReason},
     retell::retell,
+    said::{Said, is_among, is_prompt, keep_question},
     state::{Counted, Measured, State},
-    words,
+    words::{self, Older},
 };
 use crate::{
-    message::{AssistantMessage, AssistantPart, Author, Message, Part, Usage, UserMessage},
+    message::{AssistantMessage, AssistantPart, Message, Part, Usage, UserMessage},
     time::Timestamp,
     tool::ToolSpec,
 };
@@ -152,6 +153,8 @@ pub(super) fn renewed(state: &State, setup: &Setup) -> Stretch {
 /// What a fresh stretch is made of.
 struct Material {
     history: Vec<Arc<Message>>,
+    /// See [`State::against`]. These are the messages themselves, because their places change.
+    against: Vec<Arc<Message>>,
     /// See [`Stretch::summary_at`].
     summary: Option<usize>,
     /// How many outputs were cleared, and how many images were in them.
@@ -159,14 +162,34 @@ struct Material {
     images: u32,
 }
 
+impl Material {
+    /// See [`State::against`].
+    fn places_against(&self) -> Vec<usize> {
+        let messages = self.history.iter().enumerate();
+        let messages = messages.filter(|(_, message)| is_among(message, &self.against));
+        messages.map(|(place, _)| place).collect()
+    }
+
+    /// See [`cut`].
+    fn cut(&mut self, room: u64) {
+        let places = self.places_against();
+        self.history = cut(std::mem::take(&mut self.history), room);
+        let against = places.into_iter().map(|place| self.history[place].clone());
+        self.against = against.collect();
+    }
+}
+
 /// The history without what a model has refused. A fresh stretch never has it, because the model
 /// could refuse everything else, too.
 fn accepted(state: &State) -> Material {
     let history = &state.history;
     let summary = state.stretch.as_ref().and_then(|head| head.summary);
+    let against = state.against.iter().filter_map(|place| history.get(*place));
+    let against = against.cloned().collect();
     let Some(refused) = &state.refused else {
         return Material {
             history: history.clone(),
+            against,
             summary,
             cleared: 0,
             images: 0,
@@ -193,6 +216,7 @@ fn accepted(state: &State) -> Material {
     kept.extend(rest.skip_while(is_answer).cloned());
     Material {
         history: kept,
+        against,
         summary: summary.filter(|at| *at < refused.messages.start),
         cleared,
         images,
@@ -222,7 +246,7 @@ fn shrink(state: &State, setup: &Setup, now: Timestamp) -> Plan {
     let mut material = compact(state);
     let history = &material.history;
     let (old, recent) = history.split_at(sizes.recent(history));
-    let (cleared, count, images) = clear(old);
+    let (cleared, count, images) = clear(old, &material.against);
     let old_size = tokens(&cleared);
     let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target();
     // Without anything old, a summary would only repeat what's there anyway.
@@ -230,7 +254,8 @@ fn shrink(state: &State, setup: &Setup, now: Timestamp) -> Plan {
         return Plan::Summarise(to_summarise(state, now, &sizes, &material));
     }
     // Every message is still in its place, and so is an older summary.
-    material.history = cut([&cleared, recent].concat(), sizes.room());
+    material.history = [&cleared, recent].concat();
+    material.cut(sizes.room());
     material.cleared += count;
     material.images += images;
     let stretch = stretch(state, setup, full(state, setup, now), material, None);
@@ -264,23 +289,32 @@ pub(super) fn summarised(
     let mut material = compact(state);
     let before = material.summary.map(|at| material.history.remove(at));
     let (old, recent) = material.history.split_at(sizes.recent(&material.history));
+    let mut recent = recent.to_vec();
+    keep_question(old, &mut recent);
+    if state.carried.trouble.too_long >= DESPERATE {
+        for message in &mut recent {
+            *message = without_images(message, words::IMAGE_CLEARED);
+        }
+    }
 
-    let mut history = prompts(old, sizes.whole / 10);
-    material.summary = Some(history.len());
-    history.push(match (summary, before) {
+    let said = Said::in_history(old, &material.against, words::IMAGE_CLEARED);
+    let has_newer = recent.iter().any(|message| is_prompt(message));
+    let older = Older::new(!said.is_empty(), has_newer);
+    let summary = match (summary, before) {
         (None, Some(before)) => without_the_rest(before),
         _ => {
-            let text = words::summary(summary.unwrap_or(words::NO_SUMMARY));
+            let text = words::summary(summary.unwrap_or(words::NO_SUMMARY), older);
             Arc::new(Message::User(words::note(text)))
         }
-    });
-    if state.carried.trouble.too_long < DESPERATE {
-        history.extend_from_slice(recent);
-    } else {
-        let without = |message| without_images(message, words::IMAGE_CLEARED);
-        history.extend(recent.iter().map(without));
-    }
-    material.history = cut(history, sizes.room());
+    };
+    let others = message_tokens(&summary) + tokens(&recent);
+    let free = sizes.room().saturating_sub(others);
+    let mut history = said.fit_into_stretch(sizes.whole, free).into_history();
+    material.summary = Some(history.len());
+    history.push(summary);
+    history.extend(recent);
+    material.history = history;
+    material.cut(sizes.room());
     stretch(state, setup, full(state, setup, now), material, usage)
 }
 
@@ -313,6 +347,7 @@ fn stretch(
         why,
         system: setup.system.clone(),
         tools: setup.tools.clone(),
+        against: material.places_against(),
         history: material.history,
         cleared: material.cleared,
         cleared_images: material.images,
@@ -370,8 +405,8 @@ impl Sizes {
     /// Where the part starts that stays unchanged.
     fn recent(&self, history: &[Arc<Message>]) -> usize {
         let budget = self.whole / 10 * 3;
-        // The rest is for the user's prompts and a summary.
-        let most = self.most.saturating_sub(self.fixed + self.whole / 10 * 2);
+        // The rest is for what the user has said, and for a summary.
+        let most = self.most.saturating_sub(self.fixed + self.whole / 10 * 3);
         let (mut start, mut size, mut least, mut steps) = (history.len(), 0, 0, 0);
         for (index, message) in history.iter().enumerate().rev() {
             size += message_tokens(message);
@@ -597,8 +632,8 @@ fn text_size(parts: &[Part]) -> (usize, usize) {
 }
 
 /// Clears bulky tool output and the thinking. Also returns how many outputs that were, and how many
-/// images they had.
-fn clear(history: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32, u32) {
+/// images they had. What the user says `against` a call isn't an output.
+fn clear(history: &[Arc<Message>], against: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32, u32) {
     let (mut count, mut all_images) = (0, 0);
     let history = history
         .iter()
@@ -607,7 +642,7 @@ fn clear(history: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32, u32) {
                 return without_original(message);
             };
             let (bytes, images) = text_size(&result.parts);
-            if bytes <= BULKY && images == 0 {
+            if (bytes <= BULKY && images == 0) || is_among(message, against) {
                 return message.clone();
             }
             count += 1;
@@ -639,38 +674,9 @@ fn to_summarise(
     }
     // Anything else costs the full price, and it has to fit. So it's only told what has happened.
     let room = sizes.told.saturating_sub(sizes.fixed);
-    let told = retell(&material.history, material.summary, room);
+    let told = retell(&material.history, &material.against, material.summary, room);
     let text = words::summarise_told(&told);
     vec![Arc::new(Message::User(words::note(text)))]
-}
-
-/// The user's own words, as far as they fit. The newest ones matter most.
-pub(super) fn prompts(old: &[Arc<Message>], budget: u64) -> Vec<Arc<Message>> {
-    let mut left = budget;
-    let mut kept = Vec::new();
-    for message in old.iter().rev() {
-        let Message::User(prompt) = &**message else {
-            continue;
-        };
-        if prompt.author != Author::User {
-            continue;
-        }
-        let prompt = Message::User(UserMessage {
-            author: prompt.author,
-            parts: replace_images(&prompt.parts, words::IMAGE_CLEARED),
-        });
-        let size = message_tokens(&prompt);
-        if size > left {
-            if kept.is_empty() {
-                kept = cut(vec![Arc::new(prompt)], left);
-            }
-            break;
-        }
-        left -= size;
-        kept.push(Arc::new(prompt));
-    }
-    kept.reverse();
-    kept
 }
 
 /// Cuts the longest texts until everything fits, or until nothing long is left. What the model
@@ -773,7 +779,7 @@ fn without_images(message: &Arc<Message>, instead: &str) -> Arc<Message> {
     }
 }
 
-fn replace_images(parts: &[Part], instead: &str) -> Vec<Part> {
+pub(super) fn replace_images(parts: &[Part], instead: &str) -> Vec<Part> {
     parts
         .iter()
         .map(|part| match part {

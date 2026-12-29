@@ -200,6 +200,9 @@ pub(super) struct State {
     pub stretch: Option<Head>,
     /// What the model gets, apart from the system prompt and the tools.
     pub history: Vec<Arc<Message>>,
+    /// Which messages of it are results of calls that the user didn't allow. They may have said why,
+    /// and that counts as much as a prompt, see [`said`](super::said).
+    pub against: Vec<usize>,
     pub measured: Option<Measured>,
     /// Who was asked in this stretch, see [`ModelRequest::asked`]. There's also an entry if nothing
     /// has changed, but not in stretches of earlier versions before their next request.
@@ -349,6 +352,7 @@ impl State {
             carried: Carried::new(model),
             stretch: None,
             history: Vec::new(),
+            against: Vec::new(),
             measured: None,
             whom: Vec::new(),
             seen: 0,
@@ -677,6 +681,7 @@ impl State {
             },
         });
         self.history = stretch.history.clone();
+        self.against = stretch.against.clone();
         self.whom.clear();
         self.seen = 0;
         self.answered = None;
@@ -824,6 +829,9 @@ impl State {
         for PlannedCall { call, phase, .. } in std::mem::take(&mut self.calls) {
             let Phase::Ended(ended) = phase else { continue };
             self.carried.streak.count(&call, &ended);
+            if ended.end == CallEnd::Denied {
+                self.against.push(self.history.len());
+            }
             self.tell(Message::ToolResult(ToolResult {
                 call_id: call.id,
                 parts: ended.parts,
@@ -881,6 +889,7 @@ impl State {
             })),
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
+            "against": self.against,
             "measured": self.measured.as_ref().map(|measured| format!("{measured:?}")),
             "whom": self.whom.iter().map(|asked| format!("{asked:?}")).collect::<Vec<_>>(),
             "seen": self.seen,

@@ -11,7 +11,7 @@ use super::{
     album::{Album, Failure, MOST_MEMORY, Name, Picture, State},
     icon::Icon,
     palette::{Class, Palette},
-    row::{BUBBLE, RowView, inside, sized},
+    row::{BUBBLE, RowView, inside, nested, sized},
 };
 use crate::{
     document::{Content, Row},
@@ -48,6 +48,7 @@ fn space(row: &Row, width: Pixels, palette: &Palette) -> Pixels {
     let inside = inside(row, width, palette);
     match &*row.content {
         Content::Prompt(_) => inside - palette.space(BUBBLE) * 2.0,
+        Content::Block { block, .. } => inside - nested(block, palette),
         _ => inside,
     }
 }
@@ -334,8 +335,9 @@ impl RowView {
         let icon = palette.space(1.2);
         let lines = (place.height / line - 0.2).floor();
         let has_text = place.width > letter * 5.0 && lines >= 2.0;
+        let is_flat = place.height < line * 4.0 && place.width > place.height * 4.0;
         // The words say more.
-        let has_icon = !has_text || place.height > line * 4.0 + f32::from(icon);
+        let has_icon = !has_text || is_flat || place.height > line * 4.0 + f32::from(icon);
         let text = has_text.then(|| {
             let name = SharedString::from(image.name.clone());
             let why = div()
@@ -344,9 +346,11 @@ impl RowView {
                 .line_clamp(lines as usize - 1);
             sized(&look)
                 .debug_selector(|| format!("{}: {}", image.name, failure.why))
-                .w_full()
-                .px(palette.space(0.4))
-                .text_center()
+                .min_w_0()
+                .map(|text| match is_flat {
+                    true => text.flex_1(),
+                    false => text.w_full().px(palette.space(0.4)).text_center(),
+                })
                 .child(
                     div()
                         .w_full()
@@ -357,8 +361,15 @@ impl RowView {
                 .child(why.child(failure.why.clone()))
         });
         let icon = has_icon.then(|| Icon::Warning.show(icon, palette.warning));
-        centered(frame)
-            .flex_col()
+        let frame = match is_flat {
+            true => frame
+                .flex()
+                .items_center()
+                .gap(palette.space(0.7))
+                .px(palette.space(0.8)),
+            false => centered(frame).flex_col(),
+        };
+        frame
             .bg(palette.chip)
             .border_1()
             .border_color(palette.text.opacity(0.12))
