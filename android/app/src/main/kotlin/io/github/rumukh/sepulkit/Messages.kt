@@ -648,8 +648,17 @@ fun Content.images(): List<Image> =
         else -> emptyList()
     }
 
-/** An image in a conversation. Its [size] is the width and the height, if somebody has said it. */
-@Serializable data class Image(val id: String, val name: String, val size: List<Int>? = null)
+/**
+ * An image in a conversation. Its [size] is the width and the height, if somebody has said it. If it
+ * [isMissing], it's gone for good.
+ */
+@Serializable
+data class Image(
+    val id: String,
+    val name: String,
+    val size: List<Int>? = null,
+    val isMissing: Boolean = false,
+)
 
 @Serializable
 data class Nested(

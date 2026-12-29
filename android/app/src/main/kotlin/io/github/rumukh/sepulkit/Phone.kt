@@ -261,19 +261,26 @@ class Conversation(
         send(Order.Answer(key, question, ticket, allow))
 
     /**
-     * Shows an image in full size, and those that belong to it beside it: all of the same prompt, or of
-     * the same row.
+     * Shows an image in full size, and those that belong to it beside it: all that the prompt or the
+     * answers of the same turn have, or else those of the same row. It's like that in the desktop app.
      */
     fun view(row: Int, index: Int) {
         val at = rows.indexOfFirst { it.id == row }
-        val images = { it: Int -> rows.getOrNull(it)?.content?.images().orEmpty() }
-        var (first, last) = at to at
-        while ((rows.getOrNull(first)?.content as? Content.Prompt)?.isFirst == false) first--
-        while ((rows.getOrNull(last)?.content as? Content.Prompt)?.isLast == false) last++
-        val all = (first..last).flatMap(images)
-        val before = (first until at).sumOf { images(it).size }
-        val shown = all.map { Viewed.Shown(it.sourceIn(key), it.name) }
-        if (shown.isNotEmpty()) viewed = Viewed(shown, before + index)
+        val content = rows.getOrNull(at)?.content ?: return
+        val isStart = { it: Int -> (rows[it].content as? Content.Prompt)?.isFirst == true }
+        val start = (at downTo 0).firstOrNull(isStart) ?: 0
+        val end = (at + 1..rows.lastIndex).firstOrNull(isStart) ?: rows.size
+        val belongs = { it: Int ->
+            when (val other = rows[it].content) {
+                is Content.Prompt -> content is Content.Prompt
+                is Content.Text,
+                is Content.Table -> content is Content.Text || content is Content.Table
+                else -> other === content
+            }
+        }
+        val images = { rows: IntRange -> rows.filter(belongs).flatMap { this.rows[it].content.images() } }
+        val shown = images(start until end).map { Viewed.Shown(it.sourceIn(key), it.name) }
+        if (shown.isNotEmpty()) viewed = Viewed(shown, images(start until at).size + index)
     }
 
     /** The places of the first and of the last row of a question that nobody has answered yet. */

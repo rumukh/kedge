@@ -4,6 +4,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.IntSize
 import io.github.rumukh.sepulkit.ui.Zoom
+import io.github.rumukh.sepulkit.ui.linksToImages
 import io.github.rumukh.sepulkit.ui.places
 import io.github.rumukh.sepulkit.ui.strip
 import kotlin.random.Random
@@ -15,10 +16,12 @@ import org.junit.Test
 class ImagesTest {
     private val font = 16f
 
+    private fun image(size: List<Int>?) = Image("", "", size)
+
     @Test
     fun `an image is as large as there's space, but not larger than it is`() {
         val one = { width: Int, height: Int ->
-            val spot = places(listOf(listOf(width, height)), 400f, font).single()
+            val spot = places(listOf(image(listOf(width, height))), 400f, font).single()
             spot.width to spot.height
         }
         assertEquals(400f to 300f, one(1_600, 1_200))
@@ -26,11 +29,15 @@ class ImagesTest {
         assertEquals(200f to 100f, one(200, 100))
         // Something so small still has to be hit by a finger.
         assertEquals(35.2f to 35.2f, one(1, 1))
+        // If it's gone for good, there's only its name and the reason to see.
+        val gone = places(listOf(image(null).copy(isMissing = true)), 400f, font).single()
+        assertEquals(384f to 54.4f, gone.width to gone.height)
+        assertEquals(250f, places(listOf(image(null)), 250f, font).single().width)
     }
 
     @Test
     fun `screenshots of a phone are beside each other`() {
-        val spots = places(List(2) { listOf(1_080, 2_400) }, 380f, font)
+        val spots = places(List(2) { image(listOf(1_080, 2_400)) }, 380f, font)
         assertEquals(spots[0].y, spots[1].y)
         assertEquals(240f, spots[0].height)
         assertEquals(spots[0].width + 6.4f, spots[1].x, 0.01f)
@@ -46,7 +53,7 @@ class ImagesTest {
                     if (random.nextInt(4) == 0) null
                     else listOf(random.nextInt(1, 4_000), random.nextInt(1, 4_000))
                 }
-            val spots = places(sizes, room, font)
+            val spots = places(sizes.map(::image), room, font)
             assertEquals(sizes.size, spots.size)
             for ((index, spot) in spots.withIndex()) {
                 assertTrue(spot.x >= 0 && spot.x + spot.width <= room + 0.1f)
@@ -100,6 +107,45 @@ class ImagesTest {
         assertEquals(1_024, most(null, IntSize(1_000, 900), false))
         assertEquals(1_024, most(null, IntSize(192, 192), true))
         assertEquals(null, most(null, Pictures.ALL, false))
+    }
+
+    @Test
+    fun `whoever looks at an image can go on to the others of the same answer`() {
+        val told = scene("images")
+        val session = (told.first() as Show.Talk).session
+        val conversation = phone(told).conversation(session)
+        val view = { name: String ->
+            val rows = conversation.rows
+            val row = rows.first { row -> row.content.images().any { it.name == name } }
+            conversation.view(row.id, row.content.images().indexOfFirst { it.name == name })
+            conversation.viewed!!.run { images.map { it.name } to start }
+        }
+        val answer = listOf("A narrow window", "a phone", "The old sidebar")
+        assertEquals(answer to 1, view("a phone"))
+        assertEquals(answer to 2, view("The old sidebar"))
+        val prompt = listOf("Image 1: before.png", "Image 2: after.png")
+        assertEquals(prompt to 1, view("Image 2: after.png"))
+        val (looked, start) = view("dark.png")
+        assertEquals("dark.png", looked[start])
+        assertEquals(6, looked.size)
+    }
+
+    @Test
+    fun `the words for an image lead to it`() {
+        val link = { start: Int, address: String? -> Link(start, start + 5, address, "label") }
+        val (first, file, second) = Triple(link(4, null), link(20, null), link(0, null))
+        val badge = link(0, "https://example.com")
+        val texts = listOf(Rich("See Image: a and also other", links = listOf(first, file)))
+        val led = mutableListOf<Any>()
+        val lead = { all: List<Rich>, count: Int -> linksToImages(all, count, { led += it }, { led += it }) }
+        val two = texts + Rich("Image: b", links = listOf(second))
+        lead(two, 2).let { listOf(first, file, second).forEach(it) }
+        assertEquals(listOf(0, file, 1), led)
+        led.clear()
+        // Some of them aren't there, so nobody knows which one it is.
+        lead(two, 1)(second)
+        lead(listOf(Rich("Image: b", links = listOf(badge))), 1)(badge)
+        assertEquals(listOf(second, badge), led)
     }
 
     @Test

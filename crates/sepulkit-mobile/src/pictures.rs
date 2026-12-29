@@ -11,10 +11,12 @@ use std::{
 };
 
 use sepulkit_desktop::key::HostId;
-use sepulkit_link::save;
+use sepulkit_link::{extension::is_missing, save};
 use sepulkit_transcript::gallery::{self, Source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::rows::is_false;
 
 /// If all of them need more than this, in bytes, the oldest ones go.
 pub const MOST: u64 = 200 << 20;
@@ -34,6 +36,9 @@ pub struct Image {
     /// In pixels, if somebody has said it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<(u32, u32)>,
+    /// It's gone for good, so there's only its name and the reason to see.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_missing: bool,
 }
 
 impl Image {
@@ -42,6 +47,7 @@ impl Image {
             id: id(host, &image.source),
             name: image.name.clone(),
             size: image.size,
+            is_missing: matches!(&image.source, Source::Far(read) if is_missing(&read.uri)),
         }
     }
 }

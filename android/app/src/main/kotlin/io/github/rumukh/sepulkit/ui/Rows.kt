@@ -20,6 +20,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,7 +48,9 @@ import io.github.rumukh.sepulkit.End
 import io.github.rumukh.sepulkit.Forward
 import io.github.rumukh.sepulkit.Image
 import io.github.rumukh.sepulkit.Item
+import io.github.rumukh.sepulkit.Link
 import io.github.rumukh.sepulkit.Nested
+import io.github.rumukh.sepulkit.Rich
 import io.github.rumukh.sepulkit.Sign
 import io.github.rumukh.sepulkit.Status
 import io.github.rumukh.sepulkit.TableColumn
@@ -139,7 +142,7 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
                 style = style.copy(color = look.quiet, fontSize = style.fontSize * 0.93f)
             }
             Nest(content.nest, gap) {
-                WithImages(content.images, item.id, conversation, content.text.text.isNotEmpty()) {
+                WithImages(content.images, listOf(content.text), item.id, conversation) {
                     RichText(content.text, style, Modifier.fillMaxWidth())
                 }
             }
@@ -156,7 +159,9 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
             }
         is Content.Table ->
             Nest(content.nest, gap) {
-                WithImages(content.images, item.id, conversation) { Table(content, item.isAsked) }
+                WithImages(content.images, content.rows.flatten(), item.id, conversation) {
+                    Table(content, item.isAsked)
+                }
             }
         is Content.Rule ->
             Nest(content.nest, gap) { HorizontalDivider(Modifier.padding(vertical = space(0.4f))) }
@@ -203,20 +208,45 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
     }
 }
 
-/** A part of an answer, and the images that it names. If it has no text, it only stands for them. */
+/** How the transcript in Rust writes what stands for an image in a text. */
+private const val IMAGE = "Image: "
+
+/** A part of an answer, and the images that it names. If it has no [texts], it only stands for them. */
 @Composable
 private fun WithImages(
     images: List<Image>,
+    texts: List<Rich>,
     row: Int,
     conversation: Conversation,
-    hasText: Boolean = true,
-    text: @Composable () -> Unit,
+    content: @Composable () -> Unit,
 ) {
-    if (images.isEmpty()) return text()
+    if (images.isEmpty()) return content()
+    val hasText = texts.any { it.text.isNotEmpty() }
+    val view = { index: Int -> conversation.view(row, index) }
+    val other = LocalLinks.current
+    val open = remember(images, texts, other) { linksToImages(texts, images.size, view, other) }
     Column(Modifier.fillMaxWidth()) {
-        if (hasText) text()
+        if (hasText) CompositionLocalProvider(LocalLinks provides open, content)
         val gap = if (hasText) space(0.6f) else 0.dp
-        Album(images, conversation, Modifier.padding(top = gap)) { conversation.view(row, it) }
+        Album(images, conversation, Modifier.padding(top = gap), view)
+    }
+}
+
+/**
+ * The words for an image lead to it, and not to its file. All other links in these [texts], where
+ * [count] images are, go to [other].
+ */
+fun linksToImages(
+    texts: List<Rich>,
+    count: Int,
+    view: (Int) -> Unit,
+    other: (Link) -> Unit,
+): (Link) -> Unit {
+    val named = texts.flatMap { text -> text.links.filter { text.text.startsWith(IMAGE, it.start) } }
+    return { link ->
+        val index = named.indexOfFirst { it === link }
+        val isImage = index >= 0 && named.size == count && link.address == null
+        if (isImage) view(index) else other(link)
     }
 }
 

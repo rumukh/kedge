@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -71,6 +72,10 @@ private const val LEAST = 2.2f
 /** An image whose size nobody knows gets a place with these proportions. */
 private const val USUAL = 1.5f
 
+/** The place of one that's gone for good. There's room for its name and the reason. */
+private const val GONE_WIDTH = 24f
+private const val GONE_HEIGHT = 3.4f
+
 /** The place of an image that the agent has only looked at. */
 private const val CELL_WIDTH = 8f
 private const val CELL_HEIGHT = 5.4f
@@ -85,11 +90,11 @@ private const val LATE = 700L
 /** A place for an image, from the left and the top of all of them. */
 data class Spot(val x: Float, val y: Float, val width: Float, val height: Float)
 
-/** Finds the places for images of these [sizes]. [font] is the size of the text around them. */
-fun places(sizes: List<List<Int>?>, room: Float, font: Float): List<Spot> {
+/** Finds the places for these [images]. [font] is the size of the text around them. */
+fun places(images: List<Image>, room: Float, font: Float): List<Spot> {
     val width = min(room, WIDEST * font)
     val highest =
-        when (sizes.size) {
+        when (images.size) {
             1 -> ALONE
             2,
             3 -> FEW
@@ -98,8 +103,11 @@ fun places(sizes: List<List<Int>?>, room: Float, font: Float): List<Spot> {
     val gap = GAP * font
     val least = LEAST * font
     val wanted =
-        sizes.map { size ->
-            val (across, down) = size?.map(Int::toFloat) ?: listOf(highest * USUAL, highest)
+        images.map { image ->
+            val usual =
+                if (image.isMissing) listOf(min(GONE_WIDTH * font, width), GONE_HEIGHT * font)
+                else listOf(highest * USUAL, highest)
+            val (across, down) = image.size?.map(Int::toFloat) ?: usual
             val factor = minOf(width / across, highest / down, 1f)
             max(across * factor, least).coerceAtMost(width) to max(down * factor, least)
         }
@@ -151,7 +159,7 @@ fun Album(
         val density = LocalDensity.current
         val room = constraints.maxWidth.toFloat()
         val font = with(density) { 16.sp.toPx() }
-        val spots = remember(images, room, font) { places(images.map { it.size }, room, font) }
+        val spots = remember(images, room, font) { places(images, room, font) }
         val height = spots.maxOfOrNull { it.y + it.height } ?: 0f
         Box(Modifier.fillMaxWidth().height(with(density) { height.toDp() })) {
             images.zip(spots).forEachIndexed { index, (image, spot) ->
@@ -257,10 +265,13 @@ fun ImageView(
                     Modifier.fillMaxSize(),
                     contentScale = if (wish.fills) ContentScale.Crop else ContentScale.Fit,
                 )
-            problem != null -> {
-                val style = look.small.copy(textAlign = TextAlign.Center)
-                Text(problem, Modifier.padding(6.dp), style = style, overflow = TextOverflow.Ellipsis)
-            }
+            problem != null ->
+                Column(Modifier.padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    val style = look.small.copy(textAlign = TextAlign.Center, lineHeight = 17.sp)
+                    val strong = style.copy(fontWeight = FontWeight.SemiBold)
+                    Text(name, style = strong, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(problem, style = style, overflow = TextOverflow.Ellipsis)
+                }
             isLate -> CircularProgressIndicator(Modifier.size(20.dp), look.quiet, 2.dp)
         }
     }

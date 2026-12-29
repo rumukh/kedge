@@ -42,7 +42,7 @@ fn is_zero(number: &u8) -> bool {
     *number == 0
 }
 
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !value
 }
 

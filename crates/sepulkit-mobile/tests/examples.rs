@@ -566,6 +566,7 @@ fn image(name: &str, size: Option<(u32, u32)>) -> Image {
         id: "ab12".into(),
         name: name.into(),
         size,
+        is_missing: false,
     }
 }
 
@@ -694,6 +695,13 @@ fn contents() -> Vec<Content> {
         Content::Images {
             images: vec![image("shot.png", None); 3],
             is_strip: true,
+        },
+        Content::Images {
+            images: vec![Image {
+                is_missing: true,
+                ..image("old.png", None)
+            }],
+            is_strip: false,
         },
         Content::Box {
             text: plain("cargo test"),
