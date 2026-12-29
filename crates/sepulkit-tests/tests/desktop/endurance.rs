@@ -44,7 +44,7 @@ use sepulkit_tests::{
     allocated::ALLOCATED,
     dice::Dice,
     growth::{Limit, Table, Unit, median},
-    leaks::LEAK_EVERY,
+    leaks::{LEAK, LEAK_EVERY},
     measure::{Process, Used, adopt_orphans, files, processes, started_by, used, window_parts},
     script::{COUNTS, call, micros_now, prompt, say},
 };
@@ -244,6 +244,11 @@ fn start_host(rig: &Rig, temp: &Path) {
         .iter()
         .map(|(name, at)| (*name, at.to_str().unwrap()));
     let (log, allocated) = (env::var("SEPULKIT_LOG"), rig.place.folder.join(HOST_MEMORY));
+    // If there's a leak at all, it's a slow one, so that everything else still works for hours.
+    let every = match env::var(LEAK).is_ok_and(|kind| kind == "memory") {
+        true => "100",
+        false => "10",
+    };
     let mut variables = vec![
         (ALLOCATED, allocated.to_str().unwrap()),
         // As much as for a user.
@@ -251,8 +256,7 @@ fn start_host(rig: &Rig, temp: &Path) {
         (LINGER, "3000"),
         (KEEP_CONTENT, "120000"),
         (REAL_TOOLS, "1"),
-        // If there's a leak at all, it's a slow one, so that everything else still works for hours.
-        (LEAK_EVERY, "10"),
+        (LEAK_EVERY, every),
     ];
     variables.extend(places);
     rig.start_with(&variables);

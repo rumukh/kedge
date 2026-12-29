@@ -32,6 +32,10 @@ pub const KINDS: &[&str] = &[
     "speed",
 ];
 
+/// How much "memory" is each time. The memory of a process goes up and down by half a megabyte by
+/// itself, so all of them together have to be a lot more than that.
+pub const MEMORY: usize = 200_000;
+
 pub struct Leak {
     kind: String,
     /// See `sepulkit-test-probe`.
@@ -66,7 +70,7 @@ impl Leak {
             // See `disturb`.
             "rest" => {}
             _ if !count.is_multiple_of(self.every) => {}
-            "memory" => mem::forget(black_box(vec![1_u8; 20_000])),
+            "memory" => mem::forget(black_box(vec![1_u8; MEMORY])),
             "handles" => mem::forget(File::open(&self.probe).expect("the program is there")),
             "threads" => {
                 let thread = thread::Builder::new().stack_size(64 << 10);
