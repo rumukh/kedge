@@ -13,6 +13,7 @@ import kotlin.random.Random
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -85,6 +86,43 @@ class AttachingTest {
         val long = picture(100, 9_000) { _, y -> if (y % 100 < 50) Color.WHITE else Color.BLACK }
         val short = prepare(long.write(Bitmap.CompressFormat.PNG), file)
         assertEquals(Prepared("image/png", 23, 2_048), short)
+    }
+
+    @Test
+    fun `a long screenshot gets cut, and no line gets lost`() {
+        val color = { y: Int -> Color.rgb(y / 256, y % 256, 90) }
+        for ((height, count) in listOf(300 to 1, 301 to 2, 900 to 5, 5_000 to 12)) {
+            val long = picture(100, height) { _, y -> color(y) }
+            val content = long.write(Bitmap.CompressFormat.PNG)
+            val pieces = pieces(content)
+            assertEquals("$height", count, pieces.size)
+            if (count == 1) {
+                assertSame(content, pieces.single())
+                continue
+            }
+            // Which rows of the whole one are in each of them.
+            val rows =
+                pieces.map { piece ->
+                    val picture = BitmapFactory.decodeByteArray(piece, 0, piece.size)
+                    assertEquals(100, picture.width)
+                    val seen = (0 until picture.height).map { picture.getPixel(50, it) }
+                    seen.map { Color.red(it) * 256 + Color.green(it) }
+                }
+            for (row in rows) assertEquals((row.first()..row.last()).toList(), row)
+            assertEquals(0 to height - 1, rows.first().first() to rows.last().last())
+            for ((before, after) in rows.zipWithNext()) {
+                assertTrue("$height: ${before.last()}, ${after.first()}", before.last() - after.first() >= 11)
+            }
+        }
+    }
+
+    @Test
+    fun `a wide photo stays in one piece, however the phone was held`() {
+        // Its left edge is the top, so people see it upright.
+        val upright = withPlace(picture(900, 200) { _, _ -> Color.RED }.write(Bitmap.CompressFormat.JPEG))
+        assertEquals(3, pieces(upright).size)
+        val wide = withPlace(picture(200, 900) { _, _ -> Color.RED }.write(Bitmap.CompressFormat.JPEG))
+        assertSame(wide, pieces(wide).single())
     }
 
     @Test

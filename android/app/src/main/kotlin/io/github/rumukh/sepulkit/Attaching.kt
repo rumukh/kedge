@@ -7,8 +7,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
+import android.graphics.Rect
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Size
 import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
 import java.io.ByteArrayOutputStream
@@ -73,12 +75,18 @@ class Attaching(private val context: Context, private val phone: Phone) {
         val file = newFile(context)
         conversation.isComing(file.path)
         scope.launch {
-            val order =
+            val orders =
                 withContext(Dispatchers.IO) {
                     try {
                         val (content, name) = read()
-                        val (type, width, height) = prepare(content, file)
-                        Order.Attach(conversation.key, file.path, name, type, width, height)
+                        val pieces = pieces(content)
+                        pieces.mapIndexed { index, piece ->
+                            val part = if (index == 0) file else newFile(context)
+                            val (type, width, height) = prepare(piece, part)
+                            val number = "${name ?: "Picture"}, part ${index + 1} of ${pieces.size}"
+                            val title = if (pieces.size == 1) name else number
+                            Order.Attach(conversation.key, part.path, title, type, width, height)
+                        }
                     } catch (_: IOException) {
                         null
                     } catch (_: SecurityException) {
@@ -86,8 +94,12 @@ class Attaching(private val context: Context, private val phone: Phone) {
                         null
                     }
                 }
-            if (order != null) {
-                phone.order(order)
+            if (orders != null) {
+                orders.drop(1).forEach { conversation.isComing(it.file) }
+                orders.forEach(phone::order)
+                if (orders.size > 1) {
+                    phone.say(Word("It's in ${orders.size} parts, because models can't read such a long picture."))
+                }
             } else {
                 conversation.isNotComing(file.path)
                 fails("This picture can't be read.")
@@ -139,6 +151,42 @@ private const val LONGEST_SIDE = 8_000
 /** Models make larger images smaller before they look at them, so nothing gets lost with this. */
 private const val USEFUL_SIDE = 2_048
 
+/** How many times as high as wide a picture can be. The screens of phones are far below that. */
+private const val LONGEST_SHAPE = 3
+
+/** More of them would be too much for one prompt, so they're longer then. */
+private const val MOST_PIECES = 12
+
+/**
+ * Before a model looks at a picture, it gets smaller until its longer side fits. After that, nobody could
+ * read a long screenshot of a whole page. So it's cut into pieces. They overlap a bit, and so each line is
+ * whole in one of them. Blocks.
+ */
+fun pieces(content: ByteArray): List<ByteArray> {
+    val header = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(content, 0, content.size, header)
+    val sides = listOf(header.outWidth, header.outHeight)
+    if (sides.max() <= sides.min() * LONGEST_SHAPE) return listOf(content)
+    // Only this one knows whether it has to be turned.
+    var size = Size(0, 0)
+    decode(content) { decoder, whole ->
+        size = whole
+        decoder.setTargetSampleSize(16)
+    }
+    val (width, height) = size.width to size.height
+    if (height <= width * LONGEST_SHAPE) return listOf(content)
+    val overlap = width / 8
+    val length = max(width * 2, height / MOST_PIECES + overlap + 1)
+    val last = height - length
+    val tops = (0 until last step length - overlap).toList() + last
+    val isPhoto = header.outMimeType == "image/jpeg"
+    val format = if (isPhoto) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
+    return tops.map { top ->
+        val piece = decode(content) { decoder, _ -> decoder.crop = Rect(0, top, width, top + length) }
+        compress(piece, format, 95)
+    }
+}
+
 /**
  * Writes a picture into this [file] so that a model can see it. What cameras and programs have noted
  * down in there stays on the phone, such as where a photo was taken. Blocks.
@@ -176,14 +224,19 @@ fun prepare(content: ByteArray, file: File): Prepared {
     return Prepared("image/jpeg", photo.width, photo.height)
 }
 
-/** The right way round, and with colours that everybody knows. */
 private fun decode(content: ByteArray, longest: Int): Bitmap =
-    ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(content))) { decoder, info, _ ->
-        val factor = longest.toFloat() / max(info.size.width, info.size.height)
+    decode(content) { decoder, whole ->
+        val factor = longest.toFloat() / max(whole.width, whole.height)
         if (factor < 1) {
             val pixels = { side: Int -> (side * factor).roundToInt().coerceAtLeast(1) }
-            decoder.setTargetSize(pixels(info.size.width), pixels(info.size.height))
+            decoder.setTargetSize(pixels(whole.width), pixels(whole.height))
         }
+    }
+
+/** The right way round, and with colours that everybody knows. [change] gets its whole size. */
+private fun decode(content: ByteArray, change: (ImageDecoder, Size) -> Unit): Bitmap =
+    ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(content))) { decoder, info, _ ->
+        change(decoder, info.size)
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
     }
