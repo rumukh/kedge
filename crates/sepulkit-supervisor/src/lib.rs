@@ -13,7 +13,9 @@
 //! - [`launch`]: the programs with a path that never changes.
 //! - [`by_hand`]: the way back that always works.
 //! - [`update`]: the way to the latest release.
+//! - [`autostart`]: starting with Windows.
 
+pub mod autostart;
 pub mod by_hand;
 pub mod client;
 pub mod files;

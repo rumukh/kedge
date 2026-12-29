@@ -409,6 +409,12 @@ const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        does: "changes whether Sepulkit starts with Windows",
+        is_remote: false,
+        is_guess: false,
+        rules: &[("sepulkit", "autostart on | autostart off")],
+    },
+    Group {
         does: "ends all agents and removes Sepulkit from this computer",
         is_remote: false,
         is_guess: false,

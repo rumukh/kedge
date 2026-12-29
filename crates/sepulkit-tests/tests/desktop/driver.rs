@@ -557,6 +557,20 @@ impl Driver {
         })
     }
 
+    /// Waits until this one of several buttons is the chosen one.
+    #[cfg(windows)]
+    pub async fn until_chosen(&mut self, id: impl Into<ElementId>) {
+        let (id, start) = (id.into(), Instant::now());
+        self.until_there(id.clone()).await;
+        while self.window(|window, _| window.find(id.clone()).checked()) != Some(true) {
+            assert!(start.elapsed() < self.patience, "{id} isn't chosen");
+            self.wait(Duration::from_millis(5)).await;
+            self.window(Window::render_frame);
+        }
+        // The page may still be opening.
+        self.wait(Duration::from_millis(400)).await;
+    }
+
     /// Waits until the keys go to the prompt.
     pub async fn until_editor(&mut self) {
         let start = Instant::now();

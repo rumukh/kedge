@@ -25,6 +25,8 @@ needs for that is in [Sepulkit on a server](server.md).
   what's in the archive.
 - **Without a connection,** you can still write, add pictures and start sessions. That goes out as soon
   as a computer is there again, and only once.
+- **After a restart of a PC,** the phone only reaches it once Sepulkit is open there. With "Start with
+  Windows" in its settings, signing in is enough.
 - **Panels of extensions** are behind the puzzle piece of a conversation. Hold a cell of a board for what a
   right click does on a computer. If a panel wants keys, it has a button for the keyboard.
 - **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an
