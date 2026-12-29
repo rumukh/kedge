@@ -110,6 +110,9 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
 
     var isOpen = false
 
+    /** The next change is what the user wants to see. */
+    private var staysHere = false
+
     /** What the user is writing. */
     val draft = TextFieldState()
 
@@ -158,11 +161,63 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
             place = show.place
             follows = false
         }
+        val isAtEnd = follows || !list.canScrollForward
         for (change in show.changes) {
             rows.removeRange(change.at, change.at + change.remove)
             rows.addAll(change.at, change.rows)
         }
-        if (follows) goToEnd()
+        if (isAtEnd && !staysHere) goToEnd()
+        staysHere = false
+    }
+
+    /** Opens or closes what a row stands for. Whoever does that wants to see it, and not the end. */
+    fun toggle(row: Int) {
+        staysHere = true
+        follows = false
+        send(Order.Toggle(key, row))
+    }
+
+    fun tryAgain(row: Int) = send(Order.TryAgain(key, row))
+
+    fun resume(turn: String) = send(Order.Resume(key, turn))
+
+    fun stop() = send(Order.Stop(key))
+
+    fun see(place: Order.See) = send(place)
+
+    fun watch(seen: Order.Watch) = send(seen)
+
+    /** Only counts if the user has seen all of the question. */
+    fun answer(question: Int, allow: Boolean) {
+        val now = ready[question] as? Ready.Now ?: return
+        send(Order.Answer(key, question, now.ticket, allow))
+    }
+
+    /** The places of the first and of the last row of a question that nobody has answered yet. */
+    fun openQuestion(): IntRange? {
+        // It's always one of the last things that have happened.
+        val near = (rows.size - NEAR).coerceAtLeast(0)
+        val end =
+            (rows.lastIndex downTo near).firstOrNull {
+                (rows[it].content as? Content.Choice)?.answer == null && rows[it].content is Content.Choice
+            } ?: return null
+        val start = (end downTo 0).first { rows[it].content is Content.Question }
+        return start..end
+    }
+
+    /** What's on the screen now. */
+    fun whereIsIt(): Order.See? {
+        val view = list.layoutInfo
+        val first = view.visibleItemsInfo.firstOrNull() ?: return null
+        val above = (view.viewportStartOffset - first.offset).coerceAtLeast(0)
+        return Order.See(
+            key,
+            first.key as Int,
+            view.visibleItemsInfo.last().key as Int,
+            share = if (first.size == 0) 0f else above.toFloat() / first.size,
+            isEnd = !list.canScrollForward,
+            isMoved = false,
+        )
     }
 
     /**
@@ -178,5 +233,7 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
     private companion object {
         /** So far below the start of the last row that its end is there, too. */
         const val FAR = 1_000_000
+
+        const val NEAR = 400
     }
 }

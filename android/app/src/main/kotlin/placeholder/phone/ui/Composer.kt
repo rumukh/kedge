@@ -1,0 +1,151 @@
+package placeholder.phone.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.drop
+import placeholder.phone.About
+import placeholder.phone.Conversation
+import placeholder.phone.Waiting
+import placeholder.phone.When
+
+/** A draft is saved when nobody has typed for this long, in milliseconds. */
+private const val PAUSE = 400L
+
+/** Where the user writes, and what they've written that the agent doesn't have yet. */
+@OptIn(FlowPreview::class)
+@Composable
+fun Composer(conversation: Conversation, about: About) {
+    LaunchedEffect(conversation) {
+        snapshotFlow { conversation.draft.text.toString() }
+            .drop(1)
+            .debounce(PAUSE)
+            .collect { conversation.save() }
+    }
+    Column(Modifier.fillMaxWidth().background(look.background)) {
+        HorizontalDivider(color = look.border)
+        about.onlyWatched?.let {
+            val padding = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+            return@Column Text(it, padding, style = look.small)
+        }
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            Arrangement.spacedBy(6.dp),
+        ) {
+            about.notes.forEach { note ->
+                val color = if (note.isObstacle) look.warning else look.quiet
+                Signed(if (note.isObstacle) Icon.Warning else Icon.Info, color) {
+                    Text(note.text, style = look.small)
+                }
+            }
+            about.waiting.forEach { WaitingPrompt(it) }
+            Field(conversation, about)
+        }
+    }
+}
+
+@Composable
+private fun WaitingPrompt(prompt: Waiting) {
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        Modifier.fillMaxWidth()
+            .background(look.surface, shape)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(prompt.line, style = look.line, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val state =
+            when {
+                !prompt.isThere -> prompt.problem ?: "Waits for the connection"
+                prompt.`when` == When.Now -> "At the agent's next step"
+                else -> "After this turn"
+            }
+        Text(state, style = look.small)
+    }
+}
+
+@Composable
+private fun Field(conversation: Conversation, about: About) {
+    val draft = conversation.draft
+    val isWorking = about.turn != null
+    val isEmpty = draft.text.isBlank()
+    val shape = RoundedCornerShape(22.dp)
+    Column(Modifier.fillMaxWidth().border(1.dp, look.border, shape).background(look.surface, shape)) {
+        Row(Modifier.padding(4.dp), verticalAlignment = Alignment.Bottom) {
+            BasicTextField(
+                draft,
+                Modifier.weight(1f).heightIn(min = 40.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+                enabled = conversation.hasDraft,
+                textStyle = look.body,
+                keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 8),
+                cursorBrush = SolidColor(look.accent),
+                decorator = { field ->
+                    Box {
+                        if (draft.text.isEmpty()) {
+                            val text = if (isWorking) "Tell the agent something" else "What should it do?"
+                            Text(text, style = look.body.copy(color = look.quiet))
+                        }
+                        field()
+                    }
+                },
+            )
+            Spacer(Modifier.width(4.dp))
+            if (isWorking && isEmpty) {
+                // It isn't what the user mostly wants, so it doesn't look like that.
+                val colors =
+                    IconButtonDefaults.filledIconButtonColors(look.text, look.background)
+                FilledIconButton(
+                    conversation::stop,
+                    Modifier.size(40.dp),
+                    !about.isStopping,
+                    CircleShape,
+                    colors,
+                ) {
+                    val label = if (about.isStopping) "Stopping…" else "Stop"
+                    Picture(Icon.Stop, label, size = 20.dp, color = look.background)
+                }
+            } else {
+                val send = { conversation.sendDraft(When.Now) }
+                FilledIconButton(send, Modifier.size(40.dp), !isEmpty, CircleShape) {
+                    val label = if (isWorking) "Send now" else "Send"
+                    Picture(Icon.Up, label, size = 20.dp, color = look.onAccent)
+                }
+            }
+        }
+        if (isWorking && !isEmpty) {
+            TextButton({ conversation.sendDraft(When.Later) }, Modifier.align(Alignment.End)) {
+                Text("Send after this turn")
+            }
+        }
+    }
+}

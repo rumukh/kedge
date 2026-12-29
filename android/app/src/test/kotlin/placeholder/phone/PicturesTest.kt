@@ -1,0 +1,89 @@
+package placeholder.phone
+
+import android.app.Application
+import android.graphics.Bitmap
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.unit.Density
+import java.io.File
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
+import org.robolectric.ParameterizedRobolectricTestRunner.Parameters
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import placeholder.phone.ui.ConversationScreen
+import placeholder.phone.ui.DevicesScreen
+import placeholder.phone.ui.PairScreen
+import placeholder.phone.ui.SessionsScreen
+import placeholder.phone.ui.Theme
+
+/**
+ * Draws all screens into the folder that `KEDGE_PICTURES` names, so that somebody can look at them
+ * without a phone. Without that, it only makes sure that they can be drawn.
+ */
+@RunWith(ParameterizedRobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [36], qualifiers = "w411dp-h891dp-420dpi", application = Application::class)
+class PicturesTest(private val name: String, private val screen: Screen) {
+    class Screen(val phone: () -> Phone, val show: @Composable (Phone) -> Unit)
+
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun light() = draw("light", isDark = false)
+
+    @Test fun dark() = draw("dark", isDark = true)
+
+    @Test fun `with large text`() = draw("large", isDark = false, textSize = 1.8f)
+
+    private fun draw(look: String, isDark: Boolean, textSize: Float = 1f) {
+        val phone = screen.phone()
+        compose.setContent {
+            val density = Density(LocalDensity.current.density, textSize)
+            CompositionLocalProvider(LocalDensity provides density) {
+                Theme(isDark) { screen.show(phone) }
+            }
+        }
+        compose.waitForIdle()
+        // A long question goes to its start.
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.waitForIdle()
+        val picture = compose.onRoot().captureToImage().asAndroidBitmap()
+        val folder = File(System.getenv("KEDGE_PICTURES") ?: return).apply { mkdirs() }
+        folder.resolve("$name-$look.png").outputStream().use {
+            picture.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+    }
+
+    companion object {
+        @JvmStatic
+        @Parameters(name = "{0}")
+        fun screens(): List<Array<Any>> {
+            val scenes =
+                listOf("reply", "work", "question", "long-question", "failure").map { name ->
+                    val shows = scene(name)
+                    val session = (shows.first() as Show.Talk).session
+                    val screen =
+                        Screen({ phone(shows) }) { ConversationScreen(it, session, back = {}) }
+                    arrayOf<Any>(name, screen)
+                }
+            val others =
+                listOf(
+                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}) },
+                    "welcome" to
+                        Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
+                            SessionsScreen(it, {}, {}, {})
+                        },
+                    "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
+                    "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
+                )
+            return scenes + others.map { (name, screen) -> arrayOf(name, screen) }
+        }
+    }
+}

@@ -3,7 +3,6 @@ import javax.inject.Inject
 plugins {
     alias(libs.plugins.android)
     alias(libs.plugins.compose)
-    alias(libs.plugins.roborazzi)
     alias(libs.plugins.serialization)
 }
 
@@ -67,6 +66,12 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            // Android for these tests is large. So it's where everything else of Gradle's is.
+            val folder = gradle.gradleUserHomeDir.resolve("robolectric").path
+            it.systemProperty("maven.repo.local", folder)
+            it.systemProperty("robolectric.pixelCopyRenderMode", "hardware")
+        }
     }
 }
 
@@ -93,8 +98,6 @@ dependencies {
     testImplementation(libs.compose.test)
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
-    testImplementation(libs.roborazzi)
-    testImplementation(libs.roborazzi.compose)
 
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.androidx.test.runner)
@@ -169,7 +172,7 @@ androidComponents {
             optimizes = variant.buildType == "release"
             ndk = sdkComponents.ndkDirectory
             workspace = layout.projectDirectory.dir("../..")
-            built = layout.buildDirectory.dir("../..")
+            built = file(System.getenv("CARGO_TARGET_DIR") ?: "../../target")
         }
         variant.sources.jniLibs?.addGeneratedSourceDirectory(build, BuildRust::libraries)
     }

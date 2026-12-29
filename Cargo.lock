@@ -4436,6 +4436,7 @@ dependencies = [
 name = "kedge-mobile"
 version = "0.3.0"
 dependencies = [
+ "ahp",
  "ahp-types",
  "jiff 0.2.46",
  "jni",

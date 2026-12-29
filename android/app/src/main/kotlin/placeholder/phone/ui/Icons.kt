@@ -1,0 +1,81 @@
+package placeholder.phone.ui
+
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+
+/** Small pictures. Most of them are the ones of the desktop app. */
+enum class Icon(private val lines: String, private val isFilled: Boolean = false) {
+    Command("M3 4.5l3.5 3.5L3 11.5M8.5 12H13"),
+    Edit("M10.5 3.2l2.3 2.3L6 12.3l-3 .7.7-3zM9 4.7L11.3 7"),
+    Read("M4 2.5h5l3 3v8H4zM9 2.5v3h3M6 8.5h4M6 11h4"),
+    Other("M2.8 8a5.2 5.2 0 1 0 10.4 0a5.2 5.2 0 1 0-10.4 0M5.6 8h4.8M8 5.6v4.8"),
+    Thought(
+        "M6.2 11.2h3.6M6.8 13.4h2.4M6.2 11.2c0-1.1-.5-1.6-1.1-2.3a3.8 3.8 0 1 1 5.8 0" +
+            "c-.6.7-1.1 1.2-1.1 2.3"
+    ),
+    Group("M3 4.5h10M3 8h10M3 11.5h6"),
+    Closed("M6 4l4 4-4 4"),
+    Open("M4 6l4 4 4-4"),
+    Cross("M4.5 4.5l7 7M11.5 4.5l-7 7"),
+    Warning("M8 2.8l5.8 10.4H2.2zM8 6.5v3M8 11.2v.4"),
+    Info("M2.5 8a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0M8 7.4v3.4M8 5.1v.4"),
+    Down("M8 3v10M4 9l4 4 4-4"),
+    Up("M8 13V3M4 7l4-4 4 4"),
+    Copy("M5.5 5.5h7v7h-7zM10.5 5.5v-2h-7v7h2"),
+    Task("M5 3h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"),
+    Done(
+        "M5 3h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" +
+            "M5.5 8.2l1.8 1.8 3.2-3.8"
+    ),
+    Extension(
+        "M6.3 4.4a1.7 1.7 0 1 1 3.4 0h2.8v2.9a1.7 1.7 0 1 1 0 3.4v2.8H3.5v-2.8" +
+            "a1.7 1.7 0 1 0 0-3.4V4.4z"
+    ),
+    More(
+        "M2.5 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0" +
+            "M6.9 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0" +
+            "M11.3 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0",
+        isFilled = true,
+    ),
+    Add("M8 3.2v9.6M3.2 8h9.6"),
+    Back("M9.5 3.5L5 8l4.5 4.5"),
+    Search("M3 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0M10 10l3.2 3.2"),
+    Device("M2.5 3.5h11v7h-11zM6 13h4M8 10.5V13"),
+    Stop("M5 4.4h6a.6.6 0 0 1 .6.6v6a.6.6 0 0 1-.6.6H5a.6.6 0 0 1-.6-.6V5a.6.6 0 0 1 .6-.6z", isFilled = true),
+    Clock("M2.6 8a5.4 5.4 0 1 0 10.8 0a5.4 5.4 0 1 0-10.8 0M8 5v3.2l2.1 1.3"),
+    Folder("M2.5 12.5v-9h4L8 5.2h5.5v7.3z");
+
+    val picture: ImageVector by lazy {
+        val color = SolidColor(Color.Black)
+        ImageVector.Builder(name, 24.dp, 24.dp, 16f, 16f)
+            .addPath(
+                pathData = addPathNodes(lines),
+                fill = if (isFilled) color else null,
+                stroke = if (isFilled) null else color,
+                strokeLineWidth = 1.4f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            )
+            .build()
+    }
+}
+
+/** [label] is for those who can't see it, unless something beside it says the same. */
+@Composable
+fun Picture(
+    icon: Icon,
+    label: String?,
+    modifier: Modifier = Modifier,
+    size: Dp = 18.dp,
+    color: Color = look.quiet,
+) = Icon(icon.picture, label, modifier.size(size), color)
