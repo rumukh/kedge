@@ -1,8 +1,10 @@
-//! Finds out when another program needs a file that we have open.
+//! Opens files, and finds out when another program needs one of them.
 
 #![allow(unsafe_code)]
 
 use std::{
+    fs::File,
+    io,
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -11,26 +13,53 @@ use std::{
     ptr,
 };
 
-use windows_sys::Win32::{
-    Foundation::{ERROR_IO_PENDING, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
-    Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    },
-    System::{
-        IO::{DeviceIoControl, OVERLAPPED},
-        Ioctl::{
-            FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ,
-            REQUEST_OPLOCK_INPUT_BUFFER, REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
-            REQUEST_OPLOCK_OUTPUT_BUFFER,
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_COMPLETE_IF_OPLOCKED, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
         },
-        Threading::{CreateEventW, WaitForSingleObject},
+    },
+    Win32::{
+        Foundation::{
+            ERROR_IO_PENDING, ERROR_SHARING_VIOLATION, GetLastError, INVALID_HANDLE_VALUE,
+            RtlNtStatusToDosError, UNICODE_STRING, WAIT_OBJECT_0,
+        },
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+        System::{
+            IO::{DeviceIoControl, IO_STATUS_BLOCK, OVERLAPPED},
+            Ioctl::{
+                FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ,
+                REQUEST_OPLOCK_INPUT_BUFFER, REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
+                REQUEST_OPLOCK_OUTPUT_BUFFER,
+            },
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
     },
 };
 
 /// Says that we'll ask for the lock right away, so that nobody can come in between. From
 /// `winbase.h`, because `windows-sys` doesn't have it.
 const FILE_FLAG_OPEN_REQUIRING_OPLOCK: u32 = 0x0004_0000;
+
+/// The error if another program doesn't share a file.
+const NOT_SHARED: i32 = ERROR_SHARING_VIOLATION.cast_signed();
+
+/// Opens a file to read it, with a guard if there can be one. The file has to go before its guard.
+pub fn open(path: &Path) -> io::Result<(Option<Guard>, File)> {
+    let guarded = Guard::new(path).and_then(|guard| match guard.open() {
+        Ok(file) => Some(Ok((Some(guard), file))),
+        // Once it's shared again, it should have a guard, too.
+        Err(error) if error.raw_os_error() == Some(NOT_SHARED) => Some(Err(error)),
+        // By now, there may be another file with this name.
+        Err(_) => None,
+    });
+    // On Windows, Rust allows every kind of sharing unless it's told otherwise.
+    guarded.unwrap_or_else(|| Ok((None, File::open(path)?)))
+}
 
 /// An opportunistic lock. In spite of its name, it doesn't lock anything, on the contrary. If
 /// another program wants to replace, move or delete the file, Windows no longer refuses that, but
@@ -119,6 +148,42 @@ impl Guard {
         })
     }
 
+    /// Opens the file itself.
+    ///
+    /// If another program doesn't share it, [`File::open`] wouldn't fail, but wait until nobody has
+    /// a guard any more. So we would wait for ourselves.
+    fn open(&self) -> io::Result<File> {
+        let guard = self.file.as_ref();
+        // Without a name, it's the same file.
+        let name = UNICODE_STRING::default();
+        let place = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: guard.map_or(ptr::null_mut(), AsRawHandle::as_raw_handle),
+            ObjectName: &raw const name,
+            ..Default::default()
+        };
+        let mut file = ptr::null_mut();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: all pointers are valid until the call returns.
+        let result = unsafe {
+            NtOpenFile(
+                &raw mut file,
+                FILE_GENERIC_READ,
+                &raw const place,
+                &raw mut status,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_COMPLETE_IF_OPLOCKED | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+        };
+        if result < 0 {
+            // SAFETY: this only looks up a number.
+            let error = unsafe { RtlNtStatusToDosError(result) };
+            return Err(io::Error::from_raw_os_error(error.cast_signed()));
+        }
+        // SAFETY: the handle is valid, and nobody else has it.
+        Ok(unsafe { File::from_raw_handle(file) })
+    }
+
     /// Whether someone waits for us to close the file. It's also true if someone has written to
     /// it, and then the guard has no effect any more.
     pub fn is_wanted(&self) -> bool {
@@ -162,12 +227,14 @@ pub fn replace_like_most_programs(new: &Path, path: &Path) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use std::{
-        fs::{self, File},
+        fs,
+        os::windows::fs::OpenOptionsExt,
+        sync::mpsc,
         thread,
         time::{Duration, Instant},
     };
 
-    use super::*;
+    use super::{super::patiently, *};
 
     #[test]
     fn a_guard_tells_when_someone_needs_the_file() {
@@ -177,8 +244,8 @@ mod tests {
         loop {
             fs::write(&path, "old").unwrap();
             fs::write(&new, "new").unwrap();
-            let guard = Guard::new(&path).expect("NTFS has such locks");
-            let file = File::open(&path).unwrap();
+            let (guard, file) = open(&path).unwrap();
+            let guard = guard.expect("NTFS has such locks");
             assert!(!guard.is_wanted());
             let result = thread::scope(|scope| {
                 let other = scope.spawn(|| replace_like_most_programs(&new, &path));
@@ -216,5 +283,22 @@ mod tests {
         let start = Instant::now();
         assert!(Guard::new(&path).is_none());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_file_that_isnt_shared_is_an_error() {
+        // If something is wrong, removing it would wait as well.
+        let folder = tempfile::tempdir().unwrap().keep();
+        let path = folder.join("a");
+        fs::write(&path, "text").unwrap();
+        // A virus scanner can have it open, too.
+        let alone = patiently(|| File::options().read(true).share_mode(0).open(&path));
+        let (say, opened) = mpsc::channel();
+        thread::spawn(move || say.send(open(&path).map(drop)));
+        let opened = opened.recv_timeout(Duration::from_secs(10));
+        let error = opened.expect("it waits for itself").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(NOT_SHARED));
+        drop(alone);
+        let _ = fs::remove_dir_all(folder);
     }
 }

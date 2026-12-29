@@ -457,7 +457,7 @@ async fn sepulkit_changes_to_the_latest_release() {
     assert_eq!(counts(&rig), "0.1.0");
     fs::write(&archive, content).unwrap();
 
-    let list = releases.folder.join("release.json");
+    let list = releases.folder.join("latest.json");
     let whole = fs::read_to_string(&list).unwrap();
     fs::write(&list, whole.replace(&system(), "another-system")).unwrap();
     assert!(fails(&releases.update(&rig, &[])).contains("for this computer"));
