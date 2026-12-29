@@ -311,7 +311,7 @@ impl Core {
                 self.is_visible = is_visible;
                 self.mark_open_as_read();
             }
-            Order::NetworkChanged => {}
+            Order::NetworkChanged => self.hosts.iter().for_each(|host| host.link.look_again()),
             Order::Pair { address, code } => self.pair(&address, &code),
             Order::Forget { host } => self.change_known(move |known| {
                 let device = host.device().ok_or("There's no such device.")?;

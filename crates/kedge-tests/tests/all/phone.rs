@@ -4,9 +4,9 @@
 use std::{
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use kedge_desktop::{key::SessionKey, work::When};
@@ -157,19 +157,34 @@ impl App {
         app
     }
 
-    /// Android has ended the app.
     fn end(&mut self) {
         // It waits for a moment, and a test isn't allowed to do that.
         let phone = self.phone.take();
         let _ = std::thread::spawn(move || drop(phone)).join();
     }
 
-    /// The user starts it again.
+    /// Android ends the app, and the user starts it again. Only what's on the disk at that moment is
+    /// still there, whatever the old one does while it ends.
     fn restart(&mut self) {
+        let folder = tempfile::tempdir().unwrap();
+        copy(self.folder.path(), folder.path());
         self.end();
-        let (phone, shows) = start(self.folder.path().to_owned());
+        let (phone, shows) = start(folder.path().to_owned());
         (self.phone, self.shows, self.screen) = (Some(phone), shows, Screen::default());
+        self.folder = folder;
         self.order(Order::Look { is_visible: true });
+    }
+
+    /// Before that, what the user has written could still get lost.
+    fn wait_until_saved(&self, is_it: impl Fn(&str) -> bool) {
+        let drafts = self.folder.path().join("app/drafts");
+        wait_until("the disk", || {
+            let files = fs::read_dir(&drafts).into_iter().flatten().flatten();
+            // It doesn't count before it has its final name.
+            let files = files.filter(|file| file.path().extension().is_some_and(|it| it == "json"));
+            let mut texts = files.filter_map(|file| fs::read_to_string(file.path()).ok());
+            texts.any(|text| is_it(&text))
+        });
     }
 
     fn order(&self, order: Order) {
@@ -241,6 +256,7 @@ impl App {
         let rows = rows.map(|row| format!("{} {} {:?}", row.gap, row.level, row.content));
         rows.collect()
     }
+
     /// The user looks at all of a question, and then at its buttons until they count.
     fn read_question(&mut self, talk: &Talk) -> (u32, u32) {
         let (question, rows) = self.until("a question", |screen| {
@@ -282,6 +298,19 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    for file in fs::read_dir(from).unwrap().flatten() {
+        let (from, to) = (file.path(), to.join(file.file_name()));
+        if from.is_dir() {
+            fs::create_dir(&to).unwrap();
+            copy(&from, &to);
+        } else {
+            // The app may be about to replace it.
+            let _ = fs::copy(from, to);
+        }
     }
 }
 
@@ -412,6 +441,7 @@ async fn following_a_conversation_is_the_same_as_opening_it() {
     }
     assert_eq!(followed.len(), opened.len());
 }
+
 /// A finger can be faster than the eye.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_allowed_that_nobody_has_read() {
@@ -486,6 +516,7 @@ async fn whatever_was_written_is_there_after_a_restart() {
         session: app.key(&talk),
         text: "Half a thou".into(),
     });
+    app.wait_until_saved(|text| text.contains("Half a thou"));
     app.restart();
     // The device isn't there yet, and the list is.
     app.until("the list", |screen| {
@@ -524,6 +555,7 @@ async fn a_prompt_without_a_connection_arrives_once() {
     app.until("one less", |screen| {
         (waiting(screen).len() == 2).then_some(())
     });
+    app.wait_until_saved(|text| text.contains("Second.") && !text.contains("Never mind"));
 
     app.restart();
     app.until("the device", |screen| screen.hosts.first().map(drop));
@@ -552,6 +584,25 @@ async fn a_prompt_without_a_connection_arrives_once() {
     assert!(app.screen.problems.is_empty());
 }
 
+/// Nobody tells a phone that its old way to the host is gone. Without the hint, it would only notice
+/// that after 20 seconds of silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_there_again_right_after_the_network_has_changed() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    line.forget();
+    app.order(Order::NetworkChanged);
+    let start = Instant::now();
+    let talk = there.new_session(&server).await;
+    there.ask(&talk, "Hello").await;
+    app.until("the new session", |screen| {
+        screen.list.sessions.first().map(drop)
+    });
+    let time = start.elapsed();
+    assert!(time < Duration::from_secs(5), "{time:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_that_nobody_wants_comes_back() {
     let (server, line) = server().await;
@@ -569,5 +620,8 @@ async fn a_prompt_that_nobody_wants_comes_back() {
     app.restart();
     app.until("the device", |screen| screen.hosts.first().map(drop));
     app.open(&talk);
-    assert_eq!(app.screen.talks[&talk.session].draft, "Do it");
+    // If the app hasn't saved it by then, the host has to refuse it once more.
+    app.until("the prompt again", |screen| {
+        (screen.talks[&talk.session].draft == "Do it").then_some(())
+    });
 }

@@ -25,5 +25,6 @@ class App : Application() {
                 }
             }
         ProcessLifecycleOwner.get().lifecycle.addObserver(look)
+        Networks { core.order(Order.NetworkChanged) }.watch(this)
     }
 }

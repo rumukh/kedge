@@ -145,6 +145,23 @@ impl Phone {
     }
 }
 
+/// The networks of a phone. They're all there again when this is gone.
+struct Networks<'a>(&'a Phone);
+
+impl Networks<'_> {
+    fn turn(&self, name: &str, is_on: bool) {
+        let state = if is_on { "enable" } else { "disable" };
+        self.0.shell(["svc", name, state]);
+    }
+}
+
+impl Drop for Networks<'_> {
+    fn drop(&mut self) {
+        self.turn("wifi", true);
+        self.turn("data", true);
+    }
+}
+
 /// An emulator reaches the computer that it runs on in its own way.
 fn at_the_emulator(address: &Address) -> String {
     format!("10.0.2.2:{}", address.port)
@@ -254,6 +271,36 @@ async fn nothing_gets_lost_if_android_ends_the_app() {
     assert_eq!(sent.await, "Sent from below");
     phone.find("Half a thou");
     assert_eq!(server.requests().len(), 2, "nothing was sent twice");
+}
+
+/// Wi-Fi at home, mobile data outside, nothing at all in a lift, and Wi-Fi again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn somebody_goes_out_and_comes_back() {
+    let (server, line, mut there) = server().await;
+    let talk = there.new_session(&server).await;
+    there.ask(&talk, &prompt("Hello", &[say("Hi.")])).await;
+    let phone = Phone::with_new_app();
+    phone.pair(&there, &line).await;
+    phone.tap("Hello");
+    phone.find("Hi.");
+
+    let networks = Networks(&phone);
+    networks.turn("wifi", false);
+    there.ask(&talk, &prompt("Go on", &[say("Outside.")])).await;
+    phone.find("Outside.");
+
+    networks.turn("data", false);
+    phone.tap("What should it do?");
+    phone.write("From a lift");
+    phone.tap("Send");
+    phone.find("Waits for the connection");
+    networks.turn("wifi", true);
+    let sent = there.until("the prompt", |it| {
+        let turns = &it.chat(&talk).turns;
+        (turns.len() == 3).then(|| turns[2].message.text.clone())
+    });
+    assert_eq!(sent.await, "From a lift");
 }
 
 #[test]
