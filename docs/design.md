@@ -281,7 +281,7 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 1. The agent saves the file and publishes it with one call. A user can do the same with `sepulkit extension add`.
 2. Sepulkit type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it, and pictures of the panels.
-3. If it wants new privileges, or uses a secret or the conversations, the user is asked. The approval applies only to exactly this source.
+3. If it wants new privileges, or uses a secret or the conversations, the user is asked. The approval applies only to exactly this source, and only as long as it wants the same.
 4. It becomes an immutable version and goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
 5. If it crashes, hangs or exceeds its limits, Sepulkit returns to the last good version and tells the agent why.
 

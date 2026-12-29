@@ -39,7 +39,7 @@ pub struct Question {
     /// sentence from Sepulkit, and the first one starts with "It". As in [`Privilege::title`], whatever
     /// the author has chosen is between backticks.
     pub means: Vec<String>,
-    /// The approval only counts for the code with this fingerprint.
+    /// The approval only counts for the code and the wishes with this fingerprint.
     pub fingerprint: String,
 }
 
