@@ -108,8 +108,6 @@ pub const ALL: &[Test] = &[
         Process::start(&rig, "settings/before").finish();
         Process::start(&rig, "settings/after").finish();
     }),
-    // Nobody can say on which screen a window of macOS is.
-    #[cfg(not(target_os = "macos"))]
     // For other systems, releases don't have the app.
     #[cfg(windows)]
     ("the_settings_lead_to_the_latest_release", || {
@@ -120,6 +118,8 @@ pub const ALL: &[Test] = &[
             Process::start_with(&rig, "settings/update", &[place]).finish();
         });
     }),
+    // Nobody can say on which screen a window of macOS is.
+    #[cfg(not(target_os = "macos"))]
     ("nothing_is_cut_off_on_screens_with_another_scale", || {
         for scale in ["1.25", "1.5", "2"] {
             let scale = (SCALE, scale.as_ref());
