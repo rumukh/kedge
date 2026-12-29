@@ -39,6 +39,10 @@ pub const LINGER: &str = "SEPULKIT_TEST_LINGER";
 /// How many milliseconds commands get before Sepulkit changes to another version.
 pub const PATIENCE: &str = "SEPULKIT_TEST_PATIENCE";
 
+/// How many milliseconds the app's process stays after its end, as if Windows was too busy to clean
+/// up after it.
+pub const STAYS: &str = "SEPULKIT_TEST_STAYS";
+
 /// A file next to a host that says what's wrong with its version, see [`Flavour`].
 pub const FLAVOUR: &str = "flavour.txt";
 

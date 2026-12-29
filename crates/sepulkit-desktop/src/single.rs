@@ -8,7 +8,7 @@ use std::{
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -32,8 +32,49 @@ const LONGEST: usize = 100;
 /// it's dropped, the window is closing, and the other app starts as soon as this one is gone.
 pub type Again = oneshot::Sender<()>;
 
-/// The window of this app, as soon as there is one.
-pub type Shown = OnceLock<UnboundedSender<Again>>;
+/// The window of this app, for others that are started.
+#[derive(Default)]
+pub struct Shown(Mutex<Stage>);
+
+#[derive(Default)]
+enum Stage {
+    /// It comes by itself, so nobody has to wait for it.
+    #[default]
+    Coming,
+    There(UnboundedSender<Again>),
+    /// The app is about to end.
+    Gone,
+}
+
+impl Shown {
+    fn stage(&self) -> MutexGuard<'_, Stage> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whenever somebody starts another app, `window` hears of it.
+    pub fn has_come(&self, window: UnboundedSender<Again>) {
+        let mut stage = self.stage();
+        // The user can be faster than the app, and then it's closed already.
+        if !matches!(*stage, Stage::Gone) {
+            *stage = Stage::There(window);
+        }
+    }
+
+    pub fn has_gone(&self) {
+        *self.stage() = Stage::Gone;
+    }
+
+    /// Whether the user sees it now, or will in a moment.
+    async fn show(&self) -> bool {
+        let (again, shown) = oneshot::channel();
+        match &*self.stage() {
+            Stage::Coming => return true,
+            Stage::There(window) if window.send(again).is_ok() => {}
+            Stage::There(_) | Stage::Gone => return false,
+        }
+        matches!(timeout(PATIENCE, shown).await, Ok(Ok(())))
+    }
+}
 
 /// The lock of the folder. Only whoever has it may write in there.
 pub struct Lock {
@@ -82,11 +123,13 @@ impl Lock {
         Ok(())
     }
 
-    /// Lets another app have it.
+    /// Lets another app have it, if this one has it at all.
     pub fn let_go(&self) -> io::Result<()> {
         let mut is_ours = self.is_ours();
-        self.file.unlock()?;
-        *is_ours = false;
+        if *is_ours {
+            self.file.unlock()?;
+            *is_ours = false;
+        }
         Ok(())
     }
 }
@@ -159,22 +202,14 @@ pub async fn listen(host: &Path, window: &Shown) {
         let mut request = Lines::new(request, LONGEST);
         // It's one of our own, and it has nothing else to do.
         if let Ok(Ok(Some(_))) = timeout(PATIENCE, request.next()).await {
-            tracing::info!("the app was started again");
-            if is_shown(window).await {
+            let is_shown = window.show().await;
+            tracing::info!(is_shown, "the app was started again");
+            if is_shown {
                 let _ = answer.write_all(DONE).await;
                 let _ = answer.shutdown().await;
             }
         }
     }
-}
-
-async fn is_shown(window: &Shown) -> bool {
-    let Some(window) = window.get() else {
-        // This app is still starting, so its window comes by itself.
-        return true;
-    };
-    let (again, shown) = oneshot::channel();
-    window.send(again).is_ok() && matches!(timeout(PATIENCE, shown).await, Ok(Ok(())))
 }
 
 #[cfg(test)]
@@ -195,6 +230,9 @@ mod tests {
         first.let_go().unwrap();
         second.take().unwrap();
         assert!(!first.try_take().unwrap());
+        // At its end, it doesn't have to know that.
+        first.let_go().unwrap();
+        assert!(!first.try_take().unwrap());
         // It ends, or it has given up.
         drop(second);
         first.take().unwrap();
@@ -208,14 +246,14 @@ mod tests {
         assert!(first.is_some());
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let window = Arc::new(Shown::new());
+        let window = Arc::new(Shown::default());
         let (pipe, known) = (place.pipe.clone(), window.clone());
         runtime.spawn(async move { listen(&pipe, &known).await });
         // The first one is still starting.
         assert!(enter(folder.path(), &place.pipe).unwrap().is_none());
 
         let (starts, mut started) = unbounded_channel();
-        window.set(starts).unwrap();
+        window.has_come(starts);
         let shown = runtime.spawn(async move {
             started.recv().await.unwrap().send(()).unwrap();
             started
@@ -231,5 +269,17 @@ mod tests {
         });
         assert!(enter(folder.path(), &place.pipe).unwrap().is_some());
         end.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_window_that_was_closed_at_once_doesnt_come_any_more() {
+        let window = Shown::default();
+        assert!(window.show().await);
+        window.has_gone();
+        assert!(!window.show().await);
+        // The app only gets to this now.
+        let (starts, _started) = unbounded_channel();
+        window.has_come(starts);
+        assert!(!window.show().await);
     }
 }

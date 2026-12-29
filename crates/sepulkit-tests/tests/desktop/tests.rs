@@ -9,6 +9,7 @@ use std::{
 use std::{
     fs::File,
     os::windows::fs::OpenOptionsExt as _,
+    panic,
     process::{Child, Command},
 };
 
@@ -30,11 +31,13 @@ use sepulkit_link::{
     extension,
     place::Place,
 };
+#[cfg(windows)]
+use sepulkit_tests::STAYS;
 use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 use tokio::runtime::Runtime;
 #[cfg(windows)]
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SW_MINIMIZE};
 
 use crate::{
     boards,
@@ -45,7 +48,11 @@ use crate::{
 };
 #[cfg(windows)]
 use crate::{
-    desktop, devices, heavy, lists::add_launcher, published, screen, speed, versions, windows,
+    desktop, devices,
+    driver::{log, show_failure},
+    heavy,
+    lists::add_launcher,
+    published, screen, speed, versions, windows,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::{driver::SCALE, wander};
@@ -53,6 +60,10 @@ use crate::{driver::SCALE, wander};
 pub const ALL: &[Test] = &[
     #[cfg(windows)]
     ("the_program_starts_and_ends", || one_part("program")),
+    #[cfg(windows)]
+    ("a_closed_window_is_in_nobodys_way", || {
+        one_part("program/stays");
+    }),
     ("a_whole_task", || one_part("a_whole_task")),
     ("prompts_go_out_now_or_later", || one_part("now_or_later")),
     ("waiting_prompts_can_be_changed", || one_part("waiting")),
@@ -376,6 +387,8 @@ pub fn play(part: &str) {
         "program" => program(),
         #[cfg(windows)]
         "demo" => crate::demo::play(),
+        #[cfg(windows)]
+        "program/stays" => program_that_stays(),
         "a_whole_task" => play_with(a_whole_task),
         "now_or_later" => play_with(now_or_later),
         "waiting" => play_with(waiting),
@@ -542,56 +555,131 @@ pub fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
     Some(entry.state)
 }
 
-/// What a double click does. The other tests start the app in their own process.
+/// The app in a process of its own. The other tests start it in theirs.
 #[cfg(windows)]
-fn program() {
-    desktop::assert_hidden();
-    let start = || {
+struct Program(Child);
+
+#[cfg(windows)]
+impl Program {
+    /// What a double click does.
+    fn start() -> Self {
+        Self::start_and_stay(Duration::ZERO)
+    }
+
+    /// The same, but its process is still there for so long after its end.
+    fn start_and_stay(time: Duration) -> Self {
         let mut app = Command::new(env!("CARGO_BIN_EXE_sepulkit-test-desktop"));
-        app.spawn().unwrap()
-    };
-    let window_of = |app: &mut Child| {
+        app.env(STAYS, time.as_millis().to_string());
+        Self(app.spawn().unwrap())
+    }
+
+    fn is_there(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    /// Waits for its window.
+    fn window(&mut self) -> HWND {
         let mut window = None;
         crate::rig::wait_until("a window", || {
-            assert_eq!(app.try_wait().unwrap(), None, "it has ended");
-            window = windows::of(app.id());
+            assert_eq!(self.0.try_wait().unwrap(), None, "it has ended");
+            window = windows::of(self.0.id());
             window.is_some()
         });
         window.unwrap()
-    };
+    }
+
+    /// Returns as soon as its window is gone.
+    fn close(&mut self) {
+        windows::close(self.window());
+        while windows::of(self.0.id()).is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until it has ended as it should.
+    fn finish(mut self) {
+        let end = crate::rig::end_of(&mut self.0);
+        assert!(end.success(), "{end}");
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+#[cfg(windows)]
+fn assert_all_is_well() {
+    // GPUI has some of its own, because it can't find the mouse on this desktop.
+    let is_ours = |line: &str| line.contains("ERROR sepulkit") || line.contains("WARN sepulkit");
+    assert!(!log().lines().any(is_ours), "there are problems in the log");
+}
+
+#[cfg(windows)]
+fn program() {
+    desktop::assert_hidden();
+    panic::set_hook(Box::new(show_failure));
     // Whoever only asks this doesn't get a window.
     let mut question = Command::new(env!("CARGO_BIN_EXE_sepulkit-test-desktop"));
     let answer = question.arg("--version").output().unwrap();
     let words = String::from_utf8_lossy(&answer.stdout);
     assert!(answer.status.success() && words.starts_with("sepulkit-desktop "));
 
-    let mut app = start();
-    let mut window = window_of(&mut app);
+    let mut app = Program::start();
+    app.window();
     // A second one only shows the window of the first.
-    let second = start().wait().unwrap();
-    assert!(second.success(), "{second}");
-    assert_eq!(app.try_wait().unwrap(), None, "the first one has ended");
+    Program::start().finish();
+    assert!(app.is_there(), "the first one has ended");
     // But not if that one is just closing.
     for _ in 0..3 {
-        windows::close(window);
-        while windows::of(app.id()).is_some() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let mut next = start();
-        window = window_of(&mut next);
-        let end = std::mem::replace(&mut app, next).wait().unwrap();
-        assert!(end.success(), "{end}");
+        app.close();
+        let mut next = Program::start();
+        next.window();
+        std::mem::replace(&mut app, next).finish();
     }
-    windows::close(window);
-    let end = app.wait().unwrap();
-    assert!(end.success(), "{end}");
+    app.close();
+    app.finish();
     let state = std::fs::read_to_string(data().join("desktop/window.json")).unwrap();
     assert!(state.contains("width"), "{state}");
-    let log = std::fs::read_to_string(data().join("logs/desktop.log")).unwrap();
-    // GPUI has some of its own, because it can't find the mouse on this desktop.
-    let is_ours = |line: &str| line.contains("ERROR sepulkit") || line.contains("WARN sepulkit");
-    assert!(!log.lines().any(is_ours), "{log}");
-    assert!(log.contains("the app was started again"), "{log}");
+    assert!(log().contains("the app was started again"));
+    assert_all_is_well();
+}
+
+/// While others use all processors, Windows can take long until the process of a closed window is
+/// gone.
+#[cfg(windows)]
+fn program_that_stays() {
+    desktop::assert_hidden();
+    panic::set_hook(Box::new(show_failure));
+    // Returns the rest of the line.
+    let until_host_says = |words: &str| {
+        let mut rest = None;
+        crate::rig::wait_until(words, || {
+            let log = std::fs::read_to_string(data().join("logs/host.log"));
+            let log = log.unwrap_or_default();
+            let mut lines = log.lines().filter_map(|line| line.split_once(words));
+            rest = lines.next().map(|(_, rest)| rest.to_owned());
+            rest.is_some()
+        });
+        rest.unwrap()
+    };
+    let mut first = Program::start_and_stay(Duration::from_secs(600));
+    let window = until_host_says("a window works connection=");
+    let (connection, _) = window.split_once(' ').unwrap();
+    first.close();
+    let mut second = Program::start();
+    second.window();
+    // The first one also doesn't answer the door any more.
+    Program::start().finish();
+    // Otherwise, a new version would wait for that window.
+    let gone = until_host_says("a client has gone connection=");
+    assert_eq!(gone, connection);
+    assert!(first.is_there() && second.is_there());
+    second.close();
+    second.finish();
+    assert_all_is_well();
 }
 
 async fn a_whole_task(app: &mut Driver) {

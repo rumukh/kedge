@@ -46,6 +46,15 @@ pub async fn connect(pipe: &Path) -> io::Result<Stream> {
     system::connect(pipe).await
 }
 
+/// On Windows, a listener or a stream that's dropped only closes once the runtime has heard that
+/// nobody waits for it any more. That's so when this is ready. Without it, the other side notices
+/// nothing if the runtime ends right after that, and nobody else can have the name.
+pub async fn settle() {
+    if cfg!(windows) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 trait Both: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Both for T {}
 
@@ -443,6 +452,39 @@ mod system {
             assert!(!bind.is_finished());
             drop(theirs);
             assert!(bind.await.unwrap().is_ok());
+        }
+
+        #[test]
+        fn a_name_is_free_once_its_listener_has_settled() {
+            // With a single one, it often works by luck.
+            let names = [(); 100].map(|()| {
+                let id = uuid::Uuid::now_v7();
+                format!(r"\\.\pipe\sepulkit-test-{id}")
+            });
+            let [first, second] = [(); 2].map(|()| {
+                let mut runtime = tokio::runtime::Builder::new_multi_thread();
+                runtime.worker_threads(2).enable_all().build().unwrap()
+            });
+            // Somebody may never let go of it.
+            let _handle = first.handle().clone();
+            first.block_on(async {
+                let mut listening = tokio::task::JoinSet::new();
+                for name in &names {
+                    let mut listener = Listener::bind(Path::new(name)).await.unwrap();
+                    listening.spawn(async move { listener.accept().await.map(drop) });
+                }
+                // Now they wait.
+                sleep(Duration::from_millis(20)).await;
+                listening.shutdown().await;
+                crate::pipe::settle().await;
+            });
+            first.shutdown_timeout(Duration::from_secs(5));
+            second.block_on(async {
+                let user = windows::user().unwrap();
+                for name in &names {
+                    create(OsStr::new(name), &user, true).unwrap();
+                }
+            });
         }
 
         #[tokio::test]
