@@ -666,15 +666,15 @@ Sepulkit has to be as good after hours as it was at the start. A test checks tha
 - **It also fails if something is lost or done twice,** if a process ends that should stay, if a process or a temporary file is left behind, if there's an error in one of the logs, or if a session looks different after a restart.
 - **The test itself is tested, too:** it can make the hosts lose memory, handles, threads, processes, files or time on purpose, and has to find each of them. It did so after 75 minutes, and each time, only the lines about that were red.
 
-The first complete runs, after the warm-up and at the end:
+The first complete run, after the warm-up and at the end:
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Time and prompts | 4 h 42 min, 8,502 | 4 h 43 min, 8,175 | 3 h 51 min, 6,431 |
-| Memory of the app, its host and an extension | 169 → 175 MB | 131 → 134 MB | 107 → 107 MB |
-| Open a session in the window | 34 → 32 ms | 24 → 24 ms | 29 → 34 ms |
-| Send a prompt | 1.4 → 1.3 ms | 3.7 → 3.8 ms | 3.2 → 4.2 ms |
-| The host's use of a processor at rest | 0.3 → 0.2% | 0.3 → 0.3% | 0.5 → 0.5% |
+| Time and prompts | 4 h 43 min, 8,284 | 4 h 42 min, 8,284 | 4 h 44 min, 8,066 |
+| Memory of the app, its host and an extension | 182 → 185 MB | 133 → 133 MB | 107 → 107 MB |
+| Open a session in the window | 34 → 33 ms | 22 → 22 ms | 31 → 30 ms |
+| Send a prompt | 1.5 → 1.5 ms | 2.4 → 2.4 ms | 4.0 → 3.1 ms |
+| The host's use of a processor at rest | 0.4 → 0.4% | 0.4 → 0.4% | 0.5 → 0.5% |
 
 ## Not in v1
 
