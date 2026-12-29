@@ -66,6 +66,7 @@ fun SessionsScreen(
     open: (SessionKey) -> Unit,
     showDevices: () -> Unit,
     pair: () -> Unit,
+    showSettings: () -> Unit,
 ) {
     val hosts = phone.hosts
     val sessions = phone.sessions
@@ -78,6 +79,9 @@ fun SessionsScreen(
         Bar("Sessions", "", back = null) {
             IconButton(showDevices) {
                 Picture(Icon.Device, "Devices", size = 24.dp, color = look.text)
+            }
+            IconButton(showSettings) {
+                Picture(Icon.Settings, "Settings", size = 24.dp, color = look.text)
             }
         }
         if (hosts == null || sessions == null) return@Column

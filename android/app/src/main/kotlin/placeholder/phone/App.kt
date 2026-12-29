@@ -9,6 +9,8 @@ class App : Application() {
     lateinit var core: Core
         private set
 
+    val wishes by lazy { Wishes(this) }
+
     override fun onCreate() {
         super.onCreate()
         core = Core(this)

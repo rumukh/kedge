@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -22,6 +23,7 @@ import placeholder.phone.ui.ConversationScreen
 import placeholder.phone.ui.DevicesScreen
 import placeholder.phone.ui.PairScreen
 import placeholder.phone.ui.SessionsScreen
+import placeholder.phone.ui.SettingsScreen
 import placeholder.phone.ui.Theme
 
 /**
@@ -75,13 +77,17 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                 }
             val others =
                 listOf(
-                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}) },
+                    "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}) },
                     "welcome" to
                         Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
-                            SessionsScreen(it, {}, {}, {})
+                            SessionsScreen(it, {}, {}, {}, {})
                         },
                     "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
+                    "settings" to
+                        Screen({ phone() }) {
+                            SettingsScreen(Wishes(LocalContext.current), hasLock = true, back = {})
+                        },
                 )
             return scenes + others.map { (name, screen) -> arrayOf(name, screen) }
         }

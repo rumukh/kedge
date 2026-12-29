@@ -2,6 +2,7 @@ package placeholder.phone
 
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.insert
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -198,11 +199,9 @@ class Conversation(val key: SessionKey, private val send: (Order) -> Unit) {
 
     fun watch(seen: Order.Watch) = send(seen)
 
-    /** Only counts if the user has seen all of the question. */
-    fun answer(question: Int, allow: Boolean) {
-        val now = ready[question] as? Ready.Now ?: return
-        send(Order.Answer(key, question, now.ticket, allow))
-    }
+    /** The [ticket] says which version of the question the user has seen. Another one doesn't count. */
+    fun answer(question: Int, ticket: Int, allow: Boolean) =
+        send(Order.Answer(key, question, ticket, allow))
 
     /** The places of the first and of the last row of a question that nobody has answered yet. */
     fun openQuestion(): IntRange? {

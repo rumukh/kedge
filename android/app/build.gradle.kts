@@ -60,8 +60,8 @@ android {
         warningsAsErrors = true
         // These depend on the day and not on the code.
         disable += listOf("AndroidGradlePluginVersion", "GradleDependency", "NewerVersionAvailable")
-        // See `targetSdk`.
-        disable += "OldTargetApi"
+        // See `targetSdk` and `abis`.
+        disable += listOf("ChromeOsAbiSupport", "OldTargetApi")
     }
 
     testOptions {

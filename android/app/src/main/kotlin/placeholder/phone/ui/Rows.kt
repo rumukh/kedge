@@ -495,8 +495,9 @@ private fun Failure(failure: Content.Failure, conversation: Conversation) {
             Column {
                 RichText(failure.text, look.body)
                 if (failure.way == Forward.Resume || failure.way == Forward.SignIn) {
+                    val gate = LocalGate.current
                     Outlined(
-                        { conversation.resume(failure.turn) },
+                        { gate.pass { conversation.resume(failure.turn) } },
                         Modifier.padding(top = space(0.4f)),
                         isEnabled = !failure.isResuming,
                     ) {

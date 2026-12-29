@@ -63,7 +63,14 @@ fun Choice(choice: Content.Choice, id: Int, conversation: Conversation) {
         if (choice.isViewOnly) {
             Text("Somebody with full control has to answer this.", style = look.small)
         } else {
-            val isOpen = choice.answer == null && ready is Ready.Now
+            val seen = (ready as? Ready.Now)?.takeIf { choice.answer == null }
+            val isOpen = seen != null
+            val gate = LocalGate.current
+            // While somebody shows their finger, nobody sees whether the question changes.
+            val approve: () -> Unit = {
+                seen?.let { gate.pass { conversation.answer(id, it.ticket, true) } }
+            }
+            val deny: () -> Unit = { seen?.let { conversation.answer(id, it.ticket, false) } }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(space(0.8f)),
                 verticalArrangement = Arrangement.spacedBy(space(0.4f)),
@@ -71,12 +78,12 @@ fun Choice(choice: Content.Choice, id: Int, conversation: Conversation) {
                 val allow = choice.device?.let { "Allow on $it" } ?: "Allow"
                 val height = Modifier.heightIn(min = 48.dp)
                 if (choice.known == Known.All || choice.known == Known.Coming) {
-                    Button({ conversation.answer(id, true) }, height, isOpen) { Text(allow) }
+                    Button(approve, height, isOpen) { Text(allow) }
                 } else {
                     // It shouldn't be the first thing to do.
-                    Outlined({ conversation.answer(id, true) }, height, isOpen) { Text(allow) }
+                    Outlined(approve, height, isOpen) { Text(allow) }
                 }
-                Outlined({ conversation.answer(id, false) }, height, isOpen) { Text("Deny") }
+                Outlined(deny, height, isOpen) { Text("Deny") }
             }
             val hint =
                 when {

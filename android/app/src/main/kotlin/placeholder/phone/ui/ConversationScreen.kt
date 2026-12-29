@@ -26,6 +26,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -123,7 +124,7 @@ fun Hint(text: String) {
 @Composable
 private fun Rows(conversation: Conversation, about: About) {
     val list = conversation.list
-    var top by remember { mutableStateOf(0f) }
+    var top by remember { mutableFloatStateOf(0f) }
     var link by remember { mutableStateOf<Link?>(null) }
     val open = remember { { it: Link -> link = it } }
     Follow(conversation)

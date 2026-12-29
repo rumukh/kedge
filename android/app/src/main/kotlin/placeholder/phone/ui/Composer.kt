@@ -101,6 +101,7 @@ private fun Field(conversation: Conversation, about: About) {
     val draft = conversation.draft
     val isWorking = about.turn != null
     val isEmpty = draft.text.isBlank()
+    val gate = LocalGate.current
     val shape = RoundedCornerShape(22.dp)
     Column(Modifier.fillMaxWidth().border(1.dp, look.border, shape).background(look.surface, shape)) {
         Row(Modifier.padding(4.dp), verticalAlignment = Alignment.Bottom) {
@@ -138,7 +139,7 @@ private fun Field(conversation: Conversation, about: About) {
                     Picture(Icon.Stop, label, size = 20.dp, color = look.background)
                 }
             } else {
-                val send = { conversation.sendDraft(When.Now) }
+                val send = { gate.pass { conversation.sendDraft(When.Now) } }
                 FilledIconButton(send, Modifier.size(40.dp), !isEmpty, CircleShape) {
                     val label = if (isWorking) "Send now" else "Send"
                     Picture(Icon.Up, label, size = 20.dp, color = look.onAccent)
@@ -146,9 +147,8 @@ private fun Field(conversation: Conversation, about: About) {
             }
         }
         if (isWorking && !isEmpty) {
-            TextButton({ conversation.sendDraft(When.Later) }, Modifier.align(Alignment.End)) {
-                Text("Send after this turn")
-            }
+            val send = { gate.pass { conversation.sendDraft(When.Later) } }
+            TextButton(send, Modifier.align(Alignment.End)) { Text("Send after this turn") }
         }
     }
 }

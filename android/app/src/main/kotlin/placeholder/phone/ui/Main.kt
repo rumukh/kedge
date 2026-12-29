@@ -20,6 +20,7 @@ import androidx.navigation3.ui.NavDisplay
 import kotlinx.serialization.Serializable
 import placeholder.phone.Phone
 import placeholder.phone.SessionKey
+import placeholder.phone.Wishes
 
 /** Where somebody can be in the app. Android remembers it, also if it ends the app. */
 @Serializable
@@ -31,10 +32,12 @@ sealed interface Screen : NavKey {
     @Serializable data object Devices : Screen
 
     @Serializable data object Pair : Screen
+
+    @Serializable data object Settings : Screen
 }
 
 @Composable
-fun Main(phone: Phone) {
+fun Main(phone: Phone, wishes: Wishes, hasLock: () -> Boolean) {
     val places = rememberNavBackStack(Screen.Sessions)
     val back: () -> Unit = { places.removeLastOrNull() }
     Box(Modifier.fillMaxSize().background(look.background)) {
@@ -53,6 +56,7 @@ fun Main(phone: Phone) {
                                 open = { places.add(Screen.Conversation(it)) },
                                 showDevices = { places.add(Screen.Devices) },
                                 pair = { places.add(Screen.Pair) },
+                                showSettings = { places.add(Screen.Settings) },
                             )
                         }
                         entry<Screen.Conversation> { ConversationScreen(phone, it.session, back) }
@@ -60,6 +64,7 @@ fun Main(phone: Phone) {
                             DevicesScreen(phone, back) { places.add(Screen.Pair) }
                         }
                         entry<Screen.Pair> { PairScreen(phone, back, done = back) }
+                        entry<Screen.Settings> { SettingsScreen(wishes, hasLock(), back) }
                     },
             )
         }
