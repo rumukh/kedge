@@ -111,6 +111,9 @@ pub const ALL: &[Test] = &[
     // Elsewhere, nobody can go to another window without a person.
     #[cfg(windows)]
     ("whoever_looks_away_is_told", || one_part("alerts")),
+    ("what_comes_while_nobody_is_there_stays_new", || {
+        one_part("nobody");
+    }),
     ("settings_count_at_once_and_stay", || {
         let rig = Rig::with_host();
         Process::start(&rig, "settings/before").finish();
@@ -338,6 +341,7 @@ pub fn play(part: &str) {
         "suggestions" => play_with(suggestions),
         #[cfg(windows)]
         "alerts" => play_with(alerts),
+        "nobody" => play_with(nobody_is_there),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
         #[cfg(not(target_os = "macos"))]
@@ -1435,6 +1439,30 @@ async fn alerts(app: &mut Driver) {
         frame.alerts().is_empty() && state_of(frame, "Work", cx) == Some(State::Quiet)
     })
     .await;
+}
+
+/// The window stays in front, but nobody has touched anything for a while.
+async fn nobody_is_there(app: &mut Driver) {
+    start(app).await;
+    let frame = app.frame.clone();
+    let is = |state| move |frame: &Frame, cx: &App| state_of(frame, "Work", cx) == Some(state);
+    for back in ["mouse", "key"] {
+        hold(back);
+        let work = call("run", json!({ "id": back }));
+        send(app, "Work", &[work, say("Done")]).await;
+        app.until_chat("work", |chat| chat.active_turn.is_some())
+            .await;
+        app.window(|_, cx| frame.update(cx, |frame, _| frame.go_away()));
+        release(back);
+        app.until_it("something new", is(State::New)).await;
+        app.wait(Duration::from_millis(500)).await;
+        assert!(app.frame_now(is(State::New)), "nobody has seen it");
+        match back {
+            "mouse" => app.move_to(point(px(600.0), px(300.0))),
+            _ => app.press("shift-left"),
+        }
+        app.until_it("a quiet list", is(State::Quiet)).await;
+    }
 }
 
 async fn change_settings(app: &mut Driver) {
