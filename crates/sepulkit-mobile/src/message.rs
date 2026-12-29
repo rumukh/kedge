@@ -60,6 +60,8 @@ pub enum Order {
         search: String,
         /// How many of those that don't need the user.
         most: usize,
+        /// What the user has put away, instead of everything else.
+        is_archive: bool,
     },
     /// The user looks for a folder on this device. Without one, it's about those where somebody has
     /// worked before. [`Show::Folders`] has the answer.
@@ -535,6 +537,8 @@ pub struct List {
     pub sessions: Vec<Session>,
     /// How many more there are that aren't in here.
     pub more: usize,
+    /// How many the user has put away.
+    pub archived: usize,
     /// Some devices haven't said yet which sessions they have.
     pub is_coming: bool,
 }

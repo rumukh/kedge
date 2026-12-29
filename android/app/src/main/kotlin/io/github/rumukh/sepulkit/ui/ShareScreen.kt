@@ -36,7 +36,8 @@ private const val MOST = 40
 fun ShareScreen(phone: Phone, shared: Shared, back: () -> Unit, choose: (SessionKey?) -> Unit) {
     val search = rememberTextFieldState()
     LaunchedEffect(phone) {
-        snapshotFlow { Order.List(search.text.toString().trim(), MOST) }.collect(phone::order)
+        snapshotFlow { Order.List(search.text.toString().trim(), MOST, isArchive = false) }
+            .collect(phone::order)
     }
     Column(Modifier.fillMaxSize().background(look.background).navigationBarsPadding().imePadding()) {
         Bar("Who is it for?", described(shared), back)

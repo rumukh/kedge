@@ -84,7 +84,8 @@
     {
       "do": "list",
       "search": "two words",
-      "most": 50
+      "most": 50,
+      "isArchive": true
     },
     {
       "do": "lookInto",
@@ -911,6 +912,7 @@
           }
         ],
         "more": 12,
+        "archived": 3,
         "isComing": true
       }
     },

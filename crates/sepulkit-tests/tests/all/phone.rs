@@ -957,6 +957,7 @@ async fn only_what_was_on_the_screen_counts_as_seen() {
     app.order(Order::List {
         search: String::new(),
         most: 1,
+        is_archive: false,
     });
     line.set(Weather::Fine);
     app.until_there();
@@ -1878,18 +1879,30 @@ async fn the_list_can_be_tidied_up_from_the_phone() {
         session: session.clone(),
         is_archived,
     };
-    let search = |words: &str| Order::List {
+    let show = |words: &str, is_archive| Order::List {
         search: words.into(),
         most: 50,
+        is_archive,
     };
     app.order(archive(true));
     app.until("an empty list", |screen| {
+        let list = &screen.list;
+        (list.sessions.is_empty() && list.archived == 1).then_some(())
+    });
+    app.order(show("greet", false));
+    first(&mut app, "the archived one", &|it| it.is_archived);
+    app.order(show("", false));
+    app.until("an empty list again", |screen| {
         screen.list.sessions.is_empty().then_some(())
     });
-    app.order(search("greet"));
-    first(&mut app, "the archived one", &|it| it.is_archived);
+    app.order(show("", true));
+    first(&mut app, "the archive", &|it| it.is_archived);
     app.order(archive(false));
-    app.order(search(""));
+    app.until("an empty archive", |screen| {
+        let list = &screen.list;
+        (list.sessions.is_empty() && list.archived == 0).then_some(())
+    });
+    app.order(show("", false));
     first(&mut app, "that it's back", &|it| !it.is_archived);
 
     app.order(Order::Write {

@@ -437,8 +437,16 @@ impl Core {
             } => self.archive(&session, is_archived),
             Order::MarkRead { session, is_read } => self.mark_read(&session, is_read),
             Order::Delete { session } => self.delete(&session),
-            Order::List { search, most } => {
-                self.wanted = Wanted { search, most };
+            Order::List {
+                search,
+                most,
+                is_archive,
+            } => {
+                self.wanted = Wanted {
+                    search,
+                    most,
+                    is_archive,
+                };
                 self.list_news.note();
             }
             Order::LookInto { host, folder } => self.look_into(host, folder),

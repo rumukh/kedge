@@ -68,7 +68,10 @@ sealed interface Order {
 
     @Serializable @SerialName("delete") data class Delete(val session: SessionKey) : Order
 
-    @Serializable @SerialName("list") data class List(val search: String, val most: Int) : Order
+    /** With [isArchive], it's what the user has put away, instead of everything else. */
+    @Serializable
+    @SerialName("list")
+    data class List(val search: String, val most: Int, val isArchive: Boolean) : Order
 
     @Serializable
     @SerialName("lookInto")
@@ -523,6 +526,7 @@ sealed interface Pairing {
 data class Sessions(
     val sessions: List<Session> = emptyList(),
     val more: Int = 0,
+    val archived: Int = 0,
     val isComing: Boolean = false,
 )
 

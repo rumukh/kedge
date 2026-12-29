@@ -119,6 +119,7 @@ fn orders() -> Vec<Order> {
         Order::List {
             search: "two words".into(),
             most: 50,
+            is_archive: true,
         },
         Order::LookInto {
             host: host(),
@@ -581,6 +582,7 @@ fn shows() -> Vec<Show> {
             list: List {
                 sessions: sessions.into(),
                 more: 12,
+                archived: 3,
                 is_coming: true,
             },
         },

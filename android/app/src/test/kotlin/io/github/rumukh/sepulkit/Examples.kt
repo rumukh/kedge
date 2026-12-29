@@ -57,7 +57,7 @@ fun phone(shows: List<Show> = emptyList(), orders: MutableList<Order> = mutableL
         if (it is Order.OpenPanel) shows.filterIsInstance<Show.Panel>().forEach(phone::take)
     }, Pictures(send, Dispatchers.Unconfined))
     phone.take(Show.Hosts(listOf(server, laptop)))
-    phone.take(Show.List(Sessions(sessions(), more = 34)))
+    phone.take(Show.List(Sessions(sessions(), more = 34, archived = 12)))
     shows.forEach(phone::take)
     for (session in shows.filterIsInstance<Show.Talk>()) {
         phone.take(Show.Draft(session.session, ""))

@@ -23,6 +23,8 @@ pub struct Wanted {
     pub search: String,
     /// How many of those that don't need the user.
     pub most: usize,
+    /// Only what they've put away.
+    pub is_archive: bool,
 }
 
 impl Default for Wanted {
@@ -30,6 +32,7 @@ impl Default for Wanted {
         Self {
             search: String::new(),
             most: 50,
+            is_archive: false,
         }
     }
 }
@@ -114,7 +117,10 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
         });
         found.collect()
     } else {
-        let is_wanted = |entry: &Entry| !entry.is_archived || entry.is_busy();
+        let is_wanted = |entry: &Entry| match wanted.is_archive {
+            true => entry.is_archived,
+            false => !entry.is_archived || entry.is_busy(),
+        };
         let all = hosts.iter();
         let all = all.flat_map(|host| host.sessions.iter().map(move |entry| (entry, host)));
         let shown = all.filter(|(entry, _)| is_wanted(entry));
@@ -131,7 +137,8 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
             });
             order.then_with(|| b.key.cmp(&a.key))
         });
-        let new = desks.iter().filter_map(|desk| {
+        let new = desks.iter().filter(|_| !wanted.is_archive);
+        let new = new.filter_map(|desk| {
             let host = hosts.iter().find(|host| host.id == desk.session.host)?;
             show_unsent(desk, host, now)
         });
@@ -145,9 +152,11 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
     };
     let more = sessions.len().saturating_sub(urgent + wanted.most);
     sessions.truncate(urgent + wanted.most);
+    let all = hosts.iter().flat_map(|host| host.sessions.iter());
     List {
         sessions,
         more,
+        archived: all.filter(|entry| entry.is_archived).count(),
         is_coming: hosts.iter().any(|host| !host.sessions.is_complete),
     }
 }
