@@ -327,17 +327,24 @@ fn a_new_version_takes_over_with_its_supervisor() {
     assert_ne!(old, new);
     let state = rig.state();
     assert_eq!(state.before, std::slice::from_ref(&rig.first));
+    let words = |host: Process| -> Vec<String> {
+        let events = rig.events().into_iter();
+        let events = events.filter(|event| event.process == host.number);
+        events.map(|event| event.words).collect()
+    };
     // The old host has paused before it had to end.
-    let old_events = rig.events().into_iter();
-    let old_events = old_events.filter(|event| event.process == old.number);
-    let words: Vec<_> = old_events.map(|event| event.words).collect();
-    assert_eq!(words, ["works", "hears Pause", "hears End", "ends"]);
+    assert_eq!(words(old), ["works", "hears Pause", "hears End", "ends"]);
     // The new one is only trusted after the probation.
-    let new_events = rig.events().into_iter();
-    let new_events = new_events.filter(|event| event.process == new.number);
-    let words: Vec<_> = new_events.map(|event| event.words).collect();
+    let trusted = "is trusted".to_owned();
+    until("the new host is trusted", || words(new).contains(&trusted));
+    let outcome = serde_json::to_string(&outcome).unwrap();
+    let told = [format!("hears about {outcome}"), trusted];
+    let words = words(new);
     assert_eq!(words[..2], ["is new", "works"]);
-    assert_eq!(words.last().unwrap(), "is trusted");
+    assert_eq!(words[2..4], told);
+    // The next supervisor doesn't know what the last one has said, so it says it again.
+    let is_repeated = |word| told.contains(word);
+    assert!(words[4..].iter().all(is_repeated), "{words:?}");
 
     rig.supervisor(&second);
     assert!(rig.ended(supervisor).success());

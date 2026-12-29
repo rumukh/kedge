@@ -282,7 +282,7 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 1. The agent saves the file and publishes it with one call. A user can do the same with `sepulkit extension add`.
 2. Sepulkit type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it, and pictures of the panels.
-3. If it wants new privileges, or uses a secret or the conversations, the user is asked. The approval applies only to exactly this source.
+3. If it wants new privileges, or uses a secret or the conversations, the user is asked. The approval applies only to exactly this source, and only as long as it wants the same.
 4. It becomes an immutable version and goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
 5. If it crashes, hangs or exceeds its limits, Sepulkit returns to the last good version and tells the agent why.
 
@@ -492,13 +492,13 @@ The window shows the sessions of all devices that are paired with this one, in t
 - **A device that isn't there keeps its sessions in the list,** also after a restart of the app. They're grey, and they don't count among those that need the user. They can't be renamed, archived or deleted then, because that would happen hours later, when nobody expects it any more.
 - **A prompt waits for its device** above the editor, like one that waits for the agent, and with the same buttons and keys. It's still there after a restart, runs once when the device is back, and doesn't run at all if the user has taken it back. For that, the client sends nothing as long as the user knows that there's no connection.
 - **A new session says on which device it is.** Ctrl+N always starts with this computer, so the same keys never mean another one. Ctrl+Shift+N goes to the next device, and the plus next to a project stays on the device of that project. What the user has already written goes along. The host there looks for folders, so choosing one is the same everywhere. If the device isn't there, the first prompt waits like any other. For that, the app remembers which folders the user trusts there, but that host still has the last word when the session begins.
-- **A file from this computer goes along.** If the user drops one on a prompt for another device, the app copies it there before it sends the prompt, and the agent gets its new path. If it's a folder, or if the file is gone, the user hears that at once, and not when the device is back.
+- **A file from this computer goes along.** If the user drops one on a prompt for another device, the app copies it there before it sends the prompt, and the agent gets its new path. If it's a folder, or if the file is gone, the user hears that at once, and not when the device is back. Only what the user has added in this window is such a file, whatever a prompt that comes from the other device says.
 - **Pairing starts on either side.** On the page "Other devices", the user enters the address and the code that another device shows, for example a server without a screen on which they've run `sepulkit pair`. Or the page shows both, so that another device gets in here. Sepulkit doesn't listen to the network before that, because Windows then asks the user about it. The code isn't good any more once the page is closed.
 - **The page says who gets in,** here and on each other device where the user has full control. So a lost device can be locked out everywhere from one place. Nobody can lock out the computer that they're using by mistake.
 - **It also says which version of Sepulkit each device has.** If the user wants to know, the device looks for a later one, and changes to it if they want that, too. This goes on without the page, and the window says how it went.
 - **A device that the user forgets gets nothing any more.** Prompts that still wait for it go back into their drafts. Otherwise, they would go out if the two are paired again a month later.
 - **Where the user may only watch,** there's no prompt, and nothing else that could change something. What they've seen isn't new any more, but only here. If they may do more later, the device hears it then.
-- **What only exists there** can't be opened here. That goes for files and also for addresses such as `localhost`, which would lead to this computer. The window says so instead.
+- **What only exists there** can't be opened here. That goes for files and also for addresses such as `localhost`, which would lead to this computer. The window says so instead. If somebody signs in there, only a page in the web opens for that, and the button says whose it is.
 
 ### Prompt editor
 

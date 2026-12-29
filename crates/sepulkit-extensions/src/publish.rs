@@ -13,8 +13,8 @@ use std::{
 
 use sepulkit_core::id::SessionId;
 use sepulkit_extension_messages::{
-    Author, Build, Built, Failure, FailureKind, Manifest, Order, Problem, Question, Reply, Saved,
-    Session, TURN_TIME, TestTime, Tested, keys, parts,
+    Author, Build, Built, Failure, FailureKind, Manifest, Needs, Order, Problem, Question, Reply,
+    Saved, Session, TURN_TIME, TestTime, Tested, keys, parts,
     parts::{Form, Part, TEXT_SIZE},
 };
 use sepulkit_store::extensions::{Code, NewVersion, SavedState};
@@ -144,10 +144,12 @@ impl Extensions {
     }
 }
 
-/// The user agrees to the code with this fingerprint. If it was shorter, somebody could find two codes
+/// The user agrees to the code with this fingerprint and to what it wants. That isn't always the same,
+/// because it can depend on the time, for example. If this was shorter, somebody could find two codes
 /// that have the same one.
-fn fingerprint(source: &str) -> String {
-    let hash = Sha256::digest(source.as_bytes());
+fn fingerprint(source: &str, needs: &Needs) -> String {
+    let needs = serde_json::to_vec(needs).unwrap_or_default();
+    let hash = Sha256::digest([source.as_bytes(), &needs].join(&0));
     let bytes = hash[..16].iter();
     bytes.map(|byte| format!("{byte:02x}")).collect()
 }
@@ -311,7 +313,7 @@ impl Inner {
         }
 
         let prepared = Arc::new(Prepared {
-            fingerprint: fingerprint(&code.source),
+            fingerprint: fingerprint(&code.source, &manifest.needs),
             code,
             manifest_json: serde_json::to_string(&manifest).unwrap_or_default(),
             warnings,
@@ -456,14 +458,21 @@ impl Inner {
         let mut question = Question::new(before_needs, &manifest.needs, source)?;
         if let Some(current) = &current {
             let old = self.source(name, current.number).await.unwrap_or_default();
-            if old == *source {
+            let is_same_code = old == *source;
+            if is_same_code && current.manifest.needs == manifest.needs {
                 // The user has already agreed to exactly this.
                 return None;
             }
-            let (words, diff) = compare_code(&old, source);
             question.changes = other_changes(before, manifest);
-            question.changes.push(words);
-            question.diff = diff;
+            if is_same_code {
+                question
+                    .changes
+                    .push("Wants something else than before, although its code is the same".into());
+            } else {
+                let (words, diff) = compare_code(&old, source);
+                question.changes.push(words);
+                question.diff = diff;
+            }
         }
         Some(Question {
             extension: name.clone(),

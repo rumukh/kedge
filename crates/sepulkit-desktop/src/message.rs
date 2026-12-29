@@ -197,7 +197,11 @@ pub fn prompt(message: &Message) -> Prompt {
             continue;
         };
         let part = match chip.what {
-            What::File(file) => Part::File(file),
+            // The mark would make this device send one of its own files. Only the user does that.
+            What::File(file) => Part::File(File {
+                is_here: false,
+                ..file
+            }),
             What::Session(session) => Part::Session(session),
             What::Image(image) => Part::Image(image),
             What::Pasted(()) => Part::Pasted(shown.into()),
@@ -370,6 +374,20 @@ mod tests {
         let again = message(&prompt(&back), None, Vec::new());
         assert_eq!(again.text, sent.text);
         assert_eq!(through_the_host(&again), back);
+    }
+
+    /// Only what the user adds in this window is a file of this device.
+    #[test]
+    fn a_host_cant_name_files_of_this_device() {
+        let mut sent = message(&all_kinds(), None, Vec::new());
+        let chips = sent.meta.as_mut().unwrap()[extension::META]["chips"].as_array_mut();
+        chips.unwrap()[0]["file"]["is_here"] = json!(true);
+        let back = through_the_host(&sent);
+        assert_ne!(
+            back,
+            through_the_host(&message(&all_kinds(), None, Vec::new()))
+        );
+        assert_eq!(prompt(&back), all_kinds());
     }
 
     #[test]
