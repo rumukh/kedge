@@ -11,6 +11,8 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fmt::Display,
+    panic::Location,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -24,7 +26,7 @@ use ahp_types::{
     common::Uri,
 };
 use kedge_contain::be_silent_if_ending;
-use kedge_link::devices::Rights;
+use kedge_link::{devices::Rights, often::Often};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::{
@@ -61,6 +63,23 @@ const LARGEST_QUEUE: usize = 512 * 1024 * 1024;
 const LARGEST_QUEUE_OF_DEVICE: usize = 256 * 1024 * 1024;
 
 pub type ConnectionId = u64;
+
+/// For the log, whenever the host ends a connection by itself. Clients come back at once, so without
+/// this, nobody would find out why they do. `about` is what else could help with that, or empty.
+///
+/// The same reason only gets a line now and then.
+pub fn tell_end(connection: Option<ConnectionId>, reason: &'static str, about: impl Display) {
+    static ENDS: Often<&str> = Often::new();
+    if let Some(times) = ENDS.note(reason) {
+        let about = Some(about.to_string()).filter(|about| !about.is_empty());
+        tracing::info!(
+            connection,
+            about,
+            times,
+            "ended a connection, because {reason}"
+        );
+    }
+}
 
 pub struct Hub {
     inner: Mutex<Inner>,
@@ -221,7 +240,12 @@ impl Outbox {
     /// For everything that will be sent, also if it still has to wait.
     fn count(&self, frame: &Frame) {
         if !self.waiting.add(frame.len()) && !self.end.is_cancelled() {
-            tracing::warn!("dropped a client, because too much was waiting for it");
+            let size = self.waiting.size.load(Ordering::Relaxed);
+            tell_end(
+                None,
+                "too much was waiting for it",
+                format_args!("{size} bytes"),
+            );
             self.end.cancel();
         }
     }
@@ -627,18 +651,27 @@ impl Hub {
         if *count > MOST_CRASHES {
             return false;
         }
+        tell_end(
+            Some(id),
+            "something has crashed that it was waiting for",
+            "",
+        );
         inner.hang_up(id);
         true
     }
 
     /// Nobody knows any more what subscribers were told. So they get disconnected, and a fresh
     /// state when they come back.
+    #[track_caller]
     pub fn reset(&self, channel: &str) {
         let mut inner = self.lock();
-        let Some(channel) = inner.forget(channel) else {
+        let Some(Channel { subscribers, .. }) = inner.forget(channel) else {
             return;
         };
-        for id in channel.subscribers {
+        let caller = Location::caller();
+        for id in subscribers {
+            let reason = "it needs a fresh state";
+            tell_end(Some(id), reason, format_args!("{channel}, {caller}"));
             inner.hang_up(id);
         }
     }

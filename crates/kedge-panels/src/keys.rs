@@ -53,11 +53,17 @@ pub fn bind(extensions: &Entity<Extensions>, context: &str, cx: &mut App) {
     }
 }
 
+/// The name of a place for keys that covers everything else of the window, such as a large image. What a
+/// key does there has nothing to do with extensions, so they can have the same one.
+pub const COVER: &str = "Cover";
+
 /// Whether somebody does something with this key anywhere.
 fn is_bound(key: &Keystroke, cx: &App) -> bool {
+    let cover = KeyBindingContextPredicate::Identifier(COVER.into());
     let all = cx.key_bindings();
     let all = all.borrow();
     all.bindings()
+        .filter(|binding| binding.predicate().is_none_or(|it| *it != cover))
         .any(|binding| binding.match_keystrokes(from_ref(key)).is_some())
 }
 

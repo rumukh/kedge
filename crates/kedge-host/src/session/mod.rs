@@ -6,6 +6,7 @@
 mod carry_out;
 mod coming;
 mod open;
+mod pictures;
 pub mod summary;
 mod work;
 

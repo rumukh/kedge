@@ -530,17 +530,27 @@ fn note_prompt(db: &Connection, record: &Record) -> rusqlite::Result<()> {
 }
 
 fn note_blobs(db: &Connection, record: &Record) -> rusqlite::Result<()> {
-    let parts = match record {
-        Record::PromptAccepted(prompt) => &prompt.message.parts,
-        Record::Noted { message, .. } => &message.parts,
-        Record::CallEnded(ended) => &ended.parts,
-        _ => return Ok(()),
-    };
-    for part in parts {
-        if let Part::Image { blob, .. } = part {
-            db.prepare_cached("INSERT OR IGNORE INTO blobs (id) VALUES (?1)")?
-                .execute([&blob.0])?;
+    let (mut parts, mut pictures) = (&[][..], Vec::new());
+    match record {
+        Record::PromptAccepted(prompt) => parts = &prompt.message.parts,
+        Record::Noted { message, .. } => parts = &message.parts,
+        Record::CallEnded(ended) => {
+            parts = &ended.parts;
+            pictures.extend(&ended.pictures);
         }
+        Record::Replied { pictures: all, .. } | Record::CutShort { pictures: all, .. } => {
+            pictures.extend(all.values().flatten().map(|it| &it.picture));
+        }
+        _ => {}
+    }
+    let sent = parts.iter().filter_map(|part| match part {
+        Part::Image { blob, .. } => Some(blob),
+        Part::Text(_) => None,
+    });
+    let shown = pictures.into_iter().filter_map(|it| it.blob.as_ref());
+    for blob in sent.chain(shown) {
+        db.prepare_cached("INSERT OR IGNORE INTO blobs (id) VALUES (?1)")?
+            .execute([&blob.0])?;
     }
     Ok(())
 }

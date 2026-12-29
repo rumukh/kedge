@@ -100,6 +100,10 @@ pub enum Content {
         heading: u8,
         is_thought: bool,
         nest: Nested,
+        /// Those that it names. They're below it, and large. If the text is empty, it only stood for
+        /// them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     /// A block of code, or a piece of a long one.
     Code {
@@ -116,6 +120,9 @@ pub enum Content {
         /// The first row is its head.
         has_head: bool,
         nest: Nested,
+        /// Those that it names, below it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     Rule {
         nest: Nested,
@@ -511,7 +518,19 @@ fn content(content: &document::Content, host: &HostId) -> Content {
             attachments: prompt.attachments.clone(),
             fold: prompt.fold.clone(),
         },
-        From::Block { block, is_thought } => from_block(block, *is_thought),
+        From::Block {
+            block,
+            is_thought,
+            images,
+        } => {
+            let mut row = from_block(block, *is_thought, show(images));
+            if content.is_only_images()
+                && let Content::Text { text, .. } = &mut row
+            {
+                *text = Text::default();
+            }
+            row
+        }
         From::Line(line) => from_line(line),
         From::Detail(detail) => from_detail(detail),
         From::Images(gallery) => Content::Images {
@@ -580,17 +599,18 @@ fn content(content: &document::Content, host: &HostId) -> Content {
     }
 }
 
-fn from_block(block: &Block, is_thought: bool) -> Content {
+fn from_block(block: &Block, is_thought: bool, images: Vec<Image>) -> Content {
     let nest = nested(block);
-    let text = |text: &Rich, heading: u8, nest: Nested| Content::Text {
+    let text = |text: &Rich, heading: u8, nest: Nested, images| Content::Text {
         text: text.into(),
         heading,
         is_thought,
         nest,
+        images,
     };
     match &block.kind {
-        markdown::Kind::Text(it) => text(it, 0, nest),
-        markdown::Kind::Heading(level, it) => text(it, *level, nest),
+        markdown::Kind::Text(it) => text(it, 0, nest, images),
+        markdown::Kind::Heading(level, it) => text(it, *level, nest, images),
         markdown::Kind::Code(code) => Content::Code {
             text: (&code.text).into(),
             info: code.fence.info.clone(),
@@ -619,6 +639,7 @@ fn from_block(block: &Block, is_thought: bool) -> Content {
                 .collect(),
             has_head: table.is_first,
             nest,
+            images,
         },
         markdown::Kind::Rule => Content::Rule { nest },
     }

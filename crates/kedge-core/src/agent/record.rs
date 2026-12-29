@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
-    message::{AssistantMessage, Message, Part, Usage, UserMessage},
+    message::{AssistantMessage, InText, Message, Part, Picture, Usage, UserMessage},
     model::{ModelError, ModelErrorKind},
     time::Timestamp,
     tool::ToolSpec,
@@ -99,6 +99,8 @@ pub enum Record {
         calls: Vec<ExecutionId>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         thinking: Thinking,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pictures: Pictures,
     },
     /// What the model had written when the user stopped it, without unfinished calls.
     CutShort {
@@ -106,6 +108,8 @@ pub enum Record {
         reply: AssistantMessage,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         thinking: Thinking,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pictures: Pictures,
     },
     RequestFailed {
         failure: Failure,
@@ -190,6 +194,9 @@ pub struct CallEnded {
     /// For the user interface.
     #[serde(default)]
     pub details: Value,
+    /// What it shows to the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
     /// What the tool wants to remember.
     pub state: Option<Value>,
     /// With which right somebody has said what to do instead, see [`Prompt::by`]. For the agent,
@@ -210,6 +217,7 @@ impl CallEnded {
             is_error: true,
             parts: vec![Part::Text(text)],
             details: Value::Null,
+            pictures: Vec::new(),
             state: None,
             by: None,
             left_out: LeftOut::default(),
@@ -393,6 +401,9 @@ pub struct Stretch {
     /// stretch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_at: Option<usize>,
+    /// Which messages of the history are results of calls that the user didn't allow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub against: Vec<usize>,
     /// The rest of the state, so that nothing before this record has to be read again.
     pub carried: Carried,
 }
@@ -409,6 +420,7 @@ impl Stretch {
             cleared_images: self.cleared_images,
             summary: self.summary,
             summary_at: None,
+            against: Vec::new(),
             carried: Carried::new(self.carried.model.clone()),
         }
     }
@@ -445,6 +457,10 @@ pub enum StretchReason {
 
 /// How long the model thought each time, by the [index](super::PartId::index) of the item.
 pub type Thinking = BTreeMap<u32, Thought>;
+
+/// The pictures that the texts of a reply name, by the [index](super::PartId::index) of the item. In
+/// each text, they're in the order of their places.
+pub type Pictures = BTreeMap<u32, Vec<InText>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thought {

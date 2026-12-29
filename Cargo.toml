@@ -127,6 +127,14 @@ opt-level = 3
 [profile.dev.package.kedge-easel]
 opt-level = 3
 
+# These decode and shrink images. Without this, a large one takes seconds.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+
 # Each new version is hashed several times, and that's a hundred times slower without this.
 [profile.dev.package.sha2]
 opt-level = 3

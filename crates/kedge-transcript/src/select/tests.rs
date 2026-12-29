@@ -108,6 +108,29 @@ fn whole_blocks_are_copied_as_they_were_written() {
     assert_eq!(copy(&document, "wix", "A quo"), expected);
 }
 
+/// Nobody sees the words that stood for it any more, but somebody has written them.
+#[test]
+fn an_image_is_copied_as_it_was_written() {
+    let written = "Look:\n![A cat](a/cat.png)\nIt's **nice**.\n\n1. ![A dog](dog.png)\n\nEnd.";
+    let mut chat = Chat::default();
+    chat.prompt("Prompt");
+    chat.say(written);
+    let words = Document::new(&chat.state);
+    chat.find_image("a/cat.png", "x:/cat", None);
+    chat.find_image("dog.png", "x:/dog", None);
+    let images = Document::new(&chat.state);
+    let hidden = images
+        .rows()
+        .iter()
+        .filter(|row| row.content.is_only_images());
+    assert_eq!(hidden.count(), 1);
+    for document in [words, images] {
+        assert_eq!(copy(&document, "Look", "End."), written);
+        let expected = "k:\n![A cat](a/cat.png)\nIt";
+        assert_eq!(copy(&document, "k:", "It"), expected);
+    }
+}
+
 #[test]
 fn code_is_copied_without_its_box_when_its_alone() {
     let lines: String = (0..100).map(|line| format!("\tline {line}\n")).collect();
@@ -504,6 +527,7 @@ fn copied_markdown_shows_the_same() {
                 let content = Content::Block {
                     block: block.clone(),
                     is_thought: false,
+                    images: Vec::new(),
                 };
                 letters(&linear(&content))
             })

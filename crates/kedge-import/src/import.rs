@@ -28,26 +28,36 @@ use kedge_core::{
     message::{Part, UserMessage},
 };
 use kedge_store::{Branch, Import, Origin, Recording, SessionInfo, Since, Store, StoreError};
+use kedge_tools::pictures;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
     ImportError, Imported, Models, Progress, Source, What,
+    calls::answered,
     choice::Choice,
-    convert::{About, Converter, Ending, Output, State},
+    convert::{About, Converter, Copied, Ending, ImageFile, Output, State},
     copilot::{self, Listed},
     journal::{Bookmark, Journal, JournalError, Line, Lines},
     names, words,
 };
 
 /// Counts the changes to the converter that make a difference. If it was a lower one, the session
-/// is imported from the start.
-pub(crate) const VERSION: u32 = 2;
+/// is imported from the start. The next one has to be higher than [`REVISION`] is by then, because
+/// that's what a session says about itself.
+pub(crate) const VERSION: u32 = 5;
 
 /// The same for what only concerns how the agent goes on, and what earlier versions didn't look at.
 /// If it was a lower one, nothing is imported once more, but the end of the session is brought up to
 /// date. Never lower than [`VERSION`].
-pub(crate) const REVISION: u32 = 3;
+pub(crate) const REVISION: u32 = 6;
+
+/// The first [revision](REVISION) that knew whether the user had wanted a long context.
+const KNOWS_CONTEXT: u32 = 3;
+
+/// The first version whose [`State`] still means the same. So this one can tell whether anything is
+/// new since then, although it would import the session from the start.
+const SAME_STATE: u32 = 2;
 
 /// How many records are written at once.
 const BATCH: usize = 200;
@@ -75,13 +85,31 @@ struct Saved {
     /// The user has chosen this model in Kedge, but hasn't gone on with it yet.
     model: Option<ModelChoice>,
     state: Value,
+    #[serde(default, skip_serializing_if = "Files::is_empty")]
+    files: Files,
 }
+
+/// What has become of the images that were only files, by [`ImageFile::key`]. The next import from the
+/// start may not find them any more. If one was missing, the same version leaves it at that, so that the
+/// same log still leads to the same records.
+type Files = BTreeMap<String, Option<Copied>>;
 
 impl Saved {
     /// `None` if it's from another version.
     fn state(&self) -> Option<State> {
+        self.any_state().filter(|_| self.version == VERSION)
+    }
+
+    /// Good enough to see what's new. `None` if this version doesn't understand it.
+    fn any_state(&self) -> Option<State> {
         let state = State::deserialize(&self.state);
-        state.ok().filter(|_| self.version == VERSION)
+        state.ok().filter(|_| self.version >= SAME_STATE)
+    }
+
+    fn files(&self) -> Files {
+        let mut files = self.files.clone();
+        files.retain(|_, file| file.is_some() || self.version == VERSION);
+        files
     }
 }
 
@@ -264,13 +292,14 @@ impl Task<'_> {
                 models: self.models,
                 limits: self.limits.clone(),
             };
+            let files = saved.files();
             let lines = Lines::from(journal.clone(), &saved.bookmark)?;
             let is_cut = lines.is_none() || journal.is_cut();
             let mut session = session;
             if let Some((lines, mut state)) = lines.zip(state).filter(|_| !import.is_torn()) {
                 let before = before.clone();
                 let source = Source::of(&before.info);
-                if source.is_none_or(|source| source.version < REVISION) {
+                if source.is_none_or(|source| source.version < KNOWS_CONTEXT) {
                     let patience = Duration::from_secs(10);
                     let choice = Choice::last_of(&journal, patience)?;
                     state.main.long_context = choice.and_then(|choice| choice.long_context);
@@ -280,7 +309,7 @@ impl Task<'_> {
                     &target,
                     session,
                     lines,
-                    (state, saved.tail),
+                    (state, saved.tail, files),
                     before,
                     pace,
                 ) {
@@ -314,7 +343,7 @@ impl Task<'_> {
         target: &Target,
         mut session: Recording<'_>,
         mut lines: Lines,
-        (state, tail): (State, i64),
+        (state, tail, files): (State, i64, Files),
         before: Before,
         pace: &mut Pace<'_>,
     ) -> Result<Imported, ImportError> {
@@ -322,7 +351,7 @@ impl Task<'_> {
         session.take_back(tail)?;
         let events = state.events;
         let mut converter = self.converter(state);
-        let mut writer = Writer::new(self.store, import, session);
+        let mut writer = Writer::new(self.store, import, session, files);
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
         let is_same = known.is_some_and(|known| known.agrees_with(self.listed));
         // Without any news, only the stamp isn't the same. If it stayed as it is, somebody would
@@ -345,7 +374,7 @@ impl Task<'_> {
     ) -> Result<Imported, ImportError> {
         let mut lines = Lines::new(journal);
         let mut converter = self.converter(State::default());
-        let mut writer = Writer::new(self.store, import, session);
+        let mut writer = Writer::new(self.store, import, session, Files::new());
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
         let what = if target.copy > 0 {
             What::Copied
@@ -376,7 +405,7 @@ impl Task<'_> {
 
         let mut lines = Lines::new(journal);
         let mut converter = self.converter(State::default());
-        let mut writer = Writer::new(self.store, import, import.new_session()?);
+        let mut writer = Writer::new(self.store, import, import.new_session()?, saved.files());
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
         converter.state.check_content()?;
         writer.main.flush()?;
@@ -503,7 +532,7 @@ impl Task<'_> {
         }
         let info = reader.info()?;
         drop(reader);
-        let has_news = self.has_news(&saved, saved.state(), journal, pace)?;
+        let has_news = self.has_news(&saved, saved.any_state(), journal, pace)?;
         Ok(Some((info, has_news)))
     }
 
@@ -662,6 +691,7 @@ impl Task<'_> {
             title,
             model,
             state: json!(converter.state),
+            files: writer.files,
         };
         session.finish(&info, &json!(saved))?;
         Ok(Imported {
@@ -681,6 +711,7 @@ impl Task<'_> {
         let blobs = self.store.blobs();
         let image_size = |blob: &BlobId| Some(blobs.read(blob).ok()?.len() as u64);
         let mut adoption = Adoption::new(words::COPILOT, model, &self.limits, &image_size);
+        adoption = adoption.with_questions(&answered);
         let summarised = session.newest_stretch()?;
         let summary = summarised.as_ref().and_then(Stretch::summary_text);
         if let Some(summary) = summary {
@@ -690,48 +721,26 @@ impl Task<'_> {
         if !files.is_empty() {
             adoption = adoption.with_files(&self.listed.place.to_string_lossy(), &files);
         }
-        let is_cleared = summary.is_some_and(|summary| summary.starts_with(words::CLEARED));
+        let is_clear = |stretch: &Stretch| {
+            let text = stretch.summary_text();
+            text.is_some_and(|text| text.starts_with(words::CLEARED))
+        };
         // It's added later, because it has to be the last record of the turn.
         if let Some(end) = &ending.end {
-            let _ = adoption.add(end.clone());
+            adoption.add(end.clone());
         }
-        let mut oldest = None;
         session.go_back(|mut entry| {
-            let mut turn = None;
             match &mut entry.record {
-                Record::StretchStarted(_) => return ControlFlow::Break(()),
-                Record::TurnStarted {
-                    turn: id,
-                    message,
-                    extra,
-                    ..
-                } => {
-                    turn = Some(*id);
-                    name_sender(message, extra);
+                // The user doesn't want anything from before that any more.
+                Record::StretchStarted(stretch) if is_clear(stretch) => {
+                    return ControlFlow::Break(());
                 }
+                Record::TurnStarted { message, extra, .. } => name_sender(message, extra),
                 _ => {}
             }
-            adoption.add(entry)?;
-            oldest = turn.or(oldest);
+            adoption.add(entry);
             ControlFlow::Continue(())
         })?;
-
-        /// How many prompts are read at once.
-        const PAGE: usize = 50;
-        let mut before = oldest;
-        let mut has_more = !is_cleared;
-        while has_more {
-            let heads = session.heads(before, PAGE)?;
-            has_more = heads.len() == PAGE;
-            before = heads.first().map(|head| head.id);
-            for mut head in heads.into_iter().rev() {
-                name_sender(&mut head.message, &head.extra);
-                if adoption.add_older_prompt(head.message).is_break() {
-                    has_more = false;
-                    break;
-                }
-            }
-        }
         Ok(adoption.finish(ending.turn))
     }
 }
@@ -861,6 +870,14 @@ impl Output for News {
     fn has_image(&self, _: &BlobId, _: Option<u64>) -> bool {
         true
     }
+
+    fn size_of_image(&self, _: &BlobId) -> Option<(u32, u32)> {
+        None
+    }
+
+    fn copy_image(&mut self, _: &ImageFile<'_>) -> Result<Option<Copied>, ImportError> {
+        Ok(None)
+    }
 }
 
 /// Writes the session and the conversations with its sub-agents.
@@ -869,6 +886,7 @@ struct Writer<'a> {
     import: &'a Import,
     main: Conversation<'a>,
     branches: BTreeMap<SessionId, Conversation<'a>>,
+    files: Files,
 }
 
 struct Conversation<'a> {
@@ -910,12 +928,13 @@ impl<'a> Conversation<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(store: &'a Store, import: &'a Import, session: Recording<'a>) -> Self {
+    fn new(store: &'a Store, import: &'a Import, session: Recording<'a>, files: Files) -> Self {
         Self {
             store,
             import,
             main: Conversation::new(session, false),
             branches: BTreeMap::new(),
+            files,
         }
     }
 
@@ -960,6 +979,28 @@ impl Output for Writer<'_> {
         let has_size = size.is_some_and(|size| self.store.has_blob(id, size));
         has_size || self.store.blobs().read(id).is_ok()
     }
+
+    fn size_of_image(&self, id: &BlobId) -> Option<(u32, u32)> {
+        pictures::size(&self.store.blobs().read(id).ok()?)
+    }
+
+    fn copy_image(&mut self, file: &ImageFile<'_>) -> Result<Option<Copied>, ImportError> {
+        let is_there = |copied: &Copied| self.store.blobs().read(&copied.blob).is_ok();
+        match self.files.get(&file.key) {
+            Some(None) => return Ok(None),
+            Some(Some(copied)) if is_there(copied) => return Ok(Some(copied.clone())),
+            _ => {}
+        }
+        let copied = match file.find() {
+            Some((copied, content)) => {
+                self.save_image(&content)?;
+                Some(copied)
+            }
+            None => None,
+        };
+        self.files.insert(file.key.clone(), copied.clone());
+        Ok(copied)
+    }
 }
 /// Tells the model if a prompt wasn't written by the user.
 fn name_sender(message: &mut UserMessage, extra: &Value) {
@@ -969,4 +1010,26 @@ fn name_sender(message: &mut UserMessage, extra: &Value) {
     };
     let text = words::sender(kind, from["name"].as_str());
     message.parts.insert(0, Part::Text(text));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tests in `tests/import/versions` have no files that are on every computer. If this can't
+    /// be read, nobody can add to a session any more.
+    #[test]
+    fn copied_files_are_remembered() {
+        let saved = include_str!("../tests/import/versions/2026-12-29.json");
+        let mut saved: Value = serde_json::from_str(saved).unwrap();
+        saved["files"]["an event 0"] =
+            json!({ "blob": "ab12", "media_type": "image/png", "size": [3, 2] });
+        let files = Saved::deserialize(saved).unwrap().files();
+        let expected = Copied {
+            blob: BlobId("ab12".into()),
+            media_type: "image/png".into(),
+            size: Some((3, 2)),
+        };
+        assert_eq!(files["an event 0"], Some(expected));
+    }
 }

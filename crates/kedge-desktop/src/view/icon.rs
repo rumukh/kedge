@@ -10,6 +10,7 @@ pub enum Icon {
     Anchor,
     Sidebar,
     New,
+    Less,
     Search,
     Settings,
     More,
@@ -17,6 +18,7 @@ pub enum Icon {
     Close,
     Check,
     Down,
+    Left,
     Right,
     Up,
     Send,
@@ -36,6 +38,7 @@ pub enum Icon {
     Clock,
     Grip,
     Copy,
+    Save,
     Open,
     /// Another device.
     Device,
@@ -52,6 +55,7 @@ impl Icon {
                 "<rect x='2.2' y='3' width='11.6' height='10' rx='1.8'/><path d='M6.3 3v10'/>"
             }
             Self::New => "<path d='M8 3.2v9.6M3.2 8h9.6'/>",
+            Self::Less => "<path d='M3.2 8h9.6'/>",
             Self::Search => "<circle cx='7' cy='7' r='4.1'/><path d='M10.1 10.1l3.3 3.3'/>",
             Self::Settings => {
                 "<path d='M2.6 4.6h6.2M12 4.6h1.4M2.6 11.4h1.6M7.2 11.4h6.2'/><circle cx='10.4' \
@@ -68,6 +72,7 @@ impl Icon {
             Self::Close => "<path d='M4.4 4.4l7.2 7.2M11.6 4.4l-7.2 7.2'/>",
             Self::Check => "<path d='M3.4 8.4l3 3 6.2-6.8'/>",
             Self::Down => "<path d='M4.4 6.4L8 10l3.6-3.6'/>",
+            Self::Left => "<path d='M9.6 4.4L6 8l3.6 3.6'/>",
             Self::Right => "<path d='M6.4 4.4L10 8l-3.6 3.6'/>",
             Self::Up => "<path d='M4.4 9.6L8 6l3.6 3.6'/>",
             Self::Send => "<path d='M8 13V3.4M3.9 7.4L8 3.3l4.1 4.1'/>",
@@ -114,6 +119,9 @@ impl Icon {
             }
             Self::Copy => {
                 "<rect x='5.6' y='5.6' width='7.4' height='7.4' rx='1.4'/><path d='M10.4 5.4V4c0-.6-.4-1-1-1H4c-.6 0-1 .4-1 1v5.4c0 .6.4 1 1 1h1.4'/>"
+            }
+            Self::Save => {
+                "<path d='M8 2.8v7M4.9 6.9L8 10l3.1-3.1M3 11v1.2c0 .6.4 1 1 1h8c.6 0 1-.4 1-1V11'/>"
             }
             Self::Open => {
                 "<path d='M9.4 3h3.6v3.6M12.8 3.2L7.6 8.4M11 9.4v2.6c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1V6c0-.6.4-1 1-1h2.6'/>"

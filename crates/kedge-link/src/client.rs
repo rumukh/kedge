@@ -15,6 +15,7 @@
 //! A phone in a pocket can't do any of that without using up its battery. There, the client
 //! [pauses](Client::pause), and a [`Watcher`] hears when somebody is needed.
 
+mod brake;
 mod here;
 mod rescue;
 mod upload;
@@ -348,6 +349,7 @@ impl Client {
             was_closed: false,
             told: None,
             rescue: None,
+            brake: brake::Brake::new(),
         };
         let client = Self {
             orders,
@@ -490,6 +492,7 @@ struct Driver {
     told: Option<String>,
     /// Looks for another device, also while there's a connection that may be dead.
     rescue: Option<Rescue>,
+    brake: brake::Brake,
 }
 
 #[derive(Default)]
@@ -556,7 +559,8 @@ struct Outgoing {
     /// How many bytes are still here.
     waiting: Arc<AtomicUsize>,
     traffic: Traffic,
-    writer: JoinHandle<()>,
+    /// If it ends before the messages do, something is wrong.
+    writer: JoinHandle<io::Result<()>>,
 }
 
 impl Outgoing {
@@ -576,16 +580,10 @@ impl Outgoing {
                     };
                     let message = message.as_bytes();
                     let patience = LONGEST_HELLO;
-                    let write = pipe::write_all(&mut to, message, last, patience, moved);
-                    if write.await.is_err() {
-                        return;
-                    }
-                    let flush = pipe::while_moving(to.flush(), last, patience);
-                    if flush.await.is_err() {
-                        return;
-                    }
+                    pipe::write_all(&mut to, message, last, patience, moved).await?;
+                    pipe::while_moving(to.flush(), last, patience).await?;
                 }
-                let _ = to.shutdown().await;
+                to.shutdown().await
             })
         };
         Self {
@@ -867,7 +865,8 @@ impl Driver {
     async fn serve(&mut self, connection: &mut Connection) -> Served {
         self.asked = None;
         self.rescue = None;
-        let mut doubts_since = Instant::now();
+        let start = Instant::now();
+        let mut doubts_since = start;
         let mut listening = Instant::now();
         let mut look_at_reason = Instant::now();
         let was_closed = loop {
@@ -929,7 +928,10 @@ impl Driver {
                             tracing::warn!("ignored a message of the host: {error}");
                         }
                     }
-                    Ok(None) => break true,
+                    Ok(None) => {
+                        tracing::info!("the host has closed the connection");
+                        break true;
+                    }
                     Err(error) => {
                         tracing::warn!("the connection to the host broke: {error}");
                         // With other errors, this computer has cut it, for example because it has
@@ -940,8 +942,10 @@ impl Driver {
                         );
                     }
                 },
-                _ = &mut connection.outgoing.writer => {
-                    tracing::warn!("the host takes nothing any more");
+                sent = &mut connection.outgoing.writer => {
+                    if let Err(error) = sent.map_err(io::Error::other).flatten() {
+                        tracing::warn!("couldn't send to the host: {error}");
+                    }
                     break false;
                 }
                 another = another => match another {
@@ -1032,6 +1036,7 @@ impl Driver {
             }
         };
         self.was_closed = was_closed && !self.is_lost;
+        self.brake.note_end(start.elapsed());
         self.tell_lost();
         Served::Lost
     }
@@ -1252,6 +1257,7 @@ impl Driver {
     /// Finds or starts a host, picks up where the last connection ended, and sends again what has
     /// no answer.
     async fn connect(&mut self) -> Result<Connection, Problem> {
+        self.brake.wait().await;
         match &self.options.to {
             Target::Here { .. } => self.connect_here().await,
             Target::There(way) => {
@@ -1263,6 +1269,7 @@ impl Driver {
 
     async fn connect_here(&mut self) -> Result<Connection, Problem> {
         let start = Instant::now();
+        let mut pause = Duration::from_millis(10);
         loop {
             let problem = match self.try_connect_here().await {
                 Ok(connection) => return Ok(connection),
@@ -1276,7 +1283,8 @@ impl Driver {
             if start.elapsed() > patience {
                 return Err(problem);
             }
-            sleep(Duration::from_millis(10)).await;
+            sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(100));
         }
     }
 
@@ -1872,6 +1880,30 @@ mod tests {
         assert_eq!(third.answer_until(asked).await.unwrap(), json!({}));
         assert!(matches!(second.0.next().await, Ok(Some(_))), "its greeting");
         assert!(!matches!(second.0.next().await, Ok(Some(_))), "it's over");
+    }
+
+    /// Something goes wrong each time, right after the host has said hello. The two mustn't be busy
+    /// with nothing else, and as soon as it works, the client has to go on.
+    #[tokio::test]
+    async fn a_connection_that_never_lasts_isnt_tried_all_the_time() {
+        let far = Far::new().await;
+        let (client, _events) = far.client();
+        let ask = client.request::<Value>("listSessions", json!({}));
+        let mut asked = Box::pin(ask);
+        let start = Instant::now();
+        let mut count = 0;
+        while start.elapsed() < Duration::from_secs(2) {
+            let mut line = tokio::select! {
+                line = far.accept() => line,
+                _ = &mut asked => unreachable!("nobody has answered"),
+            };
+            line.answer().await;
+            count += 1;
+        }
+        assert!(count <= 8, "{count} times");
+        let mut line = far.accept().await;
+        let answered = timeout(Duration::from_secs(5), line.answer_until(asked));
+        assert_eq!(answered.await.unwrap().unwrap(), json!({}));
     }
 
     /// The connection is still open, but nobody is there any more. Without a reason, a script would

@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+use bytes::Bytes;
 use futures_channel::oneshot;
 use gpui_kit::{
     AppContext as _, Entity, EntityInputHandler as _, FileDropEvent, Keystroke, Modifiers,
@@ -524,6 +525,10 @@ impl System for Slow {
     fn write(&self, _: String, _: String, _: &Window, _: &App) -> oneshot::Receiver<bool> {
         answered(false)
     }
+
+    fn write_image(&self, _: Bytes, _: &Window, _: &App) -> oneshot::Receiver<bool> {
+        answered(false)
+    }
 }
 
 impl Slow {
@@ -619,6 +624,17 @@ fn a_pasted_image_becomes_a_chip() {
     let source = crate::images::Source::File("broken".into());
     slow.answer(&mut test, Content::Image(source));
     assert_eq!(test.text(), " |");
+}
+
+#[test]
+fn an_image_that_the_app_has_copied_can_be_pasted() {
+    let mut test = open("see");
+    let copied = test
+        .cx
+        .update(|window, cx| copy_image(png().into(), window, cx));
+    assert_eq!(test.cx.foreground_executor().block_test(copied), Ok(true));
+    test.keys("ctrl-v");
+    assert_eq!(test.text(), "see \u{fffc} |");
 }
 
 #[test]

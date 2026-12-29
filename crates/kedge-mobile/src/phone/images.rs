@@ -5,7 +5,10 @@ use std::{fs, path::PathBuf};
 use kedge_core::blob::BlobId;
 use kedge_desktop::{key::SessionKey, store};
 use kedge_editor::{Draft, Image, Part, Prompt};
-use kedge_transcript::gallery::{self, Source};
+use kedge_transcript::{
+    gallery::{self, Source},
+    pixels::DAMAGED,
+};
 
 use super::{Core, blocking};
 use crate::{
@@ -56,10 +59,11 @@ impl Core {
                 Source::Far(read) => {
                     let order = gallery::Order { read, most: (0, 0) };
                     let answer = link.read(order.params(chat)).await;
-                    pictures::content(answer.map_err(|problem| problem.to_string())?)?
+                    gallery::content(&answer.map_err(|problem| problem.to_string())?)
                 }
-                Source::Here(data) => pictures::decode(&data.base64)?,
+                Source::Here(data) => data.content(),
             };
+            let content = content.ok_or(DAMAGED)?;
             let new = file.clone();
             let written = blocking(move || pictures::write(&new, &content)).await;
             written.unwrap_or_else(|| Err("This picture can't be shown.".into()))?;

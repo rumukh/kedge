@@ -86,14 +86,19 @@ fn to_uri(path: &[u8], style: PathStyle) -> String {
             path
         }
     };
-    for byte in path {
+    encode(path, &mut uri);
+    uri
+}
+
+/// Adds this to a URI. Nothing in it can be mistaken for something else.
+pub(crate) fn encode(bytes: &[u8], uri: &mut String) {
+    for byte in bytes {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => uri.push(char::from(*byte)),
             b'/' | b':' | b'-' | b'.' | b'_' | b'~' => uri.push(char::from(*byte)),
             _ => _ = write!(uri, "%{byte:02X}"),
         }
     }
-    uri
 }
 
 /// With `/`, also on Windows.
@@ -151,7 +156,7 @@ fn from_bytes(path: Vec<u8>) -> Option<PathBuf> {
     Some(path.replace('/', "\\").into())
 }
 
-fn decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((first, more)) = rest.split_first() {

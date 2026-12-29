@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 ahp-types.workspace = true
-base64.workspace = true
 jiff.workspace = true
 kedge-core.workspace = true
 kedge-desktop.workspace = true

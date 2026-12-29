@@ -81,6 +81,38 @@ pub async fn bring_in(
     compare: impl AsyncFn(&RunningVersion) -> Result<()>,
 ) -> Result<()> {
     let versions = Versions::of(&place.folder);
+    let done = take_over(place, running, version, how, compare).await;
+    done.map_err(|problem| match versions.manifest(version) {
+        Some(_) => problem,
+        // Whatever the problem is, this is why.
+        None => format!(
+            "The version {} isn't there any more. Somebody has probably removed Kedge in the \
+             meantime, so try again if you still want it.",
+            version.name
+        ),
+    })
+}
+
+async fn take_over(
+    place: Place,
+    running: Running,
+    version: &Version,
+    how: How,
+    compare: impl AsyncFn(&RunningVersion) -> Result<()>,
+) -> Result<()> {
+    let versions = Versions::of(&place.folder);
+    // If there's no host, this starts one: of the version that counts, or of the new one if there's
+    // no other. Never of the one in the folder of this program, because that may be gone after an
+    // installation.
+    let connect = || {
+        let host = host_program(&place, &versions.folder(version));
+        Link::connect_here(place.clone(), Some(host))
+    };
+    let runs_now = async || {
+        // The supervisor does that, too. But whoever has asked for it needs them next.
+        by_hand::put_launchers(&place).await?;
+        say(&version.name, "works", how.json, "Kedge runs now.")
+    };
     let running = match running {
         // Somebody may have started it since.
         Running::Nothing => match Link::connect_here(place.clone(), None).await {
@@ -92,11 +124,8 @@ pub async fn bring_in(
     let Some(running) = running else {
         // There's nobody who could hand over to it.
         by_hand::put(&place, version).await?;
-        let host = host_program(&place, &versions.folder(version));
-        Link::connect_here(place.clone(), Some(host)).await?;
-        // The supervisor does that, too. But whoever has asked for it needs them next.
-        by_hand::put_launchers(&place).await?;
-        return say(&version.name, "works", how.json, "Kedge runs now.");
+        connect().await?;
+        return runs_now().await;
     };
     // Whoever installs Kedge once more may do it because these are gone.
     by_hand::put_launchers(&place).await?;
@@ -109,7 +138,12 @@ pub async fn bring_in(
     let session = own_session();
     // Whatever an agent has started ends before the change, so it can't wait for that.
     let is_agent = session.is_some() || env::var_os(AGENT_MARK).is_some();
-    let mut link = Link::connect(None).await?;
+    let mut link = connect().await?;
+    let now = link.host().running.as_ref();
+    if now.is_some_and(|now| now.name == version.name) {
+        // Somebody has removed the last one since.
+        return runs_now().await;
+    }
     let mut wish = Change {
         to: &version.name,
         session,

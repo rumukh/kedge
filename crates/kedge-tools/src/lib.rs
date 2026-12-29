@@ -18,6 +18,7 @@ mod files;
 mod image;
 mod irreversible;
 mod paths;
+pub mod pictures;
 mod process;
 mod read;
 mod shell;

@@ -10,8 +10,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use ahp_types::commands::{ContentEncoding, ResourceReadResult};
-use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_desktop::key::HostId;
 use kedge_link::save;
 use kedge_transcript::gallery::{self, Source};
@@ -20,8 +18,6 @@ use sha2::{Digest, Sha256};
 
 /// If all of them need more than this, in bytes, the oldest ones go.
 pub const MOST: u64 = 200 << 20;
-
-const DAMAGED: &str = "This picture is damaged.";
 
 /// An image for Kotlin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,19 +66,6 @@ pub fn own(source: &Source) -> Option<&str> {
 pub fn hash(content: &[u8]) -> String {
     let hash = Sha256::digest(content);
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// The content of an image in the answer of a device. The error is for the user.
-pub fn content(answer: ResourceReadResult) -> Result<Vec<u8>, String> {
-    match answer.encoding {
-        ContentEncoding::Utf8 => Ok(answer.data.into_bytes()),
-        _ => decode(&answer.data),
-    }
-}
-
-pub fn decode(base64: &str) -> Result<Vec<u8>, String> {
-    let content = BASE64_STANDARD.decode(base64.trim());
-    content.map_err(|_| DAMAGED.to_owned())
 }
 
 /// Blocks.

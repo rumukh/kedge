@@ -262,17 +262,11 @@ class Conversation(
 
     /**
      * Shows an image in full size, and those that belong to it beside it: all of the same prompt, or of
-     * the same call or group.
+     * the same row.
      */
     fun view(row: Int, index: Int) {
         val at = rows.indexOfFirst { it.id == row }
-        val images = { it: Int ->
-            when (val content = rows.getOrNull(it)?.content) {
-                is Content.Prompt -> content.images
-                is Content.Images -> content.images
-                else -> emptyList()
-            }
-        }
+        val images = { it: Int -> rows.getOrNull(it)?.content?.images().orEmpty() }
         var (first, last) = at to at
         while ((rows.getOrNull(first)?.content as? Content.Prompt)?.isFirst == false) first--
         while ((rows.getOrNull(last)?.content as? Content.Prompt)?.isLast == false) last++

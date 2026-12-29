@@ -4,12 +4,13 @@
 
 use std::time::Duration;
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use jiff::Timestamp;
 use kedge_desktop::link::{Connection, Update};
 use kedge_transcript::document::Document;
 use serde_json::{Value, json};
 
-use crate::sample::Chat;
+use crate::sample::{Chat, pictures};
 
 const IDLE: u32 = 1;
 const FAILED: u32 = 2;
@@ -414,6 +415,55 @@ pub fn conversation() -> Chat {
     );
     chat.usage(400_000_000);
     chat.end(7_000);
+    chat
+}
+
+/// A made-up image, right in the chat. So nobody has to load it.
+fn image(content: &[u8]) -> String {
+    format!("data:image/png;base64,{}", BASE64_STANDARD.encode(content))
+}
+
+/// A conversation about images.
+pub fn images() -> Chat {
+    let start = Timestamp::now() - Duration::from_secs(12 * 60);
+    let mut chat = Chat::starting(start);
+    let attached = |name: &str, content: &[u8]| {
+        json!({
+            "type": "resource", "label": name, "uri": image(content), "contentType": "image/png",
+        })
+    };
+    chat.start(json!({
+        "text": "The sidebar has another width since the last update. What has changed?",
+        "origin": { "kind": "user" },
+        "attachments": [
+            attached("before.png", &pictures::window(2, 1_920, 1_080)),
+            attached("after.png", &pictures::window(7, 1_920, 1_080)),
+        ],
+    }));
+    chat.say("I'll look at it in all themes.");
+    for number in 1..=9 {
+        let size = (1_600, 900 + number % 3 * 200);
+        let content = pictures::window(number as usize, size.0, size.1);
+        chat.look_at(&format!("shots/theme-{number}.png"), &image(&content));
+    }
+    chat.say("The sidebar had lost its width. And here's a picture for the start page:");
+    let landscape = image(&pictures::landscape(0, 1_536, 1_024));
+    let title = "Generate an image: a quiet landscape in the evening";
+    chat.make_images("image_generation", title, &[&landscape]);
+    chat.say("Shall I put it into the app?");
+    chat.usage(230_000_000);
+    chat.end(74_000);
+    chat.start(json!({
+        "text": "And this one?",
+        "origin": { "kind": "user" },
+        "attachments": [
+            attached("logo on nothing.png", &pictures::drawing(600, 300)),
+            attached("half of it.png", &pictures::drawing(600, 300)[..900]),
+        ],
+    }));
+    chat.say("The first one is a drawing without a background. The second one is damaged.");
+    chat.usage(40_000_000);
+    chat.end(9_000);
     chat
 }
 

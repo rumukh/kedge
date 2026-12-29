@@ -2,7 +2,6 @@
 //! do. Everything stays on this computer.
 
 use std::{
-    future::pending,
     net::Ipv4Addr,
     pin::pin,
     process::Command,
@@ -195,12 +194,16 @@ pub enum Weather {
     Gone,
 }
 
+/// By then, both sides have given up on a connection that was forgotten. What nobody has read in there
+/// takes memory of the system, and on a Mac, a test that went on for hours has used that up.
+const LONGEST_OBLIVION: Duration = Duration::from_secs(180);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fate {
     /// Both sides hear that the connection is over.
     Cut,
     /// Nobody hears it. That's what happens if a router forgets a connection, or if a computer
-    /// wakes up in another network.
+    /// wakes up in another network. It counts for [`LONGEST_OBLIVION`].
     Forgotten,
     /// The next bytes arrive with a mistake in them.
     Garbled,
@@ -306,7 +309,7 @@ async fn connect(
                 match fate {
                     Fate::Cut => return,
                     // Both ends stay open, so nobody hears of it.
-                    Fate::Forgotten => pending::<()>().await,
+                    Fate::Forgotten => return sleep(LONGEST_OBLIVION).await,
                     Fate::Garbled => garbles.store(true, Ordering::Relaxed),
                 }
             }

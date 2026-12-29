@@ -13,11 +13,12 @@ use std::{
 };
 
 use ahp_types::{
-    commands::{ContentEncoding, ResourceReadParams},
+    commands::{ContentEncoding, ResourceReadParams, ResourceReadResult},
     common::Uri,
-    state::{MessageAttachment, ToolResultContent},
+    state::{MessageAttachment, ResourceResponsePart, ToolResultContent},
 };
-use kedge_link::extension::{self, ImageExtra};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use kedge_link::extension::{self, ImageExtra, ImageInText};
 
 use crate::{contents::Read, safe};
 
@@ -44,6 +45,10 @@ const LEAST: f32 = 1.8;
 /// image is there, so that nothing moves.
 const USUAL: f32 = 1.5;
 
+/// The place of an image that will never be there. All it needs is a line for its name, and one that
+/// says why.
+const MISSING: (f32, f32) = (24.0, 3.4);
+
 /// The place of an image that the agent has only looked at. It's narrower if there's no space for
 /// three of them.
 const CELL: (f32, f32) = (8.0, 5.4);
@@ -67,7 +72,7 @@ pub enum Kind {
 }
 
 /// What's known about an image without its content.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     pub source: Source,
     /// It's never empty, and it can be shown as it is.
@@ -101,6 +106,23 @@ impl Data {
             hash: hasher.finish(),
         }
     }
+
+    /// `None` if it's damaged.
+    pub fn content(&self) -> Option<Vec<u8>> {
+        from_base64(&self.base64)
+    }
+}
+
+/// The content of an image that the host has sent, or `None` if it's damaged.
+pub fn content(result: &ResourceReadResult) -> Option<Vec<u8>> {
+    match result.encoding {
+        ContentEncoding::Utf8 => Some(result.data.clone().into_bytes()),
+        _ => from_base64(&result.data),
+    }
+}
+
+fn from_base64(data: &str) -> Option<Vec<u8>> {
+    BASE64_STANDARD.decode(data.trim()).ok()
 }
 
 impl PartialEq for Data {
@@ -136,6 +158,15 @@ impl Order {
     pub fn params(&self, channel: Uri) -> ResourceReadParams {
         self.read.params_for(channel, ContentEncoding::Base64)
     }
+}
+
+/// Images that the user wants to see large, one after the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// Never empty.
+    pub images: Vec<Image>,
+    /// The one that comes first.
+    pub at: usize,
 }
 
 /// The place of an image, from the left and the top of its gallery.
@@ -211,6 +242,34 @@ impl Image {
             name,
             size.map(|it| (it.width, it.height)),
         ))
+    }
+
+    /// The same for a part of an answer. `about` is what its address says about it.
+    pub fn shown(part: &ResourceResponsePart, about: Option<&ImageInText>) -> Option<Self> {
+        let is_it = is_image(part.content_type.as_deref()?);
+        let uri = about.map_or(&part.uri, |about| &about.content);
+        let source = Source::new(uri, part.nonce.as_deref()).filter(|_| is_it)?;
+        let address = about.map_or("", |about| &about.address);
+        let name = address.rsplit(['/', '\\']).next().unwrap_or_default();
+        let size = about.and_then(|about| about.size);
+        Some(Self::new(
+            source,
+            name,
+            size.map(|it| (it.width, it.height)),
+        ))
+    }
+
+    /// Whether it's certain that nobody will ever see it.
+    fn is_missing(&self) -> bool {
+        matches!(&self.source, Source::Far(read) if extension::is_missing(&read.uri))
+    }
+
+    /// With this name, if it isn't empty.
+    pub fn named(self, name: &str) -> Self {
+        match name.trim().is_empty() {
+            true => self,
+            false => Self::new(self.source, name, self.size),
+        }
     }
 
     /// The same for something that a call has returned.
@@ -341,6 +400,7 @@ fn large(images: &[Image], width: f32, font: f32) -> Places {
     let sizes = images.iter().map(|image| {
         let size = match image.size {
             Some(size) => fit(size, (width, highest)),
+            None if image.is_missing() => (MISSING.0 * font, MISSING.1 * font),
             None => {
                 let width = width.min(highest * USUAL);
                 (width, width / USUAL)
@@ -501,6 +561,13 @@ mod tests {
             (None, 300.0, (300.0, 200.0)),
         ] {
             assert_eq!(sizes(&[size], width), [expected], "{size:?} in {width}");
+        }
+        // Nobody needs so much space for one that will never be there.
+        let missing = Source::new(extension::MISSING, None).unwrap();
+        let missing = [Image::new(missing, "a.png", None)];
+        for (width, expected) in [(864.0, 384.0), (300.0, 300.0)] {
+            let place = places(Kind::Large, &missing, width, FONT).images[0].1;
+            assert_eq!((place.width, place.height.round()), (expected, 54.0));
         }
     }
 

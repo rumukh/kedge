@@ -18,7 +18,7 @@ use kedge_core::{
     id::{ExecutionId, PromptId, SessionId},
     message::Part,
 };
-use kedge_link::devices::Rights;
+use kedge_link::{devices::Rights, extension};
 use kedge_store::{Reader, Store, StoreError};
 use uuid::Uuid;
 
@@ -92,6 +92,10 @@ pub enum Content {
         call: ExecutionId,
     },
     Blob(BlobId),
+    /// An image that nobody could find any more when a session of another program was copied.
+    Missing,
+    /// The same for one that an answer names.
+    NotFound,
 }
 
 impl Content {
@@ -101,11 +105,20 @@ impl Content {
             Self::Output { talk, call } => format!("{SCHEME}output/{talk}/{call}"),
             Self::Details { talk, call } => format!("{SCHEME}details/{talk}/{call}"),
             Self::Blob(id) => format!("{SCHEME}blob/{id}"),
+            Self::Missing => extension::MISSING.into(),
+            Self::NotFound => extension::NOT_FOUND.into(),
         }
     }
 
     pub fn parse(uri: &str) -> Option<Self> {
-        let parts: Vec<&str> = uri.strip_prefix(SCHEME)?.split('/').collect();
+        // The rest is for clients, see `ImageInText`.
+        let address = uri.split('?').next().unwrap_or(uri);
+        match address {
+            extension::MISSING => return Some(Self::Missing),
+            extension::NOT_FOUND => return Some(Self::NotFound),
+            _ => {}
+        }
+        let parts: Vec<&str> = address.strip_prefix(SCHEME)?.split('/').collect();
         let id = |text: &str| Uuid::try_parse(text).ok();
         Some(match parts[..] {
             ["input", talk, turn, call] => Self::Input {
@@ -132,7 +145,7 @@ impl Content {
             Self::Input { talk, .. } | Self::Output { talk, .. } | Self::Details { talk, .. } => {
                 Some(talk.session)
             }
-            Self::Blob(_) => None,
+            Self::Blob(_) | Self::Missing | Self::NotFound => None,
         }
     }
 
@@ -178,6 +191,14 @@ impl Content {
                 let media_type = image_type(&content).unwrap_or("application/octet-stream");
                 Ok((content.into(), media_type.into()))
             }
+            Self::Missing => {
+                let message = "It was gone already when Kedge copied this session.";
+                Err(Fault::new(code::NOT_FOUND, message))
+            }
+            Self::NotFound => {
+                let message = "Kedge didn't find this image.";
+                Err(Fault::new(code::NOT_FOUND, message))
+            }
         }
     }
 }
@@ -200,7 +221,8 @@ pub fn read(
     };
     let start = Instant::now();
     let (bytes, content_type) = loop {
-        let is_coming = || content.session().is_none() && host.imports.is_any_coming();
+        let is_blob = matches!(content, Content::Blob(_));
+        let is_coming = || is_blob && host.imports.is_any_coming();
         match content.read(&host.store) {
             Err(_) if is_coming() && start.elapsed() < LONGEST_WAIT => {
                 thread::sleep(Duration::from_millis(50));
@@ -308,8 +330,12 @@ mod tests {
                 Content::Output { talk, call },
                 Content::Details { talk, call },
                 Content::Blob(BlobId("ab12".into())),
+                Content::Missing,
+                Content::NotFound,
             ];
             for content in all {
+                let with_more = format!("{}?address=a/b", content.uri());
+                assert_eq!(Content::parse(&with_more), Some(content.clone()));
                 assert_eq!(Content::parse(&content.uri()), Some(content));
             }
         }

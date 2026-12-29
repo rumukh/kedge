@@ -12,10 +12,13 @@ use std::{
 };
 
 use kedge_core::{
-    agent::{Delivery, Entry, Input, Limits, ModelChoice, Prompt, Record, Setup, Status, TurnEnd},
+    agent::{
+        CallEnd, CallEnded, Delivery, Entry, Input, LeftOut, Limits, ModelChoice, Prompt, Record,
+        Setup, Status, TurnEnd,
+    },
     blob::BlobId,
-    id::{PromptId, SessionId},
-    message::{Author, Part, UserMessage},
+    id::{ExecutionId, PromptId, SessionId},
+    message::{Author, Part, Picture, UserMessage},
     time::Timestamp,
 };
 use kedge_store::{Branch, NewSession, Origin, Session, SessionInfo, Store, Swept};
@@ -73,6 +76,17 @@ fn show(session: &mut Session, blob: BlobId) {
 
 /// Writes a session as an import does, with this image in its only prompt.
 fn import(store: &Store, session: SessionId, branch: Option<SessionId>, blob: BlobId) {
+    import_with(store, session, branch, blob, None);
+}
+
+/// The same, and a call shows another one to the user.
+fn import_with(
+    store: &Store,
+    session: SessionId,
+    branch: Option<SessionId>,
+    blob: BlobId,
+    picture: Option<BlobId>,
+) {
     let turn = PromptId(Uuid::now_v7());
     let started = Record::TurnStarted {
         turn,
@@ -81,9 +95,28 @@ fn import(store: &Store, session: SessionId, branch: Option<SessionId>, blob: Bl
         effort: None,
         extra: Value::Null,
     };
+    let shown = picture.map(|blob| {
+        Record::CallEnded(CallEnded {
+            call: ExecutionId(Uuid::now_v7()),
+            end: CallEnd::Finished,
+            is_error: false,
+            parts: Vec::new(),
+            details: Value::Null,
+            pictures: vec![Picture {
+                name: "A picture".into(),
+                blob: Some(blob),
+                media_type: "image/png".into(),
+                size: None,
+            }],
+            state: None,
+            by: None,
+            left_out: LeftOut::default(),
+        })
+    });
     let end = TurnEnd::Completed;
-    let records = [started, Record::TurnEnded { turn, end }];
-    let entries = records.map(|record| Entry { at: NOW, record });
+    let records = [Some(started), shown, Some(Record::TurnEnded { turn, end })];
+    let entries = records.into_iter().flatten();
+    let entries: Vec<_> = entries.map(|record| Entry { at: NOW, record }).collect();
     let import = store.import(session).unwrap();
     let mut recording = match branch {
         Some(branch) => import.new_branch(branch).unwrap(),
@@ -119,8 +152,8 @@ fn age(folder: &Path, blob: &BlobId, age: Duration) {
 fn an_image_goes_with_the_last_session_that_has_it() {
     let (folder, store) = temporary_store();
     let blobs = store.blobs();
-    let [own, shared, in_prompt, in_branch, replaced] =
-        ["own", "shared", "prompt", "branch", "replaced"]
+    let [own, shared, in_prompt, in_branch, shown, replaced] =
+        ["own", "shared", "prompt", "branch", "shown", "replaced"]
             .map(|text| blobs.write(text.as_bytes()).unwrap());
     let is_there = |blob: &BlobId| file_of(folder.path(), blob).exists();
     let mut first = create(&store, 1);
@@ -130,7 +163,7 @@ fn an_image_goes_with_the_last_session_that_has_it() {
     let mut second = create(&store, 2);
     show(&mut second, shared.clone());
     import(&store, id(3), None, replaced.clone());
-    import(&store, id(3), None, in_prompt.clone());
+    import_with(&store, id(3), None, in_prompt.clone(), Some(shown.clone()));
     let import_of_branch = store.import(id(3)).unwrap();
     let origin = Origin::Left { after: None };
     let branch = Branch {
@@ -171,7 +204,8 @@ fn an_image_goes_with_the_last_session_that_has_it() {
     };
     assert_eq!(store.sweep(Duration::ZERO).unwrap(), one);
     assert!(!is_there(&own));
-    assert!([&shared, &in_prompt, &in_branch].into_iter().all(is_there));
+    let left = [&shared, &in_prompt, &in_branch, &shown];
+    assert!(left.into_iter().all(is_there));
 
     // The one that's open counts, too, and so does what the next host finds.
     drop((second, store, blobs));
@@ -180,8 +214,8 @@ fn an_image_goes_with_the_last_session_that_has_it() {
     store.delete(id(2)).unwrap();
     store.delete(id(3)).unwrap();
     let all = Swept {
-        files: 3,
-        bytes: 18,
+        files: 4,
+        bytes: 23,
         left: 0,
     };
     assert_eq!(store.sweep(Duration::ZERO).unwrap(), all);

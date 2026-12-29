@@ -808,7 +808,17 @@
                     "2.",
                     "[x]"
                   ]
-                }
+                },
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "chart.png",
+                    "size": [
+                      640,
+                      480
+                    ]
+                  }
+                ]
               }
             },
             {
@@ -898,7 +908,13 @@
                   "inside": "",
                   "shared": 0,
                   "markers": []
-                }
+                },
+                "images": [
+                  {
+                    "id": "ab12",
+                    "name": "cell"
+                  }
+                ]
               }
             },
             {

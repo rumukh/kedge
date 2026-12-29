@@ -18,12 +18,12 @@ use ahp_types::{
     common::{JsonObject, StringOrMarkdown},
     state::{
         ActiveTurn, ChatState, ContentRef, ErrorInfo, ErrorResponsePart, MarkdownResponsePart,
-        PendingMessage, PendingMessageKind, ReasoningResponsePart, ResponsePart, SessionStatus,
-        SystemNotificationResponsePart, ToolCallCancellationReason, ToolCallCancelledState,
-        ToolCallCompletedState, ToolCallConfirmationReason, ToolCallPendingConfirmationState,
-        ToolCallResponsePart, ToolCallResult, ToolCallRunningState, ToolCallState,
-        ToolCallStreamingState, ToolInput, ToolResultContent, ToolResultResourceContent,
-        ToolResultTextContent, Turn, TurnState, UsageInfo,
+        PendingMessage, PendingMessageKind, ReasoningResponsePart, ResourceResponsePart,
+        ResponsePart, SessionStatus, SystemNotificationResponsePart, ToolCallCancellationReason,
+        ToolCallCancelledState, ToolCallCompletedState, ToolCallConfirmationReason,
+        ToolCallPendingConfirmationState, ToolCallResponsePart, ToolCallResult,
+        ToolCallRunningState, ToolCallState, ToolCallStreamingState, ToolInput, ToolResultContent,
+        ToolResultResourceContent, ToolResultTextContent, Turn, TurnState, UsageInfo,
     },
 };
 use kedge_core::{
@@ -32,12 +32,15 @@ use kedge_core::{
         ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
     },
     id::{ExecutionId, PromptId},
-    message::{Cost, CostUnit, Part, Usage, UserMessage},
+    message::{Cost, CostUnit, InText, Part, Picture, Usage, UserMessage},
     time::Timestamp,
 };
 use kedge_extensions::plain_title;
 use kedge_link::{
-    extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra, select_model},
+    extension::{
+        self, CallEnding, CallExtra, ImageExtra, ImageInText, NoteExtra, ShownPicture, UsageExtra,
+        select_model,
+    },
     extensions::Question,
 };
 use serde::Deserialize;
@@ -99,33 +102,97 @@ fn message(head: &TurnHead) -> ahp_types::state::Message {
 
 fn parts(talk: Talk, turn: &agent::Turn) -> Vec<ResponsePart> {
     let is_over = turn.head.ended.is_some();
-    let items = turn.items.iter();
-    items
-        .filter_map(|item| match item {
+    let mut parts = Vec::with_capacity(turn.items.len());
+    for item in &turn.items {
+        match item {
             Item::Call(call) => {
                 let show = ShowCall {
                     talk,
                     turn: turn.head.id,
                     call,
                 };
-                Some(tool_call(show.state(is_over)))
+                parts.push(tool_call(show.state(is_over)));
             }
-            other => part(other),
-        })
-        .collect()
+            Item::Text { id, text, pictures } => parts.extend(text_parts(*id, text, pictures)),
+            other => parts.extend(part(other)),
+        }
+    }
+    parts
+}
+
+/// A text, and the pictures that it names at their places. They divide it into several parts.
+fn text_parts(id: PartId, text: &str, pictures: &[InText]) -> Vec<ResponsePart> {
+    let (mut parts, mut count, mut start) = (Vec::new(), 0, 0);
+    let mut add = |parts: &mut Vec<ResponsePart>, text: &str| {
+        if !text.is_empty() || pictures.is_empty() {
+            parts.push(piece_of_text(id, count, text.to_owned()));
+            count += 1;
+        }
+    };
+    for picture in pictures {
+        let end = picture.at.max(start);
+        add(&mut parts, text.get(start..end).unwrap_or_default());
+        parts.push(picture_in_text(picture));
+        start = end;
+    }
+    add(&mut parts, text.get(start..).unwrap_or_default());
+    parts
+}
+
+/// `number` says how many others come before it in the same text.
+fn piece_of_text(id: PartId, number: usize, content: String) -> ResponsePart {
+    let id = match number {
+        0 => id.to_string(),
+        _ => format!("{id}{NEXT}{number}"),
+    };
+    ResponsePart::Markdown(MarkdownResponsePart { id, content })
+}
+
+/// Comes before the number of a further piece in the name of a part.
+const NEXT: char = '+';
+
+fn is_piece_of(id: &str, whole: &str) -> bool {
+    let rest = id.strip_prefix(whole);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(NEXT))
+}
+
+fn picture_in_text(picture: &InText) -> ResponsePart {
+    let InText {
+        address, picture, ..
+    } = picture;
+    let content = picture
+        .blob
+        .clone()
+        .map_or(Content::NotFound, Content::Blob);
+    let media_type = match picture.blob {
+        Some(_) => picture.media_type.clone(),
+        None => "image/*".into(),
+    };
+    let image = ImageInText {
+        content: content.uri(),
+        address: address.clone(),
+        size: size_of(picture),
+    };
+    ResponsePart::ContentRef(ResourceResponsePart {
+        uri: image.uri(),
+        size_hint: None,
+        content_type: Some(media_type),
+        nonce: None,
+    })
+}
+
+fn size_of(picture: &Picture) -> Option<ImageExtra> {
+    let (width, height) = picture.size?;
+    Some(ImageExtra { width, height })
 }
 
 fn tool_call(tool_call: ToolCallState) -> ResponsePart {
     ResponsePart::ToolCall(Box::new(ToolCallResponsePart { tool_call }))
 }
 
-/// Everything but calls. `None` if nobody needs to see it.
+/// Everything but texts and calls. `None` if nobody needs to see it.
 fn part(item: &Item) -> Option<ResponsePart> {
     Some(match item {
-        Item::Text { id, text } => ResponsePart::Markdown(MarkdownResponsePart {
-            id: id.to_string(),
-            content: text.clone(),
-        }),
         Item::Thinking {
             id,
             text,
@@ -160,7 +227,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
             summarised,
         } => fresh_stretch(*why, (*cleared, *images), *summarised),
         Item::Failed(failure) => ResponsePart::Error(error(failure)),
-        Item::Call(_) => return None,
+        Item::Text { .. } | Item::Call(_) => return None,
     })
 }
 
@@ -559,8 +626,18 @@ impl ShowCall<'_> {
                 CallEnd::Denied | CallEnd::Skipped | CallEnd::Finished => None,
             },
             details: (size > 0).then(|| reference(&details, size, "application/json")),
+            pictures: result.pictures.iter().map(picture).collect(),
             ..CallExtra::default()
         })
+    }
+}
+
+fn picture(picture: &Picture) -> ShownPicture {
+    let content = picture.blob.clone().map_or(Content::Missing, Content::Blob);
+    ShownPicture {
+        uri: content.uri(),
+        name: picture.name.clone(),
+        size: size_of(picture),
     }
 }
 
@@ -637,6 +714,9 @@ impl Show<'_> {
             Event::TurnEnded { end, took, .. } => turn_ended(turn_id, &end, millis(took)),
             Event::ItemAdded { turn, item } => self.item_added(turn, turn_id, item),
             Event::TextAdded { part, text, .. } => self.text_added(turn_id, part, text),
+            Event::PictureAdded { picture, .. } => {
+                vec![response_part(turn_id, picture_in_text(&picture))]
+            }
             Event::ThinkingEnded { part, took, .. } => {
                 vec![reasoning(turn_id, part, String::new(), Some(millis(took)))]
             }
@@ -699,11 +779,18 @@ impl Show<'_> {
     }
 
     fn item_added(&self, turn: PromptId, turn_id: String, item: Item) -> Vec<StateAction> {
-        let Item::Call(call) = item else {
-            return part(&item)
-                .map(|part| response_part(turn_id, part))
-                .into_iter()
-                .collect();
+        let call = match item {
+            Item::Call(call) => call,
+            other => {
+                let parts = match &other {
+                    Item::Text { id, text, pictures } => text_parts(*id, text, pictures),
+                    other => part(other).into_iter().collect(),
+                };
+                let parts = parts.into_iter();
+                return parts
+                    .map(|part| response_part(turn_id.clone(), part))
+                    .collect();
+            }
         };
         let mut actions = vec![StateAction::ChatToolCallStart(ChatToolCallStartAction {
             turn_id: turn_id.clone(),
@@ -732,9 +819,20 @@ impl Show<'_> {
         if is_thinking {
             return vec![reasoning(turn_id, part, text, None)];
         }
+        let shown = self.chat.active_turn.as_ref();
+        let shown = shown.map_or(&[][..], |turn| &turn.response_parts);
+        let mut pieces = shown.iter().filter_map(|part| match part {
+            ResponsePart::Markdown(part) if is_piece_of(&part.id, &id) => Some(&part.id),
+            _ => None,
+        });
+        // What follows after a picture is a part of its own.
+        if let Some(ResponsePart::ContentRef(_)) = shown.last() {
+            let piece = piece_of_text(part, pieces.count(), text);
+            return vec![response_part(turn_id, piece)];
+        }
         vec![StateAction::ChatDelta(ChatDeltaAction {
             turn_id,
-            part_id: id,
+            part_id: pieces.next_back().cloned().unwrap_or(id),
             content: text,
             meta: None,
         })]
@@ -858,14 +956,18 @@ impl Show<'_> {
         };
         let mut gone: Vec<String> = parts.iter().map(PartId::to_string).collect();
         gone.extend(calls.iter().map(ExecutionId::to_string));
-        let is_gone = |part: &ResponsePart| {
+        let mut was_gone = false;
+        let mut is_gone = |part: &ResponsePart| {
             let id = match part {
                 ResponsePart::Markdown(part) => Some(&part.id),
                 ResponsePart::Reasoning(part) => Some(&part.id),
                 ResponsePart::ToolCall(part) => tool_call_id(&part.tool_call),
+                // A picture belongs to the text before it.
+                ResponsePart::ContentRef(_) => return was_gone,
                 _ => None,
             };
-            id.is_some_and(|id| gone.contains(id))
+            was_gone = id.is_some_and(|id| gone.iter().any(|gone| is_piece_of(id, gone)));
+            was_gone
         };
         let parts = turn.response_parts.iter().filter(|part| !is_gone(part));
         let mut actions = start_again(turn, parts);

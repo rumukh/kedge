@@ -65,7 +65,11 @@ fn show_content(content: &Content) -> String {
         Content::Images(gallery) => {
             format!("{:?}{}", gallery.kind, show_images(&gallery.images))
         }
-        Content::Block { block, is_thought } => {
+        Content::Block {
+            block,
+            is_thought,
+            images,
+        } => {
             let kind = match &block.kind {
                 Kind::Text(_) => "text",
                 Kind::Heading(..) => "heading",
@@ -74,7 +78,10 @@ fn show_content(content: &Content) -> String {
                 Kind::Rule => "rule",
             };
             let kind = if *is_thought { "thought" } else { kind };
-            format!("{kind} {text}")
+            match content.is_only_images() {
+                true => format!("image{}", show_images(images)),
+                false => format!("{kind} {text}{}", show_images(images)),
+            }
         }
         Content::Line(line) => {
             let open = match line.is_open {

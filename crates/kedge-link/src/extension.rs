@@ -20,7 +20,8 @@
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
-//! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, and which privileges an extension wants |
+//! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
+//! | [`ImageInText`] in the `contentRef`s of answers | Where in the text an image belongs, and how large it is |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
@@ -42,6 +43,7 @@ use uuid::Uuid;
 use crate::{
     devices::Rights,
     extensions::Question,
+    files,
     remote::address::Address,
     versions::{ChangeEnd, RunningVersion, VersionChange},
 };
@@ -613,6 +615,71 @@ pub struct CallExtra {
     /// have [other reasons](crate::extensions::other_reasons), too, and those have to be shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<Box<Question>>,
+    /// The images that the call shows to the user. Those in its `content` are for the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<ShownPicture>,
+}
+
+/// An image that an answer shows, as in `![A chart](out/chart.png)`. The host keeps a copy of that
+/// file, and a `contentRef` after the text says where. AHP has no place there for anything else that a
+/// client has to know. So the address of the content says it, too, and reading it works all the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageInText {
+    /// The address of the content without all that.
+    pub content: Uri,
+    /// What the text calls it. In the example, that's `out/chart.png`.
+    pub address: String,
+    pub size: Option<ImageExtra>,
+}
+
+impl ImageInText {
+    pub fn uri(&self) -> Uri {
+        let mut uri = format!("{}?address=", self.content);
+        files::encode(self.address.as_bytes(), &mut uri);
+        if let Some(ImageExtra { width, height }) = self.size {
+            uri.push_str(&format!("&width={width}&height={height}"));
+        }
+        uri
+    }
+
+    /// `None` if it's another content.
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        let (content, fields) = uri.split_once('?')?;
+        let field = |name: &str| {
+            let mut fields = fields.split('&').filter_map(|field| field.split_once('='));
+            fields.find(|(it, _)| *it == name).map(|(_, value)| value)
+        };
+        let side = |name| field(name)?.parse().ok();
+        let size = side("width").zip(side("height"));
+        Some(Self {
+            content: content.to_owned(),
+            address: String::from_utf8(files::decode(field("address")?)?).ok()?,
+            size: size.map(|(width, height)| ImageExtra { width, height }),
+        })
+    }
+}
+
+/// The address of an image that nobody could find any more when a session of another program was
+/// copied. Reading it says so.
+pub const MISSING: &str = "x-kedge-content:/missing";
+
+/// The same for one that an answer names.
+pub const NOT_FOUND: &str = "x-kedge-content:/not-found";
+
+/// Whether there will never be anything at this address. So a client needs less space for it.
+pub fn is_missing(uri: &str) -> bool {
+    matches!(uri, MISSING | NOT_FOUND)
+}
+
+/// An image that's for the user. If nobody could find it when it was copied, it's [`MISSING`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownPicture {
+    pub uri: Uri,
+    pub name: String,
+    /// So that a client can keep the right place for it.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<ImageExtra>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,6 +780,33 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn the_address_of_an_image_says_where_it_belongs() {
+        let image = |address: &str, size| ImageInText {
+            content: "x-kedge-content:/blob/ab12".into(),
+            address: address.into(),
+            size,
+        };
+        let size = ImageExtra {
+            width: 640,
+            height: 480,
+        };
+        let chart = image("out/a chart&width=1.png?", Some(size));
+        let expected = "x-kedge-content:/blob/ab12?address=\
+                        out/a%20chart%26width%3D1.png%3F&width=640&height=480";
+        assert_eq!(chart.uri(), expected);
+        for image in [chart, image("C:\\é\\%41.png", None), image("", None)] {
+            assert_eq!(ImageInText::from_uri(&image.uri()), Some(image));
+        }
+        for other in [
+            "x-kedge-content:/blob/ab12",
+            "x:/a?width=1&height=2",
+            "x:/a?address=%",
+        ] {
+            assert_eq!(ImageInText::from_uri(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn the_host_state_travels_in_an_ordinary_action() {

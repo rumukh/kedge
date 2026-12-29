@@ -38,6 +38,7 @@ pub(crate) fn to_row(record: &Record) -> Result<Row> {
             reply,
             calls,
             thinking,
+            pictures,
         } if reply.native.is_some() => {
             let mut light = reply.clone();
             let native = light.native.take();
@@ -46,6 +47,7 @@ pub(crate) fn to_row(record: &Record) -> Result<Row> {
                 reply: light,
                 calls: calls.clone(),
                 thinking: thinking.clone(),
+                pictures: pictures.clone(),
             };
             let bulk = serde_json::to_string(&native)?;
             (serde_json::to_string(&light)?, Some(bulk))
@@ -140,6 +142,8 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         summary: Option<&'a RawValue>,
         #[serde(default)]
         summary_at: Option<usize>,
+        #[serde(default)]
+        against: Vec<usize>,
         #[serde(borrow)]
         carried: &'a RawValue,
     }
@@ -160,6 +164,7 @@ fn read_stretch(json: &str) -> Result<Stretch> {
             None => None,
         },
         summary_at: raw.summary_at,
+        against: raw.against,
         carried: strict_or_soft::<Carried>(raw.carried.get())?,
     })
 }
@@ -381,6 +386,7 @@ mod tests {
             is_error: false,
             parts: vec![Part::Text("x".repeat(5_000))],
             details: json!({"exit_code": 0}),
+            pictures: Vec::new(),
             state: None,
             by: None,
             left_out: LeftOut::default(),
@@ -413,6 +419,7 @@ mod tests {
             is_error: false,
             parts: vec![image(1), Part::Text("x".repeat(5_000)), image(2)],
             details: Value::Null,
+            pictures: Vec::new(),
             state: None,
             by: None,
             left_out: LeftOut::default(),

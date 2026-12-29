@@ -46,6 +46,7 @@ mod picker;
 mod seen;
 mod session;
 mod themes;
+mod viewer;
 
 pub use extensions::be_careful;
 pub use themes::offered;
@@ -92,6 +93,7 @@ pub struct Frame {
     painter: Option<Painter>,
     alerts: Vec<alerts::Alert>,
     picker: Option<picker::Picker>,
+    viewer: Option<viewer::Open>,
     renaming: Option<session::Renaming>,
     /// Why nothing gets to the disk.
     not_saved: Option<String>,
@@ -181,6 +183,7 @@ impl Frame {
             painter: Painter::of(window),
             alerts: Vec::new(),
             picker: None,
+            viewer: None,
             renaming: None,
             not_saved: None,
             is_coming: false,
@@ -582,6 +585,7 @@ impl Frame {
                 pane::Event::Run(order, prompt) => {
                     return this.run(order.clone(), pane, *prompt, window, cx);
                 }
+                pane::Event::Look(look) => return this.look(look.clone(), pane, window, cx),
                 pane::Event::Changed | pane::Event::Started => {
                     this.tell_current(cx);
                     this.tell_unsent(cx);
@@ -621,6 +625,7 @@ impl Frame {
 
     fn show(&mut self, pane: Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
         let key = pane.read(cx).key.clone();
+        self.take_viewer(window, cx);
         self.end_renaming(true, cx);
         self.panes.insert(0, pane);
         self.is_empty = false;
@@ -852,6 +857,7 @@ impl Frame {
         let mut panes = self.panes.iter();
         self.dragging.is_some()
             || self.picker.is_some()
+            || self.viewer.is_some()
             || self.renaming.is_some()
             || window.has_active_dialog(cx)
             // The next window couldn't say how a command has ended, or a click in a panel.

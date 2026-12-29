@@ -29,7 +29,10 @@ use super::{
     pairing::Conversation,
     tls::{self, Binding, Purpose, Trouble},
 };
-use crate::pipe::{Counted, Stream};
+use crate::{
+    frugal::Frugal,
+    pipe::{Counted, Stream},
+};
 
 /// Somebody is waiting for the connection, and a try costs next to nothing. Without a second one
 /// every now and then, it could take minutes until a line is used that works again.
@@ -262,7 +265,7 @@ async fn reach(
     purpose: Purpose,
 ) -> Result<(Stream, Binding), Miss> {
     let stream = timeout(LONGEST_CONNECT, open(address)).await;
-    let stream = Counted::new(stream.map_err(|_| Miss::Silence)??);
+    let stream = Counted::new(Frugal::new(stream.map_err(|_| Miss::Silence)??));
     let traffic = stream.traffic.clone();
     let secure = timeout(LONGEST_HANDSHAKE, tls::connect(stream, me, them, purpose)).await;
     let secure = secure.map_err(|_| Miss::Silence)?;

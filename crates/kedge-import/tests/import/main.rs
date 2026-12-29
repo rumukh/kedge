@@ -1,6 +1,7 @@
 //! What the importer makes of a made-up Copilot folder.
 
 mod copilot;
+mod images;
 mod kill;
 
 use std::{
@@ -178,7 +179,8 @@ fn everything_that_can_be_shown() {
     let unknown = "Outcome unknown: Copilot has no result for this. It may have";
     let expected = [
         format!(
-            "Look at this./Please. Attached: C:\\work\\a.txt <{}> [m-1 high]",
+            "Look at this./Please./Attached: C:\\work\\a.txt <{}> Attached: C:\\work\\gone.png \
+             [An image was here, but Copilot hasn't kept it.] [m-1 high]",
             &screenshot.0[..4]
         ),
         "  thinks: Hm.".into(),
@@ -278,7 +280,7 @@ fn everything_that_can_be_shown() {
     assert_eq!(totals, imported.totals);
     assert_eq!(
         totals.missing().unwrap(),
-        "Missing: an image that Copilot hasn't kept."
+        "Missing: 2 images that Copilot hasn't kept."
     );
     assert_eq!(Totals::default().missing(), None);
     let left_out = totals
@@ -303,7 +305,7 @@ fn everything_that_can_be_shown() {
         agents: 3,
         empty_replies: 2,
         calls_without_result: 2,
-        images_missing: 1,
+        images_missing: 2,
         left_out: totals.left_out.clone(),
         ..Totals::default()
     };
@@ -402,9 +404,13 @@ fn assert_same_rows(found: &[String], expected: &[String], when: &str) {
 /// At any moment, someone could import a session that Copilot is still writing.
 #[test]
 fn two_imports_are_as_good_as_one() {
+    import_twice(|_, log| write_everything(log));
+}
+
+fn import_twice(write: impl Fn(&Copilot, &mut Log)) {
     let copilot = Copilot::new();
     let mut log = copilot.session(1);
-    write_everything(&mut log);
+    write(&copilot, &mut log);
     let text = log.text();
     let at_once = Kedge::new(&copilot);
     at_once.import(log.id).unwrap();
@@ -684,12 +690,38 @@ fn sessions_from_earlier_versions_get_their_context() {
 
     let kedge = as_before();
     kedge.prompt(id, "In Kedge");
-    assert_eq!(state(&kedge), FoundState::Imported);
+    for _ in 0..2 {
+        let imported = kedge.import(id).unwrap();
+        assert_eq!((imported.session, imported.what), (id, What::Unchanged));
+        assert_eq!(state(&kedge), FoundState::Imported);
+        // It's new, but nobody sees it.
+        log.add("session.shutdown", json!({}));
+        assert_eq!(state(&kedge), FoundState::Outdated);
+    }
+    assert_eq!(kedge.store.list().unwrap().len(), 1);
+}
+
+/// A newer Kedge would import everything once more. That's no reason to have a session twice.
+#[test]
+fn an_update_of_kedge_makes_no_copies() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    let id = log.id;
+    log.prompt("One");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(id).unwrap();
+    kedge.prompt(id, "In Kedge");
+    let kedge = kedge.restart(&copilot, |folder| {
+        let db = Connection::open(folder.join(format!("sessions/{id}.db"))).unwrap();
+        let sql = "UPDATE info SET value = json_replace(value, '$.version', 2)
+            WHERE key IN ('import', 'extra:import')";
+        assert_eq!(db.execute(sql, []).unwrap(), 2);
+    });
     log.add("session.shutdown", json!({}));
-    assert_eq!(state(&kedge), FoundState::Outdated);
     let imported = kedge.import(id).unwrap();
     assert_eq!((imported.session, imported.what), (id, What::Unchanged));
-    assert_eq!(kedge.store.list().unwrap().len(), 1);
+    log.prompt("Two");
+    assert_eq!(kedge.import(id).unwrap().what, What::Copied);
 }
 
 #[test]
@@ -868,9 +900,11 @@ fn the_model_knows_what_has_happened() {
     });
     let history: Vec<String> = history.collect();
     let expected = [
-        "Look at this./Please. Attached: C:\\work\\a.txt [An image was here. It was cleared to save space.]",
+        "Look at this./Please./Attached: C:\\work\\a.txt [An image was here. It was cleared to save \
+         space.] Attached: C:\\work\\gone.png [An image was here, but Copilot hasn't kept it.]",
         "Now the other one.",
         "Faster!",
+        "Kedge: The user stopped you here. Don't go on with this unless they",
         "Ask the others.",
         "Kedge: This conversation began in GitHub Copilot, and now it goes o",
         "[From another agent, \"Boss\":] How is it going?",
@@ -891,6 +925,94 @@ fn the_model_knows_what_has_happened() {
         _ => None,
     });
     assert!(summary.unwrap().contains("All is well so far."));
+}
+
+/// A session that's too long for any model. At its start, the user has decided some things.
+fn write_too_much(copilot: &Copilot) -> Log {
+    let mut log = copilot.session(1);
+    log.prompt("Use UTC for all charts.");
+    let mut ask = |id: &str, arguments: Value, answer: &str| {
+        log.call(id, "ask_user", arguments);
+        log.result(id, answer);
+    };
+    let question = json!({ "question": "Which format?", "choices": ["PNG", "SVG"] });
+    ask("1", question, "User selected: SVG");
+    let size = json!({ "type": "string", "title": "Size", "description": "In pixels",
+        "oneOf": [{ "const": "s", "title": "Small" }, { "const": "l", "title": "Large" }] });
+    let form = json!({ "properties": { "size": size } });
+    let form = json!({ "message": "How large?", "requestedSchema": form });
+    ask("2", form, "User responded: l");
+    // Copilot answers these by itself while it works alone.
+    let alone = "The user is not available to respond and will review your work later.";
+    ask("3", json!({ "question": "Which color?" }), alone);
+    let alone = format!("User responded: {alone}");
+    ask("4", json!({ "question": "Which font?" }), &alone);
+    log.reply("Done.");
+    for number in 0..150 {
+        log.prompt(&format!("Now chart number {number}."));
+        log.reply(&"lorem ipsum ".repeat(500));
+    }
+    log
+}
+
+/// The messages with which the next request begins.
+fn beginning(kedge: &Kedge, id: SessionId) -> Vec<String> {
+    let request = kedge.prompt(id, "Go on.");
+    let users = request
+        .history
+        .iter()
+        .map_while(|message| match &**message {
+            Message::User(UserMessage { author, parts }) => match &parts[..] {
+                [Part::Text(text)] => Some(format!("{author:?}: {text}")),
+                parts => panic!("{parts:?}"),
+            },
+            _ => None,
+        });
+    users.collect()
+}
+
+const DECIDED: [&str; 6] = [
+    "User: Use UTC for all charts.",
+    "Kedge: Before the user's next prompt, you had asked:\nWhich format?\n- PNG\n- SVG",
+    "User: SVG",
+    "Kedge: Before the user's next prompt, you had asked:\nHow large?\nsize: Size. In pixels\n- s: \
+     Small\n- l: Large",
+    "User: l",
+    "User: Now chart number 0.",
+];
+
+#[test]
+fn what_the_user_has_decided_is_never_too_old() {
+    let copilot = Copilot::new();
+    let log = write_too_much(&copilot);
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+    assert_eq!(beginning(&kedge, log.id)[..DECIDED.len()], DECIDED);
+}
+
+/// Nothing is new in Copilot, but earlier versions of Kedge had left these prompts out.
+#[test]
+fn sessions_from_earlier_versions_get_all_prompts_back() {
+    let copilot = Copilot::new();
+    let id = write_too_much(&copilot).id;
+    let kedge = Kedge::new(&copilot);
+    kedge.import(id).unwrap();
+    let kedge = kedge.restart(&copilot, |folder| {
+        let db = Connection::open(folder.join(format!("sessions/{id}.db"))).unwrap();
+        for sql in [
+            "UPDATE log SET bulk = replace(bulk, 'Use UTC for all charts.', 'Gone.')
+                WHERE kind = 'stretch_started'",
+            "UPDATE info SET value = json_replace(value, '$.version', 4)
+                WHERE key = 'extra:import'",
+        ] {
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+        }
+    });
+    let state = || kedge.importer.list().unwrap().sessions[0].state.clone();
+    assert_eq!(state(), FoundState::Outdated);
+    assert_eq!(kedge.import(id).unwrap().what, What::Unchanged);
+    assert_eq!(state(), FoundState::Imported);
+    assert_eq!(beginning(&kedge, id)[..DECIDED.len()], DECIDED);
 }
 
 #[test]
@@ -1192,8 +1314,8 @@ fn a_crash_after_going_back_loses_nothing() {
         let found = dump(new.folder.path()).into_iter();
         let found = found.map(|line| {
             let version = match line.starts_with("info extra:") {
-                true => "\"version\":3",
-                false => "\"version\":2",
+                true => "\"version\":6",
+                false => "\"version\":5",
             };
             line.replace("\"version\":0", version)
         });
@@ -1890,12 +2012,16 @@ fn images_of_the_recent_part_come_first() {
         "user.message",
         json!({ "content": "Look", "attachments": [image] }),
     );
+    let drawn = copilot::drawn(4, 3);
+    log.reply(&format!("![](<{}>)", copilot.file("a.png", &drawn)));
     let kedge = Kedge::new(&copilot);
     kedge.importer.recent(log.id).unwrap();
     let start = Instant::now();
-    while kedge.store.blobs().read(&blob(b"picture")).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(30));
-        thread::sleep(Duration::from_millis(5));
+    for image in [b"picture", &drawn[..]] {
+        while kedge.store.blobs().read(&blob(image)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -1950,6 +2076,18 @@ fn what_was_cleared_stays_away_from_the_model() {
     let sent = kedge.prompt(log.id, "Go on.");
     let sent = serde_json::to_string(&sent.history).unwrap();
     assert!(sent.contains("New") && sent.contains("cleared") && !sent.contains("Old"));
+
+    // A summary later on doesn't bring it back.
+    let summary = json!({ "success": true, "summaryContent": "All is well." });
+    log.add("session.compaction_complete", summary);
+    log.prompt("Newer");
+    log.reply("3");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+    let sent = beginning(&kedge, log.id);
+    assert_eq!(sent[0], "User: New");
+    assert!(sent[1].contains("All is well."));
+    assert_eq!(sent[2..], ["User: Newer"]);
 }
 
 #[test]

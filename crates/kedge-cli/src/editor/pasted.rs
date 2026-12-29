@@ -13,36 +13,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustyline::{
-    Cmd, ConditionalEventHandler, Editor, Event, EventContext, EventHandler, Helper, KeyCode,
-    KeyEvent, Modifiers, RepeatCount, history::DefaultHistory,
-};
+use rustyline::{Cmd, Event, KeyCode, KeyEvent, Modifiers};
 
 use crate::console::{Key, Keys};
 
 /// If nothing else comes for this long, that was all of the text.
 const GAP: Duration = Duration::from_millis(50);
 
-/// From now on, the editor knows what was pasted.
-pub fn watch<H: Helper>(editor: &mut Editor<H, DefaultHistory>) -> io::Result<()> {
-    let watcher = Watcher {
-        keys: Keys::open()?,
-        last: Mutex::default(),
-    };
-    let watcher = EventHandler::Conditional(Box::new(watcher));
-    editor.bind_sequence(Event::Any, watcher);
-    Ok(())
-}
-
-struct Watcher {
+/// Has to see each key.
+pub struct Watcher {
     keys: Keys,
     /// When the last part of a text has come.
     last: Mutex<Option<Instant>>,
 }
 
-impl ConditionalEventHandler for Watcher {
-    /// The editor asks this about each key. `None` means that somebody has typed it.
-    fn handle(&self, event: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
+impl Watcher {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            keys: Keys::open()?,
+            last: Mutex::default(),
+        })
+    }
+
+    /// `None` means that somebody has typed it.
+    pub fn look(&self, event: &Event) -> Option<Cmd> {
         let first = character(event.get(0)?)?;
         let waiting = self.keys.next(Duration::ZERO);
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
@@ -54,9 +48,7 @@ impl ConditionalEventHandler for Watcher {
         *last = Some(Instant::now());
         Some(Cmd::Insert(1, text.replace('\r', "\n")))
     }
-}
 
-impl Watcher {
     /// Takes the text that's waiting, and what still belongs to it.
     fn rest(&self) -> String {
         let mut text = Vec::new();

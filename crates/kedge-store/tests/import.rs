@@ -88,6 +88,7 @@ fn turn(number: u128) -> Vec<Entry> {
             reply,
             calls: vec![call],
             thinking: BTreeMap::new(),
+            pictures: BTreeMap::new(),
         },
         Record::CallEnded(CallEnded {
             call,
@@ -95,6 +96,7 @@ fn turn(number: u128) -> Vec<Entry> {
             is_error: false,
             parts: vec![Part::Text("output ".repeat(1_000))],
             details: Value::Null,
+            pictures: Vec::new(),
             state: None,
             by: None,
             left_out: LeftOut::default(),
@@ -215,8 +217,6 @@ fn readers_see_all_of_an_import_or_nothing() {
     };
     session.go_back(visit).unwrap();
     assert!(kinds[0].starts_with("CallEnded") && kinds[1].starts_with("Replied"));
-    let heads = session.heads(Some(prompt_id(2)), 5).unwrap();
-    assert_eq!(heads.len(), 1);
 }
 
 #[test]

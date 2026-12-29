@@ -77,6 +77,9 @@ pub(crate) const NO_OUTPUT: &str = "(No output.)";
 
 pub(crate) const MISSING_IMAGE: &str = "[An image was here, but Copilot hasn't kept it.]";
 
+/// The name of an image that has none.
+pub(crate) const IMAGE: &str = "Image";
+
 pub(crate) fn missing(totals: &Totals) -> Option<String> {
     let parts = [
         (

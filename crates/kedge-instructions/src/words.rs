@@ -70,7 +70,7 @@ const WORK: [&str; 13] = [
 const SUBFOLDERS: &str = "Before you change something in a subfolder, look for an `AGENTS.md` there \
      and in the folders on the way, and follow it.";
 
-const WRITING: [&str; 3] = [
+const WRITING: [&str; 4] = [
     // Otherwise some models work for minutes without a word.
     "Before your first call, say in a sentence or two what you're going to do. Do that again when \
      you start a major new part, change your plan or begin something slow.",
@@ -80,6 +80,9 @@ const WRITING: [&str; 3] = [
      is still open or was an assumption. Present only what you've seen as a fact.",
     "Use plain words, whole sentences and Markdown. Leave out routine steps. Name files with their \
      path and, if it helps, the line, such as `src/main.rs:42`.",
+    // Otherwise they only name the file, and the user has to look for it.
+    "If the user should see an image, show it in your answer with the path of its file, such as \
+     `![The new page](out/page.png)`.",
 ];
 
 /// It comes last, because the user's own instructions may say to follow an `AGENTS.md`, and that's

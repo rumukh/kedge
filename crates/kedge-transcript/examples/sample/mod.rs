@@ -11,7 +11,10 @@ use ahp_types::{
     state::{ChatState, Turn},
 };
 use jiff::Timestamp;
-use kedge_link::extensions::{Manifest, Question};
+use kedge_link::{
+    extension::{ImageExtra, ImageInText},
+    extensions::{Manifest, Question},
+};
 use serde_json::{Value, json};
 
 pub mod pictures;
@@ -360,6 +363,36 @@ impl Chat {
         let id = self.plan(tool);
         self.run(&id, title, json!({ "prompt": "something" }));
         self.finish_with_images(&id, "Done.", uris);
+        id
+    }
+
+    /// The host has found an image that the text before it names.
+    pub fn find_image(&mut self, address: &str, uri: &str, size: Option<(u32, u32)>) {
+        let size = size.map(|(width, height)| ImageExtra { width, height });
+        let image = ImageInText {
+            content: uri.into(),
+            address: address.into(),
+            size,
+        };
+        let part = json!({ "kind": "contentRef", "uri": image.uri(), "contentType": "image/png" });
+        self.part(part);
+    }
+
+    /// The agent shows images to the user, see [`kedge_link::extension::ShownPicture`].
+    pub fn publish(&mut self, title: &str, images: &Value) -> String {
+        let id = self.plan("publish_chat_update");
+        self.run(&id, title, json!({ "message": "something" }));
+        self.act(json!({
+            "type": "chat/toolCallComplete",
+            "turnId": self.turn,
+            "toolCallId": id,
+            "result": {
+                "success": true,
+                "pastTenseMessage": title,
+                "content": [{ "type": "text", "text": "{}" }],
+            },
+            "_meta": self.meta(&id, json!({ "duration": 100, "pictures": images })),
+        }));
         id
     }
 

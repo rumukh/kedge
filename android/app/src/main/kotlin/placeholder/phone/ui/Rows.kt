@@ -45,6 +45,7 @@ import placeholder.phone.Conversation
 import placeholder.phone.Doing
 import placeholder.phone.End
 import placeholder.phone.Forward
+import placeholder.phone.Image
 import placeholder.phone.Item
 import placeholder.phone.Nested
 import placeholder.phone.Sign
@@ -137,7 +138,11 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
             if (content.isThought) {
                 style = style.copy(color = look.quiet, fontSize = style.fontSize * 0.93f)
             }
-            Nest(content.nest, gap) { RichText(content.text, style, Modifier.fillMaxWidth()) }
+            Nest(content.nest, gap) {
+                WithImages(content.images, item.id, conversation, content.text.text.isNotEmpty()) {
+                    RichText(content.text, style, Modifier.fillMaxWidth())
+                }
+            }
         }
         is Content.Code ->
             Nest(content.nest, gap) {
@@ -149,7 +154,10 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
                     CodeText(content.text, space(INSIDE))
                 }
             }
-        is Content.Table -> Nest(content.nest, gap) { Table(content, item.isAsked) }
+        is Content.Table ->
+            Nest(content.nest, gap) {
+                WithImages(content.images, item.id, conversation) { Table(content, item.isAsked) }
+            }
         is Content.Rule ->
             Nest(content.nest, gap) { HorizontalDivider(Modifier.padding(vertical = space(0.4f))) }
         is Content.Line -> Line(content) { conversation.toggle(item.id) }
@@ -192,6 +200,23 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
         is Content.Failure -> Failure(content, conversation)
         is Content.Footer -> Footer(content)
         is Content.Working -> Working(content)
+    }
+}
+
+/** A part of an answer, and the images that it names. If it has no text, it only stands for them. */
+@Composable
+private fun WithImages(
+    images: List<Image>,
+    row: Int,
+    conversation: Conversation,
+    hasText: Boolean = true,
+    text: @Composable () -> Unit,
+) {
+    if (images.isEmpty()) return text()
+    Column(Modifier.fillMaxWidth()) {
+        if (hasText) text()
+        val gap = if (hasText) space(0.6f) else 0.dp
+        Album(images, conversation, Modifier.padding(top = gap)) { conversation.view(row, it) }
     }
 }
 

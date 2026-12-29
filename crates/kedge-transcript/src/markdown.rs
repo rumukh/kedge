@@ -12,7 +12,7 @@
 //!
 //! - A line end is a line end.
 //! - HTML is shown as it's written, except for `<br>`.
-//! - Pictures are links.
+//! - Pictures are links, unless the host has found them. Then they can take the place of the link.
 //! - Links by reference (`[text][1]`) and their definitions are shown as they're written.
 
 use std::{ops::Range, sync::Arc};
@@ -41,8 +41,22 @@ pub struct Block {
     pub markers: Vec<Marker>,
     /// There's no empty line before it.
     pub is_tight: bool,
-    /// It's the next part of a text that's too long for one block.
+    /// It's the next part of a text that has several blocks, because it's too long, or because there
+    /// are images in it.
     pub continues: bool,
+    /// The images that it names.
+    pub images: Vec<Named>,
+    /// There's nothing else in it than those.
+    pub is_images: bool,
+}
+
+/// An image that a text names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// As the parser has understood it. That's how the host finds it, too.
+    pub address: String,
+    /// What it shows, in words. It can be empty.
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -403,6 +417,8 @@ impl Markdown {
                 nest: Vec::new(),
                 shared: 0,
                 markers: Vec::new(),
+                images: Vec::new(),
+                is_images: false,
                 kind: Kind::Code(Code {
                     fence: fence.clone(),
                     text: cut.piece.text,

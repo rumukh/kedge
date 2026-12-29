@@ -1,8 +1,9 @@
-//! What Copilot's tools do, in one line for the user.
+//! What Copilot's tools do, in one line for the user, and what the user has answered them.
 
+use kedge_core::message::ToolCall;
 use serde_json::Value;
 
-use crate::copilot::plain;
+use crate::{copilot::plain, published::PUBLISH};
 
 /// The longest title, in characters.
 const LONGEST: usize = 120;
@@ -31,6 +32,8 @@ pub(crate) fn describe(tool: &str, arguments: &Value, hint: Option<&str>, folder
         "skill" => argument(&["skill"]).map(|name| format!("Use the skill {name}")),
         "ask_user" => argument(&["question", "message"]).map(|text| format!("Ask: {text}")),
         "task_complete" => Some("Finish the task".into()),
+        // Its message is right before it.
+        PUBLISH => Some("Publish it".into()),
         _ => None,
     };
     let title = title.or_else(|| hint.map(first_line).filter(|hint| !hint.is_empty()));
@@ -112,6 +115,57 @@ pub(crate) fn is_read_only(tool: &str) -> bool {
             | "read_agent"
             | "list_agents"
     )
+}
+
+/// What Copilot has asked the user in this call, with everything there was to choose from, and what
+/// they've answered.
+pub(crate) fn answered(call: &ToolCall, result: &str) -> Option<(String, String)> {
+    if call.name != "ask_user" {
+        return None;
+    }
+    let mut starts = ["User selected:", "User responded:"].iter();
+    let answer = starts.find_map(|start| result.strip_prefix(start))?.trim();
+    // Copilot says that by itself while it works alone.
+    if answer.is_empty() || answer.starts_with("The user is not available") {
+        return None;
+    }
+    let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let question = question(&arguments).unwrap_or_else(|| call.arguments.clone());
+    Some((question, answer.to_owned()))
+}
+
+/// It's either a question with some choices, or a form with one or more fields.
+fn question(arguments: &Value) -> Option<String> {
+    let mut names = ["question", "message"].iter();
+    let text = names.find_map(|name| arguments[*name].as_str())?;
+    let mut lines = vec![text.trim().to_owned()];
+    lines.extend(choices(&arguments["choices"]));
+    let fields = arguments["requestedSchema"]["properties"].as_object();
+    for (name, field) in fields.into_iter().flatten() {
+        let about = ["title", "description"].iter();
+        let about: Vec<&str> = about.filter_map(|it| field[*it].as_str()).collect();
+        lines.push(format!("{name}: {}", about.join(". ")));
+        let items = &field["items"];
+        let lists = [
+            &field["enum"],
+            &field["oneOf"],
+            &items["enum"],
+            &items["anyOf"],
+        ];
+        lines.extend(lists.into_iter().flat_map(choices));
+    }
+    Some(lines.join("\n"))
+}
+
+/// A line for each. Some of them have a value, which is what the answer says then.
+fn choices(list: &Value) -> Vec<String> {
+    let line = |choice: &Value| match (choice.as_str(), &choice["const"], &choice["title"]) {
+        (Some(name), ..) => Some(format!("- {name}")),
+        (None, Value::String(value), Value::String(title)) => Some(format!("- {value}: {title}")),
+        _ => None,
+    };
+    let choices = list.as_array().into_iter().flatten();
+    choices.filter_map(line).collect()
 }
 
 fn first_line(text: &str) -> String {

@@ -8,7 +8,9 @@
 //! - [`client`]: what every client needs. It starts a host, reconnects and never loses a prompt.
 //! - [`devices`]: what a host says about the devices that may connect to it.
 //! - [`files`]: names of files.
+//! - [`frugal`]: sockets that still work when the system has no memory left for them.
 //! - [`mirror`]: the client's copy of what the host shows.
+//! - [`often`]: what happens again and again, for logs.
 //! - [`remote`]: hosts on other devices.
 //! - [`save`]: small files that several programs change.
 //! - [`text`]: text that comes from somewhere else.
@@ -22,7 +24,9 @@ pub mod devices;
 pub mod extension;
 pub mod extensions;
 pub mod files;
+pub mod frugal;
 pub mod mirror;
+pub mod often;
 pub mod pipe;
 pub mod place;
 pub mod remote;

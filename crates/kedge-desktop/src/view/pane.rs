@@ -29,6 +29,7 @@ use kedge_link::{client::Failure, extension::SessionExtra};
 use kedge_panels::{Extensions, commands::Order};
 use kedge_transcript::{
     document::Position,
+    gallery::Look,
     view::{Scrolled, Transcript},
     want::Want,
 };
@@ -81,6 +82,8 @@ pub enum Event {
     NeverThere,
     /// The user is at another place in the chat.
     Scrolled,
+    /// The user wants to see an image of the conversation large.
+    Look(Look),
     /// A command of an extension can run now, because its session is there. If it comes from a
     /// prompt, [`Pane::command_ended`] wants to know when it's over.
     Run(Order, Option<PromptId>),
@@ -808,6 +811,7 @@ impl Pane {
                 })
                 .detach();
             }
+            Want::Look(look) => cx.emit(Event::Look(look)),
             Want::Draw(order) => self.draw(order, cx),
             Want::Open(target) => {
                 let place = self.host(cx).place();

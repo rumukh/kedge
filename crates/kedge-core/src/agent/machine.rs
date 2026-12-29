@@ -30,7 +30,8 @@ use super::{
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Message, Part, StopReason, ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Message, Part, Picture, StopReason, ToolCall, Usage,
+        UserMessage,
     },
     model::{Asked, ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -420,6 +421,11 @@ impl Agent {
             Input::TakeBack(grants) => Ok(self.take_back(fx, &grants)),
 
             Input::Reply { request, event } => Ok(self.take_reply(fx, request, event)),
+            Input::Picture {
+                request,
+                address,
+                picture,
+            } => Ok(self.show_picture(fx, request, address, picture)),
             Input::ReplyFailed { request, error } => Ok(self.take_failure(fx, request, error)),
             Input::Refreshed { request, result } => Ok(self.take_refresh(fx, request, result)),
             Input::Advised { request, notes } => Ok(self.take_advice(fx, request, notes)),
@@ -692,6 +698,25 @@ impl Agent {
         Taken::Done
     }
 
+    fn show_picture(
+        &mut self,
+        fx: &mut Effects,
+        request: RequestId,
+        address: String,
+        picture: Picture,
+    ) -> Taken {
+        let (Some(turn), Some(asking)) = (self.turn(), &mut self.live.asking) else {
+            return Taken::TooLate;
+        };
+        if asking.draft.request != request {
+            return Taken::TooLate;
+        }
+        if asking.purpose == Purpose::Reply {
+            fx.events.extend(asking.draft.show(turn, address, picture));
+        }
+        Taken::Done
+    }
+
     fn take_whole_reply(
         &mut self,
         fx: &mut Effects,
@@ -704,6 +729,7 @@ impl Agent {
         let Settled {
             calls,
             thinking,
+            pictures,
             events,
         } = draft.settle(turn, fx.now, &reply, || ids.execution(fx.now));
         fx.events.extend(events);
@@ -719,6 +745,7 @@ impl Agent {
                 reply,
                 calls: calls.clone(),
                 thinking,
+                pictures,
             },
         );
         if has_usage {
@@ -975,6 +1002,7 @@ impl Agent {
                 is_error: outcome.is_error || note.is_some(),
                 parts,
                 details: outcome.details,
+                pictures: Vec::new(),
                 state: outcome.state,
                 by: None,
                 left_out: LeftOut::default(),
@@ -1130,13 +1158,14 @@ impl Agent {
                 let model = self.state.carried.model.model.clone();
                 let (said, events) = asking.draft.cut_short(turn.id, fx.now, model);
                 fx.events.extend(events);
-                if let Some((reply, thinking)) = said {
+                if let Some(said) = said {
                     self.save(
                         fx,
                         Record::CutShort {
                             request,
-                            reply,
-                            thinking,
+                            reply: said.reply,
+                            thinking: said.thinking,
+                            pictures: said.pictures,
                         },
                     );
                 }

@@ -14,7 +14,7 @@
 //! | A notification, or autopilot telling the agent to go on | A note |
 //! | A summary of the conversation | A fresh stretch |
 //! | What a sub-agent did | A conversation of its own |
-//! | An image | A blob |
+//! | An image, also if it's only a file, or one that a reply names | A blob |
 //!
 //! Copilot has no event for the end of a turn. It only shows in hindsight, when the next one
 //! starts. So a turn stays open here, and [`Converter::ending`] says how it would end now. If the
@@ -23,7 +23,11 @@
 //! The order of the lines is what counts. Every event also names the one before it. That looks like
 //! a tree with thousands of branches, but it only means that something was written in between.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 use base64::{
     Engine, alphabet,
@@ -32,16 +36,17 @@ use base64::{
 use kedge_core::{
     agent::{
         CallEnd, CallEnded, Delivery, Entry, Failure, FailureKind, LeftOut, ModelChoice,
-        NoteReason, Prompt, Record, Stretch, TurnEnd,
+        NoteReason, Pictures, Prompt, Record, Stretch, TurnEnd, texts_of,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
     message::{
-        self, AssistantMessage, AssistantPart, Author, Cost, CostUnit, Part, StopReason, ToolCall,
-        UserMessage,
+        self, AssistantMessage, AssistantPart, Author, Cost, CostUnit, InText, Part, Picture,
+        StopReason, ToolCall, UserMessage,
     },
     time::Timestamp,
 };
+use kedge_tools::pictures;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -50,7 +55,9 @@ use crate::{
     calls::{describe, is_read_only},
     choice::Choice,
     event::{self, Event},
-    names::Names,
+    files::read_small,
+    names::{Names, blob_id},
+    published::{self, PUBLISH},
     words,
 };
 
@@ -71,6 +78,82 @@ pub(crate) trait Output {
     fn save_image(&mut self, content: &[u8]) -> Result<BlobId, ImportError>;
 
     fn has_image(&self, id: &BlobId, size: Option<u64>) -> bool;
+
+    /// Width and height in pixels, if that can be known by now.
+    fn size_of_image(&self, id: &BlobId) -> Option<(u32, u32)>;
+
+    /// Saves the content of a file. `None` if it isn't there any more, or isn't what it was.
+    fn copy_image(&mut self, file: &ImageFile<'_>) -> Result<Option<Copied>, ImportError>;
+}
+
+/// An image that an event only names.
+pub(crate) struct ImageFile<'a> {
+    /// Always the same for the same image of the same event.
+    pub key: String,
+    /// Where it could be. The first one counts.
+    pub paths: Vec<PathBuf>,
+    /// The name of its content, if the event knows it.
+    pub blob: Option<&'a BlobId>,
+    /// When the event happened.
+    pub at: Timestamp,
+    /// Models get it, too, so it has to be small enough for that.
+    pub is_for_models: bool,
+}
+
+/// What has become of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Copied {
+    pub blob: BlobId,
+    pub media_type: String,
+    #[serde(default)]
+    pub size: Option<(u32, u32)>,
+}
+
+impl ImageFile<'_> {
+    /// Looks for the file. Also returns its content.
+    pub fn find(&self) -> Option<(Copied, Vec<u8>)> {
+        let read = |path: &Path| read_small(path, pictures::LARGEST);
+        let mut paths = self.paths.iter();
+        let found = paths.find_map(|path| pictures::find(path, read))?;
+        // An agent can use the same name again and again, so this may be a later image.
+        let is_it = match self.blob {
+            Some(blob) => *blob == blob_id(&found.content),
+            None => found.modified.is_none_or(|it| !is_after(it, self.at)),
+        };
+        if !is_it {
+            return None;
+        }
+        let found = match self.is_for_models {
+            true => found.for_models()?,
+            false => found,
+        };
+        let copied = Copied {
+            blob: blob_id(&found.content),
+            media_type: found.media_type.into(),
+            size: Some(found.size),
+        };
+        Some((copied, found.content))
+    }
+}
+
+/// Whether a file has changed after an event. Nobody knows that if the event has no time.
+fn is_after(time: SystemTime, event: Timestamp) -> bool {
+    /// Not every disk is exact to the second.
+    const DOUBT: Duration = Duration::from_secs(3);
+    let time = time.duration_since(SystemTime::UNIX_EPOCH);
+    let event = Duration::from_millis(event.0);
+    !event.is_zero() && time.is_ok_and(|time| time > event + DOUBT)
+}
+
+/// What comes with a message.
+enum Attached {
+    Text(String),
+    Image {
+        /// For the model.
+        parts: Vec<Part>,
+        /// For the user.
+        shown: Value,
+    },
 }
 
 /// Everything that matters of the events so far.
@@ -533,6 +616,7 @@ fn no_result(call: &Call, at: Timestamp, end: CallEnd, text: &str) -> Entry {
             is_error: true,
             parts: vec![Part::Text(text.into())],
             details: Value::Null,
+            pictures: Vec::new(),
             state: None,
             by: None,
             left_out: LeftOut::default(),
@@ -697,7 +781,7 @@ impl<O: Output> Speaker<'_, O> {
     // Turns.
 
     fn take_message(&mut self, message: event::UserMessage) -> Result<(), ImportError> {
-        let (author, extra) = match Sender::of(&message) {
+        let (author, mut extra) = match Sender::of(&message) {
             Sender::User => (Author::User, Value::Null),
             Sender::Other(kind, name) => (Author::User, from(&kind, name.as_deref())),
             Sender::Autopilot => return self.note(words::GO_ON, NoteReason::CutOff),
@@ -719,8 +803,25 @@ impl<O: Output> Speaker<'_, O> {
                 *self.first_words = lines.find(|line| !line.is_empty()).map(str::to_owned);
             }
         }
+        let (mut images, mut shown) = (Vec::new(), Vec::new());
         for attachment in message.attachments {
-            parts.push(self.attachment(attachment)?);
+            match self.attachment(attachment, shown.len())? {
+                Attached::Text(text) => parts.push(Part::Text(text)),
+                Attached::Image {
+                    parts,
+                    shown: image,
+                } => {
+                    images.extend(parts);
+                    shown.push(image);
+                }
+            }
+        }
+        if !shown.is_empty() {
+            // Then the user only sees the first part, and the images instead of the others. That's how
+            // the host saves its own prompts, see `prompts.rs` there.
+            parts = vec![Part::Text(texts(&parts))];
+            parts.extend(images);
+            extra["message"] = json!({ "attachments": shown });
         }
         if parts.is_empty() {
             parts.push(Part::Text(words::EMPTY.into()));
@@ -901,6 +1002,13 @@ impl<O: Output> Speaker<'_, O> {
                 let is_new = !summary.is_empty() && !said.content.contains(summary);
                 last_words = is_new.then(|| summary.to_owned());
             }
+            if request.name == PUBLISH {
+                // It's for the user, like everything else that the agent says.
+                let message = arguments["message"].as_str().unwrap_or_default().trim();
+                if !message.is_empty() && !said.content.contains(message) {
+                    parts.push(AssistantPart::Text(message.to_owned()));
+                }
+            }
             let hint = request.intention_summary.or(request.tool_title);
             let title = describe(&request.name, &arguments, hint.as_deref(), self.folder);
             let name = format!("{} {} {}", self.id, calls.len(), request.tool_call_id);
@@ -957,6 +1065,13 @@ impl<O: Output> Speaker<'_, O> {
             },
             usage: used,
         };
+        let mut pictures = Pictures::new();
+        for (index, text) in texts_of(&reply) {
+            let named = self.pictures_in(index, &text)?;
+            if !named.is_empty() {
+                pictures.insert(index, named);
+            }
+        }
         self.add(
             self.at,
             Record::Replied {
@@ -964,6 +1079,7 @@ impl<O: Output> Speaker<'_, O> {
                 reply,
                 calls: calls.iter().map(|(_, call)| call.id).collect(),
                 thinking: BTreeMap::new(),
+                pictures,
             },
         )?;
         if let Some(turn) = &mut self.talk.turn {
@@ -1038,6 +1154,7 @@ impl<O: Output> Speaker<'_, O> {
 
         let is_error = complete.success == Some(false) || complete.error.is_some();
         let mut parts = Vec::new();
+        let mut pictures = Vec::new();
         let mut details = serde_json::Map::new();
         if let Some(run) = &complete.shell_execution
             && let Some(code) = run.exit_code
@@ -1045,6 +1162,10 @@ impl<O: Output> Speaker<'_, O> {
             details.insert("exit_code".into(), code.into());
         }
         if let Some(result) = complete.result {
+            // Otherwise, it would be there twice.
+            if result.binary_results_for_llm.is_empty() {
+                pictures = self.pictures(&tool, &result.content, &result.structured_content)?;
+            }
             if !result.content.is_empty() {
                 parts.push(Part::Text(result.content));
             }
@@ -1080,6 +1201,7 @@ impl<O: Output> Speaker<'_, O> {
                 is_error,
                 parts,
                 details,
+                pictures,
                 state: None,
                 by: None,
                 left_out: LeftOut::default(),
@@ -1089,27 +1211,159 @@ impl<O: Output> Speaker<'_, O> {
 
     // Images and other attachments.
 
-    fn attachment(&mut self, attachment: event::Attachment) -> Result<Part, ImportError> {
-        let is_image = |media_type: &String| media_type.starts_with("image/");
-        let media_type = attachment.mime_type.clone().filter(is_image);
-        let has_content = attachment.asset_id.is_some() || attachment.data.is_some();
-        if let Some(mime_type) = media_type
-            && has_content
+    /// The images that a tool has shown to the user.
+    fn pictures(
+        &mut self,
+        tool: &str,
+        text: &str,
+        structured: &Value,
+    ) -> Result<Vec<Picture>, ImportError> {
+        let mut pictures = Vec::new();
+        for (number, image) in published::images(tool, text, structured)
+            .into_iter()
+            .enumerate()
         {
-            return self.binary(event::Binary {
+            let copied = self.output.copy_image(&ImageFile {
+                key: format!("{} {number}", self.id),
+                paths: vec![image.path.into()],
+                blob: image.blob.as_ref(),
+                at: self.at,
+                is_for_models: false,
+            })?;
+            // For every other tool, it's only a guess that there is one.
+            if copied.is_none() && tool != PUBLISH {
+                continue;
+            }
+            self.count_image(copied.is_some());
+            let (blob, media_type, size) = match copied {
+                Some(copied) => (Some(copied.blob), copied.media_type, copied.size),
+                None => (None, String::new(), None),
+            };
+            pictures.push(Picture {
+                name: image.name,
+                blob,
+                media_type,
+                size,
+            });
+        }
+        Ok(pictures)
+    }
+
+    /// Those that a reply names. `index` is the number of the text in it.
+    fn pictures_in(&mut self, index: u32, text: &str) -> Result<Vec<InText>, ImportError> {
+        let mut finder = pictures::Finder::default();
+        let mut found = finder.add(text);
+        found.push((text.len(), finder.finish()));
+        let found = found.into_iter();
+        let found = found.flat_map(|(at, images)| images.into_iter().map(move |it| (at, it)));
+        let mut named = Vec::new();
+        for (number, (at, image)) in found.enumerate() {
+            let paths = image.places(Path::new(self.folder));
+            if paths.is_empty() {
+                continue;
+            }
+            let copied = self.output.copy_image(&ImageFile {
+                key: format!("{} {index}.{number}", self.id),
+                paths,
+                blob: None,
+                at: self.at,
+                is_for_models: false,
+            })?;
+            let (blob, media_type, size) = match copied {
+                Some(copied) => {
+                    self.count_image(true);
+                    (Some(copied.blob), copied.media_type, copied.size)
+                }
+                // Maybe it never was there, so nobody counts it.
+                None if image.is_image() => (None, String::new(), None),
+                None => continue,
+            };
+            named.push(InText {
+                at,
+                picture: Picture {
+                    name: image.name(),
+                    blob,
+                    media_type,
+                    size,
+                },
+                address: image.address,
+            });
+        }
+        Ok(named)
+    }
+
+    fn count_image(&mut self, is_there: bool) {
+        match is_there {
+            true => self.totals.images += 1,
+            false => self.totals.images_missing += 1,
+        }
+    }
+
+    /// `number` says how many images of this message came before it.
+    fn attachment(
+        &mut self,
+        attachment: event::Attachment,
+        number: usize,
+    ) -> Result<Attached, ImportError> {
+        let path = attachment.path.or(attachment.file_path);
+        let is_type = |media_type: &String| media_type.starts_with("image/");
+        let media_type = attachment.mime_type.filter(is_type);
+        let has_content = attachment.asset_id.is_some() || attachment.data.is_some();
+        // For some, only the name says what they are.
+        let named = path.as_deref().filter(|path| pictures::is_image(path));
+        let is_file = attachment.r#type == "file" && (named.is_some() || media_type.is_some());
+        if !(media_type.is_some() && has_content || is_file) {
+            let name = path.or(attachment.title).or(attachment.display_name);
+            let name = name.unwrap_or(attachment.r#type);
+            let text =
+                words::attached(&name, attachment.url.as_deref(), attachment.text.as_deref());
+            return Ok(Attached::Text(text));
+        }
+
+        let name = attachment.display_name.or(attachment.title);
+        let name = name.filter(|name| !name.trim().is_empty());
+        let name = name.or_else(|| path.as_deref().map(published::file_name));
+        let name = name.unwrap_or_else(|| words::IMAGE.into());
+        let mut parts = Vec::new();
+        let (image, size) = if has_content {
+            let binary = event::Binary {
                 r#type: "image".into(),
-                mime_type,
+                mime_type: media_type.unwrap_or_default(),
                 asset_id: attachment.asset_id,
                 byte_length: attachment.byte_length,
                 data: attachment.data,
                 description: None,
-            });
-        }
-        let path = attachment.path.or(attachment.file_path);
-        let name = path.or(attachment.title).or(attachment.display_name);
-        let name = name.unwrap_or(attachment.r#type);
-        let text = words::attached(&name, attachment.url.as_deref(), attachment.text.as_deref());
-        Ok(Part::Text(text))
+            };
+            let part = self.binary(binary)?;
+            let size = match &part {
+                Part::Image { blob, .. } => self.output.size_of_image(blob),
+                Part::Text(_) => None,
+            };
+            (part, size)
+        } else {
+            let path = path.unwrap_or_default();
+            let copied = self.output.copy_image(&ImageFile {
+                key: format!("{} {number}", self.id),
+                paths: vec![(&path).into()],
+                blob: None,
+                at: self.at,
+                is_for_models: true,
+            })?;
+            self.count_image(copied.is_some());
+            // The agent may still need the file itself.
+            parts.push(Part::Text(words::attached(&path, None, None)));
+            match copied {
+                Some(Copied {
+                    blob,
+                    media_type,
+                    size,
+                }) => (Part::Image { blob, media_type }, size),
+                None => (Part::Text(words::MISSING_IMAGE.into()), None),
+            }
+        };
+        let shown = shown(&name, &image, size);
+        parts.push(image);
+        Ok(Attached::Image { parts, shown })
     }
 
     fn binary(&mut self, binary: event::Binary) -> Result<Part, ImportError> {
@@ -1137,6 +1391,35 @@ impl<O: Output> Speaker<'_, O> {
             media_type: binary.mime_type,
         })
     }
+}
+
+/// An image of a message for the user, as the host saves those of its own prompts. If it's missing,
+/// clients find that out when they want to read it.
+fn shown(name: &str, image: &Part, size: Option<(u32, u32)>) -> Value {
+    let (address, media_type) = match image {
+        Part::Image { blob, media_type } => (format!("blob/{blob}"), media_type.as_str()),
+        // Of any kind.
+        Part::Text(_) => ("missing".to_owned(), "image/*"),
+    };
+    let mut shown = json!({
+        "type": "resource",
+        "label": name,
+        "uri": format!("x-kedge-content:/{address}"),
+        "contentType": media_type,
+        "displayKind": "image",
+    });
+    if let Some((width, height)) = size {
+        shown["_meta"] = json!({ "kedge": { "width": width, "height": height } });
+    }
+    shown
+}
+
+fn texts(parts: &[Part]) -> String {
+    let texts = parts.iter().filter_map(|part| match part {
+        Part::Text(text) => Some(text.as_str()),
+        Part::Image { .. } => None,
+    });
+    texts.collect::<Vec<_>>().join("\n")
 }
 
 /// For [`Prompt::extra`]: who has written it.

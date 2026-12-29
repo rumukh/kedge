@@ -523,6 +523,7 @@ sealed interface Content {
         val heading: Int,
         val isThought: Boolean,
         val nest: Nested,
+        val images: List<Image> = emptyList(),
     ) : Content
 
     @Serializable
@@ -542,6 +543,7 @@ sealed interface Content {
         val rows: List<List<Rich>>,
         val hasHead: Boolean,
         val nest: Nested,
+        val images: List<Image> = emptyList(),
     ) : Content
 
     @Serializable @SerialName("rule") data class Rule(val nest: Nested) : Content
@@ -631,6 +633,16 @@ sealed interface Content {
         val problem: String?,
     ) : Content
 }
+
+/** The images in a row. */
+fun Content.images(): List<Image> =
+    when (this) {
+        is Content.Images -> images
+        is Content.Prompt -> images
+        is Content.Table -> images
+        is Content.Text -> images
+        else -> emptyList()
+    }
 
 /** An image in a conversation. Its [size] is the width and the height, if somebody has said it. */
 @Serializable data class Image(val id: String, val name: String, val size: List<Int>? = null)

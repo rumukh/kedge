@@ -4377,8 +4377,10 @@ name = "kedge-import"
 version = "0.4.0"
 dependencies = [
  "base64",
+ "image",
  "kedge-core",
  "kedge-store",
+ "kedge-tools",
  "memchr",
  "rusqlite",
  "serde",
@@ -4438,7 +4440,6 @@ version = "0.4.0"
 dependencies = [
  "ahp",
  "ahp-types",
- "base64",
  "image",
  "jiff 0.2.46",
  "jni",
@@ -4605,6 +4606,7 @@ dependencies = [
  "kedge-core",
  "libc",
  "memchr",
+ "pulldown-cmark",
  "rustix",
  "serde",
  "serde_json",

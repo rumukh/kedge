@@ -5,6 +5,7 @@
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
+use bytes::Bytes;
 use futures_channel::oneshot;
 use gpui_kit::{App, Context, FutureExt as _, Global, Window};
 
@@ -50,6 +51,9 @@ pub trait System: 'static {
         cx: &App,
     ) -> oneshot::Receiver<bool>;
 
+    /// The same for the content of an image file.
+    fn write_image(&self, content: Bytes, window: &Window, cx: &App) -> oneshot::Receiver<bool>;
+
     /// There was no answer for so long that nobody waits for it any more.
     fn give_up(&self) {}
 }
@@ -81,24 +85,45 @@ impl Clipboard {
     }
 }
 
+/// Puts an image on the clipboard, for all programs. `content` is that of an image file. The answer says
+/// whether it worked.
+pub fn copy_image(content: Bytes, window: &Window, cx: &App) -> oneshot::Receiver<bool> {
+    match cx.try_global::<Clipboard>() {
+        Some(clipboard) => clipboard.system.write_image(content, window, cx),
+        None => answered(false),
+    }
+}
+
 /// Only within this process.
 #[derive(Default)]
-pub struct Private(RefCell<Option<(String, String)>>);
+pub struct Private(RefCell<Option<Copy>>);
+
+#[derive(Clone)]
+enum Copy {
+    Text { plain: String, ticket: String },
+    Image(Bytes),
+}
 
 impl System for Private {
     fn read(&self, _: &Window, _: &App) -> oneshot::Receiver<Option<Content>> {
-        let content = self.0.borrow().clone().map(|(plain, ticket)| {
-            Content::Text(Text {
+        answered(Some(match self.0.borrow().clone() {
+            Some(Copy::Text { plain, ticket }) => Content::Text(Text {
                 plain,
                 html: None,
                 ticket: Some(ticket),
-            })
-        });
-        answered(Some(content.unwrap_or_default()))
+            }),
+            Some(Copy::Image(content)) => Content::Image(Source::File(content)),
+            None => Content::Nothing,
+        }))
     }
 
-    fn write(&self, text: String, ticket: String, _: &Window, _: &App) -> oneshot::Receiver<bool> {
-        self.0.replace(Some((text, ticket)));
+    fn write(&self, plain: String, ticket: String, _: &Window, _: &App) -> oneshot::Receiver<bool> {
+        self.0.replace(Some(Copy::Text { plain, ticket }));
+        answered(true)
+    }
+
+    fn write_image(&self, content: Bytes, _: &Window, _: &App) -> oneshot::Receiver<bool> {
+        self.0.replace(Some(Copy::Image(content)));
         answered(true)
     }
 }
@@ -114,7 +139,7 @@ pub const PATIENCE: Duration = Duration::from_millis(400);
 /// After this time, nothing will come any more.
 const LONGEST: Duration = Duration::from_secs(10);
 
-const IN_USE: &str = "Another program is using the clipboard. Please try again.";
+pub const IN_USE: &str = "Another program is using the clipboard. Please try again.";
 
 impl Editor {
     pub(super) fn copy(&mut self, window: &Window, cx: &mut Context<Self>) {

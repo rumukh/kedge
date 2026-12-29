@@ -895,7 +895,11 @@ fn a_model_that_takes_over_is_told_what_has_happened() {
         rig.run(number, &"o".repeat(900));
     }
     let (asked, told) = take_over(&mut rig, small("o4-mini", 60_000));
-    assert_eq!(told.matches("[There was more here").count(), 0);
+    assert_eq!(
+        told.matches("[What else has happened up to here is missing")
+            .count(),
+        0
+    );
     assert_eq!(told.matches("You called `shell` with {\"n\":").count(), 150);
     let output = told
         .split("You called `shell` with {\"n\":75}")
@@ -911,9 +915,15 @@ fn a_model_that_takes_over_is_told_what_has_happened() {
         rig.run(number, "ok");
     }
     let (_, told) = take_over(&mut rig, small("tiny", 8_000));
-    assert_eq!(told.matches("[There was more here").count(), 1);
+    assert_eq!(
+        told.matches("[What else has happened up to here is missing")
+            .count(),
+        1
+    );
     let summary = told.find("The bug is in b.rs.").unwrap();
-    let gap = told.find("[There was more here").unwrap();
+    let gap = told
+        .find("[What else has happened up to here is missing")
+        .unwrap();
     let newest = told.find("You wrote:\nWait.").unwrap();
     assert!(summary < gap && gap < newest);
 }

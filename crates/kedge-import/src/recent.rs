@@ -19,12 +19,13 @@ use kedge_core::{
     time::Timestamp,
 };
 use kedge_store::Store;
+use kedge_tools::pictures;
 use memchr::memmem;
 
 use crate::{
     ImportError,
     choice::{self, Choice},
-    convert::{self, About, Converter, Output, State, starts_turn},
+    convert::{self, About, Converter, Copied, ImageFile, Output, State, starts_turn},
     event::{AssistantMessage, BinaryAsset, Event, mend},
     import::Task,
     journal::{Journal, JournalError, Place, Tail},
@@ -64,6 +65,10 @@ struct Limits {
 
 /// How many images are saved at once. Mostly that's waiting for the disk.
 const SAVERS: usize = 4;
+
+/// How many bytes are read from other files, if the log knows what was in them. The import gets the
+/// rest.
+const MOST_FROM_FILES: usize = 32 * 1024 * 1024;
 
 /// The end of a session that isn't imported yet.
 #[derive(Clone, Debug, Default)]
@@ -201,7 +206,12 @@ fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
     let events = lines().filter_map(|line| Event::read(line).ok());
     let mut replies = events.filter(|it| it.kind == "assistant.message" && it.agent.is_none());
     let model = replies.find_map(|reply| reply.data::<AssistantMessage>().model);
-    let mut entries = Entries::default();
+    let mut entries = Entries {
+        tail,
+        entries: Vec::new(),
+        inline: Inline::new(),
+        from_files: 0,
+    };
     let middle = lines().find_map(|line| Event::read(line).ok());
     let middle = middle.filter(|_| starts.is_empty() && !tail.is_all());
     let choice = end.choice.iter().map(|choice| choice.line.as_slice());
@@ -236,11 +246,18 @@ fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
     let mut images = Vec::new();
     for turn in turns.iter_mut().rev() {
         for item in turn.items.iter_mut().rev() {
-            if let Item::Call(call) = item
-                && let CallState::Ended(result) = &mut call.state
-            {
-                images.extend(result.parts.iter().filter_map(blob));
-                result.leave_out_large();
+            match item {
+                Item::Call(call) => {
+                    if let CallState::Ended(result) = &mut call.state {
+                        images.extend(result.parts.iter().filter_map(blob));
+                        images.extend(result.pictures.iter().filter_map(|it| it.blob.clone()));
+                        result.leave_out_large();
+                    }
+                }
+                Item::Text { pictures, .. } => {
+                    images.extend(pictures.iter().filter_map(|it| it.picture.blob.clone()));
+                }
+                _ => {}
             }
         }
         images.extend(turn.head.message.parts.iter().filter_map(blob));
@@ -323,32 +340,36 @@ fn save_image(store: &Store, (tail, inline): &(Tail, Inline), blob: &BlobId) {
     if store.blobs().read(blob).is_ok() {
         return;
     }
-    // The name of the image is at the start of the line.
-    let is_it = |line: &&[u8]| {
-        let start = &line[..line.len().min(400)];
-        is_asset(line) && memmem::find(start, blob.0.as_bytes()).is_some()
-    };
-    let asset = || {
-        let line = tail.lines_from(0).find(is_it)?;
-        let asset: BinaryAsset<'_> = Event::read(line).ok()?.data();
-        BASE64_STANDARD.decode(asset.data.as_bytes()).ok()
-    };
     // If it isn't there, it's further up in the log.
-    if let Some(content) = inline.get(blob).cloned().or_else(asset)
+    if let Some(content) = inline.get(blob).cloned().or_else(|| asset(tail, blob))
         && let Err(error) = store.blobs().write(&content)
     {
         tracing::warn!(%error, "couldn't save an image");
     }
 }
 
-/// What the main conversation gets.
-#[derive(Default)]
-struct Entries {
-    entries: Vec<Entry>,
-    inline: Inline,
+/// The content of an image that has a line of its own.
+fn asset(tail: &Tail, blob: &BlobId) -> Option<Vec<u8>> {
+    // Its name is at the start of the line.
+    let is_it = |line: &&[u8]| {
+        let start = &line[..line.len().min(400)];
+        is_asset(line) && memmem::find(start, blob.0.as_bytes()).is_some()
+    };
+    let line = tail.lines_from(0).find(is_it)?;
+    let asset: BinaryAsset<'_> = Event::read(line).ok()?.data();
+    BASE64_STANDARD.decode(asset.data.as_bytes()).ok()
 }
 
-impl Entries {
+/// What the main conversation gets.
+struct Entries<'a> {
+    tail: &'a Tail,
+    entries: Vec<Entry>,
+    inline: Inline,
+    /// See [`MOST_FROM_FILES`].
+    from_files: usize,
+}
+
+impl Entries<'_> {
     fn into_turns(self) -> Vec<Turn> {
         let mut turns: Vec<Vec<Entry>> = Vec::new();
         for entry in self.entries {
@@ -371,7 +392,7 @@ impl Entries {
     }
 }
 
-impl Output for Entries {
+impl Output for Entries<'_> {
     fn add(&mut self, agent: Option<&About>, entry: Entry) -> Result<(), ImportError> {
         if agent.is_none() {
             self.entries.push(entry);
@@ -388,6 +409,30 @@ impl Output for Entries {
     fn has_image(&self, _: &BlobId, _: Option<u64>) -> bool {
         // If it isn't here yet, the import gets it.
         true
+    }
+
+    fn size_of_image(&self, id: &BlobId) -> Option<(u32, u32)> {
+        match self.inline.get(id) {
+            Some(content) => pictures::size(content),
+            None => pictures::size(&asset(self.tail, id)?),
+        }
+    }
+
+    fn copy_image(&mut self, file: &ImageFile<'_>) -> Result<Option<Copied>, ImportError> {
+        if let Some(blob) = file.blob
+            && self.from_files > MOST_FROM_FILES
+        {
+            return Ok(Some(Copied {
+                blob: blob.clone(),
+                media_type: String::new(),
+                size: None,
+            }));
+        }
+        Ok(file.find().map(|(copied, content)| {
+            self.from_files += content.len();
+            self.inline.insert(copied.blob.clone(), content);
+            copied
+        }))
     }
 }
 

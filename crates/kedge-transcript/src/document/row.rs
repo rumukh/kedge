@@ -132,6 +132,8 @@ pub enum Content {
     Block {
         block: Arc<Block>,
         is_thought: bool,
+        /// Those that it names, as far as the host has found them. They're below its text, and large.
+        images: Vec<Image>,
     },
     Line(Line),
     /// A part of an open call, or of what the user is asked about.
@@ -373,10 +375,23 @@ impl Content {
     pub fn images(&self) -> Option<(Kind, &[Image])> {
         match self {
             Self::Images(gallery) => Some((gallery.kind, &gallery.images)),
-            Self::Prompt(prompt) if !prompt.images.is_empty() => {
-                Some((Kind::Large, &prompt.images))
+            Self::Prompt(Prompt { images, .. }) | Self::Block { images, .. }
+                if !images.is_empty() =>
+            {
+                Some((Kind::Large, images))
             }
             _ => None,
+        }
+    }
+
+    /// Whether its text only stands for the images that are there. Then nobody has to see it.
+    pub fn is_only_images(&self) -> bool {
+        match self {
+            Self::Block { block, images, .. } => {
+                block.is_images && images.len() == block.images.len() && block.markers.is_empty()
+            }
+            Self::Images(_) => true,
+            _ => false,
         }
     }
 }

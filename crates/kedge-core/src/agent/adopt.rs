@@ -6,24 +6,30 @@
 //!
 //! The most recent part has everything, with the same share as in any other
 //! [fresh stretch](super::context). What's older comes without the outputs of the tools. What's older
-//! still is replaced by a summary, if the other program has written one, and by the user's own
-//! prompts. If the result is large, the agent writes a summary of its own soon after it goes on.
+//! still is replaced by a summary, if the other program has written one, and by what the user has
+//! [said](super::said). If that's a lot, the oldest steps make room for it. If the result is large, the
+//! agent writes a summary of its own soon after it goes on.
+//!
+//! Some programs have a tool that asks the user something. The answer is as good as any other prompt,
+//! so the agent gets it as one.
 
-use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use super::{
     Limits,
-    context::{LARGEST_WHOLE, cut, message_tokens, prompts, shorten, tokens, whole},
+    context::{LARGEST_WHOLE, cut, message_tokens, shorten, tokens, whole},
     input::ModelChoice,
     record::{CallEnd, CallEnded, Entry, Record, Stretch, StretchReason, TurnEnd},
+    said::{Said, is_prompt, keep_question, may_be_answer},
     state::{Carried, RunningTurn, tool_calls},
-    words,
+    words::{self, Older},
 };
 use crate::{
     blob::BlobId,
     id::{ExecutionId, PromptId},
     message::{
-        AssistantMessage, AssistantPart, Message, Part, StopReason, ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, Usage,
+        UserMessage,
     },
     time::Timestamp,
 };
@@ -41,23 +47,31 @@ const LONGEST_OLD_NOTE: usize = 500;
 /// How many tokens the introduction has, without the summary and the files.
 const INTRODUCTION: u64 = 300;
 
+/// What a tool has asked the user, and what they've answered. `None` if the call was about something
+/// else, or if nobody has answered. It gets the text of the result.
+type Asked<'a> = dyn Fn(&ToolCall, &str) -> Option<(String, String)> + 'a;
+
 /// Puts together the stretch with which an agent can go on. It takes the records of the
-/// conversation from the newest to the oldest, as many as fit.
+/// conversation from the newest to the oldest.
 pub struct Adoption<'a> {
     /// The name of the other program.
     from: String,
     model: ModelChoice,
-    /// The most tokens for everything together, and for the part that has everything.
+    /// What the shares are of, see [`whole`].
+    whole: u64,
+    /// The most tokens for everything together.
     most: u64,
-    most_recent: u64,
-    most_prompts: u64,
     /// See [`Adoption::with_summary`].
     summary: Option<String>,
     /// See [`Adoption::with_files`].
     files: String,
+    /// See [`Adoption::with_questions`].
+    asked: &'a Asked<'a>,
 
     /// The newest first.
     pieces: Vec<Piece>,
+    /// How many of them are in the part that has everything.
+    recent: usize,
     size: u64,
     steps: usize,
     images: usize,
@@ -67,9 +81,10 @@ pub struct Adoption<'a> {
     /// How the calls ended whose reply hasn't come yet.
     ended: HashMap<ExecutionId, CallEnded>,
     titles: HashMap<ExecutionId, String>,
-    /// The user's prompts from before all of that, the newest first.
-    prompts: Vec<Arc<Message>>,
-    prompts_size: u64,
+    /// There's no room for anything else than what the user has said.
+    is_full: bool,
+    /// That, and what it answers, the newest first.
+    older: Vec<Arc<Message>>,
     is_cut: bool,
 }
 
@@ -81,6 +96,16 @@ enum Piece {
         text: String,
         images: Vec<Part>,
     },
+}
+
+impl Piece {
+    /// `from` is the name of the other program.
+    fn into_message(self, from: &str) -> Message {
+        match self {
+            Self::Message(message) => message,
+            Self::Done { text, images } => done(words::adopted_calls(from, &text), images),
+        }
+    }
 }
 
 impl<'a> Adoption<'a> {
@@ -99,11 +124,12 @@ impl<'a> Adoption<'a> {
             // The rest is for the system prompt, the tools and the next prompt. A large model could
             // take more, but it's all old, and the first request has to pay for it.
             most: (whole / 10 * 9).min(LARGEST_WHOLE / 10 * 6),
-            most_recent: whole / 10 * 3,
-            most_prompts: whole / 10,
+            whole,
             summary: None,
             files: String::new(),
+            asked: &|_, _| None,
             pieces: Vec::new(),
+            recent: 0,
             size: INTRODUCTION,
             steps: 0,
             images: 0,
@@ -111,8 +137,8 @@ impl<'a> Adoption<'a> {
             image_size,
             ended: HashMap::new(),
             titles: HashMap::new(),
-            prompts: Vec::new(),
-            prompts_size: 0,
+            is_full: false,
+            older: Vec::new(),
             is_cut: false,
         }
     }
@@ -136,13 +162,23 @@ impl<'a> Adoption<'a> {
         self
     }
 
-    /// The next older record. Breaks if there's no room for more. Then only the
-    /// [prompts](Adoption::add_older_prompt) from before are missing.
-    pub fn add(&mut self, entry: Entry) -> ControlFlow<()> {
-        let is_recent = self.steps < STEPS || self.size < self.most_recent;
-        if !is_recent && self.size + self.most_prompts > self.most {
+    /// The other program has a tool for questions to the user. `asked` gives the question and the answer
+    /// if a call was one of those, and it gets the text of the result.
+    pub fn with_questions(mut self, asked: &'a Asked<'a>) -> Self {
+        self.asked = asked;
+        self
+    }
+
+    /// The next older record. All of them are needed, back to the first one, because what the user has
+    /// said is never too old. Of everything else, there's as much as fits.
+    pub fn add(&mut self, entry: Entry) {
+        let is_recent = self.steps < STEPS || self.size < self.whole / 10 * 3;
+        if !self.is_full && !is_recent && self.size + self.whole / 10 > self.most {
+            self.is_full = true;
             self.is_cut = true;
-            return ControlFlow::Break(());
+        }
+        if self.is_full {
+            return self.add_said(entry.record);
         }
         match entry.record {
             Record::CallEnded(ended) => drop(self.ended.insert(ended.call, ended)),
@@ -169,44 +205,96 @@ impl<'a> Adoption<'a> {
                 // If it's unfinished, there's a note that says why.
                 TurnEnd::Completed | TurnEnd::Steered | TurnEnd::Refused | TurnEnd::Unfinished => {}
             },
+            // The summary stands for everything before this.
+            Record::StretchStarted(_) => self.is_full = true,
             _ => {}
         }
-        ControlFlow::Continue(())
+        if is_recent {
+            self.recent = self.pieces.len();
+        }
     }
 
-    /// The next older prompt from before all records that were added. Breaks if there's no room for
-    /// more.
-    pub fn add_older_prompt(&mut self, message: UserMessage) -> ControlFlow<()> {
-        let message = Arc::new(Message::User(message));
-        self.prompts_size += message_tokens(&message);
-        self.prompts.push(message);
-        if self.prompts_size > self.most_prompts {
-            return ControlFlow::Break(());
+    /// The same once there's no room for everything.
+    fn add_said(&mut self, record: Record) {
+        let mut push = |message| self.older.push(Arc::new(message));
+        match record {
+            Record::CallEnded(ended) => drop(self.ended.insert(ended.call, ended)),
+            Record::TurnStarted { mut message, .. } => {
+                // More than this never has room, and people paste megabytes.
+                let longest = usize::try_from(self.whole / 5 * 7 / 3).unwrap_or(usize::MAX);
+                shorten_all(&mut message.parts, longest);
+                push(Message::User(message));
+            }
+            Record::TurnEnded {
+                end: TurnEnd::Stopped,
+                ..
+            } => push(Message::User(words::note(words::STOPPED))),
+            Record::Replied { reply, calls, .. } => {
+                let ended = std::mem::take(&mut self.ended);
+                let calls = tool_calls(&reply).zip(calls);
+                let answers = calls.filter_map(|(call, id)| self.answer(call, ended.get(&id)?));
+                let answers: Vec<_> = answers.collect();
+                for (question, answer) in answers.into_iter().rev() {
+                    self.older.extend([Arc::new(answer), Arc::new(question)]);
+                }
+                self.add_last_words(&reply);
+            }
+            Record::CutShort { reply, .. } => self.add_last_words(&reply),
+            _ => {}
         }
-        ControlFlow::Continue(())
+    }
+
+    /// If the user's next prompt is short, it may be the answer to what this reply says.
+    fn add_last_words(&mut self, reply: &AssistantMessage) {
+        let pieces = self.pieces.iter().rev().filter_map(|piece| match piece {
+            Piece::Message(message) => Some(message),
+            Piece::Done { .. } => None,
+        });
+        let mut later = self.older.iter().rev().map(|it| &**it).chain(pieces);
+        // There may be notes in between.
+        let next = later.find(|it| is_prompt(it) || matches!(it, Message::Assistant(_)));
+        let is_answer = matches!(next, Some(Message::User(prompt)) if may_be_answer(prompt));
+        if let Some(said) = only_said(reply).filter(|_| is_answer) {
+            self.older.push(Arc::new(said));
+        }
+    }
+
+    /// What a call has asked the user, and the answer. For this agent, it's as if it had asked that
+    /// itself.
+    fn answer(&self, call: &ToolCall, ended: &CallEnded) -> Option<(Message, Message)> {
+        let Some(Part::Text(result)) = ended.parts.first() else {
+            return None;
+        };
+        let (question, answer) = (self.asked)(call, result)?;
+        let answer = UserMessage {
+            author: Author::User,
+            parts: vec![Part::Text(answer)],
+        };
+        let question = words::note(words::asked(&question));
+        Some((Message::User(question), Message::User(answer)))
     }
 
     /// The stretch to save. `turn` is the one that it belongs to, whose [end](Record::TurnEnded)
     /// has to follow.
     pub fn finish(mut self, turn: Option<(PromptId, Timestamp)>) -> Stretch {
-        self.prompts.reverse();
-        let mut history = prompts(&self.prompts, self.most_prompts);
-        let summary = self.summary.as_deref();
-        let is_cut = self.is_cut;
-        let has_prompts = !history.is_empty();
-        let about = words::adopted(&self.from, summary, is_cut, has_prompts, &self.files);
-        let summary_at = summary.map(|_| history.len());
-        history.push(Arc::new(Message::User(words::note(about))));
-
+        let older = self.take_older();
         let pieces = std::mem::take(&mut self.pieces).into_iter().rev();
-        history.extend(pieces.map(|piece| {
-            Arc::new(match piece {
-                Piece::Message(message) => message,
-                Piece::Done { text, images } => {
-                    done(words::adopted_calls(&self.from, &text), images)
-                }
-            })
-        }));
+        let recent = pieces.map(|piece| Arc::new(piece.into_message(&self.from)));
+        let mut recent: Vec<_> = recent.collect();
+        keep_question(&older, &mut recent);
+
+        let said = said_in(&older);
+        let has_newer = recent.iter().any(|message| is_prompt(message));
+        let older = Older::new(!said.is_empty(), has_newer);
+        let summary = self.summary.as_deref();
+        let about = words::adopted(&self.from, summary, self.is_cut, older, &self.files);
+        let about = Arc::new(Message::User(words::note(about)));
+        let others = message_tokens(&about) + tokens(&recent);
+        let free = self.most.saturating_sub(others);
+        let mut history = said.fit_into_stretch(self.whole, free).into_history();
+        let summary_at = summary.map(|_| history.len());
+        history.push(about);
+        history.extend(recent);
         let history = cut(history, self.most);
         let mut carried = Carried::new(self.model);
         carried.turn = turn.map(|(id, started)| RunningTurn {
@@ -226,8 +314,28 @@ impl<'a> Adoption<'a> {
             cleared_images: 0,
             summary: None,
             summary_at,
+            against: Vec::new(),
             carried,
         }
+    }
+
+    /// What was before the part that's still there, the oldest first. The oldest steps make room for
+    /// what the user has said, but the part that has everything doesn't.
+    fn take_older(&mut self) -> Vec<Arc<Message>> {
+        let mut older = std::mem::take(&mut self.older);
+        older.reverse();
+        let mut needed = said_in(&older).tokens_without_long_ones();
+        while self.size + needed.min(self.whole / 5) > self.most
+            && self.pieces.len() > self.recent
+            && let Some(piece) = self.pieces.pop()
+        {
+            let message = Arc::new(piece.into_message(&self.from));
+            self.size = self.size.saturating_sub(message_tokens(&message));
+            self.is_cut = true;
+            needed += said_in(std::slice::from_ref(&message)).tokens_without_long_ones();
+            older.push(message);
+        }
+        older
     }
 
     fn push(&mut self, message: Message) {
@@ -239,10 +347,16 @@ impl<'a> Adoption<'a> {
     fn add_step(&mut self, reply: &AssistantMessage, calls: &[ExecutionId], is_recent: bool) {
         self.steps += 1;
         let (mut text, mut images) = (String::new(), Vec::new());
+        let mut answers = Vec::new();
         for (call, id) in tool_calls(reply).zip(calls) {
             let ended = self.ended.remove(id);
             let title = self.titles.remove(id);
             let title = title.unwrap_or_else(|| call.name.clone());
+            let answer = ended.as_ref().and_then(|ended| self.answer(call, ended));
+            if let Some(answer) = answer {
+                answers.push(answer);
+                continue;
+            }
             if !is_recent {
                 text += &words::adopted_old_call(&title, ended.as_ref().is_none_or(is_failure));
                 continue;
@@ -255,23 +369,15 @@ impl<'a> Adoption<'a> {
             let is_image = |part: &Part| matches!(part, Part::Image { .. });
             images.extend(parts.into_iter().filter(is_image));
         }
+        for (question, answer) in answers.into_iter().rev() {
+            self.push(answer);
+            self.push(question);
+        }
         if !text.is_empty() {
             self.push_done(text, images);
         }
-
-        let says = |part: &AssistantPart| match part {
-            AssistantPart::Text(text) => !text.trim().is_empty(),
-            _ => false,
-        };
-        let parts: Vec<_> = reply.parts.iter().filter(|it| says(it)).cloned().collect();
-        if !parts.is_empty() {
-            self.push(Message::Assistant(AssistantMessage {
-                model: reply.model.clone(),
-                parts,
-                native: None,
-                stop: StopReason::EndTurn,
-                usage: None,
-            }));
+        if let Some(said) = only_said(reply) {
+            self.push(said);
         }
     }
 
@@ -311,6 +417,28 @@ impl<'a> Adoption<'a> {
             }
         }
     }
+}
+
+fn said_in(history: &[Arc<Message>]) -> Said {
+    Said::in_history(history, &[], words::IMAGE_CLEARED)
+}
+
+/// A reply without its calls and its thinking. `None` if there's nothing else.
+fn only_said(reply: &AssistantMessage) -> Option<Message> {
+    let says = |part: &&AssistantPart| match part {
+        AssistantPart::Text(text) => !text.trim().is_empty(),
+        _ => false,
+    };
+    let parts: Vec<_> = reply.parts.iter().filter(says).cloned().collect();
+    (!parts.is_empty()).then(|| {
+        Message::Assistant(AssistantMessage {
+            model: reply.model.clone(),
+            parts,
+            native: None,
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
+    })
 }
 
 fn done(text: String, images: Vec<Part>) -> Message {
@@ -366,6 +494,7 @@ impl Stretch {
             cleared_images: 0,
             summary: Some(usage),
             summary_at: Some(0),
+            against: Vec::new(),
             carried: Carried::new(model),
         }
     }

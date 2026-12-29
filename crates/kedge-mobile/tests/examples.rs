@@ -618,12 +618,14 @@ fn contents() -> Vec<Content> {
             heading: 2,
             is_thought: false,
             nest: nest.clone(),
+            images: vec![image("chart.png", Some((640, 480)))],
         },
         Content::Text {
             text: plain("Plain."),
             heading: 0,
             is_thought: true,
             nest: Nested::default(),
+            images: Vec::new(),
         },
         Content::Code {
             text: plain("fn main() {}"),
@@ -641,6 +643,7 @@ fn contents() -> Vec<Content> {
             rows: vec![vec![plain("Head")], vec![styled.clone()]],
             has_head: true,
             nest: Nested::default(),
+            images: vec![image("cell", None)],
         },
         Content::Rule { nest },
         line(Doing::Thought { is_over: true }),

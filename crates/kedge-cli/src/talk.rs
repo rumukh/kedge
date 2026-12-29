@@ -24,9 +24,10 @@ use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::Defaul
 use tokio::{
     sync::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
+        oneshot, watch,
     },
-    time::sleep,
+    task::JoinHandle,
+    time::{sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -93,6 +94,9 @@ const REALLY: Duration = Duration::from_secs(3);
 /// Whatever takes longer than this ends with Ctrl+C.
 const MOMENT: Duration = Duration::from_millis(500);
 
+/// Whoever has pressed a key within this time still looks at the screen.
+const STILL_THERE: Duration = Duration::from_secs(60);
+
 enum Line {
     Text(String),
     Interrupt,
@@ -109,6 +113,8 @@ struct Input {
     next: std::sync::mpsc::Sender<()>,
     /// Each Ctrl+C while the user isn't writing a line. Otherwise, it's a key like all others.
     interrupts: UnboundedReceiver<()>,
+    /// When the user has pressed the last key. At first, that's when they have started this.
+    last_key: watch::Receiver<Instant>,
 }
 
 struct Chatting {
@@ -130,12 +136,44 @@ struct Chatting {
     extensions: ExtensionsState,
     /// The same for versions of Kedge.
     versions: versions::Heard,
+    seen: Seen,
     /// What the user has to say yes to first.
     unsure: Option<(Unsure, Confirmation)>,
     /// Something didn't work. For scripts.
     has_failed: bool,
     /// Somebody has deleted the session.
     is_gone: bool,
+}
+
+/// Which turn the user has seen last.
+#[derive(Default)]
+struct Seen {
+    turn: Option<String>,
+    /// Until the host knows it.
+    told: Option<JoinHandle<()>>,
+}
+
+/// Whether the end of a turn is news for the user.
+#[derive(Debug, PartialEq, Eq)]
+enum News {
+    Yes,
+    /// They have seen it just now, and nobody else knows that yet.
+    Seen,
+    No,
+}
+
+impl Seen {
+    /// Each turn only counts once. Afterwards, the user may want the session to look new again.
+    fn look(&mut self, turn: &str, is_read: bool, is_there: bool) -> News {
+        if self.turn.as_deref() == Some(turn) {
+            return News::No;
+        }
+        if !is_read && !is_there {
+            return News::Yes;
+        }
+        self.turn = Some(turn.to_owned());
+        if is_read { News::No } else { News::Seen }
+    }
 }
 
 /// Something in an extension that the user has to say yes to first.
@@ -206,6 +244,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         missing: None,
         others: HashMap::new(),
         extensions: ExtensionsState::default(),
+        seen: Seen::default(),
         unsure: None,
         has_failed: false,
         is_gone: false,
@@ -225,6 +264,8 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
     let _ = input.next.send(());
     loop {
         chatting.show_news();
+        let last_key = *input.last_key.borrow_and_update();
+        let is_news = chatting.look_at_end(last_key);
         let flow = tokio::select! {
             line = input.lines.recv() => {
                 let (line, at) = line.unwrap_or((Line::End, Instant::now()));
@@ -262,6 +303,8 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
             Some(()) = input.interrupts.recv() => {
                 chatting.interrupt(&mut input.interrupts).await
             }
+            // The user is back.
+            Ok(()) = input.last_key.changed(), if is_news => Flow::GoOn,
             event = chatting.link.next() => {
                 if let Some(event) = event? {
                     chatting.notice(&event);
@@ -270,6 +313,11 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
             }
         };
         if matches!(flow, Flow::Quit) {
+            // Maybe the first key after the end of the turn was the one to leave.
+            chatting.look_at_end(*input.last_key.borrow());
+            if let Some(told) = chatting.seen.told.take() {
+                let _ = timeout(MOMENT, told).await;
+            }
             return Ok(DONE);
         }
     }
@@ -385,6 +433,30 @@ impl Chatting {
             // It isn't on the screen before all of it is there.
             let shown = question.filter(|it| it.input != transcript::Input::Coming);
             self.asked = shown.map(|question| (question.call, Instant::now()));
+        }
+    }
+
+    /// If the user has seen how the last turn has ended, their other devices don't have to say it.
+    /// Returns whether it's still news, because nobody is there.
+    fn look_at_end(&mut self, last_key: Instant) -> bool {
+        let is_there = last_key.elapsed() < STILL_THERE;
+        let is_user = self.is_terminal && self.link.welcome().rights == Rights::Full;
+        let (session, chat) = (self.link.session(&self.talk), self.link.chat(&self.talk));
+        let (true, Ok(session), Ok(chat)) = (is_user, session, chat) else {
+            return false;
+        };
+        let is_over = chat.active_turn.is_none() && self.missing.is_none();
+        let Some(turn) = chat.turns.last().filter(|_| is_over) else {
+            return false;
+        };
+        let is_read = SessionStatus(session.status).contains(SessionStatus::IsRead);
+        match self.seen.look(&turn.id, is_read, is_there) {
+            News::No => false,
+            News::Yes => true,
+            News::Seen => {
+                self.seen.told = Some(self.link.mark_read(&self.talk));
+                false
+            }
         }
     }
 
@@ -906,10 +978,12 @@ fn read_pipe() -> Input {
     });
     // Here, Ctrl+C ends the whole program.
     let (_, interrupts) = unbounded_channel();
+    let (_, last_key) = watch::channel(Instant::now());
     Input {
         lines: received,
         next,
         interrupts,
+        last_key,
     }
 }
 
@@ -940,6 +1014,7 @@ async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
     let (next, wait) = std::sync::mpsc::channel();
     let (ready, above) = oneshot::channel();
     let (interrupt, interrupts) = unbounded_channel();
+    let (key, last_key) = watch::channel(Instant::now());
     tokio::spawn(async move {
         while tokio::signal::ctrl_c().await.is_ok() && interrupt.send(()).is_ok() {}
     });
@@ -952,7 +1027,7 @@ async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
             // Without colours, it wouldn't ask for the prompt.
             .color_mode(ColorMode::Forced)
             .build();
-        let mut editor = match editor::new::<Above>(config) {
+        let mut editor = match editor::new::<Above>(config, Some(key)) {
             Ok(editor) => editor,
             Err(error) => return drop(ready.send(Err(error.to_string()))),
         };
@@ -981,6 +1056,7 @@ async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
         lines: received,
         next,
         interrupts,
+        last_key,
     };
     Ok((input, above))
 }
@@ -1022,5 +1098,18 @@ mod tests {
         assert_eq!(read().as_deref(), Some("one"));
         assert_eq!(read().as_deref(), Some("two\n\nthree"));
         assert_eq!(read(), None, "it isn't complete");
+    }
+
+    #[test]
+    fn only_somebody_who_is_there_sees_the_end_of_a_turn() {
+        let (is_read, is_there) = (true, true);
+        let mut seen = Seen::default();
+        assert_eq!(seen.look("one", !is_read, is_there), News::Seen);
+        assert_eq!(seen.look("one", !is_read, is_there), News::No, "told");
+        assert_eq!(seen.look("two", !is_read, !is_there), News::Yes);
+        assert_eq!(seen.look("two", !is_read, is_there), News::Seen, "back");
+        // The user has read it somewhere else, and there they say that it should look new.
+        assert_eq!(seen.look("three", is_read, !is_there), News::No);
+        assert_eq!(seen.look("three", !is_read, is_there), News::No);
     }
 }

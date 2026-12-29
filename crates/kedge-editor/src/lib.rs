@@ -78,4 +78,4 @@ pub use field::Event;
 #[cfg(feature = "view")]
 pub use suggest::{Choice, Query, Suggestion, Trigger};
 #[cfg(feature = "view")]
-pub use view::{Editor, init, init_for_tests};
+pub use view::{Editor, IN_USE, copy_image, init, init_for_tests};

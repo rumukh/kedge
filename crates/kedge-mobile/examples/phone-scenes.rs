@@ -255,7 +255,13 @@ fn images(chat: &mut Chat) {
     chat.say("The list was drawn over the edge. Now it looks like this:");
     let title = "Generate an image: the sidebar as it should be";
     chat.make_images("image_generation", title, &["example:/new"]);
-    chat.say("Is that what you want?");
+    chat.say(
+        "And with less space:\n\n![A narrow window](shots/narrow.png)\n\n- On a phone, it's a list \
+         of its own, see ![a phone](shots/phone.png)\n- Everywhere else, it stays.\n\nIs that what \
+         you want?",
+    );
+    chat.find_image("shots/narrow.png", "example:/narrow", Some((1_600, 500)));
+    chat.find_image("shots/phone.png", "example:/phone", Some((900, 1_200)));
     chat.end(34_000);
 }
 

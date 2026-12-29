@@ -866,7 +866,11 @@ async fn a_session_that_crashes_is_opened_again() {
     assert_eq!(rig.requests().len(), 2);
     let is_gone = |event: &Event| matches!(event, Event::Gone(_));
     assert!(!client.events.iter().any(is_gone), "it was never deleted");
-    assert!(rig.log().contains("the test wants a session to crash"));
+    crate::rig::eventually("the crash in the log", || async {
+        let crash = "the test wants a session to crash";
+        rig.log().contains(crash).then_some(())
+    })
+    .await;
     assert_eq!(client.chat(&talk).turns.len(), 2);
 }
 

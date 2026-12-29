@@ -8,13 +8,14 @@ use std::{
 };
 
 use ahp_types::state::{
-    ChatInteractivity, ChatOrigin, ChatState, ResponsePart, SessionStatus, SessionSummary,
-    ToolCallState, ToolResultContent, Turn, TurnState,
+    ChatInteractivity, ChatOrigin, ChatState, MessageAttachment, ResponsePart, SessionStatus,
+    SessionSummary, ToolCallState, ToolResultContent, Turn, TurnState,
 };
+use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_link::{
     client::{Event, Failure},
     extension::{
-        self, CallEnding, CallExtra, DEFAULT_CONTEXT, HOST, ImportClient, ImportExtra,
+        self, CallEnding, CallExtra, DEFAULT_CONTEXT, HOST, ImageExtra, ImportClient, ImportExtra,
         ImportReport, LONG_CONTEXT, MessageExtra, NoteExtra, SessionExtra, context_of,
         select_model, with_context,
     },
@@ -28,7 +29,7 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::{
-    copilot::{Copilot, Log},
+    copilot::{Copilot, Log, drawn, published},
     rig::{Follower, Proxy, Rig, Talk, calls, eventually, text},
 };
 
@@ -322,6 +323,64 @@ fn large_output(turn: &Turn) -> String {
         ToolResultContent::Resource(output) => output.uri.clone(),
         content => panic!("{content:?}"),
     }
+}
+
+/// The log only says where they are, and Copilot can delete them at any time.
+#[tokio::test(flavor = "multi_thread")]
+async fn images_of_copilot_outlive_its_files() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = new_log(&copilot, &rig, 1);
+    let content = drawn(40, 30);
+    let cat = copilot.file("cat.png", &content);
+    let attachment = json!({ "type": "file", "path": cat });
+    let prompt = json!({ "content": "Look", "attachments": [attachment] });
+    log.add("user.message", prompt);
+    let message = json!({ "message": "It's here." });
+    log.call("1", "publish_chat_update", message);
+    let result = json!({ "attachments": [
+        published("image", "A cat", &cat, None),
+        published("image", "A dog", &copilot.path("dog.png"), None),
+    ] });
+    log.result("1", &result.to_string());
+    rig.start_host();
+    let mut client = rig.client().await;
+    let talk = talk_of(&log);
+    client.open_all(&talk).await;
+    fs::remove_file(&cat).unwrap();
+
+    let turn = client.chat(&talk).turns[0].clone();
+    assert_eq!((&*turn.message.text, &*text(&turn)), ("Look", "It's here."));
+    let attachments = turn.message.attachments.unwrap();
+    let [MessageAttachment::Resource(attached)] = &attachments[..] else {
+        panic!("{attachments:?}");
+    };
+    let ToolCallState::Completed(call) = first_call(&client.chat(&talk).turns[0]) else {
+        panic!("it has ended");
+    };
+    let shown: CallExtra = extension::from_meta(call.meta.as_ref()).unwrap();
+    let [here, gone] = &shown.pictures[..] else {
+        panic!("{:?}", shown.pictures);
+    };
+    let size = Some(ImageExtra {
+        width: 40,
+        height: 30,
+    });
+    assert_eq!(extension::from_meta(attached.meta.as_ref()), size);
+    assert_eq!((&*attached.label, &*here.name), ("cat.png", "A cat"));
+    assert_eq!((here.size, gone.size), (size, None));
+    let read = |uri: &str| {
+        let params = json!({ "channel": talk.chat, "uri": uri, "encoding": "base64" });
+        client.client.request::<Value>("resourceRead", params)
+    };
+    for uri in [&attached.uri, &here.uri] {
+        let read = read(uri).await.unwrap();
+        let data = BASE64_STANDARD.decode(read["data"].as_str().unwrap());
+        assert_eq!(data.unwrap(), content);
+    }
+    let problem = read(&gone.uri).await.unwrap_err().to_string();
+    let expected = "It was gone already when Kedge copied this session.";
+    assert_eq!((&*gone.name, &*problem), ("A dog", expected));
 }
 
 /// Clients see the end of a large session at once. What they want in the meantime happens later, in

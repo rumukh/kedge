@@ -260,6 +260,11 @@ impl Transcript {
         if spots.contains(&spot) {
             return Some((key, spot));
         }
+        if let Spot::Image(_) = spot {
+            // There's another one at the end.
+            let image = spots.iter().rfind(|spot| matches!(spot, Spot::Image(_)));
+            return Some((key, *image.unwrap_or(&spot)));
+        }
         let Spot::Link(at) = spot else {
             // It comes back if an answer doesn't get to the host, for example.
             return Some((key, spot));

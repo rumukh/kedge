@@ -12,6 +12,7 @@ publish.workspace = true
 base64.workspace = true
 kedge-core.workspace = true
 kedge-store.workspace = true
+kedge-tools.workspace = true
 memchr.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -31,6 +32,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Ioctl",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [lints]
 workspace = true

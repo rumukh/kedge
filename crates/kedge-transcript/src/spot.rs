@@ -3,7 +3,8 @@
 use crate::{
     call::Detail,
     document::{Content, Older, Way},
-    markdown::Kind,
+    gallery::Kind,
+    markdown,
     rich::Rich,
 };
 
@@ -21,6 +22,8 @@ pub enum Spot {
     SignIn,
     Stop,
     LoadOlder,
+    /// Shows an image large, by its number in the row.
+    Image(usize),
     /// A row of a list that an extension has drawn, by its number in the view.
     Entry(usize),
     /// The same for a button or a field.
@@ -35,7 +38,23 @@ pub fn spots(content: &Content) -> Vec<Spot> {
     let mut spots = links(content);
     match content {
         Content::Older(Older::Failed(_)) => spots.push(Spot::LoadOlder),
-        Content::Prompt(prompt) if prompt.fold.is_some() => spots.push(Spot::Toggle),
+        Content::Prompt(prompt) => {
+            spots.extend((0..prompt.images.len()).map(Spot::Image));
+            spots.extend(prompt.fold.is_some().then_some(Spot::Toggle));
+        }
+        Content::Block { images, .. } => spots.extend((0..images.len()).map(Spot::Image)),
+        Content::Images(gallery) => {
+            let last = gallery.images.len().saturating_sub(1);
+            spots.extend(
+                match gallery.kind {
+                    Kind::Large => 0..last + 1,
+                    // Nobody wants to press Tab a hundred times. From the newest one, there's a way to all
+                    // others.
+                    Kind::Strip => last..last + 1,
+                }
+                .map(Spot::Image),
+            );
+        }
         Content::Line(line) if line.is_open.is_some() => spots = vec![Spot::Toggle],
         Content::Detail(Detail::Fold(_) | Detail::Toggle { .. }) => spots.push(Spot::Toggle),
         Content::Drawn(drawn) if drawn.shows_code.is_some() => spots.push(Spot::Toggle),
@@ -59,7 +78,19 @@ pub fn spots(content: &Content) -> Vec<Spot> {
     spots
 }
 
+/// Whether this can be done there. With the mouse, that's more than with the keyboard: every image that's
+/// visible.
+pub fn has(content: &Content, spot: Spot) -> bool {
+    match (spot, content.images()) {
+        (Spot::Image(at), Some((_, images))) => at < images.len(),
+        _ => spots(content).contains(&spot),
+    }
+}
+
 fn links(content: &Content) -> Vec<Spot> {
+    if content.is_only_images() {
+        return Vec::new();
+    }
     let in_text = |start: usize, text: &Rich| -> Vec<Spot> {
         let links = text.links().iter();
         links
@@ -67,7 +98,7 @@ fn links(content: &Content) -> Vec<Spot> {
             .collect()
     };
     if let Content::Block { block, .. } = content
-        && let Kind::Table(table) = &block.kind
+        && let markdown::Kind::Table(table) = &block.kind
     {
         let cells = table.cells();
         return cells
