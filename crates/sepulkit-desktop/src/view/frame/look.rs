@@ -12,6 +12,7 @@ use gpui_kit::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        scroll::Scrollbar,
     },
     div,
     prelude::FluentBuilder as _,
@@ -30,6 +31,7 @@ use crate::{
         list,
         look::{FIRST, Look as _},
         notice::Bar,
+        pane::WIDEST,
         rest,
     },
 };
@@ -409,8 +411,10 @@ impl Frame {
         if !is_known {
             return div().into_any_element();
         }
-        div()
-            .size_full()
+        let choose = div()
+            .w_full()
+            .flex_1()
+            .py(cx.space(1.0))
             .flex()
             .flex_col()
             .items_center()
@@ -427,8 +431,39 @@ impl Frame {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.start(&HostId::here(), None, window, cx);
                     })),
-            )
-            .into_any_element()
+            );
+        // What a new user is asked comes a moment later than the rest, which stays where it is.
+        let first_run = self.first_run.read(cx).needs_room(cx).then(|| {
+            div()
+                .w_full()
+                .max_w(cx.space(WIDEST))
+                .min_h(cx.space(23.5))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .py(cx.space(1.5))
+                .child(self.first_run.clone())
+        });
+        let page = div()
+            .id("empty")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px(cx.space(1.5))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(choose)
+            .children(first_run);
+        let bar = div()
+            .absolute()
+            .inset_0()
+            .left_auto()
+            .w(px(12.0))
+            .child(Scrollbar::vertical(&self.scroll));
+        let page = div().relative().size_full().child(page).child(bar);
+        page.into_any_element()
     }
 }
 

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkState;
 use sepulkit_link::extension::{FoundFile, FoundFiles};
 use tokio::{
     sync::watch,
@@ -187,10 +187,7 @@ impl Folder {
 fn walk(folder: &Path, mut take: impl FnMut(Vec<FoundFile>) -> bool) -> bool {
     const AT_ONCE: usize = 1_024;
     let (sender, found) = mpsc::sync_channel::<FoundFile>(AT_ONCE);
-    let walk = WalkBuilder::new(folder)
-        // Such as `.github`. But nobody writes about what's in `.git`.
-        .hidden(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+    let walk = sepulkit_paths::walk(folder)
         .threads(thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 4)))
         .build_parallel();
     thread::scope(|scope| {

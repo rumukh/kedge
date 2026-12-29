@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::{
     args::PanelAction,
-    editor, extensions, images,
+    choices, editor, extensions, images,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
@@ -74,6 +74,7 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /back NAME [VERSION] go back to an older version of an extension
   /trust, /untrust     let the agent work in this folder without asking, or not
   /sign-in, /sign-out  your GitHub Copilot account
+  /settings [NAME on]  what Sepulkit does by itself and what that costs. on and off change it
   /version        show which version of Sepulkit runs. If a new one waits for commands, you can say
                   /version wait, /version interrupt or /version cancel
   /wait           wait until the agent is done, for scripts
@@ -127,6 +128,8 @@ struct Chatting {
     interrupted: Option<Instant>,
     /// The call that the agent has asked for last, and since when it's on the screen.
     asked: Option<(String, Instant)>,
+    /// What a new user is asked about the host.
+    asking: choices::Asking,
     /// The oldest turn on the screen.
     oldest: Option<String>,
     /// What [`Link::missing`] has said last.
@@ -241,6 +244,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         is_terminal,
         interrupted: None,
         asked: None,
+        asking: choices::Asking::default(),
         oldest: None,
         missing: None,
         others: HashMap::new(),
@@ -261,10 +265,12 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
     }
     if is_terminal {
         chatting.console.note("/help shows what you can do.");
+        chatting.ask_new_user();
     }
     let _ = input.next.send(());
     loop {
         chatting.show_news();
+        chatting.ask_new_user();
         let last_key = *input.last_key.borrow_and_update();
         let is_news = chatting.look_at_end(last_key);
         let flow = tokio::select! {
@@ -437,6 +443,24 @@ impl Chatting {
         }
     }
 
+    /// Whoever is new here says what Sepulkit may do by itself. Before their first prompt, there's time
+    /// for that. A script never hears of it.
+    fn ask_new_user(&mut self) {
+        let link = &self.link;
+        let is_user = self.is_terminal
+            && link.welcome().rights == Rights::Full
+            && work::only_for_users().is_ok();
+        let is_working = |chat: &ChatState| chat.active_turn.is_some();
+        let is_free = self.missing.is_none() && !link.chat(&self.talk).is_ok_and(is_working);
+        let Some(choices) = link.host().choices.as_ref().filter(|_| is_user && is_free) else {
+            return;
+        };
+        if let Some((what, lines)) = self.asking.next(choices, &work::on(link)) {
+            choices::mark_asked(link, what);
+            self.note_all(lines.iter().map(String::as_str));
+        }
+    }
+
     /// If the user has seen how the last turn has ended, their other devices don't have to say it.
     /// Returns whether it's still news, because nobody is there.
     fn look_at_end(&mut self, last_key: Instant) -> bool {
@@ -563,6 +587,12 @@ impl Chatting {
                     return Err("Somebody else has already answered.".into());
                 }
                 self.console.note(&describe_answer(&question, &answer));
+                return Ok(Flow::GoOn);
+            }
+            if let Some((what, is_on)) = self.asking.read(line, at)? {
+                choices::change(link, what, is_on).await?;
+                self.asking.go_on();
+                self.console.note("Done. /settings changes it later.");
                 return Ok(Flow::GoOn);
             }
             self.prompt(text, true).await?;
@@ -735,6 +765,14 @@ impl Chatting {
                 let state = work::sign_out(link).await?;
                 self.console.note(&state);
             }
+            "settings" => {
+                let (what, value) = choices::read(rest)?;
+                if let (Some(what), Some(is_on)) = (what, value) {
+                    choices::change(link, what, is_on).await?;
+                }
+                let lines = choices::describe(link, what, "/settings")?;
+                self.note_all(lines.iter().map(String::as_str));
+            }
             "extensions" | "extension" => {
                 let program = link.program();
                 let lines = match rest {
@@ -867,6 +905,7 @@ impl Chatting {
     }
 
     async fn prompt(&mut self, text: &str, now: bool) -> Result<()> {
+        self.asking.end();
         let is_working = self.link.chat(&self.talk)?.active_turn.is_some();
         let prompt = Prompt {
             id: Uuid::now_v7().to_string(),

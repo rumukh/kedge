@@ -218,6 +218,7 @@ mod tests {
             cache_minutes_from_start: None,
             cache_renews: false,
             new_effort_price: None,
+            cache_prices: None,
         }
     }
 

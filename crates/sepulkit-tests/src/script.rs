@@ -21,8 +21,8 @@ use sepulkit_core::{
         ToolCall, Usage,
     },
     model::{
-        ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, PriceStep, ReplyEvent,
-        ReplyStream,
+        CachePrices, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, PriceStep,
+        ReplyEvent, ReplyStream,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,10 @@ pub const LATE: &str = "late-models";
 /// there has to ask again at once.
 pub const SHORT_CACHE: &str = "short-cache";
 
+/// With this one, everybody knows what it costs to keep a conversation there. Only then, new users
+/// are asked whether they want that.
+pub const CACHE_PRICES: &str = "cache-prices";
+
 const START: &str = "```script\n";
 const END: &str = "\n```";
 
@@ -184,6 +188,15 @@ impl ModelProvider for ScriptedModel {
             output: 2.0,
         };
         let forgets = self.log.with_file_name(SHORT_CACHE).exists();
+        let of_token = |nanos| Cost {
+            nanos,
+            unit: CostUnit::CopilotAiCredit,
+        };
+        let has_prices = self.log.with_file_name(CACHE_PRICES).exists();
+        let cache_prices = has_prices.then(|| CachePrices {
+            found: of_token(20_000),
+            forgotten: of_token(800_000),
+        });
         let model = |id: &str, name: &str, efforts: &[&str], price_step| ModelInfo {
             id: id.into(),
             name: name.into(),
@@ -196,10 +209,8 @@ impl ModelProvider for ScriptedModel {
             cache_minutes: Some(if forgets { 3 } else { 60 }),
             cache_minutes_from_start: None,
             cache_renews: true,
-            new_effort_price: (!efforts.is_empty()).then_some(Cost {
-                nanos: 1_000,
-                unit: CostUnit::CopilotAiCredit,
-            }),
+            new_effort_price: (!efforts.is_empty()).then_some(of_token(1_000)),
+            cache_prices,
         };
         let mut models = vec![
             model(

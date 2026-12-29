@@ -252,6 +252,33 @@ fn tables_have_their_cells() {
 }
 
 #[test]
+fn a_table_never_has_more_cells_than_a_window_can_draw() {
+    let table = |columns: usize| {
+        let (head, line) = ("|a".repeat(columns), "|-".repeat(columns));
+        format!("{head}|\n{line}|\n{}", "|b|\n".repeat(50))
+    };
+    let markdown = Markdown::new(&table(50), true);
+    let mut rows = 0;
+    for block in markdown.blocks() {
+        let Kind::Table(table) = &block.kind else {
+            panic!("{block:?}");
+        };
+        let cells: usize = table.rows.iter().map(Vec::len).sum();
+        assert!(cells <= 400, "{cells}");
+        rows += table.rows.len();
+    }
+    assert_eq!(rows, 51);
+
+    let text = table(51);
+    let markdown = Markdown::new(&text, true);
+    let shown = markdown.blocks().iter().map(|block| match &block.kind {
+        Kind::Text(text) => text.text(),
+        kind => panic!("{kind:?}"),
+    });
+    assert_eq!(shown.collect::<Vec<_>>().join("\n"), text.trim_end());
+}
+
+#[test]
 fn links_say_where_they_lead() {
     check(
         &[

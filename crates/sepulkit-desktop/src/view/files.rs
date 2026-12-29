@@ -93,12 +93,12 @@ pub fn choose(options: PathPromptOptions, cx: &mut App) -> Task<Vec<PathBuf>> {
 
 /// Follows a link that the user has clicked. `folder` is where the agent works, on this computer.
 ///
-/// A file is never run. The user sees it in the editor or in its folder. `missing` gets the path of
-/// one that isn't there.
+/// A file is never run. The user sees it in the editor or in its folder. If that's not possible,
+/// `explain` gets a sentence that says why.
 pub fn open(
     target: Target,
     folder: Option<&Path>,
-    missing: impl FnOnce(&Path, &mut App) + 'static,
+    explain: impl FnOnce(String, &mut App) + 'static,
     cx: &mut App,
 ) {
     match target {
@@ -109,20 +109,41 @@ pub fn open(
                 Some(folder) if path.is_relative() => folder.join(path),
                 _ => path,
             };
+            let folder = folder.map(Path::to_owned);
             let find = cx.background_spawn(async move {
-                let is_for_editor = path.is_file() && has_editor();
-                (path.exists(), is_for_editor, path)
+                let is_file = look_at(&path, folder.as_deref())?;
+                Ok::<_, String>((is_file && has_editor(), path))
             });
             cx.spawn(async move |cx| {
-                let (exists, is_for_editor, path) = find.await;
-                cx.update(|cx| match (exists, is_for_editor) {
-                    (false, _) => missing(&path, cx),
-                    (true, true) => open_address(&editor_link(&path, line), cx),
-                    (true, false) => show_in_folder(&path, cx),
+                let found = find.await;
+                cx.update(|cx| match found {
+                    Err(problem) => explain(problem, cx),
+                    Ok((true, path)) => open_address(&editor_link(&path, line), cx),
+                    Ok((false, path)) => show_in_folder(&path, cx),
                 })
             })
             .detach();
         }
+    }
+}
+
+/// Whether it's a file and not a folder. The error says why nobody can see it. Blocks.
+fn look_at(path: &Path, folder: Option<&Path>) -> Result<bool, String> {
+    let shown = path.display();
+    // The folder of the agent may have a link in it that leads there.
+    let away = match folder {
+        Some(folder) => sepulkit_paths::away_from(folder, path),
+        None => sepulkit_paths::other_computer(path, &[]),
+    };
+    if away.is_some() {
+        return Err(format!(
+            "{shown} is on another computer, and that would learn who you are. So a link doesn't open \
+             it."
+        ));
+    }
+    match path.exists() {
+        true => Ok(path.is_file()),
+        false => Err(format!("{shown} isn't there.")),
     }
 }
 
@@ -166,6 +187,22 @@ mod tests {
         let address = refusal("http://localhost:3000/a").unwrap();
         assert!(address.contains("only works on server"), "{address}");
         assert_eq!(refusal("https://example.com/a"), None);
+    }
+
+    #[test]
+    fn a_link_only_leads_to_what_is_here() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        std::fs::write(folder.join("a.rs"), "").unwrap();
+        assert_eq!(look_at(&folder.join("a.rs"), Some(folder)), Ok(true));
+        assert_eq!(look_at(folder, None), Ok(false));
+        let problem = look_at(&folder.join("b.rs"), Some(folder)).unwrap_err();
+        assert!(problem.ends_with("b.rs isn't there."), "{problem}");
+        #[cfg(windows)]
+        for folder in [None, Some(folder)] {
+            let problem = look_at(Path::new(r"\\server\share\a.rs"), folder).unwrap_err();
+            assert!(problem.contains("is on another computer"), "{problem}");
+        }
     }
 
     // The paths are those of Windows.

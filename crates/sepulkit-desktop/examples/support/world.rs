@@ -42,6 +42,32 @@ pub fn about(sign_in: Value) -> Update {
 
 /// `change` is a change to another version that's on its way.
 pub fn about_with(sign_in: Value, change: Value) -> Update {
+    about_all(sign_in, change, choices("off", "on"))
+}
+
+/// For somebody who has never been here before.
+pub fn about_new() -> Update {
+    about_all(signed_in(), json!(null), choices("open", "open"))
+}
+
+/// What the host does by itself, if the user wants it.
+fn choices(import_all: &str, keep_cache: &str) -> Value {
+    let credits =
+        |credits: u64| json!({ "nanos": credits * 1_000_000_000, "unit": "copilot_ai_credit" });
+    json!({
+        "importAll": import_all,
+        "notCopied": { "sessions": 212, "bytes": 6_300_000_000_u64 },
+        "keepCache": keep_cache,
+        "keeping": {
+            "model": "Claude Opus 5.6",
+            "tokens": 200_000,
+            "cost": credits(4),
+            "saved": credits(156),
+        },
+    })
+}
+
+fn about_all(sign_in: Value, change: Value, choices: Value) -> Update {
     let since = Timestamp::now() - Duration::from_secs(40 * 60);
     Update::About(from(json!({
         "instance": "018f0000-0000-7000-8000-000000000000",
@@ -56,6 +82,7 @@ pub fn about_with(sign_in: Value, change: Value) -> Update {
             "since": since.as_millisecond(),
         },
         "change": change,
+        "choices": choices,
     })))
 }
 
@@ -224,6 +251,20 @@ pub fn sessions(status: u32) -> Update {
             "sepulkit"
         ),
     ])))
+}
+
+/// The same sessions, but all of them are Copilot's. That's what a new user has.
+pub fn sessions_of_copilot() -> Update {
+    let mut update = sessions(IDLE | READ);
+    let Update::Sessions(all) = &mut update else {
+        return update;
+    };
+    for session in all {
+        let import = json!({ "from": "copilot", "client": "cli" });
+        session.meta = from(json!({ "sepulkit": { "import": import } }));
+        session.status = IDLE | READ;
+    }
+    update
 }
 
 /// The devices that get in somewhere.

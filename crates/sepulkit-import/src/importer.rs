@@ -18,7 +18,9 @@ use sepulkit_store::Store;
 
 use crate::{
     Background, Found, FoundState, ImportError, Imported, List, Models, News, Progress, Project,
-    Recent, Source, What, background,
+    Recent, Source, What,
+    attempts::Attempts,
+    background,
     choice::Choice,
     copilot::{self, Listed, Stamp},
     import::{Task, Watch},
@@ -45,6 +47,7 @@ struct Inner {
     scratch: PathBuf,
     models: Mutex<Models>,
     memory: Mutex<Memory>,
+    attempts: Mutex<Attempts>,
     /// What the last look has found, by the IDs of all copies, and which one that is.
     known: Mutex<HashMap<SessionId, (Arc<Listed>, u32)>>,
     /// These two by the names that the sessions have in Copilot.
@@ -92,6 +95,17 @@ struct Run {
     is_unwanted: AtomicBool,
 }
 
+/// Who wants a session to be imported.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Who {
+    /// Nobody has asked for it.
+    Nobody,
+    /// The user wants all of them, but they don't wait for this one.
+    User,
+    /// Somebody waits for it.
+    Waiting,
+}
+
 impl Importer {
     /// `None` if there's no Copilot on this computer.
     ///
@@ -118,6 +132,7 @@ impl Importer {
             scratch,
             models: Mutex::default(),
             memory: Mutex::new(Memory::open(folder.join("import.json"))?),
+            attempts: Mutex::new(Attempts::open(folder.join("attempts.json"))),
             known: Mutex::default(),
             results: Mutex::default(),
             running: Mutex::default(),
@@ -298,20 +313,20 @@ impl Importer {
         id: SessionId,
         mut watch: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<Imported, ImportError> {
-        let imported = self.import_if_wanted(id, true, &mut watch)?;
+        let imported = self.import_if_wanted(id, Who::Waiting, &mut watch)?;
         imported.ok_or(ImportError::Stopped)
     }
 
-    /// If it isn't urgent, it's only half as fast until somebody waits for it. `None` if the user
-    /// doesn't want this session (any more).
+    /// It's only half as fast until somebody waits for it. `None` if the user doesn't want this
+    /// session (any more).
     pub(crate) fn import_if_wanted(
         &self,
         id: SessionId,
-        is_urgent: bool,
+        who: Who,
         watch: Watch<'_>,
     ) -> Result<Option<Imported>, ImportError> {
         let (listed, _) = self.known(id)?;
-        let run = self.start_run(&listed.name, is_urgent, watch)?;
+        let run = self.start_run(&listed.name, who == Who::Waiting, watch)?;
         let newest = self.imported()?.remove(&listed.name);
         // The user may have deleted it while this had to wait.
         if !self.is_wanted(&listed.name, newest.as_ref()) {
@@ -329,13 +344,15 @@ impl Importer {
                 totals: source.totals,
             }));
         }
-        self.import_now(listed, newest.map(|newest| newest.copy), &run.run, watch)
+        let newest = newest.map(|newest| newest.copy);
+        self.import_now(listed, newest, who, &run.run, watch)
     }
 
     fn import_now(
         &self,
         listed: Listed,
         newest: Option<u32>,
+        who: Who,
         run: &Run,
         watch: Watch<'_>,
     ) -> Result<Option<Imported>, ImportError> {
@@ -343,7 +360,7 @@ impl Importer {
         let task = self.task(&listed, &models);
         let first = newest.unwrap_or(0);
         let mut is_unwanted = false;
-        let result = task.run(first, &run.is_urgent, &mut |progress| {
+        let mut watch = |progress: Progress| {
             run.done.store(progress.done, Ordering::Relaxed);
             run.total.store(progress.total, Ordering::Relaxed);
             watch(progress)?;
@@ -352,7 +369,13 @@ impl Importer {
                 true => ControlFlow::Break(()),
                 false => ControlFlow::Continue(()),
             }
-        });
+        };
+        // Somebody may have opened it in the meantime.
+        let is_wanted = who != Who::Nobody || run.is_urgent.load(Ordering::Relaxed);
+        let result = match Attempt::new(&self.0, &listed.name, is_wanted) {
+            Some(_attempt) => task.run(first, &run.is_urgent, &mut watch),
+            None => Err(ImportError::TooManyAttempts),
+        };
         if is_unwanted && matches!(result, Err(ImportError::Stopped)) {
             return Ok(None);
         }
@@ -475,6 +498,30 @@ impl Importer {
             models,
             limits: Limits::default(),
         }
+    }
+}
+
+/// It's noted down for as long as this is there.
+struct Attempt<'a> {
+    importer: &'a Inner,
+    name: &'a str,
+}
+
+impl<'a> Attempt<'a> {
+    /// `None` if there were too many, and nobody wants another one.
+    fn new(importer: &'a Inner, name: &'a str, is_wanted: bool) -> Option<Self> {
+        let mut attempts = lock(&importer.attempts);
+        if attempts.are_enough(name) && !is_wanted {
+            return None;
+        }
+        attempts.begin(name);
+        Some(Self { importer, name })
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        lock(&self.importer.attempts).end(self.name);
     }
 }
 
