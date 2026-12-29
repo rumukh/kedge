@@ -55,9 +55,12 @@ Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a
 | `x-sepulkit/listening`, from both sides between two devices | That a long message is still arriving, and so the other side hasn't gone |
 | The channel `x-sepulkit-attention://` | What needs the user: open questions, then failures and answers that nobody has seen, 20 at most. The list of sessions says it, too, but it changes with everything that an agent does, and each message wakes a phone up |
 | `rests` in `initialize` and `reconnect` | That a client may say nothing for an hour, because its device sleeps. The host says `silence` then, in seconds. Each device has only one such connection, and the last one counts |
+| `x-sepulkit/changeAutomation` | AHP only has actions that add, change and remove [automations](design.md#automations), so nobody hears whether it has worked. The answer also has what a new command has printed that looks first. If an agent asks for it, it says in which session it is, because whoever it works for has to answer for it |
+| Details of automations and their runs | AHP can't wake a session that's there already, let a command look first, or limit what a day costs. It also can't say why an automation has stopped, what was left out, and in one line what has come of a run |
+| `timeZone` in `initialize` and `reconnect` | The user's 9:00 may not be the host's. The details of a session have the one of its last prompt |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, which images a call shows to the user, where in an answer an image belongs and how large it is, what a notification is about, and what a turn costs |
 
-`crates/sepulkit-link/src/extension.rs`, `extensions.rs`, `choices.rs`, `devices.rs` and `versions.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
+`crates/sepulkit-link/src/extension.rs`, `extensions.rs`, `automations.rs`, `choices.rs`, `devices.rs` and `versions.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
 
 ### Extensions
 
@@ -103,6 +106,10 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 - **Imported sessions can have more chats,** which can only be read. Their names have `/x-sepulkit-branch/` in them. Some sessions have hundreds, so the list of sessions leaves them out. The state of the session has them.
 - **An imported session may not be complete yet** when somebody opens it. Then `import.isComing` is set in its details, and the chat has its newest turns. Whatever a client wants gets its answer when the rest is there. Usually, nothing of what the client has changes then. If it does, for example because the last turn went on, the host sends `chat/truncated` and `chat/turnsLoaded`.
 - **A turn from another program can be unfinished,** mostly because that program is still at work on it. Nothing has failed, and nobody has stopped it, but AHP can only call it cancelled. So its last part is a system notification that says so, with the kind `unfinished`. A call that was still running then has the `end` `unfinished`.
+- **Automations start at times and nothing else,** so `listAutomationTriggerDefinitions` is always empty. For everything else, a command can look first.
+- **An automation that's only for once is gone after its run.** Its session stays. But if the run couldn't begin, or has reached its limit, the automation stays and says why.
+- **A run that has failed can go on,** after an outage or with a higher limit. Then its `lifecycle` is `running` again, with the same turn in the same session.
+- **Nobody can cancel a run,** but its turn can be stopped like any other. The state has the last 20 runs of each automation, and there's nothing older. The list of sessions still has those that had a result.
 - **Files:** `resourceList`, `resourceResolve` and `resourceRead` work for everything that the user can open, except for Sepulkit's own folder. A device that may only watch gets nothing but the contents of sessions. Changing files is up to the agents. `x-sepulkit/addFile` only makes new ones, in the session's scratch folder.
 - **Images divide an answer.** If it names one that's a file, as in `![A chart](out/chart.png)`, a `contentRef` with a copy comes right after that paragraph, and the text goes on in another part. So every client shows it where it belongs. AHP has no place for what else a client has to know, so it's in the address, behind a `?`: what the text calls the image, and how large it is. With that, a client can show the image instead of its name in the text.
 - **An image can be missing for good.** Then its address is `x-sepulkit-content:/missing` or `x-sepulkit-content:/not-found`, and reading it says why. A client that knows that needs less space for it.

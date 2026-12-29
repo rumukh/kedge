@@ -108,7 +108,7 @@ impl From<&TakenBack> for Ended {
         let sessions: Vec<_> = sessions.collect();
         let has_change = taken.change.is_some() || taken.update;
         let has_others = taken.sign_in || has_change || taken.busy > 0;
-        let nothing = sessions.is_empty() && !has_others;
+        let nothing = sessions.is_empty() && taken.automations.is_empty() && !has_others;
         let sign_in = "Its attempt to sign in to GitHub is over.";
         let update = "Sepulkit doesn't get its latest release any more.";
         let change = taken.change.as_deref().map(|version| {
@@ -132,11 +132,15 @@ impl From<&TakenBack> for Ended {
             taken.sign_in.then(|| sign_in.to_owned()),
             change,
             taken.update.then(|| update.to_owned()),
-            late,
         ];
+        let automations = taken.automations.iter().map(|title| {
+            let title = safe::line(title);
+            format!("The automation \"{title}\" doesn't run by itself any more.")
+        });
+        let others = others.into_iter().flatten().chain(automations).chain(late);
         Self {
             sessions,
-            others: others.into_iter().flatten().collect(),
+            others: others.collect(),
         }
     }
 }
@@ -233,6 +237,12 @@ mod tests {
             "Sepulkit doesn't get its latest release any more."
         );
         taken.update = false;
+        taken.automations = vec!["New issues".into()];
+        assert_eq!(
+            others(&taken),
+            "The automation \"New issues\" doesn't run by itself any more."
+        );
+        taken.automations.clear();
         let session = |title: &str, turn, prompts, approvals| TakenBackIn {
             session: "ahp-session:/a".into(),
             title: title.into(),

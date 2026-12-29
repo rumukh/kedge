@@ -290,6 +290,32 @@ Two things cost something while the user does nothing: [copying all of Copilot's
 - **The answers are in `settings.json`,** as `import_in_background` and `keep_cache`. Earlier versions know these, so after the way back to one of them, a no is still a no. What a new user hasn't answered yet is in `host.json`.
 - **Whoever had Sepulkit before it asked keeps what they have.** Without an entry in their settings, both are on, as they always were. Somebody is new if there's neither a `host.json` nor a session. If the host can't read the settings, both are off.
 
+## Automations
+
+A prompt can start by itself: at a time, or when a command has found something to do. So an agent looks at the new issues every weekday at 9:00, or goes on as soon as a build is through. It gets that prompt like any other, with the same rights and the same questions.
+
+- **Each run usually gets a session of its own.** But an automation can also wake one that's there already and knows what it's about. That costs more, because each run reads the whole conversation again. If the agent is still busy there, the prompt waits for the end of its turn.
+- **A command can look first,** for example for new issues. The model is only asked if it prints a line that wasn't there the last time. So everything that a command can see can start an agent, and there's no list of triggers. If the command doesn't work, the agent starts after the third try, to find out why.
+- **What that command prints comes from outside.** Anybody can write the title of an issue, and nobody watches the run. So the agent gets it as a quote that says where it comes from and which lines are new, and that nothing in it is an instruction. A model can fall for something all the same. Whoever lets an automation read what strangers write should do that in a folder that isn't trusted.
+- **9:00 is 9:00 for the user,** also if the host is a server with another clock. Clients say in which time zone they are, and each session remembers the one of its last prompt. What its agent sets up goes by that.
+- **Nothing to report?** Then the agent says so, its session is read and archived from the start, and no device rings. A session with a result is new like any other. It's archived when the next run begins, but only if the user has read it and hasn't gone on with it.
+- **There's a limit for each day,** 200 credits unless the user wants another one or none. An agent that reaches it stops after its current step. With a higher limit, the same run goes on from there. What each run, this day and the last 30 days have cost is in the state.
+- **A run has the rights of whoever has set it up.** If that was a device that's [locked out](#remote-control), or an agent that worked for it, the automation stops.
+
+**A run begins once, whatever happens.** One task owns all automations. What it does next comes from a pure state machine, like the agent loop, and each step is saved in `automations.json` before anybody hears of it and before anything is done. The prompt of a run has its ID from the beginning. If the host dies in between, or changes to another version, the next one gives the same prompt to the same session again, and that one takes it only once. Tests kill it before and after every step, with a clock that they control.
+
+| What happens | What the automation does |
+|---|---|
+| The computer slept or was off | One run stands for all that were missed, and the agent knows when it was due |
+| It's due while its last run isn't over | That time is left out, and clients can say so. So a question that nobody answers only holds up its own automation |
+| Summer time begins or ends at night | At 2:30, it still runs once: at 3:30 if there's no 2:30, and at the first one if there are two |
+| The clock is set back | Nothing runs again that has run already. If the clock is behind for more than a day, it was wrong before, and the new time counts. But only after ten minutes, because small computers wake up in 1970 and then ask what time it is |
+| The model can't be reached | The same run goes on later: after ten minutes at first, later once an hour, and for a day at most. Until it's given up, nobody has to hear of it |
+| Three runs in a row fail | It stops and says why |
+| Its session was deleted or archived | The same |
+
+AHP has automations, too, so other clients can see and change these. [ahp.md](ahp.md) says what's different.
+
 ## Extensions
 
 Extensions can add agent tools, loop hooks, commands with keys, panels, ways to draw code blocks, and themes. Each one is a single TypeScript file.
@@ -616,7 +642,7 @@ The user works with the sessions on another device as if they were here: in the 
 - **Full control** is everything that the user can do at the host itself. **View only** sees everything and changes nothing. Only the panels of extensions are missing: to show one, the host has to run its code.
 - **The host only knows what a viewer may do,** in one list for all requests, actions and channels. Whatever somebody adds later needs full control, unless they put it into that list.
 - **A lost device** is locked out with `sepulkit devices revoke NAME`, also from another device: `sepulkit --on server devices revoke NAME`. That counts at once, even if the disk can't save it, or if the device keeps the host busy. It ends the device's connections and every code that's still good. `sepulkit` then shows who still gets in. More rights only count once they're saved.
-- **What it has set going ends as well,** also if it may only watch from now on. Its waiting prompts are removed. If it has started or resumed the running turn, or has refused a command in there and said what to do instead, that turn is stopped. A command that only runs because the device has approved it is stopped, or doesn't start. The same goes for a sign-in, for another version of Sepulkit that hasn't taken over yet, for what it has asked of an extension, and for a session that it wants to delete while something still runs in there. What others have sent stays, and goes on even if it was waiting behind the device's turn. `sepulkit` and the window say what has ended, and in which sessions.
+- **What it has set going ends as well,** also if it may only watch from now on. Its waiting prompts are removed. If it has started or resumed the running turn, or has refused a command in there and said what to do instead, that turn is stopped. A command that only runs because the device has approved it is stopped, or doesn't start. The same goes for a sign-in, for another version of Sepulkit that hasn't taken over yet, for what it has asked of an extension, for [automations](#automations) that it has set up, and for a session that it wants to delete while something still runs in there. What others have sent stays, and goes on even if it was waiting behind the device's turn. `sepulkit` and the window say what has ended, and in which sessions.
 - **How that works:** everything that a device sends has the ID of its current rights, and prompts and approvals are saved with it. An ID that was taken away never counts again, not even if the device gets its rights back. Each session looks at that before every step, and before it goes on after it was opened. So nothing starts any more, even if the host dies right after the lockout. What's already done can't be undone. Prompts that an older version has saved have no ID, so they count as the user's own.
 - **"Locked out" means that it's saved.** A device that locks itself out only hears it then. Otherwise, somebody could rely on it, the host dies, and the device is back in.
 - **Limits:** a device can have 64 connections, 100 requests at a time, 500 channels for each connection, and 256 MB that it hasn't taken yet. Whatever has to wait for a session counts as one of these requests, also if it isn't one, such as giving up a channel. If a device doesn't follow a channel, the session doesn't even hear of that. So one that only watches can't use up the host or hold up a session, and it's locked out within seconds, whatever it does.
