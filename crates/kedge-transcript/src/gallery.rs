@@ -15,10 +15,10 @@ use std::{
 use ahp_types::{
     commands::{ContentEncoding, ResourceReadParams, ResourceReadResult},
     common::Uri,
-    state::{MessageAttachment, ToolResultContent},
+    state::{MessageAttachment, ResourceResponsePart, ToolResultContent},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
-use kedge_link::extension::{self, ImageExtra};
+use kedge_link::extension::{self, ImageExtra, ImageInText};
 
 use crate::{contents::Read, safe};
 
@@ -44,6 +44,10 @@ const LEAST: f32 = 1.8;
 /// An image whose size nobody knows gets a place with these proportions. It stays like that when the
 /// image is there, so that nothing moves.
 const USUAL: f32 = 1.5;
+
+/// The place of an image that will never be there. All it needs is a line for its name, and one that
+/// says why.
+const MISSING: (f32, f32) = (24.0, 3.4);
 
 /// The place of an image that the agent has only looked at. It's narrower if there's no space for
 /// three of them.
@@ -240,6 +244,34 @@ impl Image {
         ))
     }
 
+    /// The same for a part of an answer. `about` is what its address says about it.
+    pub fn shown(part: &ResourceResponsePart, about: Option<&ImageInText>) -> Option<Self> {
+        let is_it = is_image(part.content_type.as_deref()?);
+        let uri = about.map_or(&part.uri, |about| &about.content);
+        let source = Source::new(uri, part.nonce.as_deref()).filter(|_| is_it)?;
+        let address = about.map_or("", |about| &about.address);
+        let name = address.rsplit(['/', '\\']).next().unwrap_or_default();
+        let size = about.and_then(|about| about.size);
+        Some(Self::new(
+            source,
+            name,
+            size.map(|it| (it.width, it.height)),
+        ))
+    }
+
+    /// Whether it's certain that nobody will ever see it.
+    fn is_missing(&self) -> bool {
+        matches!(&self.source, Source::Far(read) if extension::is_missing(&read.uri))
+    }
+
+    /// With this name, if it isn't empty.
+    pub fn named(self, name: &str) -> Self {
+        match name.trim().is_empty() {
+            true => self,
+            false => Self::new(self.source, name, self.size),
+        }
+    }
+
     /// The same for something that a call has returned.
     pub fn returned(part: &ToolResultContent, name: &str) -> Option<Self> {
         let source = match part {
@@ -368,6 +400,7 @@ fn large(images: &[Image], width: f32, font: f32) -> Places {
     let sizes = images.iter().map(|image| {
         let size = match image.size {
             Some(size) => fit(size, (width, highest)),
+            None if image.is_missing() => (MISSING.0 * font, MISSING.1 * font),
             None => {
                 let width = width.min(highest * USUAL);
                 (width, width / USUAL)
@@ -528,6 +561,13 @@ mod tests {
             (None, 300.0, (300.0, 200.0)),
         ] {
             assert_eq!(sizes(&[size], width), [expected], "{size:?} in {width}");
+        }
+        // Nobody needs so much space for one that will never be there.
+        let missing = Source::new(extension::MISSING, None).unwrap();
+        let missing = [Image::new(missing, "a.png", None)];
+        for (width, expected) in [(864.0, 384.0), (300.0, 300.0)] {
+            let place = places(Kind::Large, &missing, width, FONT).images[0].1;
+            assert_eq!((place.width, place.height.round()), (expected, 54.0));
         }
     }
 

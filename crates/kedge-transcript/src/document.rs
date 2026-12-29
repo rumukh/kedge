@@ -254,33 +254,34 @@ impl Document {
     }
 
     /// The images that belong together with one of this row: those of the call or of the group, or all
-    /// of the prompt. `at` is its number in the row.
+    /// that the prompt or the answers of this turn have. `at` is its number in the row.
     pub fn look_at(&self, index: usize, at: usize) -> Option<Look> {
-        let images = |row: &Row| -> Vec<Image> {
+        let images = |row: &Row| {
             let images = row.content.images();
             images.map_or(Vec::new(), |(_, images)| images.to_vec())
         };
         let row = self.rows.get(index)?;
-        let at = Some(at).filter(|at| *at < images(row).len())?;
-        if !matches!(&*row.content, Content::Prompt(_)) {
-            let images = images(row);
-            return Some(Look { images, at });
+        let own = images(row);
+        if at >= own.len() {
+            return None;
         }
-        let is_same = |other: &&Row| {
-            let is_prompt = matches!(&*other.content, Content::Prompt(_));
-            is_prompt && other.key.turn == row.key.turn
+        let is_together = |other: &Row| {
+            matches!(
+                (&*row.content, &*other.content),
+                (Content::Prompt(_), Content::Prompt(_))
+                    | (Content::Block { .. }, Content::Block { .. })
+            )
         };
-        let before = self.rows[..index].iter().rev().take_while(is_same);
-        let start = index - before.count();
-        let all = self.rows[start..].iter().take_while(is_same);
-        Some(Look {
-            at: at
-                + self.rows[start..index]
-                    .iter()
-                    .map(|it| images(it).len())
-                    .sum::<usize>(),
-            images: all.flat_map(images).collect(),
-        })
+        let (_, turn) = self.turn_of(row.key)?;
+        let others = |rows: Range<usize>| {
+            let rows = self.rows[rows].iter().filter(|other| is_together(other));
+            rows.flat_map(images).collect::<Vec<Image>>()
+        };
+        let mut all = others(turn.start..index);
+        let at = all.len() + at;
+        all.extend(own);
+        all.extend(others(index + 1..turn.end));
+        Some(Look { images: all, at })
     }
 
     /// The row with the buttons of the first question that waits for an answer.

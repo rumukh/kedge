@@ -259,6 +259,101 @@ fn images_that_the_agent_has_made_are_large() {
     );
 }
 
+#[test]
+fn an_image_is_where_the_answer_has_it() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Draw");
+    chat.say(
+        "Here it is:\n![A cat](out/cat.png)\nAnd more:\n\n- ![One](1.png)\n- See ![Two](2.png)\n\n\
+         |a|b|\n|-|-|\n|![](3.png)|![Web](https://example.com/4.png)|\n\n![Gone](5.png)",
+    );
+    follower.check(&chat);
+    let words = [
+        "=> Draw",
+        "#text Here it is:",
+        "text Image: A cat",
+        "text And more:",
+        ":text Image: One",
+        ",text See Image: Two",
+        ":table ",
+        ":text Image: Gone",
+        ":working",
+    ];
+    assert_eq!(show(&follower.document), words);
+    for (address, blob) in [
+        ("out/cat.png", "aa"),
+        ("1.png", "bb"),
+        ("2.png", "cc"),
+        ("3.png", "dd"),
+        ("another.png", "ee"),
+    ] {
+        chat.find_image(address, &format!("x:/{blob}"), Some((400, 300)));
+        follower.check(&chat);
+    }
+    let found = [
+        "=> Draw",
+        "#text Here it is:",
+        ",image <A cat 400x300>",
+        ",text And more:",
+        ":text Image: One <One 400x300>",
+        ",text See Image: Two <Two 400x300>",
+        ":table  <3.png 400x300>",
+        ":text Image: Gone",
+        // Nobody knows where this one belongs.
+        ":Large <another.png 400x300>",
+        ":working",
+    ];
+    assert_eq!(show(&follower.document), found);
+
+    // The answer goes on after them.
+    let id = chat.say("They're **ni");
+    follower.check(&chat);
+    chat.more(&id, "ce**: ![Last](6.png)");
+    follower.check(&chat);
+    chat.find_image("6.png", "x:/ff", Some((400, 300)));
+    follower.check(&chat);
+    let rows = show(&follower.document);
+    assert_eq!(rows[..9], found[..9]);
+    assert_eq!(rows[9], ":text They're nice: Image: Last <Last 400x300>");
+
+    // Whoever looks at one of them wants to see the others, too.
+    let row = follower.document.rows().iter();
+    let mut row = row.map(|row| row.content.images().map_or(0, |(_, images)| images.len()));
+    let one = row.position(|images| images > 0).unwrap() + 2;
+    let look = follower.document.look_at(one, 0).unwrap();
+    let names: Vec<&str> = look.images.iter().map(|image| &*image.name).collect();
+    assert_eq!(names, ["A cat", "One", "Two", "3.png", "Last"]);
+    assert_eq!(look.at, 1);
+}
+
+/// Another program can have a content in an answer without saying where it belongs.
+#[test]
+fn an_image_can_be_a_part_of_an_answer() {
+    let mut chat = Chat::default();
+    chat.prompt("Draw");
+    chat.say("Here it is.");
+    for (uri, kind) in [
+        ("x:/cat", "image/png"),
+        ("https://example.com/cat.png", "image/png"),
+        ("x:/cat.pdf", "application/pdf"),
+    ] {
+        chat.part(json!({ "kind": "contentRef", "uri": uri, "contentType": kind }));
+    }
+    chat.end(1_000);
+    let quiet = "A content that Kedge can't show yet";
+    check(
+        &Document::new(&chat.state),
+        &[
+            "=> Draw",
+            "#text Here it is.",
+            ":Large <Image>",
+            &format!(":Quiet {quiet} (image/png)"),
+            &format!(":Quiet {quiet} (application/pdf)"),
+        ],
+    );
+}
+
 /// Nobody would look for them in what a call has returned.
 #[test]
 fn images_that_the_agent_shows_are_large() {
