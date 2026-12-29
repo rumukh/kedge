@@ -546,9 +546,13 @@ fn prompts_wait_in_a_queue() {
         let all = [&["prompt", &session, "--no-wait"], arguments].concat();
         fine(&rig, &all)
     };
-    for name in ["One", "Two", "Three"] {
+    for name in ["One", "Two"] {
         send(&[name]);
     }
+    // An agent that has something to say waits for the end of the turn, too.
+    let mut command = rig.sepulkit(&["prompt", &session, "--no-wait", "Three"]);
+    let sent = end(start(command.env(AGENT_MARK, "1")));
+    assert_eq!(sent.code, 0, "{sent:?}");
     let queue = |change: &[&str]| fine(&rig, &[&["queue", &session], change].concat());
     assert_eq!(queue(&[]), "1. One\n2. Two\n3. Three\n");
     assert_eq!(queue(&["order", "3", "1"]), "1. Three\n2. One\n3. Two\n");

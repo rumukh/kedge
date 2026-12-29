@@ -454,6 +454,10 @@ fn waiting_prompts_can_be_put_in_another_order() {
 const OVERTAKEN: &str = "Result!: Not run: a new prompt came before this had begun. If it's still \
      right after that, make the call again.";
 
+/// Comes before a new prompt.
+const NOT_DONE: &str = "Sepulkit: A new prompt came before you were done. What was left to do still \
+     counts, unless the prompt changes it.";
+
 #[test]
 fn what_is_running_ends_before_a_new_prompt_takes_over() {
     let mut rig = Rig::new();
@@ -472,6 +476,7 @@ fn what_is_running_ends_before_a_new_prompt_takes_over() {
         sent[2..],
         [
             "Result: built",
+            NOT_DONE,
             "User: wait, use make",
             "Sepulkit: An extension was rolled back."
         ]
@@ -494,7 +499,10 @@ fn nothing_else_begins_before_a_new_prompt() {
     let delete = vec![call("shell", "{\"rm\":1}")];
     rig.answer(request, delete, StopReason::ToolCalls);
     let sent = rig.reply(vec![call("edit", "{\"n\":1}"), call("edit", "{\"n\":2}")]);
-    assert_eq!(sent[2..], [OVERTAKEN, "User: don't delete anything"]);
+    assert_eq!(
+        sent[2..],
+        [OVERTAKEN, NOT_DONE, "User: don't delete anything"]
+    );
 
     // This time, the first of two is running, and even the host dies.
     rig.check(false, None);
@@ -504,8 +512,8 @@ fn nothing_else_begins_before_a_new_prompt() {
     let begins = |action: &Action| matches!(action, Action::Check(_) | Action::Run(_));
     assert!(!rig.actions.iter().any(begins), "{:?}", rig.actions);
     let sent = rig.reply(vec![text("ok")]);
-    assert!(sent[5].starts_with("Result!: Outcome unknown"), "{sent:?}");
-    assert_eq!(sent[6..], [OVERTAKEN, "User: leave it"]);
+    assert!(sent[6].starts_with("Result!: Outcome unknown"), "{sent:?}");
+    assert_eq!(sent[7..], [OVERTAKEN, NOT_DONE, "User: leave it"]);
     for (turn, end) in [(1, TurnEnd::Steered), (2, TurnEnd::Steered)] {
         assert_eq!(rig.turn(turn).head.ended.unwrap().end, end);
     }
@@ -527,9 +535,27 @@ fn what_runs_side_by_side_ends_before_a_new_prompt() {
     let sent = rig.reply(vec![text("ok")]);
     assert_eq!(
         sent[2..],
-        ["Result: 1", "Result: 2", OVERTAKEN, OVERTAKEN, "User: wait"]
+        [
+            "Result: 1",
+            "Result: 2",
+            OVERTAKEN,
+            OVERTAKEN,
+            NOT_DONE,
+            "User: wait"
+        ]
     );
     assert!(rig.actions.is_empty(), "{:?}", rig.actions);
+}
+
+#[test]
+fn an_agent_that_was_done_only_hears_the_new_prompt() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "hi", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    rig.send(say(2, "and now?", Delivery::Steer)).unwrap();
+    rig.answer(request, vec![text("hello")], StopReason::EndTurn);
+    let sent = rig.reply(vec![text("fine")]);
+    assert_eq!(sent, ["User: hi", "Model: hello", "User: and now?"]);
 }
 
 /// Whoever writes something new instead of answering has answered.
@@ -560,6 +586,7 @@ fn a_new_prompt_takes_the_place_of_an_answer() {
             "Result: two logs",
             "Result!: Not run: a new prompt came before anybody had allowed this. If it's still \
              right after that, make the call again.",
+            NOT_DONE,
             "User: only the logs"
         ]
     );
@@ -1627,7 +1654,7 @@ fn a_session_on_hold_starts_nothing_and_can_be_handed_over() {
     let sent = rig.reply(vec![text("ok")]);
     assert_eq!(sent[2], "Result: asked for a handover");
     assert!(sent[3].starts_with("Result!: partly Sepulkit had to stop this"));
-    assert_eq!(sent[4], "User: hm");
+    assert_eq!(sent[4..], [NOT_DONE, "User: hm"]);
 }
 
 /// What others are told when the model gets the next request.

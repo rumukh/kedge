@@ -53,6 +53,11 @@ pub(super) const OVERTAKEN: &str = "Not run: a new prompt came before this had b
 pub(super) const NOT_ANSWERED: &str = "Not run: a new prompt came before anybody had allowed this. \
      If it's still right after that, make the call again.";
 
+/// Comes before the prompt. Without it, some models take that for the next task, and forget what was
+/// left of the last one.
+pub(super) const NOT_DONE: &str = "A new prompt came before you were done. What was left to do still \
+     counts, unless the prompt changes it.";
+
 pub(super) const CANCELLED_BY_USER: &str =
     "The user stopped this before it was finished. What's above may be incomplete.";
 

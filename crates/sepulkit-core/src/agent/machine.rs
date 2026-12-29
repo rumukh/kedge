@@ -1129,6 +1129,9 @@ impl Agent {
 
         // The step has ended.
         if let Some(prompt) = self.state.next_steering().cloned() {
+            if !self.state.fresh.is_ending {
+                self.note(fx, turn.id, words::NOT_DONE, NoteReason::Steered);
+            }
             self.end_turn(fx, TurnEnd::Steered);
             return self.start_turn(fx, prompt);
         }
