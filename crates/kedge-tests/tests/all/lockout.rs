@@ -642,7 +642,9 @@ async fn a_viewer_cant_let_too_much_wait_for_a_session() {
     };
     assert_eq!(arrival(&pair.server.log()), None, "the import was too fast");
     viewer.until_imported(&talk).await;
-    let waiting = arrival(&pair.server.log()).unwrap();
+    // A thread of its own writes the log, so clients can hear of it first.
+    let has_arrived = || async { arrival(&pair.server.log()) };
+    let waiting = eventually("the arrival in the log", has_arrived).await;
     println!("{waiting} were waiting");
     assert!((1..=100).contains(&waiting), "{waiting}");
 }
