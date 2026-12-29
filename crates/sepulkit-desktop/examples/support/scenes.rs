@@ -1,0 +1,679 @@
+//! What's on the pictures.
+
+use std::{fs, path::PathBuf, time::Duration};
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, Focusable as _, Keystroke,
+    QuitMode, Window, WindowOptions, px, size,
+};
+use image::RgbaImage;
+use sepulkit_desktop::{
+    change::Versioned,
+    folder::Folder,
+    host::Host,
+    key::{HostId, SessionKey},
+    link::{Connection, Link, Update},
+    settings::{Appearance, Settings},
+    view::{self, frame::Frame, hosts::Hosts, look::Fonts, next::Here},
+};
+use sepulkit_link::{
+    devices::Rights,
+    place::Place,
+    remote::{key::DeviceKey, known},
+};
+use sepulkit_supervisor::{
+    state::{self, StateFile, Version},
+    version::{Manifest, Versions},
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::runtime::Runtime;
+
+use crate::{desktop, world};
+
+const WIDTH: f32 = 1_280.0;
+/// For scenes with that in their name.
+const NARROW: f32 = 560.0;
+const HEIGHT: f32 = 860.0;
+/// So that the pictures are also sharp on screens with small pixels. With more, the window would
+/// be larger than most screens, and Windows doesn't allow that.
+const SCALE: f32 = 1.5;
+
+struct Scene {
+    name: &'static str,
+    updates: fn() -> Vec<Update>,
+    /// The same for a host on another device.
+    there: fn() -> Vec<Update>,
+    /// What the user does then.
+    then: fn(&mut Frame, &mut Window, &mut Context<Frame>),
+    typed: &'static str,
+    keys: &'static [&'static str],
+}
+
+fn nothing() -> Vec<Update> {
+    Vec::new()
+}
+
+fn server(rights: &str, status: u32) -> Vec<Update> {
+    vec![
+        world::welcome(rights),
+        world::connected(),
+        world::about(world::signed_in()),
+        world::models(),
+        world::sessions_there(status),
+    ]
+}
+
+fn id_there(frame: &Frame, cx: &App) -> HostId {
+    let hosts = frame.hosts().read(cx);
+    let there = hosts.iter().find(|host| host.device.is_some());
+    there.expect("the server is there").id.clone()
+}
+
+fn open_there(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    let there = SessionKey::new(&id_there(frame, cx), world::SESSION);
+    frame.open(there, window, cx);
+}
+
+fn host() -> Vec<Update> {
+    vec![
+        world::connected(),
+        world::about(world::signed_in()),
+        world::models(),
+        world::sessions(1 | 32),
+    ]
+}
+
+fn with(mut updates: Vec<Update>, more: impl IntoIterator<Item = Update>) -> Vec<Update> {
+    updates.extend(more);
+    updates
+}
+
+fn finished() -> Vec<Update> {
+    finished_with(world::details(true, 82_400))
+}
+
+fn finished_with(details: Value) -> Vec<Update> {
+    let title = "Drafts survive a crash";
+    with(
+        host(),
+        [
+            world::session(title, details),
+            world::chat(&world::conversation()),
+        ],
+    )
+}
+
+fn images() -> Vec<Update> {
+    let title = "A picture for the start page";
+    with(
+        host(),
+        [
+            world::session(title, world::details(true, 61_000)),
+            world::chat(&world::images()),
+        ],
+    )
+}
+
+fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    let key = SessionKey::new(&HostId::here(), world::SESSION);
+    frame.open(key, window, cx);
+}
+
+/// Two versions for the page with the settings. The folder goes with the result.
+fn versions(runtime: &Runtime) -> (TempDir, Here) {
+    let folder = tempfile::tempdir().expect("there's a folder for temporary files");
+    let place = Place::new(folder.path()).expect("the folder has a name");
+    let versions = Versions::of(folder.path());
+    let known = [
+        (world::VERSION, world::NEWS),
+        ("20261227-1930-77ab01c", "Drafts survive a crash."),
+    ];
+    let known = known.map(|(name, about)| {
+        let version = Version::named(name);
+        let manifest = Manifest {
+            name: name.into(),
+            about: Some(about.into()),
+            source: Some(r"C:\work\sepulkit".into()),
+            branch: Some("main".into()),
+            commit: Some(name[name.len() - 7..].into()),
+            ..Manifest::default()
+        };
+        let folder = versions.folder(&version);
+        fs::create_dir_all(&folder).expect("the folder can be made");
+        let manifest = serde_json::to_vec(&manifest).expect("it's only text");
+        fs::write(folder.join("version.json"), manifest).expect("it can be written");
+        version
+    });
+    let [current, before] = known;
+    let state = state::State {
+        current: Some(current.clone()),
+        before: vec![before],
+        ..state::State::default()
+    };
+    let (mut file, _) = StateFile::open(&versions.state()).expect("it can be opened");
+    file.save(&state).expect("it can be written");
+    let here = Here {
+        versioned: Versioned::new(place, &versions.folder(&current)),
+        runtime: runtime.handle().clone(),
+    };
+    (folder, here)
+}
+
+const SCENES: &[Scene] = &[
+    Scene {
+        name: "conversation",
+        updates: finished,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "at-work",
+        updates: || {
+            let title = "Drafts survive a crash";
+            with(
+                host(),
+                [
+                    world::sessions(8),
+                    world::session(title, world::details(true, 104_000)),
+                    world::chat(&world::at_work()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "Use the same thread as for drafts",
+        keys: &[],
+    },
+    Scene {
+        name: "question",
+        updates: || {
+            let title = "Drafts survive a crash";
+            with(
+                host(),
+                [
+                    world::sessions(24),
+                    world::session(title, world::details(true, 121_000)),
+                    world::chat(&world::asking()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "new-session",
+        updates: host,
+        there: nothing,
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "begin-there",
+        updates: host,
+        there: || server("full", 1 | 32),
+        then: |frame, window, cx| {
+            let there = id_there(frame, cx);
+            frame.start(&there, None, window, cx);
+        },
+        typed: "",
+        keys: &["down"],
+    },
+    Scene {
+        name: "trust-there",
+        updates: host,
+        there: || server("full", 1 | 32),
+        then: |frame, window, cx| {
+            let there = id_there(frame, cx);
+            let folder = Folder::new("/srv/monitoring");
+            frame.start(&there, Some(folder), window, cx);
+        },
+        typed: "Tell me when the disk is nearly full",
+        keys: &[],
+    },
+    Scene {
+        name: "trust",
+        updates: host,
+        there: nothing,
+        then: |frame, window, cx| {
+            let folder = Folder::new(r"C:\work\website");
+            frame.start(&HostId::here(), Some(folder), window, cx);
+        },
+        typed: "The menu should also work with the keyboard",
+        keys: &[],
+    },
+    Scene {
+        name: "sign-in",
+        updates: || {
+            let code = json!({
+                "state": "waiting", "address": "https://github.com/login/device",
+                "code": "WDJB-MJHT",
+            });
+            vec![
+                world::connected(),
+                world::about(code),
+                Update::Sessions(Vec::new()),
+            ]
+        },
+        there: nothing,
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "no-host",
+        updates: || {
+            let problem = "The program sepulkit-host.exe isn't where it should be. Install Sepulkit \
+                           again.";
+            with(
+                host(),
+                [Update::Connection(Connection::NoHost(problem.into()))],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "images",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "image",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter"],
+    },
+    Scene {
+        name: "image-zoomed",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter", "pagedown", "1", "right"],
+    },
+    Scene {
+        name: "image-narrow",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter"],
+    },
+    Scene {
+        name: "image-transparent",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "end", "tab", "tab", "enter"],
+    },
+    Scene {
+        name: "image-damaged",
+        updates: images,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "end", "tab", "tab", "tab", "enter"],
+    },
+    Scene {
+        name: "models",
+        updates: finished,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "down", "tab"],
+    },
+    Scene {
+        name: "level-with-price",
+        updates: || finished_with(world::details_with_price()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m"],
+    },
+    Scene {
+        name: "level-with-price-elsewhere",
+        updates: || finished_with(world::details_with_price()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "up"],
+    },
+    Scene {
+        name: "commands",
+        updates: finished,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f1", "down"],
+    },
+    Scene {
+        name: "rename",
+        updates: finished,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f2"],
+    },
+    Scene {
+        name: "delete",
+        updates: finished,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f1", "d", "e", "l", "e", "t", "e", "enter"],
+    },
+    Scene {
+        name: "settings",
+        updates: finished,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-,"],
+    },
+    Scene {
+        name: "devices",
+        updates: || with(finished(), [world::guests()]),
+        there: || with(server("full", 1 | 32), [world::guests()]),
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-d"],
+    },
+    Scene {
+        name: "version",
+        updates: || {
+            let waits = world::about_with(world::signed_in(), world::waiting());
+            with(finished(), [waits])
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "imported",
+        updates: || {
+            let import = json!({ "from": "copilot", "client": "desktop" });
+            let details = json!({
+                "trusted": false, "modelMissing": true, "import": import,
+                "model": { "id": "gpt-5" },
+            });
+            let title = "Drafts survive a crash";
+            with(
+                host(),
+                [
+                    world::imported(title, details),
+                    world::chat(&world::conversation()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "sub-agents",
+        updates: || {
+            let title = "Drafts survive a crash";
+            with(
+                host(),
+                [
+                    world::imported(title, world::details(true, 82_400)),
+                    world::chat(&world::conversation()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f7", "down"],
+    },
+    Scene {
+        name: "another-device",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("full", 24),
+                [
+                    world::session(title, world::details(true, 121_000)),
+                    world::chat(&world::asking()),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "device-away",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("full", 1 | 32),
+                [
+                    world::session(title, world::details(true, 82_400)),
+                    world::chat(&world::conversation()),
+                    world::away(),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "Does it also work without a network?",
+        keys: &[],
+    },
+    Scene {
+        name: "only-watching",
+        updates: host,
+        there: || {
+            let title = "Drafts survive a crash";
+            with(
+                server("viewOnly", 8),
+                [
+                    world::session(title, world::details(true, 104_000)),
+                    world::chat(&world::at_work()),
+                ],
+            )
+        },
+        then: open_there,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "search",
+        updates: host,
+        there: nothing,
+        then: |frame, window, cx| {
+            let list = frame.list().clone();
+            list.update(cx, |list, cx| list.focus_search(window, cx));
+        },
+        typed: "the",
+        keys: &["down"],
+    },
+];
+
+pub fn draw(folder: PathBuf, only: Option<String>) {
+    fs::create_dir_all(&folder).expect("the folder can be made");
+    let application = gpui_kit::application()
+        .with_assets(view::icon::Pictures)
+        .with_quit_mode(QuitMode::Explicit);
+    let runtime = Runtime::new().expect("there can be threads");
+    let (_versions, here) = versions(&runtime);
+    application.run(move |cx| {
+        view::init(Settings::default(), Fonts::find(), true, cx);
+        cx.set_global(here);
+        cx.spawn(async move |cx| {
+            for (appearance, suffix) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {
+                for scene in SCENES {
+                    let name = format!("{}-{suffix}", scene.name);
+                    if only.as_ref().is_none_or(|only| name.contains(only)) {
+                        let picture = take(scene, appearance, cx).await;
+                        let path = folder.join(format!("{name}.png"));
+                        picture.save(&path).expect("the picture can be saved");
+                        println!("{}", path.display());
+                    }
+                }
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+async fn take(scene: &'static Scene, appearance: Appearance, cx: &mut AsyncApp) -> RgbaImage {
+    desktop::assert_hidden();
+    let opened = cx.update(|cx| {
+        let settings = Settings {
+            appearance,
+            ..Settings::default()
+        };
+        view::look::apply(&settings, cx.window_appearance(), cx);
+        cx.set_global(settings);
+        let options = WindowOptions {
+            show: false,
+            focus: false,
+            ..WindowOptions::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), Link::to_nowhere())));
+            cx.new(|cx| Frame::new(hosts, window, cx))
+        })
+    });
+    let (window, frame) = opened.await.expect("the window can be opened");
+    let width = match scene.name.contains("narrow") {
+        true => NARROW,
+        false => WIDTH,
+    };
+    enlarge(window, width, cx).await;
+    prepare(scene, window, &frame, cx).await;
+    let picture = window.update(cx, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let picture = window.render_to_image();
+        window.remove_window();
+        picture
+    });
+    let picture = picture.expect("the window is open");
+    picture.expect("it can be drawn")
+}
+
+/// Brings the window to a screen where everything is larger. It only gets a size when it's shown, and
+/// that never happens.
+async fn enlarge(window: AnyWindowHandle, width: f32, cx: &mut AsyncApp) {
+    let wanted = size(px(width), px(HEIGHT));
+    let _ = window.update(cx, |_, window, _| desktop::set_scale(window, SCALE));
+    let is_done = |_, window: &mut Window, _: &mut App| {
+        let has_scale = window.scale_factor() == SCALE;
+        if has_scale && window.viewport_size() != wanted {
+            window.resize(wanted);
+        }
+        has_scale && window.viewport_size() == wanted
+    };
+    while !window.update(cx, is_done).expect("the window is open") {
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+}
+
+async fn prepare(
+    scene: &'static Scene,
+    window: AnyWindowHandle,
+    frame: &Entity<Frame>,
+    cx: &mut AsyncApp,
+) {
+    let _ = window.update(cx, |_, window, cx| {
+        desktop::activate(window);
+        frame.update(cx, |frame, cx| {
+            let hosts = frame.hosts().clone();
+            hosts.update(cx, |hosts, cx| {
+                for update in (scene.updates)() {
+                    hosts.take(&HostId::here(), update, cx);
+                }
+                let there = (scene.there)();
+                if there.is_empty() {
+                    return;
+                }
+                let device = another_device();
+                hosts.set_devices(std::slice::from_ref(&device), cx);
+                for update in there {
+                    hosts.take(&HostId::of(&device.id()), update, cx);
+                }
+            });
+            (scene.then)(frame, window, cx);
+        });
+    });
+    wait(cx).await;
+    for character in scene.typed.chars() {
+        let _ = window.update(cx, |_, window, cx| {
+            if let Some(pane) = frame.read(cx).pane().cloned()
+                && !frame
+                    .read(cx)
+                    .list()
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            {
+                let editor = pane.read(cx).editor.focus_handle(cx);
+                window.focus(&editor, cx);
+            }
+            window.draw(cx).clear(cx);
+            let keystroke = Keystroke {
+                key: character.to_string(),
+                key_char: Some(character.to_string()),
+                ..Keystroke::default()
+            };
+            window.dispatch_keystroke(keystroke, cx);
+        });
+    }
+    for key in scene.keys {
+        let _ = window.update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            press(key, window, cx);
+        });
+    }
+    // Code gets its colours on another thread, and a question takes no answer at first.
+    for _ in 0..3 {
+        wait(cx).await;
+        let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+    }
+}
+
+fn another_device() -> known::Device {
+    let folder = tempfile::tempdir().expect("there's a place for a key");
+    let key = DeviceKey::load(folder.path()).expect("a key can be made");
+    known::Device {
+        name: "server".into(),
+        key: key.public(),
+        rights: Rights::Full,
+        addresses: Vec::new(),
+        last_seen: None,
+    }
+}
+
+async fn wait(cx: &AsyncApp) {
+    let time = Duration::from_millis(500);
+    cx.background_executor().timer(time).await;
+}
+
+fn press(key: &'static str, window: &mut Window, cx: &mut App) {
+    let mut keystroke = Keystroke::parse(key).expect("the key exists");
+    if key.chars().count() == 1 {
+        keystroke.key_char = Some(key.into());
+    }
+    window.dispatch_keystroke(keystroke, cx);
+}

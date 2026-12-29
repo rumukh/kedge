@@ -1,5 +1,5 @@
 // Expect TooSlow. Every step is short, but they never end.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 function again(): void {
   void Promise.resolve().then(again);

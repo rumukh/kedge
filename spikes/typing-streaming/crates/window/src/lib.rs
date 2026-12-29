@@ -117,7 +117,7 @@ pub fn open_prepared(
             size: size(width, height),
         })),
         titlebar: Some(TitlebarOptions {
-            title: Some("Kedge spike: typing while streaming".into()),
+            title: Some("Sepulkit spike: typing while streaming".into()),
             ..Default::default()
         }),
         focus: false,

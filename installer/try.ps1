@@ -1,4 +1,4 @@
-# Runs `test.ps1` as somebody who isn't an administrator, and who has never used Kedge. Only an
+# Runs `test.ps1` as somebody who isn't an administrator, and who has never used Sepulkit. Only an
 # administrator can make a new user, so this is for the computers of CI.
 
 param(

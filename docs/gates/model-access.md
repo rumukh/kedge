@@ -6,10 +6,10 @@ Tested on 25 and 26 December 2026 with Copilot SDK 2.0.17-preview.9 and Copilot 
 
 Two facts differ from what the design assumes. The owner should accept them before anything is built on this:
 
-1. **The call is off by default.** Without a switch, the runtime refuses `session.provider.getEndpoint` with this message: `To enable this API, set COPILOT_ALLOW_GET_PROVIDER_ENDPOINT=true`. The SDK's documentation doesn't mention the switch. In the SDK's repository it only appears in a test setup (`rust/tests/support/e2e_support.rs`). Microsoft's [TypeAgent](https://github.com/microsoft/TypeAgent) (MIT) relies on the same switch in the same way (`ts/packages/aiclient/src/copilotSettings.ts`). The call itself is marked experimental. If GitHub closes it, Kedge loses all model access at once.
-2. **The credential isn't short-lived.** Kedge gets the user's own GitHub OAuth token, the one the Copilot CLI signed in with. No model reported an expiry. Such a token works until someone revokes it or nobody uses it for a year.
+1. **The call is off by default.** Without a switch, the runtime refuses `session.provider.getEndpoint` with this message: `To enable this API, set COPILOT_ALLOW_GET_PROVIDER_ENDPOINT=true`. The SDK's documentation doesn't mention the switch. In the SDK's repository it only appears in a test setup (`rust/tests/support/e2e_support.rs`). Microsoft's [TypeAgent](https://github.com/microsoft/TypeAgent) (MIT) relies on the same switch in the same way (`ts/packages/aiclient/src/copilotSettings.ts`). The call itself is marked experimental. If GitHub closes it, Sepulkit loses all model access at once.
+2. **The credential isn't short-lived.** Sepulkit gets the user's own GitHub OAuth token, the one the Copilot CLI signed in with. No model reported an expiry. Such a token works until someone revokes it or nobody uses it for a year.
 
-The runtime also has a bug that matters for Kedge's headless Linux host: **without a keyring it can't sign out,** and the token stays on disk as plain text. See [Signing out](#signing-out).
+The runtime also has a bug that matters for Sepulkit's headless Linux host: **without a keyring it can't sign out,** and the token stays on disk as plain text. See [Signing out](#signing-out).
 
 ## Criteria
 
@@ -38,7 +38,7 @@ How they were tested:
 
 - **Transport** isn't reported for any model. HTTP with server-sent events works for all of them. For GPT see [WebSocket](#websocket-for-gpt).
 - **The base URL** depends on the user's Copilot plan. Don't hard-code it.
-- **`auto`** is in the model list but can't be called directly (400). Kedge has to hide it.
+- **`auto`** is in the model list but can't be called directly (400). Sepulkit has to hide it.
 - **The model list** has all that's needed for each model: effort levels, kind of thinking, context size and prices.
 
 ## Identity
@@ -49,10 +49,10 @@ The SDK returns these headers and says that callers must send them:
 |---|---|
 | `Copilot-Integration-Id` | `copilot-sdk` |
 | `Copilot-Harness-Id` | `copilot-sdk` |
-| `Editor-Version` | `kedge/0.0.0`, the name Kedge gives when it connects |
+| `Editor-Version` | `sepulkit/0.0.0`, the name Sepulkit gives when it connects |
 | `User-Agent` | `copilot/1.0.130-9 (win32 unknown) term/unknown` |
 
-This is honest: SDK plus Kedge. It depends on which program is started, though. The `copilot` command-line program returns `copilot-developer-cli` instead, which would pass Kedge off as the official CLI. **Kedge should only ever start `copilot-runtime`.**
+This is honest: SDK plus Sepulkit. It depends on which program is started, though. The `copilot` command-line program returns `copilot-developer-cli` instead, which would pass Sepulkit off as the official CLI. **Sepulkit should only ever start `copilot-runtime`.**
 
 ## Thinking blocks and model switches
 
@@ -85,7 +85,7 @@ It works on our own requests from the second call on:
 - **GPT-6.2 and later never cache `instructions`** ([OpenAI's documentation](https://developers.openai.com/api/docs/guides/prompt-caching)). With the system prompt in that field, GPT-6.2 Sol cached nothing. As a `developer` message at the start of `input`, 99% came from the cache and a call cost 0.10 instead of 1.3 AI credits.
 - **Changing the effort** loses part of Claude's cache, but not its thinking.
 - **Every reply states its exact cost** in `copilot_usage`. It matched the prices in the model list.
-- **Haiku 5.5 gets five times as expensive** when the input exceeds 100,000 tokens. Other models have such steps, too, and Kedge [stays below them](../design.md#context) unless the user wants something else.
+- **Haiku 5.5 gets five times as expensive** when the input exceeds 100,000 tokens. Other models have such steps, too, and Sepulkit [stays below them](../design.md#context) unless the user wants something else.
 
 ## WebSocket for GPT
 
@@ -106,21 +106,21 @@ It also makes things more complicated:
 - **Just trying isn't safe.** Grok accepts the connection and then answers `internal server error`.
 - **One connection per model.** Copilot answers `the model cannot be changed after a WebSocket connection is established`.
 - **Idle connections end after 5 minutes,** 299 s in both tests. OpenAI's documentation also limits each one to 60 minutes. After a reconnect, the whole history has to be sent once. The prompt cache still applies.
-- **Errors can contain the user's quota.** Kedge shouldn't log them as they are.
+- **Errors can contain the user's quota.** Sepulkit shouldn't log them as they are.
 
 **Suggestion:** build Phase 1 on HTTP, which every model supports. Add WebSocket for GPT later, with HTTP as the fallback.
 
 ## Credentials
 
 - **Lifetime.** Asking again returns the same token, even after the runtime restarts. One token kept working for 80 minutes without asking again, until the test ended.
-- **Renewal** therefore helps only if the user has signed in again in the meantime. After a second 401, Kedge has to ask the user to sign in.
-- **Reach.** The Copilot CLI uses the same token for other GitHub features, so it opens more than model calls. Its exact permissions weren't checked. Kedge should hold it in memory only, keep it out of logs and never give it to extensions.
+- **Renewal** therefore helps only if the user has signed in again in the meantime. After a second 401, Sepulkit has to ask the user to sign in.
+- **Reach.** The Copilot CLI uses the same token for other GitHub features, so it opens more than model calls. Its exact permissions weren't checked. Sepulkit should hold it in memory only, keep it out of logs and never give it to extensions.
 - **Source.** `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN` win over the stored sign-in. Without one, the runtime falls back to the GitHub CLI's sign-in. The spike removes these variables.
 - **Many machines.** GitHub keeps ten tokens per user, app and set of permissions. An eleventh sign-in revokes an older one ([documentation](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/token-expiration-and-revocation)).
 
 ### Signing in without a desktop
 
-The runtime issues a code (`account.authenticate`), and the user enters it at `github.com/login/device` on any device. The Linux runtime noticed the approval by itself within a minute. An unused code expires after 15 minutes with `Device code expired before authorization completed`, and Kedge has to ask for a new one.
+The runtime issues a code (`account.authenticate`), and the user enters it at `github.com/login/device` on any device. The Linux runtime noticed the approval by itself within a minute. An unused code expires after 15 minutes with `Device code expired before authorization completed`, and Sepulkit has to ask for a new one.
 
 Without a keyring, the runtime asks whether it may save the token as plain text. If allowed, it goes into `~/.copilot/config.json`, which only that user can read. Later starts of the runtime were signed in without asking.
 
@@ -157,9 +157,9 @@ These are 12 starts each, on an 8-core PC at about half load. The slowest start 
 
 **Downloading the official one.** GitHub publishes `github-copilot-<version>-<platform>.tgz` with checksums in the [Copilot CLI releases](https://github.com/github/copilot-cli/releases), about 160 to 190 MB. The scripts `get-runtime.ps1` and `get-runtime.sh` do this in a few seconds and check a pinned hash.
 
-**Suggestion:** pin one version per Kedge release, download it on first use, check the hash and keep only the two files and the licence.
+**Suggestion:** pin one version per Sepulkit release, download it on first use, check the hash and keep only the two files and the licence.
 
-The runtime's licence would allow shipping unmodified copies inside another application. Not doing so is Kedge's choice.
+The runtime's licence would allow shipping unmodified copies inside another application. Not doing so is Sepulkit's choice.
 
 ## What else Phase 1 has to handle
 
@@ -167,9 +167,9 @@ The runtime's licence would allow shipping unmodified copies inside another appl
 - **Missing usage.** GPT replies that hit the output limit sometimes came without token counts.
 - **End of stream.** Copilot ends Claude's streams with an extra `[DONE]` line.
 - **400 instead of 401.** The server answers 400 to a credential in the wrong format.
-- **Leftover sessions.** `getEndpoint` needs a session, and even an unused one leaves a folder in the user's Copilot history. Kedge has to delete it through the SDK. The importer should skip sessions with `client_name: kedge`.
+- **Leftover sessions.** `getEndpoint` needs a session, and even an unused one leaves a folder in the user's Copilot history. Sepulkit has to delete it through the SDK. The importer should skip sessions with `client_name: sepulkit`.
 - **Telemetry.** The runtime sends its own unless `COPILOT_TELEMETRY_DISABLED=true` is set.
-- **SDK features.** `default-features = false` is enough. It adds no runtime, no download during the build and no OpenSSL. Kedge then starts the process itself. The SDK can't pass Kedge's name that way, so the spike makes the `connect` call by hand.
+- **SDK features.** `default-features = false` is enough. It adds no runtime, no download during the build and no OpenSSL. Sepulkit then starts the process itself. The SDK can't pass Sepulkit's name that way, so the spike makes the `connect` call by hand.
 - **TLS.** `rustls` marks `ring` as deprecated. `aws-lc-rs` passes our licence check too.
 
 ## What it means for the design
@@ -178,9 +178,9 @@ The runtime's licence would allow shipping unmodified copies inside another appl
 2. **Renewal.** Ask the runtime once after a refusal, then ask the user to sign in. Keep the code that renews before an expiry, in case one is reported later.
 3. **Rule 4 stays, for a better reason.** Edited history isn't rejected, it silently costs the newest Claude models their thinking. Check it in tests with Haiku 5.5 in strict mode.
 4. **Start only `copilot-runtime`,** never the `copilot` program.
-5. **Stop the runtime after use.** Start it when Kedge starts or when a model is used for the first time.
-6. **Signing out on the Linux host needs Kedge's own code.** Suggestion: give the runtime a separate folder there and delete it when the user signs out. Tell the user that GitHub accepts the token until it's revoked.
-7. **Transport.** The endpoint doesn't report one, so Kedge has to choose. HTTP works for everything, WebSocket is a later improvement for GPT.
+5. **Stop the runtime after use.** Start it when Sepulkit starts or when a model is used for the first time.
+6. **Signing out on the Linux host needs Sepulkit's own code.** Suggestion: give the runtime a separate folder there and delete it when the user signs out. Tell the user that GitHub accepts the token until it's revoked.
+7. **Transport.** The endpoint doesn't report one, so Sepulkit has to choose. HTTP works for everything, WebSocket is a later improvement for GPT.
 8. **A plan B is missing.** v1 has no other provider if GitHub closes the switch. That's a decision for the owner.
 
 ## Licences
@@ -204,7 +204,7 @@ You need a Copilot subscription and a sign-in through the Copilot CLI, or use `l
 ```sh
 cd spikes/model-access
 bash get-runtime.sh        # Windows: .\get-runtime.ps1
-export KEDGE_RUNTIME=...   # the script prints this line
+export SEPULKIT_RUNTIME=...   # the script prints this line
 cargo run -- task claude-haiku-5.5 gpt-6-luna gemini-4-neon
 cargo run -- switch claude-haiku-5.5 gpt-6-luna gemini-4-neon
 cargo run -- renew claude-haiku-5.5 gpt-6-luna gemini-4-neon

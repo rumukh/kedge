@@ -24,7 +24,7 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-# GPUI brings the first two outside of Windows. MPL-2.0 only covers their own files, so Kedge's licence
+# GPUI brings the first two outside of Windows. MPL-2.0 only covers their own files, so Sepulkit's licence
 # stays as it is. The owner has agreed to `option-ext`, which becomes a part of the program.
 # `cbindgen` only runs while GPUI is built for macOS.
 exceptions = [
@@ -43,7 +43,7 @@ allow-wildcard-paths = true
 [advisories]
 yanked = "deny"
 ignore = [
-    # Another program of the same user can cut Kedge off from D-Bus on Linux, so file dialogs would
+    # Another program of the same user can cut Sepulkit off from D-Bus on Linux, so file dialogs would
     # stop working. Only zbus 6.9 has the fix, and GPUI 0.3 needs zbus 5.
     "RUSTSEC-2026-0724",
 ]

@@ -1,4 +1,4 @@
-import { assert, column, panel, text, type Child } from "kedge";
+import { assert, column, panel, text, type Child } from "sepulkit";
 
 // Syntax that TypeScript adds or that is new in JavaScript. All of it has to survive the way from
 // the type check to the engine.

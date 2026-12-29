@@ -1,6 +1,6 @@
 // Expect NoReply. Reversing takes minutes inside the engine, where nothing asks whether it should
 // stop. Only ending the process helps.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 export default panel({
   title: "Hostile",

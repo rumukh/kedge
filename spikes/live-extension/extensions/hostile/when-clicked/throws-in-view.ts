@@ -1,5 +1,5 @@
 // Expect Threw. Without a picture of its new state, the panel would stay stuck on the old one.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 function check(clicks: number): number {
   if (clicks === 1000) throw new Error("view is broken");

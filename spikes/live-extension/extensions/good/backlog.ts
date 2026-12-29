@@ -1,4 +1,4 @@
-import { assert, button, column, input, list, panel, row, text, type Tone } from "kedge";
+import { assert, button, column, input, list, panel, row, text, type Tone } from "sepulkit";
 
 /** Changed by the measurement, so that every version is new. */
 const VERSION: number = 0;

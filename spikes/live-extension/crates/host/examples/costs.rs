@@ -43,7 +43,7 @@ fn build(source: &str) -> String {
 /// A list with a button and two texts in every row.
 fn list_of(rows: usize) -> String {
     let source = format!(
-        r#"import {{ button, column, list, panel, row, text }} from "kedge";
+        r#"import {{ button, column, list, panel, row, text }} from "sepulkit";
         const items = Array.from({{ length: {rows} }}, (_, id) => ({{ id, title: `Item number ${{id}}` }}));
         export default panel({{
           title: "Rows",

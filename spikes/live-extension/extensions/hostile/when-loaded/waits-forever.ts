@@ -1,5 +1,5 @@
 // Expect Threw. The module never finishes.
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 await new Promise(() => {});
 

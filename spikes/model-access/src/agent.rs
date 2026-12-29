@@ -294,7 +294,7 @@ mod tests {
         ] {
             let runtime = runtime(5);
             let path = std::env::temp_dir().join(format!(
-                "kedge-agent-{}-{succeeds}.jsonl",
+                "sepulkit-agent-{}-{succeeds}.jsonl",
                 std::process::id()
             ));
             let _ = std::fs::remove_file(&path);

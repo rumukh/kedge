@@ -73,7 +73,7 @@ impl Lab {
         log: &Path,
         job: Option<&Job>,
     ) -> io::Result<Process> {
-        let variables = [("KEDGE_ROOT", self.root.0.display().to_string())];
+        let variables = [("SEPULKIT_ROOT", self.root.0.display().to_string())];
         let output = File::create(log)?;
         let arguments: Vec<String> = arguments.iter().map(|text| text.to_string()).collect();
         let what = What::Program(program, &arguments);

@@ -10,7 +10,7 @@ use crate::platform;
 
 /// The process ran out of memory.
 pub const OUT_OF_MEMORY: i32 = 86;
-/// Kedge's own code in the process panicked.
+/// Sepulkit's own code in the process panicked.
 pub const PANICKED: i32 = 87;
 
 /// Has to be the first thing the program does.
