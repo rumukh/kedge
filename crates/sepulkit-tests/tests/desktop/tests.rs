@@ -299,6 +299,8 @@ pub const ON_REQUEST: &[Test] = &[
         Process::start(&rig, "look").finish();
     }),
     ("live_extension", extensions::a_real_model_extends_the_app),
+    #[cfg(windows)]
+    ("record_demo", crate::demo::record),
     ("live_task", || {
         let rig = Rig::new();
         let host = real_host();
@@ -349,6 +351,8 @@ pub fn play(part: &str) {
     match part {
         #[cfg(windows)]
         "program" => program(),
+        #[cfg(windows)]
+        "demo" => crate::demo::play(),
         "a_whole_task" => play_with(a_whole_task),
         "now_or_later" => play_with(now_or_later),
         "waiting" => play_with(waiting),

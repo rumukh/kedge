@@ -2,6 +2,15 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
+<!-- crates/sepulkit-tests/tests/desktop/demo.rs says how to record this again. -->
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/pictures/demo-still.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/demo-dark.webp">
+  <img src="docs/pictures/demo-light.webp" width="868" alt="An agent runs the 240 tests of a small shop, which takes minutes. Meanwhile, somebody asks for a panel with a small square for each test, and it's there without a restart. The panel's next version is all red and hangs, and a few seconds later, the one before is back by itself. The tests went on all the time, and in the end, all of them have passed.">
+</picture>
+
+<sub>The app, the agent (GPT-6 Luna) and its extension are real. The tea shop is made up, and a script does the typing. All of it took almost four minutes. Where you'd only wait, time runs faster or is cut, as the clock shows.</sub>
+
 > **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. It's new, so expect rough edges, and tell us about them in the [issues](https://github.com/rumukh/sepulkit/issues).
 
 The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stanisław Lem's *The Star Diaries*. The encyclopedia there only says *see Sepulkaria*, which says *see Sepuling*, which says *see Sepulka*. An app that builds itself seemed to belong in that circle.
