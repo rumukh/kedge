@@ -43,7 +43,13 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{hub::Hub, names, rpc::Fault, session::now, shared::AboutDevices};
+use crate::{
+    hub::{Hub, tell_end},
+    names,
+    rpc::Fault,
+    session::now,
+    shared::AboutDevices,
+};
 
 /// In the host's folder.
 const FILE: &str = "devices.json";
@@ -693,6 +699,7 @@ impl Known {
             let connections = self.connections.iter().enumerate();
             let oldest = connections.min_by_key(|(_, it)| it.traffic.arrivals.last());
             let Some((at, _)) = oldest else { return };
+            tell_end(None, "its device has too many of them", &self.saved.name);
             self.connections.swap_remove(at).end.cancel();
         }
     }
@@ -738,6 +745,7 @@ impl Inner {
                 known.saved.grant = Some(GrantId::new());
             }
             known.saved.rights = rights;
+            tracing::info!(device = %id, ?rights, "a device has other rights now");
             known.end.cancel();
             known.end = stop.child_token();
         }

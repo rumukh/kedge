@@ -22,6 +22,7 @@ use std::{
 use kedge_link::{
     devices::{Network, PairingCode, Rights},
     extension::{self, ADDRESSES_CHANGED, AddressesChanged},
+    frugal::Frugal,
     pipe::{Counted, Stream},
     remote::{
         address::{Address, PORT, is_private},
@@ -235,7 +236,7 @@ async fn meet(
     let from = stranger.from.to_string();
     let _ = stream.set_nodelay(true);
     let _ = SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER as usize);
-    let stream = Counted::new(stream);
+    let stream = Counted::new(Frugal::new(stream));
     let traffic = stream.traffic.clone();
     let devices = host.devices.clone();
     let door = |purpose| match purpose {

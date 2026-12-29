@@ -15,14 +15,14 @@ use std::{
     time::Duration,
 };
 
-use kedge_link::pipe::LONGEST_REQUEST;
+use kedge_link::{frugal::Frugal, pipe::LONGEST_REQUEST};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
-    WebSocketStream, accept_hdr_async_with_config,
+    accept_hdr_async_with_config,
     tungstenite::{
         handshake::server::{ErrorResponse, Request, Response},
         http::{StatusCode, header},
@@ -32,7 +32,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::{
-    connection::{self, Who},
+    connection::{self, WebSocket, Who},
     host::Host,
 };
 
@@ -111,7 +111,7 @@ pub async fn listen(host: Arc<Host>, listener: TcpListener, key: Key) {
     }
 }
 
-async fn welcome(stream: TcpStream, key: &Key) -> Option<WebSocketStream<TcpStream>> {
+async fn welcome(stream: TcpStream, key: &Key) -> Option<WebSocket> {
     let _ = stream.set_nodelay(true);
     let config = WebSocketConfig::default()
         .max_message_size(Some(LONGEST_REQUEST))
@@ -126,7 +126,7 @@ async fn welcome(stream: TcpStream, key: &Key) -> Option<WebSocketStream<TcpStre
             Err(refusal)
         }
     };
-    let handshake = accept_hdr_async_with_config(stream, check, Some(config));
+    let handshake = accept_hdr_async_with_config(Frugal::new(stream), check, Some(config));
     match timeout(LONGEST_HANDSHAKE, handshake).await {
         Ok(Ok(stream)) => Some(stream),
         Ok(Err(error)) => {
