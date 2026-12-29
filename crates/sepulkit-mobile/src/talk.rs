@@ -42,6 +42,9 @@ const SHARE: u32 = 4;
 /// that may take before it's shown.
 const RESTART: Duration = Duration::from_millis(60);
 
+/// How long the rows stay as they are while the turn that the user reads is loaded once more.
+const LONGEST_LOAD: Duration = Duration::from_secs(10);
+
 /// Older turns are loaded when this many rows are left above the view.
 const ROWS_LEFT: usize = 12;
 
@@ -93,6 +96,13 @@ struct Shown {
     is_watched: bool,
 }
 
+/// The host has sent the chat once more, but not the turn that the user reads.
+#[derive(Default)]
+struct Behind {
+    /// What it's asked for, and until when the rows wait for that.
+    asked: Option<(String, Instant)>,
+}
+
 /// What Kotlin has to show.
 #[derive(Debug, Default)]
 pub struct Rows {
@@ -118,6 +128,8 @@ pub struct Talk {
     looking_for: Option<Position>,
     /// Where the user is. Without a place, that's the end.
     place: Option<Position>,
+    /// As long as this is there, the rows are older than what the host has sent.
+    behind: Option<Behind>,
     questions: HashMap<Key, Asked>,
     /// Where the images in the rows are, by what Kotlin calls them.
     images: HashMap<String, Source>,
@@ -171,6 +183,7 @@ impl Talk {
             going: None,
             looking_for: place.clone(),
             place,
+            behind: None,
             questions: HashMap::new(),
             images: HashMap::new(),
             pictures: HashMap::new(),
@@ -204,6 +217,7 @@ impl Talk {
     pub fn arrived(&mut self, document: Option<Document>, chat: &ChatState) {
         self.trouble = None;
         if self.is_there {
+            self.behind = Some(Behind::default());
             return self.changed();
         }
         self.is_there = true;
@@ -263,6 +277,12 @@ impl Talk {
         since
             .or_else(|| self.news.due(now))
             .or(is_waiting.then_some(now))
+            .or_else(|| self.waits_until())
+    }
+
+    /// Until when the rows stay as they are, because the turn that the user reads is on its way.
+    fn waits_until(&self) -> Option<Instant> {
+        Some(self.behind.as_ref()?.asked.as_ref()?.1)
     }
 
     /// Brings the rows up to date, and returns what Kotlin has to know about it. `chat` is what the
@@ -274,10 +294,16 @@ impl Talk {
         let is_over = self
             .since_restart
             .is_some_and(|since| now >= since + RESTART);
-        if let Some(chat) = chat
-            && (is_over || self.news.take(now))
-        {
-            if !is_over && self.document.is_starting_again(chat) {
+        let is_late = self.waits_until().is_some_and(|until| now >= until);
+        // Also without a chat, or this would be due forever.
+        let is_due = self.news.take(now) || is_over || is_late;
+        if chat.is_none() {
+            (self.since_restart, self.behind) = (None, None);
+        }
+        if let Some(chat) = chat.filter(|_| is_due) {
+            if !is_late && self.waits_for_older(chat, now) {
+                self.since_restart = None;
+            } else if !is_over && self.document.is_starting_again(chat) {
                 self.since_restart = Some(now);
             } else {
                 self.look(chat);
@@ -299,8 +325,29 @@ impl Talk {
         })
     }
 
+    /// After a long break, the host sends only the newest turns. If the user is in an older one, that's
+    /// asked for once more before the rows change. Otherwise, it would disappear under their eyes.
+    fn waits_for_older(&mut self, chat: &ChatState, now: Instant) -> bool {
+        let Some(behind) = &mut self.behind else {
+            return false;
+        };
+        let is_there = self.place.as_ref().is_none_or(|place| place.is_in(chat));
+        let Some(cursor) = chat.turns_next_cursor.as_ref().filter(|_| !is_there) else {
+            self.behind = None;
+            return false;
+        };
+        let is_asked = behind.asked.as_ref().is_some_and(|(it, _)| it == cursor);
+        if !is_asked {
+            behind.asked = Some((cursor.clone(), now + LONGEST_LOAD));
+            let cursor = cursor.clone();
+            self.wants.push(Want::LoadOlder { cursor });
+        }
+        true
+    }
+
     /// Brings the rows up to date, however soon that is after the last time.
     pub fn look(&mut self, chat: &ChatState) {
+        self.behind = None;
         self.since_restart = None;
         let start = Instant::now();
         let changes = self.document.update(chat);
@@ -459,7 +506,7 @@ impl Talk {
         };
         let count = last.map_or(0, |(_, last)| (last + 1).saturating_sub(row));
         self.seen = Some((key, count.max(1)));
-        if row < ROWS_LEFT {
+        if row < ROWS_LEFT && self.behind.is_none() {
             self.load_older();
         }
         let place = match is_end {
@@ -468,6 +515,10 @@ impl Talk {
         };
         let has_moved = self.place != place;
         self.place = place;
+        if has_moved && self.behind.is_some() {
+            // Maybe this turn is there already.
+            self.changed();
+        }
         self.want_drawings();
         has_moved
     }
@@ -521,6 +572,12 @@ impl Talk {
     pub fn failed(&mut self, want: &Want, problem: String) {
         let changes = match want {
             Want::LoadOlder { cursor } => {
+                let asked = self.behind.as_ref().and_then(|it| it.asked.as_ref());
+                if asked.is_some_and(|(asked, _)| asked == cursor) {
+                    // Then it's better to show what's there.
+                    self.behind = None;
+                    return self.changed();
+                }
                 if self.document.older_cursor() != Some(cursor) {
                     return;
                 }
@@ -687,5 +744,122 @@ impl Talk {
             false => Want::Deny { turn, call },
         });
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::RangeInclusive;
+
+    use sepulkit_desktop::key::HostId;
+    use serde_json::json;
+
+    use super::*;
+
+    /// Longer than any pause between two updates.
+    const STEP: Duration = Duration::from_secs(1);
+
+    /// What a host sends. If turns are missing, it says where they are.
+    fn chat(turns: RangeInclusive<u32>) -> ChatState {
+        let first = *turns.start();
+        let turns = turns.map(|number| {
+            let answer = format!("Answer {number}.");
+            json!({
+                "id": number.to_string(), "state": "complete",
+                "message": { "text": "Go on", "origin": { "kind": "user" } },
+                "responseParts": [{ "kind": "markdown", "id": "a", "content": answer }],
+            })
+        });
+        let turns: Vec<_> = turns.collect();
+        serde_json::from_value(json!({
+            "resource": "ahp-chat:/a", "title": "Chat", "status": 1,
+            "modifiedAt": "2026-06-10T12:00:00Z", "turns": turns,
+            "turnsNextCursor": (first > 1).then(|| format!("before {first}")),
+        }))
+        .unwrap()
+    }
+
+    /// The user reads the third of 20 answers when the connection breaks. Then the host sends the
+    /// last ones and a new one, and nothing has changed on the screen yet.
+    fn after_a_break(start: Instant) -> (Talk, ChatState, Want) {
+        let key = SessionKey::new(&HostId::here(), "ahp-session:/a");
+        let mut talk = Talk::new(key, "ahp-chat:/a".into(), None);
+        talk.is_open = true;
+        let all = chat(1..=20);
+        talk.arrived(None, &all);
+        assert!(talk.take_rows(Some(&all), start).unwrap().is_new);
+        let is_third = |row: &document::Row| {
+            row.content
+                .text()
+                .is_some_and(|it| it.text() == "Answer 3.")
+        };
+        let row = talk.document.rows().iter().find(|row| is_third(row));
+        let row = talk.names.number(row.unwrap().key);
+        assert!(talk.see((row, row), 0.5, false, true));
+
+        let fresh = chat(11..=21);
+        talk.arrived(None, &fresh);
+        assert!(talk.take_rows(Some(&fresh), start + STEP).is_none());
+        let wants = talk.take_wants();
+        let cursor = "before 11".to_owned();
+        assert_eq!(wants, [Want::LoadOlder { cursor }]);
+        (talk, fresh, wants[0].clone())
+    }
+
+    #[test]
+    fn what_somebody_reads_stays_there_after_a_long_break() {
+        let start = Instant::now();
+        let (mut talk, _, _) = after_a_break(start);
+        // It's still not in there.
+        let more = chat(6..=21);
+        talk.changed();
+        assert!(talk.take_rows(Some(&more), start + STEP * 2).is_none());
+        let cursor = "before 6".to_owned();
+        assert_eq!(talk.take_wants(), [Want::LoadOlder { cursor }]);
+        let all = chat(1..=21);
+        talk.changed();
+        let rows = talk.take_rows(Some(&all), start + STEP * 3).unwrap();
+        assert!(rows.changes.iter().all(|change| change.remove == 0));
+        assert!(rows.place.is_none());
+        assert!(talk.take_wants().is_empty());
+    }
+
+    /// Somebody deletes it at the computer, right after something has happened in it.
+    #[test]
+    fn nothing_is_due_in_a_chat_that_is_gone() {
+        let start = Instant::now();
+        let (mut talk, _, _) = after_a_break(start);
+        talk.changed();
+        assert!(talk.take_rows(None, start + STEP * 2).is_none());
+        let next = talk.due(start + STEP * 2);
+        assert!(next.is_none_or(|next| next > start + STEP * 2), "{next:?}");
+    }
+
+    /// Everything else would be worse: then nothing new would ever come.
+    #[test]
+    fn nobody_waits_forever_for_what_they_have_read() {
+        let start = Instant::now();
+        let has_changed = |talk: &mut Talk, chat: &ChatState, now: Instant| {
+            let rows = talk.take_rows(Some(chat), now);
+            rows.is_some_and(|rows| rows.changes.iter().any(|change| change.remove > 0))
+        };
+        // The host can't send it.
+        let (mut talk, fresh, want) = after_a_break(start);
+        talk.failed(&want, "No.".into());
+        assert!(has_changed(&mut talk, &fresh, start + STEP * 2));
+
+        // It doesn't answer.
+        let (mut talk, fresh, _) = after_a_break(start);
+        let late = start + STEP + LONGEST_LOAD;
+        assert_eq!(talk.due(start + STEP), Some(late));
+        assert!(has_changed(&mut talk, &fresh, late));
+        assert_eq!(talk.due(late), None);
+
+        // The user has gone to the end.
+        let (mut talk, fresh, _) = after_a_break(start);
+        let last = talk.document.rows().last().unwrap().key;
+        let last = talk.names.number(last);
+        assert!(talk.see((last, last), 0.0, true, true));
+        assert!(has_changed(&mut talk, &fresh, start + STEP * 2));
     }
 }

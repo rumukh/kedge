@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -95,7 +94,7 @@ fun LicencesScreen(back: () -> Unit) {
         }
     Column(Modifier.fillMaxSize().background(look.background)) {
         Bar("Licences", "", back)
-        SelectionContainer {
+        Selectable {
             val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             val space = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottom + 16.dp)
             LazyColumn(Modifier.fillMaxSize(), contentPadding = space) {

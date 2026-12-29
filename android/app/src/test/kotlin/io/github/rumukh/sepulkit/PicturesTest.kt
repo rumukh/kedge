@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.Density
@@ -51,7 +52,8 @@ import org.robolectric.shadows.ShadowBuild
 
 /**
  * Draws all screens into the folder that `SEPULKIT_PICTURES` names, so that somebody can look at them
- * without a phone. Without that, it only makes sure that they can be drawn.
+ * without a phone. Without that, it only makes sure that they can be drawn, also if Android has started
+ * the app again in between.
  */
 @RunWith(ParameterizedRobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -71,7 +73,8 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         val phone = screen.phone()
         val features = shadowOf(getApplication().packageManager)
         features.setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, true)
-        compose.setContent {
+        val start = StateRestorationTester(compose)
+        start.setContent {
             val density = Density(LocalDensity.current.density, textSize)
             CompositionLocalProvider(LocalDensity provides density) {
                 Theme(isDark) { screen.show(phone) }
@@ -82,6 +85,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
         val picture = compose.onRoot().captureToImage().asAndroidBitmap()
+        start.emulateSavedInstanceStateRestore()
         val folder = File(System.getenv("SEPULKIT_PICTURES") ?: return).apply { mkdirs() }
         folder.resolve("$name-$look.png").outputStream().use {
             picture.compress(Bitmap.CompressFormat.PNG, 100, it)
