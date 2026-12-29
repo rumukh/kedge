@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
-    message::{AssistantMessage, Message, Part, Picture, Usage, UserMessage},
+    message::{AssistantMessage, InText, Message, Part, Picture, Usage, UserMessage},
     model::{ModelError, ModelErrorKind},
     time::Timestamp,
     tool::ToolSpec,
@@ -99,6 +99,8 @@ pub enum Record {
         calls: Vec<ExecutionId>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         thinking: Thinking,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pictures: Pictures,
     },
     /// What the model had written when the user stopped it, without unfinished calls.
     CutShort {
@@ -106,6 +108,8 @@ pub enum Record {
         reply: AssistantMessage,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         thinking: Thinking,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pictures: Pictures,
     },
     RequestFailed {
         failure: Failure,
@@ -449,6 +453,10 @@ pub enum StretchReason {
 
 /// How long the model thought each time, by the [index](super::PartId::index) of the item.
 pub type Thinking = BTreeMap<u32, Thought>;
+
+/// The pictures that the texts of a reply name, by the [index](super::PartId::index) of the item. In
+/// each text, they're in the order of their places.
+pub type Pictures = BTreeMap<u32, Vec<InText>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thought {

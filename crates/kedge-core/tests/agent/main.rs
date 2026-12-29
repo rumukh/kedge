@@ -16,8 +16,8 @@ use kedge_core::{
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, StopReason, ToolCall,
-        Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, InText, Message, NativeReply, Part, Picture,
+        StopReason, ToolCall, Usage, UserMessage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -885,6 +885,81 @@ fn a_reply_that_breaks_off_is_taken_back() {
     let event = ReplyEvent::Text("lo".into());
     let late = rig.send(Input::Reply { request, event });
     assert_eq!(late, Ok(Taken::TooLate));
+}
+
+/// The host finds what a text names. Whoever reads the log later sees it at the same place.
+#[test]
+fn a_picture_has_its_place_in_the_text() {
+    let picture = |name: &str| Picture {
+        name: name.into(),
+        blob: Some(BlobId("ab12".into())),
+        media_type: "image/png".into(),
+        size: Some((40, 30)),
+    };
+    /// The texts of a turn, with the names of the pictures at their places.
+    fn show(items: &[Item]) -> Vec<String> {
+        let texts = items.iter().filter_map(|item| match item {
+            Item::Text { text, pictures, .. } => {
+                let mut shown = text.clone();
+                for InText { at, address, .. } in pictures.iter().rev() {
+                    shown.insert_str(*at, &format!("<{address}>"));
+                }
+                Some(shown)
+            }
+            _ => None,
+        });
+        texts.collect()
+    }
+    let (first, second) = ("![A](a.png)\n\n", "And ![B](b.png)");
+    // The user stops it, or it's complete, or the server sends something else than it has announced.
+    for (end, expected) in [
+        (None, vec!["![A](a.png)\n\n<a.png>And ![B](b.png)<b.png>"]),
+        (
+            Some(format!("{first}{second}!")),
+            vec!["![A](a.png)\n\n<a.png>And ![B](b.png)<b.png>!"],
+        ),
+        (
+            Some(format!("{first}No ![B](b.png)")),
+            vec!["![A](a.png)\n\n<a.png>No ![B](b.png)"],
+        ),
+        (Some("Never mind.".into()), vec!["Never mind."]),
+    ] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "go", Delivery::Queue)).unwrap();
+        let (request, _) = rig.ask();
+        let show_picture = |name: &str| Input::Picture {
+            request,
+            address: name.into(),
+            picture: picture(name),
+        };
+        // There's no text yet that it could belong to.
+        rig.send(show_picture("early.png")).unwrap();
+        for (piece, name) in [(first, "a.png"), (second, "b.png")] {
+            let event = ReplyEvent::Text(piece.into());
+            rig.send(Input::Reply { request, event }).unwrap();
+            rig.send(show_picture(name)).unwrap();
+        }
+        let added = rig.events.iter().filter_map(|event| match event {
+            Event::PictureAdded { picture, .. } => Some((picture.at, &*picture.address)),
+            _ => None,
+        });
+        assert_eq!(
+            added.collect::<Vec<_>>(),
+            [(13, "a.png"), (28, "b.png")],
+            "clients hear of it at once"
+        );
+        let unsaved = show(&rig.agent.unsaved_items());
+        assert_eq!(unsaved, ["![A](a.png)\n\n<a.png>And ![B](b.png)<b.png>"]);
+        match &end {
+            None => {
+                rig.send(Input::Stop { turn: id(1) }).unwrap();
+            }
+            Some(all) => rig.answer(request, vec![text(all)], StopReason::EndTurn),
+        }
+        assert_eq!(show(&rig.turn(1).items), expected, "{end:?}");
+        let late = rig.send(show_picture("late.png"));
+        assert_eq!(late, Ok(Taken::TooLate));
+    }
 }
 
 #[test]

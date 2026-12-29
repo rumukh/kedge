@@ -1,7 +1,9 @@
-//! Images that a log only names: files that the user has attached, and what the agent has shown.
+//! Images that a log only names: files that the user has attached, and what the agent has shown or
+//! named in its answers.
 
 use super::*;
 use copilot::{drawn, published};
+use kedge_core::message::Picture;
 
 /// What the model gets of the first prompt, and the images that clients show with it. The folder of
 /// the test is `~`.
@@ -27,8 +29,14 @@ fn show_prompt(kedge: &Kedge, copilot: &Copilot, id: SessionId) -> [Vec<String>;
     [parts.collect(), images.collect()]
 }
 
-/// The images that the calls of a session show to the user, by the name of the call.
+/// The images that the calls and the answers of a session show to the user. In an answer, each has
+/// its place and an address.
 fn show_pictures(kedge: &Kedge, id: SessionId) -> Vec<String> {
+    let show = |it: &Picture| {
+        let blob = it.blob.as_ref().map_or("-", |blob| &blob.0[..4]);
+        let (width, height) = it.size.unwrap_or_default();
+        format!("{}: {blob} {} {width}x{height}", it.name, it.media_type)
+    };
     let reader = kedge.store.read(id).unwrap();
     let heads = reader.heads(None, usize::MAX).unwrap().into_iter();
     let turns = heads.map(|head| reader.turn(head.id).unwrap().unwrap());
@@ -38,16 +46,17 @@ fn show_pictures(kedge: &Kedge, id: SessionId) -> Vec<String> {
             let CallState::Ended(result) = call.state else {
                 panic!("it has ended");
             };
-            result.pictures
+            result.pictures.iter().map(show).collect()
+        }
+        Item::Text { pictures, .. } => {
+            let pictures = pictures.iter();
+            let pictures = pictures.map(|it| (it.at, &it.address, show(&it.picture)));
+            let show = |(at, address, picture)| format!("{at} {address} = {picture}");
+            pictures.map(show).collect()
         }
         _ => Vec::new(),
     });
-    let show = |it: kedge_core::message::Picture| {
-        let blob = it.blob.map_or("-".into(), |blob| blob.0[..4].to_owned());
-        let (width, height) = it.size.unwrap_or_default();
-        format!("{}: {blob} {} {width}x{height}", it.name, it.media_type)
-    };
-    pictures.map(show).collect()
+    pictures.collect()
 }
 
 /// Copilot's own copies can be gone tomorrow.
@@ -213,6 +222,53 @@ fn images_that_a_tool_has_made_are_found() {
     assert_eq!(show_pictures(&kedge, log.id), [expected]);
 }
 
+/// Where they are in it is kept as well.
+#[test]
+fn images_that_an_answer_names_are_kept() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    let id = log.id;
+    let about = log.folder.join("workspace.yaml");
+    let here = copilot.path("").replace('\\', "/");
+    let text = fs::read_to_string(&about).unwrap();
+    fs::write(about, text.replace("C:\\work\\project", &here)).unwrap();
+
+    let cat = drawn(40, 30);
+    copilot.file("my cat.png", &cat);
+    copilot.file("text.png", b"only text");
+    copilot.file("notes.md", b"only text");
+    fs::write(copilot.path("changed.png"), &cat).unwrap();
+    let start = "It's done:\n\n![Before](my%20cat.png) ![After](<my cat.png>)\n\n";
+    let end = "Not these: `![](my%20cat.png)`, ![](gone.png), ![A](text.png), ![B](changed.png), \
+        ![C](notes.md), ![D](https://example.com/my%20cat.png)";
+    log.prompt("Draw a cat.");
+    log.add(
+        "assistant.message",
+        json!({ "content": format!("{start}{end}"), "reasoningText": "Hm.", "toolRequests": [] }),
+    );
+
+    let kedge = Kedge::new(&copilot);
+    let totals = kedge.import(id).unwrap().totals;
+    // Whether the others were ever there is unknown.
+    assert_eq!((totals.images, totals.images_missing), (2, 0));
+    let (first, last) = (start.len(), start.len() + end.len());
+    let name = &blob(&cat).0[..4];
+    let expected = [
+        format!("{first} my%20cat.png = Before: {name} image/png 40x30"),
+        format!("{first} my cat.png = After: {name} image/png 40x30"),
+        format!("{last} gone.png = gone.png: -  0x0"),
+        format!("{last} text.png = A: -  0x0"),
+        format!("{last} changed.png = B: -  0x0"),
+    ];
+    assert_eq!(show_pictures(&kedge, id), expected);
+
+    fs::remove_file(copilot.path("my cat.png")).unwrap();
+    let kedge = kedge.with_version(0, &copilot, id);
+    kedge.import(id).unwrap();
+    assert_eq!(show_pictures(&kedge, id), expected);
+    assert_eq!(kedge.store.blobs().read(&blob(&cat)).unwrap(), cat);
+}
+
 /// Images from everywhere, in a session that isn't complete yet.
 #[test]
 fn two_imports_have_the_same_images_as_one() {
@@ -232,6 +288,6 @@ fn two_imports_have_the_same_images_as_one() {
             published("image", "Gone", &gone, None),
         ] });
         log.result("1", &result.to_string());
-        log.reply("Done.");
+        log.reply(&format!("One:\n\n![Cat](<{cat}>)\n\nTwo: ![](<{gone}>)"));
     });
 }

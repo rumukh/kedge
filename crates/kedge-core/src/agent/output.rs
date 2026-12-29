@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
-    message::{Part, Usage, UserMessage},
+    message::{InText, Part, Usage, UserMessage},
     model::ModelRequest,
     time::Timestamp,
 };
@@ -158,6 +158,12 @@ pub enum Event {
         turn: PromptId,
         part: PartId,
         text: String,
+    },
+    /// The text names a picture. What follows of it comes after that.
+    PictureAdded {
+        turn: PromptId,
+        part: PartId,
+        picture: InText,
     },
     ThinkingEnded {
         turn: PromptId,

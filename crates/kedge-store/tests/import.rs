@@ -88,6 +88,7 @@ fn turn(number: u128) -> Vec<Entry> {
             reply,
             calls: vec![call],
             thinking: BTreeMap::new(),
+            pictures: BTreeMap::new(),
         },
         Record::CallEnded(CallEnded {
             call,

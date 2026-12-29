@@ -6,8 +6,8 @@ use kedge_core::{
     agent::{Limits, ModelChoice, Setup, Work},
     blob::BlobId,
     message::{
-        AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, StopReason, ToolCall,
-        Usage,
+        AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, Picture, StopReason,
+        ToolCall, Usage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     tool::{CallCheck, ToolOutcome, ToolSpec},
@@ -613,6 +613,15 @@ pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
         is_error: flag(work, "fail"),
         details: json!({"exit_code": 0, "diff": "d".repeat(size / 4)}),
         state: (!flag(work, "read")).then(|| json!({ "count": count })),
+    }
+}
+
+pub fn picture() -> Picture {
+    Picture {
+        name: "A picture".into(),
+        blob: Some(BlobId("cd".repeat(32))),
+        media_type: "image/png".into(),
+        size: None,
     }
 }
 

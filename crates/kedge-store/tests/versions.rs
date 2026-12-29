@@ -26,8 +26,8 @@ use kedge_core::{
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, NativeReply, Part, StopReason,
-        ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, CostUnit, NativeReply, Part, Picture,
+        StopReason, ToolCall, Usage, UserMessage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -331,6 +331,16 @@ fn write_everything(folder: &Path) -> Vec<String> {
         ReplyEvent::Text("I was about to".into()),
     ];
     player.stream(request, pieces);
+    player.send(Input::Picture {
+        request,
+        address: "out/a.png".into(),
+        picture: Picture {
+            name: "A picture".into(),
+            blob: Some(BlobId("fedcba9876543210".repeat(4))),
+            media_type: "image/png".into(),
+            size: Some((640, 480)),
+        },
+    });
     player.send(Input::Stop { turn: id(3) });
     player.send(Input::UseModel(ModelChoice {
         max_input_tokens: 1_000_000,
@@ -609,6 +619,16 @@ fn the_written_session_has_everything_in_it() {
     assert_eq!(end(shell), (CallEnd::Finished, true, false));
     assert_eq!(end(fly), (CallEnd::NotRun, false, false));
     assert_eq!(end(refused), (CallEnd::Denied, false, false));
+
+    let third = reader.turn(id(3)).unwrap().unwrap();
+    let pictures = third.items.iter().find_map(|item| match item {
+        Item::Text { text, pictures, .. } => Some((text.len(), &pictures[..])),
+        _ => None,
+    });
+    let Some((length, [picture])) = pictures else {
+        panic!("{:#?}", third.items);
+    };
+    assert_eq!((picture.at, &*picture.address), (length, "out/a.png"));
 
     let log = reader.log(1).unwrap();
     let is_failure = |record: &Record| match record {

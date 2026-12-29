@@ -78,6 +78,7 @@
 //! | [`TurnEnded`](Event::TurnEnded) | `chat/turnComplete` for `Completed`, `Steered` and `Refused`, `chat/turnCancelled` for `Stopped` and `Unfinished`, `chat/error` with `resumable: true` for `Failed` |
 //! | [`ItemAdded`](Event::ItemAdded) | `chat/responsePart`, for a call `chat/toolCallStart` |
 //! | [`TextAdded`](Event::TextAdded) | `chat/delta`, for thinking `chat/reasoning` |
+//! | [`PictureAdded`](Event::PictureAdded) | `chat/responsePart` with a `contentRef`. What follows of the text is a part of its own |
 //! | [`ThinkingEnded`](Event::ThinkingEnded) | `chat/reasoning` with a `duration` and no text |
 //! | [`ArgumentsAdded`](Event::ArgumentsAdded) | `chat/toolCallDelta` |
 //! | [`CallChanged`](Event::CallChanged) | See below |
@@ -122,10 +123,10 @@ pub use self::{
     output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
     record::{
         CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,
-        Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
+        Pictures, Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
     },
     state::{Carried, KnownPrompt},
-    turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead},
+    turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead, texts_of},
 };
 use crate::tool::ToolSpec;
 

@@ -102,6 +102,7 @@ impl Recording {
             },
             calls: calls.clone(),
             thinking: BTreeMap::new(),
+            pictures: BTreeMap::new(),
         });
         for (call, (parts, is_error)) in calls.into_iter().zip(results) {
             self.records.push(Record::CallStarted {

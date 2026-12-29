@@ -1223,7 +1223,7 @@ fn a_crash_after_going_back_loses_nothing() {
         new.import(id).unwrap();
         // What was left says which version has imported it.
         let found = dump(new.folder.path()).into_iter();
-        let found = found.map(|line| line.replace("\"version\":0", "\"version\":4"));
+        let found = found.map(|line| line.replace("\"version\":0", "\"version\":5"));
         assert_same_rows(&found.collect::<Vec<_>>(), &expected, "");
     };
 
@@ -1917,12 +1917,16 @@ fn images_of_the_recent_part_come_first() {
         "user.message",
         json!({ "content": "Look", "attachments": [image] }),
     );
+    let drawn = copilot::drawn(4, 3);
+    log.reply(&format!("![](<{}>)", copilot.file("a.png", &drawn)));
     let kedge = Kedge::new(&copilot);
     kedge.importer.recent(log.id).unwrap();
     let start = Instant::now();
-    while kedge.store.blobs().read(&blob(b"picture")).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(30));
-        thread::sleep(Duration::from_millis(5));
+    for image in [b"picture", &drawn[..]] {
+        while kedge.store.blobs().read(&blob(image)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

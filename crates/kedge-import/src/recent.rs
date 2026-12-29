@@ -246,12 +246,18 @@ fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
     let mut images = Vec::new();
     for turn in turns.iter_mut().rev() {
         for item in turn.items.iter_mut().rev() {
-            if let Item::Call(call) = item
-                && let CallState::Ended(result) = &mut call.state
-            {
-                images.extend(result.parts.iter().filter_map(blob));
-                images.extend(result.pictures.iter().filter_map(|it| it.blob.clone()));
-                result.leave_out_large();
+            match item {
+                Item::Call(call) => {
+                    if let CallState::Ended(result) = &mut call.state {
+                        images.extend(result.parts.iter().filter_map(blob));
+                        images.extend(result.pictures.iter().filter_map(|it| it.blob.clone()));
+                        result.leave_out_large();
+                    }
+                }
+                Item::Text { pictures, .. } => {
+                    images.extend(pictures.iter().filter_map(|it| it.picture.blob.clone()));
+                }
+                _ => {}
             }
         }
         images.extend(turn.head.message.parts.iter().filter_map(blob));
