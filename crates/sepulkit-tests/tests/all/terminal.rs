@@ -344,7 +344,7 @@ fn the_agent_speaks_while_the_user_writes() {
     terminal.enter("");
     terminal.ends_with(&[
         "> I'm still writing",
-        "The agent gets this at its next step.",
+        "The agent gets this before it starts anything else.",
         ">",
     ]);
     // The first Ctrl+C is for the agent, and the others for this program.

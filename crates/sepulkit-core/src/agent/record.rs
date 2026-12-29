@@ -278,7 +278,8 @@ pub enum CallEnd {
     Denied,
     /// It couldn't run, for example because its arguments were broken.
     NotRun,
-    /// It never got its turn, because the user stopped the agent or the model declined to go on.
+    /// It never got its turn, because the user stopped the agent, because a new prompt
+    /// [came first](super::Delivery::Steer), or because the model declined to go on.
     Skipped,
     /// Another program was still running it when this conversation was imported.
     Unfinished,

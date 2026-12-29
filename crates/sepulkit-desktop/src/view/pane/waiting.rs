@@ -377,8 +377,7 @@ impl Pane {
             (_, Some(new)) if new.is_slow() => self.on_its_way(new, cx),
             _ if is_changing => "you're changing it".into(),
             _ if !is_working => "waits for you".into(),
-            (When::Now, _) if self.is_asking(cx) => "after the answer".into(),
-            (When::Now, _) => "at the next step".into(),
+            (When::Now, _) => "before anything else".into(),
             (When::Later, _) => "after this turn".into(),
         };
         let id: SharedString = waiting.id.clone().into();

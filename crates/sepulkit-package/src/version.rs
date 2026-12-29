@@ -80,10 +80,14 @@ impl Build<'_> {
             add(format!("{DESKTOP}{suffix}"), &built, DESKTOP)?;
             add(format!("bin/{DESKTOP}{suffix}"), &built, WINDOW_LAUNCHER)?;
         }
-        if !is_for_windows {
-            // The systems that can start it with the computer need a path that stays.
-            add("bin/sepulkit-supervisor".into(), &built, LAUNCHER)?;
-        }
+        // Whatever starts Sepulkit with the computer needs a path that stays. On Windows, a program for
+        // terminals would open one.
+        let launcher = if is_for_windows {
+            WINDOW_LAUNCHER
+        } else {
+            LAUNCHER
+        };
+        add(format!("bin/sepulkit-supervisor{suffix}"), &built, launcher)?;
 
         let any = built.values().next().ok_or("There are no programs.")?;
         let tools = any.with_file_name(format!("tools-{target}"));

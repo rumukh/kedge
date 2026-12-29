@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -264,7 +263,7 @@ private fun Rows(conversation: Conversation, about: About) {
     WatchQuestions(conversation) { top }
     Box(Modifier.fillMaxSize().onGloballyPositioned { top = it.positionInWindow().y }) {
         CompositionLocalProvider(LocalLinks provides open) {
-            SelectionContainer {
+            Selectable {
                 val rows = conversation.rows
                 LazyColumn(
                     Modifier.fillMaxSize()

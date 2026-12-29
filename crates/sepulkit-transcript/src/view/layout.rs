@@ -327,16 +327,20 @@ impl Transcript {
         if place != self.last_place {
             self.last_place = place;
             cx.emit(Scrolled);
+            if self.behind.is_some() {
+                // The host may have sent this turn already.
+                self.changed(cx);
+            }
         }
         let first = self.scroll.placed().first().map_or(0, |row| row.index);
         let is_near = first < ROWS_LEFT || self.is_going();
-        let needs_older = is_near && self.document.wants_older().is_some();
+        let needs_older = is_near && self.wants_older();
         // Something else may be below the mouse now.
         let is_other = self.look_below(cx);
         if needs_older || is_other {
             // Nothing may change while it's being drawn.
             cx.defer_in(window, move |this, _, cx| {
-                if needs_older && this.document.wants_older().is_some() {
+                if needs_older && this.wants_older() {
                     this.load_older(cx);
                 }
                 cx.notify();

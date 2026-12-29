@@ -400,12 +400,13 @@ impl Agent {
         let first = Uuid::now_v7().to_string();
         let text = prompt(&task.title, &task.steps);
         self.client.prompt(&talk, &first, &text).await.unwrap();
-        // Before that, the model would get all of them at once.
+        // The one for now comes before everything that hasn't begun, and the command should run.
         let begins = |it: &Follower| {
             let turn = it.chat(&talk).active_turn.as_ref()?;
-            calls(&turn.response_parts).next().map(drop)
+            let runs = |call: &ToolCallState| matches!(call, ToolCallState::Running(_));
+            calls(&turn.response_parts).any(runs).then_some(())
         };
-        self.client.until("the first call", begins).await;
+        self.client.until("the first command", begins).await;
         let mut more = Vec::new();
         for (kind, when) in [
             (PendingMessageKind::Queued, "later"),

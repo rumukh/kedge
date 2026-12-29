@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -185,7 +184,7 @@ fun Missing() {
 /** In a conversation, everything can be copied already. */
 @Composable
 private fun Copied(stage: Stage, content: @Composable () -> Unit) {
-    if (stage.panel == null) content() else SelectionContainer(content = content)
+    if (stage.panel == null) content() else Selectable(content = content)
 }
 
 @Composable

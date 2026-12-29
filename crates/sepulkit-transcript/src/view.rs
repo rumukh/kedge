@@ -84,6 +84,9 @@ const SHARE: u32 = 4;
 /// long that may take before it's shown.
 const RESTART: Duration = Duration::from_millis(60);
 
+/// How long the rows stay as they are while the turn that the user reads is loaded once more.
+const LONGEST_LOAD: Duration = Duration::from_secs(10);
+
 const CONTEXT: &str = "Transcript";
 
 /// The same for a panel where the arrows and other keys can mean something else.
@@ -189,6 +192,8 @@ pub struct Transcript {
     pace: Duration,
     has_waited: bool,
     next_look: Option<Task<()>>,
+    /// As long as this is there, the rows are older than what the host has sent.
+    behind: Option<Behind>,
     clock: Option<Task<()>>,
     /// Until the buttons of a question count.
     pause: Option<Task<()>>,
@@ -205,6 +210,13 @@ pub struct Transcript {
     _release: Subscription,
     /// They're there as soon as there's a window.
     window: Option<[Subscription; 2]>,
+}
+
+/// The host has sent the chat anew, and maybe not the turn that the user reads.
+#[derive(Default)]
+struct Behind {
+    /// Which older turns it was asked for, and what ends the wait if they never come.
+    asked: Option<(String, Task<()>)>,
 }
 
 /// Freeing more rows than this takes milliseconds.
@@ -287,6 +299,7 @@ impl Transcript {
             pace: PACE,
             has_waited: false,
             next_look: None,
+            behind: None,
             clock: None,
             pause: None,
             answers: Presses::default(),
@@ -449,6 +462,15 @@ impl Transcript {
         }
     }
 
+    /// Call this instead if the host has sent the chat anew, for example after it was restarted.
+    /// Maybe that's only the newest turns, and an older one that the user reads would disappear in
+    /// front of their eyes. So the rows stay as they are, and the transcript wants older turns until
+    /// that one is there again.
+    pub fn opened_again(&mut self, cx: &mut Context<Self>) {
+        self.behind = Some(Behind::default());
+        self.changed(cx);
+    }
+
     fn look_after(&mut self, pause: Duration, cx: &mut Context<Self>) {
         self.next_look = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(pause).await;
@@ -462,12 +484,21 @@ impl Transcript {
     fn look(&mut self, cx: &mut Context<Self>) {
         let start = cx.background_executor().now();
         let source = self.source.clone();
-        let mut changes = None;
+        let place = self.behind.as_ref().and_then(|_| self.position());
+        let (mut changes, mut missing) = (None, None);
         source(cx, &mut |chat| {
-            if self.has_waited || !self.document.is_starting_again(chat) {
+            if place.as_ref().is_some_and(|place| !place.is_in(chat)) {
+                missing.clone_from(&chat.turns_next_cursor);
+            }
+            if missing.is_none() && (self.has_waited || !self.document.is_starting_again(chat)) {
                 changes = Some(self.document.update(chat));
             }
         });
+        if let Some(cursor) = missing {
+            self.last_look = Some(start);
+            return self.wait_for_older(cursor, cx);
+        }
+        self.behind = None;
         let Some(changes) = changes else {
             if !self.has_waited {
                 self.has_waited = true;
@@ -483,6 +514,26 @@ impl Transcript {
             .now()
             .saturating_duration_since(start);
         self.pace = PACE.max(took * SHARE);
+    }
+
+    /// The turn that the user reads is before these.
+    fn wait_for_older(&mut self, cursor: String, cx: &mut Context<Self>) {
+        let behind = self.behind.get_or_insert_default();
+        if behind.asked.as_ref().is_some_and(|(it, _)| *it == cursor) {
+            return;
+        }
+        let end = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LONGEST_LOAD).await;
+            let _ = this.update(cx, Self::catch_up);
+        });
+        behind.asked = Some((cursor.clone(), end));
+        cx.emit(Want::LoadOlder { cursor });
+    }
+
+    /// Shows what the host has sent, wherever the user is. Otherwise, nothing new would ever come.
+    fn catch_up(&mut self, cx: &mut Context<Self>) {
+        self.behind = None;
+        self.changed(cx);
     }
 
     /// Something has changed in the document.
@@ -585,6 +636,10 @@ impl Transcript {
     pub fn failed(&mut self, want: &Want, problem: String, cx: &mut Context<Self>) {
         let changes = match want {
             Want::LoadOlder { cursor } => {
+                let asked = self.behind.as_ref().and_then(|it| it.asked.as_ref());
+                if asked.is_some_and(|(asked, _)| asked == cursor) {
+                    return self.catch_up(cx);
+                }
                 if self.document.older_cursor() != Some(cursor) {
                     return;
                 }
@@ -676,7 +731,8 @@ impl Transcript {
 
     /// Stops the agent, if it's working and the user may do that.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        // It may have started since the last look.
+        // It may have started since the last look, and that counts more than the user's place.
+        self.behind = None;
         self.look(cx);
         let last = self.document.rows().last().map(|row| row.content.clone());
         if let Some(Content::Working(working)) = last.as_deref()
@@ -887,8 +943,14 @@ impl Transcript {
         cx.emit(want);
     }
 
+    /// As long as the rows are older than what the host has sent, their cursor isn't good any more.
+    fn wants_older(&self) -> bool {
+        self.behind.is_none() && self.document.wants_older().is_some()
+    }
+
     fn load_older(&mut self, cx: &mut Context<Self>) {
-        let Some(cursor) = self.document.older_cursor() else {
+        let cursor = self.document.older_cursor();
+        let Some(cursor) = cursor.filter(|_| self.behind.is_none()) else {
             return;
         };
         let cursor = cursor.to_owned();

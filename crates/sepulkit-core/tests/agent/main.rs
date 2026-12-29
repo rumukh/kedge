@@ -449,8 +449,12 @@ fn waiting_prompts_can_be_put_in_another_order() {
     assert_eq!(rig.agent.turn(), Some(id(2)));
 }
 
+/// What the model gets for a call that hadn't begun when a new prompt came.
+const OVERTAKEN: &str = "Result!: Not run: a new prompt came before this had begun. If it's still \
+     right after that, make the call again.";
+
 #[test]
-fn steering_takes_over_at_the_end_of_the_step() {
+fn what_is_running_ends_before_a_new_prompt_takes_over() {
     let mut rig = Rig::new();
     rig.send(say(1, "build it", Delivery::Queue)).unwrap();
     rig.reply(vec![call("shell", "{}")]);
@@ -476,6 +480,120 @@ fn steering_takes_over_at_the_end_of_the_step() {
         [(id(1), TurnEnd::Steered), (id(3), TurnEnd::Completed)]
     );
     assert_eq!(rig.agent.turn(), Some(id(2)));
+}
+
+#[test]
+fn nothing_else_begins_before_a_new_prompt() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "tidy up", Delivery::Queue)).unwrap();
+    // The model is still writing the call when the user says no.
+    let (request, _) = rig.ask();
+    rig.send(say(2, "don't delete anything", Delivery::Steer))
+        .unwrap();
+    let delete = vec![call("shell", "{\"rm\":1}")];
+    rig.answer(request, delete, StopReason::ToolCalls);
+    let sent = rig.reply(vec![call("edit", "{\"n\":1}"), call("edit", "{\"n\":2}")]);
+    assert_eq!(sent[2..], [OVERTAKEN, "User: don't delete anything"]);
+
+    // This time, the first of two is running, and even the host dies.
+    rig.check(false, None);
+    assert_eq!(rig.runs().len(), 1);
+    rig.send(say(3, "leave it", Delivery::Steer)).unwrap();
+    rig.crash();
+    let begins = |action: &Action| matches!(action, Action::Check(_) | Action::Run(_));
+    assert!(!rig.actions.iter().any(begins), "{:?}", rig.actions);
+    let sent = rig.reply(vec![text("ok")]);
+    assert!(sent[5].starts_with("Result!: Outcome unknown"), "{sent:?}");
+    assert_eq!(sent[6..], [OVERTAKEN, "User: leave it"]);
+    for (turn, end) in [(1, TurnEnd::Steered), (2, TurnEnd::Steered)] {
+        assert_eq!(rig.turn(turn).head.ended.unwrap().end, end);
+    }
+}
+
+#[test]
+fn what_runs_side_by_side_ends_before_a_new_prompt() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let read = |number: u8| call("read", &format!("{{\"n\":{number}}}"));
+    rig.reply(vec![read(1), read(2), call("edit", "{}"), read(3)]);
+    let (first, second) = (rig.check(true, None), rig.check(true, None));
+    rig.check(false, None);
+    assert_eq!(rig.runs().len(), 2);
+    rig.send(say(2, "wait", Delivery::Steer)).unwrap();
+    rig.ran(second, outcome("2", false));
+    assert!(rig.asks_nothing());
+    rig.ran(first, outcome("1", false));
+    let sent = rig.reply(vec![text("ok")]);
+    assert_eq!(
+        sent[2..],
+        ["Result: 1", "Result: 2", OVERTAKEN, OVERTAKEN, "User: wait"]
+    );
+    assert!(rig.actions.is_empty(), "{:?}", rig.actions);
+}
+
+/// Whoever writes something new instead of answering has answered.
+#[test]
+fn a_new_prompt_takes_the_place_of_an_answer() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "clean up", Delivery::Queue)).unwrap();
+    let calls = vec![call("read", "{}"), call("shell", "{\"rm\":1}")];
+    rig.reply(calls);
+    let read = rig.check(true, None);
+    let question = rig.check(false, Some("It deletes files."));
+    assert_eq!(rig.agent.status(), Status::NeedsApproval);
+
+    // The question goes away at once, although something else still runs.
+    rig.send(say(2, "only the logs", Delivery::Steer)).unwrap();
+    assert_eq!(rig.agent.status(), Status::Working);
+    let late = Input::Decide {
+        call: question,
+        decision: Decision::Approve,
+    };
+    assert_eq!(rig.send(late), Err(Refusal::NotOpen));
+    rig.runs();
+    rig.ran(read, outcome("two logs", false));
+    let sent = rig.reply(vec![text("ok")]);
+    assert_eq!(
+        sent[2..],
+        [
+            "Result: two logs",
+            "Result!: Not run: a new prompt came before anybody had allowed this. If it's still \
+             right after that, make the call again.",
+            "User: only the logs"
+        ]
+    );
+    assert!(rig.runs().is_empty());
+}
+
+#[test]
+fn a_prompt_that_is_taken_back_in_time_changes_nothing() {
+    let go_on: [fn() -> Input; 2] = [
+        || Input::RemovePrompt(id(2)),
+        || say(2, "wait", Delivery::Queue),
+    ];
+    for (holds, go_on) in [(false, go_on[0]), (false, go_on[1]), (true, go_on[0])] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "go", Delivery::Queue)).unwrap();
+        rig.reply(vec![call("edit", "{\"n\":1}"), call("edit", "{\"n\":2}")]);
+        let first = rig.check(false, None);
+        if holds {
+            // Then no prompt can start, whatever happens.
+            rig.send(Input::Hold).unwrap();
+            rig.ran(first, outcome("1", false));
+        }
+        rig.send(say(2, "wait", Delivery::Steer)).unwrap();
+        rig.send(go_on()).unwrap();
+        match holds {
+            true => drop(rig.send(Input::Release).unwrap()),
+            false => rig.ran(first, outcome("1", false)),
+        }
+        rig.runs();
+        let second = rig.check(false, None);
+        assert_eq!(rig.runs().len(), 1);
+        rig.ran(second, outcome("2", false));
+        let sent = rig.reply(vec![text("ok")]);
+        assert_eq!(sent[2..], ["Result: 1", "Result: 2"]);
+    }
 }
 
 #[test]
@@ -1442,13 +1560,14 @@ fn a_session_on_hold_starts_nothing_and_can_be_handed_over() {
     rig.ran(running, outcome("asked for a handover", false));
     assert!(rig.agent.is_at_rest() && rig.agent.is_unfinished());
     // Prompts are still accepted.
-    rig.send(say(2, "hm", Delivery::Steer)).unwrap();
+    rig.send(say(2, "and then?", Delivery::Queue)).unwrap();
     assert!(rig.actions.is_empty(), "{:?}", rig.actions);
 
     // The next host goes on with the second call.
     rig.crash();
     let second = rig.check(false, None);
     rig.send(Input::Hold).unwrap();
+    rig.send(say(3, "hm", Delivery::Steer)).unwrap();
     rig.send(Input::Interrupt).unwrap();
     rig.ran(second, outcome("partly", false));
     assert!(rig.agent.is_at_rest());
@@ -1503,6 +1622,21 @@ fn others_have_their_say_before_the_model_gets_something_new() {
     assert_eq!(third.memory, second.memory);
     assert_eq!(news(&third), (None, vec!["shell{\"n\":1} -> done".into()]));
     assert_eq!(rig.reply(vec![text("ok")]).len(), 5);
+}
+
+#[test]
+fn others_hear_what_was_done_right_before_a_new_prompt() {
+    let mut rig = Rig::new();
+    rig.agent.consults(true);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    rig.advise(&[]);
+    rig.reply(vec![call("edit", "{\"n\":1}"), call("edit", "{\"n\":2}")]);
+    let first = rig.check(false, None);
+    rig.send(say(2, "wait", Delivery::Steer)).unwrap();
+    rig.ran(first, outcome("done", false));
+    let done = vec!["edit{\"n\":1} -> done".into()];
+    assert_eq!(news(&rig.advise(&[])), (Some("wait".into()), done));
 }
 
 #[test]

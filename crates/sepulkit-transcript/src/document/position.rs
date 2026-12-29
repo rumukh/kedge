@@ -1,5 +1,6 @@
 //! A place in a chat that's still right after a restart of the app or of the host.
 
+use ahp_types::state::ChatState;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -24,6 +25,16 @@ pub struct Position {
     drawn: Option<usize>,
     /// How much of the row was above the view, from 0 to 1.
     share: f32,
+}
+
+impl Position {
+    /// Whether a chat has the turn of this place. After a long break, a host sends only the newest
+    /// turns again.
+    pub fn is_in(&self, chat: &ChatState) -> bool {
+        let is_it = |id: &String| *id == self.turn;
+        let active = chat.active_turn.as_ref();
+        chat.turns.iter().any(|turn| is_it(&turn.id)) || active.is_some_and(|turn| is_it(&turn.id))
+    }
 }
 
 impl Document {

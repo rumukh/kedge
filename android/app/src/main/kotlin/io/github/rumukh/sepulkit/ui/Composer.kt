@@ -141,7 +141,7 @@ private fun WaitingPrompt(prompt: Waiting, takeBack: () -> Unit) {
             val state =
                 when {
                     !prompt.isThere -> prompt.problem ?: "Waits for the connection"
-                    prompt.`when` == When.Now -> "At the agent's next step"
+                    prompt.`when` == When.Now -> "Before anything else"
                     else -> "After this turn"
                 }
             val pictures =
@@ -201,7 +201,12 @@ private fun Field(
                 decorator = { field ->
                     Box {
                         if (draft.text.isEmpty()) {
-                            val text = if (isWorking) "Tell the agent something" else "What should it do?"
+                            val text =
+                                when {
+                                    about.isAsking -> "Or write what it should do instead"
+                                    isWorking -> "Tell the agent something"
+                                    else -> "What should it do?"
+                                }
                             Text(text, style = look.body.copy(color = look.quiet))
                         }
                         field()
