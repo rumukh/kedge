@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.SnackbarDuration
@@ -224,7 +225,7 @@ private fun Copying(phone: Phone) {
 
 /** Says what the user should hear, one thing after the other. */
 @Composable
-private fun Words(phone: Phone, modifier: Modifier) {
+fun Words(phone: Phone, modifier: Modifier) {
     val shown = remember { SnackbarHostState() }
     val word = phone.words.firstOrNull()
     LaunchedEffect(word) {
@@ -235,5 +236,6 @@ private fun Words(phone: Phone, modifier: Modifier) {
             phone.words.remove(word)
         }
     }
-    SnackbarHost(shown, modifier.navigationBarsPadding().imePadding())
+    val above = Modifier.padding(bottom = LocalFloor.current.height)
+    SnackbarHost(shown, modifier.navigationBarsPadding().imePadding().then(above))
 }

@@ -147,12 +147,14 @@ private fun Gone(conversation: Conversation, about: About, giveAway: (Shared) ->
     val hint = "What you've written is still here:".takeIf { hasRest }
     if (trouble == null && hint == null) return
     HorizontalDivider(color = look.border)
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), Arrangement.spacedBy(4.dp)) {
-        Text(listOfNotNull(trouble, hint).joinToString(" "), style = look.small)
-        if (hasRest) {
-            Text(described(rest), style = look.line, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            TextButton({ giveAway(rest) }, Modifier.align(Alignment.End)) {
-                Text("Take it to another session")
+    OnFloor {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), Arrangement.spacedBy(4.dp)) {
+            Text(listOfNotNull(trouble, hint).joinToString(" "), style = look.small)
+            if (hasRest) {
+                Text(described(rest), style = look.line, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                TextButton({ giveAway(rest) }, Modifier.align(Alignment.End)) {
+                    Text("Take it to another session")
+                }
             }
         }
     }

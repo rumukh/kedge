@@ -132,13 +132,15 @@ fun SessionsScreen(
                 }
             }
             if (hosts.any { it.canChange }) {
-                FloatingActionButton(
-                    start,
-                    Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = bottom + 16.dp),
-                    containerColor = look.accent,
-                    contentColor = look.onAccent,
-                ) {
-                    Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                OnFloor(Modifier.align(Alignment.BottomEnd).padding(bottom = bottom)) {
+                    FloatingActionButton(
+                        start,
+                        Modifier.padding(end = 16.dp, bottom = 16.dp),
+                        containerColor = look.accent,
+                        contentColor = look.onAccent,
+                    ) {
+                        Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                    }
                 }
             }
         }

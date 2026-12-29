@@ -73,22 +73,24 @@ fun Composer(
             .debounce(PAUSE)
             .collect { conversation.save() }
     }
-    Column(Modifier.fillMaxWidth().background(look.background)) {
-        HorizontalDivider(color = look.border)
-        about.onlyWatched?.let {
-            val padding = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-            return@Column Text(it, padding, style = look.small)
-        }
-        Column(
-            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            Arrangement.spacedBy(6.dp),
-        ) {
-            // For a new session, they're above this, where there's more room.
-            if (!about.isNew) {
-                about.notes.forEach { NoteView(it, conversation, chooseModel, chooseFolder) }
+    OnFloor {
+        Column(Modifier.fillMaxWidth().background(look.background)) {
+            HorizontalDivider(color = look.border)
+            about.onlyWatched?.let {
+                val padding = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                return@Column Text(it, padding, style = look.small)
             }
-            about.waiting.forEach { WaitingPrompt(it) { conversation.takeBack(it) } }
-            Field(conversation, about, attaching, chooseModel)
+            Column(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                Arrangement.spacedBy(6.dp),
+            ) {
+                // For a new session, they're above this, where there's more room.
+                if (!about.isNew) {
+                    about.notes.forEach { NoteView(it, conversation, chooseModel, chooseFolder) }
+                }
+                about.waiting.forEach { WaitingPrompt(it) { conversation.takeBack(it) } }
+                Field(conversation, about, attaching, chooseModel)
+            }
         }
     }
 }

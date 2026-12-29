@@ -114,14 +114,16 @@ fun FolderScreen(
         }
         if (inside != null) {
             HorizontalDivider(color = look.border)
-            val padding = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-            Button(
-                { work(inside.folder.path) },
-                padding.fillMaxWidth().heightIn(min = 48.dp),
-                enabled = inside.canWork && !inside.isComing,
-            ) {
-                val text = if (inside.canWork) "Work in ${inside.folder.shown}" else "Choose a folder"
-                Text(text, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            OnFloor {
+                val padding = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                Button(
+                    { work(inside.folder.path) },
+                    padding.fillMaxWidth().heightIn(min = 48.dp),
+                    enabled = inside.canWork && !inside.isComing,
+                ) {
+                    val text = if (inside.canWork) "Work in ${inside.folder.shown}" else "Choose a folder"
+                    Text(text, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                }
             }
         }
     }
