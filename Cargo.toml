@@ -2,46 +2,46 @@
 resolver = "3"
 members = ["crates/*"]
 # The type checker needs exactly icu_normalizer 2.3.0, and gpui-kit needs a later one.
-exclude = ["spikes", "crates/kedge-builder"]
+exclude = ["spikes", "crates/sepulkit-builder"]
 
 [workspace.package]
 version = "0.4.0"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/rumukh/kedge"
+repository = "https://github.com/rumukh/sepulkit"
 publish = false
 
-# How `kedge handover` builds a version from this code: with these arguments for Cargo. The last line
+# How `sepulkit handover` builds a version from this code: with these arguments for Cargo. The last line
 # of the output says where each file is.
-[workspace.metadata.kedge]
-build = ["run", "--quiet", "--package", "kedge-package", "--", "version"]
+[workspace.metadata.sepulkit]
+build = ["run", "--quiet", "--package", "sepulkit-package", "--", "version"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"
 
 [workspace.dependencies]
-kedge-cli = { path = "crates/kedge-cli" }
-kedge-contain = { path = "crates/kedge-contain" }
-kedge-core = { path = "crates/kedge-core" }
-kedge-desktop = { path = "crates/kedge-desktop" }
-kedge-easel = { path = "crates/kedge-easel" }
-kedge-editor = { path = "crates/kedge-editor" }
-kedge-extension-messages = { path = "crates/kedge-extension-messages" }
-kedge-extensions = { path = "crates/kedge-extensions" }
-kedge-highlight = { path = "crates/kedge-highlight" }
-kedge-host = { path = "crates/kedge-host" }
-kedge-import = { path = "crates/kedge-import" }
-kedge-instructions = { path = "crates/kedge-instructions" }
-kedge-link = { path = "crates/kedge-link" }
-kedge-models = { path = "crates/kedge-models" }
-kedge-package = { path = "crates/kedge-package" }
-kedge-panels = { path = "crates/kedge-panels" }
-kedge-store = { path = "crates/kedge-store" }
-kedge-supervisor = { path = "crates/kedge-supervisor" }
-kedge-text = { path = "crates/kedge-text" }
-kedge-tools = { path = "crates/kedge-tools" }
-kedge-transcript = { path = "crates/kedge-transcript" }
+sepulkit-cli = { path = "crates/sepulkit-cli" }
+sepulkit-contain = { path = "crates/sepulkit-contain" }
+sepulkit-core = { path = "crates/sepulkit-core" }
+sepulkit-desktop = { path = "crates/sepulkit-desktop" }
+sepulkit-easel = { path = "crates/sepulkit-easel" }
+sepulkit-editor = { path = "crates/sepulkit-editor" }
+sepulkit-extension-messages = { path = "crates/sepulkit-extension-messages" }
+sepulkit-extensions = { path = "crates/sepulkit-extensions" }
+sepulkit-highlight = { path = "crates/sepulkit-highlight" }
+sepulkit-host = { path = "crates/sepulkit-host" }
+sepulkit-import = { path = "crates/sepulkit-import" }
+sepulkit-instructions = { path = "crates/sepulkit-instructions" }
+sepulkit-link = { path = "crates/sepulkit-link" }
+sepulkit-models = { path = "crates/sepulkit-models" }
+sepulkit-package = { path = "crates/sepulkit-package" }
+sepulkit-panels = { path = "crates/sepulkit-panels" }
+sepulkit-store = { path = "crates/sepulkit-store" }
+sepulkit-supervisor = { path = "crates/sepulkit-supervisor" }
+sepulkit-text = { path = "crates/sepulkit-text" }
+sepulkit-tools = { path = "crates/sepulkit-tools" }
+sepulkit-transcript = { path = "crates/sepulkit-transcript" }
 
 ahp = "1.1"
 ahp-types = "1.1"
@@ -73,7 +73,7 @@ same-file = "1"
 semver = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 # GPUI turns on `preserve_order`, which then counts for every crate that's built together with it.
-# Kedge has to do the same thing on every system, and with and without a window.
+# Sepulkit has to do the same thing on every system, and with and without a window.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11"
 similar = "3.3"
@@ -93,7 +93,7 @@ uuid = { version = "1", features = ["serde", "v7"] }
 vt100 = "0.18"
 windows-sys = "0.101"
 
-# For versions that `kedge handover` builds. They're for every day, but after a change, they have to
+# For versions that `sepulkit handover` builds. They're for every day, but after a change, they have to
 # be there again in a minute or two. There are several of them side by side, so they have no debug
 # information: on Linux, it would make each of them four times as large.
 [profile.handover]
@@ -107,7 +107,7 @@ codegen-units = 256
 debug = "line-tables-only"
 
 # It runs on every line of code that's shown, so debug builds would feel slow without this.
-[profile.dev.package.kedge-highlight]
+[profile.dev.package.sepulkit-highlight]
 opt-level = 2
 
 # The same goes for the engine that runs extensions.
@@ -115,7 +115,7 @@ opt-level = 2
 opt-level = 3
 
 # It paints pixel by pixel.
-[profile.dev.package.kedge-easel]
+[profile.dev.package.sepulkit-easel]
 opt-level = 3
 
 # These decode and shrink images. Without this, a large one takes seconds.

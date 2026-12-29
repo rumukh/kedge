@@ -1,0 +1,782 @@
+//! Everything a user does with sessions, through the real protocol and a real host.
+
+use std::fs;
+
+use ahp_types::{
+    actions::{
+        ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction,
+        SessionIsArchivedChangedAction, SessionIsReadChangedAction, StateAction,
+    },
+    state::{PendingMessageKind, ResponsePart, SessionStatus, ToolCallState, Turn, TurnState},
+};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use sepulkit_link::{
+    client::{Event, Failure},
+    extension::{self, ImageExtra, ImageInText, SessionExtra, UsageExtra},
+};
+use sepulkit_tests::{
+    KEEP_CONTENT, LINGER,
+    script::{SHORT_CACHE, Step, call, prompt, say},
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    cli,
+    copilot::drawn,
+    rig::{Follower, Rig, Talk, calls, eventually, is_complete, text, turn_started},
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_arrives_piece_by_piece() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = Step {
+        think: "Let me see.".into(),
+        say: "Hello, world".into(),
+        pieces: 4,
+        pause: 10,
+        ..Step::default()
+    };
+    let turn = client.ask(&talk, &prompt("Say hello", &[script])).await;
+
+    assert!(is_complete(&turn));
+    assert_eq!(text(&turn), "Hello, world");
+    let deltas = client.events.iter().filter(|event| match event {
+        Event::Changed(change) => matches!(change.action, StateAction::ChatDelta(_)),
+        _ => false,
+    });
+    assert_eq!(
+        deltas.count(),
+        3,
+        "the first piece comes with the part itself"
+    );
+    let usage = turn.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(1_000), Some(10))
+    );
+
+    client
+        .until("the title", |it| {
+            let session = it.session(&talk);
+            (session.title == "Say hello" && session.chats[0].status == 1).then_some(())
+        })
+        .await;
+    let list = client.list().await;
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].title.as_str(), list[0].status), ("Say hello", 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_says_how_full_it_is_and_what_it_has_cost() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let extra = |it: &Follower| {
+        let meta = it.session(&talk).meta.as_ref();
+        extension::from_meta::<SessionExtra>(meta).unwrap()
+    };
+    let cost = |it: &Follower| extra(it).cost.map(|cost| cost.nanos);
+    let before = extra(&client).context.unwrap();
+    assert!(before.used > 0 && before.used < before.limit);
+    assert_eq!(cost(&client), None);
+
+    let turn = client.ask(&talk, &prompt("One", &[say("1")])).await;
+    let usage: UsageExtra = extension::from_meta(turn.usage.unwrap().meta.as_ref()).unwrap();
+    let nanos = usage.cost.nanos;
+    client
+        .until("the cost", |it| (cost(it) == Some(nanos)).then_some(()))
+        .await;
+    // The server has counted now, and says so with every reply.
+    let used = |it: &Follower| extra(it).context.unwrap().used;
+    let after = used(&client);
+    client
+        .ask(
+            &talk,
+            &prompt("Two", &[call("run", json!({ "id": "a" })), say("2")]),
+        )
+        .await;
+    client
+        .until("the cost of all replies", |it| {
+            (cost(it) == Some(3 * nanos)).then_some(())
+        })
+        .await;
+    assert!(used(&client) >= after);
+
+    rig.kill_host();
+    rig.start_host();
+    let mut late = rig.client().await;
+    late.open(&talk, None).await;
+    assert_eq!(cost(&late), Some(3 * nanos));
+    assert_eq!(used(&late), used(&client));
+}
+
+/// It costs something if the server then has to read everything again, although it wouldn't have to
+/// otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_says_what_another_level_costs() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let large = |level: &str| {
+        let config = json!({ "thinkingLevel": level, "contextTier": "long_context" });
+        json!({ "id": "scripted-large", "config": config })
+    };
+    let of_each_token = |it: &Follower| {
+        let extra = it.extra(&talk);
+        Some(extra.cost_of_new_level?.nanos / extra.context?.used)
+    };
+    client.use_model(&talk.chat, large("low")).await.unwrap();
+    assert_eq!(of_each_token(&client), None);
+    for (tokens, price) in [(60_000, 1_000), (120_000, 2_000)] {
+        let step = Step {
+            tokens,
+            ..say("Yes.")
+        };
+        client.ask(&talk, &prompt("Is it?", &[step])).await;
+        let is_it = |it: &Follower| (of_each_token(it)? == price).then_some(());
+        client.until("the price", is_it).await;
+    }
+    for (model, price) in [
+        (large("high"), None),
+        (large("low"), Some(2_000)),
+        (json!({ "id": "scripted-small" }), None),
+    ] {
+        client.use_model(&talk.chat, model).await.unwrap();
+        let is_it = |it: &Follower| (of_each_token(it) == price).then_some(());
+        client.until("the price after a choice", is_it).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
+    let rig = Rig::new();
+    rig.set(&json!({}));
+    fs::write(rig.place.folder.join(SHORT_CACHE), "").unwrap();
+    rig.start_host_with(&[(LINGER, "100")]);
+    let mut client = rig.client().await;
+    let long = |title: &str, tokens| {
+        let step = Step {
+            tokens,
+            ..say("Yes.")
+        };
+        prompt(title, &[step])
+    };
+    let refreshed = || {
+        let requests = rig.requests().into_iter();
+        let refreshed = requests.filter(|it| it.most == Some(1));
+        refreshed.map(|it| it.title).collect::<Vec<_>>()
+    };
+
+    // Nobody comes back to the first one that soon, and the second one is small.
+    let old = client.new_session(&rig).await;
+    let archived = SessionIsArchivedChangedAction { is_archived: true };
+    let archived = StateAction::SessionIsArchivedChanged(archived);
+    let archived = client.client.dispatch(&old.session, &archived);
+    archived.await.unwrap();
+    let small = client.new_session(&rig).await;
+    for _ in 0..2 {
+        client.ask(&old, &long("Old", 60_000)).await;
+        client.ask(&small, &long("Small", 40_000)).await;
+    }
+
+    let talk = client.new_session(&rig).await;
+    client.ask(&talk, &long("Long", 60_000)).await;
+    let before = client.events.len();
+    let spent = |it: &Follower| {
+        let extra = it.extra(&talk);
+        Some((extra.cost?.nanos, extra.cost_of_keeping?.nanos))
+    };
+    client
+        .until("what it costs", |it| {
+            (spent(it)? == (100_000_000, 80_000_000)).then_some(())
+        })
+        .await;
+    assert_eq!(refreshed(), ["Long"; 4]);
+    let is_in_chat = |event: &&Event| match event {
+        Event::Changed(change) => change.channel == talk.chat,
+        _ => false,
+    };
+    let more = client.events[before..].iter().find(is_in_chat);
+    assert!(more.is_none(), "nobody has said anything: {more:?}");
+    // After the last time, the session has nothing more to do. On a busy computer, it was also closed
+    // before the client had opened it.
+    let closed_before = times_closed(&rig, &talk);
+    drop(client);
+    let is_closed = async || (times_closed(&rig, &talk) > closed_before).then_some(());
+    eventually("the end of the session", is_closed).await;
+
+    // The user doesn't want that.
+    rig.kill_host();
+    rig.set(&json!({ "keep_cache": false }));
+    rig.start_host();
+    let mut client = rig.client().await;
+    client.open(&talk, None).await;
+    for _ in 0..2 {
+        client.ask(&talk, &long("Later", 60_000)).await;
+    }
+    assert_eq!(refreshed(), ["Long"; 4]);
+    assert_eq!(spent(&client).unwrap().1, 80_000_000);
+}
+
+/// Sessions are closed when nobody looks at them any more. But then nobody would be there to keep
+/// the conversation in the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_conversation_keeps_its_session_open() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(LINGER, "100")]);
+    let mut client = rig.client().await;
+    let (long, small) = (
+        client.new_session(&rig).await,
+        client.new_session(&rig).await,
+    );
+    let step = Step {
+        tokens: 60_000,
+        ..say("Yes.")
+    };
+    client.ask(&long, &prompt("Long", &[step])).await;
+    client.ask(&small, &prompt("Small", &[say("Yes.")])).await;
+    // On a busy computer, that also happens before the client has opened a new one.
+    let [long_before, small_before] = [&long, &small].map(|it| times_closed(&rig, it));
+    drop(client);
+
+    for times in 1..=2 {
+        let is_closed = async || {
+            let closed = times_closed(&rig, &small) - small_before;
+            (closed == times).then_some(())
+        };
+        eventually("the end of the small one", is_closed).await;
+        rig.client().await.open(&small, None).await;
+    }
+    assert_eq!(times_closed(&rig, &long), long_before);
+}
+
+/// How often this session was closed because nobody needed it any more.
+fn times_closed(rig: &Rig, talk: &Talk) -> usize {
+    let (log, id) = (rig.log(), talk.session.strip_prefix("ahp-session:/"));
+    let ends = log.lines().filter(|line| line.contains("closed a session"));
+    ends.filter(|line| line.contains(id.unwrap())).count()
+}
+
+/// A script that waits for the end of a turn may ask for the list right after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_is_never_behind_what_a_client_has_heard() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    for turn in 1..=100 {
+        client.ask(&talk, &prompt("Again", &[say("Done")])).await;
+        assert_eq!(client.list().await[0].status, 1, "after {turn} turns");
+    }
+}
+
+/// Whoever looks at a session may say so a moment late, when its next turn is already running.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_turn_is_news_again() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let is_read =
+        |it: &Follower| SessionStatus(it.session(&talk).status).contains(SessionStatus::IsRead);
+    let script = [call("run", json!({ "id": "a", "ask": true })), say("done")];
+    let slow = prompt("Slow", &script);
+    client.prompt(&talk, "slow", &slow).await.unwrap();
+    let question = client.question(&talk).await;
+    let seen = StateAction::SessionIsReadChanged(SessionIsReadChangedAction { is_read: true });
+    client.client.dispatch(&talk.session, &seen).await.unwrap();
+    client
+        .until("the mark", |it| is_read(it).then_some(()))
+        .await;
+
+    client.answer(&talk, &question, true, None).await.unwrap();
+    client.end_of(&talk, "slow").await;
+    assert!(!is_read(&client));
+    client.client.dispatch(&talk.session, &seen).await.unwrap();
+    client
+        .until("the mark at the end", |it| is_read(it).then_some(()))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_are_listed_opened_and_deleted() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let mut other = rig.client().await;
+    let first = client.new_session(&rig).await;
+    let second = client.new_session(&rig).await;
+    client.ask(&first, &prompt("One", &[say("1")])).await;
+    client.ask(&second, &prompt("Two", &[say("2")])).await;
+    client.ask(&first, &prompt("Three", &[say("3")])).await;
+
+    let titles = |list: &[ahp_types::state::SessionSummary]| {
+        list.iter().map(|it| it.title.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        titles(&other.list().await),
+        ["One", "Two"],
+        "the latest first"
+    );
+    let page = json!({ "channel": "ahp-root://", "limit": 1 });
+    let page: Value = client.client.request("listSessions", page).await.unwrap();
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let next = json!({ "channel": "ahp-root://", "limit": 1, "cursor": cursor });
+    let next: Value = client.client.request("listSessions", next).await.unwrap();
+    assert_eq!(page["items"][0]["title"], "One");
+    assert_eq!(
+        (&next["items"][0]["title"], &next["nextCursor"]),
+        (&json!("Two"), &Value::Null)
+    );
+
+    let params = json!({ "channel": first.session });
+    client
+        .client
+        .request::<Value>("disposeSession", params.clone())
+        .await
+        .unwrap();
+    let removed =
+        |event: &Event| matches!(event, Event::SessionRemoved(uri) if *uri == first.session);
+    other
+        .until("the end of the session", |it| {
+            it.events.iter().any(removed).then_some(())
+        })
+        .await;
+    let again = client
+        .client
+        .request::<Value>("disposeSession", params)
+        .await;
+    assert_eq!(again.unwrap_err().code(), Some(-32001));
+
+    // Everything is still there after a restart, and the deleted session isn't.
+    rig.kill_host();
+    rig.start_host();
+    let mut late = rig.client().await;
+    assert_eq!(titles(&late.list().await), ["Two"]);
+    late.open(&second, None).await;
+    assert_eq!(text(&late.chat(&second).turns[0]), "2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_goes_with_the_last_session_that_has_it() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(KEEP_CONTENT, "3000")]);
+    let mut client = rig.client().await;
+    let first = client.new_session(&rig).await;
+    let second = client.new_session(&rig).await;
+    let picture = |name: &str| {
+        let content = [b"\x89PNG\r\n\x1A\n", name.as_bytes()].concat();
+        json!({
+            "type": "embeddedResource",
+            "label": name,
+            "contentType": "image/png",
+            "data": BASE64_STANDARD.encode(content),
+        })
+    };
+    let both = json!([picture("own"), picture("shared")]);
+    let shown = show(&mut client, &first, both).await.unwrap();
+    show(&mut client, &second, json!([picture("shared")]))
+        .await
+        .unwrap();
+    let pictures = || {
+        let folders = fs::read_dir(rig.place.folder.join("blobs")).unwrap();
+        let files = folders.filter_map(|folder| fs::read_dir(folder.unwrap().path()).ok());
+        files.flatten().count()
+    };
+    assert_eq!(pictures(), 2);
+
+    let params = json!({ "channel": first.session });
+    let deleted = client.client.request::<Value>("disposeSession", params);
+    deleted.await.unwrap();
+    let is_gone = async || (pictures() == 1).then_some(());
+    eventually("the end of its own picture", is_gone).await;
+
+    let shown = json!(shown.message.attachments);
+    let params = json!({ "channel": "ahp-root://", "uri": shown[1]["uri"] });
+    let read = client.client.request::<Value>("resourceRead", params);
+    read.await.unwrap();
+    // Somebody has copied the prompt before, and sends it again now.
+    let refused = show(&mut client, &second, json!([shown[0]])).await;
+    let problem = refused.unwrap_err().to_string();
+    assert!(problem.contains("\"own\" is gone"), "{problem}");
+}
+
+/// They're in the middle of it, where it names them. It doesn't matter what becomes of the files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_shows_the_images_that_it_names() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let file = rig.project().join("my cat.png");
+    let content = drawn(40, 30);
+    fs::write(&file, &content).unwrap();
+    let start = "Here it is:\n\n![A cat](my%20cat.png)\n\n";
+    let end = "Not these: `![](my%20cat.png)`, ![A dog](dog.png), \
+               ![From the web](https://example.com/cat.png)";
+    let answer = Step {
+        pieces: 9,
+        ..say(&format!("{start}{end}"))
+    };
+    let turn = client.ask(&talk, &prompt("Draw a cat", &[answer])).await;
+
+    let images = turn.response_parts.iter().map(|part| match part {
+        ResponsePart::Markdown(text) => Err(text.content.as_str()),
+        ResponsePart::ContentRef(image) => Ok(ImageInText::from_uri(&image.uri).unwrap()),
+        part => panic!("{part:?}"),
+    });
+    let images: Vec<_> = images.collect();
+    let [Err(before), Ok(cat), Err(after), Ok(dog)] = &images[..] else {
+        panic!("{images:?}");
+    };
+    assert_eq!((*before, *after), (start, end));
+    let size = ImageExtra {
+        width: 40,
+        height: 30,
+    };
+    assert_eq!((&*cat.address, cat.size), ("my%20cat.png", Some(size)));
+    assert_eq!((&*dog.address, dog.size), ("dog.png", None));
+
+    // The next one who looks reads it from the disk.
+    fs::remove_file(&file).unwrap();
+    rig.kill_host();
+    rig.start_host();
+    let mut late = rig.client().await;
+    late.open(&talk, None).await;
+    let saved = &late.chat(&talk).turns[0].response_parts;
+    assert_eq!(json!(saved), json!(turn.response_parts));
+    let read = |uri: String| {
+        let params = json!({ "channel": talk.chat, "uri": uri, "encoding": "base64" });
+        late.client.request::<Value>("resourceRead", params)
+    };
+    for uri in [cat.uri(), cat.content.clone()] {
+        let read = read(uri).await.unwrap();
+        assert_eq!(read["contentType"], "image/png");
+        let data = BASE64_STANDARD.decode(read["data"].as_str().unwrap());
+        assert_eq!(data.unwrap(), content);
+    }
+    let problem = read(dog.uri()).await.unwrap_err().to_string();
+    let expected = "Sepulkit didn't find this image.";
+    assert_eq!(problem, expected);
+
+    // A terminal says which ones there are, and saves them.
+    let hash = cat.content.rsplit('/').next().unwrap();
+    let (session, id) = (talk.name(), &hash[..8]);
+    let shown = cli::fine(&rig, &["show", session]);
+    let expected = format!(
+        "{start}Image {id}: my cat.png, 40 × 30\n{end}\n\n\
+         Image: dog.png. Sepulkit doesn't have it.\nTo save an image: sepulkit image {session} ID\n"
+    );
+    assert!(shown.ends_with(&expected), "{shown}");
+    let mut command = rig.sepulkit(&["image", session, id]);
+    let saved = cli::end(cli::start(command.current_dir(rig.project())));
+    assert_eq!((saved.code, &*saved.out), (0, "my cat.png\n"), "{saved:?}");
+    assert_eq!(fs::read(&file).unwrap(), content);
+    let refused = cli::sepulkit(&rig, &["image", session, "--to", file.to_str().unwrap()]);
+    assert!(refused.code == 1 && refused.err.contains("There's already"));
+}
+
+/// Sends a prompt with these attachments, and waits for the end of its turn.
+async fn show(client: &mut Follower, talk: &Talk, attachments: Value) -> Result<Turn, Failure> {
+    let id = Uuid::now_v7().to_string();
+    let mut action = json!(turn_started(&id, &prompt("Look", &[say("I see.")])));
+    action["message"]["attachments"] = attachments;
+    let action: StateAction = serde_json::from_value(action).unwrap();
+    client.client.dispatch(&talk.chat, &action).await?;
+    Ok(client.end_of(talk, &id).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompts_wait_their_turn() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let busy = prompt(
+        "Busy",
+        &[
+            call("run", json!({ "id": "busy", "ask": true })),
+            say("done"),
+        ],
+    );
+    client.prompt(&talk, "busy", &busy).await.unwrap();
+    let question = client.question(&talk).await;
+    for name in ["a", "b", "c", "d"] {
+        let text = prompt(name, &[say(name)]);
+        let queued = PendingMessageKind::Queued;
+        client.pending(&talk, queued, name, &text).await.unwrap();
+    }
+    // AHP's way to start a turn only queues the prompt while another one is running.
+    client
+        .prompt(&talk, "e", &prompt("e", &[say("e")]))
+        .await
+        .unwrap();
+
+    let changed = prompt("b", &[say("a better b")]);
+    client
+        .pending(&talk, PendingMessageKind::Queued, "b", &changed)
+        .await
+        .unwrap();
+    let remove = StateAction::ChatPendingMessageRemoved(ChatPendingMessageRemovedAction {
+        kind: PendingMessageKind::Queued,
+        id: "c".into(),
+    });
+    client.client.dispatch(&talk.chat, &remove).await.unwrap();
+    let order = ["d", "a"].map(str::to_owned).into();
+    let order = ChatQueuedMessagesReorderedAction { order };
+    let order = StateAction::ChatQueuedMessagesReordered(order);
+    client.client.dispatch(&talk.chat, &order).await.unwrap();
+    let waiting = client
+        .until("the order", |it| {
+            let waiting = it.chat(&talk).queued_messages.clone()?;
+            (waiting.len() == 4 && waiting[0].id == "d").then_some(waiting)
+        })
+        .await;
+    let waiting: Vec<_> = waiting.iter().map(|it| it.id.as_str()).collect();
+    assert_eq!(waiting, ["d", "a", "b", "e"]);
+
+    client.answer(&talk, &question, true, None).await.unwrap();
+    client.end_of(&talk, "e").await;
+    let turns = &client.chat(&talk).turns;
+    let turns: Vec<_> = turns.iter().map(|it| (it.id.as_str(), text(it))).collect();
+    let expected = [
+        ("busy", "done"),
+        ("d", "d"),
+        ("a", "a"),
+        ("b", "a better b"),
+        ("e", "e"),
+    ];
+    assert_eq!(turns, expected.map(|(id, text)| (id, text.to_owned())));
+    assert_eq!(client.chat(&talk).queued_messages, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steering_changes_what_a_running_agent_does() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    rig.hold("first");
+    let script = [
+        call("run", json!({ "id": "first" })),
+        call("run", json!({ "id": "never" })),
+    ];
+    client
+        .prompt(&talk, "old", &prompt("Old", &script))
+        .await
+        .unwrap();
+    rig.command("first").await;
+    let steer = prompt("New", &[say("Something else, then.")]);
+    client
+        .pending(&talk, PendingMessageKind::Steering, "new", &steer)
+        .await
+        .unwrap();
+    rig.release("first");
+
+    let new = client.end_of(&talk, "new").await;
+    assert_eq!(text(&new), "Something else, then.");
+    let old = client.end_of(&talk, "old").await;
+    assert!(is_complete(&old));
+    assert_eq!(rig.ledger()["first"], (1, 1), "the command came to its end");
+    assert!(!rig.ledger().contains_key("never"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_is_answered_once() {
+    let rig = Rig::with_host();
+    let mut one = rig.client().await;
+    let mut two = rig.client().await;
+    let talk = one.new_session(&rig).await;
+    two.open(&talk, None).await;
+    let script = [
+        call("run", json!({ "id": "yes", "ask": true })),
+        call("run", json!({ "id": "no", "ask": true })),
+        say("fine"),
+    ];
+    let id = Uuid::now_v7().to_string();
+    one.prompt(&talk, &id, &prompt("Ask me", &script))
+        .await
+        .unwrap();
+
+    let first = one.question(&talk).await;
+    assert_eq!(two.question(&talk).await, first, "both clients see it");
+    let needed = two.until("the session's list", |it| {
+        it.session(&talk).input_needed.clone()
+    });
+    assert_eq!(needed.await.len(), 1);
+    assert!(
+        !rig.ledger().contains_key("yes"),
+        "it doesn't run before the answer"
+    );
+    one.answer(&talk, &first, true, None).await.unwrap();
+    // Whoever has missed the answer of the host asks again.
+    let again = one.answer(&talk, &first, true, None).await.unwrap();
+    assert!(again.already);
+    let late = two.answer(&talk, &first, false, None).await;
+    assert_eq!(late.unwrap_err().code(), Some(-32011), "it's too late");
+
+    let is_next = |it: &crate::rig::Follower| {
+        let turn = it.chat(&talk).active_turn.as_ref()?;
+        let pending = calls(&turn.response_parts).find_map(|call| match call {
+            ToolCallState::PendingConfirmation(call) => Some(call.tool_call_id.clone()),
+            _ => None,
+        });
+        let next = (turn.id.clone(), pending?);
+        (next != first).then_some(next)
+    };
+    let second = two.until("the next question", is_next).await;
+    two.answer(&talk, &second, false, Some("Not that one."))
+        .await
+        .unwrap();
+    let turn = one.end_of(&talk, &id).await;
+    let states: Vec<_> = calls(&turn.response_parts).collect();
+    let [ToolCallState::Completed(yes), ToolCallState::Cancelled(no)] = states[..] else {
+        panic!("{states:?}");
+    };
+    assert!(yes.success);
+    let reason = no.reason_message.as_ref().unwrap().as_text();
+    assert!(reason.contains("Not that one."), "{reason}");
+    assert_eq!(
+        rig.ledger().into_iter().collect::<Vec<_>>(),
+        [("yes".into(), (1, 1))]
+    );
+    assert_eq!(text(&turn), "fine");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_can_stop_a_reply_and_a_command() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+
+    let endless = Step {
+        say: "I could go on forever".into(),
+        hang: true,
+        ..Step::default()
+    };
+    client
+        .prompt(&talk, "reply", &prompt("Talk", &[endless]))
+        .await
+        .unwrap();
+    client
+        .until("some text", |it| {
+            let turn = it.chat(&talk).active_turn.as_ref()?;
+            (!turn.response_parts.is_empty()).then_some(())
+        })
+        .await;
+    client.stop(&talk, "reply").await.unwrap();
+    let turn = client.end_of(&talk, "reply").await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(
+        text(&turn),
+        "I could go on forever",
+        "what was written stays"
+    );
+
+    let script = [call("run", json!({ "id": "slow", "ms": 60_000 }))];
+    client
+        .prompt(&talk, "command", &prompt("Run", &script))
+        .await
+        .unwrap();
+    rig.command("slow").await;
+    client.stop(&talk, "command").await.unwrap();
+    let turn = client.end_of(&talk, "command").await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(rig.ledger()["slow"], (1, 0), "it was ended");
+
+    assert!(client.stop(&talk, "command").await.unwrap().already);
+    let nothing = client.stop(&talk, "something else").await;
+    assert_eq!(nothing.unwrap_err().code(), Some(-32011));
+    // And the agent still works.
+    let turn = client.ask(&talk, &prompt("Again", &[say("yes")])).await;
+    assert_eq!(text(&turn), "yes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompts_stay_when_the_user_stops_the_agent() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = [call("run", json!({ "id": "asked", "ask": true }))];
+    client
+        .prompt(&talk, "a", &prompt("a", &script))
+        .await
+        .unwrap();
+    client.question(&talk).await;
+    let texts = ["b", "c"].map(|name| prompt(name, &[say(name)]));
+    for (name, text) in ["b", "c"].iter().zip(&texts) {
+        client.prompt(&talk, name, text).await.unwrap();
+    }
+    let start = |turn: &str| {
+        let mut action = turn_started(turn, &texts[1]);
+        if let StateAction::ChatTurnStarted(start) = &mut action {
+            start.queued_message_id = Some(turn.to_owned());
+        }
+        action
+    };
+    let busy = client.client.dispatch(&talk.chat, &start("c")).await;
+    assert_eq!(busy.unwrap_err().code(), Some(-32004));
+    client.stop(&talk, "a").await.unwrap();
+    client.end_of(&talk, "a").await;
+
+    // The user may want to change them first. Sending one again only means that the answer was
+    // lost.
+    let again = client.prompt(&talk, "b", &texts[0]).await.unwrap();
+    assert!(again.already);
+    assert_eq!(
+        client.chat(&talk).queued_messages.as_ref().unwrap().len(),
+        2
+    );
+    client
+        .client
+        .dispatch(&talk.chat, &start("c"))
+        .await
+        .unwrap();
+    client.end_of(&talk, "b").await;
+    let turns = client.chat(&talk).turns.iter().map(|turn| turn.id.as_str());
+    assert_eq!(turns.collect::<Vec<_>>(), ["a", "c", "b"]);
+    let again = client
+        .client
+        .dispatch(&talk.chat, &start("c"))
+        .await
+        .unwrap();
+    assert!(again.already);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_can_be_resumed() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let fails_once = Step {
+        fail: 1,
+        error: Some(sepulkit_tests::script::Failure::Rejected(
+            "No, thanks.".into(),
+        )),
+        ..say("Fine.")
+    };
+    let script = [call("run", json!({ "id": "once" })), fails_once];
+    client
+        .prompt(&talk, "t", &prompt("Try", &script))
+        .await
+        .unwrap();
+    let turn = client.end_of(&talk, "t").await;
+    assert_eq!(turn.state, TurnState::Error);
+
+    let resume = json!({ "type": "chat/turnResume", "turnId": "t" });
+    let resume: StateAction = serde_json::from_value(resume).unwrap();
+    let first = client.client.dispatch(&talk.chat, &resume).await.unwrap();
+    // A client asks again if it has missed the answer, and by then it may be over.
+    let again = client.client.dispatch(&talk.chat, &resume).await.unwrap();
+    let is_fine = |turn: &Turn| turn.state == TurnState::Complete && text(turn) == "Fine.";
+    client
+        .until("a better end", |it| {
+            it.chat(&talk)
+                .turns
+                .last()
+                .filter(|it| is_fine(it))
+                .cloned()
+        })
+        .await;
+    let at_last = client.client.dispatch(&talk.chat, &resume).await.unwrap();
+    let already = [first, again, at_last].map(|it| it.already);
+    assert_eq!(already, [false, true, true]);
+    assert_eq!(rig.ledger()["once"], (1, 1), "nothing ran again");
+}

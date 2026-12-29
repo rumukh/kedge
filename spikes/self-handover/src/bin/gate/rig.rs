@@ -1,4 +1,4 @@
-//! One Kedge installation in a folder of its own, and everything a scenario does to it.
+//! One Sepulkit installation in a folder of its own, and everything a scenario does to it.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -74,21 +74,21 @@ pub fn build(versions: &[(String, &str)]) -> Result<()> {
                 "--release",
                 "--locked",
                 "--bin",
-                "kedge-host",
+                "sepulkit-host",
                 "--bin",
-                "kedge",
+                "sepulkit",
                 "--target-dir",
             ])
             .arg(&work)
             .current_dir(project)
-            .env("KEDGE_BUILD", name)
-            .env("KEDGE_FLAVOUR", flavour)
+            .env("SEPULKIT_BUILD", name)
+            .env("SEPULKIT_FLAVOUR", flavour)
             .output()?;
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into());
         }
         fs::create_dir_all(&folder)?;
-        for program in ["kedge-host", "kedge"].map(program_name) {
+        for program in ["sepulkit-host", "sepulkit"].map(program_name) {
             retry("copy build", || {
                 fs::copy(work.join("release").join(&program), folder.join(&program)).map(drop)
             })?;
@@ -113,7 +113,7 @@ impl Rig {
         root.create_folders()?;
         fs::write(root.0.join("settings.json"), serde_json::to_vec(&settings)?)?;
         fs::create_dir(root.0.join("supervisor"))?;
-        let supervisor = program_name("kedge-supervisor");
+        let supervisor = program_name("sepulkit-supervisor");
         fs::copy(
             target()?.join("release").join(&supervisor),
             root.0.join("supervisor").join(&supervisor),
@@ -133,7 +133,7 @@ impl Rig {
         Ok(install(
             &self.root,
             version,
-            &["kedge-host", "kedge"].map(|name| folder.join(program_name(name))),
+            &["sepulkit-host", "sepulkit"].map(|name| folder.join(program_name(name))),
         )?)
     }
 
@@ -166,7 +166,7 @@ impl Rig {
                     "v1".into(),
                 ];
                 Launch {
-                    what: What::Program(&folder.join(program_name("kedge-supervisor")), &arguments),
+                    what: What::Program(&folder.join(program_name("sepulkit-supervisor")), &arguments),
                     folder: &folder,
                     variables: &[("PATH", path)],
                     output: &output,

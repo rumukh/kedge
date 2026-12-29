@@ -68,7 +68,7 @@ pub fn body(request: &Request) -> Value {
         "input": input,
         "max_output_tokens": request.max_output,
         "stream": true,
-        // The conversation lives in Kedge. Without storage, reasoning comes back encrypted.
+        // The conversation lives in Sepulkit. Without storage, reasoning comes back encrypted.
         "store": false,
         "include": ["reasoning.encrypted_content"],
         "prompt_cache_key": request.cache_key,

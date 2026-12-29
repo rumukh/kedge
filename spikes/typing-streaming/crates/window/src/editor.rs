@@ -37,7 +37,7 @@ impl PromptEditor {
         let state = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 10)
-                .placeholder("Ask Kedge to change something")
+                .placeholder("Ask Sepulkit to change something")
         });
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&state, window, Self::on_input).detach();

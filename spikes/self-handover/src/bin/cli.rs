@@ -1,7 +1,7 @@
-//! The `kedge` command, used by the agent from inside a shell command.
+//! The `sepulkit` command, used by the agent from inside a shell command.
 //!
-//! `kedge install <version> <file>...` copies programs into a version folder.
-//! `kedge handover <version>` asks for a handover and returns. It starts nothing itself.
+//! `sepulkit install <version> <file>...` copies programs into a version folder.
+//! `sepulkit handover <version>` asks for a handover and returns. It starts nothing itself.
 
 use std::error::Error;
 use std::process::ExitCode;
@@ -18,7 +18,7 @@ fn main() -> ExitCode {
     let result = match args[..] {
         ["install", version, ref files @ ..] if !files.is_empty() => run_install(version, files),
         ["handover", version] => run_handover(version),
-        _ => Err("usage: kedge install <version> <file>... | kedge handover <version>".into()),
+        _ => Err("usage: sepulkit install <version> <file>... | sepulkit handover <version>".into()),
     };
     match result {
         Ok(text) => {
@@ -26,7 +26,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("kedge: {error}");
+            eprintln!("sepulkit: {error}");
             ExitCode::FAILURE
         }
     }
@@ -34,8 +34,8 @@ fn main() -> ExitCode {
 
 fn root() -> Result<Root> {
     Ok(Root(
-        std::env::var_os("KEDGE_ROOT")
-            .ok_or("KEDGE_ROOT isn't set")?
+        std::env::var_os("SEPULKIT_ROOT")
+            .ok_or("SEPULKIT_ROOT isn't set")?
             .into(),
     ))
 }
@@ -47,8 +47,8 @@ fn run_install(version: &str, files: &[&str]) -> Result<String> {
 
 fn run_handover(version: &str) -> Result<String> {
     let request = ClientToHost::Handover {
-        session: std::env::var("KEDGE_SESSION")?,
-        call: std::env::var("KEDGE_CALL")?,
+        session: std::env::var("SEPULKIT_SESSION")?,
+        call: std::env::var("SEPULKIT_CALL")?,
         version: version.into(),
     };
     let pipe = root()?.pipe("host");

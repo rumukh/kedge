@@ -80,7 +80,7 @@ Each run took two minutes with 3,625 key presses, the bad extensions one minute 
 - **Typical panel: too little to measure.** p99 was 0.8 ms higher than without swaps, but two runs without swaps already differ by 2.2 ms (95% range of the difference: −0.4 to +1.9 ms).
 - **Most expensive panel: 2.4 ms at p99** (+1.2 to +3.7 ms).
 - **For the user,** the key pressed around a swap takes about 2 ms longer with a typical panel and 4 ms longer with the most expensive one.
-- **No long gap came from a swap.** The longest during a swap was 36 ms, two frames. In all seven gaps of three frames, Windows' own window system stood still for 12 to 29 ms, which also happens [without Kedge](typing-streaming.md#where-the-long-gaps-come-from).
+- **No long gap came from a swap.** The longest during a swap was 36 ms, two frames. In all seven gaps of three frames, Windows' own window system stood still for 12 to 29 ms, which also happens [without Sepulkit](typing-streaming.md#where-the-long-gaps-come-from).
 
 **The key-press budget has no margin even without extensions.** The typing test measured 30.3 and 34.0 ms in its 10-minute runs. With compilers using 80 to 95% of the CPU, p99 was 34 to 41 ms in short earlier runs here, with and without swaps.
 
@@ -139,8 +139,8 @@ The language is complete up to ES2026, except for this:
 
 | Missing | Instead |
 |---|---|
-| Timers, `fetch`, files, `crypto`, `URL`, `TextEncoder`, `AbortController`, `structuredClone` | The type check rejects them. Kedge has to offer what extensions need |
-| `Intl`, and with it formatting and sorting by language | `localeCompare` and `toLocaleString` gave wrong results without a word, so the spike makes them throw. Kedge should offer native formatting |
+| Timers, `fetch`, files, `crypto`, `URL`, `TextEncoder`, `AbortController`, `structuredClone` | The type check rejects them. Sepulkit has to offer what extensions need |
+| `Intl`, and with it formatting and sorting by language | `localeCompare` and `toLocaleString` gave wrong results without a word, so the spike makes them throw. Sepulkit should offer native formatting |
 | `Temporal` | `Date` |
 | Decorators | Nothing |
 | npm packages, more than one file | Not built yet |
@@ -149,7 +149,7 @@ QuickJS doesn't compile to machine code, so it's 2 to 30 times slower than Node 
 
 ## First draft of the building blocks
 
-[`api/kedge.d.ts`](../../spikes/live-extension/api/kedge.d.ts) has `column`, `row`, `text`, `button`, `input` and `list`, plus state, tests and `assert`. The [todo panel](../../spikes/live-extension/extensions/good/todo.ts) is a complete example. Three rules made it work:
+[`api/sepulkit.d.ts`](../../spikes/live-extension/api/sepulkit.d.ts) has `column`, `row`, `text`, `button`, `input` and `list`, plus state, tests and `assert`. The [todo panel](../../spikes/live-extension/extensions/good/todo.ts) is a complete example. Three rules made it work:
 
 1. **The app owns the text in a field.** Every edit has a number, and an extension can only change text whose latest edit it has seen. Typing never waits for the extension.
 2. **Everything the user can touch has an ID.** That's how half-typed text, scroll positions and clicks find their way to the new version.
@@ -179,7 +179,7 @@ gpui-kit's styled button takes two to three times as long as our own. Ours is bu
 3. **The type checker runs in a contained process too,** a new one for every build.
 4. **Limits count CPU time.** Otherwise a busy PC gets good extensions stopped for being slow. A process that didn't get to run is restarted, not rolled back.
 5. **Extension processes need normal priority.** Below normal, a build once took 7 s instead of 0.05 s on a busy PC.
-6. **On Windows, crashes need care.** Windows held crashed processes for 2 to 20 s for error reporting. Kedge's processes have to end on their own, and the host must never wait for one that died.
+6. **On Windows, crashes need care.** Windows held crashed processes for 2 to 20 s for error reporting. Sepulkit's processes have to end on their own, and the host must never wait for one that died.
 7. **On Linux, the host should run as a systemd user service with `Delegate=yes`.** Without that it gets no control groups. The fallback, a limit on the process itself, passed the same tests.
 8. **After an update, start every program once.** Windows holds a program it doesn't know for 0.2 to 2 s, most likely to scan it.
 9. **Long lists need another way.** From about 1,000 rows on, the app should ask for the rows it shows. Describing 5,000 rows takes 116 ms per click.
@@ -211,7 +211,7 @@ Checked with the root `deny.toml`. Known vulnerabilities, banned crates and sour
 | `cbindgen` 0.28.0 | MPL-2.0 | GPUI for macOS | No, only while building |
 | `dwrote` 0.11.5 | MPL-2.0 | GPUI | Not on Windows and Linux |
 
-The last three come with the window, and the [typing test](typing-streaming.md#licences) has the details. `tsrs_core` is Apache-2.0 and has a NOTICE file that has to ship with Kedge.
+The last three come with the window, and the [typing test](typing-streaming.md#licences) has the details. `tsrs_core` is Apache-2.0 and has a NOTICE file that has to ship with Sepulkit.
 
 ## Reproduce
 

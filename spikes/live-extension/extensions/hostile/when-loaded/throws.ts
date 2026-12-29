@@ -1,5 +1,5 @@
 // Expect Threw.
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 throw new Error("not today");
 

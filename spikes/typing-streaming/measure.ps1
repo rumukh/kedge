@@ -88,7 +88,7 @@ if ('build' -in $Parts) {
         $clean = (Measure-Command $build).TotalSeconds
         try {
             $again = foreach ($n in 1..3) {
-                [IO.File]::WriteAllText($source, $original.Replace('Ask Kedge to change something', "Ask Kedge to change something $n"))
+                [IO.File]::WriteAllText($source, $original.Replace('Ask Sepulkit to change something', "Ask Sepulkit to change something $n"))
                 (Measure-Command $build).TotalSeconds
             }
         } finally {

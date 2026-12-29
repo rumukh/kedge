@@ -1,7 +1,7 @@
 # Does everything with the installer for Windows that people do, on a computer that has never seen
-# Kedge: install, open, install again, change to the next release, go back, and remove it all.
+# Sepulkit: install, open, install again, change to the next release, go back, and remove it all.
 #
-# It installs Kedge for real, opens windows and changes the PATH of this user. So only CI runs it, as
+# It installs Sepulkit for real, opens windows and changes the PATH of this user. So only CI runs it, as
 # an ordinary user who isn't an administrator, see `.github/workflows/release.yml`.
 
 param(
@@ -16,7 +16,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if (-not $env:CI) { throw 'This installs and removes Kedge for real. Only CI should do that.' }
+if (-not $env:CI) { throw 'This installs and removes Sepulkit for real. Only CI should do that.' }
 
 # Whoever starts this for another user passes on their own variables, and Windows believes them.
 $user = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -27,11 +27,11 @@ $env:APPDATA = "$env:USERPROFILE\AppData\Roaming"
 $env:LOCALAPPDATA = "$env:USERPROFILE\AppData\Local"
 $env:TEMP = $env:TMP = "$env:LOCALAPPDATA\Temp"
 
-$kedgeFolder = "$env:LOCALAPPDATA\Kedge"
-$bin = "$kedgeFolder\bin"
-$setupFolder = "$env:LOCALAPPDATA\Programs\Kedge"
-$shortcut = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Kedge.lnk"
-$listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kedge_is1'
+$sepulkitFolder = "$env:LOCALAPPDATA\Sepulkit"
+$bin = "$sepulkitFolder\bin"
+$setupFolder = "$env:LOCALAPPDATA\Programs\Sepulkit"
+$shortcut = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sepulkit.lnk"
+$listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sepulkit_is1'
 $logs = 0
 $pictures = 0
 
@@ -66,7 +66,7 @@ function Invoke-Setup([string] $program, [string[]] $more = @(), [scriptblock] $
     $setup.ExitCode
 }
 
-function Setup([string] $which) { "$Folder\$which\kedge-windows-x86_64-setup.exe" }
+function Setup([string] $which) { "$Folder\$which\sepulkit-windows-x86_64-setup.exe" }
 
 # Clicks on a button as soon as it's there, in the window whose title starts like this.
 function Push-Button([string] $title, [string] $button, [int] $seconds = 60) {
@@ -83,26 +83,26 @@ function Get-RawPath {
     "$($key.GetValueKind('Path')) $($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
 }
 
-function Invoke-Kedge([string[]] $arguments, [switch] $MayFail) {
+function Invoke-Sepulkit([string[]] $arguments, [switch] $MayFail) {
     $before = $env:Path
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + (Get-UserPath)
     try {
-        $output = & kedge @arguments 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0 -and -not $MayFail) { throw "kedge $arguments has failed: $output" }
+        $output = & sepulkit @arguments 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -and -not $MayFail) { throw "sepulkit $arguments has failed: $output" }
         $output
     } finally { $env:Path = $before }
 }
 
 function Get-Current {
-    $all = Invoke-Kedge @('versions', '--json') | ConvertFrom-Json
+    $all = Invoke-Sepulkit @('versions', '--json') | ConvertFrom-Json
     ($all | Where-Object isCurrent).name
 }
 
-function Get-Programs { Get-Process | Where-Object { $_.Path -like "$kedgeFolder\*" } }
+function Get-Programs { Get-Process | Where-Object { $_.Path -like "$sepulkitFolder\*" } }
 
-# The windows of Kedge's app, by the version that they belong to.
+# The windows of Sepulkit's app, by the version that they belong to.
 function Get-Windows {
-    Get-Programs | Where-Object { $_.Name -eq 'kedge-desktop' -and $_.MainWindowHandle -ne 0 } |
+    Get-Programs | Where-Object { $_.Name -eq 'sepulkit-desktop' -and $_.MainWindowHandle -ne 0 } |
         ForEach-Object { Split-Path (Split-Path $_.Path) -Leaf }
 }
 
@@ -115,19 +115,19 @@ function Wait-Window([string] $version) {
 
 function Wait-Settled([string] $version) {
     Wait-Until "$version has proven itself" {
-        (Get-Current) -eq $version -and (Invoke-Kedge @('versions')) -notmatch 'probation'
+        (Get-Current) -eq $version -and (Invoke-Sepulkit @('versions')) -notmatch 'probation'
     } 180
 }
 
 # Windows' firewall knows the host by its path. With another one, no other device could reach it.
 function Assert-Path {
-    $paths = @(Get-Programs | Where-Object Name -EQ 'kedge-host' | ForEach-Object Path)
-    Assert ("$paths" -eq "$kedgeFolder\host\kedge-host.exe") 'the host has the path that all versions have'
+    $paths = @(Get-Programs | Where-Object Name -EQ 'sepulkit-host' | ForEach-Object Path)
+    Assert ("$paths" -eq "$sepulkitFolder\host\sepulkit-host.exe") 'the host has the path that all versions have'
 }
 
 function Assert-Listed([string] $version) {
     $entry = Get-ItemProperty $listed
-    Assert ($entry.DisplayName -eq 'Kedge' -and $entry.DisplayVersion -eq $version) "the list of apps has $version"
+    Assert ($entry.DisplayName -eq 'Sepulkit' -and $entry.DisplayVersion -eq $version) "the list of apps has $version"
 }
 
 function Save-Picture([string] $name) {
@@ -255,36 +255,36 @@ try {
 
     if (Test-Path "$Folder\before") {
         $last = (Get-Content "$Folder\before\release.json" | ConvertFrom-Json).number
-        Say "== Kedge $last, which people have"
+        Say "== Sepulkit $last, which people have"
         Assert ((Invoke-Setup (Setup 'before')) -eq 0) 'it installs'
         Wait-Settled $last
     }
 
-    Say "== Kedge $First gets onto the computer"
+    Say "== Sepulkit $First gets onto the computer"
     $code = Invoke-Setup (Setup 'first') -then {
-        Push-Button 'Setup - Kedge' 'Install'
-        Wait-Until 'it says what it does' { [Native]::Says('Setup - Kedge', 'Kedge...') -or [Native]::Says('Setup - Kedge', 'works here...') }
+        Push-Button 'Setup - Sepulkit' 'Install'
+        Wait-Until 'it says what it does' { [Native]::Says('Setup - Sepulkit', 'Sepulkit...') -or [Native]::Says('Setup - Sepulkit', 'works here...') }
         Save-Picture 'preparing'
-        Push-Button 'Setup - Kedge' 'Finish' 180
+        Push-Button 'Setup - Sepulkit' 'Finish' 180
     }
     Assert ($code -eq 0) 'it installs'
     Assert ((Get-RawPath) -eq "$path;$bin") 'the PATH has one part more'
-    Assert ((Invoke-Kedge @('--version')) -match 'kedge') 'a new terminal finds it'
+    Assert ((Invoke-Sepulkit @('--version')) -match 'sepulkit') 'a new terminal finds it'
     Wait-Window $First
     Wait-Settled $First
     Assert-Listed $First
     Assert-Path
     $link = (New-Object -ComObject Shell.Application).NameSpace((Split-Path $shortcut)).ParseName((Split-Path $shortcut -Leaf))
-    Assert ($link.ExtendedProperty('System.AppUserModel.ID') -eq 'Kedge.Desktop') "it's in the Start menu, and Windows knows which window belongs to it"
+    Assert ($link.ExtendedProperty('System.AppUserModel.ID') -eq 'Sepulkit.Desktop') "it's in the Start menu, and Windows knows which window belongs to it"
     foreach ($program in Get-Programs) {
         Assert (-not [Native]::HasRedirectionGuard($program.Id)) "$($program.Name) can follow junctions"
     }
 
     Say '== The user works with it'
-    Invoke-Kedge @('import') | Write-Host
-    # From now on, it's only in Kedge.
+    Invoke-Sepulkit @('import') | Write-Host
+    # From now on, it's only in Sepulkit.
     Remove-Item "$env:USERPROFILE\.copilot" -Recurse
-    Assert ((Invoke-Kedge @('list', '--json')) -match $session) 'it has the session of Copilot'
+    Assert ((Invoke-Sepulkit @('list', '--json')) -match $session) 'it has the session of Copilot'
     Start-Sleep 2
     Save-Picture 'the window'
     # The window is there already, so this only shows it.
@@ -293,13 +293,13 @@ try {
     Wait-Window $First
 
     Say '== The same again'
-    Remove-Item "$bin\kedge.exe"
+    Remove-Item "$bin\sepulkit.exe"
     Assert ((Invoke-Setup (Setup 'first')) -eq 0) 'it installs'
-    Assert (Test-Path "$bin\kedge.exe") 'what somebody has deleted is back'
+    Assert (Test-Path "$bin\sepulkit.exe") 'what somebody has deleted is back'
     Assert ((Get-Current) -eq $First) "it's still $First"
     Assert ((Get-RawPath) -eq "$path;$bin") 'the PATH is the same'
 
-    Say "== Kedge $Next comes while the window is open"
+    Say "== Sepulkit $Next comes while the window is open"
     Assert ((Invoke-Setup (Setup 'next')) -eq 0) 'it installs'
     Wait-Window $Next
     Wait-Settled $Next
@@ -310,19 +310,19 @@ try {
     Assert ((Get-Current) -eq $Next) "it's still $Next"
 
     Say '== Back, and forward without an installer'
-    Invoke-Kedge @('versions', 'back') | Write-Host
+    Invoke-Sepulkit @('versions', 'back') | Write-Host
     Wait-Window $First
     Wait-Settled $First
     Assert ((Invoke-Setup (Setup 'first')) -eq 0) 'the installer agrees'
     Assert-Listed $First
     $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "`"$Folder\next`"" -PassThru -WindowStyle Hidden
     try {
-        $env:KEDGE_RELEASES = 'http://127.0.0.1:8123'
-        Wait-Until 'the releases are there' { try { (Invoke-WebRequest "$env:KEDGE_RELEASES/release.json" -UseBasicParsing).StatusCode -eq 200 } catch { $false } }
-        Assert ((Invoke-Kedge @('update', '--check')) -match "Kedge $Next is there") 'it finds the next one'
-        Invoke-Kedge @('update') | Write-Host
+        $env:SEPULKIT_RELEASES = 'http://127.0.0.1:8123'
+        Wait-Until 'the releases are there' { try { (Invoke-WebRequest "$env:SEPULKIT_RELEASES/release.json" -UseBasicParsing).StatusCode -eq 200 } catch { $false } }
+        Assert ((Invoke-Sepulkit @('update', '--check')) -match "Sepulkit $Next is there") 'it finds the next one'
+        Invoke-Sepulkit @('update') | Write-Host
     } finally {
-        Remove-Item Env:KEDGE_RELEASES
+        Remove-Item Env:SEPULKIT_RELEASES
         $server.Kill()
     }
     Wait-Window $Next
@@ -332,28 +332,28 @@ try {
 
     Say '== It goes, and what the user has done stays'
     $code = Invoke-Setup "$setupFolder\unins000.exe" -then {
-        Push-Button 'Kedge Uninstall' 'Yes'
+        Push-Button 'Sepulkit Uninstall' 'Yes'
         Wait-Until 'it asks about the sessions' { [Native]::Says('Uninstall', 'Your sessions') }
         Push-Button 'Uninstall' 'No'
-        Push-Button 'Kedge Uninstall' 'OK' 120
+        Push-Button 'Sepulkit Uninstall' 'OK' 120
     }
     Assert ($code -eq 0) "it's removed"
     Wait-Until 'the uninstaller is gone' { -not (Test-Path $setupFolder) }
     Assert (@(Get-Programs).Count -eq 0) 'nothing runs any more'
     Assert ((Get-RawPath) -eq $path) 'the PATH is as before'
     Assert (-not (Test-Path $shortcut) -and -not (Test-Path $listed)) "Windows doesn't know it any more"
-    $left = @(Get-ChildItem $kedgeFolder -Force | ForEach-Object Name)
+    $left = @(Get-ChildItem $sepulkitFolder -Force | ForEach-Object Name)
     Say "left: $left"
     Assert (-not ($left | Where-Object { $_ -in 'bin', 'versions', 'logs', 'lock' })) 'no program is left'
     Assert ($left -contains 'sessions') 'the sessions are'
 
     Say '== It comes back, and goes with everything, although a virus scanner has been there'
     Assert ((Invoke-Setup (Setup 'next')) -eq 0) 'it installs'
-    Assert ((Invoke-Kedge @('show', $session)) -match 'Hello!') 'the session is there again'
-    Remove-Item "$bin\kedge.exe"
+    Assert ((Invoke-Sepulkit @('show', $session)) -match 'Hello!') 'the session is there again'
+    Remove-Item "$bin\sepulkit.exe"
     Assert ((Invoke-Setup "$setupFolder\unins000.exe" @('/WITHDATA')) -eq 0) "it's removed"
     Wait-Until 'the uninstaller is gone' { -not (Test-Path $setupFolder) }
-    # Kedge asks the GitHub CLI for a sign-in, and that makes its own folder. The other one belongs to
+    # Sepulkit asks the GitHub CLI for a sign-in, and that makes its own folder. The other one belongs to
     # Windows, for the programs of this user.
     $others = "$env:LOCALAPPDATA\GitHub CLI", "$env:LOCALAPPDATA\Programs"
     $after = Get-Traces | Where-Object { $_ -notin $others }
@@ -363,34 +363,34 @@ try {
     Assert ($traces.Count -eq 0) 'nothing of it is left'
 
     Say '== Somebody has only tried it so far, in a folder of their own, and takes everything along'
-    $try = "$env:USERPROFILE\Kedge-try"
+    $try = "$env:USERPROFILE\Sepulkit-try"
     $data = "$try\data"
     New-Item -ItemType Directory $try | Out-Null
-    tar -xzf "$Folder\first\kedge-windows-x86_64.tar.gz" -C $try
+    tar -xzf "$Folder\first\sepulkit-windows-x86_64.tar.gz" -C $try
     Use-Copilot
-    $env:KEDGE_FOLDER = $data
-    $env:KEDGE_PIPE = '\\.\pipe\kedge-try'
+    $env:SEPULKIT_FOLDER = $data
+    $env:SEPULKIT_PIPE = '\\.\pipe\sepulkit-try'
     foreach ($command in @('import'), @('rename', $session, 'From the try'), @('trust', $env:USERPROFILE), @('stop-host')) {
-        & "$try\kedge-windows-x86_64\kedge.exe" @command 2>&1 | Out-String | Write-Host
-        Assert ($LASTEXITCODE -eq 0) "kedge $($command[0]) works there"
+        & "$try\sepulkit-windows-x86_64\sepulkit.exe" @command 2>&1 | Out-String | Write-Host
+        Assert ($LASTEXITCODE -eq 0) "sepulkit $($command[0]) works there"
     }
-    Remove-Item Env:KEDGE_FOLDER, Env:KEDGE_PIPE
-    Assert (-not (Test-Path $kedgeFolder)) 'there is nothing where Kedge usually is'
-    robocopy $data $kedgeFolder /E /XD "$data\logs" "$data\versions" "$data\bin" /XF "$data\lock" /NFL /NDL /NP | Out-String | Write-Host
+    Remove-Item Env:SEPULKIT_FOLDER, Env:SEPULKIT_PIPE
+    Assert (-not (Test-Path $sepulkitFolder)) 'there is nothing where Sepulkit usually is'
+    robocopy $data $sepulkitFolder /E /XD "$data\logs" "$data\versions" "$data\bin" /XF "$data\lock" /NFL /NDL /NP | Out-String | Write-Host
     Assert ($LASTEXITCODE -lt 8) 'the data is copied'
     Assert ((Invoke-Setup (Setup 'first')) -eq 0) 'it installs'
-    Assert ((Invoke-Kedge @('list', '--json')) -match 'From the try') 'the session is there, with its new name'
-    Assert ((Invoke-Kedge @('show', $session)) -match 'Hello!') 'and with everything in it'
-    Assert ((Invoke-Kedge @('versions')) -notmatch 'Kedge-try') 'the programs from the try are out of it'
+    Assert ((Invoke-Sepulkit @('list', '--json')) -match 'From the try') 'the session is there, with its new name'
+    Assert ((Invoke-Sepulkit @('show', $session)) -match 'Hello!') 'and with everything in it'
+    Assert ((Invoke-Sepulkit @('versions')) -notmatch 'Sepulkit-try') 'the programs from the try are out of it'
     Assert ((Invoke-Setup "$setupFolder\unins000.exe" @('/WITHDATA')) -eq 0) "it's removed"
     Say 'All is well.'
 } catch {
     Say "FAILED: $_"
     Say $_.ScriptStackTrace
     try { Save-Picture 'failed' } catch { Say "no picture: $_" }
-    Get-Process | Where-Object { $_.Path -like "$kedgeFolder\*" -or $_.Name -like '*setup*' -or $_.Name -like '*unins*' } |
+    Get-Process | Where-Object { $_.Path -like "$sepulkitFolder\*" -or $_.Name -like '*setup*' -or $_.Name -like '*unins*' } |
         Format-Table Id, Name, MainWindowTitle, Path -AutoSize | Out-String -Width 200 | Write-Host
-    if (Test-Path "$kedgeFolder\logs") { Copy-Item "$kedgeFolder\logs" "$Results\logs" -Recurse -Force }
-    if (Test-Path "$kedgeFolder\versions\state") { Copy-Item "$kedgeFolder\versions\state" $Results }
+    if (Test-Path "$sepulkitFolder\logs") { Copy-Item "$sepulkitFolder\logs" "$Results\logs" -Recurse -Force }
+    if (Test-Path "$sepulkitFolder\versions\state") { Copy-Item "$sepulkitFolder\versions\state" $Results }
     exit 1
 }

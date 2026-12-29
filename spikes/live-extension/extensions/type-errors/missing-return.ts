@@ -1,4 +1,4 @@
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 function describe(count: number): string {
   if (count > 0) return "some";

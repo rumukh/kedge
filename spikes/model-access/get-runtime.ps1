@@ -12,4 +12,4 @@ if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha256) { throw 'The che
 tar.exe -xzf $archive -C $folder --strip-components=3 package/prebuilds/win32-x64/copilot-runtime.exe package/prebuilds/win32-x64/runtime.node
 tar.exe -xzf $archive -C $folder --strip-components=1 package/LICENSE.md
 Remove-Item $archive
-"`$env:KEDGE_RUNTIME = '$folder\copilot-runtime.exe'"
+"`$env:SEPULKIT_RUNTIME = '$folder\copilot-runtime.exe'"

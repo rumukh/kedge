@@ -1,5 +1,5 @@
 // Expect BadPanel.
-import { button, column, list, panel, text } from "kedge";
+import { button, column, list, panel, text } from "sepulkit";
 
 export default panel({
   title: "Hostile",
