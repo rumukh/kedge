@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::{
     extensions::{ext, publish, start_on},
     pair::{self, Line, Weather},
+    remote::fine,
     rig::{Follower, PATIENCE, Rig, Talk, wait_until},
 };
 
@@ -824,6 +825,37 @@ async fn the_last_conversations_are_there_without_a_connection() {
     let delete = there.client.request::<Value>("disposeSession", delete);
     delete.await.unwrap();
     wait_until("an empty folder", || files().count() == 0);
+}
+
+/// Somebody has found the phone, and its owner locks it out. It may be in use at that moment, or only
+/// listen quietly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_phone_forgets_the_conversations() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    there
+        .ask(&talk, &prompt("Go on", &[say("A secret.")]))
+        .await;
+    for is_in_use in [true, false] {
+        let mut app = App::paired(&server, &line, Rights::Full).await;
+        app.open(&talk);
+        app.wait_for_words(&talk, "A secret.");
+        app.put_into_the_pocket();
+        app.wait_for_file("app/talks", |text| text.contains("A secret."));
+        if is_in_use {
+            app.order(Order::Look { is_visible: true });
+            app.until_there();
+        }
+        fine(&mut server.sepulkit(&["devices", "revoke", "phone"]));
+        app.until("that it's locked out", |screen| {
+            (screen.hosts[0].alerts == Alerts::LockedOut).then_some(())
+        });
+        let folder = app.folder.path().join("app/talks");
+        wait_until("an empty folder", || {
+            fs::read_dir(&folder).unwrap().count() == 0
+        });
+    }
 }
 
 /// Without a connection, nobody can have seen what's new in a session.
