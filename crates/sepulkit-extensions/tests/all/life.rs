@@ -896,9 +896,19 @@ export default extension({
         .replace("NEEDS", needs)
         .replace("TEXT", text)
     };
+    let file = json!({ "path": "net.ts", "change": "first" });
+    // Every extension may read there, so nobody is asked about it.
+    for (access, is_asked) in [("read", false), ("write", true)] {
+        let folders = r#"folders: { ".": { access: "ACCESS", why: "For the results" } }"#;
+        session.file(
+            "net.ts",
+            &source(&folders.replace("ACCESS", access), "zero"),
+        );
+        let checked = session.check("sepulkit.publish", file.clone()).unwrap();
+        assert_eq!(checked.needs_approval.is_some(), is_asked, "{access}");
+    }
     let network = r#"network: { "api.example.com": "Gets the weather" }"#;
     session.file("net.ts", &source(network, "one"));
-    let file = json!({ "path": "net.ts", "change": "first" });
     let checked = session.check("sepulkit.publish", file.clone()).unwrap();
     assert_eq!(checked.title, "Add the extension net: first");
     let reason = checked.needs_approval.unwrap();

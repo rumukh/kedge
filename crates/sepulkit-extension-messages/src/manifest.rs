@@ -100,6 +100,13 @@ impl Needs {
         *self == Self::default()
     }
 
+    /// Leaves out what every extension may do anyway, so that nobody is asked about it.
+    pub fn without_what_is_free(mut self) -> Self {
+        let is_free = |it: &FolderNeed| it.path == "." && it.access == FolderAccess::Read;
+        self.folders.retain(|it| !is_free(it));
+        self
+    }
+
     /// Whether the user has to agree to each version, and not only to what's new. An agent could
     /// reach servers or change files without an extension, too. But only an extension can use a
     /// secret, or see and answer what happens in all sessions. So an agent that somebody has misled
