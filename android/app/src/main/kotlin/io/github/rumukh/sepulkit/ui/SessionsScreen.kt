@@ -267,8 +267,9 @@ private fun Head(section: Section) {
     Text(name, padding.semantics { heading() }, style = style)
 }
 
+/** If somebody holds it, or taps on one that can't be opened, they [choose] what to do with it. */
 @Composable
-private fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: () -> Unit) {
+fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: (() -> Unit)?) {
     val look = look
     val isNews = session.isThere && (session.state == State.New || session.section == Section.NeedsYou)
     val isQuiet = !session.isThere || session.state == State.Damaged
@@ -278,7 +279,7 @@ private fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: ()
                 onLongClick = choose,
                 onLongClickLabel = "More",
                 // Nobody can read this one, but it can still be deleted.
-                onClick = if (session.damage == null) open else choose,
+                onClick = if (session.damage == null || choose == null) open else choose,
             )
             .heightIn(min = 60.dp)
             .padding(horizontal = 16.dp, vertical = 9.dp),

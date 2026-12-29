@@ -16,22 +16,31 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
-
+import io.github.rumukh.sepulkit.Attaching
 import io.github.rumukh.sepulkit.Background
 import io.github.rumukh.sepulkit.Hears
 import io.github.rumukh.sepulkit.PanelKey
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
+import io.github.rumukh.sepulkit.Shared
 import io.github.rumukh.sepulkit.Updates
 import io.github.rumukh.sepulkit.Wishes
+import io.github.rumukh.sepulkit.json
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 
 /** Where somebody can be in the app. Android remembers it, also if it ends the app. */
 @Serializable
@@ -41,6 +50,9 @@ sealed interface Screen : NavKey {
     /** If it's new and there's nothing in it, only [folder] says what it is. */
     @Serializable
     data class Conversation(val session: SessionKey, val folder: String? = null) : Screen
+
+    /** Another app has this for an agent. */
+    @Serializable data class Share(val shared: Shared) : Screen
 
     @Serializable data class Panel(val panel: PanelKey) : Screen
 
@@ -58,7 +70,10 @@ sealed interface Screen : NavKey {
     @Serializable data object Licences : Screen
 }
 
-/** [wanted] is what the user wants to see now, wherever they are. After that, [hasShown] is called. */
+/**
+ * [wanted] is what the user wants to see now, wherever they are, or what they've [shared] from another
+ * app. After that, [hasShown] is called.
+ */
 @Composable
 fun Main(
     phone: Phone,
@@ -68,6 +83,7 @@ fun Main(
     hasLock: () -> Boolean,
     tryAgain: () -> Unit,
     wanted: SessionKey?,
+    shared: Shared?,
     hasShown: () -> Unit,
 ) {
     val first = remember { listOfNotNull(Screen.Sessions, wanted?.let { Screen.Conversation(it) }) }
@@ -90,6 +106,14 @@ fun Main(
         }
         hasShown()
     }
+    // It's for the conversation that's opened next, and maybe the user still has to say where that is.
+    var carried by rememberSaveable(stateSaver = Carried) { mutableStateOf<Shared?>(null) }
+    LaunchedEffect(shared) {
+        if (shared == null) return@LaunchedEffect
+        while (places.size > 1) places.removeAt(places.lastIndex)
+        places += Screen.Share(shared)
+        hasShown()
+    }
     // If somebody holds the phone sideways, its buttons and the hole for its camera are at the sides.
     val sides = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
     Box(Modifier.fillMaxSize().background(look.background).windowInsetsPadding(sides)) {
@@ -103,6 +127,8 @@ fun Main(
                 entryProvider =
                     entryProvider {
                         entry<Screen.Sessions> {
+                            // Whoever has gone back here doesn't want it any more.
+                            LaunchedEffect(Unit) { carried = null }
                             SessionsScreen(
                                 phone,
                                 open = { places.add(Screen.Conversation(it)) },
@@ -123,6 +149,19 @@ fun Main(
                                 chooseFolder = { places.add(Screen.Folder(place.session)) },
                                 showPanel = { places.add(Screen.Panel(it)) },
                             )
+                            val context = LocalContext.current.applicationContext
+                            LaunchedEffect(carried) {
+                                val new = carried ?: return@LaunchedEffect
+                                carried = null
+                                Attaching(context, phone).add(phone.conversation(place.session), new)
+                            }
+                        }
+                        entry<Screen.Share> { place ->
+                            ShareScreen(phone, place.shared, back) { session ->
+                                carried = place.shared
+                                places.removeLastOrNull()
+                                places += session?.let { Screen.Conversation(it) } ?: Screen.Folder(null)
+                            }
                         }
                         entry<Screen.Panel> { place -> PanelScreen(phone, place.panel, back) }
                         entry<Screen.Folder> { place ->
@@ -156,6 +195,10 @@ fun Main(
     CommandDialogs(phone)
 }
 
+
+/** Android can end the app while the user chooses. */
+private val Carried =
+    Saver<Shared?, String>({ it?.let { json.encodeToString(it) } }, { json.decodeFromString(it) })
 
 /** Says what the user should hear, one thing after the other. */
 @Composable

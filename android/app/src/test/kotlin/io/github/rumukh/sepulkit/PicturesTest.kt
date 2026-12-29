@@ -32,6 +32,7 @@ import io.github.rumukh.sepulkit.ui.Scanner
 import io.github.rumukh.sepulkit.ui.SessionActions
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.SettingsScreen
+import io.github.rumukh.sepulkit.ui.ShareScreen
 import io.github.rumukh.sepulkit.ui.Theme
 import io.github.rumukh.sepulkit.ui.ThisApp
 import io.github.rumukh.sepulkit.ui.ViewerContent
@@ -253,6 +254,11 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                                 val away = "laptop isn't there, so nothing about this can be changed."
                                 SessionActions(chosen.copy(refusal = away), {}, {}) {}
                             }
+                        },
+                    "share" to
+                        Screen({ phone() }) {
+                            val text = "https://example.com/why-caches-are-slow"
+                            ShareScreen(it, Shared("Why caches are slow\n$text", listOf("a", "b")), {}, {})
                         },
                     "extensions" to
                         Screen({ phone() }) {

@@ -205,6 +205,9 @@ class Conversation(
 
     private var saved = ""
 
+    /** What belongs to the end of [draft] as soon as that's there. */
+    private var added = ""
+
     /** The pictures that belong to [draft]. */
     var attached: List<Attached> by mutableStateOf(emptyList())
         private set
@@ -221,7 +224,19 @@ class Conversation(
             saved = text
             draft.setTextAndPlaceCursorAtEnd(text)
             hasDraft = true
+            if (added.isNotEmpty()) add(added)
+            added = ""
         }
+    }
+
+    /** Adds something to the end of what the user is writing. */
+    fun add(text: String) {
+        if (!hasDraft) {
+            added = if (added.isEmpty()) text else "$added\n\n$text"
+            return
+        }
+        val old = draft.text.trimEnd()
+        draft.setTextAndPlaceCursorAtEnd(if (old.isEmpty()) text else "$old\n\n$text")
     }
 
     /** The host didn't want this, so the user has it again. */

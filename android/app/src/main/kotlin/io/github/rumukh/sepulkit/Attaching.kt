@@ -10,6 +10,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.graphics.createBitmap
+import androidx.core.net.toUri
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -37,6 +38,32 @@ class Attaching(private val context: Context, private val phone: Phone) {
     /** The camera has put it into this file, and nobody else needs that. */
     fun add(conversation: Conversation, photo: File) =
         add(conversation) { photo.readBytes().also { photo.delete() } to null }
+
+    /** Another app has this for the agent. */
+    fun add(conversation: Conversation, shared: Shared) {
+        add(conversation, shared.text)
+        shared.pictures.forEach { add(conversation, it.toUri()) }
+        for (address in shared.texts) {
+            scope.launch {
+                val text =
+                    withContext(Dispatchers.IO) {
+                        try {
+                            readShared(context, address)
+                        } catch (_: IOException) {
+                            null
+                        } catch (_: SecurityException) {
+                            null
+                        }
+                    }
+                if (text != null) add(conversation, text) else fails("This text can't be read.")
+            }
+        }
+    }
+
+    private fun add(conversation: Conversation, text: String) {
+        if (text.length > LONGEST_TEXT) fails("This text is too long for a prompt.")
+        else if (text.isNotEmpty()) conversation.add(text)
+    }
 
     fun fails(problem: String) {
         phone.say(Word(problem))

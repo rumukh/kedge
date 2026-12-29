@@ -27,6 +27,8 @@ needs for that is in [Sepulkit on a server](server.md).
   as a computer is there again, and only once.
 - **After a restart of a PC,** the phone only reaches it once Sepulkit is open there. With "Start with
   Windows" in its settings, signing in is enough.
+- **Share a link, a text or a screenshot** from another app with Sepulkit, and choose the session it's
+  for. It's in what you're writing there then, and nothing is sent before you do that.
 - **Panels of extensions** are behind the puzzle piece of a conversation, and so are their commands, such
   as `/todo.add Buy milk`. Hold a cell of a board for what a right click does on a computer. If a panel
   wants keys, it has a button for the keyboard.

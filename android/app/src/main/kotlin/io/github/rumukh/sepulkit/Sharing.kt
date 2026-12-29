@@ -1,16 +1,20 @@
 package io.github.rumukh.sepulkit
 
 import android.content.ClipData
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
+import androidx.core.net.toUri
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 
 /** Another app may use this file, for as long as the user wants something from it. */
 fun lend(context: Context, file: File): Uri =
@@ -53,4 +57,60 @@ fun nameToShare(name: String): String {
     val file = name.substringAfterLast('/').substringAfterLast('\\').substringAfterLast(": ")
     val plain = file.substringBeforeLast('.').filter { it.isLetterOrDigit() || it in " -_" }
     return plain.trim().take(60).trim().ifEmpty { "image" }
+}
+
+/** What another app has for an agent. The addresses are those of the other app. */
+@Serializable
+data class Shared(
+    val text: String = "",
+    val pictures: List<String> = emptyList(),
+    val texts: List<String> = emptyList(),
+)
+
+/** Nobody wants more pictures than this for one prompt. */
+private const val MOST_PICTURES = 20
+
+/** In characters. A longer text would be a file, and an agent can read those itself. */
+const val LONGEST_TEXT = 200_000
+
+/** What's in there for an agent, if it's from another app at all. */
+fun sharedIn(intent: Intent): Shared? {
+    val address = Intent.EXTRA_STREAM
+    val addresses =
+        when (intent.action) {
+            Intent.ACTION_SEND ->
+                listOfNotNull(IntentCompat.getParcelableExtra(intent, address, Uri::class.java))
+            Intent.ACTION_SEND_MULTIPLE ->
+                IntentCompat.getParcelableArrayListExtra(intent, address, Uri::class.java).orEmpty()
+            else -> return null
+        }
+    // Anything else could be a file of this app.
+    val given = addresses.filter { it.scheme == ContentResolver.SCHEME_CONTENT }.map(Uri::toString)
+    val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty().trim()
+    // A browser says there what the page is called. With a file, it's only the name of that.
+    val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+    val isNews = given.isEmpty() && !text.contains(subject)
+    val words = if (isNews) "$subject\n$text".trim() else text
+    val isText = intent.type?.startsWith("text/") == true
+    val shared =
+        if (isText) Shared(words, texts = given.take(1))
+        else Shared(words, pictures = given.take(MOST_PICTURES))
+    return shared.takeIf { it != Shared() }
+}
+
+/** Reads a text that another app has shared as a file, but not much more than anybody can use. Blocks. */
+@Throws(IOException::class)
+fun readShared(context: Context, address: String): String {
+    val stream = context.contentResolver.openInputStream(address.toUri()) ?: throw IOException()
+    val text = CharArray(LONGEST_TEXT + 1)
+    var length = 0
+    stream.reader().use {
+        while (length < text.size) {
+            val more = it.read(text, length, text.size - length)
+            if (more < 0) break
+            length += more
+        }
+    }
+    // Whoever gets this can see that it's too long.
+    return String(text, 0, length).trim()
 }
