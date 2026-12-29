@@ -46,7 +46,13 @@ import io.github.rumukh.sepulkit.Host
 
 /** Asks a new user how they want to hear from their agents. */
 @Composable
-fun HearScreen(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit, back: () -> Unit) {
+fun HearScreen(
+    hears: Hears?,
+    hosts: List<Host>,
+    hasStopped: Boolean,
+    choose: (Hears) -> Unit,
+    back: () -> Unit,
+) {
     Column(Modifier.fillMaxSize().background(look.background).navigationBarsPadding()) {
         Bar("When this app is closed", "", back)
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -54,7 +60,7 @@ fun HearScreen(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit, back: 
                 "Sometimes an agent needs your answer before it can go on. How should this phone " +
                     "tell you?"
             Text(question, Modifier.padding(16.dp), style = look.body)
-            HearOptions(hears, hosts, choose)
+            HearOptions(hears, hosts, hasStopped, choose)
         }
         Button(back, Modifier.padding(16.dp).fillMaxWidth().heightIn(min = 48.dp), hears != null) {
             Text("Done")
@@ -64,10 +70,11 @@ fun HearScreen(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit, back: 
 
 /**
  * How the user hears from their agents while the app is closed, and what's in the way of that. Whoever
- * chooses something is asked for what Android needs for it.
+ * chooses something is asked for what Android needs for it. [hasStopped] says that the phone hasn't let
+ * the app work, whatever the user has chosen.
  */
 @Composable
-fun HearOptions(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit) {
+fun HearOptions(hears: Hears?, hosts: List<Host>, hasStopped: Boolean, choose: (Hears) -> Unit) {
     val context = LocalContext.current
     val allowed = remember { Allowed(context.applicationContext) }
     // They may have changed it in the settings of Android.
@@ -90,7 +97,7 @@ fun HearOptions(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit) {
             allowed.look()
             // Android has kept something back until now.
             next?.let(choose)
-            if (next == Hears.AtOnce && !allowed.canRun) open(allowed.askToRun())
+            if (needsToRun(next) && !allowed.canRun) open(allowed.askToRun())
         }
     val take = { chosen: Hears ->
         choose(chosen)
@@ -99,7 +106,7 @@ fun HearOptions(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit) {
             chosen == Hears.WhileOpen -> {}
             !allowed.canShow && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
                 notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-            chosen == Hears.AtOnce && !allowed.canRun -> open(allowed.askToRun())
+            needsToRun(chosen) && !allowed.canRun -> open(allowed.askToRun())
         }
     }
     Column(Modifier.selectableGroup()) {
@@ -116,14 +123,16 @@ fun HearOptions(hears: Hears?, hosts: List<Host>, choose: (Hears) -> Unit) {
             open(allowed.notifications())
         }
     }
-    if (hears == Hears.AtOnce && !allowed.canRun) {
-        val text = "To save battery, Android may end this app. Then you'd hear later."
-        Obstacle(text, "Let it run") { open(allowed.askToRun()) }
-    }
-    if (Build.MANUFACTURER.lowercase() in STRICT) {
+    if (needsToRun(hears) && !allowed.canRun) {
+        val why =
+            if (isStrict) "This phone stops this app while it's locked, and then nothing reaches you. "
+            else "To save battery, Android may end this app. Then you'd hear later. "
+        val how = if (isVivo) "On the page that opens, choose \"Allow background power usage\"." else ""
+        Obstacle((why + how).trim(), "Let it run") { open(allowed.askToRun()) }
+    } else if (isStrict || hasStopped) {
         val text =
-            "This phone ends apps in the background on its own. If you hear too late, allow this " +
-                "app in its settings to start by itself and to use battery in the background."
+            "This phone ends apps in the background on its own. If you hear too late, allow this app " +
+                "in its settings to start by itself, and don't swipe it away in the list of open apps."
         Obstacle(text, "Settings of this app") { open(allowed.settings()) }
     }
 }
@@ -165,9 +174,20 @@ private fun Obstacle(text: String, label: String? = null, act: () -> Unit = {}) 
     }
 }
 
-/** These makers end apps although the user and Android have allowed them to run. */
+/** These makers stop or end apps in cases in which Android would let them work. */
 private val STRICT =
     setOf("vivo", "iqoo", "oppo", "realme", "oneplus", "xiaomi", "redmi", "poco", "huawei", "honor", "meizu")
+
+private val isStrict
+    get() = Build.MANUFACTURER.lowercase() in STRICT
+
+/** Instead of Android's question, these phones have a page with three answers. */
+private val isVivo
+    get() = Build.MANUFACTURER.lowercase() in setOf("vivo", "iqoo")
+
+/** Whether that only works if the app may use the battery as it likes. */
+private fun needsToRun(hears: Hears?) =
+    hears == Hears.AtOnce || hears == Hears.NowAndThen && isStrict
 
 /** What Android lets this app do while nobody looks at it. */
 @Stable

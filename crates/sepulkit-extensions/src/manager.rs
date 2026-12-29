@@ -168,6 +168,8 @@ pub struct Place {
     pub session: SessionId,
     pub folder: PathBuf,
     pub trusted: bool,
+    /// It's on another computer, and nobody goes there before the user works in this session.
+    pub is_far: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1768,6 +1770,7 @@ fn asking(version: &Version, place: &Place, may_change: bool) -> Asking {
         extension: version.name.clone(),
         needs: Arc::new(Needs::clone(&version.manifest.needs)),
         folder: place.folder.clone(),
+        is_far: place.is_far,
         only_asks: false,
         may_change,
         is_confirmed: false,

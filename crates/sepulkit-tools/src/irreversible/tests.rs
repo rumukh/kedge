@@ -1321,6 +1321,9 @@ fn deciding_for_the_user() {
         echo /delete | cargo run --bin sepulkit                    ## deletes sessions
         sepulkit sign-in --plain-text                              ## changes the account
         sepulkit sign-out                                          ## changes the account
+        sepulkit settings keep-cache on                            ## changes what Sepulkit does by itself
+        sepulkit --on server settings import-all off               ## changes what Sepulkit does by itself
+        echo "/settings keep-cache on" | sepulkit open last        ## changes what Sepulkit does by itself
         sepulkit delete old                                        ## `sepulkit delete` deletes sessions with everything in them.
         sepulkit rm old older                                      ## deletes sessions
         sepulkit stop-host                                         ## stops what all agents are doing
@@ -1364,6 +1367,7 @@ fn deciding_for_the_user() {
         cargo run -p sepulkit-cli -- list; cargo test -p sepulkit-cli trust; cargo run
         cargo run -p other -- trust x; cargo run -- trust x
         git commit -m "sepulkit trust asks"
+        sepulkit settings; sepulkit settings keep-cache; sepulkit --on server settings --json
         sepulkit devices; sepulkit --on server list; sepulkit --on pair status; sepulkit --on server devices --json
         sepulkit extension; sepulkit extensions; sepulkit extension show news; sepulkit extension diff news
         sepulkit extension back news; sepulkit extension off news; sepulkit extension panel news.main

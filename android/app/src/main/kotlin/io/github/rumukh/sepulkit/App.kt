@@ -1,6 +1,8 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -20,13 +22,14 @@ class App : Application() {
         super.onCreate()
         core = Core(this)
         background = Background(this, core, wishes)
-        core.start(background::take)
+        val main = Handler(Looper.getMainLooper())
+        core.start({ main.post { wishes.noteLostKey(true) } }, background::take)
         background.apply()
         val look =
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
                     core.order(Order.Look(true))
-                    background.apply()
+                    background.open()
                     background.notices.removeUpdate()
                 }
 
@@ -37,6 +40,7 @@ class App : Application() {
             }
         ProcessLifecycleOwner.get().lifecycle.addObserver(look)
         Networks { core.order(Order.NetworkChanged) }.watch(this)
+        InHand(background::wake).watch(this)
     }
 
     /** The less it needs in the background, the longer Android lets it live. */

@@ -764,6 +764,7 @@ pub fn guard(
         session: place.session,
         folder: place.folder.clone(),
         trusted: place.trusted,
+        is_far: false,
     };
     let hook = HookName::BeforeCall;
     let hook = host.extensions.all.hook(hook, event, &place, cancel);

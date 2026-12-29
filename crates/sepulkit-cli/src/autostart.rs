@@ -26,7 +26,7 @@ pub async fn run(wish: Option<Switch>, json: bool) -> Result<()> {
     let place = Place::from_env().map_err(|error| error.to_string())?;
     let done = spawn_blocking(move || {
         if let Some(wish) = wish {
-            set(&place, wish == Switch::On)?;
+            set(&place, wish.is_on())?;
         }
         look(&place).ok_or(NOT_INSTALLED.to_owned())
     });

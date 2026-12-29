@@ -687,6 +687,76 @@ fn a_session_of_copilot_is_shown_before_all_of_it_is_there() {
     assert_eq!(terminal.wait_for_end(), 0);
 }
 
+/// Each question comes only once, and nobody has to answer one before they work.
+#[test]
+fn a_new_user_is_asked_before_the_first_prompt() {
+    let copilot = Copilot::new();
+    let new_rig = |session| {
+        let rig = Rig::of_new_user(copilot.home());
+        new_log(&copilot, &rig, session).prompt("Hi");
+        rig
+    };
+    let settings = |rig: &Rig| {
+        let settings = cli::json(rig, &["settings"]);
+        ["importAll", "keepCache"].map(|name| settings[name].as_str().unwrap().to_owned())
+    };
+    let import = [
+        "  n  Only what I open (recommended)",
+        "  y  Copy all",
+        "  Or just write your prompt.",
+        ">",
+    ];
+    let keep = [
+        "  y  Keep them ready (recommended)",
+        "  n  Don't keep them ready",
+        "  Or just write your prompt.",
+        ">",
+    ];
+    let done = "Done. /settings changes it later.";
+
+    let rig = new_rig(1);
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.has(&[
+        "/help shows what you can do.",
+        "Copy all sessions of Copilot?",
+        "  It's in the list already, ",
+    ]);
+    terminal.ends_with(&import);
+    thread::sleep(READING);
+    terminal.enter("n");
+    terminal.has(&[done, "Keep long conversations ready while you're away?"]);
+    terminal.ends_with(&keep);
+    thread::sleep(READING);
+    terminal.enter("y");
+    terminal.ends_with(&[done, ">"]);
+    // From here on, that's a prompt.
+    terminal.enter("y");
+    terminal.ends_with(&["Deterministic echo: y", ">"]);
+    terminal.enter("/quit");
+    assert_eq!(terminal.wait_for_end(), 0);
+    assert_eq!(settings(&rig), ["off", "on"]);
+
+    let rig = new_rig(2);
+    for (question, now) in [(import, ["asked", "open"]), (keep, ["asked", "asked"])] {
+        let mut terminal = Terminal::start(&rig, &[]);
+        terminal.ends_with(&question);
+        terminal.enter("Hello");
+        terminal.ends_with(&["Deterministic echo: Hello", ">"]);
+        terminal.enter("/quit");
+        assert_eq!(terminal.wait_for_end(), 0);
+        assert_eq!(settings(&rig), now);
+    }
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    terminal.enter("Hello again");
+    terminal.ends_with(&["Deterministic echo: Hello again", ">"]);
+    let lines = terminal.everything();
+    let is_asked = lines.iter().any(|line| line.contains("recommended"));
+    assert!(!is_asked, "{lines:#?}");
+    terminal.enter("/quit");
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
 #[test]
 fn nobody_can_hide_what_they_want_to_do() {
     let rig = Rig::new();
@@ -695,7 +765,8 @@ fn nobody_can_hide_what_they_want_to_do() {
     let terminal = Terminal::start(&rig, &["new", &prompt("Write", &[write])]);
     terminal.ends_with(&[
         r"? Write a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
-        r"  path: a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
+        "  ! Some of this has characters that are usually invisible.",
+        "  path: a␛[2K␛[1Gb[U+202E].txt",
         "  content: new",
         "  Needs",
         "  Allow it?",

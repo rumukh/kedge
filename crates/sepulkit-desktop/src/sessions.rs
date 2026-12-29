@@ -266,6 +266,12 @@ impl Sessions {
         self.all.values()
     }
 
+    /// Whether the user has already worked with one, and not only another program.
+    pub fn has_own(&self) -> bool {
+        let mut imports = self.all.values().map(|entry| &entry.import);
+        imports.any(|import| import.as_ref().is_none_or(|import| import.continued))
+    }
+
     /// Takes the whole list. Sessions that are known already keep their places. Returns what has
     /// happened while there was no connection.
     pub fn replace(&mut self, summaries: Vec<SessionSummary>) -> Vec<(Uri, Moment)> {

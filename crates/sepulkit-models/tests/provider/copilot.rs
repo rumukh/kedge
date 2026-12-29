@@ -131,6 +131,10 @@ async fn models_that_cannot_be_called_are_left_out() {
         ]
     );
     let efforts = ["low", "medium", "high", "xhigh", "max"].map(String::from);
+    let of_token = |nanos| Cost {
+        nanos,
+        unit: CostUnit::CopilotAiCredit,
+    };
     assert_eq!(
         models[0].info,
         ModelInfo {
@@ -147,6 +151,10 @@ async fn models_that_cannot_be_called_are_left_out() {
             cache_minutes_from_start: None,
             cache_renews: true,
             new_effort_price: None,
+            cache_prices: Some(CachePrices {
+                found: of_token(20_000),
+                forgotten: of_token(800_000),
+            }),
         }
     );
     // Haiku 4.5 has no price for an hour, and nobody knows it for Gemini.

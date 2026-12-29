@@ -9,6 +9,8 @@ use sepulkit_core::blob::BlobId;
 use sepulkit_tools::pictures::is_image;
 use serde_json::Value;
 
+use crate::event::Json;
+
 /// The tool with which an agent publishes something. Its message is for the user, like a reply.
 pub(crate) const PUBLISH: &str = "publish_chat_update";
 
@@ -22,23 +24,26 @@ pub(crate) struct Named {
 }
 
 /// The images that the result of this tool names. It's the text of it, or something with a structure.
-pub(crate) fn images(tool: &str, text: &str, structured: &Value) -> Vec<Named> {
-    let read = || serde_json::from_str(text).unwrap_or_default();
-    let result = match structured {
-        Value::Null => read(),
-        structured => structured.clone(),
+pub(crate) fn images(tool: &str, text: &str, structured: &Json) -> Vec<Named> {
+    if tool != PUBLISH && !makes_images(tool) {
+        return Vec::new();
+    }
+    let result = match structured.value() {
+        Value::Null => serde_json::from_str::<Json>(text)
+            .unwrap_or_default()
+            .value(),
+        structured => structured,
     };
     match tool {
         PUBLISH => {
             let attachments = result["attachments"].as_array().into_iter().flatten();
             attachments.flat_map(attached).collect()
         }
-        tool if makes_images(tool) => {
+        _ => {
             let mut found = Vec::new();
             find_paths(&result, &mut found);
             found
         }
-        _ => Vec::new(),
     }
 }
 
@@ -108,6 +113,7 @@ mod tests {
     use super::*;
 
     fn show(tool: &str, text: &str, structured: Value) -> Vec<String> {
+        let structured = serde_json::from_str(&structured.to_string()).unwrap();
         let images = images(tool, text, &structured).into_iter();
         let show = |it: Named| {
             let blob = it

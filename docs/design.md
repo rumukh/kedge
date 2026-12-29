@@ -62,6 +62,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `sepulkit-store` | Sessions and large content on disk |
 | `sepulkit-models` | Copilot sign-in, the model catalogue and the three model APIs |
 | `sepulkit-import` | Brings sessions from the Copilot desktop app and CLI into Sepulkit |
+| `sepulkit-paths` | Where a path really leads, and whether that's on another computer. For everything that opens files somebody else has named |
 | `sepulkit-tools` | The agent tools and the check for irreversible commands |
 | `sepulkit-extensions` | Extensions in the host: versions, checks, approvals, going live and back, and what agents get to read about them |
 | `sepulkit-builder` | A program that checks and compiles the TypeScript of an extension. It has a workspace of its own, because it needs another version of a library than the desktop app |
@@ -182,6 +183,8 @@ In other folders, everything except reading needs approval.
 
 **Paths on other computers.** Windows signs in on another computer as soon as anyone looks at a path that leads there, such as `\\server\share`. So a repository from the internet could make an agent give the user's sign-in to a stranger. In a folder that isn't trusted, `read` asks before it opens such a path. `edit` and `write` always do, and the check doesn't look there either, but says which computer it is. Links on the way count, too. If the project itself is on a network drive, everything on the same computer is normal.
 
+Nothing else goes there by itself either: no search for files, no list of a folder with links in it, and no repository whose `.git` is only a file with a path. An imported session can name any folder. If that's on another computer, the user can read the session, and neither Sepulkit nor an extension goes there before they want to go on with it.
+
 ## Context
 
 **How long a conversation gets depends on the model.** It's 80% of what the model accepts. The rest is for what a single step can add, and for mistakes in the estimate. But with many models, every token of a request costs more once the request has a certain size. There, the conversation stays 10% below that size, unless the user chooses a **long context** for the session. Like how hard the model thinks, that's a part of the choice of the model.
@@ -206,13 +209,12 @@ In other folders, everything except reading needs approval.
 
 **That's why a fresh stretch comes earlier after a long break:** already from 200,000 tokens on. A long break is at least an hour, and longer than the server's cache lasts. All of the conversation costs the full price then anyway, so there's no cheaper moment to clear something. While the user works, nothing is cleared before the limit.
 
-**While the user is away, Sepulkit keeps a conversation in Claude's cache.** Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Sepulkit sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Sepulkit does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
+**While the user is away, Sepulkit can keep a conversation in Claude's cache,** if they [want that](#what-costs-something-needs-a-yes). Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Sepulkit sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Sepulkit does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
 
 - **It's never too late.** Only the real time counts. If the computer has slept for too long, Sepulkit doesn't ask any more, because then this request would pay for everything.
 - **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see what it has cost.
 - **If it fails,** it isn't repeated before the next prompt. If the user has reached a limit or has no credits left, this session never does it again.
 - **After a new start,** the host only does this for sessions that somebody opens.
-- `{ "keep_cache": false }` in `settings.json` switches it off.
 
 With GPT-6.2 Sol, a long context would have cost about twice as much as the normal one.
 
@@ -272,10 +274,22 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 - **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once, even while the session waits for a slow disk.
 - **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
-- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices or move a session to a folder that the user may trust more. Their commands have the variable `SEPULKIT_AGENT`, and `sepulkit` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
+- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices, move a session to a folder that the user may trust more, or change [what costs something](#what-costs-something-needs-a-yes). Their commands have the variable `SEPULKIT_AGENT`, and `sepulkit` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
 - **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `sepulkit` in the wrong terminal once.
 - **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
 - **Who can connect** and what Sepulkit adds to AHP is in [ahp.md](ahp.md).
+
+### What costs something needs a yes
+
+Two things cost something while the user does nothing: [copying all of Copilot's sessions](#importing-copilot-sessions) needs disk space, 9 GB for 300 sessions, and [keeping conversations in the cache](#context) needs credits. So both are off until the user says yes.
+
+- **New users are asked once, where nobody works yet:** in the window on the page without a session and on the one for their first session, in a terminal before the first prompt. Nothing waits for the answer, and whoever ignores the question can go on at once. A script never hears of it.
+- **Nobody says yes by accident.** A question can come just where somebody is clicking or typing. So an answer only counts after the question was there for almost a second, as for an approval.
+- **Each question says what it costs,** with the user's own numbers: how many sessions there are and how large their copies would be, and what an hour costs and saves with their model. Without these numbers, there's no question. So nobody is asked about something that doesn't matter for them.
+- **It also says what we recommend.** Not to copy everything, because all sessions are in the list anyway, and one that somebody opens is there in less than a second. But to keep conversations, because an hour costs a fortieth of what it saves.
+- **Both can change at any time,** in the settings of the window or with `sepulkit settings`, and that counts at once. Only the user can do it, and no agent or device that may only watch.
+- **The answers are in `settings.json`,** as `import_in_background` and `keep_cache`. Earlier versions know these, so after the way back to one of them, a no is still a no. What a new user hasn't answered yet is in `host.json`.
+- **Whoever had Sepulkit before it asked keeps what they have.** Without an entry in their settings, both are on, as they always were. Somebody is new if there's neither a `host.json` nor a session. If the host can't read the settings, both are off.
 
 ## Extensions
 
@@ -303,8 +317,10 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 - **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write or what agents have cost.
 - **The question says what it adds up to.** It starts with what all privileges together make possible, in Sepulkit's words, such as "It could send every file in the folders of your sessions to `api.github.com`." Then come the privileges, each with the author's reason. Whatever comes from the author is marked as such, so an extension can't speak for Sepulkit. If its code has invisible characters or letters that look like others, the question says that, too, because few users read the code.
 - **Later versions** only lead to a question if they want something new, because an agent could do the same with its shell. Secrets and conversations are different: nobody but an extension can use a secret, or see and comment on what happens in all sessions. Otherwise, an agent that somebody has misled could change an extension that the user has already approved, and do all of that without anybody noticing. So with one of those, the user is asked about every new version, and sees what has changed. The question says which of the two applies. Going back to a version that was approved before needs none.
-- **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved, and never take a secret along to another one. If a server sends it back, the host takes it out again. That's against mistakes: a server could still change it first.
-- **Other computers in the network** are only reached if an approved folder is there. Sepulkit finds that out before it looks at a path, because Windows would already sign in there.
+- **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved, and never take a secret along to another one. If a server sends one back, the host takes it out again, whichever request had it. That's against mistakes: a server could still change it first.
+- **Requests belong to the host.** An extension says what it wants from which server, and the host says everything that's about the connection, such as the name of the server and how long the request is.
+- **Other computers in the network** are only reached if an approved folder is there. Sepulkit finds that out before it looks at a path, because Windows would already sign in there. The source of an extension has to be an ordinary file on this computer, because it's read before anybody is asked.
+- **What was checked is all there is.** While an extension runs, no text ever becomes code. So neither a file nor a server can add something that nobody has seen.
 - **A yes counts once,** for exactly this question of exactly this version. While an extension only finds out what to ask, it can't send or change anything.
 - **What extensions say is never mistaken for Sepulkit's words,** neither by the user nor by the model. A prompt from an extension says who has sent it.
 - **In a folder that isn't trusted,** tools of extensions ask first like all others, unless they only read.
@@ -328,7 +344,7 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 **Hooks** hear about each prompt, call and end of a turn, in all sessions. So each extension with one needs the privilege for conversations. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Sepulkit ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
 
-**Limits.** The engine stops code that computes for more than 2 s without a break, or needs more than 64 MB. If it can't, the host ends the process after 3 s, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Nothing but the panel of the extension waits for that. The engine is an interpreter, so with less, making a puzzle would already be too much. Tools have 10 minutes, clicks and commands one.
+**Limits.** The engine stops code that computes for more than 2 s without a break, or needs more than 64 MB. If it can't, the host ends the process after 3 s, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Nothing but the panel of the extension waits for that. The engine is an interpreter, so with less, making a puzzle would already be too much. Tools have 10 minutes, clicks and commands one. An extension shares its JavaScript with the part of the engine that's written in it, so the host checks everything that matters to others once more: whose state something is, how large it is, how much the extension wants at once and how much it logs.
 
 **Processes.** An extension only has one while somebody needs it, and for a minute after that. All of them end with the host. One needs 1.4 MB of memory of its own, and 3 MB with a panel of 100 rows.
 
@@ -520,7 +536,7 @@ Still missing: moving selected text with the mouse, going through the text with 
 
 It gets the state of a chat and says what the user wants, such as an approval. It never does anything itself. Everything that decides something is plain Rust that needs no window, so it's tested on every system. The view only draws.
 
-- **Rows.** Each paragraph, call or piece of code is a row, and long ones are split. A row is measured when it becomes visible, and drawn again only when it changes or moves. The app must not put the transcript into a cached view, or GPUI would draw all rows again for each change.
+- **Rows.** Each paragraph, call or piece of code is a row, and long ones are split. A row is measured when it becomes visible, and drawn again only when it changes or moves. A table that's wider than 50 columns is shown as it's written. The app must not put the transcript into a cached view, or GPUI would draw all rows again for each change.
 - **Nothing moves while somebody reads.** The first visible row stays where it is, whatever changes above or below it. Only at the end, the view follows what's new, and only the user can bring it back there. The place can be saved. It names the turn, the part and the row, so it's still right after a restart, also if older turns have to be loaded first.
 - **Long chats.** An update only looks at the end of a growing reply. While one streams, an update takes 2 ms of the UI thread, and 3.5 ms at p99, whether the reply has 10 KB or 200 KB. With 3,000 loaded turns, switching to another open session takes 2 ms, and opening a prepared one 17 ms. A document can be prepared on another thread, and it's freed on one, because each of the two would take longer than a frame. `cargo run --release -p sepulkit-transcript --example transcript-speed` measures this without a window, so the graphics card and the screen come on top.
 - **Calm.** A call is one line. From three steps on, they become a group, which still shows what's running and the last failures.
@@ -531,7 +547,7 @@ It gets the state of a chat and says what the user wants, such as an approval. I
 - **An answer can show any image that's a file,** as in `![A chart](out/chart.png)`. The system prompt tells agents so. As soon as the paragraph is complete, the host makes a copy for the session and puts it there, while the model goes on writing. So it doesn't matter what becomes of the file, and other devices see the image, too. The text stays as the model has written it. For addresses on the web and other kinds of files, there's still only a link.
 - **A click shows an image large,** over the whole window, and the images that belong together one after the other. It never has fewer pixels than the screen can show, so small letters stay sharp. A wheel, two fingers or keys make it larger. From there, the user can copy it, save it or open it in another program. That program gets a copy of its own that it can't change, and the copy is gone after a day. The name of its file ends with what's really in there, whatever the image was called, so nothing that only calls itself an image is ever run. While an image covers the conversation, no key does anything below it, and no approval counts.
 - **A terminal says which images there are.** `sepulkit show` has a line for each, with the start of its ID, and `sepulkit image` saves one as a file.
-- **Lines are what they look like.** PowerShell takes a lone carriage return as the end of a line, and bash doesn't. So it's shown as a new line with a mark. Where a long line of code goes on in the next row of the screen, there's a small hook beside it. Otherwise, the rest of a comment could look like a command.
+- **Lines are what they look like.** PowerShell takes a lone carriage return as the end of a line, and bash doesn't. So it's shown as a new line with a mark. Where a long line of code goes on in the next row of the screen, there's a small hook beside it. Otherwise, the rest of a comment could look like a command. A question in the terminal has the same marks and warnings as one in the window.
 - **Approvals don't happen by accident.** A question shows everything that would happen, uncut, and an edit shows every difference, also if both texts look the same. Code in it has no colours, because they could say that something is a comment although it runs. The buttons count once every part of it was visible, and after they were at the same place in the window for 0.9 seconds with nothing above them. If something in it changes, only that has to be seen again. With the keyboard, "Deny" comes first. A key of the app only answers the question that's marked, or the only one on the screen. A test lets a chat and its user do anything at random, and has its own idea of what the user has seen.
 - **Never on the wrong device.** If the agent works on another one, every question says so in its title and on the button: "Allow on server". The title of a long question isn't visible any more at its end, but the button only counts while all of it is. If the name changes, everything has to be seen again. On a device where the user may only watch, the transcript shows the same, but offers nothing that would change something, and a question says that somebody with full control has to answer it.
 - **What an extension wants is always visible.** If an agent publishes one that needs new privileges, the question lists them and says what they add up to. What the author says about them is a quote, so nobody takes it for something that Sepulkit says. For a new version, it also says what's different from the one before. The same for its code is one click away, because most people can't read that. The call still shows all of it later.
@@ -556,19 +572,19 @@ Sepulkit brings over the sessions of the Copilot desktop app and CLI. It makes a
 **What the user sees:**
 
 - **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread. Until everything was imported once, the first list waits up to 3 seconds for a look at Copilot's folder. After that, it only waits for a moment. What's found later arrives by itself, and until then, the list says that some may be missing. `sepulkit list` shows that. With `--json`, it waits for up to 30 seconds, and fails if some may still be missing.
-- **They're converted in the background,** the newest first. Sepulkit starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
-- **One that isn't converted yet** shows its most recent part in less than a second. Sepulkit reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
+- **A session is copied when somebody opens it.** If the user [wants a copy of everything](#what-costs-something-needs-a-yes), Sepulkit makes the others in the background, the newest first, and looks for something new when a client connects or asks.
+- **One that isn't copied yet** shows its most recent part in less than a second. Sepulkit reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
 - **The user can go on with every session.** Often its model or its folder is gone. Sepulkit says so, and the user chooses another one.
 - **A session keeps its model,** how hard that thinks, and whether it has a [long context](#context). Until somebody chooses in Sepulkit how long a conversation may get, new sessions get what was last chosen in Copilot.
 - **Images come along,** also those that Copilot only knows by their path: files that the user has attached, and what an agent has published in the desktop app, made with a tool for that or named in an answer. They can be gone tomorrow, so Sepulkit keeps a copy. If one is gone already, or isn't what it was at that time, its place says so. The words with which an agent has published something are there like those of any other answer.
 - **Importing again adds what's new.** If the user has gone on with a session in both programs, there are two from then on. The one from Copilot gets what's new there.
 - **Other chats of a session** show what its sub-agents did, and what Copilot doesn't have any more. Usually that's because the user went back to an earlier prompt there. They can only be read.
 - **A deleted session stays deleted,** even though Copilot still has it.
-- **Whatever can't be read** is counted, and the session says so. It never stops an import or affects other sessions.
+- **Whatever can't be read** is counted, and the session says so. It never stops an import or affects other sessions. Not even a log that Sepulkit can't survive keeps it from starting: if it has ended three times while it was importing the same session, it leaves that one alone until the user wants it.
 
 **How it works:**
 
-- **Never in Copilot's way.** On Windows, most programs can't replace a file while someone else has it open. So Sepulkit has at most one file open, for about a millisecond at a time, and Windows tells it when another program needs that file. SQLite would write next to the app's database, so it only gets to see a copy.
+- **Never in Copilot's way.** On Windows, most programs can't replace a file while someone else has it open. So Sepulkit has at most one file open, for about a millisecond at a time, and Windows tells it when another program needs that file. SQLite would write next to the app's database, so it only gets to see a copy. In there, only ordinary tables count, because a view could ask for anything.
 - **The order in the log is what counts.** Each event names the one before it. That looks like a tree with many branches, but it only means that Copilot has written something internal in between.
 - **The end is only true for now.** Copilot may still be working when a session is imported. Such a turn hasn't failed. It's shown as unfinished, with a note for the user and the model. The results of open calls, the end of the turn and what the agent needs to go on are taken back by the next import. Two imports, at any moment, give exactly the same file as one.
 - **A new file only gets its name when it's complete.** A file that's there changes in one transaction. So a crash leaves the old one or the new one.
@@ -655,11 +671,12 @@ What an attacker in the same network can still do: see that two devices talk to 
 It shows what the agents do on the user's computers, and lets them answer, write and stop from their phone. No agent runs on the phone, and nothing goes through Google or any other server. [android.md](android.md) says how to build and test it.
 
 - **Two halves.** Rust decides, with the same code as the desktop app: connections, the list of sessions, the rows of a conversation, when a button counts, and how prompts get to a host. Kotlin with Jetpack Compose draws that. They send each other messages and never wait for each other, so typing and scrolling don't depend on the network.
-- **Android ends apps whenever it likes.** Drafts, prompts that wait, the place in a conversation and what the phone has rung for are on its disk before that can matter.
+- **Android ends apps whenever it likes.** Drafts, prompts that wait, the place in a conversation and what the phone has rung for are on its disk before that can matter. If nothing gets there, for example because the disk is full, the app says so.
 - **The key of the phone** is encrypted with one in the Android Keystore, which nobody can copy. None of it is ever in a backup.
 - **Before a computer does something,** the phone makes sure who's there, unless somebody has unlocked it in the last five minutes. The user can change that. Reading, denying and stopping always work.
-- **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that.
+- **An approval needs all of the question on the screen,** as in the desktop app. A notification may not show all of it, so it has no button for that. Nothing of another app can be above it either: Android takes that away, and before Android 12, such an answer doesn't count. TalkBack says what a diff adds and removes.
 - **Without a connection,** what's on the screen stays there, and says since when it's old. What the user writes waits. An answer to a question doesn't: it would only count later, when nobody expects it any more, so the user learns at once that it doesn't.
+- **What a computer needs** is said in the list and in its conversations: a sign-in, or a decision about commands that keep it from changing to another version. The user can do that from here, because maybe nobody is there. The words and the rules for it are the same as in the window.
 - **Images** are loaded when somebody is about to see them, and Android may delete them again at any time. The user's own pictures are made ready for a model on the phone, and the place where a photo was taken stays there. Like the text, they wait for a connection.
 - **A release of the rest never waits for the app.** The app follows a few minutes later, signed with a key that only the jobs of a tag can use. It looks for a later version only if the user wants that, but it says so if one of the computers has got one. Android takes an update only from whoever has that key.
 
@@ -667,12 +684,13 @@ It shows what the agents do on the user's computers, and lets them answer, write
 
 | | What Android needs for it |
 |---|---|
-| At once | A service with a small notification that's always there. Then the app also keeps its network while the phone sleeps |
+| At once | A service with a small notification that's always there, and no limits for its battery. Then the app also keeps its network while the phone sleeps |
 | Within a quarter of an hour | Only an alarm. Android can take up to 18 minutes |
 | Not at all | Nothing. The user only hears something while the app is open |
 
 - **Each reason rings once,** also if Android has ended the app in between. Of several new ones, only the most urgent one makes a sound.
 - **Nothing rings for whoever sees it already,** in the list or in the conversation. But if nobody has touched the phone for a minute, they may be gone, although the screen is still on.
+- **Some makers stop every app while the phone is locked,** also one with such a service, and its alarm is gone after that. A vivo X300 Pro with OriginOS 7 does it within three seconds. If the user lets the app use the battery in the background, it rings two seconds after the question, as it should. So the app says what to choose on such a phone. If it wasn't able to work for half an hour, the list says from when to when, and leads to that choice.
 - **What's on its way still gets there.** Whoever allows something and puts the phone away at once doesn't have to think about it: the large connection stays until the host has answered. If that takes longer than a minute, the phone asks again.
 - **A locked phone** only says that an agent needs an answer, and not which one or what for, if the user has told Android to hide such things.
 

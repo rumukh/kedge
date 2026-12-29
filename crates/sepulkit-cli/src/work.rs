@@ -99,7 +99,7 @@ fn no_sessions(link: &Link) -> String {
 }
 
 /// For sentences about something that's on the other device, if it's another one.
-fn on(link: &Link) -> String {
+pub fn on(link: &Link) -> String {
     let name = link.there();
     name.map(|name| format!(" on {name}")).unwrap_or_default()
 }

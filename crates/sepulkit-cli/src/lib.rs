@@ -6,6 +6,7 @@
 
 mod args;
 mod autostart;
+mod choices;
 #[cfg(windows)]
 mod console;
 mod devices;

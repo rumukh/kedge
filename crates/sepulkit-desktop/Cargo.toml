@@ -24,6 +24,7 @@ view = [
     "dep:gpui-kit",
     "dep:ignore",
     "dep:sepulkit-easel",
+    "dep:sepulkit-paths",
     "dep:sepulkit-supervisor",
     "dep:tracing-subscriber",
     "sepulkit-editor/view",
@@ -38,13 +39,14 @@ base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 gpui-kit = { workspace = true, optional = true }
-ignore = { version = "0.4.35", optional = true }
+ignore = { workspace = true, optional = true }
 jiff.workspace = true
 sepulkit-core.workspace = true
 sepulkit-easel = { workspace = true, optional = true }
 sepulkit-editor.workspace = true
 sepulkit-link.workspace = true
 sepulkit-panels.workspace = true
+sepulkit-paths = { workspace = true, optional = true }
 sepulkit-supervisor = { workspace = true, optional = true }
 sepulkit-transcript.workspace = true
 serde.workspace = true

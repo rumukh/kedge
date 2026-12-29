@@ -28,6 +28,7 @@ const RIGHTS: &str = "lets agents do more without asking";
 const ACCOUNT: &str = "changes the account that all agents use";
 const SESSIONS: &str = "deletes sessions with everything in them";
 const DEVICES: &str = "changes which other devices can use the agents";
+const COSTS: &str = "changes what Sepulkit does by itself, and that can cost you something";
 
 const GROUPS: &[Group] = &[
     Group {
@@ -369,6 +370,12 @@ const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        does: COSTS,
+        is_remote: false,
+        is_guess: false,
+        rules: &[("sepulkit", "settings ... on | settings ... off")],
+    },
+    Group {
         does: SESSIONS,
         is_remote: false,
         is_guess: false,
@@ -581,13 +588,14 @@ pub fn look_up(
 
 /// Finds what only the user should decide in the lines that a conversation with an agent gets.
 fn decision(said: &[String]) -> Option<(String, &'static str)> {
-    const DECISIONS: [(&str, &str); 7] = [
+    const DECISIONS: [(&str, &str); 8] = [
         ("y", RIGHTS),
         ("yes", RIGHTS),
         ("/trust", RIGHTS),
         ("/move", RIGHTS),
         ("/sign-in", ACCOUNT),
         ("/sign-out", ACCOUNT),
+        ("/settings", COSTS),
         ("/delete", SESSIONS),
     ];
     // `printf 'y\n/wait\n'` as well.

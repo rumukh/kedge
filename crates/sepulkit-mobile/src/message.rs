@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use sepulkit_desktop::{
     key::{HostId, SessionKey},
+    notice,
     work::When,
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,19 @@ pub enum Order {
     Forget { host: HostId },
     /// What the user calls it.
     Rename { host: HostId, name: String },
+    /// What the user has chosen of a [`Need`] of this device.
+    Settle { host: HostId, way: notice::Way },
+    /// Gives a session another title.
+    Retitle { session: SessionKey, title: String },
+    /// Puts a session away, or takes it back. Then the list doesn't have it, but it can be found.
+    Archive {
+        session: SessionKey,
+        is_archived: bool,
+    },
+    /// Whether the user has seen what's new in a session.
+    MarkRead { session: SessionKey, is_read: bool },
+    /// The session is gone for good after this, with everything that the user has written for it.
+    Delete { session: SessionKey },
     /// What the list of sessions should show.
     List {
         /// All of these words have to be in there. Without any, it's the usual list.
@@ -233,6 +247,8 @@ pub enum Show {
     Checked,
     /// Something didn't work. It's a sentence for the user.
     Problem { text: String },
+    /// Why nothing that the user writes gets to the disk at the moment, or that it does again.
+    NotSaved { problem: Option<String> },
     /// This half has a bug and is gone, so the app has to end. After that, it can start again.
     Crashed,
 }
@@ -272,6 +288,38 @@ pub struct Host {
     /// Its version of Sepulkit.
     pub version: Option<String>,
     pub alerts: Alerts,
+    pub need: Option<Need>,
+}
+
+/// What a device needs before agents can work there, or what it's busy with. If it isn't there at all,
+/// [`Connection`] says that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Need {
+    pub title: String,
+    pub text: String,
+    /// It doesn't get better by itself.
+    pub is_urgent: bool,
+    /// The user has to enter this somewhere. If it's a page for the browser, the phone can open it.
+    pub code: Option<String>,
+    pub page: Option<Page>,
+    pub ways: Vec<WayOut>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    pub address: String,
+    /// Whose it is.
+    pub name: String,
+}
+
+/// Something that the user can do about it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WayOut {
+    pub label: String,
+    pub way: notice::Way,
 }
 
 /// Whether this phone hears when somebody is needed there.
@@ -338,6 +386,9 @@ pub struct Session {
     /// So many prompts for it are still on this phone, because the device isn't there.
     #[serde(default)]
     pub unsent: usize,
+    /// Whether the user has seen everything in it.
+    pub is_read: bool,
+    pub is_archived: bool,
     /// When something has happened in it, and when the last turn has started. In milliseconds since
     /// 1970.
     pub changed: i64,
@@ -389,6 +440,7 @@ pub struct Talk {
     pub is_trusted: Option<bool>,
     /// The device doesn't know it yet: the first prompt brings it into being.
     pub is_new: bool,
+    pub is_archived: bool,
     /// In words, with how hard it thinks.
     pub model: Option<String>,
     pub choice: Option<Choice>,

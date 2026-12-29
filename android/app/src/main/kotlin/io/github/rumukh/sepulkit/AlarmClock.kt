@@ -22,11 +22,11 @@ object AlarmClock {
      */
     private val PAUSE = 10.minutes
 
-    fun set(context: Context, hears: Hears?) {
+    fun set(context: Context, isOn: Boolean) {
         val alarms = context.getSystemService(AlarmManager::class.java)
         val intent = Intent(context, WakeUp::class.java).setAction(WakeUp.CHECK)
         val wakeUp = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-        if (hears == null || hears == Hears.WhileOpen) return alarms.cancel(wakeUp)
+        if (!isOn) return alarms.cancel(wakeUp)
         val next = SystemClock.elapsedRealtime() + PAUSE.inWholeMilliseconds
         alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, next, wakeUp)
     }
@@ -43,10 +43,7 @@ class WakeUp : BroadcastReceiver() {
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED && app.updates.isOwnWork()) {
             app.background.notices.showUpdate(BuildConfig.VERSION_NAME)
         }
-        AlarmClock.set(context, app.wishes.hears)
-        // The app has tried this when it started, a moment ago. But after a start of the phone and after
-        // an update, Android only allows it from here on.
-        Listening.set(context, isOn = app.wishes.hears == Hears.AtOnce)
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED) app.background.begin()
         // Until it's over, Android doesn't stop the app.
         val isOver = goAsync()
         val main = Handler(Looper.getMainLooper())
@@ -56,6 +53,8 @@ class WakeUp : BroadcastReceiver() {
             isDone = true
         }
         main.postDelayed(end, LONGEST.inWholeMilliseconds)
+        // After a start of the phone and after an update, Android only lets the app listen from here
+        // on. What it has tried when it started, a moment ago, was too early.
         app.background.check { main.post(end) }
     }
 

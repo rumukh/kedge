@@ -42,6 +42,15 @@ class Wishes(context: Context) {
     var skipped: String? by mutableStateOf(saved.getString(SKIPPED, null))
         private set
 
+    /** The computers don't know this phone any more, and the user hasn't heard of it yet. */
+    var hasLostKey: Boolean by mutableStateOf(saved.getBoolean(LOST_KEY, false))
+        private set
+
+    fun noteLostKey(isLost: Boolean) {
+        hasLostKey = isLost
+        saved.edit { putBoolean(LOST_KEY, isLost) }
+    }
+
     fun skip(version: String) {
         skipped = version
         saved.edit { putString(SKIPPED, version) }
@@ -64,5 +73,6 @@ class Wishes(context: Context) {
         const val ASKS = "asks"
         const val HEARS = "hears"
         const val SKIPPED = "skipped"
+        const val LOST_KEY = "lostKey"
     }
 }

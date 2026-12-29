@@ -84,6 +84,15 @@ fn host() -> Vec<Update> {
     ]
 }
 
+fn new_user() -> Vec<Update> {
+    vec![
+        world::connected(),
+        world::about_new(),
+        world::models(),
+        world::sessions_of_copilot(),
+    ]
+}
+
 fn with(mut updates: Vec<Update>, more: impl IntoIterator<Item = Update>) -> Vec<Update> {
     updates.extend(more);
     updates
@@ -220,6 +229,33 @@ const SCENES: &[Scene] = &[
         updates: host,
         there: nothing,
         then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "first-start",
+        updates: new_user,
+        there: nothing,
+        then: |_, _, _| {},
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "first-session",
+        updates: new_user,
+        there: nothing,
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "first-session-narrow",
+        updates: new_user,
+        there: nothing,
+        then: |frame, window, cx| {
+            let folder = Folder::new(r"C:\work\recipes");
+            frame.start(&HostId::here(), Some(folder), window, cx);
+        },
         typed: "",
         keys: &[],
     },

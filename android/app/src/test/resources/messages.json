@@ -43,6 +43,45 @@
       "name": "Server"
     },
     {
+      "do": "settle",
+      "host": "3k9q-example",
+      "way": {
+        "is": "signIn",
+        "plainText": null
+      }
+    },
+    {
+      "do": "retitle",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "title": "Another title"
+    },
+    {
+      "do": "archive",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isArchived": true
+    },
+    {
+      "do": "markRead",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "isRead": false
+    },
+    {
+      "do": "delete",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
       "do": "list",
       "search": "two words",
       "most": 50
@@ -326,7 +365,15 @@
           "problem": null,
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "looking"
+          "alerts": "looking",
+          "need": {
+            "title": "Server is almost ready",
+            "text": "It says why.",
+            "isUrgent": false,
+            "code": null,
+            "page": null,
+            "ways": []
+          }
         },
         {
           "id": "3k9q-example",
@@ -337,7 +384,67 @@
           "problem": null,
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "on"
+          "alerts": "on",
+          "need": {
+            "title": "Everything that somebody can do",
+            "text": "It says why.",
+            "isUrgent": true,
+            "code": null,
+            "page": null,
+            "ways": [
+              {
+                "label": "Sign in with GitHub",
+                "way": {
+                  "is": "signIn",
+                  "plainText": null
+                }
+              },
+              {
+                "label": "Don't save it",
+                "way": {
+                  "is": "signIn",
+                  "plainText": false
+                }
+              },
+              {
+                "label": "Save as plain text",
+                "way": {
+                  "is": "signIn",
+                  "plainText": true
+                }
+              },
+              {
+                "label": "Cancel",
+                "way": {
+                  "is": "signOut"
+                }
+              },
+              {
+                "label": "Not now",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "callOff"
+                }
+              },
+              {
+                "label": "Stop them and change",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "interrupt"
+                }
+              },
+              {
+                "label": "Keep waiting",
+                "way": {
+                  "is": "decide",
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "decision": "wait"
+                }
+              }
+            ]
+          }
         },
         {
           "id": "3k9q-example",
@@ -348,7 +455,25 @@
           "problem": null,
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "tooOld"
+          "alerts": "tooOld",
+          "need": {
+            "title": "Enter this code",
+            "text": "It says why.",
+            "isUrgent": true,
+            "code": "ABCD-1234",
+            "page": {
+              "address": "https://example.com/device",
+              "name": "example.com"
+            },
+            "ways": [
+              {
+                "label": "Cancel",
+                "way": {
+                  "is": "signOut"
+                }
+              }
+            ]
+          }
         },
         {
           "id": "3k9q-example",
@@ -359,7 +484,8 @@
           "problem": "Nobody answers.",
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "away"
+          "alerts": "away",
+          "need": null
         },
         {
           "id": "3k9q-example",
@@ -370,7 +496,8 @@
           "problem": "Nobody answers.",
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "off"
+          "alerts": "off",
+          "need": null
         },
         {
           "id": "3k9q-example",
@@ -381,7 +508,8 @@
           "problem": null,
           "seen": 1798500000000,
           "version": "0.3.0",
-          "alerts": "lockedOut"
+          "alerts": "lockedOut",
+          "need": null
         }
       ]
     },
@@ -406,6 +534,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -423,6 +553,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -440,6 +572,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -457,6 +591,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -474,6 +610,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -491,6 +629,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": false,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -508,6 +648,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": true,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -525,6 +667,8 @@
             "isThere": true,
             "activity": "Running cargo test",
             "unsent": 1,
+            "isRead": true,
+            "isArchived": false,
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": "The file is damaged."
@@ -620,6 +764,7 @@
         "folder": "/home/example/code",
         "isTrusted": true,
         "isNew": true,
+        "isArchived": true,
         "model": "Example Large, high",
         "choice": {
           "model": "example-large",
@@ -692,6 +837,7 @@
         "folder": null,
         "isTrusted": null,
         "isNew": false,
+        "isArchived": false,
         "model": null,
         "choice": null,
         "price": null,
@@ -762,6 +908,7 @@
                       "start": 20,
                       "end": 31,
                       "address": "https://example.com",
+                      "isOnlyThere": true,
                       "label": "https://example.com"
                     }
                   ]
@@ -818,6 +965,7 @@
                       "start": 20,
                       "end": 31,
                       "address": "https://example.com",
+                      "isOnlyThere": true,
                       "label": "https://example.com"
                     }
                   ]
@@ -920,6 +1068,7 @@
                           "start": 20,
                           "end": 31,
                           "address": "https://example.com",
+                          "isOnlyThere": true,
                           "label": "https://example.com"
                         }
                       ]
@@ -1194,6 +1343,7 @@
                       "start": 20,
                       "end": 31,
                       "address": "https://example.com",
+                      "isOnlyThere": true,
                       "label": "https://example.com"
                     }
                   ]
@@ -1763,6 +1913,14 @@
     {
       "show": "problem",
       "text": "That didn't work."
+    },
+    {
+      "show": "notSaved",
+      "problem": null
+    },
+    {
+      "show": "notSaved",
+      "problem": "The disk is full."
     },
     {
       "show": "crashed"

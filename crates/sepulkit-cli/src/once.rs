@@ -24,8 +24,8 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    args::{Command, ExtensionCommand, How, Origin, QueueChange},
-    devices, editor,
+    args::{Command, ExtensionCommand, How, Origin, QueueChange, Switch},
+    choices, devices, editor,
     extensions::{self, asked_by},
     images,
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
@@ -307,6 +307,21 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             }
             let list = link.list().await?.items;
             let lines = work::describe_report(&report, &list);
+            lines.iter().for_each(|it| line(it));
+        }
+        Command::Settings { setting, value } => {
+            let what = setting.map(|setting| setting.0);
+            if let (Some(what), Some(value)) = (what, value.map(Switch::is_on)) {
+                choices::change(link, what, value).await?;
+            }
+            // Before its first look for sessions, a host can't say how many there are.
+            link.list().await?;
+            if json {
+                print_json(choices::of(link)?);
+                return Ok(DONE);
+            }
+            let command = format!("{} settings", link.program());
+            let lines = choices::describe(link, what, &command)?;
             lines.iter().for_each(|it| line(it));
         }
         Command::Delete { sessions } => {

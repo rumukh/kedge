@@ -50,6 +50,24 @@ sealed interface Order {
     @SerialName("rename")
     data class Rename(val host: String, val name: String) : Order
 
+    @Serializable
+    @SerialName("settle")
+    data class Settle(val host: String, val way: HostWay) : Order
+
+    @Serializable
+    @SerialName("retitle")
+    data class Retitle(val session: SessionKey, val title: String) : Order
+
+    @Serializable
+    @SerialName("archive")
+    data class Archive(val session: SessionKey, val isArchived: Boolean) : Order
+
+    @Serializable
+    @SerialName("markRead")
+    data class MarkRead(val session: SessionKey, val isRead: Boolean) : Order
+
+    @Serializable @SerialName("delete") data class Delete(val session: SessionKey) : Order
+
     @Serializable @SerialName("list") data class List(val search: String, val most: Int) : Order
 
     @Serializable
@@ -249,6 +267,8 @@ sealed interface Show {
 
     @Serializable @SerialName("problem") data class Problem(val text: String) : Show
 
+    @Serializable @SerialName("notSaved") data class NotSaved(val problem: String?) : Show
+
     @Serializable @SerialName("crashed") data object Crashed : Show
 }
 
@@ -274,7 +294,45 @@ data class Host(
     val seen: Long?,
     val version: String?,
     val alerts: Alerts,
+    val need: Need? = null,
 )
+
+/** What a device needs before agents can work there, or what it's busy with. */
+@Serializable
+data class Need(
+    val title: String,
+    val text: String,
+    val isUrgent: Boolean,
+    val code: String?,
+    val page: Page?,
+    val ways: List<WayOut>,
+) {
+    /** For the browser. The code has to be entered there. */
+    @Serializable data class Page(val address: String, val name: String)
+
+    @Serializable data class WayOut(val label: String, val way: HostWay)
+}
+
+/** What the user can do about a [Need]. */
+@Serializable
+@JsonClassDiscriminator("is")
+sealed interface HostWay {
+    @Serializable @SerialName("signIn") data class SignIn(val plainText: Boolean?) : HostWay
+
+    @Serializable @SerialName("signOut") data object SignOut : HostWay
+
+    @Serializable
+    @SerialName("decide")
+    data class Decide(val id: String, val decision: Decision) : HostWay
+
+    /** What happens to the commands that keep Sepulkit there from changing to another version. */
+    @Serializable
+    enum class Decision {
+        @SerialName("wait") Wait,
+        @SerialName("interrupt") Interrupt,
+        @SerialName("callOff") CallOff,
+    }
+}
 
 /** Whether this phone hears when somebody is needed on a device. */
 @Serializable
@@ -324,6 +382,8 @@ data class Session(
     val isThere: Boolean,
     val activity: String?,
     val unsent: Int = 0,
+    val isRead: Boolean,
+    val isArchived: Boolean,
     val changed: Long,
     val started: Long,
     val damage: String?,
@@ -359,6 +419,7 @@ data class About(
     val folder: String? = null,
     val isTrusted: Boolean? = null,
     val isNew: Boolean = false,
+    val isArchived: Boolean = false,
     val model: String? = null,
     val choice: Choice? = null,
     val price: String? = null,
@@ -487,7 +548,16 @@ class Rich(
 )
 
 @Serializable
-data class Link(val start: Int, val end: Int, val address: String? = null, val label: String)
+data class Link(
+    val start: Int,
+    val end: Int,
+    /** For the browser. Without it, it leads to a file on the computer. */
+    val address: String? = null,
+    /** Where it leads, for the user. */
+    val label: String,
+    /** The address only works on the computer itself. */
+    val isOnlyThere: Boolean = false,
+)
 
 /** The lowest eight bits of a style. The others are what it is in a programming language. */
 object Looks {

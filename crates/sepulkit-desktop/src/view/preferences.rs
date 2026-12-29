@@ -11,7 +11,7 @@ use gpui_kit::{
     },
     div,
 };
-use sepulkit_link::{client::Failure, extension::SignIn};
+use sepulkit_link::{choices::What, client::Failure, extension::SignIn};
 use sepulkit_panels::{Extensions, manage};
 use sepulkit_supervisor::by_hand::{self, Listed};
 use sepulkit_transcript::safe;
@@ -365,6 +365,39 @@ impl Preferences {
         lists.collect()
     }
 
+    /// What this computer and others do by themselves although it costs something.
+    fn choices(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let hosts = self.hosts.read(cx).places();
+        let hosts: Vec<_> = hosts
+            .filter_map(|host| {
+                // An older one can't change it.
+                let choices = host.about.as_ref()?.choices.clone()?;
+                Some((host.link.clone(), host.on(), choices))
+            })
+            .collect();
+        let hosts = hosts.into_iter().enumerate();
+        let rows = hosts.flat_map(|(index, (link, on, choices))| {
+            What::ALL.map(|what| {
+                let id = SharedString::from(format!("{}-{index}", what.name()));
+                let current = choices.of(what).is_on();
+                let buttons = [(true, "On"), (false, "Off")].map(|(is_on, name)| {
+                    let link = link.clone();
+                    Button::new((id.clone(), usize::from(is_on)))
+                        .label(name)
+                        .selected(is_on == current)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let link = link.clone();
+                            this.try_to(async move { link.choose(what, is_on).await }, cx);
+                        }))
+                });
+                let buttons = ButtonGroup::new(id).outline().small().children(buttons);
+                let title = format!("{}{on}", what.title());
+                row(title, Some(choices.describe(what).into()), buttons, cx)
+            })
+        });
+        rows.collect()
+    }
+
     fn extensions(&self, cx: &mut Context<Self>) -> Div {
         let (_, extensions) = &self.extensions[0];
         let count = extensions.read(cx).all().len();
@@ -547,6 +580,7 @@ impl Render for Preferences {
             .child(self.extensions(cx))
             .child(line())
             .child(self.account(cx))
+            .children(self.choices(cx))
             .child(line())
             .child(self.devices(cx))
             .child(line())

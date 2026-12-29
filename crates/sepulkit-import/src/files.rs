@@ -85,7 +85,7 @@ fn read_some(path: &Path, offset: u64, buffer: &mut [u8]) -> io::Result<(usize, 
     #[cfg(windows)]
     let is_wanted = || guard.as_ref().is_some_and(windows::Guard::is_wanted);
     #[cfg(not(windows))]
-    let mut file = File::open(path)?;
+    let mut file = open(path)?;
     #[cfg(not(windows))]
     let is_wanted = || false;
 
@@ -109,6 +109,16 @@ fn read_some(path: &Path, offset: u64, buffer: &mut [u8]) -> io::Result<(usize, 
         thread::sleep(COURTESY);
     }
     Ok((read, length))
+}
+
+/// Opening a named pipe would wait for someone to write to it, and everyone else waits for their turn.
+/// On Windows, a pipe can't have such a name.
+#[cfg(not(windows))]
+fn open(path: &Path) -> io::Result<File> {
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::other("it isn't an ordinary file"));
+    }
+    File::open(path)
 }
 
 fn read_full(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
@@ -145,6 +155,19 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_holds_nobody_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let pipe = folder.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (say, hear) = std::sync::mpsc::channel();
+        thread::spawn(move || say.send(read_small(&pipe, 10).is_err()));
+        let is_refused = hear.recv_timeout(Duration::from_secs(10));
+        assert!(is_refused.expect("it waits"));
+    }
 
     #[test]
     fn pieces_and_small_files() {

@@ -12,13 +12,12 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, ToolCallState, TurnState};
-#[cfg(not(target_os = "macos"))]
-use gpui_kit::px;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
     Focusable as _, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, Window,
+    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, Window,
     component::WindowExt as _,
+    point, px,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use sepulkit_desktop::{
@@ -253,6 +252,43 @@ fn question(pane: &Pane, cx: &App) -> Option<String> {
     })
 }
 
+/// On a small screen, some of a dialog can only be seen after somebody has turned the wheel.
+fn scroll_to(id: &ElementId, window: &mut Window, cx: &mut App) {
+    /// No dialog is that long.
+    const MOST: usize = 100;
+    let mut has_gone_up = false;
+    for _ in 0..MOST {
+        let Some(target) = window.try_find(id.clone()) else {
+            return;
+        };
+        // There can be another dialog below this one.
+        let mut dialogs = window.find_all("surface").into_iter();
+        let dialog = dialogs.find(|dialog| target.path().starts_with(dialog.path()));
+        let Some(dialog) = dialog.map(|dialog| dialog.bounds()) else {
+            return;
+        };
+        // From there on, everything is cut off.
+        let is_below = target.bounds().center().y > dialog.bottom() - px(20.0);
+        let is_there = target.visible() && !is_below;
+        if is_there && !has_gone_up {
+            return;
+        }
+        window.pointer_move(dialog.center(), None, cx);
+        let turned = ScrollEvent {
+            position: dialog.center(),
+            delta: ScrollDelta::Lines(point(0.0, if is_below { -2.0 } else { 2.0 })),
+            ..ScrollEvent::default()
+        };
+        window.dispatch_event(PlatformInput::Scroll(turned), cx);
+        window.render_frame(cx);
+        if is_there {
+            // So far, there may only have been its lower edge.
+            return;
+        }
+        has_gone_up = !is_below;
+    }
+}
+
 pub struct Driver {
     pub frame: Entity<Frame>,
     running: Running,
@@ -451,6 +487,19 @@ impl Driver {
         }
     }
 
+    /// Some buttons only count after a pause.
+    pub async fn until_enabled(&mut self, id: impl Into<ElementId>) {
+        let (id, start) = (id.into(), Instant::now());
+        let is_disabled = |window: &mut Window, cx: &mut App| {
+            window.render_frame(cx);
+            window.find(id.clone()).disabled() == Some(true)
+        };
+        while self.window(is_disabled) {
+            assert!(start.elapsed() < self.patience, "{id} never counts");
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
     /// What a screen reader would say about it.
     pub fn label(&mut self, id: impl Into<ElementId>) -> String {
         self.window(|window, cx| {
@@ -608,8 +657,10 @@ impl Driver {
     }
 
     pub fn click(&mut self, id: impl Into<ElementId>) {
+        let id = id.into();
         self.window(|window, cx| {
             window.render_frame(cx);
+            scroll_to(&id, window, cx);
             window.click(id, cx);
         });
     }
