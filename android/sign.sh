@@ -13,6 +13,11 @@ tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort 
 folder=$(mktemp -d)
 trap 'rm -rf "$folder"' EXIT
 umask 077
+# If Windows uses UTF-8 everywhere, Windows PowerShell puts these bytes before whatever it sends to a
+# program. The first key has come to GitHub like that.
+mark=$'\xef\xbb\xbf'
+ANDROID_KEY=${ANDROID_KEY#"$mark"}
+export ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD#"$mark"}
 base64 --decode <<< "$ANDROID_KEY" > "$folder/key.p12"
 
 # The signature of the tests goes away with that.
