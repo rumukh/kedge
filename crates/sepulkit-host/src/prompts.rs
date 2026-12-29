@@ -156,11 +156,11 @@ pub fn read(
     {
         fields.remove("origin");
     }
-    if let Some(Value::Object(meta)) = fields.get_mut("_meta") {
-        meta.remove(extension::META);
-        if meta.is_empty() {
-            fields.remove("_meta");
-        }
+    // Clients also keep something of their own there, such as where in the text an image belongs.
+    let meta = fields.get_mut("_meta");
+    let own = meta.and_then(|meta| meta.get_mut(extension::META)?.as_object_mut());
+    if let Some(own) = own {
+        own.remove(MessageExtra::SENDER);
     }
     let extra = Extra {
         id: names::is_special(name).then(|| name.to_owned()),
@@ -495,9 +495,17 @@ mod tests {
                 "_meta": extension::to_meta(&sender),
             });
             let prompt = read_json("turn-1", message).unwrap();
-            let expected = json!({ "text": "hi", "origin": { "kind": "user" } });
-            assert_eq!(shown(&prompt), expected, "{kind}");
+            let shown = shown(&prompt);
+            assert_eq!(shown["origin"], json!({ "kind": "user" }), "{kind}");
+            assert_eq!(shown["_meta"], json!({ "sepulkit": {} }), "{kind}");
         }
+        // Where something is in the text stays.
+        let chips =
+            json!({ "sepulkit": { "sender": "tidy", "chips": [{ "start": 0, "end": 2 }] } });
+        let message = json!({ "text": "hi", "origin": { "kind": "user" }, "_meta": chips });
+        let shown = shown(&read_json("turn-1", message).unwrap());
+        let expected = json!({ "sepulkit": { "chips": [{ "start": 0, "end": 2 }] } });
+        assert_eq!(shown["_meta"], expected);
     }
 
     #[test]
