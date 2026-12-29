@@ -1,5 +1,5 @@
 //! The channels that belong to no session: AHP's root channel, and Kedge's own ones about the host,
-//! about other devices and about extensions.
+//! about other devices, about extensions and about what needs the user.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -9,6 +9,7 @@ use ahp_types::{
     state::{AgentInfo, RootState, Snapshot, SnapshotState},
 };
 use kedge_link::{
+    attention::{ATTENTION, Attention},
     devices::{DEVICES, DevicesState, Rights},
     extension::{self, HostState, SignIn},
     extensions::{EXTENSIONS, ExtensionsState, Listed, Suggested},
@@ -222,5 +223,36 @@ impl Shown {
     pub fn suggest(&self, hub: &Hub, suggested: &Suggested) {
         let _owner = self.0.lock();
         hub.publish(EXTENSIONS, &suggested.action(), None);
+    }
+}
+
+/// What needs the user. Only the newest state counts, so nobody gets an older one, also not after a
+/// break.
+pub struct Needs(Shared<Attention>);
+
+impl Needs {
+    pub fn new(state: Attention) -> Self {
+        Self(Shared::new(ATTENTION, state))
+    }
+
+    pub fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId) -> Option<(Snapshot, Place)> {
+        let show = |state: Attention| {
+            let state = serde_json::to_value(state).unwrap_or_default();
+            SnapshotState::Unknown(state)
+        };
+        self.0.attach(hub, connection, show)
+    }
+
+    pub fn catch_up(&self, hub: &Hub, connection: ConnectionId) {
+        let state = self.0.lock();
+        hub.catch_up(connection, ATTENTION, &state.changed());
+    }
+
+    pub fn set(&self, hub: &Hub, new: Attention) {
+        let mut state = self.0.lock();
+        if *state != new {
+            *state = new;
+            hub.publish_state(ATTENTION, &state.changed());
+        }
     }
 }

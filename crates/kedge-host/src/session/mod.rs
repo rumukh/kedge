@@ -909,6 +909,7 @@ impl Actor {
     fn tell_deleted(&self, name: &str) {
         let host = &self.host;
         host.sessions.forget(self.id);
+        host.notices.set(host, self.id, None);
         let (session, chat) = (names::session_uri(name), names::chat_uri(name));
         let gone = StateAction::SessionChatRemoved(SessionChatRemovedAction { chat: chat.clone() });
         host.hub.publish(&session, &gone, None);

@@ -20,6 +20,7 @@ use std::{
 };
 
 use kedge_link::{
+    attention::ATTENTION,
     devices::{Network, PairingCode, Rights},
     extension::{self, ADDRESSES_CHANGED, AddressesChanged},
     pipe::{Counted, Stream},
@@ -213,7 +214,9 @@ async fn receive(host: &Arc<Host>, listener: &TcpListener, strangers: &Strangers
                     if !addresses.is_empty() && addresses != new {
                         let addresses = new.clone();
                         let changed = AddressesChanged { addresses };
-                        host.hub.notify(extension::HOST, ADDRESSES_CHANGED, &changed);
+                        for channel in [extension::HOST, ATTENTION] {
+                            host.hub.notify(channel, ADDRESSES_CHANGED, &changed);
+                        }
                     }
                     addresses = new;
                 }

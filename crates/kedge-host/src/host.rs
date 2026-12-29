@@ -43,6 +43,7 @@ use crate::{
     hub::Hub,
     imports::Imports,
     models, network,
+    notices::Notices,
     once::Once,
     rpc::Fault,
     session::Job,
@@ -75,6 +76,7 @@ pub struct Host {
     pub finder: Finder,
     pub root: Root,
     pub about: About,
+    pub notices: Notices,
     pub models: Arc<dyn ModelProvider>,
     pub tools: Tools,
     /// Makes the next call start faster.
@@ -182,6 +184,7 @@ impl Host {
                 change: None,
                 last_change: None,
             }),
+            notices: Notices::new(),
             identity,
             hub,
             store,
@@ -233,6 +236,7 @@ impl Host {
             home: home.map(|home| files::uri(&home)),
             path_style: Some(files::STYLE),
             device,
+            silence: None,
         }
     }
 
