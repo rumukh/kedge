@@ -46,6 +46,9 @@ mod pair;
 #[path = "../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
 #[allow(dead_code)]
+#[path = "all/published.rs"]
+mod published;
+#[allow(dead_code)]
 #[path = "all/rig.rs"]
 mod rig;
 #[cfg(windows)]

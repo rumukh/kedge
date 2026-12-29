@@ -30,6 +30,7 @@ use kedge_supervisor::{
     message::{ToClient, ToSupervisor},
     platform, start,
     state::Version,
+    update::Updater,
     version::{Versions, program},
 };
 use serde::{Deserialize, Serialize};
@@ -41,10 +42,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{
-    store::{Heard, Late},
-    update::Updater,
-};
+use crate::store::{Heard, Late};
 
 /// Tells an app that it takes over from another one, which listens at the pipe with the name after
 /// this.

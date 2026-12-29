@@ -50,6 +50,7 @@ use crate::{
     settings::{Memory, Remembered, Settings},
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
+    updates::Updates,
 };
 
 /// How often the host asks which models there are.
@@ -69,6 +70,7 @@ pub struct Host {
     pub extensions: Extensions,
     pub remembered: Remembered,
     pub handover: Handover,
+    pub updates: Updates,
     /// The other devices that may connect.
     pub devices: Arc<Devices>,
     pub once: Arc<Once>,
@@ -190,6 +192,7 @@ impl Host {
             extensions,
             remembered,
             handover,
+            updates: Updates::default(),
             devices: devices.into(),
             once: Arc::default(),
             finder: Finder::default(),

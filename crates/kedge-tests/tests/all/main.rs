@@ -20,6 +20,7 @@ mod outbox;
 mod pair;
 #[path = "../../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
+mod published;
 mod raw;
 mod real;
 mod releases;
@@ -30,4 +31,5 @@ mod service;
 mod sessions;
 mod speed;
 mod terminal;
+mod updates;
 mod versions;

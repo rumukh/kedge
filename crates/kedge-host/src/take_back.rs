@@ -32,6 +32,8 @@ pub async fn take_back(host: &Arc<Host>, grant: GrantId) -> TakenBack {
         change: host.handover.take_back(host, grant),
         ..TakenBack::default()
     };
+    // If the release has just arrived, the change is already in there.
+    taken.update = host.updates.take_back(grant) && taken.change.is_none();
     let (answer, mut answers) = unbounded_channel();
     let ask = |session: SessionId| {
         let answer = answer.clone();

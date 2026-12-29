@@ -30,6 +30,7 @@ use kedge_link::{
         pairing::{self, own_name},
         reach::{Way, knock},
     },
+    versions,
 };
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
@@ -385,7 +386,7 @@ async fn many_commands_in_a_row_all_get_through() {
 }
 
 /// Everything that somebody can ask a host for, except for what those who only watch may do.
-const FORBIDDEN: [&str; 30] = [
+const FORBIDDEN: [&str; 35] = [
     "createSession",
     "disposeSession",
     "resolveSessionConfig",
@@ -415,6 +416,11 @@ const FORBIDDEN: [&str; 30] = [
     extensions::RUN_COMMAND,
     extensions::SET_SECRET,
     extensions::SHOW_ROWS,
+    versions::CHANGE_VERSION,
+    versions::DECIDE_CHANGE,
+    versions::LOOK_FOR_UPDATE,
+    versions::UPDATE,
+    versions::WINDOW_WORKS,
     // Whatever comes next isn't allowed either, unless somebody says so.
     "x-kedge/somethingNew",
 ];

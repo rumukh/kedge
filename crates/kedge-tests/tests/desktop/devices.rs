@@ -23,13 +23,17 @@ use kedge_link::{
         reach::{Way, knock},
     },
 };
-use kedge_tests::script::{call, prompt, say};
+use kedge_tests::{
+    Flavour,
+    script::{call, prompt, say},
+};
 use serde_json::{Value, json};
 use tokio::runtime;
 
 use crate::{
     driver::{Driver, Part, Test, play as play_with},
     pair::{self, Pair, Weather, introduce},
+    published,
     rig::{Follower, Rig, calls, eventually, options},
     tests::{
         asked, beside_the_text, change_first_line, data, draft, into_the_text, is_called, project,
@@ -220,6 +224,22 @@ pub const ALL: &[Test] = &[
             part.finish();
         });
     }),
+    ("another_device_changes_to_the_latest_release", || {
+        in_the_background(async || {
+            let (server, line, releases) = published::server().await;
+            releases.publish(&server, "0.2.0");
+            releases.hold(true);
+            let pair = Pair::between(server, line, Rights::Full).await;
+            pair.laptop.start_host();
+            let part = Part::start(&pair.laptop, "devices/update");
+            pair.laptop.wait_for_file("asked");
+            releases.hold(false);
+            pair.laptop.wait_for_file("changed");
+            releases.publish_with(&pair.server, "0.3.0", Flavour::FailsItsCheck);
+            fs::write(pair.laptop.place.folder.join("published"), "").unwrap();
+            part.finish();
+        });
+    }),
     ("a_device_comes_and_goes", || {
         in_the_background(async || {
             let (server, line) = pair::server().await;
@@ -256,6 +276,7 @@ pub fn play(part: &str) {
         "devices/watch" => play_with(only_watch),
         "devices/pair" => play_with(pair_by_hand),
         "devices/again" => play_with(pair_again),
+        "devices/update" => play_with(update_it),
         "devices/new" => play_with(pair_and_forget),
         "devices/remember" => play_with(remember),
         _ => panic!("nobody knows the part {part}"),
@@ -943,6 +964,59 @@ async fn pair_again(app: &mut Driver) {
     // What was waiting goes out now.
     app.until_turns(2).await;
     assert_eq!(app.look(asked), ["Made there", "And then?"]);
+}
+
+/// The version of the server, unless it's still busy with changing it.
+fn version_there(frame: &Frame, cx: &App) -> Option<String> {
+    let host = server(frame, cx).filter(|host| !host.update.is_under_way())?;
+    Some(host.about.as_ref()?.running.as_ref()?.name.clone())
+}
+
+async fn update_it(app: &mut Driver) {
+    let button = ("update", 1_usize);
+    let has_later = |frame: &Frame, cx: &App| {
+        server(frame, cx).is_some_and(|host| host.update.next().is_some())
+    };
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.until_it("the server", is_there).await;
+    app.press("ctrl-shift-d");
+    app.until_there(button).await;
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("page");
+    app.click(button);
+    app.until_it("a later release", has_later).await;
+    app.picture("later");
+    app.click(button);
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("getting");
+    // It goes on without the page.
+    app.press("escape");
+    app.until_gone(button).await;
+    tell_the_rig("asked");
+    app.until_it("the new version", |frame, cx| {
+        version_there(frame, cx).as_deref() == Some("0.2.0")
+    })
+    .await;
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("changed");
+    tell_the_rig("changed");
+    until_told(app, "published").await;
+
+    app.press("ctrl-shift-d");
+    app.until_there(button).await;
+    app.wait(Duration::from_millis(400)).await;
+    app.click(button);
+    app.until_it("another release", has_later).await;
+    app.click(button);
+    app.until_it("the old version", |frame, cx| {
+        let problem = server(frame, cx).and_then(|host| host.update.problem.clone());
+        problem.is_some_and(|problem| problem.contains("It's still the version 0.2.0."))
+    })
+    .await;
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("failed");
+    assert_eq!(app.frame_now(version_there).as_deref(), Some("0.2.0"));
 }
 
 async fn pair_and_forget(app: &mut Driver) {

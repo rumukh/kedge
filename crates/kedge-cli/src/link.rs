@@ -494,9 +494,18 @@ impl Link {
         method: &str,
         params: impl Serialize,
     ) -> Result<R> {
-        let client = self.client.clone();
-        let answer = self.hear(client.request(method, params)).await?;
+        let answer = self.try_to(method, params).await?;
         answer.map_err(|failure| failure.to_string())
+    }
+
+    /// The same if it matters why the host refuses it.
+    pub async fn try_to<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<std::result::Result<R, Failure>> {
+        let client = self.client.clone();
+        self.hear(client.request(method, params)).await
     }
 
     /// The same for something that may not exist.

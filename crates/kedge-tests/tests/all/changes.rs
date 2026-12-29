@@ -36,6 +36,7 @@ impl Follower {
             session: talk.map(|talk| talk.session.clone()),
             at_once: false,
             after: None,
+            by: None,
         };
         // If the host is gone before it answers, asking again does no harm.
         eventually("the host knows the wish", || async {

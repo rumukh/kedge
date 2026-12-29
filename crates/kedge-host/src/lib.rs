@@ -12,7 +12,8 @@
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
 //! - [`devices`]: the other devices that may connect, and [`network`]: how they get in.
 //!   [`take_back`]: what ends when one of them loses its rights.
-//! - [`handover`]: how it goes on in another version of Kedge.
+//! - [`handover`]: how it goes on in another version of Kedge. [`updates`]: how another device gets
+//!   this one to the latest release.
 //!
 //! [`show`] and [`prompts`] translate between Kedge's agent and AHP.
 //!
@@ -52,6 +53,7 @@ pub mod show;
 mod sign_in;
 mod start;
 mod take_back;
+mod updates;
 mod websocket;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};

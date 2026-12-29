@@ -9,6 +9,7 @@ use gpui_kit::{
     component::{WindowExt as _, button::ButtonVariant, notification::Notification},
 };
 use kedge_link::client::Failure;
+use kedge_transcript::safe;
 
 use super::{
     commands,
@@ -16,6 +17,7 @@ use super::{
     files::{is_choosing, show_in_folder},
     hosts::{Changed, Hosts, Show},
     icon::Icon,
+    latest::Updated,
     list::{List, Unsent, Wanted},
     look::apply,
     next::Here,
@@ -122,6 +124,9 @@ impl Frame {
             cx.subscribe_in(&hosts, window, |this, _, Show(key), window, cx| {
                 window.close_all_dialogs(cx);
                 this.open(key.clone(), window, cx);
+            }),
+            cx.subscribe_in(&hosts, window, |this, _, updated, window, cx| {
+                this.tell_updated(updated, window, cx);
             }),
             cx.subscribe_in(&list, window, |this, _, wanted, window, cx| {
                 this.carry_out(wanted, window, cx);
@@ -891,6 +896,29 @@ impl Frame {
             };
             window.push_notification(notification, cx);
         }
+    }
+
+    /// The same for another device that the user has updated from here.
+    fn tell_updated(&self, updated: &Updated, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.hosts.read(cx).get(&updated.host);
+        let Some(name) = host.place() else { return };
+        let notification = match &updated.problem {
+            Some(problem) => Notification::error(problem.clone())
+                .title(format!("Kedge on {name} hasn't changed"))
+                .autohide(false),
+            None => {
+                let running = host.about.as_ref().and_then(|about| about.running.as_ref());
+                let about = running.map(|running| match &running.about {
+                    Some(about) => safe::line(about),
+                    None => format!("It's the version {} now.", safe::line(&running.name)),
+                });
+                Notification::new()
+                    .icon(Icon::Anchor.in_button())
+                    .title(format!("Kedge on {name} has changed"))
+                    .message(about.unwrap_or_default())
+            }
+        };
+        window.push_notification(notification, cx);
     }
 
     /// Until this is over, the window doesn't close.

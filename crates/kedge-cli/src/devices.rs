@@ -469,6 +469,9 @@ fn describe_losses(name: &str, taken: Option<&TakenBack>) -> Vec<String> {
             "  Kedge doesn't change to the version {version} any more."
         ));
     }
+    if taken.update {
+        lines.push("  Kedge doesn't get its latest release any more.".into());
+    }
     for session in &taken.sessions {
         let TakenBackIn {
             session,
@@ -636,6 +639,12 @@ mod tests {
         taken.busy = 1;
         assert!(told(&taken).starts_with("One session is busy at the moment. If laptop has"));
         taken.busy = 0;
+        taken.update = true;
+        assert_eq!(
+            told(&taken),
+            "What laptop had started has ended:\n  Kedge doesn't get its latest release any more."
+        );
+        taken.update = false;
         taken.sign_in = true;
         taken.change = Some("0.2.0".into());
         let session = |title: &str, turn, prompts, approvals| TakenBackIn {

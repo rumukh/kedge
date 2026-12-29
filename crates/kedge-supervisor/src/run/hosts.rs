@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use kedge_link::{AGENT_MARK, SESSION_MARK, client::IN_USE, place::Place};
+use kedge_link::{AGENT_MARK, SESSION_MARK, UPDATE_MARK, client::IN_USE, place::Place};
 use tokio::{
     process::{Child, Command},
     sync::{Notify, mpsc::UnboundedSender},
@@ -204,9 +204,10 @@ impl Start {
                 .env_clear()
                 .envs(self.groups.variables().iter().cloned())
                 .envs(self.variables.iter().map(|(name, value)| (name, value)))
-                // An agent may have started everything.
+                // An agent may have started everything, or an update for another device.
                 .env_remove(AGENT_MARK)
                 .env_remove(SESSION_MARK)
+                .env_remove(UPDATE_MARK)
                 .current_dir(&self.place.folder)
                 .stdin(Stdio::null());
         };

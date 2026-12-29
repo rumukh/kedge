@@ -27,6 +27,7 @@ use kedge_editor::Part;
 use kedge_link::{extension, place::Place};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
+use tokio::runtime::Runtime;
 
 use crate::{
     boards,
@@ -36,7 +37,7 @@ use crate::{
     rig::{Rig, calls},
 };
 #[cfg(windows)]
-use crate::{desktop, heavy, screen, speed, versions, windows};
+use crate::{desktop, devices, heavy, published, screen, speed, versions, windows};
 #[cfg(not(target_os = "macos"))]
 use crate::{driver::SCALE, wander};
 
@@ -109,6 +110,16 @@ pub const ALL: &[Test] = &[
     }),
     // Nobody can say on which screen a window of macOS is.
     #[cfg(not(target_os = "macos"))]
+    // For other systems, releases don't have the app.
+    #[cfg(windows)]
+    ("the_settings_lead_to_the_latest_release", || {
+        devices::in_the_background(async || {
+            let (rig, _, releases) = published::server().await;
+            releases.publish(&rig, "0.2.0");
+            let place = (published::PLACE, releases.address.as_ref());
+            Process::start_with(&rig, "settings/update", &[place]).finish();
+        });
+    }),
     ("nothing_is_cut_off_on_screens_with_another_scale", || {
         for scale in ["1.25", "1.5", "2"] {
             let scale = (SCALE, scale.as_ref());
@@ -328,6 +339,8 @@ pub fn play(part: &str) {
         "alerts" => play_with(alerts),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
+        #[cfg(windows)]
+        "settings/update" => play_with(update_from_settings),
         #[cfg(not(target_os = "macos"))]
         "scales" => play_with(scales),
         "copilot" => play_with(imported),
@@ -1380,20 +1393,22 @@ async fn alerts(app: &mut Driver) {
     .await;
 }
 
+/// As if this app was installed, so that the page with the settings has everything.
+fn install(app: &mut Driver) -> Runtime {
+    let runtime = Runtime::new().unwrap();
+    let place = Place::from_env().unwrap();
+    let here = Here {
+        versioned: Versioned::new(place.clone(), &place.folder.join("versions/0.1.0")),
+        runtime: runtime.handle().clone(),
+    };
+    app.window(|_, cx| cx.set_global(here));
+    runtime
+}
+
 async fn change_settings(app: &mut Driver) {
     start(app).await;
     app.write("A prompt that says how large everything is.");
-    // As if this app was installed, so that the page has everything.
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let place = Place::from_env().unwrap();
-    let versioned = Versioned::new(place.clone(), &place.folder.join("versions/0.1.0"));
-    let runtime_of_app = runtime.handle().clone();
-    app.window(|_, cx| {
-        cx.set_global(Here {
-            versioned,
-            runtime: runtime_of_app,
-        });
-    });
+    let _runtime = install(app);
     app.press("ctrl-,");
     app.wait(Duration::from_millis(500)).await;
     if cfg!(windows) {
@@ -1419,6 +1434,32 @@ async fn change_settings(app: &mut Driver) {
     app.until_pane("a new line", |pane, cx| draft(pane, cx).ends_with(".\n"))
         .await;
     app.picture("large");
+}
+
+/// The host changes. Another test looks at what the window does then.
+#[cfg(windows)]
+async fn update_from_settings(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    let _runtime = install(app);
+    app.press("ctrl-,");
+    app.until_there("update").await;
+    app.wait(Duration::from_millis(500)).await;
+    app.click("update");
+    app.until_it("a later release", |frame, cx| {
+        frame.hosts().read(cx).here().update.next().is_some()
+    })
+    .await;
+    app.picture("later");
+    app.click("update");
+    app.until_it("the new version", |frame, cx| {
+        let host = frame.hosts().read(cx).here();
+        let running = host.about.as_ref().and_then(|about| about.running.as_ref());
+        running.is_some_and(|it| it.name == "0.2.0") && !host.update.is_under_way()
+    })
+    .await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("changed");
 }
 
 async fn see_settings(app: &mut Driver) {
