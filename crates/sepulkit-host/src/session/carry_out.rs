@@ -282,7 +282,12 @@ impl Open {
             self.need_model()?;
         }
         let blobs = self.host.store.blobs();
-        prompts::read(name, message, delivery, model, &*blobs)
+        let mut prompt = prompts::read(name, message, delivery, model, &*blobs)?;
+        let mut waiting = self.agent.agent().waiting().iter();
+        if let Some(waiting) = waiting.find(|waiting| waiting.id == prompt.id) {
+            prompts::keep_sender(&mut prompt, waiting);
+        }
+        Ok(prompt)
     }
 
     /// Whatever comes next is for the model of this session. That one may not exist any more, or

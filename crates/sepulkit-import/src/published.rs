@@ -5,6 +5,8 @@
 //! tool makes images, and its result is about files, too. What it looks like isn't documented, so this
 //! takes every path of an image in there.
 
+use std::collections::HashSet;
+
 use sepulkit_core::blob::BlobId;
 use sepulkit_tools::pictures::is_image;
 use serde_json::Value;
@@ -22,6 +24,9 @@ pub(crate) struct Named {
     /// What was in the file at that time, if somebody has noted it down.
     pub blob: Option<BlobId>,
 }
+
+/// No tool makes more images at once.
+const MOST: usize = 1_000;
 
 /// The images that the result of this tool names. It's the text of it, or something with a structure.
 pub(crate) fn images(tool: &str, text: &str, structured: &Json) -> Vec<Named> {
@@ -41,7 +46,7 @@ pub(crate) fn images(tool: &str, text: &str, structured: &Json) -> Vec<Named> {
         }
         _ => {
             let mut found = Vec::new();
-            find_paths(&result, &mut found);
+            find_paths(&result, &mut found, &mut HashSet::new());
             found
         }
     }
@@ -82,11 +87,11 @@ fn makes_images(tool: &str) -> bool {
     tool.contains("image") && makes.iter().any(|word| tool.contains(word))
 }
 
-fn find_paths(value: &Value, found: &mut Vec<Named>) {
+fn find_paths<'a>(value: &'a Value, found: &mut Vec<Named>, known: &mut HashSet<&'a str>) {
     match value {
+        _ if found.len() == MOST => {}
         Value::String(path) => {
-            let is_new = found.iter().all(|it| it.path != *path);
-            if is_new && !path.contains("://") && is_image(path) {
+            if !path.contains("://") && is_image(path) && known.insert(path) {
                 found.push(Named {
                     name: file_name(path),
                     path: path.clone(),
@@ -94,8 +99,8 @@ fn find_paths(value: &Value, found: &mut Vec<Named>) {
                 });
             }
         }
-        Value::Array(values) => values.iter().for_each(|it| find_paths(it, found)),
-        Value::Object(fields) => fields.values().for_each(|it| find_paths(it, found)),
+        Value::Array(values) => values.iter().for_each(|it| find_paths(it, found, known)),
+        Value::Object(fields) => fields.values().for_each(|it| find_paths(it, found, known)),
         _ => {}
     }
 }
@@ -176,5 +181,7 @@ mod tests {
             assert_eq!(found, expected, "{tool}");
         }
         assert!(show("view_image", "", result).is_empty());
+        let many: Vec<String> = (0..100_000).map(|it| format!("{it}.png")).collect();
+        assert_eq!(show("create_image", "", json!(many)).len(), MOST);
     }
 }

@@ -17,12 +17,15 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, LocalFree},
     Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+            GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+            SE_KERNEL_OBJECT,
         },
-        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
+        DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        SetFileSecurityW, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
         TokenElevationTypeFull, TokenUser,
     },
     Storage::FileSystem::{CreateDirectoryW, GetLogicalDrives},
@@ -131,21 +134,96 @@ pub fn create_pipe(
 /// Creates a folder that nobody but this user can open, except the system and administrators.
 /// They can open everything anyway, and backups need it.
 pub fn create_folder(folder: &Path) -> io::Result<()> {
-    // Without `..` and `/`, which the prefix doesn't allow. Windows wants the prefix for long
-    // paths.
-    let folder = path::absolute(folder)?.into_os_string();
-    let mut path = OsString::new();
-    if !folder.to_string_lossy().starts_with(r"\\") {
-        path.push(r"\\?\");
-    }
-    path.push(folder);
-    let path: Vec<u16> = path.encode_wide().chain([0]).collect();
-    let user = user()?;
-    let rule = format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-    with_rule(&rule, |attributes| {
+    let path = with_zero(folder)?;
+    with_rule(&rule_for_folders()?, |attributes| {
         // SAFETY: The path ends in a zero, and both pointers are valid during the call.
         check(unsafe { CreateDirectoryW(path.as_ptr(), attributes) })
     })
+}
+
+/// Gives the same rule to a folder that's there already. What's in it keeps its own ones.
+pub fn close_folder(folder: &Path) -> io::Result<()> {
+    let path = with_zero(folder)?;
+    with_rule(&rule_for_folders()?, |attributes| {
+        let what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        // SAFETY: The path ends in a zero, and the descriptor is alive during the call.
+        check(unsafe { SetFileSecurityW(path.as_ptr(), what, attributes.lpSecurityDescriptor) })
+    })
+}
+
+fn rule_for_folders() -> io::Result<String> {
+    let user = user()?;
+    Ok(format!(
+        "D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    ))
+}
+
+fn with_zero(path: &Path) -> io::Result<Vec<u16>> {
+    // Without `..` and `/`, which the prefix doesn't allow. Windows wants the prefix for long
+    // paths.
+    let path = path::absolute(path)?.into_os_string();
+    let mut whole = OsString::new();
+    if !path.to_string_lossy().starts_with(r"\\") {
+        whole.push(r"\\?\");
+    }
+    whole.push(path);
+    Ok(whole.encode_wide().chain([0]).collect())
+}
+
+/// Whether other users can read or change what's in a folder. The system and administrators don't
+/// count. Not every disk has such rules, so this can fail.
+pub fn is_open_to_others(folder: &Path) -> io::Result<bool> {
+    /// The system, administrators, and whoever owns something in there.
+    const FINE: [&str; 4] = ["S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4"];
+    const ALLOWS: u8 = 0;
+    /// Everything but looking at its name, its attributes and its rules, and going through it.
+    const MATTERS: u32 = 0xF00D_0057;
+
+    let path = with_zero(folder)?;
+    let (mut rules, mut descriptor) = (null_mut::<ACL>(), null_mut());
+    // SAFETY: The path ends in a zero. The two places to write to are valid, and the parts we don't
+    // ask for may be null.
+    let result = unsafe {
+        GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut rules,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    // `rules` points into this.
+    let _descriptor = Local(descriptor);
+    if rules.is_null() {
+        return Err(io::Error::other("this disk has no such rules"));
+    }
+    let user = user()?;
+    // SAFETY: The call succeeded, so it points to a complete list.
+    let count = unsafe { (*rules).AceCount };
+    for at in 0..u32::from(count) {
+        let mut rule = null_mut();
+        // SAFETY: The list has that many entries, and the place to write to is valid.
+        check(unsafe { GetAce(rules, at, &mut rule) })?;
+        // SAFETY: Every entry starts with this.
+        let header = unsafe { *rule.cast::<ACE_HEADER>() };
+        if header.AceType != ALLOWS {
+            continue;
+        }
+        let rule = rule.cast::<ACCESS_ALLOWED_ACE>();
+        // SAFETY: That's what an entry of this type is. The ID of the user starts at its last field
+        // and ends with the entry.
+        let (mask, id) = unsafe { ((*rule).Mask, text((&raw mut (*rule).SidStart).cast())?) };
+        if mask & MATTERS != 0 && id != user && !FINE.contains(&id.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// For creating something with this access rule, which is written in Microsoft's SDDL.

@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use similar::TextDiff;
 
 use crate::{
-    guide,
+    changes, guide,
     input::{self, signature},
     manager::{Extensions, Inner, Manner, PanelKey, Place, Suggestion, read},
     news::{Known, in_short},
@@ -1325,7 +1325,8 @@ fn write_source(folder: &Path, name: &str, version: u32, source: &str) -> Result
 }
 
 fn diff(old: &str, new: &str) -> String {
-    let diff = TextDiff::from_lines(old, new);
+    let mut config = TextDiff::configure();
+    let diff = config.timeout(changes::PATIENCE).diff_lines(old, new);
     let mut text = diff.unified_diff().context_radius(3).to_string();
     if text.len() > LONGEST_DIFF {
         text.truncate(text.floor_char_boundary(LONGEST_DIFF));

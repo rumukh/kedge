@@ -26,7 +26,7 @@ use ahp_types::{
     common::Uri,
 };
 use sepulkit_contain::be_silent_if_ending;
-use sepulkit_link::{devices::Rights, often::Often};
+use sepulkit_link::{devices::Rights, often::Often, remote::key::DeviceId};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::{
@@ -138,6 +138,7 @@ pub struct Oldest {
 pub type OldestTurn = Option<String>;
 
 struct Connection {
+    /// Its device and what it calls itself.
     client: Arc<str>,
     rights: Rights,
     outbox: Outbox,
@@ -329,10 +330,12 @@ impl Hub {
         id
     }
 
-    /// The client has said who it is.
-    pub fn introduce(&self, id: ConnectionId, client: &str) {
+    /// The client has said who it is. On another device, somebody else can have the same name.
+    pub fn introduce(&self, id: ConnectionId, device: Option<&DeviceId>, client: &str) {
         if let Some(connection) = self.lock().connections.get_mut(&id) {
-            connection.client = client.into();
+            // The ID of a device has no slash.
+            let device = device.map_or("", DeviceId::as_str);
+            connection.client = format!("{device}/{client}").into();
         }
     }
 
@@ -998,9 +1001,14 @@ mod tests {
     }
 
     fn connect(hub: &Hub, client: &str) -> (ConnectionId, Outgoing) {
+        connect_from(hub, None, client)
+    }
+
+    fn connect_from(hub: &Hub, device: Option<&str>, client: &str) -> (ConnectionId, Outgoing) {
         let (outbox, outgoing) = outbox(CancellationToken::new(), None);
         let id = hub.connect(outbox, Rights::Full);
-        hub.introduce(id, client);
+        let device = device.map(|device| serde_json::from_value(device.into()).unwrap());
+        hub.introduce(id, device.as_ref(), client);
         (id, outgoing)
     }
 
@@ -1105,6 +1113,31 @@ mod tests {
         assert_eq!(numbers_in(&missed.actions), [102, 104]);
         assert_eq!(arrived(&mut outgoing), [1, 105]);
         assert_eq!(missed.gone, [""; 0]);
+    }
+
+    /// Every client can call itself what it wants.
+    #[test]
+    fn a_client_gets_nothing_that_was_for_another_device() {
+        let hub = new_hub(100);
+        let (id, _outgoing) = connect(&hub, "a");
+        let (phone, _phone_outgoing) = connect_from(&hub, Some("phone"), "a");
+        let place = hub.attach(id, "x").unwrap();
+        hub.attach(phone, "x");
+        hub.set_oldest_turn(&place, "x", Some("t".into()));
+        assert_eq!(hub.oldest_turn(phone, "x").unwrap().turn, None);
+        let origin = ActionOrigin {
+            client_id: "a".into(),
+            client_seq: 1,
+        };
+        hub.reject(id, "x", &action(1), &origin, "no");
+        hub.disconnect(phone);
+        let channels = ["x".to_owned()];
+        let missed = |device| {
+            let (id, _outgoing) = connect_from(&hub, device, "a");
+            numbers_in(&hub.resume(id, &channels, 100).unwrap().actions)
+        };
+        assert_eq!(missed(Some("phone")), [0; 0]);
+        assert_eq!(missed(None), [101]);
     }
 
     #[test]

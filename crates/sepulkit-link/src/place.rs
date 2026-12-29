@@ -221,11 +221,26 @@ impl Place {
         Ok(())
     }
 
+    /// New folders and empty ones get the right rules, see [`create`]. All others have those of the
+    /// folder above them, and that's often open to everybody. If there has been a host before, it has to
+    /// go on, or an update would take all sessions away.
     #[cfg(windows)]
     fn check_access(&self) -> Result<(), String> {
-        // Every folder has rules that it gets from the ones above it, so there's no simple answer.
-        // New ones get the right rules, see `create`.
-        Ok(())
+        if self.had_host() || !self.is_open_to_others() {
+            return Ok(());
+        }
+        Err(format!(
+            "Other users can open {}. Choose a folder that's new or empty.",
+            self.folder.display()
+        ))
+    }
+
+    /// Whether other users can read or change what's in here. Elsewhere, no host runs then.
+    pub fn is_open_to_others(&self) -> bool {
+        #[cfg(windows)]
+        return crate::windows::is_open_to_others(&self.folder).unwrap_or(false);
+        #[cfg(not(windows))]
+        false
     }
 
     fn allows_administrator(&self) -> bool {
@@ -381,6 +396,11 @@ pub fn create(folder: &Path) -> io::Result<()> {
 #[cfg(windows)]
 pub fn create(folder: &Path) -> io::Result<()> {
     if folder.is_dir() {
+        // Somebody has made it for this. If it can't be changed, `check` finds out.
+        let is_empty = fs::read_dir(folder).is_ok_and(|mut inside| inside.next().is_none());
+        if is_empty && crate::windows::is_open_to_others(folder).unwrap_or(false) {
+            let _ = crate::windows::close_folder(&fs::canonicalize(folder)?);
+        }
         return Ok(());
     }
     if let Some(parent) = folder.parent().filter(|it| !it.as_os_str().is_empty()) {
@@ -491,6 +511,34 @@ mod tests {
         assert_eq!(count(&rules), 3, "{rules}");
         assert!(!rules.contains("(I)"), "nothing comes from above: {rules}");
         fs::write(folder.join("file"), "").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_others_can_open_is_closed_or_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let folder = base.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            let mut icacls = std::process::Command::new("icacls");
+            let output = icacls.arg(&folder).args(["/grant", "*S-1-5-11:(OI)(CI)M"]);
+            assert!(output.output().unwrap().status.success());
+            folder
+        };
+        let empty = Place::new(&open("empty")).unwrap();
+        assert!(!empty.is_open_to_others());
+        assert_eq!(empty.check_access(), Ok(()));
+        fs::write(empty.folder.join("file"), "").unwrap();
+
+        let used = open("used");
+        fs::write(used.join("file"), "").unwrap();
+        let used = Place::new(&used).unwrap();
+        assert!(used.is_open_to_others());
+        assert!(used.check_access().unwrap_err().contains("Other users"));
+        // Whoever has their sessions in there keeps them.
+        fs::write(used.folder.join(LOCK), "").unwrap();
+        assert_eq!(used.check_access(), Ok(()));
+        assert!(used.is_open_to_others());
     }
 
     #[cfg(unix)]

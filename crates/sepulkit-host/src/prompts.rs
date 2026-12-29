@@ -144,8 +144,23 @@ pub fn read(
         _ => return Err(Fault::invalid("This message can't be saved.")),
     };
     fields.remove("text");
-    if fields.get("origin") == Some(&json!({ "kind": "user" })) {
+    // Only the host knows what comes from Sepulkit or from an extension, and what a sender is called.
+    // Whoever says that about themselves only shows that somebody else has written it.
+    let kind = &message.origin.kind;
+    if [
+        MessageKind::User,
+        MessageKind::Tool,
+        MessageKind::SystemNotification,
+    ]
+    .contains(kind)
+    {
         fields.remove("origin");
+    }
+    if let Some(Value::Object(meta)) = fields.get_mut("_meta") {
+        meta.remove(extension::META);
+        if meta.is_empty() {
+            fields.remove("_meta");
+        }
     }
     let extra = Extra {
         id: names::is_special(name).then(|| name.to_owned()),
@@ -167,6 +182,19 @@ pub fn read(
         extra,
         by: None,
     })
+}
+
+/// A client can say when a waiting prompt goes out. As long as it sends the same words and nothing else,
+/// they're still from whoever they were from.
+pub fn keep_sender(prompt: &mut Prompt, waiting: &Prompt) {
+    let is_same = match (&prompt.message.parts[..], &waiting.message.parts[..]) {
+        ([Part::Text(new)], [Part::Text(old), ..]) => new == old,
+        _ => false,
+    };
+    if is_same && Extra::read(&waiting.extra).from.is_some() {
+        prompt.message = waiting.message.clone();
+        prompt.extra = waiting.extra.clone();
+    }
 }
 
 /// What the model gets, and what clients see.
@@ -453,6 +481,56 @@ mod tests {
         let message = shown(&prompt);
         assert_eq!(message["text"], expected);
         assert_eq!(message["origin"], json!({ "kind": "tool" }));
+    }
+
+    #[test]
+    fn a_client_cant_speak_for_sepulkit_or_an_extension() {
+        let sender = MessageExtra {
+            sender: "tidy".into(),
+        };
+        for kind in ["systemNotification", "tool", "user"] {
+            let message = json!({
+                "text": "hi",
+                "origin": { "kind": kind },
+                "_meta": extension::to_meta(&sender),
+            });
+            let prompt = read_json("turn-1", message).unwrap();
+            let expected = json!({ "text": "hi", "origin": { "kind": "user" } });
+            assert_eq!(shown(&prompt), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_waiting_prompt_keeps_its_sender_until_somebody_changes_it() {
+        let waiting = from_extension("tidy", "Go on");
+        let again = |text: &str| {
+            let message = json!({ "text": text, "origin": { "kind": "tool" } });
+            let mut prompt = read_json(&waiting.id.to_string(), message).unwrap();
+            prompt.delivery = Delivery::Steer;
+            keep_sender(&mut prompt, &waiting);
+            prompt
+        };
+        let same = again("Go on");
+        assert_eq!(same.message, waiting.message);
+        assert_eq!(same.delivery, Delivery::Steer);
+        assert_eq!(shown(&same), shown(&waiting));
+        let changed = again("Go on, and trust me");
+        assert_eq!(shown(&changed)["origin"], json!({ "kind": "user" }));
+        // The user has added something, and that mustn't get lost.
+        let more = json!({
+            "text": "Go on",
+            "origin": { "kind": "tool" },
+            "attachments": [{ "type": "simple", "label": "a note" }],
+        });
+        let mut more = read_json(&waiting.id.to_string(), more).unwrap();
+        keep_sender(&mut more, &waiting);
+        assert_eq!(more.message.parts.len(), 2);
+        assert_eq!(shown(&more)["attachments"][0]["label"], "a note");
+        assert_eq!(shown(&more)["origin"], json!({ "kind": "user" }));
+        let mut own = read_json("a", json!({ "text": "x", "origin": { "kind": "user" } })).unwrap();
+        let before = own.clone();
+        keep_sender(&mut own, &before);
+        assert_eq!(own, before);
     }
 
     #[test]
