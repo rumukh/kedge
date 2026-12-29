@@ -347,6 +347,8 @@ impl Core {
         let due = [talk.due(now), about_due, next_look];
         let due = due.into_iter().flatten().min();
         shows.into_iter().for_each(|show| self.tell(show));
+        // Some of them don't work, and that has to be shown, too.
+        let due = if wants.is_empty() { due } else { Some(now) };
         for want in wants {
             self.carry_out(&session, want);
         }

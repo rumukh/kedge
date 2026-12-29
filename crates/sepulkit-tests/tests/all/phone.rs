@@ -579,6 +579,53 @@ async fn nothing_is_allowed_that_nobody_has_read() {
     wait_until("the file", || server.project().join("a.txt").exists());
 }
 
+/// If the computer is out of reach, an answer would only count much later, when nobody expects it any
+/// more. So it doesn't count, and the user gets to know that at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_allowed_while_nobody_can_hear_it() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let write = call("write", json!({ "path": "a.txt", "content": "x" }));
+    app.send(&talk, &prompt("Write it", &[write]), When::Now);
+    let session = app.key(&talk);
+    let answer = |(question, ticket)| Order::Answer {
+        session: session.clone(),
+        question,
+        ticket,
+        allow: true,
+    };
+    let read = app.read_question(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection == Connection::Away).then_some(())
+    });
+    app.order(answer(read));
+    let problem = app.until("a reason", |screen| {
+        let mut rows = screen.talks[&talk.session].rows.iter();
+        rows.find_map(|row| match &row.content {
+            Content::Choice { problem, .. } => problem.clone(),
+            _ => None,
+        })
+    });
+    assert!(
+        problem.ends_with(" isn't there at the moment."),
+        "{problem}"
+    );
+    line.set(Weather::Fine);
+    app.until_there();
+    assert!(!server.project().join("a.txt").exists());
+    // It says something new, so the user has to read it again.
+    let screen = app.screen.talks.get_mut(&talk.session).unwrap();
+    screen.ready.clear();
+    let read = app.read_question(&talk);
+    app.order(answer(read));
+    wait_until("the file", || server.project().join("a.txt").exists());
+}
+
 /// The phone is in a pocket, and the agents work. It only wakes up when somebody is needed, and
 /// whoever takes it out then sees everything at once.
 #[tokio::test(flavor = "multi_thread")]
