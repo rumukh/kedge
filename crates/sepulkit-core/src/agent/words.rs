@@ -153,20 +153,31 @@ pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
 
 pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";
 
-pub(super) fn output_cleared(bytes: usize, images: usize) -> String {
+/// What was there is still saved. If it's a file, it may look different by now, so reading it again is no
+/// answer to what the agent saw then. There can be hundreds of these, so they're short.
+pub(super) fn output_cleared(bytes: usize, images: usize, id: Option<&str>) -> String {
     let images = match images {
         0 => String::new(),
         1 => " and an image".into(),
         more => format!(" and {more} images"),
     };
-    format!(
-        "[{}{images} of old output cleared to save space.]",
-        size(bytes)
-    )
+    let size = size(bytes);
+    match id {
+        Some(id) => format!("[{size}{images} of old output cleared. To see it: {OUTPUT} {id}]"),
+        None => format!("[{size}{images} of old output cleared to save space.]"),
+    }
 }
 
-pub(super) fn left_out(bytes: usize) -> String {
-    format!("\n[… {} left out to save space …]\n", size(bytes))
+/// The command with which an agent finds what a call has returned.
+const OUTPUT: &str = "sepulkit output";
+
+/// In the middle of a text. `id` is the call that has returned it.
+pub(super) fn left_out(bytes: usize, id: Option<&str>) -> String {
+    let size = size(bytes);
+    match id {
+        Some(id) => format!("\n[… {size} left out. To see it: {OUTPUT} {id} …]\n"),
+        None => format!("\n[… {size} left out to save space …]\n"),
+    }
 }
 
 fn size(bytes: usize) -> String {

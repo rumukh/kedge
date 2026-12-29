@@ -1167,8 +1167,17 @@ fn a_full_context_is_cleared_first_and_summarised_only_if_necessary() {
     let sent = readable(&sent);
     assert_eq!(sent.len(), 11);
     assert_eq!(sent[0], "User: find the bug");
-    let cleared = |line: &&String| line.contains("7 KB of old output cleared");
-    assert_eq!(sent.iter().filter(cleared).count(), 3);
+    let calls = rig.turn(1).items.into_iter().filter_map(|item| match item {
+        Item::Call(call) => Some(call.id.to_string()),
+        _ => None,
+    });
+    // The whole output is still saved, and each of these says how to find its own one.
+    for (index, id) in calls.enumerate() {
+        let line = &sent[2 + 2 * index];
+        let start = "Result: [7 KB of old output cleared. To see it: sepulkit output ";
+        let end = line.strip_prefix(start).and_then(|it| it.strip_suffix("]"));
+        assert_eq!(end, (index < 3).then(|| &id[id.len() - 6..]), "{line}");
+    }
     assert!(sent[8].len() > 7_000 && sent[10].len() > 7_000);
     let stretch = rig.turn(1).items.into_iter().rev().find_map(|item| {
         let Item::FreshStretch { why, cleared, .. } = item else {
@@ -1388,7 +1397,7 @@ fn a_huge_system_prompt_doesnt_keep_outputs_from_being_cut() {
     rig.send(say(1, "go", Delivery::Queue)).unwrap();
     rig.step("{}", outcome(&"y".repeat(100_000), false));
     let sent = rig.reply(vec![text("ok")]);
-    assert!(sent[2].contains("left out to save space") && sent[2].len() < 2_200);
+    assert!(sent[2].contains("KB left out. To see it: sepulkit output ") && sent[2].len() < 2_200);
 }
 
 #[test]
