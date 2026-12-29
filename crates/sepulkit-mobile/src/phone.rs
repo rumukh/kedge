@@ -16,7 +16,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -102,6 +105,7 @@ pub struct Start {
 pub struct Phone {
     events: UnboundedSender<Event>,
     engine: Option<Engine>,
+    turns: Arc<AtomicU64>,
 }
 
 impl Phone {
@@ -114,7 +118,9 @@ impl Phone {
         let shelf = Shelf::new(app.join("talks"), &engine.connector());
         let store = Store::new(app)?;
         let (events, queue) = unbounded_channel();
+        let turns = Arc::<AtomicU64>::default();
         let core = Core {
+            turns: turns.clone(),
             known: Known::new(&start.folder),
             start,
             show,
@@ -163,7 +169,14 @@ impl Phone {
         Ok(Self {
             events,
             engine: Some(engine),
+            turns,
         })
+    }
+
+    /// How often it has looked for something to do. While nothing happens, that stays the same, or the
+    /// battery would soon be empty.
+    pub fn turns(&self) -> u64 {
+        self.turns.load(Ordering::Relaxed)
     }
 
     /// Returns at once. What follows from it comes back through `show`.
@@ -190,6 +203,8 @@ enum Event {
 }
 
 struct Core {
+    /// See [`Phone::turns`].
+    turns: Arc<AtomicU64>,
     start: Start,
     show: Arc<dyn Fn(Show) + Send + Sync>,
     events: UnboundedSender<Event>,
@@ -250,6 +265,7 @@ impl Core {
         self.load();
         let mut trouble = self.store.problem();
         loop {
+            self.turns.fetch_add(1, Ordering::Relaxed);
             let now = Instant::now();
             let due = [self.rest(now), self.show_news(now)];
             let due = due.into_iter().flatten().min();

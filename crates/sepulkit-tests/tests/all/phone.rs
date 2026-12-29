@@ -271,6 +271,16 @@ impl App {
         });
     }
 
+    /// Nothing happens, so there's nothing to do.
+    fn until_it_rests(&self, when: &str) {
+        let phone = self.phone.as_ref().unwrap();
+        wait_until(when, || {
+            let before = phone.turns();
+            std::thread::sleep(Duration::from_millis(400));
+            phone.turns() - before < 5
+        });
+    }
+
     fn until_there(&mut self) {
         self.until("a connection", |screen| {
             let host = screen.hosts.first()?;
@@ -825,6 +835,66 @@ async fn the_last_conversations_are_there_without_a_connection() {
     let delete = there.client.request::<Value>("disposeSession", delete);
     delete.await.unwrap();
     wait_until("an empty folder", || files().count() == 0);
+}
+
+/// A phone that computes without a break has an empty battery soon, and nobody sees why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_rests_when_nothing_happens() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let [gone, talk] = [
+        there.new_session(&server).await,
+        there.new_session(&server).await,
+    ];
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.until_it_rests("the list");
+
+    app.open(&talk);
+    let write = call("write", json!({ "path": "a.txt", "content": "a" }));
+    app.send(
+        &talk,
+        &prompt("Write it", &[write, say("Done.")]),
+        When::Now,
+    );
+    let (question, ticket) = app.read_question(&talk);
+    app.until_it_rests("a question");
+    app.order(Order::Answer {
+        session: app.key(&talk),
+        question,
+        ticket,
+        allow: true,
+    });
+    app.wait_for_words(&talk, "Done.");
+    app.until_it_rests("a conversation");
+
+    // It's deleted while its agent works, so there's always something new in it.
+    app.open(&gone);
+    let long = Step {
+        pieces: 1000,
+        pause: 5,
+        ..say(&"word ".repeat(2000))
+    };
+    app.send(&gone, &prompt("Talk", &[long]), When::Now);
+    app.wait_for_words(&gone, "word word");
+    let delete = json!({ "channel": gone.session });
+    let delete = there.client.request::<Value>("disposeSession", delete);
+    delete.await.unwrap();
+    app.until("that it's gone", |screen| {
+        screen.talks[&gone.session].about.is_gone.then_some(())
+    });
+    app.until_it_rests("a deleted session");
+
+    app.open(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("that nobody is there", |screen| {
+        (screen.hosts[0].connection == Connection::Away).then_some(())
+    });
+    app.until_it_rests("a conversation without a connection");
+    line.set(Weather::Fine);
+    app.until_there();
+    app.put_into_the_pocket();
+    app.until_it_rests("a pocket");
 }
 
 /// Somebody has found the phone, and its owner locks it out. It may be in use at that moment, or only

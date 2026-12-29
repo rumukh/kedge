@@ -42,8 +42,9 @@ impl Desk {
 
     /// What a new session is about, in one line.
     pub fn line(&self) -> String {
+        let draft = || message::line(&prompt(&self.text, self.images.clone()));
         let first = self.outbox.iter().next();
-        first.map_or_else(|| message::line(&self.draft()), |sent| sent.line.clone())
+        first.map_or_else(draft, |sent| sent.line.clone())
     }
 
     /// What was on its way when the app ended goes out again. Its images need their content.
@@ -98,24 +99,10 @@ impl Desk {
     /// The user sends this with all the pictures, so it isn't a draft any more.
     pub fn send(&mut self, text: &str, when: When, chat: Option<&ChatState>) {
         self.text.clear();
-        let mut parts = Vec::new();
-        let text = text.trim_end();
-        if !text.is_empty() {
-            parts.push(Part::Text(text.to_owned()));
-        }
-        // The pictures are in one line below the text, so they're shown beside each other.
-        let mut before = if text.is_empty() { "" } else { "\n" };
-        for image in std::mem::take(&mut self.images) {
-            if !before.is_empty() {
-                parts.push(Part::Text(before.to_owned()));
-            }
-            parts.push(Part::Image(image));
-            before = " ";
-        }
         let outgoing = Outgoing {
             id: PromptId::new(),
             replaces: None,
-            prompt: Prompt { parts },
+            prompt: prompt(text, std::mem::take(&mut self.images)),
         };
         let start = self.start.as_ref();
         let wish = Wish {
@@ -152,6 +139,24 @@ impl Desk {
     }
 }
 
+/// The pictures are in one line below the text, so they're shown beside each other.
+fn prompt(text: &str, images: Vec<Image>) -> Prompt {
+    let mut parts = Vec::new();
+    let text = text.trim_end();
+    if !text.is_empty() {
+        parts.push(Part::Text(text.to_owned()));
+    }
+    let mut before = if text.is_empty() { "" } else { "\n" };
+    for image in images {
+        if !before.is_empty() {
+            parts.push(Part::Text(before.to_owned()));
+        }
+        parts.push(Part::Image(image));
+        before = " ";
+    }
+    Prompt { parts }
+}
+
 /// What the user has typed in a prompt.
 fn text_of(prompt: &Prompt) -> String {
     let parts = prompt.parts.iter().filter_map(|part| match part {
@@ -163,6 +168,7 @@ fn text_of(prompt: &Prompt) -> String {
     });
     parts.collect()
 }
+
 #[cfg(test)]
 mod tests {
     use sepulkit_core::blob::BlobId;
@@ -217,6 +223,7 @@ mod tests {
         desk.images = vec![image("aa"), image("bb")];
         let mut desk = restart(&desk);
         assert_eq!((&*desk.text, desk.images.len()), ("Look", 2));
+        assert_eq!(desk.line(), "Look");
         desk.send("Look ", When::Now, None);
         assert!(desk.text.is_empty() && desk.images.is_empty());
         desk.images = vec![image("cc")];
