@@ -11,7 +11,7 @@
 use std::{fs, ops::ControlFlow, path::PathBuf};
 
 use kedge_core::{
-    agent::{Entry, ModelChoice, Record, Stretch, TurnHead},
+    agent::{Entry, ModelChoice, Record, Stretch},
     id::{ExecutionId, PromptId, SessionId},
     time::Timestamp,
 };
@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::{
     Reader, SessionInfo, Store, StoreError,
     disk::{Safety, open_database, publish, remove_database, retry, sync_folder},
-    file::{SessionFile, read_branches, read_heads, read_info},
+    file::{SessionFile, read_branches, read_info},
     store::Ticket,
 };
 
@@ -291,15 +291,6 @@ impl Recording<'_> {
     /// The newest fresh stretch, complete.
     pub fn newest_stretch(&self) -> Result<Option<Stretch>, StoreError> {
         self.file()?.newest_stretch()
-    }
-
-    /// The same as [`Reader::heads`].
-    pub fn heads(
-        &self,
-        before: Option<PromptId>,
-        newest: usize,
-    ) -> Result<Vec<TurnHead>, StoreError> {
-        read_heads(self.file()?.db(), before, newest)
     }
 
     /// The IDs of all turns, oldest first.

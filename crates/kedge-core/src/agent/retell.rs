@@ -2,100 +2,163 @@
 //!
 //! Whoever writes a summary usually gets the last request again, because the server still has it in
 //! its cache. A model that takes over from another one would have to pay for all of it, and maybe it
-//! doesn't even take that much. So it gets this instead.
+//! doesn't even take that much. After a long break, that's the same for every model. So it gets this
+//! instead.
+//!
+//! What the user has [said](super::said) comes first, because nobody else knows it, and because
+//! everything else gets shorter the less room there is. Only if that isn't enough either, the oldest
+//! steps are missing.
 
 use std::sync::Arc;
 
 use super::{
     context::{shorten, text_tokens},
+    said::{Said, Statement, is_gap},
     state::tool_calls,
     words,
 };
 use crate::message::{AssistantMessage, AssistantPart, Author, Message, Part, ToolResult};
 
-/// Longer texts are cut, in bytes.
-const LONGEST_SAID: usize = 4_000;
-const LONGEST_NOTE: usize = 1_000;
-const LONGEST_ARGUMENTS: usize = 300;
-/// How much there is of each output, in bytes. The first of these with which everything fits.
-const LONGEST_OUTPUTS: [usize; 3] = [1_000, 200, 0];
-
-struct Piece {
-    text: String,
-    is_summary: bool,
+/// How many bytes there are of each text at most.
+struct Longest {
+    /// What the agent has said.
+    reply: usize,
+    /// What Kedge has said.
+    note: usize,
+    arguments: usize,
+    output: usize,
 }
 
-impl Piece {
-    fn size(&self) -> u64 {
-        text_tokens(self.text.len()) + 1
+/// The first of these counts with which everything fits.
+const LONGEST: [Longest; 7] = {
+    const fn longest(reply: usize, note: usize, arguments: usize, output: usize) -> Longest {
+        Longest {
+            reply,
+            note,
+            arguments,
+            output,
+        }
     }
+    [
+        longest(4_000, 1_000, 300, 1_000),
+        longest(4_000, 1_000, 300, 200),
+        longest(4_000, 1_000, 300, 0),
+        longest(2_000, 1_000, 300, 0),
+        longest(1_000, 500, 200, 0),
+        longest(500, 300, 100, 0),
+        longest(250, 200, 100, 0),
+    ]
+};
+
+/// A text and the place in the history that it's about.
+type Piece = (usize, String);
+
+fn size(pieces: &[Piece]) -> u64 {
+    let sizes = pieces.iter().map(|(_, text)| text_tokens(text.len()) + 1);
+    sizes.sum()
 }
 
-/// Has at most about as many tokens as there's `room`. If that isn't enough for everything, what's
-/// older is missing, but never the `summary` of what came before.
-pub(super) fn retell(history: &[Arc<Message>], summary: Option<usize>, room: u64) -> String {
-    let size = |pieces: &[Piece]| pieces.iter().map(Piece::size).sum::<u64>();
-    // Half of the room is more than enough for one. That's in bytes.
-    let longest_summary = usize::try_from(room.saturating_mul(7) / 6).unwrap_or(usize::MAX);
+/// Has at most about as many tokens as there's `room`. `summary` is the place of the one that stands
+/// for everything before this stretch, and `against` has the results of calls that the user didn't
+/// allow.
+pub(super) fn retell(
+    history: &[Arc<Message>],
+    against: &[Arc<Message>],
+    summary: Option<usize>,
+    room: u64,
+) -> String {
     let mut told = Vec::new();
-    for longest_output in LONGEST_OUTPUTS {
-        told = tell(history, summary, longest_summary, longest_output);
-        if size(&told) <= room {
+    if let Some(at) = summary
+        && let Some(Message::User(note)) = history.get(at).map(|message| &**message)
+    {
+        // Half of the room is more than enough for one. That's in bytes.
+        let longest = usize::try_from(room.saturating_mul(7) / 6).unwrap_or(usize::MAX);
+        let text = shorten(&texts(&note.parts), longest);
+        told.push((at, words::told_note(&text)));
+    }
+    let left = room.saturating_sub(size(&told));
+    let least = LONGEST
+        .last()
+        .map_or(0, |longest| size(&tell(history, summary, longest)));
+    let said = Said::in_history(history, against, words::TOLD_IMAGE);
+    let said = said.fit(left.saturating_sub(least.min(left / 2)));
+
+    let mut left = left.saturating_sub(said.tokens());
+    let mut rest = Vec::new();
+    for longest in &LONGEST {
+        rest = tell(history, summary, longest);
+        if size(&rest) <= left {
             break;
         }
     }
-    let reserved = told.iter().filter(|piece| piece.is_summary);
-    let mut left = room.saturating_sub(reserved.map(Piece::size).sum());
-    let mut is_full = false;
-    let mut kept = Vec::new();
-    for piece in told.into_iter().rev() {
-        if !piece.is_summary {
-            if is_full {
-                continue;
-            }
-            is_full = piece.size() > left;
-            if is_full {
-                kept.push(words::TOLD_GAP.to_owned());
-                continue;
-            }
-            left -= piece.size();
-        }
-        kept.push(piece.text);
+    let newest = rest.iter().rev().take_while(|piece| {
+        let is_fine = size(std::slice::from_ref(piece)) <= left;
+        left = left.saturating_sub(size(std::slice::from_ref(piece)));
+        is_fine
+    });
+    let missing = rest.len() - newest.count();
+    let start = match missing {
+        0 => 0,
+        _ => rest.get(missing).map_or(usize::MAX, |(at, _)| *at),
+    };
+    told.extend(tell_said(said, start));
+    if missing > 0 {
+        told.push((start, words::TOLD_GAP.to_owned()));
     }
-    kept.reverse();
-    kept.join("\n\n")
+    told.extend(rest.drain(missing..));
+    // Those with the same place stay in this order.
+    told.sort_by_key(|(at, _)| *at);
+    let texts: Vec<String> = told.into_iter().map(|(_, text)| text).collect();
+    texts.join("\n\n")
 }
 
-fn tell(
-    history: &[Arc<Message>],
-    summary: Option<usize>,
-    longest_summary: usize,
-    longest_output: usize,
-) -> Vec<Piece> {
-    let tell = |(index, message): (usize, &Arc<Message>)| {
-        let is_summary = summary == Some(index);
+/// `start` is where everything else starts. What has to be known about the user's words, but was
+/// before that, is told here.
+fn tell_said(said: Said, start: usize) -> Vec<Piece> {
+    let mut told = Vec::new();
+    let (statements, after_gap) = said.into_statements();
+    for statement in statements {
+        let Statement {
+            at,
+            message,
+            question,
+            stopped,
+        } = statement;
+        if after_gap == Some(at) {
+            told.push((at, words::PROMPTS_MISSING.to_owned()));
+        }
+        if let Some((_, question)) = question.filter(|(at, _)| *at < start) {
+            told.push((at, words::told_note(&words::asked(&question))));
+        }
+        told.push((at, words::told_prompt(&texts(&message.parts))));
+        if stopped.is_some_and(|at| at < start) {
+            told.push((at, words::told_note(words::STOPPED)));
+        }
+    }
+    told
+}
+
+/// Everything except for the summary and what the user has said.
+fn tell(history: &[Arc<Message>], summary: Option<usize>, longest: &Longest) -> Vec<Piece> {
+    let tell = |(at, message): (usize, &Arc<Message>)| {
         let text = match &**message {
-            Message::User(message) => {
-                let text = texts(&message.parts);
-                match message.author {
-                    Author::User => words::told_prompt(&shorten(&text, LONGEST_SAID)),
-                    Author::Kedge if is_summary => {
-                        words::told_note(&shorten(&text, longest_summary))
-                    }
-                    Author::Kedge => words::told_note(&shorten(&text, LONGEST_NOTE)),
+            Message::User(note) => {
+                if note.author == Author::User || summary == Some(at) || is_gap(note) {
+                    return None;
                 }
+                words::told_note(&shorten(&texts(&note.parts), longest.note))
             }
             Message::Assistant(reply) => {
-                let results = history[index + 1..].iter().map_while(|it| match &**it {
+                let results = history[at + 1..].iter().map_while(|it| match &**it {
                     Message::ToolResult(result) => Some(result),
                     _ => None,
                 });
-                step(reply, results, longest_output)
+                step(reply, results, longest)
             }
             // It's told with its call.
             Message::ToolResult(_) => return None,
         };
-        Some(Piece { text, is_summary })
+        Some((at, text))
     };
     history.iter().enumerate().filter_map(tell).collect()
 }
@@ -105,7 +168,7 @@ fn tell(
 fn step<'a>(
     reply: &AssistantMessage,
     mut results: impl Iterator<Item = &'a ToolResult>,
-    longest_output: usize,
+    longest: &Longest,
 ) -> String {
     let said = reply.parts.iter().filter_map(|part| match part {
         AssistantPart::Text(text) if !text.trim().is_empty() => Some(text.trim()),
@@ -114,17 +177,17 @@ fn step<'a>(
     let said = said.collect::<Vec<_>>().join("\n\n");
     let mut lines = Vec::new();
     if !said.is_empty() {
-        lines.push(words::told_reply(&shorten(&said, LONGEST_SAID)));
+        lines.push(words::told_reply(&shorten(&said, longest.reply)));
     }
     lines.extend(tool_calls(reply).map(|call| {
         let result = results.next();
         let output = match result {
-            Some(result) if longest_output > 0 => {
-                shorten(texts(&result.parts).trim(), longest_output)
+            Some(result) if longest.output > 0 => {
+                shorten(texts(&result.parts).trim(), longest.output)
             }
             _ => String::new(),
         };
-        let arguments = shorten(&call.arguments, LONGEST_ARGUMENTS);
+        let arguments = shorten(&call.arguments, longest.arguments);
         let has_failed = result.is_some_and(|result| result.is_error);
         words::told_call(&call.name, &arguments, &output, has_failed)
     }));
