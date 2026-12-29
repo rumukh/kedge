@@ -461,6 +461,8 @@ impl Rig {
         file
     }
 
+    /// What the host has written down so far. It does that on a thread of its own, so a line can
+    /// come later than what clients hear. Whoever needs one has to wait for it.
     pub fn log(&self) -> String {
         fs::read_to_string(self.place.logs().join("host.log")).unwrap_or_default()
     }
