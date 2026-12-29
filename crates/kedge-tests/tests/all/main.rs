@@ -17,6 +17,7 @@ mod kills;
 mod lockout;
 #[cfg(target_os = "linux")]
 mod network;
+mod notices;
 mod outbox;
 mod pair;
 mod phone;

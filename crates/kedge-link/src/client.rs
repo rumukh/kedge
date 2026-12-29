@@ -11,10 +11,14 @@
 //! A network doesn't say that it's gone, and neither does a computer that falls asleep. So the task
 //! notices silence. If the host is on another device, it then begins a [`Rescue`] at once, but it
 //! goes on with the first connection until a second one works: maybe the line is only slow.
+//!
+//! A phone in a pocket can't do any of that without using up its battery. There, the client
+//! [pauses](Client::pause), and a [`Watcher`] hears when somebody is needed.
 
 mod here;
 mod rescue;
 mod upload;
+mod watcher;
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -57,8 +61,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub use self::here::{HostProgram, start_host};
 use self::rescue::Rescue;
+pub use self::{
+    here::{HostProgram, start_host},
+    watcher::{Watched, Watcher, WatcherState},
+};
 use crate::{
     devices::{CHANGE_DEVICE, Rights},
     extension::{self, AddressesChanged, Dispatched, Identity, LISTENING, Resume, Welcome},
@@ -1149,8 +1156,9 @@ impl Driver {
                     && let Some(device) = &mut host.device
                 {
                     device.addresses = params.addresses;
-                    let host = host.clone();
-                    self.remember(host);
+                    if let Target::There(way) = &self.options.to {
+                        remember(way, host.clone());
+                    }
                 }
             }
             Some(_) => {}
@@ -1406,7 +1414,9 @@ impl Driver {
         let restarted = before.is_some_and(is_other);
         tracing::debug!(host = host.identity.process, restarted, "connected");
         self.tell_connected(restarted);
-        self.remember(host);
+        if let Target::There(way) = &self.options.to {
+            remember(way, host);
+        }
         if restarted {
             for (_, open) in self.open.extract_if(.., |_, open| open.is_only_once()) {
                 if let Some(answer) = open.answer {
@@ -1447,16 +1457,16 @@ impl Driver {
             self.hear_action(change);
         }
     }
+}
 
-    /// What another device says about itself helps to find it when something has changed.
-    fn remember(&self, host: Welcome) {
-        if let (Target::There(way), Some(device)) = (&self.options.to, host.device) {
-            let id = way.device.clone();
-            Known::new(&way.folder).later(move |known| {
-                let news = (host.rights, &device.addresses[..]);
-                known.update(&id, None, Some(news))
-            });
-        }
+/// What another device says about itself helps to find it when something has changed.
+fn remember(way: &Way, host: Welcome) {
+    if let Some(device) = host.device {
+        let id = way.device.clone();
+        Known::new(&way.folder).later(move |known| {
+            let news = (host.rights, &device.addresses[..]);
+            known.update(&id, None, Some(news))
+        });
     }
 }
 
