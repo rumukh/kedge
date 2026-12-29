@@ -186,7 +186,8 @@ jobs:
       - name: Use the app
         env:
           KEDGE_PHONE: emulator-5554
-        run: cargo test -p kedge-tests --test all --locked -- --ignored --test-threads=1 android::
+        run: |
+          cargo test -p kedge-tests --test all --locked -- --ignored --test-threads=1 android::
       - name: What the phone says about it
         if: failure()
         run: |
