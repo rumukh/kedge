@@ -2146,6 +2146,12 @@ async fn imported(app: &mut Driver) {
     app.press("enter");
     app.until_pane("a model", |pane, cx| !pane.extra(cx).model_missing)
         .await;
+    // Where nothing asks anyway, trust is only about what the agent follows.
+    app.until_label(("ask-me", 0_usize), "Ask me every time")
+        .await;
+    app.press("alt-a");
+    app.until_label(("ask-me", 0_usize), "Don't trust it").await;
+    app.picture("no-questions");
     app.click(("trust-it", 0_usize));
     app.until_pane("trust", |pane, cx| pane.extra(cx).trusted == Some(true))
         .await;

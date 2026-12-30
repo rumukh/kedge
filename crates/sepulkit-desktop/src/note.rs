@@ -86,8 +86,7 @@ impl Note {
 
     /// `place` is what the user calls the device that the session is on, unless it's this one.
     pub fn text(&self, place: Option<&str>) -> String {
-        let on = place.map(|place| format!(" on {place}"));
-        let on = on.unwrap_or_default();
+        let on = on(place);
         match self {
             Self::Old(problem) => format!("This session isn't up to date. {problem}"),
             Self::Coming(progress) => {
@@ -124,6 +123,30 @@ impl Note {
             Self::Instructions(problem) | Self::Failed(problem) => problem.clone(),
         }
     }
+
+    /// The same for a session where nothing asks the user, because they allow all there, or
+    /// `everywhere`. Trust is only about what the agent follows then.
+    pub fn text_without_questions(&self, place: Option<&str>, everywhere: bool) -> String {
+        let Self::Untrusted(folder) = self else {
+            return self.text(place);
+        };
+        let sessions = match everywhere {
+            true => "in all sessions",
+            false => "in this session",
+        };
+        format!(
+            "Do you trust what's in \"{}\"{}? If you do, the agent follows its instructions. If you \
+             don't, it doesn't. It never asks you before it does something, because you allow all \
+             {sessions}.",
+            folder.name(),
+            on(place)
+        )
+    }
+}
+
+fn on(place: Option<&str>) -> String {
+    let on = place.map(|place| format!(" on {place}"));
+    on.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -210,5 +233,16 @@ mod tests {
         assert!(text.contains(r#"in "site" on server?"#), "{text}");
         let text = Note::NoFolder(folder).text(Some("server"));
         assert!(text.contains("/srv/site on server doesn't"), "{text}");
+    }
+
+    #[test]
+    fn nobody_promises_a_question_where_nothing_asks() {
+        let note = Note::Untrusted(Folder::new("/srv/site"));
+        for (everywhere, sessions) in [(false, "this session."), (true, "all sessions.")] {
+            let text = note.text_without_questions(Some("server"), everywhere);
+            assert!(text.contains(r#"in "site" on server?"#), "{text}");
+            assert!(text.ends_with(sessions), "{text}");
+            assert!(!text.contains("asks before"), "{text}");
+        }
     }
 }

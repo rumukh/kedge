@@ -1,6 +1,6 @@
 //! "Allow all": whoever is tired of saying yes says it once.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::{App, MouseButton, test::TestWindowExt as _};
 use sepulkit_desktop::{
@@ -145,12 +145,7 @@ async fn until_asked(app: &mut Driver) {
 
 /// Waits until this is below the prompt.
 async fn until_says(app: &mut Driver, text: &str) {
-    let start = Instant::now();
-    app.until_there("trust").await;
-    while app.label("trust") != text {
-        assert!(start.elapsed() < app.patience, "it doesn't say {text:?}");
-        app.wait(Duration::from_millis(5)).await;
-    }
+    app.until_label("trust", text).await;
 }
 
 /// Opens the menu below the prompt, and takes the entry at this place.
