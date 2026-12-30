@@ -12,7 +12,7 @@ use ahp_types::{
     state::{MessageKind, ResponsePart, SessionStatus, Turn, TurnState},
 };
 use sepulkit_core::{
-    agent::{Event, Input, ModelChoice, Prompt, TurnEnd, TurnHead},
+    agent::{Delivery, Event, Input, ModelChoice, Prompt, TurnEnd, TurnHead},
     id::{GrantId, PromptId},
     message::{Author, Usage, UserMessage},
 };
@@ -104,6 +104,9 @@ pub struct OpenRun {
     cost: u64,
     before: u64,
     phase: Phase,
+    /// Something of it has ended in the background, and that's about to wake the agent. If nobody has
+    /// waited for it any more, the run is over by then, and goes on.
+    is_called: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,6 +125,7 @@ impl OpenRun {
             cost: 0,
             before: 0,
             phase: Phase::Works,
+            is_called: false,
         }
     }
 
@@ -384,6 +388,17 @@ impl Open {
         waits_for.any(|it| it.turn.is_some_and(|turn| run.turns.contains(&turn)))
     }
 
+    /// See [`OpenRun::is_called`].
+    fn is_called(&self, run: &OpenRun) -> bool {
+        let mut notes = self.agent.agent().waiting().iter();
+        notes.any(|note| {
+            let ended = note.ended.as_ref();
+            let ended = ended.filter(|_| note.delivery == Delivery::Wake);
+            let turn = ended.and_then(|end| end.what.turn);
+            turn.is_some_and(|turn| run.turns.contains(&turn))
+        })
+    }
+
     /// For a session that was just opened.
     pub fn find_run(&self) -> Result<Option<OpenRun>, StoreError> {
         let running = self.chat.active_turn.as_ref().map(|turn| &turn.message);
@@ -407,7 +422,9 @@ impl Open {
             cost: nanos(&last.usage),
             before: earlier.iter().map(|head| nanos(&head.usage)).sum(),
             phase: Phase::Over,
+            is_called: false,
         };
+        run.is_called = self.is_called(&run);
         run.phase = match &last.ended {
             None => Phase::Works,
             Some(ended) if ended.end == TurnEnd::Completed && self.goes_on_later(&run) => {
@@ -509,8 +526,20 @@ impl Open {
         match taken {
             Ok(_) => vec![News::Given(None)],
             Err(Trouble::Refused(fault)) if fault.code != rpc::INTERNAL_ERROR => {
-                // The user has gone on with it, and it has come to its end.
-                self.how_is(prompt)
+                let news = self.how_is(prompt);
+                let has_failed = |news: &News| {
+                    let how = match news {
+                        News::Ended { how, .. } => how,
+                        _ => return false,
+                    };
+                    matches!(how, End::Failed { .. })
+                };
+                match news.iter().any(has_failed) {
+                    // Nobody can go on with it any more.
+                    true => vec![gone()],
+                    // The user has done that already, and by now, it has come to its end.
+                    false => news,
+                }
             }
             Err(trouble) => vec![not_taken(trouble)],
         }
@@ -539,15 +568,16 @@ impl Open {
 
     /// A turn is about to start, and that's before anybody sees it.
     pub fn turn_starts(&mut self, turn: PromptId, prompt: &UserMessage, extra: &Value) {
-        if let Some(run) = &mut self.open_run
-            && run.phase == Phase::Waits
-        {
-            if is_woken(prompt) {
+        if let Some(run) = &mut self.open_run {
+            let waits = run.phase == Phase::Waits;
+            if is_woken(prompt) && (waits || run.is_called) {
                 return run.goes_on_in(turn);
             }
-            let last = self.chat.turns.last();
-            let news = last.map(|last| ended_with(&TurnEnd::Completed, last));
-            self.end_run(news.unwrap_or_else(gone));
+            if waits {
+                let last = self.chat.turns.last();
+                let news = last.map(|last| ended_with(&TurnEnd::Completed, last));
+                self.end_run(news.unwrap_or_else(gone));
+            }
         }
         let is_run = prompts::is_from_automation(extra);
         self.open_run = is_run.then(|| OpenRun::new(turn));
@@ -605,11 +635,16 @@ impl Open {
         }
     }
 
-    /// If somebody has stopped what its agent was waiting for, nothing wakes that one any more.
+    /// Looks what the last step means for the run.
     pub fn look_at_run(&mut self) {
-        let waits = self.open_run.as_ref();
-        let waits = waits.filter(|run| run.phase == Phase::Waits);
-        if waits.is_some_and(|run| !self.goes_on_later(run)) {
+        let Some(run) = &self.open_run else { return };
+        let is_called = self.is_called(run);
+        // If somebody has stopped what its agent was waiting for, nothing wakes that one any more.
+        let is_stopped = run.phase == Phase::Waits && !self.goes_on_later(run);
+        if let Some(run) = &mut self.open_run {
+            run.is_called = is_called;
+        }
+        if is_stopped {
             self.end_run(gone());
         }
     }

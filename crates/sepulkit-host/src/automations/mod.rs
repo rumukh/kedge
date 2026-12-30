@@ -178,8 +178,8 @@ impl Automations {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whoever wants to tell something about this prompt, if it's from a run that isn't over, or that
-    /// has failed and may go on.
+    /// Whoever wants to tell something about this prompt, if it's from a run that isn't over or may go
+    /// on.
     pub fn reporter(&self, prompt: PromptId) -> Option<Reporter> {
         let run = self.active().get(&prompt)?.run;
         let to = self.to_owner.clone();
@@ -465,7 +465,7 @@ impl Owner {
                 run: run.id,
                 is_over,
             };
-            (!is_over || run.has_failed()).then_some((run.prompt, active))
+            (!is_over || run.may_go_on()).then_some((run.prompt, active))
         });
         *self.host.automations.active() = active.collect();
         let (hub, now) = (&self.host.hub, self.host.automations.now());

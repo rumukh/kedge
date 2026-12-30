@@ -8,8 +8,9 @@
 //! - **Once.** All times up to [`Automation::settled`] are over. That's saved together with the run
 //!   that was begun for them, or with the look.
 //! - **Never two at once.** What's due while the last run isn't over is left out. If several times
-//!   were missed, there's a single run for all of them. Only the user can take up an old one that has
-//!   failed, in its session, while a new one goes on.
+//!   were missed, there's a single run for all of them. But an old one can go on in its session while a
+//!   new one is at work: if the user takes it up after a failure, or if something wakes its agent that
+//!   nobody has waited for any more.
 //! - **A clock that jumps** ahead makes automations due, once. If it goes back, nothing runs again that
 //!   has run already. If it's behind for more than a day, it was wrong before, so everything goes by
 //!   the new time. But not at once, because small computers wake up in 1970 and only then ask what
@@ -218,6 +219,10 @@ pub struct Run {
     /// Why nobody is at work on it, as long as it isn't over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<Waits>,
+    /// What it had cost when this host let it go on with a higher limit. If it comes to its end again
+    /// without having cost any more, there's no use in that.
+    #[serde(skip)]
+    tried_with: Option<u64>,
     /// How many runs have led to this one without a word of the user in between, with this one.
     #[serde(default)]
     pub links: u32,
@@ -576,7 +581,7 @@ impl Automation {
         runs.find(|run| matches!(&run.cause, Cause::Hand(it) if it == wish))
     }
 
-    /// The runs that aren't over. There's more than one only if the user has taken up an old one.
+    /// The runs that aren't over. There's more than one only if an old one goes on.
     pub fn under_way(&self) -> impl Iterator<Item = &Run> {
         self.runs.iter().filter(|run| run.ended.is_none())
     }
@@ -851,6 +856,7 @@ impl Automation {
             again: None,
             trouble_since: None,
             waits: None,
+            tried_with: None,
             links,
             ended: None,
         };
@@ -1053,8 +1059,12 @@ impl Automation {
                         return;
                     }
                     actions.push(Action::GiveUp(automation, id));
-                } else if how.why() == Some(Why::Limit) && !is_at_limit {
+                } else if how.why() == Some(Why::Limit)
+                    && !is_at_limit
+                    && run.tried_with != Some(run.cost)
+                {
                     // It has a higher one since then, and the last host may not have got to say so.
+                    run.tried_with = Some(run.cost);
                     actions.push(Action::Resume(automation, id));
                     return;
                 }
@@ -1078,15 +1088,16 @@ impl Automation {
         }
     }
 
-    /// Somebody goes on with it in its session. That's only possible if it has failed.
+    /// It goes on in its session. Returns whether that's possible.
     fn reopen(&mut self, id: Uuid) -> bool {
-        let failed = self.runs.iter_mut().find(|run| run.id == id);
-        let Some(run) = failed.filter(|run| run.has_failed()) else {
+        let ended = self.runs.iter_mut().find(|run| run.id == id);
+        let Some(run) = ended.filter(|run| run.may_go_on()) else {
             return false;
         };
         run.ended = None;
         if self.only_run == Some(id) {
             self.problem = None;
+            self.is_over = false;
         }
         // Otherwise, there would soon be a second one.
         self.stop_looking();
@@ -1328,10 +1339,17 @@ impl Run {
         self.ended = Some(ended);
     }
 
-    /// Whether its session shows a failure that the user can do something about. It may go on after that.
+    /// Whether its session shows a failure that the user can do something about.
     pub fn has_failed(&self) -> bool {
         let ended = self.ended.as_ref();
         self.started.is_some() && ended.is_some_and(|ended| ended.how.why().is_some())
+    }
+
+    /// Whether it can go on in its session, although it's over. If the user has stopped it, that's
+    /// something else then.
+    pub fn may_go_on(&self) -> bool {
+        let ended = self.ended.as_ref();
+        self.started.is_some() && ended.is_some_and(|ended| ended.how != End::Cancelled)
     }
 }
 

@@ -2046,6 +2046,82 @@ fn what_has_to_wait_at_its_time_comes_after_its_end() {
     assert_eq!((world.talks.len(), world.host.find("a")), (2, None));
 }
 
+/// The agent has left something in the background that did nothing for a long time, so nobody waits for it
+/// any more. But then it ends, and the agent goes on with it.
+#[test]
+fn a_run_that_is_woken_after_its_end_still_counts() {
+    let ended = |how| News::Ended {
+        how,
+        said: "It hangs.".into(),
+        is_quiet: false,
+    };
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add_with("a", "every hour", |extra| extra.limit = Some(5));
+    let run = due(&mut world, "2027-01-04T13:00");
+    hear(&mut world, run, News::Cost(3 * CREDIT));
+    hear(&mut world, run, ended(End::Completed));
+    assert_eq!(world.one().under_way().count(), 0);
+    hear(&mut world, run, News::Given(None));
+    hear(&mut world, run, News::Cost(4 * CREDIT));
+    world.now = world.at("2027-01-04T14:00");
+    assert_eq!(world.host.step(world.now, Event::Tick).unwrap(), []);
+    let left_out = world.one().left_out.clone().unwrap();
+    assert_eq!(left_out.why, LeaveReason::Running);
+    let halt = hear(&mut world, run, News::Cost(5 * CREDIT));
+    assert_eq!(halt, [Action::Halt("a".into(), run)]);
+    assert_eq!(world.one().cost_of_day(world.now), 5 * CREDIT);
+
+    // What only runs once is gone after that, but not in the middle of it.
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("today at 13:00");
+    let run = due(&mut world, "2027-01-04T13:00");
+    hear(&mut world, run, News::Given(None));
+    hear(&mut world, run, ended(End::Completed));
+    hear(&mut world, run, News::Given(None));
+    world.host.step(world.now, Event::Tick).unwrap();
+    assert_eq!(world.one().under_way().count(), 1);
+    hear(&mut world, run, ended(End::Completed));
+    world.host.step(world.now, Event::Tick).unwrap();
+    assert_eq!(world.host.find("a"), None);
+
+    // The user has stopped this one. So whatever comes there is theirs.
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("every hour");
+    let run = due(&mut world, "2027-01-04T13:00");
+    hear(&mut world, run, News::Given(None));
+    hear(&mut world, run, ended(End::Cancelled));
+    hear(&mut world, run, News::Given(None));
+    assert_eq!(world.one().under_way().count(), 0);
+}
+
+/// Otherwise, the two would ask each other as fast as they can, and for ever.
+#[test]
+fn a_run_that_cannot_go_on_with_a_higher_limit_ends() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add_with("a", "every hour", |extra| extra.limit = Some(1));
+    let run = due(&mut world, "2027-01-04T13:00");
+    let at_limit = || News::Ended {
+        how: End::Failed {
+            why: Why::Limit,
+            message: "It has reached its limit.".into(),
+        },
+        said: String::new(),
+        is_quiet: false,
+    };
+    hear(&mut world, run, News::Cost(CREDIT));
+    // The limit becomes higher just before it ends.
+    let new = world.new_one("a", "every hour", |extra| extra.limit = Some(9));
+    let change = Event::Change(Box::new(new));
+    assert_eq!(world.host.step(world.now, change).unwrap(), []);
+    let resume = [Action::Resume("a".into(), run)];
+    assert_eq!(hear(&mut world, run, at_limit()), resume);
+    hear(&mut world, run, News::Cost(2 * CREDIT));
+    assert_eq!(hear(&mut world, run, at_limit()), resume);
+    // Nothing came of that.
+    assert_eq!(hear(&mut world, run, at_limit()), []);
+    assert_eq!(world.one().under_way().count(), 0);
+}
+
 /// Its agent has left something in the background, so nobody has to do anything about it.
 #[test]
 fn a_run_that_waits_for_a_command_is_still_at_work() {

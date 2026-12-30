@@ -1080,7 +1080,10 @@ async fn the_limit_also_counts_for_what_a_run_does_later() {
     };
     limit(&mut definition, Some(1));
     add(&client, "much", definition.clone()).await.unwrap();
+    rig.hold("build");
     set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "much", Some(Waits::Command)).await;
+    rig.release("build");
     let run = ran(&mut client, "much", 1).await;
     let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
         panic!("{run:?}");
@@ -1145,6 +1148,34 @@ async fn the_user_can_put_an_end_to_a_run_that_waits() {
     );
     let run = &find(&client, "asked").unwrap().runs[0];
     assert_eq!(about(run).cost.unwrap().nanos, 2 * 20_000_000);
+}
+
+/// An automation wakes the session where the user works with an agent. What that one has left in the
+/// background before is none of its business.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_a_run_has_left_in_the_background_is_about_it() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    rig.hold("mine");
+    client.ask(&talk, &leaves("mine", [say("It runs.")])).await;
+    let look = prompt("Look", &[say("Two new issues."), say("Yours is through.")]);
+    let look = define_in(&rig, &talk, "Issues", "every hour", &look);
+    add(&client, "issues", look).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    ran(&mut client, "issues", 1).await;
+    rig.release("mine");
+    let through = |it: &Follower| {
+        let turn = it.chat(&talk).turns.get(2)?;
+        is_complete(turn).then(|| text(turn))
+    };
+    let last = client.until("the third turn", through).await;
+    assert_eq!(last, "Yours is through.");
+    let run = ran(&mut client, "issues", 1).await;
+    assert_eq!(about(&run).said, "Two new issues.");
+    assert_eq!(about(&run).cost.unwrap().nanos, 20_000_000);
 }
 
 /// An unanswered question stops one automation and no other.
