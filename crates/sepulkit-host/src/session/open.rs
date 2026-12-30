@@ -352,7 +352,10 @@ impl Open {
     /// Whether the user may come back to this conversation soon.
     fn keeps_cache(&self) -> bool {
         let is_archived = self.is_archived() || self.marks.chat_archived;
-        self.host.choices.keeps_cache() && !is_archived && !self.is_only_for_run()
+        // The agent of a run may also have started it.
+        let is_for_run =
+            self.is_only_for_run() || self.work.is_some() && self.marks.started_by.is_some();
+        self.host.choices.keeps_cache() && !is_archived && !is_for_run
     }
 
     /// The same for something that nobody waits for.
@@ -1151,6 +1154,7 @@ impl Open {
                     model,
                     extra: extra.clone(),
                     work: None,
+                    from_agent: false,
                     by: None,
                     ended: None,
                     silent: None,

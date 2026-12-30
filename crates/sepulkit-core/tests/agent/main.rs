@@ -83,6 +83,7 @@ fn say(number: u128, text: &str, delivery: Delivery) -> Input {
         model: None,
         extra: json!({ "number": number }),
         work: None,
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,

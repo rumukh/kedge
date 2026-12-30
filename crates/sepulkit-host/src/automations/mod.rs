@@ -51,12 +51,12 @@ use uuid::Uuid;
 
 pub use self::{
     check::Check,
-    machine::{End, News, RAISE_FIRST, Reached, Why},
+    machine::{End, News, Reached, Why},
     show::subscribe,
-    wish::{change, run_now},
+    wish::{Agent, change, may_go_on, run_now},
 };
 use self::{
-    machine::{Action, Automation, Event, MOST_RUNS, Machine, Run},
+    machine::{Action, Automation, Cost, Event, MOST_RUNS, Machine, Run},
     plan::Place,
     show::Catalogue,
 };
@@ -109,8 +109,11 @@ pub struct Automations {
 
 struct Known {
     run: Uuid,
+    by: Option<GrantId>,
     is_over: bool,
-    limit: Option<Reached>,
+    /// How much its automation may still use today, and what happens then. `None` if there's no limit.
+    left: Option<(u64, Reached)>,
+    costs: Vec<Cost>,
 }
 
 enum Message {
@@ -191,9 +194,38 @@ impl Automations {
     /// Whether the run with this prompt may not cost anything more today. See [`Catalogue::wait`] for
     /// whoever needs to be sure.
     pub fn limit_of(&self, prompt: PromptId) -> Option<Reached> {
+        self.limit_after(prompt, |_| 0)
+    }
+
+    /// The same for a session that knows what its turns have cost for that run. Maybe the automation doesn't
+    /// know all of it.
+    pub fn limit_with(
+        &self,
+        prompt: PromptId,
+        session: SessionId,
+        costs: &[(PromptId, u64)],
+    ) -> Option<Reached> {
+        self.limit_after(prompt, |known| {
+            let more = costs.iter().map(|(turn, cost)| {
+                let mut counted = known.costs.iter();
+                let counted = counted.find(|it| (it.session, it.turn) == (session, *turn));
+                cost.saturating_sub(counted.map_or(0, |it| it.cost))
+            });
+            more.sum()
+        })
+    }
+
+    fn limit_after(&self, prompt: PromptId, more: impl FnOnce(&Known) -> u64) -> Option<Reached> {
         let now = self.now();
-        let limit = self.runs().get(&prompt)?.limit.clone();
-        limit.filter(|limit| now < limit.until)
+        let runs = self.runs();
+        let known = runs.get(&prompt)?;
+        let (left, limit) = known.left.as_ref()?;
+        (more(known) >= *left && now < limit.until).then(|| limit.clone())
+    }
+
+    /// With which right the run with this prompt works. Whoever does something for it has the same.
+    pub fn right_of(&self, prompt: PromptId) -> Option<GrantId> {
+        self.runs().get(&prompt)?.by
     }
 
     /// Whether this prompt is from a run that isn't over.
@@ -314,10 +346,12 @@ impl Owner {
             let count = others.len();
             tracing::warn!(count, "some automations are from a newer version");
         }
+        let mut machine = Machine::new(known, saved.gone);
+        machine.share_limits(host.automations.now());
         Self {
             host,
             path,
-            machine: Machine::new(known, saved.gone),
+            machine,
             others,
             waiting: VecDeque::new(),
             asked: std::time::Instant::now(),
@@ -359,7 +393,9 @@ impl Owner {
             self.asked = std::time::Instant::now();
             let mut actions = Vec::new();
             self.machine.all.iter().for_each(|it| it.ask(&mut actions));
-            actions.iter().for_each(|action| self.act(action));
+            actions
+                .iter()
+                .for_each(|action| self.act(&self.machine, action));
         }
     }
 
@@ -373,8 +409,9 @@ impl Owner {
                 machine = before;
                 continue;
             };
+            // Some sessions are only known since what couldn't be saved.
             let halts = actions.iter().filter(|it| matches!(it, Action::Halt(..)));
-            halts.for_each(|action| self.act(action));
+            halts.for_each(|action| self.act(&machine, action));
         }
     }
 
@@ -462,19 +499,23 @@ impl Owner {
             self.machine = next;
         }
         self.show();
-        actions.iter().for_each(|action| self.act(action));
+        actions
+            .iter()
+            .for_each(|action| self.act(&self.machine, action));
         Ok(())
     }
 
     fn show(&self) {
         let (hub, now) = (&self.host.hub, self.host.automations.now());
         let known = self.machine.all.iter().flat_map(|it| {
-            let limit = it.reached_limit(now);
+            let left = it.left(now);
             it.runs.iter().map(move |run| {
                 let known = Known {
                     run: run.id,
+                    by: run.by,
                     is_over: run.ended.is_some(),
-                    limit: limit.clone(),
+                    left: left.clone(),
+                    costs: run.costs.clone(),
                 };
                 (run.prompt, known)
             })
@@ -486,15 +527,16 @@ impl Owner {
             .update(hub, &self.machine.all, now);
     }
 
-    fn act(&self, action: &Action) {
+    /// `machine` is the state from which that follows.
+    fn act(&self, machine: &Machine, action: &Action) {
         tracing::debug!(?action, "an automation goes on");
         let find = |id: &str, run: Uuid| {
-            let it = self.machine.find(id)?;
+            let it = machine.find(id)?;
             Some((it, it.run(run)?))
         };
         match action {
             Action::Look(id, look) => {
-                if let Some(it) = self.machine.find(id) {
+                if let Some(it) = machine.find(id) {
                     let (host, it, look) = (self.host.clone(), it.clone(), *look);
                     self.host.work.spawn(async move {
                         let printed = wish::look_again(&host, &it).await;
@@ -540,9 +582,8 @@ impl Owner {
             }
             Action::Halt(id, run) => {
                 if let Some((it, run)) = find(id, *run)
-                    && let Some(plan) = &it.plan
+                    && let Some(limit) = it.reached_limit(self.host.automations.now())
                 {
-                    let limit = Reached::new(plan, self.host.automations.now());
                     for session in run.sessions() {
                         self.give(session, run, What::Halt(limit.clone()));
                     }

@@ -707,7 +707,7 @@ impl State {
         }
         // Whoever sends a prompt while the agent has stopped, or is about to, wants to go on with
         // this one.
-        let is_theirs = prompt.work.is_none();
+        let is_theirs = prompt.work.is_none() && !prompt.from_agent;
         let stopping = match &carried.turn {
             Some(turn) => turn.stop.is_some(),
             None => {
@@ -722,6 +722,12 @@ impl State {
         if prompt.delivery.is_note() {
             // It may have been a prompt until now. A note doesn't start anything.
             carried.next.take_if(|next| *next == prompt.id);
+            // The end of a task says nothing about that. But whatever else wakes the agent is there to
+            // let it go on.
+            let is_about_task = prompt.ended.is_some() || prompt.silent.is_some();
+            if prompt.delivery == Delivery::Wake && !is_about_task {
+                carried.go_on_with(prompt.work);
+            }
             return;
         }
         carried.go_on_with(prompt.work);
@@ -1074,9 +1080,12 @@ impl State {
             .or_else(|| find(Delivery::Wake))
     }
 
+    /// The one for which the running turn has to make way.
     pub fn next_steering(&self) -> Option<&Prompt> {
+        let work = self.carried.turn.as_ref().map(|turn| turn.work);
+        let may_steer = |prompt: &Prompt| !prompt.from_agent || work == Some(prompt.work);
         let mut waiting = self.carried.waiting.iter();
-        waiting.find(|prompt| prompt.delivery == Delivery::Steer)
+        waiting.find(|prompt| prompt.delivery == Delivery::Steer && may_steer(prompt))
     }
 
     /// Everything in here, to compare a running agent with a restored one.

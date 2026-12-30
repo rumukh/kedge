@@ -20,6 +20,13 @@ pub fn is_result(run: &AutomationRunSummary, said: &str, replies: u64) {
     assert_eq!(result(run), (said.into(), replies), "{run:?}");
 }
 
+pub fn is_at_limit(run: &AutomationRunSummary) {
+    match &run.lifecycle {
+        AutomationRunLifecycle::Failed(it) => assert_eq!(it.error.error_type, "limit"),
+        _ => panic!("{run:?}"),
+    }
+}
+
 /// The text of this turn, once it's complete. The first one has number 1.
 pub async fn turn(client: &mut Follower, talk: &Talk, number: usize) -> String {
     let there = |it: &Follower| {
@@ -182,10 +189,7 @@ async fn a_limit_also_counts_while_a_run_waits() {
     settle(&mut client).await;
     rig.release("build");
     let run = ran(&mut client, "much", 1).await;
-    let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
-        panic!("{run:?}");
-    };
-    assert_eq!(failed.error.error_type, "limit");
+    is_at_limit(&run);
     rig.release("tests");
     settle(&mut client).await;
     assert_eq!(rig.requests().len(), 3);
@@ -479,6 +483,7 @@ async fn a_phone_does_not_ring_for_nothing() {
         channel: AUTOMATIONS.into(),
         action: StateAction::AutomationCreateRequested(Box::new(new)),
         session: Some(session),
+        work: None,
     };
     let added = client
         .client
@@ -516,23 +521,14 @@ async fn a_run_that_was_given_up_still_has_its_prompt() {
     waits_for(&mut client, "milk", Some(Waits::Turn)).await;
     rig.kill_host();
 
-    let file = rig.file_of(&talk).display().to_string();
-    let parts = ["", "-wal", "-shm"].map(|part| format!("{file}{part}"));
-    let parts: Vec<&String> = parts.iter().filter(|it| Path::new(it).exists()).collect();
-    for part in &parts {
-        fs::rename(part, format!("{part}.away")).unwrap();
-    }
-    fs::create_dir(&file).unwrap();
+    let file = rig.block_file_of(&talk);
     rig.start_host();
     let mut client = follow(&rig).await;
     waits_for(&mut client, "milk", Some(Waits::Trouble)).await;
     set_clock(&rig, &on(5, "10:00:00"));
     let problem = |it: &Follower| EntryExtra::of(find(it, "milk")?).problem;
     client.until("the problem", problem).await;
-    fs::remove_dir(&file).unwrap();
-    for part in &parts {
-        fs::rename(format!("{part}.away"), part).unwrap();
-    }
+    drop(file);
 
     let goes_on = AutomationDefinitionPatch {
         enabled: Some(true),
@@ -675,10 +671,7 @@ async fn a_run_at_its_limit_waits_for_nothing() {
         add(&client, "build", build.clone()).await.unwrap();
         set_clock(&rig, &at("08:59:59"));
         let run = ran(&mut client, "build", 1).await;
-        let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
-            panic!("{run:?}");
-        };
-        assert_eq!(failed.error.error_type, "limit");
+        is_at_limit(&run);
         let talk = talk_of(&run);
         client.open(&talk, None).await;
         if stops {
@@ -708,6 +701,103 @@ async fn a_run_at_its_limit_waits_for_nothing() {
         let run = ran(&mut client, "build", 1).await;
         is_result(&run, "It's fine.", 50 + 1);
     }
+}
+
+/// It waits for its tests, and has used up more by now than the user wants to give for it. So nobody asks the
+/// model once they're through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lower_limit_counts_at_once() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    rig.hold("tests");
+    let much = Step {
+        credits: 1,
+        ..say("I'm testing.")
+    };
+    let tests = leaves("tests", [much, say("Never.")]);
+    let mut tests = define(&rig, "Tests", "every day at 9:00", &tests);
+    add(&client, "tests", tests.clone()).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "tests", Some(Waits::Command)).await;
+    extra(&mut tests, |it| it.limit = Some(1));
+    let lower = AutomationDefinitionPatch {
+        meta: tests.meta,
+        ..Default::default()
+    };
+    update(&client, "tests", lower).await.unwrap();
+    rig.release("tests");
+    is_at_limit(&ran(&mut client, "tests", 1).await);
+    assert_eq!(rig.requests().len(), 2);
+}
+
+/// Its last reply has used up the limit, but its automation couldn't save that before the host died. Its session
+/// has.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_host_knows_what_the_last_reply_has_cost() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let client = follow(&rig).await;
+    let step = |id: &str, credits| Step {
+        credits,
+        ..call("run", json!({ "id": id }))
+    };
+    let work = prompt("Work", &[step("first", 0), step("much", 1), say("Never.")]);
+    let mut work = define(&rig, "Work", "every day at 9:00", &work);
+    extra(&mut work, |it| it.limit = Some(1));
+    add(&client, "work", work).await.unwrap();
+    rig.hold("first");
+    rig.hold("much");
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("first").await;
+    eventually("the cost of its first reply", || async {
+        saved(&rig, "work")?["runs"][0]["cost"].as_u64()
+    })
+    .await;
+    let in_the_way = rig.place.folder.join("automations.new");
+    fs::create_dir(&in_the_way).unwrap();
+    rig.release("first");
+    rig.command("much").await;
+    rig.kill_host();
+    fs::remove_dir(&in_the_way).unwrap();
+    assert_eq!(saved(&rig, "work").unwrap()["runs"][0]["cost"], REPLY);
+    let count = rig.requests().len();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    is_at_limit(&ran(&mut client, "work", 1).await);
+    assert_eq!(rig.requests().len(), count);
+}
+
+/// The model has declined, and that doesn't have to be the last word. The user lets it go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_the_model_has_declined_can_go_on() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let declines = Step {
+        refuses: true,
+        ..say("No.")
+    };
+    let work = prompt("Work", &[declines, say("Done after all.")]);
+    let work = define(&rig, "Work", "today at 9:00", &work);
+    add(&client, "work", work).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "work", 1).await;
+    assert_eq!(about(&run).said, "The model declined to go on.");
+    let goes_on = AutomationDefinitionPatch {
+        enabled: Some(true),
+        ..Default::default()
+    };
+    update(&client, "work", goes_on).await.unwrap();
+    let is_gone = |it: &Follower| find(it, "work").is_none().then_some(());
+    client.until("the end of the work", is_gone).await;
+    let talk = talk_of(&run);
+    client.open(&talk, None).await;
+    let last = client.chat(&talk).turns.last().unwrap();
+    assert!(text(last).ends_with("Done after all."), "{last:?}");
 }
 
 /// The answer to a prompt gets lost, so the phone sends it once more. By then, a reminder has come, and that

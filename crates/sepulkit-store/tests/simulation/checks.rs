@@ -311,16 +311,21 @@ impl Checks {
             }
             Record::PromptAccepted(prompt) => {
                 self.waiting.insert(prompt.id, prompt.work);
-                if !prompt.delivery.is_note() {
+                let is_new = !self.accepted.contains_key(&prompt.id);
+                if prompt.silent.is_none() && prompt.delivery != Delivery::Note {
                     self.broken_off.remove(&prompt.work);
-                    // Somebody has something new to say, and doesn't let the last turn go on.
+                    if prompt.delivery == Delivery::Wake {
+                        // The ID of this one doesn't say when that was, so it doesn't wait for others.
+                        self.wakes.insert(prompt.id, Timestamp(0));
+                    }
+                    // The user has something new to say, and doesn't let the last turn go on.
                     if prompt.work.is_none()
+                        && !prompt.from_agent
                         && let Some(last) = self.last_broken_off.take()
                     {
                         self.hand_over(last);
                     }
                 }
-                let is_new = !self.accepted.contains_key(&prompt.id);
                 if let Some(call) = prompt.silent.filter(|_| is_new) {
                     let kind = self.background.get(&call);
                     assert_eq!(kind, Some(&Background::Task), "nobody waits for it");
@@ -633,8 +638,10 @@ impl Checks {
     /// Whether somebody has something to say that comes before everything else.
     fn has_steering(&self) -> bool {
         let waits = |id: &PromptId| !self.started.contains(id) && !self.removed.contains(id);
-        let mut accepted = self.accepted.values();
-        accepted.any(|prompt| prompt.delivery == Delivery::Steer && waits(&prompt.id))
+        // Another agent can only do that if it's about the same work.
+        let may = |prompt: &Prompt| !prompt.from_agent || self.work_of(prompt) == self.work;
+        let mut steering = self.accepted.values();
+        steering.any(|it| it.delivery == Delivery::Steer && waits(&it.id) && may(it))
     }
 
     fn is_lost(&self, by: Option<GrantId>) -> bool {

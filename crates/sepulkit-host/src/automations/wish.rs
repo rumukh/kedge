@@ -10,11 +10,12 @@ use std::{env, path::PathBuf, sync::Arc};
 use ahp_types::{
     actions::{AutomationCreateRequestedAction, AutomationUpdateRequestedAction, StateAction},
     commands::{RunAutomationParams, RunAutomationResult},
+    common::Uri,
     errors::ahp_error_codes::NOT_FOUND,
     state::{AutomationDefinition, AutomationDefinitionPatch},
 };
 use sepulkit_contain::be_silent_if_ending;
-use sepulkit_core::id::GrantId;
+use sepulkit_core::id::{GrantId, PromptId};
 use sepulkit_link::{
     automations::{ChangedAutomation, DefinitionExtra, RunWish, message, repeats},
     extension::{Chain, from_meta},
@@ -34,22 +35,29 @@ use crate::{
     session::{Job, chain::Wish, run::About},
 };
 
-/// Adds, changes or removes an automation. `session` is the one of the agent that wants this, if it's
-/// one.
+/// An agent that wants something.
+pub struct Agent {
+    pub session: Uri,
+    /// The prompt of the run that it works for, if there's one.
+    pub work: Option<PromptId>,
+}
+
+/// Adds, changes or removes an automation. If there's no agent, the user wants this.
 pub async fn change(
     host: &Arc<Host>,
     action: &StateAction,
-    session: Option<&str>,
+    agent: Option<Agent>,
     by: Option<GrantId>,
 ) -> Result<ChangedAutomation, Fault> {
-    let about = match session {
-        Some(session) => Some(ask_about(host, session).await?),
+    let about = match &agent {
+        Some(agent) => Some(ask_about(host, &agent.session).await?),
         None => None,
     };
     let who = Who {
         // Whoever has started the agent answers for it.
         by: by.or(about.as_ref().and_then(|it| it.by)),
         about,
+        work: agent.and_then(|agent| agent.work),
     };
     host.devices.check(who.by)?;
     match action {
@@ -75,7 +83,8 @@ pub async fn run_now(
     by: Option<GrantId>,
 ) -> Result<RunAutomationResult, Fault> {
     let id = automation_id(&params.automation)?;
-    let RunWish { session } = from_meta(params.meta.as_ref()).unwrap_or_default();
+    let RunWish { session, work } = from_meta(params.meta.as_ref()).unwrap_or_default();
+    may_go_on(host, work.map(PromptId))?;
     let about = match &session {
         Some(session) => Some(ask_about(host, session).await?),
         None => None,
@@ -168,6 +177,7 @@ struct Who {
     by: Option<GrantId>,
     /// About the session of the agent, if it's one.
     about: Option<About>,
+    work: Option<PromptId>,
 }
 
 impl Who {
@@ -198,6 +208,7 @@ impl Who {
         keep_session(host, &plan);
         let event = Event::Add(Box::new(New {
             id: id.to_owned(),
+            work: self.payer(&definition),
             chain,
             definition,
             plan,
@@ -270,6 +281,7 @@ impl Who {
             }
             let event = Event::Change(Box::new(New {
                 id: id.to_owned(),
+                work: self.payer(&definition),
                 definition,
                 plan,
                 by: self.by,
@@ -301,11 +313,17 @@ impl Who {
     ) -> Result<Option<Chain>, Fault> {
         match &self.about {
             Some(about) if definition.enabled && !repeats(definition) => {
+                may_go_on(host, self.work)?;
                 give_work(host, &about.session).await.map(Some)
             }
             // The user wants this or says yes to all of its runs, or nothing starts.
             _ => Ok(None),
         }
+    }
+
+    /// The run that this one is for. If it repeats, the user has said what it may cost by itself.
+    fn payer(&self, definition: &AutomationDefinition) -> Option<PromptId> {
+        self.work.filter(|_| !repeats(definition))
     }
 
     /// A day of the limit goes by the clock of whoever has set it up.
@@ -403,6 +421,12 @@ fn apply(definition: &mut AutomationDefinition, changes: &AutomationDefinitionPa
 
 async fn ask_about(host: &Arc<Host>, session: &str) -> Result<About, Fault> {
     ask(host, session, Job::About).await
+}
+
+/// If this run has reached its limit, its agent can't go on by giving its work to anybody else.
+pub fn may_go_on(host: &Host, work: Option<PromptId>) -> Result<(), Fault> {
+    let limit = work.and_then(|work| host.automations.limit_of(work));
+    limit.map_or(Ok(()), |limit| Err(Fault::invalid(&*limit.message)))
 }
 
 /// The agent of this session sets something going. The session of the run isn't one of another agent,

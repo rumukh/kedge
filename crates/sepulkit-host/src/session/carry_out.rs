@@ -299,6 +299,14 @@ impl Open {
         if let Some(waiting) = waiting.find(|waiting| waiting.id == prompt.id) {
             prompts::keep_sender(&mut prompt, waiting);
         }
+        // Whoever has set up an automation also answers for what other agents do for it.
+        if let Some(work) = prompt
+            .work
+            .filter(|_| prompt.from_agent && self.by.is_none())
+        {
+            self.by = self.host.automations.right_of(work);
+            self.host.devices.check(self.by)?;
+        }
         Ok(prompt)
     }
 

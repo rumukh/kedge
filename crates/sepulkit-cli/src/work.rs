@@ -66,7 +66,7 @@ pub fn own_session() -> Option<String> {
 }
 
 /// The run of an automation that this program was started for, if it was.
-fn own_work() -> Option<Uuid> {
+pub fn own_work() -> Option<Uuid> {
     env::var(WORK_MARK).ok()?.parse().ok()
 }
 
@@ -513,6 +513,11 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
     let is_waiting = waiting(chat).iter().any(|it| it.id == prompt.id);
     Ok(match prompt.steers {
         _ if !is_waiting || chat.active_turn.is_none() => None,
+        // Only the user can say that somebody else's work may stop.
+        true if is_agent() => Some(
+            "The agent gets this before it starts anything else. If it's at work for somebody else, that \
+             comes first.",
+        ),
         true => Some("The agent gets this before it starts anything else."),
         false => Some("The agent gets this when it's done."),
     })

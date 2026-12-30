@@ -177,6 +177,10 @@ pub struct Prompt {
     /// So everybody knows what one of them has cost, and it can end without the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<PromptId>,
+    /// Another agent has written this. So it's no decision about anybody else's work: it doesn't take over
+    /// what was broken off, and it can only [steer](Delivery::Steer) a turn of the same work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_agent: bool,
     /// With which right it was sent. The agent fills this in, see
     /// [`Agent::handle_for`](super::Agent::handle_for).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,7 +213,8 @@ pub struct BackgroundEnd {
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     /// As soon as whatever is running has ended. Nothing else begins before that: calls that
-    /// haven't run yet are [skipped](super::CallEnd::Skipped), and a question about one goes away.
+    /// haven't run yet are [skipped](super::CallEnd::Skipped), and a question about one goes away. If it's
+    /// from [another agent](Prompt::from_agent) and the turn does somebody else's work, it waits like all others.
     Steer,
     /// Together with the next request, whenever that is. It never starts a turn. Meant for notes
     /// from Sepulkit itself.

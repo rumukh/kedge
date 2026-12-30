@@ -130,6 +130,7 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         model: None,
         extra: json!(extra),
         work: None,
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,
@@ -171,6 +172,7 @@ pub fn from_automation(
         model: None,
         extra: json!(extra),
         work: Some(id),
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,
@@ -194,6 +196,7 @@ pub fn goes_on(work: PromptId, name: &str, problem: &str) -> Prompt {
         model: None,
         extra: Value::Null,
         work: Some(work),
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,
@@ -281,6 +284,7 @@ pub fn read(
         model,
         extra,
         work: work_of(message),
+        from_agent: is_agent,
         by: None,
         ended: None,
         silent: None,
@@ -293,6 +297,8 @@ pub fn read(
 /// The one of an automation stays that in any case. What it starts is a run, with a limit, and the model
 /// still has to know what goes with it. So the client only changes what people see of it.
 pub fn keep_sender(prompt: &mut Prompt, waiting: &Prompt) {
+    // Whoever wants it now, for example. That's up to the user, whoever has written it.
+    prompt.from_agent &= prompt.delivery == waiting.delivery;
     let known = Extra::read(&waiting.extra);
     let Some(from) = &known.from else { return };
     let is_same = match (&prompt.message.parts[..], &waiting.message.parts[..]) {

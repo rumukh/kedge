@@ -534,6 +534,19 @@ impl Rig {
         file
     }
 
+    /// Nobody can even read this session until the result is dropped. If its file was somewhere else for that
+    /// time, it would look deleted for a moment.
+    pub fn block_file_of(&self, talk: &Talk) -> rusqlite::Connection {
+        let file = self.file_of(talk);
+        assert!(file.exists());
+        let file = rusqlite::Connection::open(file).unwrap();
+        file.busy_timeout(PATIENCE).unwrap();
+        file.pragma_update(None, "locking_mode", "EXCLUSIVE")
+            .unwrap();
+        file.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        file
+    }
+
     /// What the host has written down so far. It does that on a thread of its own, so a line can
     /// come later than what clients hear. Whoever needs one has to wait for it.
     pub fn log(&self) -> String {

@@ -850,6 +850,7 @@ impl Sepulkit {
             model: None,
             extra: Value::Null,
             work: None,
+            from_agent: false,
             by: None,
             ended: None,
             silent: None,

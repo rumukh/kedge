@@ -24,6 +24,7 @@ use ahp_types::{
 use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
+use uuid::Uuid;
 
 use crate::{
     extension::{Cost, from_meta, to_meta},
@@ -124,6 +125,10 @@ pub struct EntryExtra {
     /// It has used up what it may use in a day. So it doesn't run any more today.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_at_limit: bool,
+    /// The name of the automation whose agent has set it up by itself. That one pays for it, and they share
+    /// its limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_by: Option<String>,
     /// When it's due, if that's a single time. AHP's `nextRunAt` doesn't say so while it's paused, and
     /// not after that either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,6 +238,11 @@ pub struct ChangeAutomation {
     /// The session of the agent that wants this. Missing if it's the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Uri>,
+    /// If that agent works for an automation, see
+    /// [`MessageExtra::work`](crate::extension::MessageExtra::work). What it sets up without a question counts for
+    /// that one, too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Uuid>,
 }
 
 /// What Sepulkit adds to AHP's `runAutomation`.
@@ -242,6 +252,9 @@ pub struct RunWish {
     /// The session of the agent that wants this. Missing if it's the user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Uri>,
+    /// See [`ChangeAutomation::work`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

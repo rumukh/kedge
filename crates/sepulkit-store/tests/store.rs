@@ -83,6 +83,7 @@ fn prompt(number: u128, text: &str) -> Input {
         model: None,
         extra: json!({"client": "a"}),
         work: None,
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,

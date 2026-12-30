@@ -31,7 +31,7 @@ use crate::{
     once::{DONE, follow as follow_turn, line, print_json, read_prompt},
     screen::Script,
     transcript::Progress,
-    work::{self, ago, is_agent, own_session, short_id},
+    work::{self, ago, is_agent, own_session, own_work, short_id},
 };
 
 pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -> Result<u8> {
@@ -141,10 +141,12 @@ async fn count_here(link: &mut Link) -> Result<()> {
 
 /// Asks the host for it, and says who wants it.
 async fn ask(link: &mut Link, action: StateAction) -> Result<ChangedAutomation> {
+    let is_here = link.there().is_none();
     let params = ChangeAutomation {
         channel: AUTOMATIONS.into(),
         action,
-        session: own_session().filter(|_| link.there().is_none()),
+        session: own_session().filter(|_| is_here),
+        work: own_work().filter(|_| is_here),
     };
     link.request(CHANGE_AUTOMATION, params).await
 }
@@ -321,12 +323,16 @@ fn session_here(link: &Link) -> Result<String> {
 async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Result<u8> {
     let entry = find(link, name).await?;
     count_here(link).await?;
-    let session = own_session().filter(|_| link.there().is_none());
+    let is_here = link.there().is_none();
+    let wish = RunWish {
+        session: own_session().filter(|_| is_here),
+        work: own_work().filter(|_| is_here),
+    };
     let params = RunAutomationParams {
         channel: AUTOMATIONS.into(),
         automation: entry.resource.clone(),
         request_id: Uuid::now_v7().to_string(),
-        meta: to_meta(&RunWish { session }),
+        meta: to_meta(&wish),
     };
     let begun: RunAutomationResult = link.request("runAutomation", params).await?;
     // Before the session has the prompt, a command may look first.
@@ -478,10 +484,15 @@ fn describe_short(entry: &AutomationEntry, now: &Zoned, program: &str) -> Vec<St
                 (None, None) => "  It's about to start.".into(),
             }
         }
-        Standing::AtLimit => format!(
-            "  ! It has used up what it may use today. {}",
-            next.unwrap_or_default()
-        ),
+        Standing::AtLimit => {
+            let why = match EntryExtra::of(entry).paid_by {
+                Some(name) => {
+                    format!("It shares the limit of \"{name}\", and that's used up for today.")
+                }
+                None => "It has used up what it may use today.".into(),
+            };
+            format!("  ! {why} {}", next.unwrap_or_default())
+        }
         Standing::Paused if is_over(entry, now.timestamp()) => format!("  Paused. {IS_OVER}"),
         Standing::Paused => "  Paused.".into(),
         Standing::Waits => format!("  {}", next.unwrap_or_default()),
@@ -565,9 +576,10 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
         let cost: Option<&sepulkit_link::extension::Cost> = cost.as_ref();
         cost.map_or_else(|| "nothing".into(), sepulkit_link::extension::Cost::words)
     };
+    let has_reached = extra.is_at_limit && extra.paid_by.is_none();
     let limit = match about.limit {
         // For a single run, a day's worth says nothing.
-        Some(_) if !repeats(definition) && !extra.is_at_limit => String::new(),
+        Some(_) if !repeats(definition) && !has_reached => String::new(),
         Some(1) => ", at most 1 credit a day".into(),
         Some(limit) => format!(", at most {limit} credits a day"),
         None => ", without a limit".into(),
@@ -594,6 +606,9 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
         Some(uri) => format!("  Set up by the agent of the session {}", short_name(uri)),
         None => "  Set up by you".into(),
     });
+    if let Some(name) = &extra.paid_by {
+        lines.push(format!("  What it costs counts for \"{name}\", too"));
+    }
     lines.push("Prompt:".into());
     lines.extend(
         definition

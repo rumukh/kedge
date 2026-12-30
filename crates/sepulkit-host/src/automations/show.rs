@@ -139,7 +139,7 @@ impl Catalogue {
     pub fn update(&self, hub: &Hub, all: &[Automation], now: Timestamp) {
         let mut shown = self.lock();
         let new = all.iter().filter(|it| it.is_visible()).map(|it| Shown {
-            entry: entry(it, now),
+            entry: entry(it, all, now),
             runs: it.runs.iter().map(|run| state(it, run)).collect(),
         });
         let new: Vec<Shown> = new.collect();
@@ -196,8 +196,10 @@ fn tell_run(hub: &Hub, before: &AutomationRunState, now: &AutomationRunState) {
     }
 }
 
-fn entry(it: &Automation, now: Timestamp) -> AutomationEntry {
+fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry {
     let plan = it.plan.as_ref();
+    let payer = it.payer.as_ref();
+    let payer = payer.and_then(|payer| all.iter().find(|it| it.id == payer.automation));
     let is_at_limit = it.is_at_limit(now);
     // What it leaves out today doesn't matter to anybody.
     let after = match plan.filter(|_| is_at_limit) {
@@ -249,6 +251,7 @@ fn entry(it: &Automation, now: Timestamp) -> AutomationEntry {
             cost_of_day: cost(it.cost_of_day(now)),
             cost_of_month: cost(of_month),
             is_at_limit,
+            paid_by: payer.map(|it| it.definition.title.clone()),
             only_time: it.only_time.map(time),
         }),
     }
@@ -276,8 +279,10 @@ fn state(it: &Automation, run: &Run) -> AutomationRunState {
 }
 
 fn summary(it: &Automation, run: &Run) -> AutomationRunSummary {
-    // Before that, there's no such session, or it doesn't know of this run.
-    let session = run.started.map(|_| names::session_uri(&run.session));
+    // Before that, there's no such session, or it doesn't know of this run. If somebody else has to begin with
+    // it once more, what was done until then is still there.
+    let is_there = run.started.is_some() || run.has_cost_at_home();
+    let session = is_there.then(|| names::session_uri(&run.session));
     let origin = match &run.cause {
         Cause::Time {
             trigger,

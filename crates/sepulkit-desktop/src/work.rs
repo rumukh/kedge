@@ -212,6 +212,7 @@ impl Link {
             action,
             // The user wants it, and not an agent.
             session: None,
+            work: None,
         };
         let done = self.request::<Value>(CHANGE_AUTOMATION, params).await;
         done.map(drop)

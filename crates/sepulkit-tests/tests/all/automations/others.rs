@@ -7,10 +7,13 @@ use sepulkit_link::{AGENT_MARK, SESSION_MARK, WORK_MARK};
 
 use super::{
     beside::needs,
-    later::{is_result, settle, turn},
+    later::{is_at_limit, is_result, left, settle, turn},
     *,
 };
-use crate::cli::{Done, end, start};
+use crate::{
+    cli::{Done, end, start},
+    sessions::refreshed,
+};
 
 const OTHER: &str = "other";
 
@@ -347,11 +350,7 @@ async fn a_run_that_waits_for_the_network_can_come_to_its_limit() {
     stops_at_limit(&end(asked), "Ask");
     let count = rig.requests().len();
     set_clock(&rig, &at("09:30:00"));
-    let run = ran(&mut client, "ask", 1).await;
-    let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
-        panic!("{run:?}");
-    };
-    assert_eq!(failed.error.error_type, "limit");
+    is_at_limit(&ran(&mut client, "ask", 1).await);
     assert_eq!(rig.requests().len(), count);
 
     extra(&mut ask, |it| it.limit = None);
@@ -414,4 +413,238 @@ async fn on_the_next_day_everybody_goes_on() {
     rig.release("tests");
     let run = ran(&mut client, "check", 1).await;
     is_result(&run, "All is well.", 3 + 50 + 1);
+}
+
+/// The other agent is at work for the user, and the one of the run doesn't want to wait. It has to, because
+/// nobody but the user can say that what they've asked for may stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_agent_ends_a_turn_of_the_user() {
+    let rig = Rig::new();
+    let (mut client, _) = waiting_run(&rig, 100).await;
+    let talk = client.new_session(&rig).await;
+    rig.hold("slow");
+    let steps = [runs("slow"), runs("deploy"), say("Yours is deployed.")];
+    let mine = prompt("Mine", &steps);
+    client.prompt(&talk, "mine", &mine).await.unwrap();
+    rig.command("slow").await;
+    let ask = prompt("What do you know?", &[say("Nothing.")]);
+    let ask = ["prompt", talk.name(), "--steer", &ask];
+    let asked = start(&mut agent(&rig, "check", None, &ask));
+    let waits = |it: &Follower| it.chat(&talk).steering_message.as_ref().map(drop);
+    client.until("what the other agent writes", waits).await;
+    rig.release("slow");
+    let done = end(asked);
+    fine(&done);
+    let expected = "If it's at work for somebody else, that comes first.";
+    assert!(done.err.contains(expected), "{done:?}");
+    assert_eq!(turn(&mut client, &talk, 1).await, "Yours is deployed.");
+    assert_eq!(turn(&mut client, &talk, 2).await, "Nothing.");
+}
+
+/// A reminder waits for the network, and then another agent writes something in its session. The user hasn't said
+/// anything about it, so it still comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_agent_takes_a_reminder_over() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(RETRIES, "0")]);
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let fails = Step {
+        fail: 1,
+        error: Some(script::Failure::Connection),
+        ..say("Never.")
+    };
+    let remind = prompt("Remind", &[fails]);
+    let remind = define_in(&rig, &talk, "Anna", "today at 9:00", &remind);
+    add(&client, "anna", remind).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "anna", Some(Waits::Trouble)).await;
+    // The scripted model goes by the last prompt, so this has the answer for both.
+    let ask = prompt("Is it built?", &[say("Yes."), say("Call Anna.")]);
+    let mut ask = rig.sepulkit(&["prompt", talk.name(), &ask]);
+    let other = client.new_session(&rig).await;
+    ask.env(AGENT_MARK, "1").env(SESSION_MARK, other.name());
+    fine(&end(start(&mut ask)));
+    set_clock(&rig, &at("09:20:00"));
+    assert_eq!(turn(&mut client, &talk, 3).await, "Call Anna.");
+    let is_gone = |it: &Follower| find(it, "anna").is_none().then_some(());
+    client.until("the end of the reminder", is_gone).await;
+}
+
+/// The laptop has asked for all of this, and then it's locked out. So the other agent stops as well. What was to
+/// run once stays in the list, and says why nothing comes of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_works_for_a_lost_device_stops() {
+    let (server, line) = pair::server().await;
+    set_clock(&server, &at("08:00:00"));
+    server.start_host();
+    let pair = Pair::between(server, line, Rights::Full).await;
+    let server = &pair.server;
+    let (mut owner, laptop) = (follow(server).await, pair.client().await);
+    server.hold("tests");
+    server.hold("look");
+    let check = leaves("tests", [say("Another one looks at it.")]);
+    let check = define(server, "Check", "today at 9:00", &check);
+    add(&laptop, "check", check).await.unwrap();
+    set_clock(server, &at("08:59:59"));
+    waits_for(&mut owner, "check", Some(Waits::Command)).await;
+    let asked = start(&mut asks(server, "check", &[runs("look"), say("Never.")]));
+    server.command("look").await;
+    let count = server.requests().len();
+    let id = pair.laptop_id();
+    let ended = as_json(&mut server.sepulkit(&["devices", "revoke", id.as_str()]));
+    assert!(ended["ended"].to_string().contains("Look at it"), "{ended}");
+    assert_ne!(end(asked).code, 0);
+    let run = ran(&mut owner, "check", 1).await;
+    let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
+    assert!(is_cancelled, "{run:?}");
+    settle(&mut owner).await;
+    let problem = EntryExtra::of(find(&owner, "check").unwrap()).problem;
+    let expected = "The device that had set it up may not do that any more.";
+    assert_eq!(problem.as_deref(), Some(expected));
+    assert_eq!(server.requests().len(), count);
+}
+
+/// What the other agent costs can't be saved at the moment. It has to stop all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_holds_while_nobody_can_save_the_costs() {
+    let rig = Rig::new();
+    let (mut client, _) = waiting_run(&rig, 1).await;
+    let mut asks = asks(&rig, "check", &[much(), much(), much(), say("Never.")]);
+    let count = rig.requests().len();
+    let in_the_way = rig.place.folder.join("automations.new");
+    fs::create_dir(&in_the_way).unwrap();
+    stops_at_limit(&end(start(&mut asks)), "Check");
+    // It may get to the next one while the host hears of that.
+    let more = rig.requests().len() - count;
+    assert!(more <= 2, "{more}");
+    fs::remove_dir(&in_the_way).unwrap();
+    rig.release("tests");
+    is_at_limit(&ran(&mut client, "check", 1).await);
+}
+
+/// The agent of a run sets up something for later, and nobody has to agree to that. So all of it shares the limit
+/// of its automation. Once that's used up, nothing of it starts, and it can't set up any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_agent_sets_up_for_later_shares_the_limit() {
+    let rig = Rig::new();
+    let (mut client, _) = waiting_run(&rig, 1).await;
+    let later = |name: &str, when: &str, steps: &[Step]| {
+        let text = prompt(name, steps);
+        let add = ["automation", "add", name, "--when", when, &text];
+        end(start(&mut agent(&rig, "check", None, &add)))
+    };
+    // Only the host has the clock of this test.
+    let soon = "every 10 minutes, until it has run once";
+    fine(&later("First", soon, &[much(), say("Never.")]));
+    let hourly = "every hour, until it has run once";
+    fine(&later("Second", hourly, &[say("It's fine.")]));
+    let named = |it: &Follower, name: &str| {
+        let mut all = it.mirror.automations.as_ref()?.entries.iter();
+        all.find(|it| it.definition.title == name).cloned()
+    };
+    set_clock(&rig, &at("09:09:59"));
+    let is_over = |it: &Follower| {
+        let first = named(it, "First")?;
+        first.runs.first().is_some_and(is_over).then_some(first)
+    };
+    let first = client.until("the end of the first one", is_over).await;
+    is_at_limit(&first.runs[0]);
+    assert_eq!(EntryExtra::of(&first).paid_by.as_deref(), Some("Check"));
+    let check = EntryExtra::of(find(&client, "check").unwrap());
+    let of_day = check.cost_of_day.unwrap().nanos;
+    assert_eq!(
+        (check.is_at_limit, of_day),
+        (true, 1_000_000_000 + 2 * 20_000_000)
+    );
+
+    let count = rig.requests().len();
+    stops_at_limit(&later("Third", soon, &[say("Never.")]), "Check");
+    let run = ["automation", "run", "Second"];
+    let run = end(start(&mut agent(&rig, "check", None, &run)));
+    stops_at_limit(&run, "Check");
+    set_clock(&rig, &at("09:59:59"));
+    let left_out = |it: &Follower| EntryExtra::of(&named(it, "Second")?).left_out;
+    let left_out = client.until("a time that's left out", left_out).await;
+    assert_eq!((left_out.count, left_out.why), (1, LeaveReason::Limit));
+    assert_eq!(rig.requests().len(), count);
+    set_clock(&rig, &on(5, "00:00:30"));
+    let is_gone = |it: &Follower| named(it, "Second").is_none().then_some(());
+    client
+        .until("the second one on the next day", is_gone)
+        .await;
+}
+
+/// The agent of a run and another one work for it, and the host is killed again and again. Whatever they have cost
+/// counts, and only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_reply_counts_once_whenever_the_host_dies() {
+    for round in 0..4 {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host();
+        let mut client = follow(&rig).await;
+        rig.hold("ask");
+        rig.hold("tests");
+        let steps = [
+            left("tests", "task"),
+            runs("ask"),
+            say("Asked."),
+            say("Done."),
+        ];
+        let check = define(&rig, "Check", "every day at 9:00", &prompt("Check", &steps));
+        add(&client, "check", check).await.unwrap();
+        set_clock(&rig, &at("08:59:59"));
+        rig.command("ask").await;
+        let steps = (0..12).map(|it| Step {
+            pause: 5,
+            ..runs(&format!("look-{it}"))
+        });
+        let look: Vec<Step> = steps.chain([say("It's fine.")]).collect();
+        let look = prompt("Look at it", &look);
+        let new = ["new", "--id", OTHER, "--no-wait", &look];
+        fine(&end(start(&mut agent(&rig, "check", None, &new))));
+        rig.release("ask");
+        rig.release("tests");
+        for kill in 0..3 {
+            sleep(Duration::from_millis(40 + (round * 53 + kill * 211) % 600)).await;
+            rig.kill_host();
+            rig.start_host();
+        }
+        client = follow(&rig).await;
+        let run = ran(&mut client, "check", 1).await;
+        let mut is_at_work = true;
+        while is_at_work {
+            settle(&mut client).await;
+            let list = client.list().await;
+            is_at_work = list.iter().any(|it| is(it, SessionStatus::InProgress));
+        }
+        let mut sum = 0;
+        for talk in [talk_of(&run), Talk::named(OTHER)] {
+            client.open(&talk, None).await;
+            sum += client.extra(&talk).cost.unwrap().nanos;
+        }
+        let entry = find(&client, "check").unwrap();
+        let counted = about(&entry.runs[0]).cost.unwrap().nanos;
+        let of_day = EntryExtra::of(entry).cost_of_day.unwrap().nanos;
+        assert_eq!((counted, of_day), (sum, sum), "round {round}");
+    }
+}
+
+/// To keep a conversation in the cache costs something each time, so that the user can come back to it. Nobody
+/// comes back to what an agent has asked another one for a run.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_keeps_a_conversation_that_was_only_for_a_run() {
+    let rig = Rig::new();
+    rig.set(&json!({ "keep_cache": true }));
+    fs::write(rig.place.folder.join(script::SHORT_CACHE), "").unwrap();
+    let (mut client, _) = waiting_run(&rig, 100).await;
+    let long = [runs("look"), say("It's fine.")].map(|step| Step {
+        tokens: 80_000,
+        ..step
+    });
+    fine(&end(start(&mut asks(&rig, "check", &long))));
+    settle(&mut client).await;
+    assert_eq!(refreshed(&rig), [""; 0]);
 }

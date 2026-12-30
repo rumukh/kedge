@@ -853,8 +853,11 @@ impl Client {
                 let params: ChangeAutomation = rpc::params(params)?;
                 if let Some(reply) = reply.take() {
                     self.host.work.spawn(async move {
-                        let (action, session) = (&params.action, params.session.as_deref());
-                        reply.send(automations::change(&host, action, session, by).await);
+                        let agent = params.session.map(|session| automations::Agent {
+                            session,
+                            work: params.work.map(PromptId),
+                        });
+                        reply.send(automations::change(&host, &params.action, agent, by).await);
                     });
                 }
             }
@@ -937,10 +940,7 @@ impl Client {
             extension::GIVE_WORK => {
                 let params: GiveWork = rpc::params(params)?;
                 let session = names::session_id(session_name(&params.channel)?);
-                let limit = |work| host.automations.limit_of(PromptId(work));
-                if let Some(limit) = params.work.and_then(limit) {
-                    return Err(Fault::invalid(&*limit.message));
-                }
+                automations::may_go_on(&host, params.work.map(PromptId))?;
                 if let Some(reply) = reply.take() {
                     let wish = Wish {
                         starts_agent: params.is_new,

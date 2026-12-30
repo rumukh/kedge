@@ -99,6 +99,7 @@ impl Player {
             model: None,
             extra: json!({"turn": format!("turn-{number}")}),
             work: None,
+            from_agent: false,
             by: None,
             ended: None,
             silent: None,

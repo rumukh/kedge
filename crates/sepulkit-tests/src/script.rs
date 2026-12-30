@@ -50,6 +50,8 @@ pub struct Step {
     /// Like a command with this name, it doesn't end before the test wants it.
     pub held: Option<String>,
     pub crash: bool,
+    /// The model declines to go on.
+    pub refuses: bool,
     /// Say what the last tool has returned.
     pub repeat_result: bool,
     /// Say what the system prompt is.
@@ -349,6 +351,7 @@ fn write(
             parts.push(AssistantPart::Text(step.say));
         }
         let stop = match calls.is_empty() {
+            _ if step.refuses => StopReason::Refusal,
             true => StopReason::EndTurn,
             false => StopReason::ToolCalls,
         };

@@ -4,7 +4,7 @@ use ahp_types::state::Turn;
 use sepulkit_tests::LINGER;
 
 use super::{
-    later::{is_result, left, result, settle, turn},
+    later::{is_at_limit, is_result, left, result, settle, turn},
     *,
 };
 
@@ -88,6 +88,33 @@ async fn whatever_ends_the_users_own_turn_does_not_end_a_run() {
         rig.release("tests");
         is_result(&ran(&mut client, "run", 1).await, "All are green.", 3);
     }
+}
+
+/// A run fails where the user has a task going on, and where a reminder is about to come. That's nothing to
+/// either of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_of_a_run_holds_up_nobody_else() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    // The next one who asks gets the reply.
+    let refused = Step {
+        fail: 1,
+        error: Some(script::Failure::Rejected("Not like this.".into())),
+        ..say("Yours is through.")
+    };
+    let (mut client, talk) = both_wait(&rig, None, &[say("I'm testing."), refused]).await;
+    let remind = prompt("Remind", &[say("Call Anna.")]);
+    let remind = define_in(&rig, &talk, "Anna", "today at 9:05", &remind);
+    add(&client, "anna", remind).await.unwrap();
+    rig.release("tests");
+    let run = ran(&mut client, "run", 1).await;
+    let has_failed = matches!(run.lifecycle, AutomationRunLifecycle::Failed(_));
+    assert!(has_failed, "{run:?}");
+    rig.release("mine");
+    assert_eq!(turn(&mut client, &talk, 4).await, "Yours is through.");
+    set_clock(&rig, &at("09:04:59"));
+    assert_eq!(turn(&mut client, &talk, 5).await, "Call Anna.");
 }
 
 /// The user stops their agent, and two of their tasks still go on. Then a run comes into the same session.
@@ -192,10 +219,7 @@ async fn the_limit_of_a_run_does_not_stop_the_user() {
     let mut client = follow(&rig).await;
     client.open(&talk, None).await;
     let run = ran(&mut client, "run", 1).await;
-    let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
-        panic!("{run:?}");
-    };
-    assert_eq!(failed.error.error_type, "limit");
+    is_at_limit(&run);
     let four = |it: &Follower| (it.chat(&talk).turns.len() == 4).then_some(());
     client.until("both ends", four).await;
     let turns = client.chat(&talk).turns[2..].iter();
@@ -235,6 +259,31 @@ async fn a_result_stays_until_somebody_has_read_it() {
         let shown = summary_of(&client, &talk).await;
         assert!(!is(&shown, SessionStatus::IsRead) && !is(&shown, SessionStatus::IsArchived));
     }
+}
+
+/// There's something that they haven't read yet, and then a run can't reach the model. It goes on by itself, so
+/// that's no reason to ring, and none to forget what's there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outage_of_a_run_changes_nothing_for_the_user() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(RETRIES, "0")]);
+    let mut client = follow(&rig).await;
+    let mut phone = phone(&rig).await;
+    let talk = client.new_session(&rig).await;
+    client
+        .ask(&talk, &prompt("Work", &[say("All done.")]))
+        .await;
+    until_needed(&mut phone, &[(NeedKind::Done, "All done.")]).await;
+    let look = prompt("Look", &[fails(say(NOTHING))]);
+    let look = define_in(&rig, &talk, "Look", "every hour", &look);
+    add(&client, "look", look).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "look", Some(Waits::Trouble)).await;
+    assert_eq!(needs(&mut phone).await, ["All done."]);
+    set_clock(&rig, &at("09:20:00"));
+    ran(&mut client, "look", 1).await;
+    assert_eq!(needs(&mut phone).await, ["All done."]);
 }
 
 /// Here, it's the user's own task that has a result.

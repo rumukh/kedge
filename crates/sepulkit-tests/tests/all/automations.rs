@@ -109,6 +109,7 @@ async fn change(client: &Follower, action: StateAction) -> Result<ChangedAutomat
         channel: AUTOMATIONS.into(),
         action,
         session: None,
+        work: None,
     };
     client.client.request(CHANGE_AUTOMATION, params).await
 }
@@ -737,13 +738,7 @@ async fn a_session_that_cannot_be_read_for_a_moment_stops_nothing() {
     add(&client, "build", build).await.unwrap();
     rig.kill_host();
 
-    let file = rig.file_of(&talk).display().to_string();
-    let parts = ["", "-wal", "-shm"].map(|end| format!("{file}{end}"));
-    let parts: Vec<&String> = parts.iter().filter(|it| Path::new(it).exists()).collect();
-    for part in &parts {
-        fs::rename(part, format!("{part}.away")).unwrap();
-    }
-    fs::create_dir(&file).unwrap();
+    let file = rig.block_file_of(&talk);
     rig.start_host();
     let mut client = follow(&rig).await;
     set_clock(&rig, &at("08:00:59"));
@@ -756,10 +751,7 @@ async fn a_session_that_cannot_be_read_for_a_moment_stops_nothing() {
     assert_eq!(EntryExtra::of(build).problem, None);
     assert!(build.definition.enabled);
 
-    fs::remove_dir(&file).unwrap();
-    for part in &parts {
-        fs::rename(format!("{part}.away"), part).unwrap();
-    }
+    drop(file);
     rig.file("news.txt", "passed\n");
     set_clock(&rig, &at("08:09:59"));
     let is_gone = |it: &Follower| find(it, "build").is_none().then_some(());
@@ -1560,10 +1552,7 @@ async fn a_run_outlasts_a_disk_that_fails() {
     let session = client.until("its session", begun).await;
     rig.kill_host();
     let id = session.strip_prefix("ahp-session:/").unwrap();
-    let file = rig.place.folder.join("sessions").join(format!("{id}.db"));
-    let aside = file.with_extension("aside");
-    fs::rename(&file, &aside).unwrap();
-    fs::create_dir(&file).unwrap();
+    let file = rig.block_file_of(&Talk::named(id));
     rig.start_host();
     let mut client = follow(&rig).await;
     // It tries for a few seconds.
@@ -1576,8 +1565,7 @@ async fn a_run_outlasts_a_disk_that_fails() {
     let left_out = |it: &Follower| EntryExtra::of(find(it, "builds")?).left_out;
     let left_out = client.until("what was left out", left_out).await;
     assert_eq!(left_out.why, LeaveReason::Running);
-    fs::remove_dir(&file).unwrap();
-    fs::rename(&aside, &file).unwrap();
+    drop(file);
     let run = ran(&mut client, "builds", 1).await;
     assert_eq!(about(&run).said, "That's it.");
     assert_eq!(rig.ledger()["build"].0, 1, "it has never started again");
@@ -1677,8 +1665,8 @@ async fn what_a_device_has_asked_for_is_over_with_it() {
     }
 
     let run = ran(&mut owner, "slow", 1).await;
-    let has_failed = matches!(run.lifecycle, AutomationRunLifecycle::Failed(_));
-    assert!(has_failed && run.primary_session.is_none(), "{run:?}");
+    let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
+    assert!(is_cancelled && run.primary_session.is_none(), "{run:?}");
     // The command has long been through by now.
     sleep(Duration::from_secs(2)).await;
     let own = &find(&owner, "own").unwrap().definition;
@@ -1734,6 +1722,7 @@ async fn what_a_lost_device_has_set_up_never_starts_again() {
         channel: AUTOMATIONS.into(),
         action: StateAction::AutomationCreateRequested(Box::new(new)),
         session: Some(talk.session.clone()),
+        work: None,
     };
     let added = owner
         .client
@@ -1803,6 +1792,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             channel: AUTOMATIONS.into(),
             action: StateAction::AutomationCreateRequested(Box::new(new)),
             session: Some(session.to_owned()),
+            work: None,
         };
         let added = client
             .client
@@ -1841,6 +1831,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             channel: AUTOMATIONS.into(),
             action: StateAction::AutomationUpdateRequested(Box::new(update)),
             session: Some(session.clone()),
+            work: None,
         };
         let changed = client
             .client
@@ -2022,6 +2013,7 @@ async fn the_host_knows_in_which_time_zone_its_user_is() {
         channel: AUTOMATIONS.into(),
         action: StateAction::AutomationCreateRequested(Box::new(new)),
         session: Some(talk.session.clone()),
+        work: None,
     };
     let added: ChangedAutomation = client
         .client

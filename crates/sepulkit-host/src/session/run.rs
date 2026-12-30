@@ -20,7 +20,7 @@ use ahp_types::{
     state::{ResponsePart, SessionStatus, Turn, TurnState},
 };
 use sepulkit_core::{
-    agent::{Event, Input, Left, ModelChoice, Prompt, Status, Stopped, TurnEnd, TurnHead},
+    agent::{Delivery, Event, Input, Left, ModelChoice, Prompt, Status, TurnEnd, TurnHead},
     id::{GrantId, PromptId},
     message::Usage,
     tool::Background,
@@ -40,9 +40,7 @@ use super::{
     summary::{self, RunOf, Unseen},
 };
 use crate::{
-    automations::{
-        ARCHIVED, DELETED, End, News, RAISE_FIRST, Reached, Reporter, Why, end_of, first_line,
-    },
+    automations::{ARCHIVED, DELETED, End, News, Reached, Reporter, Why, end_of, first_line},
     notices, prompts,
     rpc::Fault,
     show,
@@ -418,8 +416,8 @@ impl Open {
     }
 
     /// Its agent is about to go on, and nothing of a run may do so that has reached its limit. The automation
-    /// says that as well, but if the host has just started, the model would have been asked by then. Blocks
-    /// for that moment.
+    /// says that as well, but if the host has just started, the model would have been asked by then. And the
+    /// last host may have died before the automation knew what the last reply has cost. Blocks for a moment.
     pub fn look_at_limits(&mut self) {
         let works = self.agent.agent().works();
         if works.is_empty() {
@@ -427,10 +425,19 @@ impl Open {
         }
         self.host.automations.shown.wait();
         for work in works {
-            if let Some(limit) = self.host.automations.limit_of(work) {
+            let costs = self.costs_of(work).unwrap_or_default();
+            let limit = self.host.automations.limit_with(work, self.id, &costs);
+            if let Some(limit) = limit {
                 self.halt(work, limit);
             }
         }
+    }
+
+    /// What each turn of this work has cost here.
+    fn costs_of(&self, work: PromptId) -> Result<Vec<(PromptId, u64)>, StoreError> {
+        let reader = self.host.store.read(self.id)?;
+        let turns = turns_of(&reader, work)?.into_iter();
+        Ok(turns.map(|head| (head.id, nanos(&head.usage))).collect())
     }
 
     /// This work may not cost anything more today.
@@ -465,13 +472,8 @@ impl Open {
             return Ok(());
         };
         self.host.automations.shown.wait();
-        match self.host.automations.limit_of(work) {
-            Some(limit) => {
-                let limit = limit.message;
-                Err(Fault::invalid(format!("{limit} {RAISE_FIRST}")))
-            }
-            None => Ok(()),
-        }
+        let limit = self.host.automations.limit_of(work);
+        limit.map_or(Ok(()), |limit| Err(Fault::invalid(limit.raise_first())))
     }
 
     /// For a session that was just opened.
@@ -505,18 +507,13 @@ impl Open {
         if waiting.any(|prompt| prompt.id == work) {
             return self.news_of(work, phase);
         }
-        let costs = self.host.store.read(self.id).and_then(|reader| {
-            let turns = turns_of(&reader, work)?;
-            let costs = turns.iter().map(|head| News::Cost {
-                turn: head.id,
-                cost: nanos(&head.usage),
-            });
-            Ok(costs.collect::<Vec<_>>())
-        });
-        let costs = match costs {
-            Ok(costs) => costs,
+        let costs = match self.costs_of(work) {
+            Ok(costs) => costs.into_iter(),
             Err(error) => return vec![self.trouble(&error)],
         };
+        let costs: Vec<News> = costs
+            .map(|(turn, cost)| News::Cost { turn, cost })
+            .collect();
         let news = match self.has_prompt(work) && !costs.is_empty() {
             true => self.news_of(work, phase),
             // It has begun in another session, or it was never here.
@@ -563,16 +560,16 @@ impl Open {
         }))
     }
 
-    /// Whether the user has stopped something in the background that this run was waiting for. So nothing
-    /// comes of it any more.
+    /// Whether the user has stopped something in the background that this run was waiting for, or its device
+    /// was locked out. So nothing comes of it any more.
     fn has_stopped_task(&self, work: PromptId) -> bool {
-        let notes = self.agent.agent().waiting().iter();
-        let ended = notes
-            .filter(|note| note.work == Some(work))
-            .filter_map(|note| note.ended.as_ref());
-        let mut tasks = ended.filter(|ended| ended.what.kind == Background::Task);
-        let by_user = [Stopped::ByUser, Stopped::Archived, Stopped::NoRight];
-        tasks.any(|ended| ended.why.is_some_and(|why| by_user.contains(&why)))
+        let mut notes = self.agent.agent().waiting().iter();
+        notes.any(|note| {
+            let ended = note.ended.as_ref();
+            let is_task = ended.is_some_and(|ended| ended.what.kind == Background::Task);
+            // Otherwise, its end would wake the agent.
+            note.work == Some(work) && is_task && note.delivery == Delivery::Note
+        })
     }
 
     /// `by` is the right that the run has. Whoever loses it ends what goes on with it.
@@ -705,6 +702,7 @@ impl Open {
         summary.status = summary::status(status, false, self.is_archived());
         Unseen {
             need: notices::need(&summary, last, None, self.marks.unseen.as_ref()),
+            is_outage: false,
         }
     }
 
@@ -760,6 +758,7 @@ impl Open {
     /// have to hear it once.
     fn give_up(&mut self, work: PromptId) {
         if self.failed_run() == Some(work) && self.marks.read_before_run.take().is_some() {
+            self.marks.unseen = None;
             self.marks_have_changed();
             if self.marks.read {
                 self.set_run_read(false);
@@ -804,6 +803,10 @@ impl Open {
         if !is_quiet && !goes_on {
             self.marks.unseen = None;
             return;
+        }
+        if let Some(unseen) = self.marks.unseen.as_mut().filter(|_| is_outage) {
+            unseen.is_outage = true;
+            self.marks_have_changed();
         }
         let was_read = was_read == Some(true);
         if was_read {

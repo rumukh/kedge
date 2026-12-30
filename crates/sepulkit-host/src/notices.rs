@@ -182,7 +182,8 @@ fn need_of(store: &Store, listed: &Listed) -> Result<Option<Need>, StoreError> {
 }
 
 /// What a session needs the user for. That's about its last turn, or about the one that's running. But if
-/// that's from an automation that has said nothing new, it's still about what they hadn't seen before.
+/// that's from an automation that has said nothing new, or that waits for the network, it's still about what
+/// they hadn't seen before.
 pub fn need(
     summary: &SessionSummary,
     last: Option<&Turn>,
@@ -191,10 +192,12 @@ pub fn need(
 ) -> Option<Need> {
     let kind = kind(summary.status);
     let is_archived = SessionStatus(summary.status).contains(SessionStatus::IsArchived);
-    if let Some(unseen) = unseen
-        && !is_archived
-        && matches!(kind, None | Some(NeedKind::Done))
-    {
+    let says_nothing = |unseen: &Unseen| match kind {
+        None | Some(NeedKind::Done) => true,
+        Some(NeedKind::Failed) => unseen.is_outage,
+        Some(NeedKind::Asks) => false,
+    };
+    if let Some(unseen) = unseen.filter(|it| !is_archived && says_nothing(it)) {
         return unseen.need.clone();
     }
     let kind = kind?;

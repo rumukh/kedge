@@ -304,6 +304,7 @@ fn go_on_with(
         model,
         extra: Value::Null,
         work: None,
+        from_agent: false,
         by: None,
     };
     let step = agent.handle(now, Input::Prompt(prompt));

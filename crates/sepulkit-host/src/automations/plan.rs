@@ -243,6 +243,13 @@ impl Plan {
         self.next(now).filter(|_| self.is_single())
     }
 
+    pub fn has_higher_limit(&self, than: &Self) -> bool {
+        match (than.limit, self.limit) {
+            (Some(than), Some(limit)) => limit > than,
+            (than, limit) => than.is_some() && limit.is_none(),
+        }
+    }
+
     /// Whether there's only a single time, such as `tomorrow at 18:00`.
     pub fn is_single(&self) -> bool {
         self.once && !self.times.is_empty() && self.times.iter().all(|it| it.cron.is_on_one_day())

@@ -280,13 +280,21 @@ fn a_limit_also_counts_for_what_would_start_later() {
     }
 }
 
-/// Another agent that does the same work has something to say about it.
-fn say_for(work: u128, number: u128, text: &str, delivery: Delivery) -> Input {
+/// Another agent has something to say. If it doesn't work for anybody else, that's about what the user does.
+fn agent_says(work: Option<u128>, number: u128, text: &str, delivery: Delivery) -> Input {
     let Input::Prompt(prompt) = say(number, text, delivery) else {
         unreachable!("it's a prompt")
     };
-    let work = Some(id(work));
-    Input::Prompt(Prompt { work, ..prompt })
+    Input::Prompt(Prompt {
+        work: work.map(id),
+        from_agent: true,
+        ..prompt
+    })
+}
+
+/// It does the same work.
+fn say_for(work: u128, number: u128, text: &str, delivery: Delivery) -> Input {
+    agent_says(Some(work), number, text, delivery)
 }
 
 /// So that work goes on, together with what it has left. Whoever else steers or writes would take over.
@@ -529,6 +537,67 @@ fn whoever_only_wants_it_now_does_not_answer_for_it() {
         assert_eq!(rig.agent.turn(), Some(id(2)));
         assert_eq!(rig.agent.under_way(by).turn, Some(id(2)));
     }
+}
+
+/// Another agent steers, but the turn that's running does the work of somebody else. Only the user may end that.
+#[test]
+fn no_agent_ends_the_turn_of_somebody_else() {
+    // Whose turn is running, and whom the other agent works for.
+    for (turn, agent) in [(None, Some(9)), (Some(1), None), (Some(1), Some(9))] {
+        let mut rig = Rig::new();
+        let build = match turn {
+            Some(_) => run(1, "build"),
+            None => say(1, "build", Delivery::Queue),
+        };
+        rig.send(build).unwrap();
+        rig.reply(vec![call("shell", "{\"n\":1}")]);
+        let build = rig.check(false, None);
+        rig.send(agent_says(agent, 2, "Look here", Delivery::Steer))
+            .unwrap();
+        assert_eq!(rig.runs().len(), 1);
+        assert_eq!(rig.detaches(), None);
+        rig.ran(build, outcome("Built.", false));
+        let sent = rig.reply(vec![text("It's done.")]);
+        assert_eq!(sent.last().unwrap(), "Result: Built.");
+        assert_eq!(rig.ends(), [(id(1), TurnEnd::Completed)]);
+        assert_eq!(rig.hears(), "User: Look here");
+        let works = rig.works().into_iter().map(|(_, work)| work);
+        assert_eq!(works.collect::<Vec<_>>(), [turn.map(id), agent.map(id)]);
+    }
+}
+
+/// The user's other agent writes something in the session where an automation waits for the network. The user
+/// may not even know that it does.
+#[test]
+fn no_agent_takes_over_from_an_automation() {
+    let mut rig = Rig::new();
+    let own = rig.leaves(run(1, "test"), &[Background::Task]);
+    rig.send(say_for(1, 2, "And?", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    let error = error(ModelErrorKind::SignInNeeded, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    rig.send(agent_says(None, 3, "Look here", Delivery::Queue))
+        .unwrap();
+    assert_eq!(rig.hears(), "User: Look here");
+    assert!(rig.agent.is_broken_off(Some(id(1))));
+    rig.end(own[0], "PASS");
+    rig.wait(LATER);
+    assert!(rig.asks_nothing());
+    // Then the automation tries again. Nobody sees that this waits, because it's from Sepulkit.
+    let Input::Prompt(again) = run(4, "Go on") else {
+        unreachable!("it's a prompt")
+    };
+    let again = Prompt {
+        delivery: Delivery::Wake,
+        work: Some(id(1)),
+        ..again
+    };
+    rig.send(Input::Prompt(again)).unwrap();
+    rig.wait(A_MOMENT);
+    let sent = rig.reply(vec![text("ok")]);
+    let last = &sent[sent.len() - 2..];
+    assert_eq!(last, ["Sepulkit: PASS", "User: Go on"]);
+    assert_eq!(rig.agent.left_by(Some(id(1))), Left::Nothing);
 }
 
 /// They've decided how it goes on, and then it's theirs.

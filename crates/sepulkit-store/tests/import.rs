@@ -340,6 +340,7 @@ fn an_import_knows_what_an_agent_has_added() {
         model: None,
         extra: Value::Null,
         work: None,
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,

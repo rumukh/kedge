@@ -672,6 +672,7 @@ impl<D: Disk> World<D> {
             // Clients don't see who has sent it, or whose work it is.
             let shown = |prompt: &Prompt| Prompt {
                 work: None,
+                from_agent: false,
                 by: None,
                 ended: None,
                 silent: None,
@@ -1105,13 +1106,18 @@ impl<D: Disk> World<D> {
                 // Something else begins with it, or another agent has something to say about that.
                 let known = self.client.turns.iter().rev();
                 let known = known.filter_map(|turn| turn.head.work).next();
-                let work = match self.rng.below(20) {
-                    _ if delivery == Delivery::Note => None,
-                    0..9 => Some(id),
-                    9..11 => known,
+                let (work, from_agent) = match self.rng.below(20) {
+                    _ if delivery == Delivery::Note => (None, false),
+                    0..9 => (Some(id), false),
+                    9..11 => (known, true),
                     // An automation goes on with what has failed.
-                    11..14 => self.checks.newest_broken_off(),
-                    _ => None,
+                    11..14 => (self.checks.newest_broken_off(), false),
+                    _ => (None, self.rng.percent(30)),
+                };
+                let goes_on = work.is_some_and(|work| work != id) && !from_agent;
+                let delivery = match goes_on {
+                    true => Delivery::Wake,
+                    false => delivery,
                 };
                 Input::Prompt(Prompt {
                     id,
@@ -1129,6 +1135,7 @@ impl<D: Disk> World<D> {
                     },
                     extra: json!({ "number": number }),
                     work,
+                    from_agent,
                     by: None,
                     ended: None,
                     silent: None,

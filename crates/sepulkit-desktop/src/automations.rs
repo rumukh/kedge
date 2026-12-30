@@ -241,9 +241,18 @@ impl About {
                 }
             }
             Standing::AtLimit => {
-                let text =
-                    "It has used up what it may use in a day. With a higher limit, it goes on.";
-                (news, None, Some((State::Asks, text.into())))
+                let text = match &extra.paid_by {
+                    Some(name) => format!(
+                        "It shares the limit of “{}”, and that's used up for today. With a limit of its \
+                         own, it goes on.",
+                        safe::title(name)
+                    ),
+                    None => {
+                        "It has used up what it may use in a day. With a higher limit, it goes on."
+                            .into()
+                    }
+                };
+                (news, None, Some((State::Asks, text)))
             }
             Standing::Waits => (news, None, None),
             Standing::Paused if is_over(entry, now.timestamp()) => {
@@ -402,7 +411,7 @@ fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> String {
             .map_or(words.clone(), |(it, _)| it.to_owned())
     }
     let limit = limit.map(|limit| grouped(limit as usize));
-    let matters = repeats || extra.is_at_limit;
+    let matters = repeats || extra.is_at_limit && extra.paid_by.is_none();
     let of_all = match &limit {
         Some(_) if !matters => String::new(),
         Some(limit) => format!(", at most {limit} a day"),
@@ -834,6 +843,14 @@ mod tests {
         };
         assert_eq!(used(false), "6 credits today");
         assert_eq!(used(true), "6 of 200 credits today");
+        // It's another one that has used up all of it.
+        let mut own = at("2026-12-30T17:00:00Z");
+        (own["isAtLimit"], own["paidBy"]) = (true.into(), "Nightly".into());
+        own["costOfDay"] = credits(6.0);
+        let shared = about(&self::entry("tomorrow at 18:00", &[], &own));
+        let (why, costs) = (shared.now.unwrap().1, shared.costs);
+        assert!(why.starts_with("It shares the limit of “Nightly”"), "{why}");
+        assert_eq!(costs, "6 credits today");
 
         // Also while it's paused. AHP doesn't say then when it would come next.
         (entry.definition.enabled, entry.next_run_at) = (false, None);

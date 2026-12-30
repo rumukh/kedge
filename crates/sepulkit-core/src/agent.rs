@@ -64,9 +64,9 @@
 //! [broken off](Agent::is_broken_off): nothing of it starts by itself until somebody goes on with it. For
 //! all others, nothing has happened. A work can also have a [limit](Input::Halt), and then its turns fail.
 //!
-//! If somebody stops or steers a turn, or writes something else right after it was broken off, they take
-//! over, and what it has left is theirs. But whoever steers or writes for the same work only goes on with
-//! it.
+//! If the user stops or steers a turn, or writes something else right after it was broken off, they take
+//! over, and what it has left is theirs. Another agent can't do that. Whatever [it writes](Prompt::from_agent)
+//! waits for the end of the turn, unless it's about the same work.
 //!
 //! # Trouble with the server
 //!

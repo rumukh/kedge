@@ -321,6 +321,7 @@ impl Conversation {
             model: self.dice.one_in(5).then(|| choice("n")),
             extra: Value::Null,
             work: None,
+            from_agent: false,
             by: None,
             ended: None,
             silent: None,

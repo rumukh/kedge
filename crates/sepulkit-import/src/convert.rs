@@ -856,6 +856,7 @@ impl<O: Output> Speaker<'_, O> {
                 model: None,
                 extra: extra.clone(),
                 work: None,
+                from_agent: false,
                 by: None,
                 ended: None,
                 silent: None,
