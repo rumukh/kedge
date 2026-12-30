@@ -156,17 +156,26 @@ impl Kinds {
     }
 }
 
-/// What a version of Sepulkit brings along.
-pub fn setup(version: u64, tools: u64, limits: Limits) -> Setup {
+/// What a version of Sepulkit brings along. The rest is up to the user.
+pub fn setup(version: u64, tools: u64, is_trusted: bool, limits: Limits) -> Setup {
     let tool = |name: &str| ToolSpec {
         name: name.into(),
         description: format!("{name}, as of version {tools}"),
         parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
     };
     Setup {
-        system: format!("You are Sepulkit, version {version}.").into(),
+        system: format!("You are Sepulkit, version {version}. {}", trust(is_trusted)).into(),
+        trust: [("somewhere".into(), is_trusted)].into(),
         tools: Arc::from([tool("shell"), tool("read"), tool("edit")]),
         limits,
+    }
+}
+
+/// What the system prompt says about it.
+pub fn trust(is_trusted: bool) -> &'static str {
+    match is_trusted {
+        true => "The user trusts you.",
+        false => "Ask before you do something.",
     }
 }
 

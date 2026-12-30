@@ -126,8 +126,14 @@ static OWN_TOOLS: LazyLock<Vec<(Own, ExtensionTool)>> = LazyLock::new(|| {
             "How to write an extension. It's one TypeScript file and can add tools for you, and for \
              the user commands, panels, hooks, ways to draw code blocks, and themes. It goes live \
              while everything keeps running. Read this before you write one.",
-            json!([{ "name": "example", "type": "string", "enum": guide::examples(),
-                     "optional": true, "description": "Only this example, without the guide" }]),
+            json!([
+                { "name": "for", "type": "array", "items": { "type": "string", "enum": guide::KINDS },
+                  "optional": true,
+                  "description": "What you want to write, so that you only get what you need for that. \
+                                  `panel` also has commands and ways to draw code blocks" },
+                { "name": "example", "type": "string", "enum": guide::examples(),
+                  "optional": true, "description": "Only this example, without the guide" },
+            ]),
         ),
         tool(
             Own::Publish,
@@ -361,6 +367,12 @@ fn text<'a>(input: &'a Value, name: &str) -> &'a str {
     input[name].as_str().unwrap_or_default()
 }
 
+/// What an agent wants to write.
+fn kinds(input: &Value) -> Vec<&str> {
+    let kinds = input["for"].as_array().into_iter().flatten();
+    kinds.filter_map(Value::as_str).collect()
+}
+
 /// The agent only wants to know whether something is wrong with an extension.
 fn is_check(input: &Value) -> bool {
     input["check"] == true
@@ -482,8 +494,10 @@ impl Ext {
                 let extension = text(&input, "extension");
                 match own {
                     Own::Guide => match text(&input, "example") {
-                        "" => allowed("Read how to write extensions", true),
-                        example => allowed(&format!("Read the example {example}"), true),
+                        example if !example.is_empty() && kinds(&input).is_empty() => {
+                            allowed(&format!("Read the example {example}"), true)
+                        }
+                        _ => allowed("Read how to write extensions", true),
                     },
                     Own::Source => allowed(&format!("Get the source of {extension}"), true),
                     Own::Status => allowed(&format!("Look at the state of {extension}"), true),
@@ -669,8 +683,9 @@ impl Ext {
             Own::Publish => return self.publish(input, context).await,
             Own::Show => return self.show(extension, input, context).await,
             Own::Guide => {
-                let example = guide::example(text(input, "example"));
-                Ok(example.unwrap_or_else(|| guide::text(&context.scratch)))
+                let (kinds, example) = (kinds(input), text(input, "example"));
+                let example_alone = guide::example(example).filter(|_| kinds.is_empty());
+                Ok(example_alone.unwrap_or_else(|| guide::text(&context.scratch, &kinds, example)))
             }
             Own::Source => self.source(extension, version(input), context).await,
             Own::Status => self.status(extension).await,

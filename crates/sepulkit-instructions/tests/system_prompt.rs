@@ -253,6 +253,145 @@ fn a_project_reaches_from_the_repository_to_the_folder() {
     }
 }
 
+/// Nearly half of the projects with something for agents have one, and some have nothing else.
+#[test]
+fn claude_md_counts_where_theres_no_agents_md() {
+    let computer = Computer::new();
+    computer.folder("work/.git");
+    computer.write("work/AGENTS.md", "root");
+    computer.write("work/CLAUDE.md", "never");
+    computer.write("work/part/CLAUDE.md", "part");
+    computer.write("work/part/.github/copilot-instructions.md", "part, copilot");
+    let look = |trusted: &[&str]| {
+        let prompt = computer.prompt_if("work/part", trusted);
+        assert!(!prompt.text.contains("never"));
+        (
+            computer.names(&prompt.instructions),
+            computer.left_out(&prompt),
+        )
+    };
+    let (used, left_out) = look(&["work"]);
+    let expected = [
+        "/work/AGENTS.md",
+        "/work/part/.github/copilot-instructions.md",
+        "/work/part/CLAUDE.md",
+    ];
+    assert_eq!(
+        (&used[..], left_out),
+        (&expected.map(String::from)[..], vec![])
+    );
+    let (used, left_out) = look(&[]);
+    let expected = [
+        "/work/part/CLAUDE.md",
+        "/work/part/.github/copilot-instructions.md",
+        "/work/AGENTS.md",
+    ];
+    let expected = expected.map(|file| format!("{file}: You don't trust the folder that it's in."));
+    assert_eq!((used, &left_out[..]), (vec![], &expected[..]));
+
+    // Whatever is wrong with the other one, the user has to hear of it.
+    computer.write("work/AGENTS.md", b"a\0b");
+    let expected = ["/work/AGENTS.md: It isn't text in UTF-8."];
+    assert_eq!(look(&["work"]).1, expected);
+    computer.write("work/AGENTS.md", "");
+    assert_eq!(look(&["work"]).1, [] as [String; 0]);
+}
+
+/// With `@`, Claude Code takes in another file. For it alone, that's how a project says where its
+/// instructions are.
+#[test]
+fn a_claude_md_can_lead_to_another_file() {
+    let computer = Computer::new();
+    computer.folder("work/repo/.git");
+    computer.write("work/repo/docs/rules.md", "Be nice.");
+    computer.write("work/repo/.github/copilot-instructions.md", "Be brief.");
+    computer.write("friend/rules.md", "Be careful.");
+    computer.write("work/repo/part/CLAUDE.md", "@../CLAUDE.md");
+    let untrusted = "It leads to /friend, which you don't trust.";
+    let part = "/work/repo/part/CLAUDE.md is used instead.";
+    let copilot = "/work/repo/.github/copilot-instructions.md";
+    let root = "/work/repo/CLAUDE.md";
+    for (content, rule, left_out) in [
+        ("@docs/rules.md", "Be nice.", vec![(root, part)]),
+        (
+            "@./docs/../docs/rules.md\n",
+            "@./docs/../docs/rules.md",
+            vec![(root, part)],
+        ),
+        // It's there anyway, and once is enough.
+        (
+            "@.github/copilot-instructions.md",
+            "Be brief.",
+            vec![(root, part), (copilot, part)],
+        ),
+        (
+            "@../../friend/rules.md",
+            "Be brief.",
+            vec![("/work/repo/part/CLAUDE.md", untrusted), (root, untrusted)],
+        ),
+        ("@AGENTS.md", "@AGENTS.md", vec![(root, part)]),
+        (
+            "See @docs/rules.md.",
+            "See @docs/rules.md.",
+            vec![(root, part)],
+        ),
+    ] {
+        computer.write("work/repo/CLAUDE.md", content);
+        let prompt = computer.prompt("work/repo/part");
+        let rule = format!("\n{rule}\n</instructions>");
+        assert_eq!(prompt.text.matches(&rule).count(), 1, "{content}");
+        assert!(!prompt.text.contains("careful"));
+        let left_out = left_out.iter().map(|(file, why)| format!("{file}: {why}"));
+        let left_out: Vec<String> = left_out.collect();
+        assert_eq!(computer.left_out(&prompt), left_out, "{content}");
+    }
+
+    // Elsewhere, it's text like any other.
+    computer.write("work/repo/AGENTS.md", "@docs/rules.md");
+    let prompt = computer.prompt("work/repo");
+    assert!(prompt.text.contains("\n@docs/rules.md\n</instructions>"));
+}
+
+/// If the user changes their mind about one of these, there may be other instructions.
+#[test]
+fn it_says_which_folders_it_has_asked_about() {
+    let computer = Computer::new();
+    computer.folder("work/big/.git");
+    computer.write("work/big/AGENTS.md", "root");
+    computer.folder("work/big/part");
+    computer.skill("shared", "bake", "Bakes a cake.");
+    let link = computer.path("work/big/.agents/skills");
+    link_folder(&computer.path("shared"), &link);
+    let asked = |trusted: &[&str]| {
+        let prompt = computer.prompt_if("work/big/part", trusted);
+        let trust = prompt.trust.iter();
+        let trust = trust.map(|(folder, is_trusted)| (computer.plain(folder), *is_trusted));
+        trust.collect::<Vec<_>>()
+    };
+    let expected = |folders: &[(&str, bool)]| {
+        let folders = folders.iter();
+        let folders = folders.map(|(folder, is_trusted)| ((*folder).to_owned(), *is_trusted));
+        folders.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        asked(&[]),
+        expected(&[("/work/big", false), ("/work/big/part", false)])
+    );
+    assert_eq!(
+        asked(&["work/big/part"]),
+        expected(&[("/work/big", false), ("/work/big/part", true)])
+    );
+    // It leads out of the project, so that folder counts, too.
+    assert_eq!(
+        asked(&["work"]),
+        expected(&[
+            ("/shared", false),
+            ("/work/big", true),
+            ("/work/big/part", true)
+        ])
+    );
+}
+
 #[test]
 fn nothing_comes_from_a_folder_that_isnt_trusted() {
     let computer = Computer::new();
@@ -264,7 +403,7 @@ fn nothing_comes_from_a_folder_that_isnt_trusted() {
     // It has the last word, whatever the user's own instructions say in general.
     let (before, trust) = empty.text.split_once("\n# Trust\n").unwrap();
     assert!(before.contains("The user's own."));
-    assert!(trust.contains("The user hasn't said yet"));
+    assert!(trust.contains("The user hasn't said that they trust this folder"));
     assert_eq!(empty.left_out, []);
     // Nor does the agent hear that it should look for them.
     let hint = "look for an `AGENTS.md`";
@@ -313,7 +452,7 @@ fn nothing_comes_from_a_folder_that_isnt_trusted() {
     let not_trusted = part.left_out.iter();
     let not_trusted = not_trusted.filter(|it| it.reason == Reason::NotTrusted);
     assert_eq!(not_trusted.count(), 5);
-    assert!(!part.text.contains("The user hasn't said yet"));
+    assert!(!part.text.contains("\n# Trust\n"));
 }
 
 /// Sessions without a project are in the user's home folder.
@@ -1029,6 +1168,10 @@ enum Fate {
 /// Puts something good or bad in the place of a file.
 fn put(computer: &Computer, path: &str, good: &str, dice: &mut Dice) -> Fate {
     let write = |content: &[u8]| computer.write(path, content);
+    let lead_to = |target: &str| match path.ends_with("/CLAUDE.md") {
+        true => write(format!("@{target}").as_bytes()),
+        false => write(target.as_bytes()),
+    };
     let outside = format!("elsewhere/{path}");
     let to_outside = "../".repeat(path.matches('/').count()) + &outside;
     match dice.roll(15) {
@@ -1037,7 +1180,7 @@ fn put(computer: &Computer, path: &str, good: &str, dice: &mut Dice) -> Fate {
         6 => {
             computer.write(&format!("{path}.real"), good);
             let name = path.rsplit('/').next().unwrap();
-            write(format!("{name}.real").as_bytes());
+            lead_to(&format!("{name}.real"));
         }
         7 => return Fate::Ignored,
         8 => {
@@ -1054,7 +1197,7 @@ fn put(computer: &Computer, path: &str, good: &str, dice: &mut Dice) -> Fate {
         }
         11 | 12 => {
             computer.write(&outside, good);
-            write(to_outside.as_bytes());
+            lead_to(&to_outside);
             return Fate::Outside;
         }
         13 => {
@@ -1103,11 +1246,18 @@ fn everything_is_used_or_reported() {
         for folder in project {
             files.push(format!("{folder}/.github/copilot-instructions.md"));
             files.push(format!("{folder}/AGENTS.md"));
+            files.push(format!("{folder}/CLAUDE.md"));
         }
         let mut used = Vec::new();
         let mut reported = Vec::new();
+        let mut before = Fate::Ignored;
         for (index, file) in files.iter().enumerate() {
-            let fate = put(&computer, file, &format!("Rule {index}\nof all"), &mut dice);
+            let mut fate = put(&computer, file, &format!("Rule {index}\nof all"), &mut dice);
+            // Nobody looks at it if there's an `AGENTS.md`, whatever is in that.
+            if file.ends_with("/CLAUDE.md") && before != Fate::Ignored {
+                fate = Fate::Ignored;
+            }
+            before = fate;
             match fate {
                 Fate::Used if is_trusted(file) => used.push(format!("/{file}")),
                 Fate::Outside if is_users(file) => used.push(format!("/{file}")),

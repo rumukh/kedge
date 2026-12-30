@@ -13,6 +13,7 @@
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 //! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
+//! | [`FIND_CALLS`] | A chat only has the calls of the turns that a client has loaded. This finds each one in a session, also by the end of its ID |
 //! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
@@ -227,6 +228,46 @@ pub struct FoundFile {
     /// From the folder on, with `/`.
     pub path: String,
     pub is_folder: bool,
+}
+
+/// A request with [`FindCalls`], answered with [`FoundCalls`]. It's for calls that have ended, also those
+/// from long before the turns that a client has.
+///
+/// Where an old output was cleared from a conversation, its agent only sees how the ID ends.
+pub const FIND_CALLS: &str = "x-sepulkit/findCalls";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindCalls {
+    /// The chat.
+    pub channel: Uri,
+    /// How the ID of the call ends. Without it, all calls are meant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_ends_with: Option<String>,
+    /// The ID of a call. Then it's only about those that have ended before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// How many to return.
+    pub most: u32,
+}
+
+/// There may be fewer than the client wants. For more, it asks again with the last one of these in
+/// `before`, until there are none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundCalls {
+    /// The newest ones first.
+    pub calls: Vec<FoundCall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundCall {
+    pub id: String,
+    pub title: String,
+    pub ended_at: String,
+    /// `resourceRead` has everything that the agent got to see of it.
+    pub output: Uri,
 }
 
 /// A request with [`ReadImage`], answered with [`SmallerImage`]. It's for images of conversations, and
@@ -793,6 +834,8 @@ fn is_zero(count: &u32) -> bool {
 pub enum StretchReason {
     /// Sepulkit has other tools now.
     NewTools,
+    /// The user has changed their mind about which folders they trust, so other instructions count.
+    NewTrust,
     /// The server had rejected the conversation, or the model had kept refusing to go on. So
     /// whatever could be the reason was taken out.
     Repair,
@@ -897,6 +940,7 @@ mod tests {
         let stretch = json!({ "kind": "freshStretch", "cleared": 3, "summarised": false });
         for (why, expected) in [
             ("newTools", StretchReason::NewTools),
+            ("newTrust", StretchReason::NewTrust),
             ("something new", StretchReason::Full),
         ] {
             let mut note = stretch.clone();

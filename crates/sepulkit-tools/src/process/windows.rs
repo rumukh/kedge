@@ -73,9 +73,10 @@ const LOOK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 100 } else
 pub enum Progress {
     /// Its command doesn't run yet.
     Starting,
-    Running,
+    /// It runs in the process with the number `shell`.
+    Running { shell: usize },
     /// Only the cleaning up is missing, and there's no need to wait for that.
-    Done(i32),
+    Done { shell: usize, code: i32 },
 }
 
 /// Dropping this ends the program and everything it has started.
@@ -302,13 +303,13 @@ impl Running {
                     self.notes.take(|bytes| keep(&mut notes, bytes));
                     match progress(&notes) {
                         Progress::Starting => {}
-                        Progress::Running => {
+                        Progress::Running { .. } => {
                             if mem::take(&mut is_starting) {
                                 deadline = Instant::now() + limits.1;
                                 self.go_ahead(false);
                             }
                         }
-                        Progress::Done(code) => break End::Exited(code),
+                        Progress::Done { code, .. } => break End::Exited(code),
                     }
                     self.notes.start();
                 }
@@ -327,6 +328,12 @@ impl Running {
         drop(message);
         // The next command waits for it, see `settle`.
         self.go_ahead(true);
+        let left_running = match (end, progress(&notes)) {
+            (End::Exited(_), Progress::Running { shell } | Progress::Done { shell, .. }) => {
+                self.family.left_running_by(shell)
+            }
+            _ => Vec::new(),
+        };
         let survivors = !self.family.end();
         if !survivors {
             leaving().append(&mut self.family.leaving);
@@ -336,7 +343,7 @@ impl Running {
         // closed, because another thread may have started a program at the wrong moment, which
         // then got a copy of the other end.
         self.notes.take_rest(|bytes| keep(&mut notes, bytes));
-        if let (End::Exited(_), Progress::Done(code)) = (end, progress(&notes)) {
+        if let (End::Exited(_), Progress::Done { code, .. }) = (end, progress(&notes)) {
             // It was gone before we had read this. Its own exit code says less.
             end = End::Exited(code);
         }
@@ -346,6 +353,7 @@ impl Running {
             end,
             notes,
             survivors,
+            left_running,
         })
     }
 }

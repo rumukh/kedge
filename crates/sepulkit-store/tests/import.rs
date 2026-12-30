@@ -176,6 +176,74 @@ fn a_new_session_only_counts_when_its_complete() {
 }
 
 #[test]
+fn a_call_is_found_by_the_end_of_its_id() {
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    let import = store.import(SESSION).unwrap();
+    let mut session = import.new_session().unwrap();
+    // Two of the IDs end the same.
+    let numbers = [0x2b_68b7, 0xa2b_68b7, 0xffff];
+    for (at, number) in (1..).zip(numbers) {
+        let call = ExecutionId(Uuid::from_u128(number));
+        let mut entries = turn(number);
+        let about = match number {
+            0x2b_68b7 => Some(Record::CallStarted {
+                call,
+                title: "Run it".into(),
+                read_only: false,
+            }),
+            // Nobody has allowed it.
+            0xa2b_68b7 => Some(Record::ApprovalWanted {
+                call,
+                title: "Delete it".into(),
+                read_only: false,
+                reason: String::new(),
+                details: Value::Null,
+            }),
+            // It never came that far.
+            _ => None,
+        };
+        let about = about.map(|record| Entry { at: NOW, record });
+        entries.splice(2..2, about);
+        entries.last_mut().unwrap().at = NOW + Duration::from_secs(at);
+        session.add(&entries).unwrap();
+        let end = turn_end(number, TurnEnd::Completed);
+        session.add(&[end]).unwrap();
+    }
+    session.finish(&info(SESSION, "A"), &json!(1)).unwrap();
+    drop(import);
+
+    let reader = store.read(SESSION).unwrap();
+    let find = |end: Option<&str>, before: Option<u128>, newest: usize| {
+        let before = before.map(|number| ExecutionId(Uuid::from_u128(number)));
+        let calls = reader.calls(end, before, newest).unwrap().into_iter();
+        let calls = calls.map(|call| {
+            let seconds = call.ended.since(NOW).as_secs();
+            (call.id.0.as_u128(), call.title, seconds)
+        });
+        calls.collect::<Vec<_>>()
+    };
+    let all = [
+        (numbers[2], "shell".to_owned(), 3),
+        (numbers[1], "Delete it".to_owned(), 2),
+        (numbers[0], "Run it".to_owned(), 1),
+    ];
+    assert_eq!(find(None, None, 9), all);
+    assert_eq!(find(None, None, 2), all[..2]);
+    assert_eq!(find(None, Some(numbers[1]), 9), all[2..]);
+    assert_eq!(find(None, Some(5), 9), []);
+    assert_eq!(find(Some("2b68b7"), None, 9), all[1..]);
+    assert_eq!(find(Some("2b68b7"), None, 1), all[1..2]);
+    assert_eq!(find(Some("2b68b7"), Some(numbers[1]), 9), all[2..]);
+    assert_eq!(find(Some("a2b68b7"), None, 9), all[1..2]);
+    let whole = Uuid::from_u128(numbers[0]).to_string();
+    assert_eq!(find(Some(&whole), None, 9), all[2..]);
+    for nothing in ["", "%", "_", "2B68B7", "2b68b", &format!("0{whole}")] {
+        assert_eq!(find(Some(nothing), None, 9), [], "{nothing}");
+    }
+}
+
+#[test]
 fn readers_see_all_of_an_import_or_nothing() {
     let folder = temporary_folder();
     let store = open(folder.path());
@@ -245,6 +313,7 @@ fn an_import_knows_what_an_agent_has_added() {
 
     let setup = || Setup {
         system: "You are Sepulkit.".into(),
+        trust: Default::default(),
         tools: Arc::from([]),
         limits: Limits::default(),
     };

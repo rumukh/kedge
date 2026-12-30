@@ -10,10 +10,10 @@ use sepulkit_core::{
 use serde_json::Value;
 
 use crate::{
-    Branch, SessionInfo, Since, Spent, StoreError,
+    Branch, CallHead, SessionInfo, Since, Spent, StoreError,
     file::{
-        SessionFile, read_branches, read_call, read_cost, read_heads, read_info, read_kept,
-        read_turn,
+        SessionFile, read_branches, read_call, read_call_heads, read_cost, read_heads, read_info,
+        read_kept, read_turn,
     },
     import::since,
 };
@@ -86,6 +86,17 @@ impl Reader {
     /// in the usage of the turn. Turns without that are missing.
     pub fn costs_of_keeping(&self) -> Result<HashMap<PromptId, Cost>, StoreError> {
         read_kept(self.0.db())
+    }
+
+    /// Calls that have ended, the newest first: all, or those whose ID ends like this. If there's a
+    /// call in `before`, they have ended before that one.
+    pub fn calls(
+        &self,
+        id_ends_with: Option<&str>,
+        before: Option<ExecutionId>,
+        newest: usize,
+    ) -> Result<Vec<CallHead>, StoreError> {
+        read_call_heads(self.0.db(), id_ends_with, before, newest)
     }
 
     /// Everything a call has returned. `None` if it hasn't ended.

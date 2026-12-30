@@ -53,6 +53,15 @@ pub fn short_id(uri: &str) -> Option<&str> {
     id(uri).map(|id| id.get(..ID).unwrap_or(id))
 }
 
+/// The same for the image that the host names in this line of an output, because text has no place
+/// for it.
+pub fn in_line(line: &str) -> Option<&str> {
+    let uri = line.trim_end().strip_prefix('[')?.strip_suffix(']')?;
+    // It's a hash. Anything else is only text that looks like this.
+    let is_hash = |id: &str| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit());
+    id(uri).filter(|id| is_hash(id)).and_then(|_| short_id(uri))
+}
+
 impl Image {
     /// In a line.
     pub fn describe(&self) -> String {

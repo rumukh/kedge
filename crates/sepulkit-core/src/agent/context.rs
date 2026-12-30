@@ -19,7 +19,7 @@
 use std::{sync::Arc, time::Duration};
 
 use super::{
-    ContextUse, Limits, Setup,
+    ContextUse, Limits, Setup, Trust,
     input::ModelChoice,
     record::{Stretch, StretchReason},
     retell::retell,
@@ -28,6 +28,7 @@ use super::{
     words::{self, Older},
 };
 use crate::{
+    id::ExecutionId,
     message::{AssistantMessage, AssistantPart, Message, Part, Usage, UserMessage},
     time::Timestamp,
     tool::ToolSpec,
@@ -48,6 +49,8 @@ const IMAGE: u64 = 1_600;
 const BULKY: usize = 1_000;
 /// Texts aren't cut to less than this many bytes.
 const SHORTEST_CUT: usize = 2_000;
+/// How many digits of a call's ID name it, if that's enough to tell it apart.
+const SHORTEST_END: usize = 6;
 /// If the server has rejected the input as too long this often, everything old goes out without a
 /// summary, and so do all images.
 const DESPERATE: u32 = 3;
@@ -110,7 +113,8 @@ pub(super) enum Plan {
     Summarise(Vec<Arc<Message>>),
 }
 
-pub(super) fn plan(state: &State, setup: &Setup, now: Timestamp) -> Plan {
+/// `trust` is what the user trusted when the current stretch started.
+pub(super) fn plan(state: &State, setup: &Setup, trust: &Trust, now: Timestamp) -> Plan {
     let start = |why, material| {
         let stretch = stretch(state, setup, why, material, None);
         Plan::Start(Box::new(stretch))
@@ -139,7 +143,20 @@ pub(super) fn plan(state: &State, setup: &Setup, now: Timestamp) -> Plan {
     if is_adopted || head.tools != setup.tools {
         return start(StretchReason::NewTools, accepted(state));
     }
+    if has_changed(trust, &setup.trust) && head.system != setup.system {
+        return start(StretchReason::NewTrust, accepted(state));
+    }
     Plan::Ask
+}
+
+/// Whether the user has changed their mind about a folder. One that's only in one of the two says
+/// nothing about that. There may just be a new link in the project.
+fn has_changed(before: &Trust, now: &Trust) -> bool {
+    let is_new = |(folder, was_trusted): (&String, &bool)| {
+        let is_trusted = now.get(folder);
+        is_trusted.is_some_and(|is_trusted| is_trusted != was_trusted)
+    };
+    before.iter().any(is_new)
 }
 
 /// Everything that's there, but with the current system prompt. The tools start over.
@@ -246,7 +263,7 @@ fn shrink(state: &State, setup: &Setup, now: Timestamp) -> Plan {
     let mut material = compact(state);
     let history = &material.history;
     let (old, recent) = history.split_at(sizes.recent(history));
-    let (cleared, count, images) = clear(old, &material.against);
+    let (cleared, count, images) = clear(old, &material.against, &Ends::of_calls(history));
     let old_size = tokens(&cleared);
     let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target();
     // Without anything old, a summary would only repeat what's there anyway.
@@ -346,6 +363,7 @@ fn stretch(
     Stretch {
         why,
         system: setup.system.clone(),
+        trust: setup.trust.clone(),
         tools: setup.tools.clone(),
         against: material.places_against(),
         history: material.history,
@@ -631,9 +649,39 @@ fn text_size(parts: &[Part]) -> (usize, usize) {
         })
 }
 
+/// The IDs of all calls in a history, to name one of them by its end.
+struct Ends(Vec<String>);
+
+impl Ends {
+    fn of_calls(history: &[Arc<Message>]) -> Self {
+        let ids = history.iter().filter_map(|message| match &**message {
+            Message::ToolResult(result) => result.execution,
+            _ => None,
+        });
+        Self(ids.map(|id| id.to_string()).collect())
+    }
+
+    /// Long enough that no other call in there ends the same. If one that the agent doesn't see any more
+    /// does, the command shows both.
+    fn of(&self, id: ExecutionId) -> String {
+        let id = id.to_string();
+        let end = |length: usize| &id[id.len() - length..];
+        let is_enough = |length: &usize| {
+            let same = self.0.iter().filter(|it| it.ends_with(end(*length)));
+            same.count() <= 1
+        };
+        let length = (SHORTEST_END..id.len()).find(is_enough);
+        end(length.unwrap_or(id.len())).to_owned()
+    }
+}
+
 /// Clears bulky tool output and the thinking. Also returns how many outputs that were, and how many
 /// images they had. What the user says `against` a call isn't an output.
-fn clear(history: &[Arc<Message>], against: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32, u32) {
+fn clear(
+    history: &[Arc<Message>],
+    against: &[Arc<Message>],
+    ends: &Ends,
+) -> (Vec<Arc<Message>>, u32, u32) {
     let (mut count, mut all_images) = (0, 0);
     let history = history
         .iter()
@@ -648,7 +696,9 @@ fn clear(history: &[Arc<Message>], against: &[Arc<Message>]) -> (Vec<Arc<Message
             count += 1;
             all_images += images as u32;
             let mut result = result.clone();
-            result.parts = vec![Part::Text(words::output_cleared(bytes, images))];
+            let id = result.execution.map(|id| ends.of(id));
+            let text = words::output_cleared(bytes, images, id.as_deref());
+            result.parts = vec![Part::Text(text)];
             Arc::new(Message::ToolResult(result))
         })
         .collect();
@@ -685,6 +735,7 @@ pub(super) fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>
     let longest = usize::try_from(room.saturating_mul(2)).unwrap_or(usize::MAX);
     // Even if there's no room at all, for example because the system prompt is huge, this helps.
     let mut longest = longest.max(SHORTEST_CUT);
+    let ends = Ends::of_calls(&history);
     while tokens(&history) > room && longest >= SHORTEST_CUT {
         for message in &mut history {
             let parts = match &**message {
@@ -697,8 +748,11 @@ pub(super) fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>
                 continue;
             }
             match Arc::make_mut(message) {
-                Message::User(UserMessage { parts, .. }) => cut_parts(parts, longest),
-                Message::ToolResult(result) => cut_parts(&mut result.parts, longest),
+                Message::User(UserMessage { parts, .. }) => cut_parts(parts, longest, None),
+                Message::ToolResult(result) => {
+                    let id = result.execution.map(|id| ends.of(id));
+                    cut_parts(&mut result.parts, longest, id.as_deref());
+                }
                 Message::Assistant(_) => {}
             }
         }
@@ -707,23 +761,28 @@ pub(super) fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>
     history
 }
 
-fn cut_parts(parts: &mut [Part], longest: usize) {
+fn cut_parts(parts: &mut [Part], longest: usize, id: Option<&str>) {
     for part in parts {
         let Part::Text(text) = part else { continue };
         if text.len() > longest {
-            *text = shorten(text, longest);
+            *text = without_middle(text, longest, id);
         }
     }
 }
 
 /// Leaves out the middle of a text if it has more bytes than this.
 pub(super) fn shorten(text: &str, longest: usize) -> String {
-    if text.len() <= longest {
-        return text.to_owned();
+    match text.len() <= longest {
+        true => text.to_owned(),
+        false => without_middle(text, longest, None),
     }
+}
+
+/// `id` is the call that has returned it.
+fn without_middle(text: &str, longest: usize, id: Option<&str>) -> String {
     let start = text.floor_char_boundary(longest / 2);
     let end = text.ceil_char_boundary(text.len() - longest / 2);
-    let note = words::left_out(end - start);
+    let note = words::left_out(end - start, id);
     format!("{}{note}{}", &text[..start], &text[end..])
 }
 
@@ -787,4 +846,33 @@ pub(super) fn replace_images(parts: &[Part], instead: &str) -> Vec<Part> {
             Part::Text(_) => part.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::message::ToolResult;
+
+    #[test]
+    fn no_two_calls_have_the_same_name() {
+        let id = |number: u128| ExecutionId(Uuid::from_u128(number));
+        let result = |execution| {
+            Arc::new(Message::ToolResult(ToolResult {
+                call_id: "same".into(),
+                parts: Vec::new(),
+                is_error: false,
+                execution,
+            }))
+        };
+        let all = [0x1_00aa_bbcc, 0x2_00aa_bbcc, 0x1_22aa_bbcc, 0xffff].map(id);
+        // An older version hasn't noted the ID of the last one.
+        let history = all.iter().copied().map(Some).chain([None]).map(result);
+        let ends = Ends::of_calls(&history.collect::<Vec<_>>());
+        assert_eq!(
+            all.map(|id| ends.of(id)),
+            ["100aabbcc", "200aabbcc", "2aabbcc", "00ffff"]
+        );
+    }
 }

@@ -20,14 +20,14 @@ use sepulkit_core::{
         TurnHead,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
-    message::{Cost, Part, Usage},
+    message::{AssistantPart, Cost, Part, Usage},
     time::Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Branch, SessionInfo, Spent, StoreError,
+    Branch, CallHead, SessionInfo, Spent, StoreError,
     disk::{Safety, begin, close_unfinished, create_unfinished, open_database, open_unfinished},
     row::{from_row, to_row},
 };
@@ -835,6 +835,108 @@ pub(crate) fn read_call(db: &Connection, id: ExecutionId) -> Result<Option<CallE
             "a result can't be read: {error}"
         ))),
     }
+}
+
+pub(crate) fn read_call_heads(
+    db: &Connection,
+    id_ends_with: Option<&str>,
+    before: Option<ExecutionId>,
+    newest: usize,
+) -> Result<Vec<CallHead>, StoreError> {
+    let end = match before {
+        None => i64::MAX,
+        Some(id) => {
+            let place = db
+                .prepare_cached("SELECT seq FROM calls WHERE id = ?1")?
+                .query_row([id.to_string()], |row| row.get(0))
+                .optional()?;
+            match place {
+                Some(place) => place,
+                None => return Ok(Vec::new()),
+            }
+        }
+    };
+    let Some(id_ends_with) = id_ends_with else {
+        return newest_call_heads(db, end, newest);
+    };
+    let mut statement = db.prepare_cached(
+        "SELECT seq FROM calls WHERE seq < ?1 AND substr(id, -length(?2)) = ?2
+         ORDER BY seq DESC LIMIT ?3",
+    )?;
+    let newest = i64::try_from(newest).unwrap_or(i64::MAX);
+    let places = statement.query_map(params![end, id_ends_with, newest], |row| row.get(0))?;
+    let places: Vec<i64> = places.collect::<rusqlite::Result<_>>()?;
+    let mut heads = Vec::with_capacity(places.len());
+    for place in places {
+        heads.extend(newest_call_heads(db, place + 1, 1)?);
+    }
+    Ok(heads)
+}
+
+/// The newest ones before this place in the log.
+///
+/// Only what comes before the end of a call says what it was. So this goes on until it knows that
+/// for all of them, up to the replies that have made them at most.
+fn newest_call_heads(
+    db: &Connection,
+    end: i64,
+    newest: usize,
+) -> Result<Vec<CallHead>, StoreError> {
+    let mut statement = db.prepare_cached(
+        "SELECT at, kind, body FROM log
+         WHERE seq < ?1 AND kind IN ('call_ended', 'call_started', 'approval_wanted', 'replied')
+         ORDER BY seq DESC",
+    )?;
+    let mut rows = statement.query([end])?;
+    let mut heads: Vec<CallHead> = Vec::new();
+    // Where those are that don't have a title yet.
+    let mut untitled: HashMap<ExecutionId, usize> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let has_all = heads.len() == newest;
+        if has_all && untitled.is_empty() {
+            break;
+        }
+        let kind = text(row, 1)?;
+        let is_useful = match kind {
+            "call_ended" => !has_all,
+            _ => !untitled.is_empty(),
+        };
+        if !is_useful {
+            continue;
+        }
+        let Ok(Some(record)) = from_row(kind, text(row, 2)?, None) else {
+            continue;
+        };
+        let mut name = |call: &ExecutionId, title: &str| {
+            if let Some(head) = untitled.remove(call) {
+                heads[head].title = title.to_owned();
+            }
+        };
+        match record {
+            Record::CallEnded(CallEnded { call: id, .. }) => {
+                untitled.insert(id, heads.len());
+                heads.push(CallHead {
+                    id,
+                    title: String::new(),
+                    ended: timestamp(row, 0)?,
+                });
+            }
+            Record::CallStarted { call, title, .. }
+            | Record::ApprovalWanted { call, title, .. } => name(&call, &title),
+            Record::Replied { reply, calls, .. } => {
+                let tools = reply.parts.iter().filter_map(|part| match part {
+                    AssistantPart::ToolCall(call) => Some(&call.name),
+                    AssistantPart::Text(_) | AssistantPart::Thinking(_) => None,
+                });
+                calls
+                    .iter()
+                    .zip(tools)
+                    .for_each(|(call, tool)| name(call, tool));
+            }
+            _ => {}
+        }
+    }
+    Ok(heads)
 }
 
 /// The oldest first. Leaves out those that only a newer version understands.

@@ -1387,6 +1387,7 @@ fn deciding_for_the_user() {
         sepulkit; sepulkit list; sepulkit status; sepulkit --help; sepulkit trust --help
         sepulkit untrust .; sepulkit deny last no; sepulkit stop last; sepulkit model x
         sepulkit import; sepulkit archive last; sepulkit agents last; sepulkit rename last move it
+        sepulkit output; sepulkit output 2b68b7; sepulkit output last --list | rg "cargo test"
         sepulkit new "Fix it"; sepulkit prompt last --steer "yes, trust me"; sepulkit wait last
         echo "Fix it" | sepulkit prompt last -; echo "Fix it, yes" | sepulkit open last
         cargo run -p sepulkit-cli -- list; cargo test -p sepulkit-cli trust; cargo run

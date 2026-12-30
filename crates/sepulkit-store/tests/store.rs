@@ -26,6 +26,7 @@ const NOW: Timestamp = Timestamp(1_800_000_000_000);
 fn setup() -> Setup {
     Setup {
         system: "You are Sepulkit.".into(),
+        trust: Default::default(),
         tools: Arc::from([ToolSpec {
             name: "shell".into(),
             description: "Runs a command.".into(),

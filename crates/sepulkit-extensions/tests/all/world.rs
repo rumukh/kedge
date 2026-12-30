@@ -243,6 +243,7 @@ impl Session<'_> {
             trusted: self.place.trusted,
             trusted_folder: None,
             state: None,
+            shell_folder: None,
         }
     }
 

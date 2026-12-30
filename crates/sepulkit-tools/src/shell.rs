@@ -113,6 +113,8 @@ struct Ran {
     /// program. Bash isn't that exact.
     is_from_shell: bool,
     survivors: bool,
+    /// What it has started in the background and didn't wait for. It was stopped with it.
+    left_running: Vec<String>,
     /// `None` if the command didn't get to report them.
     changes: Option<Changes>,
 }
@@ -125,6 +127,12 @@ struct Changes {
 struct Snapshot {
     folder: PathBuf,
     variables: Variables,
+}
+
+/// Where the next command starts, by what the last one has left behind. `None` if none has ever left
+/// the session's folder.
+pub fn folder(state: &Value) -> Option<PathBuf> {
+    State::deserialize(state).ok()?.folder
 }
 
 impl Shell {
@@ -499,13 +507,13 @@ impl Call {
             }
             End::Stopped => write!(notes, "The command was interrupted."),
         };
-        notes.push_str(match ran.end {
+        notes += &match ran.end {
             _ if ran.survivors => {
-                "\nSomething that the command had started didn't stop when it was told to."
+                "\nSomething that the command had started didn't stop when it was told to.".into()
             }
-            End::Exited(_) => "",
-            End::TimedOut | End::Stopped => " Everything it had started was stopped, too.",
-        });
+            End::Exited(_) => stopped_with_it(&ran.left_running),
+            End::TimedOut | End::Stopped => " Everything it had started was stopped, too.".into(),
+        };
         ToolOutcome {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
             is_error: ran.end != End::Exited(0) && meaning.is_none(),
@@ -536,9 +544,38 @@ impl Ran {
             end: finished.end,
             is_from_shell: false,
             survivors: finished.survivors,
+            #[cfg(windows)]
+            left_running: finished.left_running,
+            #[cfg(unix)]
+            left_running: Vec::new(),
             changes: None,
         }
     }
+}
+
+/// Without this, an agent believes that its build goes on in the background, and promises to say when
+/// it's done.
+fn stopped_with_it(left_running: &[String]) -> String {
+    const MOST: usize = 5;
+    const LONGEST: usize = 100;
+    if left_running.is_empty() {
+        return String::new();
+    }
+    let mut names = Vec::new();
+    for name in left_running.iter().take(MOST) {
+        let line = name.lines().next().unwrap_or_default();
+        let end = line.floor_char_boundary(LONGEST);
+        let more = if end < name.len() { "…" } else { "" };
+        names.push(format!("`{}{more}`", &line[..end]));
+    }
+    if left_running.len() > MOST {
+        names.push("…".into());
+    }
+    format!(
+        "\nStopped, because this command has ended: {}. If something has to finish, wait for it in \
+         the same command.",
+        names.join(", ")
+    )
 }
 
 fn changes(before: &Variables, after: Snapshot) -> Changes {

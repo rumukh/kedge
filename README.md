@@ -74,7 +74,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 - **While an agent works,** Enter gives it your prompt before it starts anything else, and Alt+Enter after it's done. Escape, twice, stops it.
 - **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
 - **Trust:** Sepulkit asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
-- **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments", "Draw CSV as a chart" or "I'd like a dark green theme". It's there a moment later, without a restart. **Ctrl+Shift+E** shows all of them, with their versions and a way back.
+- **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments", "Draw CSV in your answers as a chart" or "Give Sepulkit a dark green theme". It's there a moment later, without a restart. **Ctrl+Shift+E** shows all of them, with their versions and a way back.
 - **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.
 
 ## The command line
@@ -97,9 +97,11 @@ sepulkit --help
 - **What costs something is up to you:** copying all of Copilot's sessions, and keeping long conversations ready while you're away. The first time that you talk to an agent, `sepulkit` asks for both, one after the other, or you just write your prompt. `sepulkit settings` shows what they cost and changes them. Until you say yes, both are off.
 - **On other devices:** `sepulkit pair` shows a command to run on your PC or laptop, and a code to enter there. From then on, each command there also works with `--on NAME`. The first time, Windows asks whether others may connect to Sepulkit. Everything is encrypted. If the network is down, what you've asked for waits, and then happens once. [docs/server.md](docs/server.md) explains how to have your agents on a server.
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `sepulkit sign-in` shows a code to enter on any device.
-- **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md`. Best do that before the first prompt.
+- **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md` or `CLAUDE.md`. That also counts for an agent that's already at work.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
 - **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
+- **Outputs:** `sepulkit output SESSION` prints everything that the last call has returned to the agent. With `--list`, it shows all calls and their IDs, and with an ID, it prints that one.
+- **Agents can use `sepulkit`, too.** They look up what isn't in their conversation any more, or start another agent that checks their work with fresh eyes. It then has a session of its own in the list. For an agent, `sepulkit --help` has a page about that. What only you may decide, such as approving something, it refuses.
 - **Questions:** in a terminal, `sepulkit` asks you. Everywhere else, it prints what the agent wants to do and the command that allows it. `sepulkit question SESSION` shows all of it, however long it is.
 
 ## Licence

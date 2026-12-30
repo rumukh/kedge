@@ -68,6 +68,8 @@ fn serve(mut stream: TcpStream, seen: &Requests) {
     };
     seen.lock().unwrap().push(body.clone());
     let step = next_step(&body);
+    // Roughly what a real one would count.
+    let size = body.to_string().len() / 3;
     let mut events = Vec::new();
     if !step.say.is_empty() {
         events.push(json!({ "delta": { "role": "assistant", "content": step.say } }));
@@ -89,7 +91,8 @@ fn serve(mut stream: TcpStream, seen: &Requests) {
     );
     for mut choice in events {
         choice["index"] = 0.into();
-        let usage = json!({ "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110 });
+        let usage =
+            json!({ "prompt_tokens": size, "completion_tokens": 10, "total_tokens": size + 10 });
         let event =
             json!({ "id": "1", "model": "gemini-fake", "choices": [choice], "usage": usage });
         answer += &format!("data: {event}\n\n");
@@ -111,15 +114,31 @@ fn next_step(request: &Value) -> Step {
     let prompt = text(&messages[at]);
     let script = prompt.split_once("```script\n").unwrap().1;
     let steps: Vec<Step> = serde_json::from_str(script.split_once("\n```").unwrap().0).unwrap();
-    steps[replies.count()].clone()
+    let mut step = steps[replies.count()].clone();
+    for call in &mut step.calls {
+        if let Some(command) = call.arguments["command"].as_str()
+            && command.contains(AS_IT_SAYS)
+        {
+            let all = messages.iter().map(text).collect::<String>();
+            let (_, rest) = all.split_once("old output cleared. To see it: ").unwrap();
+            let found = rest.split_once(']').unwrap().0;
+            call.arguments["command"] = command.replace(AS_IT_SAYS, found).into();
+        }
+    }
+    step
 }
 
-/// Puts a runtime into its own folder, together with what it should say.
-fn runtime(folder: &Path, url: &str) -> PathBuf {
+/// In a command, this stands for the one that the conversation names where something was cleared. Only
+/// the model can see that.
+const AS_IT_SAYS: &str = "AS-IT-SAYS";
+
+/// Puts a runtime into its own folder, together with what it should say. `most` is how many tokens the
+/// model takes.
+fn runtime(folder: &Path, url: &str, most: u32) -> PathBuf {
     let limits = json!({
-        "max_context_window_tokens": 200_000,
+        "max_context_window_tokens": most + 20_000,
         "max_output_tokens": 20_000,
-        "max_prompt_tokens": 180_000,
+        "max_prompt_tokens": most,
     });
     let model = json!({
         "id": "gemini-fake",
@@ -167,8 +186,12 @@ impl Real {
     }
 
     fn with(rig: Rig, variables: Vec<(&'static str, OsString)>) -> Self {
+        Self::with_model(rig, variables, 180_000)
+    }
+
+    fn with_model(rig: Rig, variables: Vec<(&'static str, OsString)>, most: u32) -> Self {
         let (url, requests) = start_model();
-        let runtime = runtime(&rig.project().with_file_name("runtime"), &url);
+        let runtime = runtime(&rig.project().with_file_name("runtime"), &url, most);
         Self {
             rig,
             runtime,
@@ -390,6 +413,75 @@ fn an_agent_can_search_with_ripgrep() {
     // The user doesn't see a failure either.
     assert_eq!(results[2], "Exit code: 1 (nothing found)");
     assert!(!notes.contains("failed"), "{notes}");
+}
+
+/// What was cleared from a long conversation isn't lost. The agent itself finds it, without knowing
+/// which session it's in, and gets what it saw then.
+#[test]
+fn an_agent_finds_what_it_saw_before() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    let file = real.rig.project().join("a.txt");
+    fs::write(&file, "as it was\n").unwrap();
+    let sepulkit = env!("CARGO_BIN_EXE_sepulkit-test-cli");
+    // The conversation would say the ID. A script can't know it.
+    let find = match cfg!(windows) {
+        true => format!(
+            "$line = & '{sepulkit}' output | Select-String 'Read a.txt'
+             & '{sepulkit}' output $line.Line.Substring(2, 6)"
+        ),
+        false => format!(
+            "line=$('{sepulkit}' output | grep 'Read a.txt')
+             '{sepulkit}' output ${{line:2:6}}"
+        ),
+    };
+    let steps = [
+        call("read", json!({ "path": "a.txt" })),
+        call("write", json!({ "path": "a.txt", "content": "as it is\n" })),
+        call("shell", json!({ "command": find })),
+        say("It said something else."),
+    ];
+    real.fine(&["new", "--id", "again", &prompt("Look again", &steps)]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "as it is\n");
+    let results = real.results();
+    let again = format!("Read a.txt\n\n{}\nExit code: 0", results[0].trim_end());
+    assert!(results[0].contains("as it was"), "{results:?}");
+    assert_eq!(results[2], again);
+}
+
+/// The same, but the way an agent mostly gets there: the conversation gets too long, and where the output
+/// was, there's now the command that shows it.
+#[test]
+fn a_conversation_says_how_to_see_what_was_cleared() {
+    let host = vec![("SEPULKIT_HOST", REAL_HOST.into())];
+    let real = Real::with_model(Rig::new(), host, 20_000);
+    real.fine(&["trust"]);
+    let long = |what: &str| format!("{what}\n").repeat(1_000);
+    let file = real.rig.project().join("a.txt");
+    fs::write(&file, long("as it was")).unwrap();
+    fs::write(real.rig.project().join("b.txt"), long("something")).unwrap();
+    let sepulkit = env!("CARGO_BIN_EXE_sepulkit-test-cli");
+    // That's its name outside of tests.
+    let find = match cfg!(windows) {
+        true => format!("function sepulkit {{ & '{sepulkit}' @args }}\n{AS_IT_SAYS}"),
+        false => format!("sepulkit() {{ '{sepulkit}' \"$@\"; }}\n{AS_IT_SAYS}"),
+    };
+    let read = |file: &str| call("read", json!({ "path": file }));
+    let steps = [
+        read("a.txt"),
+        call("write", json!({ "path": "a.txt", "content": "as it is\n" })),
+        read("b.txt"),
+        read("b.txt"),
+        read("b.txt"),
+        call("shell", json!({ "command": find })),
+        say("Now I know."),
+    ];
+    real.fine(&["new", "--id", "long", &prompt("Look again", &steps)]);
+    let results = real.results();
+    let cleared = "[10 KB of old output cleared. To see it: sepulkit output ";
+    assert!(results[0].starts_with(cleared), "{}", results[0]);
+    let again = format!("Read a.txt\n\n{}Exit code: 0", long("as it was"));
+    assert_eq!(results[5], again);
 }
 
 /// This is what Sepulkit is for: an agent changes Sepulkit's code, brings that in with a command, and goes

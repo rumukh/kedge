@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    context,
+    Trust, context,
     ids::time_of,
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
@@ -240,6 +240,8 @@ pub(super) struct Head {
     /// When this one has started.
     pub began: Timestamp,
     pub system: Arc<str>,
+    /// Empty if an earlier version has started it.
+    pub trust: Trust,
     pub tools: Arc<[ToolSpec]>,
     /// How many messages it started with.
     pub messages: usize,
@@ -673,6 +675,7 @@ impl State {
             since: since.unwrap_or(at),
             began: at,
             system: stretch.system.clone(),
+            trust: stretch.trust.clone(),
             tools: stretch.tools.clone(),
             messages: stretch.history.len(),
             summary: stretch.summary_at.filter(|at| *at < stretch.history.len()),
@@ -828,7 +831,10 @@ impl State {
         if !all_ended {
             return;
         }
-        for PlannedCall { call, phase, .. } in std::mem::take(&mut self.calls) {
+        for PlannedCall {
+            id, call, phase, ..
+        } in std::mem::take(&mut self.calls)
+        {
             let Phase::Ended(ended) = phase else { continue };
             self.carried.streak.count(&call, &ended);
             if ended.end == CallEnd::Denied {
@@ -838,6 +844,7 @@ impl State {
                 call_id: call.id,
                 parts: ended.parts,
                 is_error: ended.is_error,
+                execution: Some(id),
             }));
         }
     }
@@ -883,6 +890,7 @@ impl State {
             "carried": self.carried,
             "stretch": self.stretch.as_ref().map(|head| serde_json::json!({
                 "system": head.system,
+                "trust": head.trust,
                 "tools": head.tools,
                 "messages": head.messages,
                 "summary": head.summary,
