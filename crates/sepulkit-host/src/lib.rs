@@ -14,6 +14,7 @@
 //!   [`take_back`]: what ends when one of them loses its rights.
 //! - [`handover`]: how it goes on in another version of Sepulkit. [`updates`]: how another device gets
 //!   this one to the latest release.
+//! - [`web`]: what agents and users look up.
 //!
 //! [`show`] and [`prompts`] translate between Sepulkit's agent and AHP.
 //!
@@ -56,6 +57,7 @@ mod sign_in;
 mod start;
 mod take_back;
 mod updates;
+mod web;
 mod websocket;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -63,22 +65,26 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use sepulkit_core::{model::ModelProvider, tool::Tool};
 pub use sepulkit_extensions::Programs;
 use sepulkit_instructions::UserFolders;
-use sepulkit_tools::Access;
+use sepulkit_tools::{Access, Ongoing};
 
 pub use self::{
     program::main,
     sign_in::{Account, SignedIn, User},
     start::{main_with, main_with_check},
+    web::Search,
 };
 
 /// What a host works with. Tests use others.
 pub struct Parts {
     pub models: Arc<dyn ModelProvider>,
     pub account: Arc<dyn Account>,
+    pub search: Arc<dyn Search>,
     /// What users should know while they wait for the first list of models.
     pub first_use: &'static str,
     /// Without the one for extensions, which comes last.
     pub tools: Vec<Arc<dyn Tool>>,
+    /// What the tools have left in the background.
+    pub ongoing: Ongoing,
     /// What runs commands, in words for a model.
     pub shell: &'static str,
     /// Sepulkit's own programs that build and run extensions.
@@ -100,6 +106,9 @@ pub struct Parts {
     /// Before Sepulkit changes to another version, commands that are running get this long. After
     /// that, the user is asked about them.
     pub patience: Duration,
+    /// A command in the background is stopped if it has done hardly anything for this long, and
+    /// nothing has happened in its session either.
+    pub forget: Duration,
     /// How long images and the like stay on the disk after the last session that had them.
     pub keep_content: Duration,
 }
@@ -107,6 +116,7 @@ pub struct Parts {
 /// What users get.
 pub const LINGER: Duration = Duration::from_secs(60);
 pub const PATIENCE: Duration = Duration::from_secs(60);
+pub const FORGET: Duration = Duration::from_secs(24 * 3600);
 pub const KEEP_CONTENT: Duration = Duration::from_secs(24 * 3600);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;

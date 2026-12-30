@@ -10,7 +10,7 @@ use sepulkit_core::{
         ToolCall, Usage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
-    tool::{CallCheck, ToolOutcome, ToolSpec},
+    tool::{Background, CallCheck, ToolOutcome, ToolSpec},
 };
 use serde_json::{json, value::RawValue};
 
@@ -374,8 +374,10 @@ impl Model {
     }
 
     fn reply(&mut self, size: u64, request: &ModelRequest) -> Stream {
+        let waits = request.history.last().is_some_and(|it| goes_on(it));
         let calls = match self.rng.below(100) {
             _ if self.calm && self.rng.percent(80) => 0,
+            _ if waits && self.rng.percent(80) => 0,
             number if number < self.kinds.done() => 0,
             ..75 => 1,
             75..85 => 2,
@@ -421,12 +423,12 @@ impl Model {
         }
         let name = match self.rng.below(100) {
             0..3 => "fly",
-            3..50 => "read",
-            50..80 => "shell",
+            3..40 => "read",
+            40..80 => "shell",
             _ => "edit",
         };
         let trouble = !self.calm;
-        let arguments = json!({
+        let mut arguments = json!({
             "n": self.calls,
             "ms": self.rng.pick(&[0, 5, 50, 500, 3_000]),
             "size": self.rng.pick(self.kinds.outputs()),
@@ -438,6 +440,20 @@ impl Model {
             "image": !self.kinds.are_known && self.rng.percent(5),
             "stubborn": trouble && self.rng.percent(10),
         });
+        if name == "shell" {
+            // With known models, there's always something else to do by then.
+            let often = if self.kinds.are_known { 20 } else { 80 };
+            if self.rng.percent(often) {
+                let kinds = ["task", "task", "server"];
+                arguments["background"] = self.rng.pick(&kinds).into();
+                let more = [0, 3_000, 20_000, 20_000, 60_000, FOREVER];
+                let more = self.rng.pick(&more);
+                arguments["more"] = more.into();
+            } else if self.rng.percent(30) {
+                arguments["ms"] = 20_000.into();
+            }
+            arguments["lets_go"] = self.rng.percent(80).into();
+        }
         let mut arguments = arguments.to_string();
         if trouble && self.rng.percent(3) {
             arguments.truncate(arguments.len() / 2);
@@ -526,9 +542,18 @@ fn is_answer(message: &Message) -> bool {
     matches!(message, Message::Assistant(reply) if is_complete(&reply.stop))
 }
 
-/// Prompts and outcomes all have their own words.
+/// Whether a call has just returned that has left something behind.
+fn goes_on(message: &Message) -> bool {
+    let Message::ToolResult(result) = message else {
+        return false;
+    };
+    matches!(&result.parts[..], [Part::Text(text), ..] if text.contains(GOES_ON))
+}
+
+/// Prompts, outcomes and most of the ends all have their own words.
 fn is_unique(message: &str) -> bool {
-    message.contains(r#""author":"user""#) || message.contains("outcome-of-")
+    let words = [r#""author":"user""#, "outcome-of-", "end-of-"];
+    words.iter().any(|words| message.contains(words))
 }
 
 fn tool_call(name: &str, arguments: &str) -> AssistantPart {
@@ -598,6 +623,46 @@ pub fn check(work: &Work) -> Result<CallCheck, String> {
     })
 }
 
+/// In milliseconds. That's longer than any run.
+const FOREVER: u64 = 100_000_000;
+
+/// How long the tool works.
+pub fn time_of(work: &Work) -> u64 {
+    let time = |name: &str| work.arguments[name].as_u64().unwrap_or(0);
+    time("ms") + time("more")
+}
+
+/// When the call returns, although the rest goes on. `None` if it was over before that.
+pub fn lets_go_after(work: &Work) -> Option<(u64, Background)> {
+    let kind = match work.arguments["background"].as_str()? {
+        "server" => Background::Server,
+        _ => Background::Task,
+    };
+    let after = work.arguments["ms"].as_u64().unwrap_or(0);
+    (after < time_of(work)).then_some((after, kind))
+}
+
+const GOES_ON: &str = "and the rest goes on";
+
+pub fn let_go(work: &Work, kind: Background) -> ToolOutcome {
+    ToolOutcome {
+        parts: vec![Part::Text(format!("{}, {GOES_ON}", words_of(work)))],
+        is_error: false,
+        background: Some(kind),
+        ..outcome(work, true)
+    }
+}
+
+/// How that ends.
+pub fn end(work: &Work, is_partial: bool) -> ToolOutcome {
+    let how = if is_partial { "stopped" } else { "done" };
+    ToolOutcome {
+        parts: vec![Part::Text(format!("end-of-{} {how}", work.call))],
+        state: None,
+        ..outcome(work, is_partial)
+    }
+}
+
 /// Every outcome has its own words, so that the checks can find it again.
 pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
     let size = work.arguments["size"].as_u64().unwrap_or(0) as usize;
@@ -622,6 +687,7 @@ pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
         is_error: flag(work, "fail"),
         details: json!({"exit_code": 0, "diff": "d".repeat(size / 4)}),
         state: (!flag(work, "read")).then(|| json!({ "count": count })),
+        background: None,
     }
 }
 
@@ -637,5 +703,3 @@ pub fn picture() -> Picture {
 pub fn words_of(work: &Work) -> String {
     format!("outcome-of-{}", work.call)
 }
-
-pub type Pending = Work;

@@ -2,12 +2,15 @@
 //!
 //! Every call is a new process. What carries over is the current folder and the environment
 //! variables: a command reports them when it ends, and the next one starts with them.
+//!
+//! A call can also return before its command has ended, see [`ongoing`]. Then nothing carries over.
 
 use std::{
     collections::BTreeMap,
     env,
     fmt::Write,
     io,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -18,9 +21,9 @@ use async_trait::async_trait;
 use sepulkit_core::{
     id::SessionId,
     message::Part,
-    tool::{CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
+    tool::{Background, CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -28,14 +31,17 @@ use crate::{
     AGENT_MARK, SESSION_MARK, arguments, call_check, failure,
     irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
     paths,
-    process::{self, End, Finished, Stop, Variables},
+    process::{self, End, Finished, Limit, Stop, Variables, Watch},
     trust::{CurrentSettings, UNTRUSTED},
 };
 
+mod ongoing;
+use ongoing::Watched;
+pub use ongoing::{Look, Ongoing};
 mod meaning;
 mod output;
 mod own_programs;
-use output::Output;
+use output::{Collected, Output};
 pub use own_programs::OwnPrograms;
 
 #[cfg_attr(windows, path = "shell/powershell.rs")]
@@ -61,6 +67,8 @@ pub struct Shell {
     interpreter: Arc<Interpreter>,
     own_programs: OwnPrograms,
     own_settings: Arc<CurrentSettings>,
+    /// Those that go on without their calls.
+    ongoing: Ongoing,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +76,23 @@ pub struct Shell {
 struct Arguments {
     command: String,
     timeout: Option<f64>,
+    #[serde(default, deserialize_with = "background")]
+    background: Option<Background>,
+}
+
+fn background<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Background>, D::Error> {
+    match &Value::deserialize(from)? {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::String(kind) if kind.is_empty() => Ok(None),
+        Value::String(kind) if kind == "server" => Ok(Some(Background::Server)),
+        // Its end isn't lost, so that's what it is if somebody doesn't say it.
+        Value::Bool(true) => Ok(Some(Background::Task)),
+        Value::String(kind) if kind == "task" => Ok(Some(Background::Task)),
+        other => {
+            let problem = format!("`background` has to be \"task\" or \"server\", not {other}");
+            Err(de::Error::custom(problem))
+        }
+    }
 }
 
 /// What the next command has to know.
@@ -147,9 +172,8 @@ impl Shell {
         let description = format!(
             "Runs a command in {} and returns its output, including errors, and its exit code. \
              The current folder and environment variables carry over to the next call, nothing \
-             else does. When a call ends, everything it has started is stopped, so start a server \
-             in the same call that uses it. Nobody can answer prompts. The middle of long output \
-             is left out, and all of it is in a file.",
+             else does. When a command ends, everything it has started is stopped. Nobody can \
+             answer prompts. The middle of long output is left out, and all of it is in a file.",
             interpreter.description
         );
         Self {
@@ -163,9 +187,20 @@ impl Shell {
                         "timeout": {
                             "type": "integer",
                             "description": format!(
-                                "Seconds until the command is stopped. {} if left out.",
+                                "Seconds until the command is stopped. {} if left out, and no limit \
+                                 with `background`. It doesn't count for a `server`.",
                                 DEFAULT_LIMIT.as_secs()
                             ),
+                        },
+                        "background": {
+                            "type": "string",
+                            "enum": ["task", "server"],
+                            "description": "The call returns after 5 seconds, and the command goes \
+                                on. `task` is for something that ends, such as a build, while you \
+                                do something else: you go on when it has ended, even if your turn \
+                                is over by then. `server` is for something that should stay. In \
+                                all other cases, leave this out: waiting for a command costs \
+                                nothing.",
                         },
                     },
                     "required": ["command"],
@@ -175,7 +210,12 @@ impl Shell {
             interpreter: Arc::new(interpreter),
             own_programs,
             own_settings,
+            ongoing: Ongoing::default(),
         }
+    }
+
+    pub fn ongoing(&self) -> &Ongoing {
+        &self.ongoing
     }
 
     pub fn name(&self) -> &'static str {
@@ -198,9 +238,13 @@ impl Shell {
             variables: &BTreeMap::new(),
         };
         let mut output = Vec::new();
-        let ran = self.interpreter.run(&command, LONGEST_TRY, &stop, |bytes| {
-            output.extend_from_slice(bytes.unwrap_or_default());
-        });
+        let watch = Watch {
+            limit: &Limit::new(Some(LONGEST_TRY)),
+            stop: &stop,
+            output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
+            used: &|_| {},
+        };
+        let ran = self.interpreter.run(&command, watch, &|| {});
         let output = String::from_utf8_lossy(&output);
         match ran {
             Ok(ran) if ran.end == End::Exited(0) && output.trim() == "works" => Ok(()),
@@ -233,7 +277,12 @@ impl Tool for Shell {
         // PowerShell takes a `\r` alone for the end of a line, too.
         let lines = call.command.split(['\r', '\n']).map(str::trim);
         let mut lines = lines.filter(|line| !line.is_empty());
-        let mut title = format!("Run {}", lines.next().unwrap_or_default());
+        let doing = if call.background.is_some() {
+            "Start"
+        } else {
+            "Run"
+        };
+        let mut title = format!("{doing} {}", lines.next().unwrap_or_default());
         if lines.next().is_some() {
             title.push_str(" ...");
         }
@@ -253,33 +302,56 @@ impl Tool for Shell {
             Ok(call) => call,
             Err(problem) => return failure(problem),
         };
-        let stop = match Stop::new() {
-            Ok(stop) => Arc::new(stop),
+        let wanted = call.background;
+        if wanted.is_some()
+            && let Some(problem) = self.ongoing.are_too_many(call.session)
+        {
+            return failure(problem);
+        }
+        let file = output::file(&context.scratch, context.execution);
+        let command = Watched::new(
+            context.execution,
+            call.session,
+            call.command.clone(),
+            call.limit,
+            Output::new(file, Arc::clone(&context.live_output)),
+        );
+        let command = match command {
+            Ok(command) => Arc::new(command),
             Err(problem) => return failure(format!("The command wasn't started: {problem}")),
         };
         // If nobody waits for the result any more, the command has to end as well.
-        let _guard = FireOnDrop(Arc::clone(&stop));
+        let _guard = StopOnDrop(Arc::clone(&command));
+        let folder = call.folder().to_owned();
+        let has_own_limit = call.has_own_limit;
         let (sender, mut result) = oneshot::channel();
         let started = {
             let interpreter = Arc::clone(&self.interpreter);
             let own_programs = self.own_programs.clone();
-            let stop = Arc::clone(&stop);
-            let file = output::file(&context.scratch, context.execution);
-            let show = Arc::clone(&context.live_output);
+            let command = Arc::clone(&command);
             // A thread of its own can wait for the process, its output and its time limit all at
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
-                let output = Output::new(file, &*show);
-                let _ = sender.send(call.run(&interpreter, &own_programs, &stop, output));
+                let run = || call.run(&interpreter, &own_programs, &command);
+                let (was_let_go, outcome) = panic::catch_unwind(AssertUnwindSafe(run))
+                    .unwrap_or_else(|_| {
+                        let outcome = failure("Sepulkit failed while it ran the command.");
+                        (command.is_over(), outcome)
+                    });
+                match was_let_go {
+                    true => command.has_ended(outcome),
+                    false => drop(sender.send(outcome)),
+                }
             })
         };
         if let Err(problem) = started {
             return failure(format!("The command wasn't started: {problem}"));
         }
         let result = tokio::select! {
+            biased;
             result = &mut result => result,
             () = context.cancel.cancelled() => {
-                stop.fire();
+                command.stop.fire();
                 // Only a folder on a drive that doesn't answer any more takes this long.
                 match tokio::time::timeout(LONGEST_STOP, result).await {
                     Ok(result) => result,
@@ -288,8 +360,62 @@ impl Tool for Shell {
                     ),
                 }
             }
+            kind = command.time_to_let_go(
+                wanted,
+                self.ongoing.first_look(),
+                &context.detach,
+            ) => match command.let_go() {
+                Some(so_far) => {
+                    if !has_own_limit {
+                        command.limit.lift();
+                    }
+                    self.ongoing.add(Arc::clone(&command));
+                    return self.goes_on(&command, so_far, kind, &folder);
+                }
+                None => result.await,
+            },
         };
         result.unwrap_or_else(|_| failure("Sepulkit failed while it ran the command."))
+    }
+}
+
+impl Shell {
+    /// What a call returns while its command goes on.
+    fn goes_on(
+        &self,
+        command: &Watched,
+        so_far: Collected,
+        kind: Background,
+        folder: &Path,
+    ) -> ToolOutcome {
+        let call = command.call;
+        let id = self.ongoing.name_of(call).unwrap_or(call.to_string());
+        let about = match kind {
+            Background::Task => format!(
+                "It goes on in the background. You're told when it has ended, even if your turn is \
+                 over by then. If there's nothing else to do, wait for it: sepulkit running --wait \
+                 {id}"
+            ),
+            Background::Server => {
+                "It goes on in the background. It stays until somebody stops it.".into()
+            }
+        };
+        let place = command.output().place();
+        let text = format!(
+            "{}{about}\nTo stop it: sepulkit running --stop {id}\n{place}",
+            with_line_end(so_far.text)
+        );
+        ToolOutcome {
+            parts: vec![Part::Text(text)],
+            details: json!({
+                "ended": "goes_on",
+                "command": command.text(),
+                "folder": folder.to_string_lossy(),
+                "full_output": so_far.file.as_ref().map(|file| file.to_string_lossy()),
+            }),
+            background: Some(kind),
+            ..ToolOutcome::default()
+        }
     }
 }
 
@@ -323,17 +449,21 @@ fn look_at(
     )
 }
 
-struct FireOnDrop(Arc<Stop>);
+struct StopOnDrop(Arc<Watched>);
 
-impl Drop for FireOnDrop {
+impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.fire();
+        self.0.stop_unless_let_go();
     }
 }
 
 struct Call {
     command: String,
-    limit: Duration,
+    /// `None` if it may go on for as long as it wants.
+    limit: Option<Duration>,
+    /// Whether the agent has set that limit.
+    has_own_limit: bool,
+    background: Option<Background>,
     session: SessionId,
     session_folder: PathBuf,
     state: State,
@@ -341,14 +471,19 @@ struct Call {
 
 impl Call {
     fn new(arguments_: &Value, place: &Workplace) -> Result<Self, String> {
-        let Arguments { command, timeout } = arguments(arguments_)?;
+        let Arguments {
+            command,
+            timeout,
+            background,
+        } = arguments(arguments_)?;
         if command.contains('\0') {
             return Err("The command contains a NUL character.".into());
         }
-        let limit = match timeout {
-            None => DEFAULT_LIMIT,
+        // Agents also set one for a server, out of habit. That would be its end sooner or later.
+        let limit = match timeout.filter(|_| background != Some(Background::Server)) {
+            None => background.is_none().then_some(DEFAULT_LIMIT),
             Some(seconds) if seconds > 0.0 => {
-                Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+                Some(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
             }
             Some(_) => return Err("`timeout` must be more than 0.".into()),
         };
@@ -356,8 +491,9 @@ impl Call {
         let state = place.state.clone().map(serde_json::from_value);
         Ok(Self {
             command,
-            // A day, so that nothing overflows.
-            limit: limit.min(Duration::from_secs(24 * 60 * 60)),
+            limit,
+            has_own_limit: timeout.is_some(),
+            background,
             session: place.session,
             session_folder: place.folder.clone(),
             state: state.and_then(Result::ok).unwrap_or_default(),
@@ -369,45 +505,64 @@ impl Call {
         self.state.folder.as_ref().unwrap_or(&self.session_folder)
     }
 
+    /// Runs it until it has ended. Returns whether its call has returned before that. Then the outcome is
+    /// only about the rest.
     fn run(
         self,
         interpreter: &Interpreter,
         own_programs: &OwnPrograms,
-        stop: &Stop,
-        mut output: Output,
-    ) -> ToolOutcome {
-        let mut notes = String::new();
-        let folder = self.folder();
+        command: &Watched,
+    ) -> (bool, ToolOutcome) {
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
         // Whatever another command has made of them.
         variables.insert(AGENT_MARK.into(), Some("1".into()));
         variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
         let begun = Instant::now();
+        let mut output = |bytes: Option<&[u8]>| match bytes {
+            Some(bytes) => command.output().push(bytes),
+            None => command.output().show(),
+        };
+        let watch = Watch {
+            limit: &command.limit,
+            stop: &command.stop,
+            output: &mut output,
+            used: &|time| command.has_used(time),
+        };
         let ran = interpreter.run(
             &Command {
                 text: &self.command,
-                folder,
+                folder: self.folder(),
                 variables: &variables,
             },
-            self.limit,
-            stop,
-            |bytes| match bytes {
-                Some(bytes) => output.push(bytes),
-                None => output.show(),
-            },
+            watch,
+            &|| command.begins(),
         );
-        let seconds = begun.elapsed().as_secs_f64();
-        let collected = output.finish();
-        let ran = match ran {
+        let took = begun.elapsed();
+        let was_let_go = command.is_over();
+        let collected = command.output().finish();
+        let outcome = match was_let_go {
+            true => end_of(command, ran, collected, took),
+            false => self.outcome(own_programs, command, ran, collected, took),
+        };
+        (was_let_go, outcome)
+    }
+
+    fn outcome(
+        &self,
+        own_programs: &OwnPrograms,
+        command: &Watched,
+        ran: Result<Ran, Trouble>,
+        collected: Collected,
+        took: Duration,
+    ) -> ToolOutcome {
+        let folder = self.folder();
+        let mut notes = String::new();
+        let mut ran = match ran {
             Ok(ran) => ran,
             // It was checked for this folder, so it can't just run in another one.
             Err(Trouble::Folder) => {
-                let problem = format!(
-                    "The command didn't run, because its folder doesn't exist or can't be entered: \
-                     {}",
-                    folder.display()
-                );
+                let problem = format!("{NO_FOLDER}: {}", folder.display());
                 if folder == self.session_folder {
                     return failure(problem);
                 }
@@ -424,15 +579,13 @@ impl Call {
                 };
             }
             Err(Trouble::Shell(problem)) => {
-                return failure(format!(
-                    "{}The shell failed: {problem}",
-                    with_line_end(collected.text)
-                ));
+                let text = with_line_end(collected.text);
+                return failure(format!("{text}The shell failed: {problem}"));
             }
         };
 
         let mut state = self.state.clone();
-        let changed = ran.changes.is_some_and(|mut changes| {
+        let changed = ran.changes.take().is_some_and(|mut changes| {
             own_programs.remove_from_changes(&mut changes.variables);
             let moved = changes.folder != folder;
             if moved {
@@ -457,57 +610,83 @@ impl Call {
             state.variables.extend(changes.variables);
             state != self.state
         });
-        let meaning = match ran.end {
-            End::Exited(1) if !ran.is_from_shell => {
-                meaning::of_one(&self.command, LANGUAGE, &collected.text)
-            }
-            _ => None,
-        };
-        let _ = match ran.end {
-            End::Exited(code) if code < -0xffff => {
-                write!(notes, "Exit code: {code} (0x{:08X})", code.cast_unsigned())
-            }
-            End::Exited(code) => match meaning {
-                Some(meaning) => write!(notes, "Exit code: {code} ({meaning})"),
-                None => write!(notes, "Exit code: {code}"),
-            },
-            End::TimedOut => {
-                let limit = self.limit.as_secs_f64();
-                write!(
-                    notes,
-                    "The command was stopped after its limit of {limit} s."
-                )
-            }
-            End::Stopped => write!(notes, "The command was interrupted."),
-        };
-        notes += &match ran.end {
-            _ if ran.survivors => {
-                "\nSomething that the command had started didn't stop when it was told to.".into()
-            }
-            End::Exited(_) => stopped_with_it(&ran.left_running),
-            End::TimedOut | End::Stopped => " Everything it had started was stopped, too.".into(),
-        };
+        let meaning = ran.meaning(&self.command, &collected.text);
+        notes += &ran.how_it_ended(meaning, command.limit.get());
+        let mut details = ran.details(meaning, took, collected.file.as_deref());
+        let folder = state.folder.as_ref().unwrap_or(&self.session_folder);
+        details["folder"] = json!(folder.to_string_lossy());
         ToolOutcome {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
-            is_error: ran.end != End::Exited(0) && meaning.is_none(),
-            details: json!({
-                "ended": match ran.end {
-                    End::Exited(_) => "exited",
-                    End::TimedOut => "timed_out",
-                    End::Stopped => "stopped",
-                },
-                "exit_code": match ran.end {
-                    End::Exited(code) => Some(code),
-                    _ => None,
-                },
-                // Only there if it isn't 0 and still no failure, such as `nothing found`.
-                "exit_code_means": meaning,
-                "seconds": seconds,
-                "folder": state.folder.as_ref().unwrap_or(&self.session_folder).to_string_lossy(),
-                "full_output": collected.file.as_ref().map(|file| file.to_string_lossy()),
-            }),
+            is_error: ran.is_error(meaning),
+            details,
             state: changed.then(|| json!(state)),
+            background: None,
         }
+    }
+}
+
+const NO_FOLDER: &str =
+    "The command didn't run, because its folder doesn't exist or can't be entered";
+
+/// What the agent has to know about the end of a command whose call has returned before. It gets this
+/// much later, and next to other things, so it has to say what it's about.
+fn end_of(
+    command: &Watched,
+    ran: Result<Ran, Trouble>,
+    rest: Collected,
+    took: Duration,
+) -> ToolOutcome {
+    let name = in_short(command.text());
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(problem) => {
+            let problem = match problem {
+                Trouble::Folder => format!("{NO_FOLDER}."),
+                Trouble::Shell(problem) => format!("The shell failed: {problem}"),
+            };
+            let text = with_line_end(rest.text);
+            return failure(format!("This has ended: {name}\n{text}{problem}"));
+        }
+    };
+    let meaning = ran.meaning(command.text(), &rest.text);
+    let (ended, how) = match ran.end {
+        // The agent hears why from somebody who knows that.
+        End::Stopped if !ran.survivors => ("was stopped", String::new()),
+        _ => {
+            let how = ran.how_it_ended(meaning, command.limit.get());
+            ("has ended", format!("{how}\n"))
+        }
+    };
+    let text = format!(
+        "This {ended} after {}: {name}\n{}{how}{}",
+        in_words(took),
+        with_line_end(rest.text),
+        command.output().place(),
+    );
+    ToolOutcome {
+        parts: vec![Part::Text(text)],
+        is_error: ran.is_error(meaning),
+        details: ran.details(meaning, took, rest.file.as_deref()),
+        ..ToolOutcome::default()
+    }
+}
+
+/// One line, to tell it from other commands.
+fn in_short(command: &str) -> String {
+    const LONGEST: usize = 200;
+    let mut lines = command.lines().map(str::trim).filter(|it| !it.is_empty());
+    let line = lines.next().unwrap_or_default();
+    let end = line.floor_char_boundary(LONGEST);
+    let is_all = end == line.len() && lines.next().is_none();
+    format!("`{}{}`", &line[..end], if is_all { "" } else { " …" })
+}
+
+fn in_words(time: Duration) -> String {
+    let seconds = time.as_secs_f64().round().max(1.0) as u64;
+    match seconds {
+        0..120 => format!("{seconds} s"),
+        120..7_200 => format!("{} min", seconds.div_ceil(60)),
+        _ => format!("{} h {} min", seconds / 3_600, seconds % 3_600 / 60),
     }
 }
 
@@ -523,6 +702,62 @@ impl Ran {
             left_running: Vec::new(),
             changes: None,
         }
+    }
+
+    /// Some programs end with 1 although nothing is wrong.
+    fn meaning(&self, command: &str, output: &str) -> Option<&'static str> {
+        match self.end {
+            End::Exited(1) if !self.is_from_shell => meaning::of_one(command, LANGUAGE, output),
+            _ => None,
+        }
+    }
+
+    fn is_error(&self, meaning: Option<&str>) -> bool {
+        self.end != End::Exited(0) && meaning.is_none()
+    }
+
+    /// The last lines of a result.
+    fn how_it_ended(&self, meaning: Option<&str>, limit: Option<Duration>) -> String {
+        let how = match self.end {
+            End::Exited(code) if code < -0xffff => {
+                format!("Exit code: {code} (0x{:08X})", code.cast_unsigned())
+            }
+            End::Exited(code) => match meaning {
+                Some(meaning) => format!("Exit code: {code} ({meaning})"),
+                None => format!("Exit code: {code}"),
+            },
+            End::TimedOut => {
+                let limit = limit.unwrap_or_default().as_secs_f64();
+                format!("The command was stopped after its limit of {limit} s.")
+            }
+            End::Stopped => "The command was interrupted.".into(),
+        };
+        how + &match self.end {
+            _ if self.survivors => {
+                "\nSomething that the command had started didn't stop when it was told to.".into()
+            }
+            End::Exited(_) => stopped_with_it(&self.left_running),
+            End::TimedOut | End::Stopped => " Everything it had started was stopped, too.".into(),
+        }
+    }
+
+    /// For the user interface.
+    fn details(&self, meaning: Option<&str>, took: Duration, file: Option<&Path>) -> Value {
+        json!({
+            "ended": match self.end {
+                End::Exited(_) => "exited",
+                End::TimedOut => "timed_out",
+                End::Stopped => "stopped",
+            },
+            "exit_code": match self.end {
+                End::Exited(code) => Some(code),
+                _ => None,
+            },
+            // Only there if it isn't 0 and still no failure, such as `nothing found`.
+            "exit_code_means": meaning,
+            "seconds": took.as_secs_f64(),
+            "full_output": file.map(|file| file.to_string_lossy()),
+        })
     }
 }
 
@@ -545,8 +780,8 @@ fn stopped_with_it(left_running: &[String]) -> String {
         names.push("…".into());
     }
     format!(
-        "\nStopped, because this command has ended: {}. If something has to finish, wait for it in \
-         the same command.",
+        "\nStopped, because this command has ended: {}. If something has to go on, run it in a call of \
+         its own, with `background`.",
         names.join(", ")
     )
 }

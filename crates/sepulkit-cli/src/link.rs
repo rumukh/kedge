@@ -611,8 +611,13 @@ impl Link {
 
     /// Follows a session with its latest turns.
     pub async fn open(&mut self, talk: &Talk, turns: u32) -> Result<()> {
-        self.subscribe(&talk.session, None).await?;
+        self.follow_session(talk).await?;
         self.open_chat(talk, turns).await
+    }
+
+    /// The same without its chats.
+    pub async fn follow_session(&mut self, talk: &Talk) -> Result<()> {
+        self.subscribe(&talk.session, None).await
     }
 
     /// Follows another chat of an open session.

@@ -102,6 +102,12 @@ impl Arguments {
 const FOR_AGENTS: &str = "\
 You're an agent in Sepulkit, so this only has what helps you. `sepulkit COMMAND --help` says more.
 
+Look something up on the web:
+  sepulkit web 'What is new in the latest stable version of Rust?'
+  This lists pages with their dates, and what they say about it. It's best to ask a whole question.
+  sepulkit web https://doc.rust-lang.org/stable/releases.html
+  This prints a page as Markdown. All of it, so for a long one, add `| rg -C 5 'WORD'`.
+
 See again what one of your calls has returned, also if it isn't in your conversation any more:
   sepulkit output                   lists your calls and their IDs, one per line, the latest first
   sepulkit output | rg 'npm test'   lists only those with this in their title
@@ -183,6 +189,9 @@ pub enum Command {
         session: String,
     },
     /// Send a prompt to the agent of a session, and print the answer.
+    ///
+    /// If the agent waits for something in the background after that, such as a long test, this waits
+    /// until it has gone on and is really done.
     Prompt {
         #[arg(help = SESSION_HELP)]
         session: String,
@@ -276,10 +285,24 @@ pub enum Command {
         /// Why, or what the agent should do instead.
         reason: Vec<String>,
     },
-    /// Stop the agent. Waiting prompts stay.
+    /// Stop the agent. Waiting prompts stay, and what it has left in the background goes on.
     Stop {
         #[arg(help = SESSION_HELP)]
         session: String,
+    },
+    /// List what goes on in the background, such as servers and long jobs, or stop it.
+    ///
+    /// Agents start these. They go on when the agent is done, until they've ended or somebody stops
+    /// them, or until their session is archived or deleted.
+    Running {
+        #[arg(help = session_help!("Only what this one has started. For an agent, that's its own session. "))]
+        session: Option<String>,
+        /// Stop the one with this ID, or whose ID ends like this. `all` stops everything in the list.
+        #[arg(long, value_name = "ID", conflicts_with = "wait")]
+        stop: Option<String>,
+        /// Wait until the one with this ID has ended.
+        #[arg(long, value_name = "ID")]
+        wait: Option<String>,
     },
     /// Go on with a turn that has failed.
     Resume {
@@ -399,6 +422,22 @@ pub enum Command {
     Extension {
         #[command(subcommand)]
         what: Option<ExtensionCommand>,
+    },
+    /// Search the web, or print a page of it as text.
+    ///
+    /// For a question, this lists what GitHub's search finds, with the passages that fit. That uses your
+    /// sign-in, and GitHub has no price for it. For an address, it prints the page as Markdown. All
+    /// of it, so `| rg` finds everything.
+    ///
+    /// It never sends a sign-in, a cookie or anything else about you to a site. Pages that need
+    /// JavaScript have no text. With `--on`, the other device does all of this.
+    Web {
+        /// Also print what's around the text of a page, such as its navigation.
+        #[arg(short, long)]
+        all: bool,
+        /// An address that starts with `https://` or `http://`. Everything else is a question.
+        #[arg(required = true)]
+        what: Vec<String>,
     },
     /// Copy all sessions of the GitHub Copilot app and the Copilot CLI into Sepulkit now. Copilot's own
     /// files always stay as they are.
@@ -839,7 +878,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "output", "output", "output", "new", "list", "show", "prompt", "wait", "stop"
+                "web", "web", "output", "output", "output", "new", "list", "show", "prompt",
+                "wait", "stop"
             ]
         );
         let help = help_for_agents(&Arguments::command());

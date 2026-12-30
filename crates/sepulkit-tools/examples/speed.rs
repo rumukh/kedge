@@ -180,6 +180,7 @@ impl Lab {
             scratch: self.folder.join("scratch"),
             blobs: Arc::new(NoBlobs),
             cancel: Default::default(),
+            detach: Default::default(),
             live_output: Arc::new(|_| {}),
         };
         let begun = Instant::now();

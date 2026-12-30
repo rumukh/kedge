@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sepulkit_core::tool::ToolOutcome;
+use sepulkit_core::{id::ExecutionId, tool::ToolOutcome};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -759,7 +759,7 @@ async fn a_command_says_what_was_stopped_with_it() {
             let expected =
                 format!("Exit code: 0\nStopped, because this command has ended: {expected}");
             assert!(text.starts_with(&expected), "{command}: {text}");
-            assert!(text.contains(" If something has to finish, wait"), "{text}");
+            assert!(text.ends_with("of its own, with `background`."), "{text}");
         }
     }
 }
@@ -838,12 +838,275 @@ async fn nothing_outlives_an_interruption() {
     }
 }
 
+/// How a call goes that lets go of its command. Returns what it says, and the call.
+async fn start(shell: &Shell, session: &Session, arguments: Value) -> (ExecutionId, ToolOutcome) {
+    let context = session.context(shell);
+    let call = context.execution;
+    (call, shell.run(arguments, context).await)
+}
+
+async fn end_of(shell: &Shell, call: ExecutionId) -> ToolOutcome {
+    let end = shell.ongoing().end_of(call);
+    let end = tokio::time::timeout(Duration::from_secs(120), end).await;
+    end.expect("it goes on for too long")
+        .expect("nobody knows it")
+}
+
+#[tokio::test]
+async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let command = on(
+            "'first'; Start-Sleep 4; 'second'; cmd /c exit 3",
+            "echo first; sleep 4; echo second; exit 3",
+        );
+        let arguments = json!({ "command": command, "background": "task" });
+        let (call, outcome) = start(&shell, &session, arguments).await;
+        assert_eq!(outcome.background, Some(Background::Task));
+        assert!(!outcome.is_error && outcome.state.is_none());
+        let file = shell.ongoing().look(call).unwrap().file;
+        let id = call.to_string();
+        let expected = format!(
+            "first\nIt goes on in the background. You're told when it has ended, even if your turn is \
+             over by then. If there's nothing else to do, wait for it: sepulkit running --wait {id}\n\
+             To stop it: sepulkit running --stop {id}\nIts output: {}",
+            file.display(),
+            id = &id[id.len() - 6..],
+        );
+        assert_eq!(text(&outcome), expected);
+        assert_eq!(fs::read_to_string(&file).unwrap().trim(), "first");
+        assert_eq!(shell.ongoing().look(call).unwrap().output, "first\n");
+        assert_eq!(outcome.details["command"], command);
+        assert_eq!(shell.ongoing().of(session.place(&shell).session), [call]);
+
+        let end = end_of(&shell, call).await;
+        let (said, details) = (text(&end), &end.details);
+        let start = said.split_once(": ").unwrap().0;
+        assert!(start.starts_with("This has ended after ") && start.ends_with(" s"));
+        let expected = format!(
+            ": `{command}`\nsecond\nExit code: 3\nIts output: {}",
+            file.display()
+        );
+        assert_eq!(said.strip_prefix(start), Some(&*expected));
+        assert!(end.is_error && end.state.is_none());
+        assert_eq!(
+            (&details["ended"], &details["exit_code"]),
+            (&json!("exited"), &json!(3))
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
+        assert_eq!(shell.ongoing().of(session.place(&shell).session), [call]);
+        assert_eq!(end_of(&shell, call).await, end, "it isn't saved yet");
+        shell.ongoing().forget(call);
+        assert_eq!(shell.ongoing().of(session.place(&shell).session), []);
+        assert!(shell.ongoing().end_of(call).await.is_none());
+    }
+}
+
+/// A server that can't start is an ordinary error, and what it has changed carries over.
+#[tokio::test]
+async fn what_ends_soon_doesnt_go_to_the_background() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        fs::create_dir(session.folder().join("sub")).unwrap();
+        let command = "cd sub; echo no; exit 2";
+        for kind in ["task", "server"] {
+            let arguments = json!({ "command": command, "background": kind });
+            let outcome = session.call(&shell, arguments).await;
+            assert!(outcome.is_error && outcome.background.is_none());
+            assert!(
+                text(&outcome).ends_with("Exit code: 2"),
+                "{}",
+                text(&outcome)
+            );
+        }
+        let (scratch, sub) = (session.scratch(), session.folder().join("sub"));
+        assert_eq!(session.place(&shell).shell_folder, Some(sub));
+        assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_server_stays_until_somebody_stops_it() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let serve = |hearts: &Hearts| {
+            json!({
+                "command": hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600"),
+                "background": "server",
+                // If that counted, it would be over at once.
+                "timeout": 1,
+            })
+        };
+        let hearts = Hearts::new();
+        let (call, outcome) = start(&shell, &session, serve(&hearts)).await;
+        let said = text(&outcome);
+        assert_eq!(outcome.background, Some(Background::Server), "{said}");
+        assert!(said.contains("It stays until somebody stops it.\nTo stop it: "));
+        hearts.wait_until_all_beat().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(hearts.beating(), hearts.names);
+        shell.ongoing().stop(call);
+        let end = end_of(&shell, call).await;
+        hearts.assert_none_beats("somebody has stopped it");
+        let said = text(&end);
+        assert!(said.starts_with("This was stopped after "), "{said}");
+        assert_eq!(end.details["ended"], "stopped");
+
+        // Or until nobody is left who could do that.
+        let hearts = Hearts::new();
+        start(&shell, &session, serve(&hearts)).await;
+        hearts.wait_until_all_beat().await;
+        drop(shell);
+        hearts.assert_all_stop("the tools are gone");
+    }
+}
+
+/// Somebody has something new to say, so nobody can wait for the command any longer.
+#[tokio::test]
+async fn a_call_can_be_told_to_let_go() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let seconds = |command: &str| on("Start-Sleep #", "sleep #").replace('#', command);
+        // Whoever has set a limit wants it to count all the same.
+        for (seconds, limit) in [(seconds("3"), None), (seconds("600"), Some(4))] {
+            let mut arguments = json!({ "command": format!("echo a; {seconds}; echo b") });
+            if let Some(limit) = limit {
+                arguments["timeout"] = json!(limit);
+            }
+            let context = session.context(&shell);
+            let call = context.execution;
+            context.detach.cancel();
+            let outcome = shell.run(arguments, context).await;
+            assert_eq!(outcome.background, Some(Background::Task));
+            let end = text(&end_of(&shell, call).await);
+            match limit {
+                None => assert!(end.contains("\nb\nExit code: 0\n"), "{end}"),
+                Some(_) => assert!(end.contains("after its limit of 4 s."), "{end}"),
+            }
+        }
+        // Most commands end by themselves in the last second that they get.
+        let context = session.context(&shell);
+        context.detach.cancel();
+        let outcome = shell.run(json!({ "command": "echo a" }), context).await;
+        assert_eq!(
+            (&*text(&outcome), outcome.background),
+            ("a\nExit code: 0", None)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_cant_have_any_number_of_them() {
+    let _turn = turn().await;
+    let shell = shells().swap_remove(0);
+    let (session, other) = (Session::new(), Session::new());
+    let command = on("Start-Sleep 600", "sleep 600");
+    let arguments = json!({ "command": command, "background": "server" });
+    let calls = (0..10).map(|_| start(&shell, &session, arguments.clone()));
+    let calls = futures_util::future::join_all(calls).await;
+    assert!(
+        calls
+            .iter()
+            .all(|(_, outcome)| outcome.background.is_some())
+    );
+    let (_, refused) = start(&shell, &session, arguments.clone()).await;
+    assert!(refused.is_error);
+    let said = text(&refused);
+    assert!(said.contains("10 are the most"), "{said}");
+    assert_eq!(
+        said.matches(&format!("  `{command}`")).count(),
+        10,
+        "{said}"
+    );
+    // It's about one session, and about as many as there are right now.
+    let (call, outcome) = start(&shell, &other, arguments.clone()).await;
+    assert!(outcome.background.is_some());
+    shell.ongoing().stop(call);
+    shell.ongoing().stop(calls[3].0);
+    end_of(&shell, calls[3].0).await;
+    let (_, outcome) = start(&shell, &session, arguments).await;
+    assert!(outcome.background.is_some());
+}
+
+/// Something that computes for days without a word isn't forgotten.
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn somebody_can_see_how_much_a_command_computes() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        // The computing is done by something that it has started.
+        let compute = on("while ($true) { }", "while :; do :; done");
+        let command = on("$it = '#'; & pwsh -NoProfile -c $it", "echo; bash -c '#'");
+        let command = match shell.name().contains("5.1") {
+            true => compute.to_owned(),
+            false => command.replace('#', compute),
+        };
+        let arguments = json!({ "command": command, "background": "task" });
+        let (call, outcome) = start(&shell, &session, arguments).await;
+        assert!(outcome.background.is_some(), "{}", text(&outcome));
+        let used = || shell.ongoing().look(call).unwrap().used.unwrap_or_default();
+        let begun = Instant::now();
+        while used() < Duration::from_secs(3) {
+            assert!(
+                begun.elapsed() < Duration::from_secs(60),
+                "only {:?}",
+                used()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let look = shell.ongoing().look(call).unwrap();
+        assert_eq!(look.command, command);
+        assert!(look.silence > Duration::from_secs(1), "{look:?}");
+    }
+}
+
+#[test]
+fn an_agent_can_say_it_in_several_ways() {
+    let kind = |background: Value| {
+        let call = json!({ "command": "a", "background": background });
+        arguments::<Arguments>(&call).map(|call| call.background)
+    };
+    let (task, server) = (Ok(Some(Background::Task)), Ok(Some(Background::Server)));
+    assert_eq!(kind(json!("task")), task);
+    assert_eq!(kind(json!(true)), task);
+    assert_eq!(kind(json!("server")), server);
+    for nothing in [json!(false), Value::Null, json!("")] {
+        assert_eq!(kind(nothing), Ok(None));
+    }
+    let problem = kind(json!("later")).unwrap_err();
+    assert!(
+        problem.contains("has to be \"task\" or \"server\""),
+        "{problem}"
+    );
+}
+
+#[test]
+fn times_are_easy_to_read() {
+    let said = |seconds: f64| in_words(Duration::from_secs_f64(seconds));
+    assert_eq!(
+        [said(0.2), said(18.4), said(119.0)],
+        ["1 s", "18 s", "119 s"]
+    );
+    assert_eq!([said(121.0), said(2_400.0)], ["3 min", "40 min"]);
+    assert_eq!([said(7_200.0), said(30_000.0)], ["2 h 0 min", "8 h 20 min"]);
+}
+
 #[tokio::test]
 async fn nothing_outlives_a_killed_host() {
     let _turn = turn().await;
     for number in 0..shells().len() {
         let hearts = Hearts::new();
-        let mut host = Command::new(env::current_exe().unwrap())
+        let mut host = Command::new(env::current_exe().unwrap());
+        // Whether the call has returned by then makes no difference.
+        if number.is_multiple_of(2) {
+            host.env("SEPULKIT_BACKGROUND", "server");
+        }
+        let mut host = host
             .args(ROLE)
             .env("SEPULKIT_ROLE", format!("host {number}"))
             // It won't be able to clean up.
@@ -918,9 +1181,13 @@ fn a_role_for_another_test() {
             let mut session = Session::new();
             session.live_output = Arc::new(|text| print!("{text}"));
             let runtime = tokio::runtime::Runtime::new().unwrap();
-            let arguments = json!({ "command": env::var("SEPULKIT_COMMAND").unwrap() });
+            let mut arguments = json!({ "command": env::var("SEPULKIT_COMMAND").unwrap() });
+            if let Ok(background) = env::var("SEPULKIT_BACKGROUND") {
+                arguments["background"] = json!(background);
+            }
             let outcome = runtime.block_on(shell.run(arguments, session.context(&shell)));
-            panic!("the command should still run: {}", text(&outcome));
+            assert!(outcome.background.is_some(), "{}", text(&outcome));
+            thread::sleep(Duration::from_secs(600));
         }
         _ => {}
     }

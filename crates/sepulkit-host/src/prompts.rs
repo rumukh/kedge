@@ -108,6 +108,7 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         model: None,
         extra: json!(extra),
         by: None,
+        ended: None,
     }
 }
 
@@ -181,6 +182,7 @@ pub fn read(
         model,
         extra,
         by: None,
+        ended: None,
     })
 }
 
@@ -402,7 +404,7 @@ pub fn pending_kind(delivery: Delivery) -> Option<PendingMessageKind> {
     match delivery {
         Delivery::Steer => Some(PendingMessageKind::Steering),
         Delivery::Queue => Some(PendingMessageKind::Queued),
-        Delivery::Note => None,
+        Delivery::Note | Delivery::Wake => None,
     }
 }
 

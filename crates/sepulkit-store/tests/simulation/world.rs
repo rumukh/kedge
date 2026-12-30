@@ -9,12 +9,14 @@ use std::{
 use sepulkit_core::{
     agent::{
         Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, ModelChoice,
-        NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Taken, Turn, TurnEnd,
+        NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Stopped, Taken, Turn, TurnEnd,
+        Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{Author, Part, StopReason, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
+    tool::Background,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -63,7 +65,13 @@ pub struct World<D: Disk> {
     /// The state of the last host when it ended, if it wasn't in the middle of a call.
     last_state: Option<Value>,
     was_unfinished: bool,
+    /// All calls that this host has run, and what it has taken over.
+    commands: HashMap<ExecutionId, Command>,
+    /// What moves on to the next host.
+    alive: Vec<ExecutionId>,
 
+    /// How often the host dies before or after it saves something, in percent.
+    deaths: u64,
     model: Model,
     wishes: Vec<Wish>,
     client: Client,
@@ -83,7 +91,16 @@ struct Host<S> {
     /// time](World::real_time).
     not_before: Option<Time>,
     aborted: HashSet<RequestId>,
-    works: HashMap<ExecutionId, fakes::Pending>,
+    /// Somebody has decided about it, whether it has begun or not.
+    has_handover: bool,
+}
+
+/// A tool at work.
+struct Command {
+    work: Work,
+    /// Its call has returned, but it goes on.
+    is_in_background: bool,
+    is_over: bool,
 }
 
 #[derive(Debug)]
@@ -94,6 +111,16 @@ enum Happening {
     Report {
         life: u32,
         input: Box<Input>,
+    },
+    /// A command comes to its end, in whatever host it runs by then.
+    Over {
+        call: ExecutionId,
+        is_partial: bool,
+    },
+    /// It goes on, but its call returns.
+    LetsGo {
+        call: ExecutionId,
+        kind: Background,
     },
     Wish(usize),
     Handover {
@@ -142,6 +169,8 @@ enum WishKind {
     Model,
     /// To another folder.
     Move,
+    /// Something that goes on in the background isn't needed any more.
+    StopBackground,
     /// The first waiting prompt, to get a stopped session going.
     Start,
     /// The same prompt again, as if the answer had got lost.
@@ -179,6 +208,7 @@ impl<D: Disk> World<D> {
         checks.after_break = model.kinds.are_known.then_some(after_break);
         checks.promises = model.kinds.promises();
         checks.model.clone_from(&first_model.model);
+        let deaths = rng.pick(&[0, 1, 1]);
         let mut world = Self {
             rng,
             now: 0,
@@ -197,6 +227,9 @@ impl<D: Disk> World<D> {
             first_model,
             last_state: None,
             was_unfinished: false,
+            commands: HashMap::new(),
+            alive: Vec::new(),
+            deaths,
             model,
             wishes: Vec::new(),
             client: Client::default(),
@@ -214,7 +247,9 @@ impl<D: Disk> World<D> {
         self.schedule(0, Happening::HostStarts);
         // With known models, it has to get too long for some of them.
         let is_long = self.model.kinds.are_known;
-        let end = if is_long { 300_000 } else { 60_000 };
+        // In some of the others, there's time between the prompts.
+        let is_quiet = self.rng.percent(40);
+        let end = if is_long || is_quiet { 300_000 } else { 60_000 };
         for _ in 0..if is_long { 10 } else { 2 } + self.rng.below(7) {
             let delivery = self.rng.pick(&[
                 Delivery::Queue,
@@ -226,7 +261,7 @@ impl<D: Disk> World<D> {
             ]);
             self.wish(end, WishKind::Prompt(delivery));
         }
-        for _ in 0..self.rng.below(8) {
+        for _ in 0..self.rng.below(10) {
             let kind = self.rng.pick(&[
                 WishKind::ChangePrompt,
                 WishKind::RemovePrompt,
@@ -236,6 +271,8 @@ impl<D: Disk> World<D> {
                 WishKind::Resume,
                 WishKind::Model,
                 WishKind::Move,
+                WishKind::StopBackground,
+                WishKind::StopBackground,
                 WishKind::Start,
                 WishKind::SendAgain,
             ]);
@@ -253,7 +290,7 @@ impl<D: Disk> World<D> {
             self.schedule(time, Happening::ClockIsSet);
         }
         // Without its prompts, a conversation doesn't get long enough.
-        if !is_long && self.rng.percent(70) {
+        if !is_long && self.rng.percent(90) {
             let time = self.rng.below(end);
             self.schedule(time, Happening::DeviceIsLost);
         }
@@ -364,6 +401,8 @@ impl<D: Disk> World<D> {
                     self.deliver(*input);
                 }
             }
+            Happening::Over { call, is_partial } => self.is_over(call, is_partial),
+            Happening::LetsGo { call, kind } => self.let_go(call, kind),
             Happening::Wish(number) => self.grant(number),
             Happening::Handover { life, step } => {
                 if life == self.life && self.host.is_some() {
@@ -421,9 +460,16 @@ impl<D: Disk> World<D> {
             );
         }
         let (setup, now) = (self.setup(), self.wall_clock());
-        let (session, output) = self.disk.open(&self.first_model, setup, seed, now);
+        let alive = std::mem::take(&mut self.alive);
+        let count = alive.len();
+        self.checks.counts.moved += count;
+        let (session, output) = self.disk.open(&self.first_model, setup, seed, now, alive);
         assert!(output.actions.is_empty(), "it starts on hold");
-        if let Some(state) = self.last_state.take()
+        let has_all = |state: &Value| {
+            let before = state["carried"]["background"].as_array();
+            before.map_or(0, Vec::len) == count
+        };
+        if let Some(state) = self.last_state.take().filter(has_all)
             && self.looks_inside
         {
             let found = session.agent().saved_state();
@@ -437,7 +483,7 @@ impl<D: Disk> World<D> {
             held: true,
             not_before: None,
             aborted: HashSet::new(),
-            works: HashMap::new(),
+            has_handover: false,
         });
         self.look_at_log();
         // Clients connect again and get everything from the disk, including what was just saved.
@@ -449,9 +495,16 @@ impl<D: Disk> World<D> {
         if self.host.is_none() || self.release().is_none() {
             return;
         }
-        if !self.calm && self.rng.percent(20) {
-            let time = self.rng.below(20_000);
-            let step = Handover::Asked;
+        if self.rng.percent(20) {
+            self.plan_handover(20_000);
+        }
+    }
+
+    fn plan_handover(&mut self, soon: Time) {
+        let Some(host) = &mut self.host else { return };
+        if !self.calm && !std::mem::replace(&mut host.has_handover, true) {
+            let (life, step) = (self.life, Handover::Asked);
+            let time = self.rng.below(soon);
             self.schedule(time, Happening::Handover { life, step });
         }
     }
@@ -463,6 +516,10 @@ impl<D: Disk> World<D> {
         if let Some(lost) = self.checks.lost.filter(|lost| grants.contains(lost)) {
             self.checks.counts.taken_back += 1;
             self.deliver(Input::TakeBack(vec![lost]));
+            if let Some(host) = &self.host {
+                let grants = host.session.agent().grants();
+                assert!(!grants.contains(&lost), "something goes on for it");
+            }
         }
     }
 
@@ -476,9 +533,10 @@ impl<D: Disk> World<D> {
         let agent = host.session.agent();
         let waiting = agent.waiting().iter();
         self.client.waiting = waiting
-            .filter(|prompt| prompt.delivery != Delivery::Note)
+            .filter(|prompt| !prompt.delivery.is_note())
             .cloned()
             .collect();
+        self.client.background = agent.background().to_vec();
         let mut turns: Vec<PromptId> = Vec::new();
         for entry in self.disk.log(0) {
             if let Record::TurnStarted { turn, .. } = entry.record {
@@ -500,6 +558,9 @@ impl<D: Disk> World<D> {
     }
 
     fn kill_host(&mut self) {
+        // Also what's on its way to the next one.
+        self.commands.clear();
+        self.alive.clear();
         let Some(host) = self.host.take() else { return };
         self.note(|| "the host dies".into());
         self.checks.counts.crashes += 1;
@@ -528,7 +589,7 @@ impl<D: Disk> World<D> {
     }
 
     fn deliver_for(&mut self, by: Option<GrantId>, input: Input) -> Option<Result<Taken, Refusal>> {
-        if self.is_unlucky(1) {
+        if self.is_unlucky(self.deaths) {
             self.note(|| format!("dies before it saves {}", brief(&input)));
             self.kill_host();
             return None;
@@ -536,7 +597,15 @@ impl<D: Disk> World<D> {
         let now = self.wall_clock();
         let host = self.host.as_mut()?;
         let name = self.trace.is_some().then(|| brief(&input));
+        let was_done = host.session.agent().is_done();
+        let is_wish = matches!(
+            input,
+            Input::Prompt(_) | Input::StartPrompt(_) | Input::Resume { .. }
+        );
         let output = host.session.handle(by, now, input);
+        let agent = host.session.agent();
+        let still_is = agent.turn().is_none() || !was_done || is_wish;
+        assert!(still_is, "it wasn't done");
         if let Some(name) = name {
             let answer = &output.answer;
             let actions: Vec<_> = output.actions.iter().map(brief_action).collect();
@@ -544,7 +613,7 @@ impl<D: Disk> World<D> {
             self.note(|| text);
         }
         self.look_at_log();
-        if self.is_unlucky(1) {
+        if self.is_unlucky(self.deaths) {
             self.note(|| "dies right after saving that".into());
             self.kill_host();
             return None;
@@ -574,17 +643,27 @@ impl<D: Disk> World<D> {
             self.act(action);
         }
         if let Some(host) = &self.host {
-            let waiting = host.session.agent().waiting().iter();
-            let waiting = waiting.filter(|prompt| prompt.delivery != Delivery::Note);
+            let agent = host.session.agent();
+            let waiting = agent.waiting().iter();
+            let waiting = waiting.filter(|prompt| !prompt.delivery.is_note());
             // Clients don't see who has sent it.
             let shown = |prompt: &Prompt| Prompt {
                 by: None,
+                ended: None,
                 ..prompt.clone()
             };
             assert!(
                 waiting.map(shown).eq(self.client.waiting.iter().map(shown)),
                 "clients see another queue"
             );
+            let seen = &self.client.background;
+            assert_eq!(agent.background(), seen, "clients see something else");
+            let is_free = agent.turn().is_none() && !agent.is_on_hold() && !self.checks.is_paused;
+            assert!(
+                !is_free || self.client.waiting.is_empty(),
+                "a prompt has to wait for nothing"
+            );
+            self.checks.makes_way();
         }
         output.answer
     }
@@ -624,6 +703,13 @@ impl<D: Disk> World<D> {
             Event::CallChanged { call, .. } => {
                 if let CallState::NeedsApproval { .. } = call.state {
                     self.answer_question(call.id);
+                }
+            }
+            Event::BackgroundChanged => {
+                let agent = self.host.as_ref().map(|host| host.session.agent());
+                self.client.background = agent.unwrap().background().to_vec();
+                if self.rng.percent(20) {
+                    self.plan_handover(3_000);
                 }
             }
             _ => {}
@@ -743,20 +829,37 @@ impl<D: Disk> World<D> {
             }
             Action::Run(work) => {
                 self.checks.runs(&work);
-                let time = work.arguments["ms"].as_u64().unwrap_or(0);
-                let (call, outcome) = (work.call, fakes::outcome(&work, false));
-                host.works.insert(call, work);
-                let input = Input::Ran { call, outcome };
-                self.report(time, life, input);
+                let call = work.call;
+                if let Some((time, kind)) = fakes::lets_go_after(&work) {
+                    self.schedule(time, Happening::LetsGo { call, kind });
+                }
+                let (time, is_partial) = (fakes::time_of(&work), false);
+                self.schedule(time, Happening::Over { call, is_partial });
+                let command = Command {
+                    work,
+                    is_in_background: false,
+                    is_over: false,
+                };
+                self.commands.insert(call, command);
             }
             Action::Cancel { call } => {
-                let work = &host.works[&call];
-                if !fakes::flag(work, "stubborn") {
-                    let outcome = fakes::outcome(work, true);
-                    let input = Input::Ran { call, outcome };
-                    let time = self.rng.below(500);
-                    self.report(time, life, input);
+                self.checks.cancels(call);
+                if !fakes::flag(&self.commands[&call].work, "stubborn") {
+                    self.stop_soon(call);
                 }
+            }
+            Action::Detach { call } => {
+                self.checks.detaches(call);
+                if fakes::flag(&self.commands[&call].work, "lets_go") {
+                    let kind = Background::Task;
+                    let time = self.rng.below(1_000);
+                    self.schedule(time, Happening::LetsGo { call, kind });
+                }
+            }
+            Action::EndBackground { call } => {
+                self.checks.ends_background(call);
+                assert!(self.commands.contains_key(&call), "it isn't there any more");
+                self.stop_soon(call);
             }
             Action::Wake { at } => {
                 let time = at.since(self.wall_clock()).as_millis() as u64;
@@ -764,6 +867,51 @@ impl<D: Disk> World<D> {
                 self.report(time, life, input);
             }
         }
+    }
+
+    fn stop_soon(&mut self, call: ExecutionId) {
+        let time = self.rng.below(500);
+        let is_partial = true;
+        self.schedule(time, Happening::Over { call, is_partial });
+    }
+
+    fn is_over(&mut self, call: ExecutionId, is_partial: bool) {
+        // It may have died with its host.
+        let Some(command) = self.commands.get_mut(&call) else {
+            return;
+        };
+        if self.host.is_none() {
+            // The next one sees that at once.
+            return self.schedule(20, Happening::Over { call, is_partial });
+        }
+        let is_known = std::mem::replace(&mut command.is_over, true);
+        let work = &command.work;
+        let input = match command.is_in_background {
+            true => Input::BackgroundEnded {
+                call,
+                outcome: fakes::end(work, is_partial),
+            },
+            false => Input::Ran {
+                call,
+                outcome: fakes::outcome(work, is_partial),
+            },
+        };
+        // Sometimes it's reported twice. Nobody may care.
+        if !is_known || self.rng.percent(10) {
+            self.deliver(input);
+        }
+    }
+
+    fn let_go(&mut self, call: ExecutionId, kind: Background) {
+        let Some(command) = self.commands.get_mut(&call) else {
+            return;
+        };
+        if self.host.is_none() || command.is_over || command.is_in_background {
+            return;
+        }
+        command.is_in_background = true;
+        let outcome = fakes::let_go(&command.work, kind);
+        self.deliver(Input::Ran { call, outcome });
     }
 
     fn hand_over(&mut self, step: Handover) {
@@ -776,7 +924,11 @@ impl<D: Disk> World<D> {
                     return;
                 };
                 host.held = true;
-                self.now
+                let since = self.now;
+                if self.rng.percent(70) && self.deliver(Input::Detach).is_none() {
+                    return;
+                }
+                since
             }
             Handover::Waiting { since } => since,
         };
@@ -791,7 +943,13 @@ impl<D: Disk> World<D> {
             self.version += 1;
             self.tools += self.rng.below(2);
             if let Some(host) = self.host.take() {
+                let all = host.session.agent().background().iter();
+                let all: Vec<ExecutionId> = all.map(|it| it.call).collect();
                 self.end_host(host);
+                // Now and then, one of them can't come along.
+                let can_move = |_: &ExecutionId| self.rng.percent(90);
+                self.alive = all.into_iter().filter(can_move).collect();
+                self.commands.retain(|call, _| self.alive.contains(call));
             }
             return self.schedule(20, Happening::HostStarts);
         }
@@ -905,6 +1063,7 @@ impl<D: Disk> World<D> {
                     },
                     extra: json!({ "number": number }),
                     by: None,
+                    ended: None,
                 })
             }
             WishKind::ChangePrompt => {
@@ -937,6 +1096,22 @@ impl<D: Disk> World<D> {
                 from: "/old".into(),
                 to: format!("/new-{number}").into(),
             },
+            WishKind::StopBackground => {
+                let all = &self.client.background;
+                let index = self.rng.below(all.len() as u64) as usize;
+                let call = all.get(index)?.call;
+                let why = self.rng.pick(&[
+                    Stopped::ByUser,
+                    Stopped::ByUser,
+                    Stopped::ByAgent,
+                    Stopped::Forgotten,
+                    Stopped::Archived,
+                ]);
+                if why == Stopped::ByAgent {
+                    self.checks.stopped_by_agent.insert(call);
+                }
+                Input::StopBackground { call, why }
+            }
             WishKind::Start => Input::StartPrompt(waiting.first()?.id),
             WishKind::SendAgain => Input::Prompt(waiting.first()?.clone()),
         })
@@ -951,6 +1126,8 @@ impl<D: Disk> World<D> {
         let question = agent.questions().first().map(|call| call.id);
         let status = agent.status();
         let is_open = self.wishes.iter().any(|wish| !wish.is_answered);
+        let left = agent.background().first().map(|it| it.call);
+        let is_unfinished = agent.is_unfinished();
         if is_held {
             // A handover may be going on. It comes to its end by itself.
         } else if let Some(call) = question {
@@ -965,7 +1142,15 @@ impl<D: Disk> World<D> {
         {
             let prompt = prompt.id;
             self.deliver(Input::StartPrompt(prompt));
-        } else if status == Status::Idle && !is_open {
+        } else if status == Status::Idle
+            && let Some(call) = left
+        {
+            // Most of it ends by itself.
+            if self.rng.percent(1) {
+                let why = Stopped::ByUser;
+                self.deliver(Input::StopBackground { call, why });
+            }
+        } else if status == Status::Idle && !is_unfinished && !is_open {
             return;
         }
         self.schedule(500, Happening::Nurse);
@@ -993,6 +1178,8 @@ fn brief_action(action: &Action) -> String {
         Action::Check(work) => format!("Check({})", work.tool),
         Action::Run(work) => format!("Run({})", work.call),
         Action::Cancel { call } => format!("Cancel({call})"),
+        Action::Detach { call } => format!("Detach({call})"),
+        Action::EndBackground { call } => format!("EndBackground({call})"),
         Action::Wake { at } => format!("Wake({})", at.0 as i64 - START as i64),
     }
 }

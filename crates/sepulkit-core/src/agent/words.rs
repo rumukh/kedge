@@ -7,8 +7,11 @@
 
 use std::path::Path;
 
-use super::context::shorten;
-use crate::message::{Author, Part, ToolCall, UserMessage};
+use super::{context::shorten, input::Stopped, state::InBackground};
+use crate::{
+    message::{Author, Part, ToolCall, UserMessage},
+    tool::Background,
+};
 
 pub(super) fn note(text: impl Into<String>) -> UserMessage {
     UserMessage {
@@ -26,6 +29,57 @@ pub(super) fn lost(read_only: bool) -> String {
          partly or not at all. Check before you repeat it."
     }
     .into()
+}
+
+/// The same for what went on in the background.
+pub(super) fn lost_in_background(title: &str, kind: Background) -> String {
+    match kind {
+        Background::Task => format!(
+            "Outcome unknown: Sepulkit stopped while this went on in the background, so it was stopped, \
+             too: \"{title}\". It may have been done completely, partly or not at all. Check before \
+             you repeat it."
+        ),
+        Background::Server => format!(
+            "This doesn't run in the background any more, because Sepulkit stopped: \"{title}\". If \
+             it's still needed, start it again."
+        ),
+    }
+}
+
+/// If whoever has ended says nothing about it.
+pub(super) fn ended_in_background(title: &str) -> String {
+    format!("This has ended in the background: \"{title}\".")
+}
+
+/// Goes behind that if it didn't end by itself. `None` if the agent knows it.
+pub(super) fn stopped_because(why: Stopped) -> Option<&'static str> {
+    Some(match why {
+        Stopped::ByUser => "The user has stopped it.",
+        Stopped::ByAgent => return None,
+        Stopped::Forgotten => {
+            "Sepulkit has stopped it, because it had done hardly anything for a day, and nothing had \
+             happened in this conversation for as long. If it's still needed, start it again."
+        }
+        Stopped::Archived => "It was stopped, because the user has archived this conversation.",
+        Stopped::NoRight => {
+            "It was stopped, because the device that had wanted it isn't allowed to do that any more."
+        }
+        Stopped::HostEnds => {
+            "It was stopped, because Sepulkit had to end. If it's still needed, start it again."
+        }
+    })
+}
+
+/// Goes behind a summary, because the calls that have started these may be gone.
+pub(super) fn still_running(all: &[InBackground]) -> String {
+    if all.is_empty() {
+        return String::new();
+    }
+    let all = all.iter().map(|it| format!("\"{}\"", it.title));
+    format!(
+        "\n\nThis goes on in the background: {}. `sepulkit running` says more.",
+        all.collect::<Vec<_>>().join(", ")
+    )
 }
 
 pub(super) const NO_OUTPUT: &str = "(No output.)";
@@ -309,11 +363,12 @@ impl Older {
     }
 }
 
-pub(super) fn summary(text: &str, older: Older) -> String {
+pub(super) fn summary(text: &str, older: Older, running: &[InBackground]) -> String {
     let (prompts, rest) = (older.about(), older.about_the_rest());
+    let running = still_running(running);
     format!(
         "The conversation became too long, so this summary replaces its older part.{prompts}\n\n\
-         {text}\n\nThe most recent steps follow unchanged.{rest}"
+         {text}{running}\n\nThe most recent steps follow unchanged.{rest}"
     )
 }
 

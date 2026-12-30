@@ -23,7 +23,7 @@ use sepulkit_core::{
     },
     model::{ModelError, ModelErrorKind, ReplyEvent},
     time::Timestamp,
-    tool::{CallCheck, ToolOutcome, ToolSpec},
+    tool::{Background, CallCheck, ToolOutcome, ToolSpec},
 };
 use sepulkit_host::show::{Show, active_turn, turn};
 use serde_json::{Value, json};
@@ -163,7 +163,11 @@ impl Conversation {
                 Action::Consult { id, .. } => self.consulting = Some(id),
                 Action::Check(work) => self.checking.push(work.call),
                 Action::Run(work) => self.running.push(work.call),
-                Action::Cancel { .. } | Action::Wake { .. } | Action::Refresh { .. } => {}
+                Action::Cancel { .. }
+                | Action::Detach { .. }
+                | Action::EndBackground { .. }
+                | Action::Wake { .. }
+                | Action::Refresh { .. } => {}
             }
         }
         for event in step.output.events {
@@ -238,7 +242,7 @@ impl Conversation {
         assert_eq!(pretty(&live_active), pretty(&active), "after {after}");
 
         let waiting = self.agent.waiting().iter();
-        let waiting = waiting.filter(|prompt| prompt.delivery != Delivery::Note);
+        let waiting = waiting.filter(|prompt| !prompt.delivery.is_note());
         let waiting: Vec<String> = waiting.map(|prompt| prompt.id.to_string()).collect();
         let shown = live.queued_messages.iter().flatten();
         let shown: Vec<String> = shown.map(|waiting| waiting.id.clone()).collect();
@@ -317,6 +321,7 @@ impl Conversation {
             model: self.dice.one_in(5).then(|| choice("n")),
             extra: Value::Null,
             by: None,
+            ended: None,
         };
         self.give(Input::Prompt(prompt));
     }
@@ -361,6 +366,15 @@ impl Conversation {
         }
         if !self.running.is_empty() {
             return self.end_call();
+        }
+        let background: Vec<_> = self.agent.background().iter().map(|it| it.call).collect();
+        if !background.is_empty() && self.dice.one_in(4) {
+            let call = self.dice.pick(&background);
+            let outcome = ToolOutcome {
+                parts: vec![Part::Text(self.words(30))],
+                ..ToolOutcome::default()
+            };
+            return self.give(Input::BackgroundEnded { call, outcome });
         }
         if self.writing.is_some() {
             return self.write();
@@ -413,6 +427,11 @@ impl Conversation {
                 _ => Value::Null,
             },
             state: None,
+            background: match self.dice.below(9) {
+                0 => Some(Background::Server),
+                1 => Some(Background::Task),
+                _ => None,
+            },
         };
         self.give(Input::Ran { call, outcome });
     }

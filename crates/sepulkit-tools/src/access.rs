@@ -22,7 +22,7 @@ use crate::{
     files::{self, explain},
     irreversible::{Found, Language, Situation, Start, in_time, read_settings, why_ask},
     paths,
-    process::{End, Launch, Running, Stop, Variables, no_error_dialogs},
+    process::{End, Launch, Limit, Running, Stop, Variables, Watch, no_error_dialogs},
     shell::{OwnPrograms, variables},
     text::Encoding,
     trust::CurrentSettings,
@@ -321,7 +321,7 @@ fn run(program: &Program, variables: &Variables, stop: &Stop) -> Result<Ended, S
         folder: &program.folder,
         variables,
     });
-    let take = |bytes: Option<&[u8]>| {
+    let mut take = |bytes: Option<&[u8]>| {
         let bytes = bytes.unwrap_or_default();
         if output.len() + bytes.len() > LARGEST {
             is_too_long = true;
@@ -330,18 +330,23 @@ fn run(program: &Program, variables: &Variables, stop: &Stop) -> Result<Ended, S
             output.extend_from_slice(bytes);
         }
     };
+    let watch = Watch {
+        limit: &Limit::new(Some(program.limit)),
+        stop,
+        output: &mut take,
+        used: &|_| {},
+    };
     let finished = running.and_then(|running| {
         #[cfg(windows)]
         return running.finish(
             program.input.as_bytes(),
-            (program.limit, program.limit),
-            stop,
+            program.limit,
             // Its errors don't say anything about that.
             |_| crate::process::Progress::Starting,
-            take,
+            watch,
         );
         #[cfg(unix)]
-        running.finish(program.input.as_bytes(), program.limit, stop, take)
+        running.finish(program.input.as_bytes(), watch)
     });
     let finished = finished.map_err(|problem| format!("{name} wasn't started: {problem}"))?;
     if is_too_long || finished.notes.len() > LARGEST {
@@ -746,13 +751,14 @@ mod tests {
         });
         let mut output = Vec::new();
         let limit = Duration::from_secs(20);
-        let finished = running.unwrap().finish(
-            b"",
-            (limit, limit),
-            &Stop::new().unwrap(),
-            |_| crate::process::Progress::Starting,
-            |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
-        );
+        let watch = Watch {
+            limit: &Limit::new(Some(limit)),
+            stop: &Stop::new().unwrap(),
+            output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
+            used: &|_| {},
+        };
+        let progress = |_: &[u8]| crate::process::Progress::Starting;
+        let finished = running.unwrap().finish(b"", limit, progress, watch);
         let output = String::from_utf8_lossy(&output);
         assert_eq!(finished.unwrap().end, End::Exited(0), "{output}");
         assert_eq!(output.trim(), "[\"a b\"] [\"c&d|e\"]");

@@ -141,6 +141,18 @@ impl Phone {
         }
     }
 
+    /// Waits until its notifications are about exactly these.
+    fn wait_for_questions(&self, names: &[&str]) {
+        let mut expected: Vec<_> = names.iter().map(|name| question(name)).collect();
+        expected.sort();
+        self.wait_for_notices(|notices| {
+            let asks = notices.iter().filter(|text| text.starts_with("Needs"));
+            let mut asks: Vec<_> = asks.cloned().collect();
+            asks.sort();
+            asks == expected
+        });
+    }
+
     /// The user does something else, and Android needs the memory.
     fn end_app(&self) {
         self.shell(["input", "keyevent", "KEYCODE_HOME"]);
@@ -184,8 +196,29 @@ impl Phone {
     }
 
     fn tap(&self, words: &str) {
-        let (x, y) = self.find(words).middle;
+        self.tap_at(self.find(words).middle);
+    }
+
+    fn tap_at(&self, (x, y): (i32, i32)) {
         self.shell(["input", "tap", &x.to_string(), &y.to_string()]);
+    }
+
+    /// Opens the panel with the notifications and taps on this one. On a slow machine, the panel moves
+    /// for a while, and the notifications in it, too.
+    fn tap_notice(&self, words: &str) {
+        self.shell(["cmd", "statusbar", "expand-notifications"]);
+        let start = Instant::now();
+        let mut middle = self.find(words).middle;
+        loop {
+            sleep(Duration::from_secs(1));
+            let now = self.find(words).middle;
+            if now == middle {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "{words} doesn't stand still");
+            middle = now;
+        }
+        self.tap_at(middle);
     }
 
     /// Only for text without anything that a shell would understand.
@@ -252,6 +285,18 @@ impl Drop for Phone {
             let lines: Vec<_> = log.lines().collect();
             let last = &lines[lines.len().saturating_sub(100)..];
             eprintln!("----- the end of the app's log -----\n{}", last.join("\n"));
+            // What Android has opened, and which notification somebody has tapped on.
+            let events = self.shell(["logcat", "-b", "events", "-d", "-v", "time"]);
+            let kinds = [
+                "notification_clicked",
+                "wm_create_activity",
+                "wm_new_intent",
+            ];
+            let is_ours =
+                |line: &&str| line.contains(APP) && kinds.iter().any(|kind| line.contains(kind));
+            let lines: Vec<_> = events.lines().filter(is_ours).collect();
+            let last = &lines[lines.len().saturating_sub(20)..];
+            eprintln!("----- what was tapped -----\n{}", last.join("\n"));
         }
     }
 }
@@ -265,12 +310,13 @@ impl Networks<'_> {
         self.0.shell(["svc", name, state]);
     }
 
-    /// Android can take its time until a network works, and the app can do nothing about that.
+    /// Android can take its time until a network works, and the app can do nothing about that. On an
+    /// emulator in CI, it once was 98 seconds.
     fn wait(&self) {
         let start = Instant::now();
         let ping = ["ping", "-c", "1", "-W", "1", COMPUTER];
         while !self.0.shell(ping).contains(" 0% packet loss") {
-            assert!(start.elapsed() < PATIENCE, "the phone gets no network");
+            assert!(start.elapsed() < 3 * PATIENCE, "the phone gets no network");
             sleep(Duration::from_millis(300));
         }
     }
@@ -564,54 +610,56 @@ async fn a_phone_in_a_pocket_rings() {
     phone.allow_everything();
     phone.pair(&there, &line, "At once").await;
     phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
-    let mut talks = Vec::new();
-    let mut ask = async |name: &str| {
-        let file = format!("{name}.txt");
-        let write = call("write", json!({ "path": file, "content": "x" }));
-        let talk = there.new_session(&server).await;
-        let text = prompt(&format!("Write {name}"), &[write, say("It's done.")]);
-        there.prompt(&talk, name, &text).await.unwrap();
-        talks.push(talk);
-        format!("Needs your answer: Write {file}")
-    };
-    phone.wait_for_notice(&ask("first").await);
+    let first = ask(&mut there, &server, "first").await;
+    phone.wait_for_questions(&["first"]);
 
     let asleep = Asleep::new(&phone);
-    phone.wait_for_notice(&ask("second").await);
+    let second = ask(&mut there, &server, "second").await;
+    phone.wait_for_questions(&["first", "second"]);
     // The network has forgotten the connection, and nobody has told the phone.
     line.forget();
-    let third = ask("third").await;
+    let third = ask(&mut there, &server, "third").await;
     sleep(Duration::from_secs(5));
-    assert!(!phone.notices().contains(&third));
+    assert!(!phone.notices().contains(&question("third")));
     phone.wake_app();
-    phone.wait_for_notice(&third);
+    phone.wait_for_questions(&["first", "second", "third"]);
     drop(asleep);
 
+    // Whoever is at the computer stops the first one. From four on, Android bundles them, and a tap
+    // on such a bundle only opens the app.
+    there.stop(&first, "first").await.unwrap();
+    phone.wait_for_questions(&["second", "third"]);
     phone.kill_app();
-    let fourth = ask("fourth").await;
-    phone.wait_for_notice(&fourth);
-    for name in ["first", "second", "third"] {
-        let known = format!("Needs your answer: Write {name}.txt");
-        assert!(phone.notices().contains(&known), "{name} is still open");
-    }
-    // Whoever is at the computer has stopped the others. From four on, Android would also bundle
-    // them.
-    for (talk, name) in talks.iter().zip(["first", "second", "third"]) {
-        there.stop(talk, name).await.unwrap();
-    }
-    phone.wait_for_notices(|notices| {
-        let mut questions = notices.iter().filter(|it| it.starts_with("Needs"));
-        questions.next() == Some(&fourth) && questions.next().is_none()
-    });
+    let fourth = ask(&mut there, &server, "fourth").await;
+    phone.wait_for_questions(&["second", "third", "fourth"]);
+    there.stop(&second, "second").await.unwrap();
+    there.stop(&third, "third").await.unwrap();
+    phone.wait_for_questions(&["fourth"]);
 
-    phone.shell(["cmd", "statusbar", "expand-notifications"]);
-    phone.tap("Write fourth");
+    phone.tap_notice("Write fourth");
     phone.find("Allow on");
-    assert!(!phone.notices().contains(&fourth), "they're looking at it");
-    let last = &talks[3];
-    let question = there.question(last).await;
-    there.answer(last, &question, true, None).await.unwrap();
+    // They're looking at it.
+    phone.wait_for_questions(&[]);
+    let question = there.question(&fourth).await;
+    there.answer(&fourth, &question, true, None).await.unwrap();
     phone.find("It's done.");
+}
+
+/// An agent wants to write a file, and somebody has to say whether it may.
+async fn ask(there: &mut Follower, server: &Rig, name: &str) -> Talk {
+    let write = call(
+        "write",
+        json!({ "path": format!("{name}.txt"), "content": "x" }),
+    );
+    let talk = there.new_session(server).await;
+    let text = prompt(&format!("Write {name}"), &[write, say("It's done.")]);
+    there.prompt(&talk, name, &text).await.unwrap();
+    talk
+}
+
+/// What a notification says about it.
+fn question(name: &str) -> String {
+    format!("Needs your answer: Write {name}.txt")
 }
 
 /// Not everybody allows the app to use the battery as it likes. Android has to let it listen again
