@@ -200,10 +200,9 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
     let plan = it.plan.as_ref();
     let payer = it.payer.as_ref();
     let payer = payer.and_then(|payer| all.iter().find(|it| it.id == payer.automation));
-    let is_at_limit = it.is_at_limit(now);
     // What it leaves out today doesn't matter to anybody.
-    let after = match plan.filter(|_| is_at_limit) {
-        Some(plan) => plan.end_of_day(now).checked_sub(1.second()).unwrap_or(now),
+    let after = match it.reached_limit(now) {
+        Some(limit) => limit.until.checked_sub(1.second()).unwrap_or(now),
         None => it.settled,
     };
     let next = plan.filter(|_| it.definition.enabled);
@@ -250,7 +249,7 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
             left_out,
             cost_of_day: cost(it.cost_of_day(now)),
             cost_of_month: cost(of_month),
-            is_at_limit,
+            is_at_limit: it.is_held_up(now),
             paid_by: payer.map(|it| it.definition.title.clone()),
             only_time: it.only_time.map(time),
         }),

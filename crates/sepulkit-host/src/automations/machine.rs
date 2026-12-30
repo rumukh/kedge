@@ -32,7 +32,10 @@ use sepulkit_link::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::plan::{Place, Plan};
+use super::{
+    ARCHIVED,
+    plan::{Place, Plan},
+};
 use crate::names;
 
 /// Nobody has so many. If there are more, an agent has gone wild.
@@ -126,6 +129,10 @@ pub struct Automation {
     /// Why it has stopped by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// That was because it only failed. So it goes on as soon as a run is good, for example one that the user
+    /// has wanted after they've repaired something.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gave_up: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<LeftOut>,
     /// What its command had printed the last time, unless nobody has cared for that yet.
@@ -146,7 +153,8 @@ pub struct Automation {
     /// Where its runs come from, if an agent has set it up without a question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<Chain>,
-    /// If that agent was at work for another automation, that one pays for this, and they share its limit.
+    /// If that agent was at work for another automation, that one pays for this, and they share its limit. That
+    /// ends when the user decides something about this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payer: Option<Payer>,
     /// What that one may still use today. It follows from the rest, see [`Machine::share_limits`].
@@ -167,8 +175,8 @@ pub struct Automation {
     pub is_removed: bool,
 }
 
-/// A run whose agent has set up something for later by itself. Its automation has no payer: if the agent of
-/// what it has set up does the same, that's still for this one.
+/// A run whose agent has set up something for later by itself. Its automation has no payer and never gets one:
+/// if the agent of what it has set up does the same, that's still for this one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payer {
     /// The ID of its automation.
@@ -326,27 +334,44 @@ pub struct Reached {
     pub until: Timestamp,
     /// For the user.
     pub message: Arc<str>,
+    /// What whoever wants it to go on now can do about it.
+    way_out: &'static str,
 }
 
 impl Reached {
     fn new(plan: &Plan, now: Timestamp) -> Self {
-        let credits = match plan.limit.unwrap_or_default() / 1_000_000_000 {
-            1 => "1 credit".into(),
-            credits => format!("{credits} credits"),
-        };
-        let name = &plan.name;
-        let message =
-            format!("The automation \"{name}\" has reached its limit of {credits} a day.");
+        let (name, limit) = (&plan.name, credits(plan));
+        let message = format!("The automation \"{name}\" has reached its limit of {limit} a day.");
         Self {
             until: plan.end_of_day(now),
             message: message.into(),
+            way_out: "Raise that first, or wait until tomorrow.",
         }
     }
 
-    /// What to do about it, for whoever wants it to go on now.
-    pub fn raise_first(&self) -> String {
-        let limit = &self.message;
-        format!("{limit} Raise that first, or wait until tomorrow.")
+    /// The same for one that shares the limit of this payer.
+    fn shared(name: &str, payer: &Plan, now: Timestamp) -> Self {
+        let (whose, limit) = (&payer.name, credits(payer));
+        let message = format!(
+            "The automation \"{name}\" shares the limit of \"{whose}\" of {limit} a day, and that's used up."
+        );
+        Self {
+            message: message.into(),
+            way_out: "Give it one of its own, or wait until tomorrow.",
+            ..Self::new(payer, now)
+        }
+    }
+
+    /// Why whoever wants it to go on now can't have that, and what to do about it.
+    pub fn refusal(&self) -> String {
+        format!("{} {}", self.message, self.way_out)
+    }
+}
+
+fn credits(plan: &Plan) -> String {
+    match plan.limit.unwrap_or_default() / 1_000_000_000 {
+        1 => "1 credit".into(),
+        credits => format!("{credits} credits"),
     }
 }
 
@@ -367,6 +392,8 @@ pub enum Event {
         by: Option<GrantId>,
         /// See [`Run::chain`].
         chain: Option<Chain>,
+        /// The prompt of the run that the agent works for who wants this.
+        work: Option<PromptId>,
     },
     /// What came of [`Action::Look`]: all that the command has printed, or why it didn't work.
     Looked {
@@ -383,6 +410,11 @@ pub enum Event {
         run: Uuid,
         from: Option<SessionId>,
         news: News,
+    },
+    /// The user has put the session with this name into the archive, or has taken it out of there.
+    Archived {
+        session: String,
+        is_archived: bool,
     },
     /// Nobody has this right any more.
     TakeBack(GrantId),
@@ -417,6 +449,7 @@ pub struct New {
     pub by: Option<GrantId>,
     pub from: Option<String>,
     /// If an agent wants this that works for a run, and nobody was asked about it: the prompt of that run.
+    /// Without one, it's as if the user had said it.
     pub work: Option<PromptId>,
     pub chain: Option<Chain>,
     pub needs_trust: bool,
@@ -472,8 +505,8 @@ pub enum Action {
     Halt(String, Uuid),
     /// It may cost more now, so that doesn't count any more. What the others were doing for it goes on.
     Lift(String, Uuid),
-    /// The outage lasts too long. Until now, the run was going to go on by itself, so nobody was told
-    /// that it has failed.
+    /// The outage lasts too long, or others have used up its limit by now. Until then, the run was going to go
+    /// on by itself, so nobody was told that it has failed.
     GiveUp(String, Uuid),
     /// The next run has begun. If the user has seen this session, they don't need it any more.
     TidyUp { session: String },
@@ -538,9 +571,11 @@ impl Machine {
                 wish,
                 by,
                 chain,
+                work,
             } => {
                 let it = self.find_mut(&id)?;
-                it.run_by_hand(now, wish, by, chain, &mut actions)?;
+                let cause = Cause::Hand(wish);
+                it.run_by_hand(now, cause, (by, chain, work), &mut actions)?;
             }
             Event::Looked { look, printed } => {
                 if let Some(it) = self.find_by_look(look) {
@@ -563,6 +598,14 @@ impl Machine {
                         self.charge(now, &payer, more);
                     }
                 }
+            }
+            Event::Archived {
+                session,
+                is_archived,
+            } => {
+                let all = self.all.iter_mut();
+                let theirs = all.filter(|it| it.goes_on_in(&session));
+                theirs.for_each(|it| it.follow_session(now, is_archived));
             }
             Event::TakeBack(grant) => {
                 let all = self.all.iter_mut();
@@ -613,17 +656,16 @@ impl Machine {
         }
     }
 
-    fn find_payer(&self, new: &New) -> Option<Payer> {
-        let work = new.work?;
-        let payer = self.all.iter().find_map(|it| {
+    /// Who pays for what the agent of this run sets up.
+    fn find_payer(&self, work: PromptId) -> Option<Payer> {
+        self.all.iter().find_map(|it| {
             let run = it.runs.iter().find(|run| run.prompt == work)?;
             let own = || Payer {
                 automation: it.id.clone(),
                 run: run.id,
             };
             Some(it.payer.clone().unwrap_or_else(own))
-        });
-        payer.filter(|payer| payer.automation != new.id)
+        })
     }
 
     /// The IDs of those that pay for others. They have to stay as long as they do.
@@ -635,19 +677,16 @@ impl Machine {
     /// Whatever comes of an automation has the same limit, however many agents and automations are in
     /// between. Otherwise, each of them could set up the next one, and so get around it.
     pub fn share_limits(&mut self, now: Timestamp) {
-        let rests = self
-            .all
-            .iter()
-            .map(|it| self.left_by(it.payer.as_ref(), now));
+        let rests = self.all.iter().map(|it| {
+            let payer = self.find(&it.payer.as_ref()?.automation)?;
+            let (left, _) = payer.left(now)?;
+            let name = it.definition.title.trim();
+            Some((left, Reached::shared(name, payer.plan.as_ref()?, now)))
+        });
         let rests: Vec<_> = rests.collect();
         for (it, rest) in self.all.iter_mut().zip(rests) {
             it.rest = rest;
         }
-    }
-
-    /// What whoever pays may still use today.
-    fn left_by(&self, payer: Option<&Payer>, now: Timestamp) -> Option<(u64, Reached)> {
-        self.find(&payer?.automation)?.left(now)
     }
 
     /// Something that this run has set up has cost so much more.
@@ -667,24 +706,21 @@ impl Machine {
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         let id = new.id.clone();
-        let payer = self.find_payer(&new);
-        let rest = self.left_by(payer.as_ref(), now);
         let it = self.find_mut(&id)?;
         let before = it.plan.clone();
-        it.change(now, new, (payer.clone(), rest), actions)?;
+        it.change(now, new, actions)?;
         let is_higher = before.zip(it.plan.as_ref());
-        let is_higher = is_higher.is_some_and(|(before, now)| now.has_higher_limit(&before));
+        if is_higher.is_none_or(|(before, now)| !now.has_higher_limit(&before)) {
+            return Ok(());
+        }
+        // That's also for whatever shares it.
         self.share_limits(now);
-        let is_theirs = |it: &Automation| it.payer.as_ref().is_some_and(|it| it.automation == id);
-        for it in self.all.iter_mut().filter(|it| is_theirs(it)) {
-            if payer.is_some() {
-                it.payer.clone_from(&payer);
-            }
-            if is_higher && !it.is_at_limit(now) {
-                it.lift(actions);
-                let stopped = it.stopped_at_limit();
-                stopped.into_iter().for_each(|run| it.take_up(run, actions));
-            }
+        let shares = |it: &Automation| it.payer.as_ref().is_some_and(|it| it.automation == id);
+        let all = self.all.iter_mut();
+        for it in all.filter(|it| shares(it) && !it.is_at_limit(now)) {
+            it.lift(actions);
+            let stopped = it.stopped_at_limit();
+            stopped.into_iter().for_each(|run| it.take_up(run, actions));
         }
         Ok(())
     }
@@ -708,7 +744,7 @@ impl Machine {
             ));
         }
         let mut automation = Automation {
-            payer: self.find_payer(&new),
+            payer: new.work.and_then(|work| self.find_payer(work)),
             rest: None,
             id: new.id,
             definition: new.definition,
@@ -725,6 +761,7 @@ impl Machine {
             only_run: None,
             failures: 0,
             problem: None,
+            gave_up: false,
             left_out: None,
             known: Vec::new(),
             looked: None,
@@ -844,6 +881,13 @@ impl Automation {
         self.reached_limit(now).is_some()
     }
 
+    /// Whether that keeps it from running. A single time that only comes after this day has nothing to do with
+    /// it.
+    pub fn is_held_up(&self, now: Timestamp) -> bool {
+        let limit = self.reached_limit(now);
+        limit.is_some_and(|limit| self.only_time.is_none_or(|only| only < limit.until))
+    }
+
     /// Why it may not cost anything more today, if that's so.
     pub fn reached_limit(&self, now: Timestamp) -> Option<Reached> {
         let (left, limit) = self.left(now)?;
@@ -867,7 +911,42 @@ impl Automation {
     fn stop(&mut self, problem: String) {
         self.definition.enabled = false;
         self.problem = Some(problem);
+        self.gave_up = false;
         self.stop_looking();
+    }
+
+    /// What it has stopped for is over. Whatever was due in the meantime isn't made up for.
+    fn start_again(&mut self, now: Timestamp) {
+        self.definition.enabled = true;
+        self.problem = None;
+        self.gave_up = false;
+        self.settle(now);
+    }
+
+    /// A run was good. If it had stopped before that, somebody has wanted this one, so now they have what a
+    /// single one was for, and one that has only failed goes on.
+    fn recover(&mut self, now: Timestamp) {
+        let is_late = self.only_time.is_some_and(|only| only <= now);
+        if self.definition.enabled {
+            // It only comes earlier than its time, or its time has come while it was at work.
+        } else if self.only_run.is_some() || is_late {
+            self.problem = None;
+            self.is_over = true;
+        } else if self.gave_up {
+            self.start_again(now);
+        }
+    }
+
+    /// Whoever archives a session is done with it. So what repeats there stops at once, and not only when it's
+    /// due, because nobody would see why. What only comes once brings its session back.
+    fn follow_session(&mut self, now: Timestamp, is_archived: bool) {
+        let is_ours = self.problem.as_deref() == Some(ARCHIVED);
+        let once = self.plan.as_ref().is_some_and(|plan| plan.once);
+        match is_archived {
+            true if self.definition.enabled && !once => self.stop(ARCHIVED.into()),
+            false if is_ours => self.start_again(now),
+            _ => {}
+        }
     }
 
     /// An agent that works goes on, and its limit still counts. That's also so if its session may just
@@ -928,14 +1007,9 @@ impl Automation {
             actions.push(Action::Look(id.clone(), look.id));
         }
         self.ask(actions);
-        if let Some(run) = self.runs.front()
-            && let Some(ended) = &run.ended
-            && run.has_failed()
-        {
+        if let Some(run) = self.runs.front().filter(|run| run.has_failed()) {
             // Maybe the last host didn't get to say this, or to hear that somebody has taken it up again.
-            if ended.how.why() == Some(Why::Outage) {
-                actions.push(Action::GiveUp(id.clone(), run.id));
-            }
+            actions.push(Action::GiveUp(id.clone(), run.id));
             actions.push(Action::Ask(id.clone(), run.id));
         }
     }
@@ -1136,23 +1210,24 @@ impl Automation {
     fn run_by_hand(
         &mut self,
         now: Timestamp,
-        wish: String,
-        by: Option<GrantId>,
-        chain: Option<Chain>,
+        cause: Cause,
+        (by, chain, work): (Option<GrantId>, Option<Chain>, Option<PromptId>),
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        if self.run_for(&wish).is_some() {
+        if self.runs.iter().any(|run| run.cause == cause) {
             return Ok(());
         }
-        let cause = Cause::Hand(wish);
         if self.is_busy() {
             return Err("It's at work already.".into());
         }
         let Some(plan) = self.plan.clone() else {
             return Err(self.problem.clone().unwrap_or_default());
         };
+        if work.is_none() {
+            self.pay_for_itself();
+        }
         if let Some(limit) = self.reached_limit(now) {
-            return Err(limit.raise_first());
+            return Err(limit.refusal());
         }
         let Some(run) = self.add_run(now, cause.clone(), by, chain, None, actions) else {
             return Ok(());
@@ -1322,7 +1397,8 @@ impl Automation {
                 said,
                 is_quiet,
             } => {
-                if how.why() == Some(Why::Outage) {
+                let why = how.why();
+                if why == Some(Why::Outage) {
                     let since = *run.trouble_since.get_or_insert(now);
                     if now.duration_since(since) < PATIENCE {
                         run.waits = Some(Waits::Trouble);
@@ -1330,8 +1406,7 @@ impl Automation {
                         run.again.get_or_insert(now + pause(since));
                         return;
                     }
-                    actions.push(Action::GiveUp(automation, id));
-                } else if how.why() == Some(Why::Limit)
+                } else if why == Some(Why::Limit)
                     && !is_at_limit
                     && run.tried_with != Some(run.cost)
                 {
@@ -1340,6 +1415,9 @@ impl Automation {
                     self.lift(actions);
                     actions.push(Action::Resume(automation, id));
                     return;
+                }
+                if why.is_some() && run.trouble_since.is_some() {
+                    actions.push(Action::GiveUp(automation, id));
                 }
                 let ended = Ended {
                     at: now,
@@ -1418,6 +1496,12 @@ impl Automation {
         }
     }
 
+    /// The user has decided something about it. So it's theirs, and it doesn't share the limit of the automation
+    /// any more whose agent has set it up.
+    fn pay_for_itself(&mut self) {
+        (self.payer, self.rest) = (None, None);
+    }
+
     fn pay(&mut self, now: Timestamp, more: u64) {
         if more > 0
             && let Some(plan) = &self.plan
@@ -1490,7 +1574,7 @@ impl Automation {
         // If it can still go on or start, it isn't through with that yet.
         let is_through = has_started && !ended.is_at_limit();
         let printed = run.printed.take_if(|it| is_through && it.is_ok());
-        let how = ended.how.clone();
+        let (now, how) = (ended.at, ended.how.clone());
         run.end(ended);
 
         let (why, problem) = match &how {
@@ -1509,6 +1593,7 @@ impl Automation {
                 self.failures += 1;
             } else if how == End::Completed {
                 self.failures = 0;
+                self.recover(now);
             }
         }
         if self.only_run == Some(id) {
@@ -1525,6 +1610,7 @@ impl Automation {
             self.stop(format!(
                 "It has failed {MOST_FAILURES} times in a row. {last}"
             ));
+            self.gave_up = true;
         }
     }
 
@@ -1533,14 +1619,12 @@ impl Automation {
         &mut self,
         now: Timestamp,
         new: New,
-        payer: (Option<Payer>, Option<(u64, Reached)>),
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         let was_enabled = self.definition.enabled;
         let was_at_limit = self.is_at_limit(now);
         let plan = new.plan;
         let before = self.plan.replace(plan.clone());
-        (self.payer, self.rest) = payer;
         self.definition = new.definition;
         self.modified = now;
         self.by = new.by;
@@ -1554,11 +1638,18 @@ impl Automation {
         let looks_elsewhere = is_elsewhere || has_changed(|before, now| before.look != now.look);
         let has_new_times =
             has_changed(|before, now| before.times != now.times || before.once != now.once);
+        let has_new_limit = has_changed(|before, now| before.limit != now.limit);
+        let is_higher = has_changed(|before, now| now.has_higher_limit(before));
+        if new.work.is_some() && is_higher {
+            return Err("Only the user can raise this limit.".into());
+        }
+        // Whoever only pauses it doesn't want it.
+        if new.work.is_none() && (self.definition.enabled || has_new_limit) {
+            self.pay_for_itself();
+        }
         let limit = self.reached_limit(now);
-        // If another one was paying for it, any limit of its own is more than what that one had left.
-        let is_free = was_at_limit && limit.is_none();
-        let is_higher = has_changed(|before, now| now.has_higher_limit(before))
-            || is_free && has_changed(|before, now| before.limit != now.limit);
+        // If it has shared one that was used up, any limit of its own is a higher one.
+        let is_higher = is_higher || was_at_limit && limit.is_none() && has_new_limit;
 
         // Somebody says "go on".
         let is_wanted = self.definition.enabled && !was_enabled;
@@ -1573,7 +1664,7 @@ impl Automation {
                 // It's for another one from now on.
                 self.only_run = None;
                 self.definition.enabled |= is_under_way;
-            } else if is_under_way {
+            } else if self.is_under_way() {
                 self.definition.enabled = false;
             } else if is_wanted || is_higher {
                 self.definition.enabled = false;
@@ -1609,6 +1700,7 @@ impl Automation {
         if starts {
             self.failures = 0;
             self.problem = None;
+            self.gave_up = false;
         }
         if !enabled {
             self.stop_looking();
@@ -1635,7 +1727,7 @@ impl Automation {
         }
         if let Some(limit) = limit {
             if goes_on.is_some() && is_wanted {
-                return Err(limit.raise_first());
+                return Err(limit.refusal());
             }
         } else {
             if is_higher || goes_on.is_some() {

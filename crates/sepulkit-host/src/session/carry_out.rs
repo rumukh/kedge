@@ -125,9 +125,7 @@ impl Open {
             }
             StateAction::SessionIsArchivedChanged(change) => {
                 self.set_archived(change.is_archived);
-                if change.is_archived {
-                    self.leave_nothing_waiting();
-                }
+                self.tell_automations_of_archive(change.is_archived);
             }
             StateAction::SessionActiveClientSet(change) => {
                 let new = &change.active_client;

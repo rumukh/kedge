@@ -304,8 +304,8 @@ impl Carried {
     /// has failed right before this, unless that goes on by itself. Returns whether there was any of that.
     fn take_over(&mut self) -> bool {
         let is_outage = |failed: &FailedTurn| failed.failure.kind.is_outage();
-        let last = self.to_take_over.take();
-        let last = last.filter(|_| !self.failed.as_ref().is_some_and(is_outage));
+        let waits = self.failed.as_ref().is_some_and(is_outage);
+        let last = self.to_take_over.take().filter(|_| !waits);
         let stopped = self.others.iter().filter(|it| it.why == Why::Stopped);
         let theirs: Vec<PromptId> = stopped.map(|it| it.work).chain(last).collect();
         theirs.iter().for_each(|work| self.hand_over(*work));

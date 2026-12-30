@@ -103,6 +103,7 @@ pub async fn run_now(
         wish: wish.clone(),
         by,
         chain,
+        work: work.map(PromptId),
     };
     host.automations.ask(event, None).await.map_err(fault)?;
     let known = host.automations.find(id).await.ok_or_else(gone)?;
@@ -200,7 +201,8 @@ impl Who {
             Some(look) if !is_known => {
                 let needs_trust = is_trusted(host, folder.clone()).await;
                 let printed = look_in(host, look.clone(), folder).await;
-                (Some(printed.map_err(broken)?), needs_trust)
+                let refused = |problem| broken("It isn't set up", problem);
+                (Some(printed.map_err(refused)?), needs_trust)
             }
             _ => (None, false),
         };
@@ -246,22 +248,18 @@ impl Who {
             let plan = Plan::read(&definition).map_err(Fault::invalid)?;
             let before = known.plan.as_ref();
             let is_elsewhere = before.is_none_or(|it| it.place != plan.place);
-            let is_other = |look: &Plan| look.look != plan.look || look.model != plan.model;
-            let folder = match is_elsewhere || before.is_none_or(is_other) {
+            let looks_anew = is_elsewhere || before.is_none_or(|it| it.look != plan.look);
+            let has_new_model = before.is_none_or(|it| it.model != plan.model);
+            let starts = definition.enabled && !base.enabled;
+            let folder = match looks_anew || has_new_model || starts {
                 true => Some(self.check(host, &plan).await?),
                 false => None,
             };
-            let looks_anew = is_elsewhere || before.is_none_or(|it| it.look != plan.look);
-            let starts = definition.enabled && !base.enabled;
             let mut needs_trust = known.needs_trust;
             let mut printed = None;
-            if let Some(look) = &plan.look
+            if let (Some(look), Some(folder)) = (&plan.look, folder)
                 && (looks_anew || starts)
             {
-                let folder = match folder {
-                    Some(folder) => folder,
-                    None => self.check(host, &plan).await?,
-                };
                 needs_trust = is_trusted(host, folder.clone()).await;
                 let is_it =
                     |(it, there, _): &&(String, PathBuf, String)| it == look && *there == folder;
@@ -269,7 +267,8 @@ impl Who {
                     printed = looked.as_ref().filter(is_it).map(|(.., text)| text.clone());
                     if printed.is_none() {
                         let text = look_in(host, look.clone(), folder.clone()).await;
-                        let text = text.map_err(broken)?;
+                        let refused = |problem| broken("Your change isn't saved", problem);
+                        let text = text.map_err(refused)?;
                         looked = Some((look.clone(), folder, text.clone()));
                         printed = Some(text);
                     }
@@ -350,7 +349,8 @@ impl Who {
                 // This also gets it here if another program has recorded it.
                 let about = ask_about(host, &names::session_uri(name)).await?;
                 if about.is_archived && !plan.once {
-                    return Err(Fault::invalid(super::ARCHIVED));
+                    let problem = "Its session is archived. Take it out of the archive first.";
+                    return Err(Fault::invalid(problem));
                 }
                 about.folder
             }
@@ -468,10 +468,9 @@ fn automation_id(uri: &str) -> Result<&str, Fault> {
     })
 }
 
-fn broken(problem: String) -> Fault {
-    Fault::invalid(format!(
-        "The command that should look first doesn't work, so nothing has changed. {problem}"
-    ))
+fn broken(what: &str, problem: String) -> Fault {
+    let why = "because the command that looks first doesn't work";
+    Fault::invalid(format!("{what}, {why}. {problem}"))
 }
 
 fn gone() -> Fault {

@@ -484,8 +484,8 @@ fn describe_short(entry: &AutomationEntry, now: &Zoned, program: &str) -> Vec<St
                 (None, None) => "  It's about to start.".into(),
             }
         }
-        Standing::AtLimit => {
-            let why = match EntryExtra::of(entry).paid_by {
+        Standing::AtLimit(of) => {
+            let why = match of {
                 Some(name) => {
                     format!("It shares the limit of \"{name}\", and that's used up for today.")
                 }
@@ -576,13 +576,14 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
         let cost: Option<&sepulkit_link::extension::Cost> = cost.as_ref();
         cost.map_or_else(|| "nothing".into(), sepulkit_link::extension::Cost::words)
     };
-    let has_reached = extra.is_at_limit && extra.paid_by.is_none();
-    let limit = match about.limit {
-        // For a single run, a day's worth says nothing.
-        Some(_) if !repeats(definition) && !has_reached => String::new(),
-        Some(1) => ", at most 1 credit a day".into(),
-        Some(limit) => format!(", at most {limit} credits a day"),
-        None => ", without a limit".into(),
+    // For a single run, a day's worth says nothing.
+    let matters = repeats(definition) || extra.has_used_up(about.limit);
+    let limit = match (&extra.paid_by, about.limit) {
+        (Some(name), _) => format!(", and it shares the limit of \"{name}\""),
+        (None, Some(_)) if !matters => String::new(),
+        (None, Some(1)) => ", at most 1 credit a day".into(),
+        (None, Some(limit)) => format!(", at most {limit} credits a day"),
+        (None, None) => ", without a limit".into(),
     };
     lines.push(format!(
         "  It has cost {} today and {} in the last 30 days{limit}",
@@ -606,9 +607,6 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
         Some(uri) => format!("  Set up by the agent of the session {}", short_name(uri)),
         None => "  Set up by you".into(),
     });
-    if let Some(name) = &extra.paid_by {
-        lines.push(format!("  What it costs counts for \"{name}\", too"));
-    }
     lines.push("Prompt:".into());
     lines.extend(
         definition

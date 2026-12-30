@@ -1,12 +1,14 @@
 //! A run and the user work with the same agent, and neither has to know of the other.
 
-use ahp_types::state::Turn;
+use ahp_types::state::{PendingMessageKind, Turn};
 use sepulkit_tests::LINGER;
 
 use super::{
     later::{is_at_limit, is_result, left, result, settle, turn},
+    others::{agent, fine},
     *,
 };
+use crate::cli::{end, start};
 
 /// There's no connection to the model, once.
 fn fails(step: Step) -> Step {
@@ -306,7 +308,9 @@ async fn a_result_for_the_user_outlasts_a_run_without_one() {
     assert_eq!(needs(&mut phone).await, ["Yours is through."]);
 }
 
-/// Whoever stops a turn has taken over. So what's left of it is theirs, and the automation doesn't pay for it.
+/// The user stops a run in their session, where they have a task of their own. That one goes on. What the run has
+/// left waits until they say how it goes on, also what another agent has found for it. Then it's theirs, and the
+/// automation doesn't pay for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_stopped_run_has_left_belongs_to_the_user() {
     let rig = Rig::new();
@@ -314,27 +318,83 @@ async fn what_a_stopped_run_has_left_belongs_to_the_user() {
     rig.start_host();
     let mut client = follow(&rig).await;
     let talk = client.new_session(&rig).await;
-    rig.hold("build");
-    rig.hold("slow");
-    let look = prompt("Look", &[left("build", "task"), runs("slow")]);
-    let look = define_in(&rig, &talk, "Look", "every hour", &look);
+    for id in ["mine", "build", "slow"] {
+        rig.hold(id);
+    }
+    client.ask(&talk, &leaves("mine", [say("It runs.")])).await;
+    let steps = [
+        left("build", "task"),
+        runs("slow"),
+        say("Yours is through."),
+    ];
+    let look = define_in(&rig, &talk, "Look", "every hour", &prompt("Look", &steps));
     add(&client, "look", look).await.unwrap();
     set_clock(&rig, &at("08:59:59"));
     rig.command("slow").await;
+    let reports = |text: &str| {
+        let report = prompt("Report", &[say(text)]);
+        let report = ["prompt", talk.name(), "--no-wait", &report];
+        fine(&end(start(&mut agent(
+            &rig,
+            "look",
+            Some("other"),
+            &report,
+        ))));
+    };
+    reports("One is red.");
     let running = running_turn(&mut client, &talk).await;
     client.stop(&talk, &running).await.unwrap();
     let run = ran(&mut client, "look", 1).await;
     let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
     assert!(is_cancelled && result(&run).1 == 2, "{run:?}");
-    let next = prompt("Go on", &[say("The build runs."), say("It's built.")]);
+    reports("Two are red.");
+    settle(&mut client).await;
+    assert_eq!(client.chat(&talk).turns.len(), 2, "it comes back");
+    rig.release("mine");
+    assert_eq!(turn(&mut client, &talk, 3).await, "Yours is through.");
+
+    client
+        .ask(&talk, &prompt("Go on", &[say("The build runs.")]))
+        .await;
+    assert_eq!(turn(&mut client, &talk, 5).await, "One is red.");
+    assert_eq!(turn(&mut client, &talk, 6).await, "Two are red.");
+    let next = prompt("And then?", &[say("Wait."), say("It's built.")]);
     client.ask(&talk, &next).await;
     rig.release("build");
-    assert_eq!(turn(&mut client, &talk, 3).await, "It's built.");
+    assert_eq!(turn(&mut client, &talk, 8).await, "It's built.");
     settle(&mut client).await;
     let entry = find(&client, "look").unwrap();
     assert_eq!(result(&entry.runs[0]).1, 2);
     let of_day = EntryExtra::of(entry).cost_of_day.unwrap().nanos;
     assert_eq!(of_day, 2 * 20_000_000);
+}
+
+/// While a run is at work in their session, the user wants something else at once. So they've stopped it.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_steers_a_run_has_stopped_it() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    rig.hold("slow");
+    let look = prompt("Look", &[runs("slow"), say("Never.")]);
+    let look = define_in(&rig, &talk, "Look", "every hour", &look);
+    add(&client, "look", look).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("slow").await;
+    let now = prompt("Something else", &[say("Sure.")]);
+    client
+        .pending(&talk, PendingMessageKind::Steering, "now", &now)
+        .await
+        .unwrap();
+    rig.release("slow");
+    assert_eq!(turn(&mut client, &talk, 2).await, "Sure.");
+    let run = ran(&mut client, "look", 1).await;
+    let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
+    assert!(is_cancelled, "{run:?}");
+    settle(&mut client).await;
+    assert_eq!(client.chat(&talk).turns.len(), 2);
 }
 
 /// A run with nothing to report goes into the archive once its server has ended. But by then, the user wants

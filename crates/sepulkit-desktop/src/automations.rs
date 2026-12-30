@@ -240,12 +240,12 @@ impl About {
                     (None, None) => works(State::Works, "It's about to start."),
                 }
             }
-            Standing::AtLimit => {
-                let text = match &extra.paid_by {
+            Standing::AtLimit(of) => {
+                let text = match of {
                     Some(name) => format!(
                         "It shares the limit of “{}”, and that's used up for today. With a limit of its \
                          own, it goes on.",
-                        safe::title(name)
+                        safe::title(&name)
                     ),
                     None => {
                         "It has used up what it may use in a day. With a higher limit, it goes on."
@@ -410,12 +410,14 @@ fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> String {
             .rsplit_once(' ')
             .map_or(words.clone(), |(it, _)| it.to_owned())
     }
+    let payer = extra.paid_by.as_ref();
+    let matters = payer.is_none() && (repeats || extra.has_used_up(limit));
     let limit = limit.map(|limit| grouped(limit as usize));
-    let matters = repeats || extra.is_at_limit && extra.paid_by.is_none();
-    let of_all = match &limit {
-        Some(_) if !matters => String::new(),
-        Some(limit) => format!(", at most {limit} a day"),
-        None => ", without a limit".into(),
+    let of_all = match (payer, &limit) {
+        (Some(payer), _) => format!(", shares the limit of “{}”", safe::title(payer)),
+        (None, Some(_)) if !matters => String::new(),
+        (None, Some(limit)) => format!(", at most {limit} a day"),
+        (None, None) => ", without a limit".into(),
     };
     match (&extra.cost_of_day, &extra.cost_of_month) {
         (None, None) => format!("No credits so far{of_all}"),
@@ -835,14 +837,13 @@ mod tests {
         assert_eq!(calm.place.start, "In a new session in website");
         // A day's worth says nothing about a single run, until that has used it up.
         assert_eq!(calm.costs, "No credits so far");
-        let used = |is_at_limit: bool| {
+        let used = |cost: f64| {
             let mut own = at("2026-12-30T17:00:00Z");
-            own["isAtLimit"] = is_at_limit.into();
-            own["costOfDay"] = credits(6.0);
+            own["costOfDay"] = credits(cost);
             about(&self::entry("tomorrow at 18:00", &[], &own)).costs
         };
-        assert_eq!(used(false), "6 credits today");
-        assert_eq!(used(true), "6 of 200 credits today");
+        assert_eq!(used(6.0), "6 credits today");
+        assert_eq!(used(200.0), "200 of 200 credits today");
         // It's another one that has used up all of it.
         let mut own = at("2026-12-30T17:00:00Z");
         (own["isAtLimit"], own["paidBy"]) = (true.into(), "Nightly".into());
@@ -850,7 +851,7 @@ mod tests {
         let shared = about(&self::entry("tomorrow at 18:00", &[], &own));
         let (why, costs) = (shared.now.unwrap().1, shared.costs);
         assert!(why.starts_with("It shares the limit of “Nightly”"), "{why}");
-        assert_eq!(costs, "6 credits today");
+        assert_eq!(costs, "6 credits today, shares the limit of “Nightly”");
 
         // Also while it's paused. AHP doesn't say then when it would come next.
         (entry.definition.enabled, entry.next_run_at) = (false, None);

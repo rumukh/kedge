@@ -634,7 +634,7 @@ async fn whoever_puts_a_session_away_still_gets_their_reminders() {
         problem.filter(|_| !entry.definition.enabled)
     };
     let why = client.until("the end of the news", news).await;
-    assert_eq!(why, "Its session is archived.");
+    assert_eq!(why, ARCHIVED);
     let is_archived = async |client: &Follower| {
         let shown = summary_of(client, &talk).await;
         is(&shown, SessionStatus::IsArchived)
@@ -649,6 +649,41 @@ async fn whoever_puts_a_session_away_still_gets_their_reminders() {
     assert_eq!(chat.turns.len(), 2);
     let waiting = chat.queued_messages.iter().flatten();
     assert_eq!(waiting.map(|it| &*it.id).collect::<Vec<_>>(), ["next"]);
+    // The user hasn't said that they want it back.
+    assert_eq!(news(&client).as_deref(), Some(ARCHIVED));
+}
+
+/// The user archives the session where something repeats. They see at once that it stops, and it comes back with
+/// the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_repeats_follows_its_session_into_the_archive() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let look = prompt("Look", &[say("Nothing new.")]);
+    let look = define_in(&rig, &talk, "Look", "every day at 9:00", &look);
+    add(&client, "look", look).await.unwrap();
+    let problem = |it: &Follower| EntryExtra::of(find(it, "look")?).problem;
+    archive(&client, &talk).await;
+    client.until("the end of it", problem).await;
+    let goes_on = AutomationDefinitionPatch {
+        enabled: Some(true),
+        ..Default::default()
+    };
+    let refused = update(&client, "look", goes_on).await.unwrap_err();
+    let expected = "Its session is archived. Take it out of the archive first.";
+    assert!(refused.to_string().contains(expected), "{refused}");
+    let back = json!({ "type": "session/isArchivedChanged", "isArchived": false });
+    act(&client, &talk.session, back).await;
+    let is_on = |it: &Follower| {
+        let entry = find(it, "look")?;
+        (entry.definition.enabled && problem(it).is_none()).then_some(())
+    };
+    client.until("it goes on", is_on).await;
+    set_clock(&rig, &at("08:59:59"));
+    is_result(&ran(&mut client, "look", 1).await, "Nothing new.", 1);
 }
 
 /// It has reached its limit, and its build still goes on. After that, nothing of it comes by itself, so nobody has

@@ -396,6 +396,12 @@ impl Agent {
         failed.map(|failed| (failed.id, failed.work))
     }
 
+    /// Whether that was because of an [outage](FailureKind::is_outage).
+    pub fn has_outage(&self) -> bool {
+        let failed = self.state.carried.failed.as_ref();
+        failed.is_some_and(|failed| failed.failure.kind.is_outage())
+    }
+
     /// Whether nothing of this [work](Prompt::work) starts by itself: its last turn here was stopped, has
     /// failed or was refused, and nobody has gone on with it since then. If somebody else has taken it over,
     /// that's not so any more, and nothing of it is left.

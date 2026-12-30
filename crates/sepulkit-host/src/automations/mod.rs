@@ -51,12 +51,12 @@ use uuid::Uuid;
 
 pub use self::{
     check::Check,
-    machine::{End, News, Reached, Why},
+    machine::{Cost, End, News, Reached, Why},
     show::subscribe,
     wish::{Agent, change, may_go_on, run_now},
 };
 use self::{
-    machine::{Action, Automation, Cost, Event, MOST_RUNS, Machine, Run},
+    machine::{Action, Automation, Event, MOST_RUNS, Machine, Run},
     plan::Place,
     show::Catalogue,
 };
@@ -194,33 +194,22 @@ impl Automations {
     /// Whether the run with this prompt may not cost anything more today. See [`Catalogue::wait`] for
     /// whoever needs to be sure.
     pub fn limit_of(&self, prompt: PromptId) -> Option<Reached> {
-        self.limit_after(prompt, |_| 0)
+        self.limit_with(prompt, &[])
     }
 
     /// The same for a session that knows what its turns have cost for that run. Maybe the automation doesn't
     /// know all of it.
-    pub fn limit_with(
-        &self,
-        prompt: PromptId,
-        session: SessionId,
-        costs: &[(PromptId, u64)],
-    ) -> Option<Reached> {
-        self.limit_after(prompt, |known| {
-            let more = costs.iter().map(|(turn, cost)| {
-                let mut counted = known.costs.iter();
-                let counted = counted.find(|it| (it.session, it.turn) == (session, *turn));
-                cost.saturating_sub(counted.map_or(0, |it| it.cost))
-            });
-            more.sum()
-        })
-    }
-
-    fn limit_after(&self, prompt: PromptId, more: impl FnOnce(&Known) -> u64) -> Option<Reached> {
+    pub fn limit_with(&self, prompt: PromptId, costs: &[Cost]) -> Option<Reached> {
         let now = self.now();
         let runs = self.runs();
         let known = runs.get(&prompt)?;
         let (left, limit) = known.left.as_ref()?;
-        (more(known) >= *left && now < limit.until).then(|| limit.clone())
+        let more = costs.iter().map(|new| {
+            let mut counted = known.costs.iter();
+            let counted = counted.find(|it| (it.session, it.turn) == (new.session, new.turn));
+            new.cost.saturating_sub(counted.map_or(0, |it| it.cost))
+        });
+        (more.sum::<u64>() >= *left && now < limit.until).then(|| limit.clone())
     }
 
     /// With which right the run with this prompt works. Whoever does something for it has the same.
@@ -231,6 +220,16 @@ impl Automations {
     /// Whether this prompt is from a run that isn't over.
     pub fn is_under_way(&self, prompt: PromptId) -> bool {
         self.runs().get(&prompt).is_some_and(|run| !run.is_over)
+    }
+
+    /// The user has archived the session with this name, or has taken it out of the archive.
+    pub fn has_archived(&self, session: &str, is_archived: bool) {
+        let session = session.to_owned();
+        let event = Event::Archived {
+            session,
+            is_archived,
+        };
+        let _ = self.to_owner.send(Message::Tell(event));
     }
 
     /// Nobody has this right any more. Returns the names of what stops because of that.
@@ -685,9 +684,9 @@ pub fn end_of(end: &TurnEnd) -> End {
         message: message.to_owned(),
     };
     match end {
-        // Then the user has taken over.
-        TurnEnd::Completed | TurnEnd::Steered => End::Completed,
-        TurnEnd::Stopped | TurnEnd::Unfinished => End::Cancelled,
+        TurnEnd::Completed => End::Completed,
+        // Whoever steers it has taken over.
+        TurnEnd::Steered | TurnEnd::Stopped | TurnEnd::Unfinished => End::Cancelled,
         TurnEnd::Refused => failed(Why::Other, "The model declined to go on."),
         TurnEnd::Failed(failure) => {
             let why = match failure.kind {
@@ -727,7 +726,7 @@ fn folder_of(host: &Host, session: &str, once: bool) -> Result<Result<PathBuf, S
     }
 }
 
-pub const ARCHIVED: &str = "Its session is archived.";
+pub const ARCHIVED: &str = "Its session is archived. Once it's out of the archive, this goes on.";
 pub const DELETED: &str = "Its session was deleted.";
 
 #[cfg(test)]

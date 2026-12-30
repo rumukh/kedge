@@ -225,6 +225,8 @@ fn is(session: &SessionSummary, what: SessionStatus) -> bool {
     SessionStatus(session.status).contains(what)
 }
 
+const ARCHIVED: &str = "Its session is archived. Once it's out of the archive, this goes on.";
+
 /// The command of an automation that looks for news in this file.
 const LOOK: &str = if cfg!(windows) {
     "Get-Content news.txt"
@@ -793,7 +795,7 @@ async fn a_reminder_that_has_waited_for_the_network_is_not_lost_in_the_archive()
         find(it, "once").is_none().then_some(problem)
     };
     let problem = client.until("the end of both", are_over).await;
-    assert_eq!(problem, "Its session is archived.");
+    assert_eq!(problem, ARCHIVED);
     let shown = summary_of(&client, &once).await;
     assert!(!is(&shown, SessionStatus::IsArchived));
     assert!(!is(&shown, SessionStatus::IsRead));
@@ -947,7 +949,7 @@ async fn a_reminder_brings_its_session_back_from_the_archive() {
         are_gone.all(|is_gone| is_gone).then_some(problem)
     };
     let problem = client.until("the end of all four", are_over).await;
-    assert_eq!(problem, "Its session is archived.");
+    assert_eq!(problem, ARCHIVED);
     // With nothing to report, it's as if it had never been there.
     eventually("the archive as it was", || async {
         (archived(&client).await == [false, false, true, true]).then_some(())

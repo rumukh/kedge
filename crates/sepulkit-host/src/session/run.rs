@@ -40,8 +40,8 @@ use super::{
     summary::{self, RunOf, Unseen},
 };
 use crate::{
-    automations::{ARCHIVED, DELETED, End, News, Reached, Reporter, Why, end_of, first_line},
-    notices, prompts,
+    automations::{ARCHIVED, Cost, DELETED, End, News, Reached, Reporter, Why, end_of, first_line},
+    names, notices, prompts,
     rpc::Fault,
     show,
 };
@@ -402,9 +402,16 @@ impl Open {
         }
     }
 
-    /// The user is done with this session, but the prompt of an automation may still wait here for the end of
-    /// a turn. What repeats stops with that. A reminder comes all the same, and brings the session back.
-    pub fn leave_nothing_waiting(&mut self) {
+    /// The user is done with this session, or wants it back, and what repeats here follows that. Its prompt
+    /// may just be waiting here for the end of a turn. A reminder comes all the same, and brings the session
+    /// back.
+    pub fn tell_automations_of_archive(&mut self, is_archived: bool) {
+        if let Some(names::Channel::Session(name)) = names::Channel::parse(&self.session_uri) {
+            self.host.automations.has_archived(name, is_archived);
+        }
+        if !is_archived {
+            return;
+        }
         let waiting = self.agent.agent().waiting().iter();
         let runs = waiting.filter(|prompt| {
             prompt.work == Some(prompt.id) && !prompts::brings_back(&prompt.extra)
@@ -436,7 +443,7 @@ impl Open {
         self.host.automations.shown.wait();
         for work in works {
             let costs = self.costs_of(work).unwrap_or_default();
-            let limit = self.host.automations.limit_with(work, self.id, &costs);
+            let limit = self.host.automations.limit_with(work, &costs);
             if let Some(limit) = limit {
                 self.halt(work, limit);
             }
@@ -444,10 +451,15 @@ impl Open {
     }
 
     /// What each turn of this work has cost here.
-    fn costs_of(&self, work: PromptId) -> Result<Vec<(PromptId, u64)>, StoreError> {
+    fn costs_of(&self, work: PromptId) -> Result<Vec<Cost>, StoreError> {
         let reader = self.host.store.read(self.id)?;
         let turns = turns_of(&reader, work)?.into_iter();
-        Ok(turns.map(|head| (head.id, nanos(&head.usage))).collect())
+        let costs = turns.map(|head| Cost {
+            session: self.id,
+            turn: head.id,
+            cost: nanos(&head.usage),
+        });
+        Ok(costs.collect())
     }
 
     /// This work may not cost anything more today.
@@ -483,7 +495,7 @@ impl Open {
         };
         self.host.automations.shown.wait();
         let limit = self.host.automations.limit_of(work);
-        limit.map_or(Ok(()), |limit| Err(Fault::invalid(limit.raise_first())))
+        limit.map_or(Ok(()), |limit| Err(Fault::invalid(limit.refusal())))
     }
 
     /// For a session that was just opened.
@@ -522,7 +534,7 @@ impl Open {
             Err(error) => return vec![self.trouble(&error)],
         };
         let costs: Vec<News> = costs
-            .map(|(turn, cost)| News::Cost { turn, cost })
+            .map(|Cost { turn, cost, .. }| News::Cost { turn, cost })
             .collect();
         let news = match self.has_prompt(work) && !costs.is_empty() {
             true => self.news_of(work, phase),
@@ -765,9 +777,10 @@ impl Open {
     }
 
     /// The user can stop waiting for it now. Each host says this once more when it starts, but they only
-    /// have to hear it once.
+    /// have to hear it once, and any other failure they know already.
     fn give_up(&mut self, work: PromptId) {
-        if self.failed_run() == Some(work) && self.marks.read_before_run.take().is_some() {
+        let is_hidden = self.failed_run() == Some(work) && self.agent.agent().has_outage();
+        if is_hidden && self.marks.read_before_run.take().is_some() {
             self.marks.unseen = None;
             self.marks_have_changed();
             if self.marks.read {

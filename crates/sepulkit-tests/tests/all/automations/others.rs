@@ -3,7 +3,7 @@
 use std::process::Command;
 
 use ahp_types::state::{ResponsePart, Turn};
-use sepulkit_link::{AGENT_MARK, SESSION_MARK, WORK_MARK};
+use sepulkit_link::{AGENT_MARK, SESSION_MARK, WORK_MARK, attention::Attention};
 
 use super::{
     beside::needs,
@@ -19,7 +19,7 @@ const OTHER: &str = "other";
 
 /// What an agent does in its shell while it works for the newest run of this automation. `None` is the
 /// session of the run itself.
-fn agent(rig: &Rig, id: &str, session: Option<&str>, arguments: &[&str]) -> Command {
+pub fn agent(rig: &Rig, id: &str, session: Option<&str>, arguments: &[&str]) -> Command {
     let run = saved(rig, id).unwrap()["runs"][0].take();
     let session = session.unwrap_or_else(|| run["session"].as_str().unwrap());
     let mut command = rig.sepulkit(arguments);
@@ -46,7 +46,7 @@ fn much() -> Step {
     }
 }
 
-fn fine(done: &Done) {
+pub fn fine(done: &Done) {
     assert_eq!(done.code, 0, "{done:?}");
 }
 
@@ -322,13 +322,14 @@ async fn nobody_goes_on_where_the_user_has_taken_over() {
 }
 
 /// The run waits until the network is there again, and the other agent, which had no trouble with it, uses up
-/// the rest in the meantime. So nobody asks the model once more.
+/// the rest in the meantime. So nobody asks the model once more, and the user hears that it doesn't go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_waits_for_the_network_can_come_to_its_limit() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
     rig.start_host_with(&[(RETRIES, "0")]);
     let mut client = follow(&rig).await;
+    let mut phone = phone(&rig).await;
     rig.hold("ask");
     rig.hold("look");
     let fails = Step {
@@ -349,9 +350,17 @@ async fn a_run_that_waits_for_the_network_can_come_to_its_limit() {
     rig.release("look");
     stops_at_limit(&end(asked), "Ask");
     let count = rig.requests().len();
+    let has_failed = |talk: &Attention| {
+        let mut needs = talk.needs.iter();
+        needs.any(|need| need.kind == NeedKind::Failed && need.title == "Ask")
+    };
+    settle(&mut phone).await;
+    assert!(!said(&phone).iter().any(has_failed), "it goes on by itself");
     set_clock(&rig, &at("09:30:00"));
     is_at_limit(&ran(&mut client, "ask", 1).await);
     assert_eq!(rig.requests().len(), count);
+    let rings = |it: &Follower| said(it).last().is_some_and(has_failed).then_some(());
+    phone.until("that it has failed", rings).await;
 
     extra(&mut ask, |it| it.limit = None);
     let higher = AutomationDefinitionPatch {
@@ -441,10 +450,16 @@ async fn no_other_agent_ends_a_turn_of_the_user() {
     assert_eq!(turn(&mut client, &talk, 2).await, "Nothing.");
 }
 
-/// A reminder waits for the network, and then another agent writes something in its session. The user hasn't said
-/// anything about it, so it still comes.
+/// A reminder waits for the network, and then another agent writes something in its session, or the user does. They
+/// may not even know of it, so it still comes.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_other_agent_takes_a_reminder_over() {
+async fn nobody_takes_over_a_reminder_that_waits_for_the_network() {
+    for is_user in [false, true] {
+        a_reminder_still_comes(is_user).await;
+    }
+}
+
+async fn a_reminder_still_comes(is_user: bool) {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
     rig.start_host_with(&[(RETRIES, "0")]);
@@ -463,8 +478,10 @@ async fn no_other_agent_takes_a_reminder_over() {
     // The scripted model goes by the last prompt, so this has the answer for both.
     let ask = prompt("Is it built?", &[say("Yes."), say("Call Anna.")]);
     let mut ask = rig.sepulkit(&["prompt", talk.name(), &ask]);
-    let other = client.new_session(&rig).await;
-    ask.env(AGENT_MARK, "1").env(SESSION_MARK, other.name());
+    if !is_user {
+        let other = client.new_session(&rig).await;
+        ask.env(AGENT_MARK, "1").env(SESSION_MARK, other.name());
+    }
     fine(&end(start(&mut ask)));
     set_clock(&rig, &at("09:20:00"));
     assert_eq!(turn(&mut client, &talk, 3).await, "Call Anna.");
@@ -552,6 +569,25 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
         let added = |it: &Follower| Some(EntryExtra::of(&named(it, allow_all)?).paid_by);
         let paid_by = client.until("what repeats", added).await;
         assert_eq!(paid_by.as_deref(), payer);
+    }
+    // The user has set this one up. An agent can move it, but it's still theirs. And nobody but them says what
+    // may be used up.
+    let when = When::read(soon, &Zoned::now()).unwrap();
+    let mut mine = define(&rig, "Mine", "every hour", "Never.");
+    automations::set_when(&mut mine, &when, false);
+    add(&client, "mine", mine).await.unwrap();
+    let change = |name: &str, what: &[&str]| {
+        let change = [&["automation", "change", name], what].concat();
+        end(start(&mut agent(&rig, "check", None, &change)))
+    };
+    fine(&change("Mine", &["--name", "Moved", "--when", hourly]));
+    let moved = |it: &Follower| Some(EntryExtra::of(&named(it, "Moved")?).paid_by);
+    assert_eq!(client.until("the change", moved).await, None);
+    for name in ["Check", "Moved", "Second"] {
+        let refused = change(name, &["--limit", "none"]);
+        assert_ne!(refused.code, 0, "{refused:?}");
+        let expected = "Only the user can raise this limit.";
+        assert!(refused.err.contains(expected), "{refused:?}");
     }
     set_clock(&rig, &at("09:09:59"));
     let is_over = |it: &Follower| {
