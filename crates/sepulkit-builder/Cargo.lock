@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-builder"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "sepulkit-contain",
  "sepulkit-extension-messages",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-contain"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "libc",
  "rustix",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-extension-messages"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "sepulkit-text",
  "serde",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "sepulkit-text"
-version = "0.6.4"
+version = "0.7.0"
 
 [[package]]
 name = "serde"
