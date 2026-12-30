@@ -202,6 +202,8 @@ fn light() -> Colors {
         ("base.red", "#b43a2e"),
         ("base.green", "#2c7a4b"),
         ("base.yellow", "#a86400"),
+        // Behind what the user is looking for.
+        ("base.yellow.light", "#ffe899"),
     ])
 }
 
@@ -265,6 +267,7 @@ fn dark() -> Colors {
         ("base.red", "#e07b6d"),
         ("base.green", "#74ba8c"),
         ("base.yellow", "#dda54a"),
+        ("base.yellow.light", "#4d3f17"),
     ])
 }
 

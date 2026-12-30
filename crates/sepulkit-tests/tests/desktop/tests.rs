@@ -44,7 +44,7 @@ use crate::{
     copilot::Copilot,
     devices,
     driver::{Driver, Part as Process, Test, play as play_with},
-    endurance, extensions, pictures,
+    endurance, extensions, finding, pictures,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
@@ -464,6 +464,9 @@ pub fn play(part: &str) {
         "gone/after" => play_with(start_over),
         "reading" => play_with(read_while_the_host_restarts),
         "host" => play_with(while_the_host_restarts),
+        finding::PART => finding::play(),
+        finding::LONG_PART => finding::play_long(),
+        finding::PANEL_PART => finding::play_beside_a_panel(),
         #[cfg(windows)]
         "measure" => speed::play_measure(),
         #[cfg(windows)]

@@ -26,6 +26,7 @@ mod speed {
     use sepulkit_transcript::{
         call::Detail,
         document::{Content, Document, Key, What},
+        find::{Index, Query},
         view::{self, Transcript},
         want::Want,
     };
@@ -67,6 +68,15 @@ mod speed {
         repeat(&mut stage, "An output with 6,000 lines", long_output);
         repeat(&mut stage, "Moving in 3,000 turns", moving);
         repeat(&mut stage, "3,000 turns with 21,000 images", images);
+        // As much as a model can know at once, and thirty times as much.
+        repeat(
+            &mut stage,
+            "Looking for a text in 200,000 tokens",
+            |stage| looking(stage, 100),
+        );
+        repeat(&mut stage, "Looking for a text in 3,000 turns", |stage| {
+            looking(stage, 3_000)
+        });
     }
 
     /// The time of each step, in milliseconds.
@@ -352,6 +362,60 @@ mod speed {
         measure(&mut times, "Free their states (the app)", 2, |_| {
             let chat = chats.pop();
             time(|| drop(chat))
+        });
+        times
+    }
+
+    fn looking(stage: &mut Stage, turns: usize) -> Times {
+        const TEXT: &str = "cache::tests::number_19";
+        let mut times = Times::new();
+        stage.change(|shown| shown.transcript = None);
+        let chat = chat(turns, 10);
+        let mut document = Document::new(&chat.state);
+        let mut index = Index::default();
+        measure(&mut times, "Copy all turns", 1, |_| {
+            let mut copies = None;
+            let took = time(|| copies = Some(document.copies(usize::MAX)));
+            index.take(copies.unwrap());
+            took
+        });
+        measure(&mut times, "Read them (another thread)", 1, |_| {
+            time(|| {
+                index.work(|| false);
+            })
+        });
+        measure(&mut times, "Find it (another thread)", 46, |at| {
+            let query = Query::new(&TEXT[..=at % TEXT.len()]).unwrap();
+            time(|| {
+                index.find(&query, None, || false);
+            })
+        });
+        document.forget_copies();
+        let open = stage.open_prepared(chat, document);
+        stage.show(&open);
+        // Until the first text is found, the other thread has to read everything.
+        stage.update(&open, |transcript, cx| transcript.find("nowhere", cx));
+        stage.wait(1_000);
+        measure(&mut times, "A key press in the field", 230, |at| {
+            let text = &TEXT[..=at % TEXT.len()];
+            let took = time(|| stage.update(&open, |transcript, cx| transcript.find(text, cx)));
+            stage.wait(300);
+            took
+        });
+        measure(&mut times, "Go to the next hit", 300, |_| {
+            let took =
+                time(|| stage.update(&open, |transcript, cx| transcript.find_next(true, cx)));
+            stage.wait(16);
+            took
+        });
+        measure(
+            &mut times,
+            "A key press in the editor meanwhile",
+            200,
+            |_| time(|| stage.change(|_| {})),
+        );
+        measure(&mut times, "Close the field", 1, |_| {
+            time(|| stage.update(&open, Transcript::end_finding))
         });
         times
     }

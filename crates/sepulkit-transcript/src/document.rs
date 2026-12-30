@@ -24,6 +24,7 @@ use crate::{
     safe,
 };
 
+mod copy;
 mod drawing;
 mod item;
 mod position;
@@ -31,6 +32,8 @@ mod prompt;
 mod row;
 mod turn;
 
+pub use copy::Copies;
+pub(crate) use copy::{Copy, Piece, Source};
 pub(crate) use item::block_gap;
 pub use position::Position;
 pub use row::{
@@ -547,6 +550,14 @@ impl Document {
         }
     }
 
+    /// Why they couldn't be loaded.
+    pub fn older_problem(&self) -> Option<&str> {
+        match &self.older {
+            Some((_, Older::Failed(problem))) => Some(problem),
+            _ => None,
+        }
+    }
+
     /// The same, also if somebody has asked for them already.
     pub fn older_cursor(&self) -> Option<&str> {
         self.older.as_ref().map(|(cursor, _)| &**cursor)
@@ -578,6 +589,11 @@ impl Document {
         }
         self.around.device = device;
         self.renew(Turn::forget_decisions)
+    }
+
+    /// Whether the agent works on another device.
+    pub fn is_far(&self) -> bool {
+        self.around.device.is_some()
     }
 
     /// Whether the user may only watch. Then the rows offer nothing that would change something.

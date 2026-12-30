@@ -134,7 +134,7 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             size_now.height * (random.below(100) as f32 / 100.0),
         )
     };
-    match random.below(46) {
+    match random.below(52) {
         0..12 => {
             let before = user.current();
             user.change(|chat| talk.go_on(chat, random));
@@ -257,6 +257,21 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             };
             user.update(|transcript, cx| transcript.set_painters(painters, cx));
         }
+        45..49 => {
+            const TEXTS: [&str; 8] = ["line", "e", "ls", "echo 5", "text", "way", "zz", ""];
+            let text = TEXTS[random.below(TEXTS.len())];
+            match random.below(4) {
+                0 => user.again(text, random.below(2) == 0),
+                // As if it's in a field, and the user has pressed the keys for that.
+                1 => user.update(|transcript, cx| {
+                    transcript.find_from_here();
+                    transcript.find_selected(cx);
+                }),
+                _ => user.look_for(text),
+            }
+        }
+        49..51 => user.next(random.below(2) == 0),
+        51 if random.below(2) == 0 => user.end(),
         44 => {
             // The host would refuse answers to what isn't up to date, but nobody plays it here.
             let is_decided = {
@@ -349,6 +364,15 @@ fn follow(
                     size: None,
                 };
                 user.update(|transcript, cx| transcript.loaded(&read, Ok(result), cx));
+            }
+            Want::ReadForSearch(read) => {
+                let result = ResourceReadResult {
+                    data: "line\n".repeat(1 + random.below(300)),
+                    encoding: ContentEncoding::Utf8,
+                    content_type: None,
+                    size: None,
+                };
+                user.update(|transcript, cx| transcript.read_for_search(&read, Ok(result), cx));
             }
             Want::Image(order) => {
                 let result = match random.below(3) {

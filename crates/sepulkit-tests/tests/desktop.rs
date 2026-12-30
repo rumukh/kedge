@@ -38,6 +38,8 @@ mod driver;
 mod endurance;
 #[path = "desktop/extensions.rs"]
 mod extensions;
+#[path = "desktop/finding.rs"]
+mod finding;
 #[cfg(windows)]
 #[path = "desktop/heavy.rs"]
 mod heavy;
@@ -92,6 +94,6 @@ fn main() {
     match std::env::var(driver::PART) {
         Ok(part) if part.starts_with("devices/") => devices::play(&part),
         Ok(part) => tests::play(&part),
-        Err(_) => driver::run_all(&[tests::ALL, devices::ALL], tests::ON_REQUEST),
+        Err(_) => driver::run_all(&[tests::ALL, finding::ALL, devices::ALL], tests::ON_REQUEST),
     }
 }

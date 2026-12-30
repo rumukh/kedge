@@ -468,6 +468,7 @@ impl Frame {
 }
 
 fn session_menu(menu: PopupMenu, is_here: bool, can_change: bool) -> PopupMenu {
+    let menu = menu.menu("Find…", Box::new(commands::Find)).separator();
     let copy = |menu: PopupMenu| menu.menu("Copy the ID", Box::new(commands::CopyId));
     if !can_change {
         return copy(menu);

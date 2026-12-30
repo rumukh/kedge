@@ -49,6 +49,7 @@ use crate::{
 mod album;
 mod bar;
 mod board;
+mod find;
 pub mod icon;
 mod images;
 mod keys;
@@ -65,6 +66,8 @@ mod tests;
 use album::Album;
 use bar::Bar;
 use board::Pointed;
+use find::Finding;
+pub use find::{Progress, Progressed};
 use layout::{estimate, widest};
 use list::List;
 use mouse::{PressedMouse, link_at};
@@ -194,6 +197,8 @@ pub struct Transcript {
     next_look: Option<Task<()>>,
     /// As long as this is there, the rows are older than what the host has sent.
     behind: Option<Behind>,
+    /// The user looks for something.
+    finding: Option<Box<Finding>>,
     clock: Option<Task<()>>,
     /// Until the buttons of a question count.
     pause: Option<Task<()>>,
@@ -227,11 +232,12 @@ impl Drop for Transcript {
     /// tenth of a second.
     fn drop(&mut self) {
         let document = std::mem::take(&mut self.document);
+        let index = self.finding.as_mut().and_then(|it| it.take_index());
         if document.rows().len() > MANY_ROWS {
             // If there's no thread for it, that's done here.
             let _ = std::thread::Builder::new()
                 .name("free-transcript".into())
-                .spawn(move || drop(document));
+                .spawn(move || drop((document, index)));
         }
     }
 }
@@ -300,6 +306,7 @@ impl Transcript {
             has_waited: false,
             next_look: None,
             behind: None,
+            finding: None,
             clock: None,
             pause: None,
             answers: Presses::default(),
@@ -508,6 +515,7 @@ impl Transcript {
         };
         self.has_waited = false;
         self.apply(&changes, cx);
+        self.load_for_search(cx);
         self.last_look = Some(start);
         let took = cx
             .background_executor()
@@ -565,6 +573,8 @@ impl Transcript {
         }
         self.current = self.current.and_then(|current| self.follow(current));
         self.go_on();
+        self.look_through_soon(cx);
+        self.go_on_to_hit(cx);
         self.selection_changed(cx);
     }
 
@@ -646,6 +656,7 @@ impl Transcript {
                 self.document.older(Older::Failed(problem))
             }
             Want::Read(read) => return self.loaded(read, Err(problem), cx),
+            Want::ReadForSearch(read) => return self.read_for_search(read, Err(problem), cx),
             Want::Image(order) => return self.image_loaded(order, Err(problem), cx),
             Want::Draw(order) => return self.made(order, Err(problem), cx),
             want => match want.wish() {

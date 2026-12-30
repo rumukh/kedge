@@ -10,7 +10,8 @@ use sepulkit_link::extension::{self, UsageExtra};
 
 use super::{
     Around, Models, Sent, Wish,
-    item::{self, About, Context, Item, Kind},
+    copy::Copy,
+    item::{self, About, Context, Item, Kind, Opened},
     prompt,
     row::{Content, End, Footer, Frame, Gap, Key, Line, Place, Row, Time, What, Working},
 };
@@ -83,7 +84,7 @@ pub struct Turn {
     pub is_by_user: bool,
     is_last: bool,
     seen: Option<Seen>,
-    message: Message,
+    message: Arc<Message>,
     since: Option<Timestamp>,
     usage: Option<UsageInfo>,
     /// The user wants to stop it.
@@ -98,6 +99,8 @@ pub struct Turn {
     chunks: Vec<Chunk>,
     /// The footer, or what it does at the moment.
     end: Option<Row>,
+    /// Nothing has changed since a search got a [`Copy`] of it.
+    pub is_copied: bool,
 }
 
 /// Rows that were made together: those of one part, or of several steps in a row.
@@ -127,7 +130,7 @@ impl Turn {
             is_by_user: view.message.origin.kind == MessageKind::User,
             is_last: false,
             seen: None,
-            message: view.message.clone(),
+            message: Arc::new(view.message.clone()),
             since: view.started_at.and_then(|at| at.parse().ok()),
             usage: None,
             stop: None,
@@ -138,7 +141,20 @@ impl Turn {
             prompt: Vec::new(),
             chunks: Vec::new(),
             end: None,
+            is_copied: false,
         }
+    }
+
+    /// What a search has to know about it.
+    pub fn copy(&mut self) -> Copy {
+        self.is_copied = true;
+        Copy::new(self.number, self.message.clone(), &self.items)
+    }
+
+    /// The line that stands for this item and its neighbours, if they are a group.
+    pub fn group_of(&self, item: usize) -> Option<Key> {
+        let chunk = self.chunks.iter().find(|it| it.items.contains(&item))?;
+        chunk.head.as_ref().map(|head| head.line.key)
     }
 
     pub fn is_live(&self) -> bool {
@@ -287,12 +303,13 @@ impl Turn {
     /// Makes all rows, but skips those at the start that are the same as the last time. Returns
     /// how many these are, and all others.
     pub fn lay_out(&mut self, around: &mut Around) -> (usize, Vec<Row>) {
+        self.is_copied = false;
         self.find_newest(around.drawings.is_off);
         let id = self.id.clone();
         let context = &mut Context {
             turn: self.number,
             turn_id: &id,
-            open: &around.open,
+            open: Opened::These(&around.open),
             closed: &around.closed,
             contents: &mut around.contents,
             drawings: &around.drawings,

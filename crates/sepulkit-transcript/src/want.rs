@@ -34,6 +34,9 @@ pub enum Want {
     },
     /// A large content, with AHP's `resourceRead`.
     Read(Read),
+    /// The same, but only because somebody looks for something and it could be in there. The answer goes
+    /// to [`Transcript::read_for_search`](crate::view::Transcript::read_for_search).
+    ReadForSearch(Read),
     /// The content of an image, in the same way. The answer goes to
     /// [`Transcript::image_loaded`](crate::view::Transcript::image_loaded).
     Image(gallery::Order),
@@ -79,6 +82,7 @@ impl Want {
             Self::SignIn
             | Self::LoadOlder { .. }
             | Self::Read(_)
+            | Self::ReadForSearch(_)
             | Self::Image(_)
             | Self::Draw(_)
             | Self::Open(_)
@@ -96,6 +100,7 @@ impl Want {
             Self::SignIn
             | Self::LoadOlder { .. }
             | Self::Read(_)
+            | Self::ReadForSearch(_)
             | Self::Image(_)
             | Self::Draw(_)
             | Self::Open(_)

@@ -661,15 +661,19 @@ impl Frame {
         self.list.update(cx, |list, cx| list.set_current(key, cx));
     }
 
-    /// Lets go of sessions that nobody has looked at for a while.
+    /// Lets go of sessions that nobody has looked at for a while, and of those that need a lot of memory.
     fn close_old(&mut self, cx: &mut Context<Self>) {
-        while self.panes.len() > KEPT {
-            let is_idle = |pane: &Entity<Pane>| pane.read(cx).can_close(cx);
-            let last = self.panes.iter().rposition(is_idle);
-            let Some(index) = last.filter(|index| *index > 0) else {
+        loop {
+            let are_too_many = self.panes.len() > KEPT;
+            let others = self.panes.get(1..).unwrap_or_default();
+            let last = others.iter().rposition(|pane| {
+                let pane = pane.read(cx);
+                pane.can_close(cx) && (are_too_many || pane.is_overlong(cx))
+            });
+            let Some(index) = last else {
                 return;
             };
-            let pane = self.panes.remove(index);
+            let pane = self.panes.remove(index + 1);
             let (key, chat) = {
                 let pane = pane.read(cx);
                 (pane.key.clone(), pane.chat.clone())
@@ -873,6 +877,7 @@ impl Frame {
             || self.viewer.is_some()
             || self.renaming.is_some()
             || window.has_active_dialog(cx)
+            || self.pane().is_some_and(|pane| pane.read(cx).is_finding())
             // The next window couldn't say how a command has ended, or a click in a panel.
             || panes.any(|pane| pane.read(cx).runs_command())
             || self.area().read(cx).is_waiting(cx)
@@ -997,6 +1002,15 @@ impl Frame {
             .on_key_up(cx.listener(|this, _, _, _| this.released()))
             .on_action(cx.listener(|this, _: &commands::FindSession, window, cx| {
                 this.find_session(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &commands::Find, window, cx| {
+                this.with_pane(cx, |pane, cx| pane.find(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &commands::FindNext, window, cx| {
+                this.with_pane(cx, |pane, cx| pane.find_next(true, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &commands::FindPrevious, window, cx| {
+                this.with_pane(cx, |pane, cx| pane.find_next(false, window, cx));
             }))
             .on_action(cx.listener(|this, _: &commands::NextSession, window, cx| {
                 let next = this.list.update(cx, |list, cx| list.neighbour(true, cx));
