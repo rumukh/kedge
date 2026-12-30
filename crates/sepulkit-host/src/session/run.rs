@@ -464,11 +464,15 @@ impl Open {
     /// Why this turn can't be resumed now, if it's one of a run and that has reached its limit.
     pub fn may_resume(&self, turn: PromptId) -> Result<(), Fault> {
         let failed = self.agent.agent().failed();
-        let work = failed.filter(|(failed, _)| *failed == turn);
-        let limit = work.and_then(|(_, work)| self.host.automations.limit_of(work?));
-        limit.map_or(Ok(()), |limit| {
-            Err(Fault::invalid(format!("{limit} {RAISE_FIRST}")))
-        })
+        let failed = failed.filter(|(failed, _)| *failed == turn);
+        let Some(work) = failed.and_then(|(_, work)| work) else {
+            return Ok(());
+        };
+        self.host.automations.shown.wait();
+        match self.host.automations.limit_of(work) {
+            Some(limit) => Err(Fault::invalid(format!("{limit} {RAISE_FIRST}"))),
+            None => Ok(()),
+        }
     }
 
     /// For a session that was just opened.
