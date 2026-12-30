@@ -1856,7 +1856,8 @@ async fn a_prompt_without_a_connection_arrives_once() {
 
 /// Somebody gets a later version of the app while their computer is away. `tests/phones` has what
 /// earlier versions have left on a phone. **Never change these files.** If this fails, the code has
-/// to change, because people have files like that.
+/// to change, because people have files like that. For those of another version, `.gitleaksignore` needs a
+/// line, too: the public key of the computer looks like a secret.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_version_finds_everything_that_an_earlier_one_has_saved() {
     let phones = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/phones");
