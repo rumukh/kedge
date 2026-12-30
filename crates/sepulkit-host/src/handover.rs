@@ -6,6 +6,8 @@
 //! beginning. It goes on in the new version, or here if there's no change after all, and gets a note
 //! that says how it went.
 //!
+//! Nobody waits for commands that can go on in the next host, see [`heir`](crate::heir).
+//!
 //! What the next host has to know is in `host.json`. How a change has ended is something that every
 //! host hears from the supervisor again.
 
@@ -120,6 +122,8 @@ pub struct Handover {
 struct Inner {
     /// The supervisor wants this host to pause.
     is_pausing: bool,
+    /// The next host takes over commands that are running.
+    takes_commands: bool,
     /// Somebody is taking care of that.
     has_task: bool,
     /// No agent starts anything new.
@@ -147,15 +151,31 @@ pub struct Business {
     pub session: String,
     /// The model is just answering, or something else that takes a moment.
     pub is_waiting: bool,
-    /// The titles of the calls that are running.
-    pub calls: Vec<(ExecutionId, String)>,
+    /// What's running, also in the background.
+    pub calls: Vec<RunningCall>,
     /// Why it isn't saved.
     pub unsaved: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningCall {
+    pub id: ExecutionId,
+    pub title: String,
+    /// Its command could go on in another host.
+    pub can_move: bool,
 }
 
 impl Business {
     fn is_at_rest(&self) -> bool {
         !self.is_waiting && self.calls.is_empty() && self.unsaved.is_none()
+    }
+
+    /// What's left if this next host comes. A session that only waits for commands of that kind is at
+    /// rest, because its agent starts nothing new.
+    fn for_next(self, takes_commands: bool) -> Self {
+        let mut calls = self.calls;
+        calls.retain(|call| !(takes_commands && call.can_move));
+        Self { calls, ..self }
     }
 }
 
@@ -626,6 +646,13 @@ impl Handover {
         self.lock().is_pausing
     }
 
+    /// What all sessions are doing that keeps this host from ending.
+    fn business(&self, host: &Host) -> Vec<Business> {
+        let takes_commands = self.lock().takes_commands;
+        let all = host.sessions.business().into_iter();
+        all.map(|it| it.for_next(takes_commands)).collect()
+    }
+
     fn has_decision(&self) -> bool {
         self.lock().decision.is_some()
     }
@@ -672,11 +699,13 @@ pub async fn hear(host: &Arc<Host>, message: ToHost) {
     match message {
         ToHost::Do {
             order: Order::Pause,
-            ..
+            heir,
         } => {
             let has_task = {
                 let mut inner = handover.lock();
                 inner.is_pausing = true;
+                // It can come again with something else, for example if the next host has died.
+                inner.takes_commands = heir.is_some();
                 std::mem::replace(&mut inner.has_task, true)
             };
             if !has_task {
@@ -751,7 +780,7 @@ async fn pause(host: Arc<Host>) {
             );
             handover.keep_still(&host, false);
             let is_there = || {
-                let business = host.sessions.business().into_iter();
+                let business = handover.business(&host).into_iter();
                 let mut left = business.flat_map(Blocker::of);
                 left.any(|left| blockers.contains(&left))
             };
@@ -791,7 +820,7 @@ impl Blocker {
     fn of(business: Business) -> impl Iterator<Item = Self> {
         let calls = business.calls.into_iter();
         let unsaved = business.unsaved.map(|_| Self::Unsaved(business.session));
-        calls.map(|(call, _)| Self::Call(call)).chain(unsaved)
+        calls.map(|call| Self::Call(call.id)).chain(unsaved)
     }
 }
 
@@ -802,7 +831,7 @@ async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<Blocker> 
     let start = Instant::now();
     let mut has_stopped_models = false;
     loop {
-        let business = host.sessions.business();
+        let business = handover.business(host);
         let is_done = |it: &Business| it.round >= round && it.is_at_rest();
         handover.set_phase(match business.iter().all(is_done) {
             true => Phase::Paused,
@@ -814,7 +843,7 @@ async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<Blocker> 
             host.sessions.tell_all(|| Job::StopAsking);
         }
         let commands = business.iter().flat_map(|it| {
-            let calls = it.calls.iter().map(|(_, title)| title.clone());
+            let calls = it.calls.iter().map(|call| call.title.clone());
             let unsaved = it.unsaved.iter();
             let unsaved = unsaved.map(|problem| format!("Save this session: {problem}"));
             calls.chain(unsaved).map(|title| RunningCommand {

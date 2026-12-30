@@ -3,19 +3,27 @@
 //! Nothing outlives the program, and nothing outlives this process either, even if it's killed.
 //! What can still get away is what another program starts on request, such as a scheduled task or
 //! a container.
+//!
+//! Only if somebody wants that, a program goes on without this process: another one gets what's
+//! [open](Thing) and belongs to the program, and looks after it from then on. See [`Paused`].
 
 use std::{
     ffi::{OsStr, OsString},
+    io,
     path::Path,
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
+
+use serde::{Deserialize, Serialize};
 
 mod variables;
 pub use variables::Variables;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+use windows::Parts;
 #[cfg(all(windows, test))]
 pub use windows::settle;
 #[cfg(windows)]
@@ -23,6 +31,8 @@ pub use windows::{MARK, Progress, Running, Stop, no_error_dialogs};
 
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+use unix::Parts;
 #[cfg(unix)]
 pub use unix::{Running, Stop, no_error_dialogs};
 
@@ -90,6 +100,87 @@ fn next_measure(begun: Instant, now: Instant) -> Instant {
     const FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
     const LATER: Duration = Duration::from_secs(60);
     now + (now - begun).clamp(FIRST, LATER)
+}
+
+/// What has come of looking after a program.
+pub enum Outcome {
+    Finished(Finished),
+    /// Because of [`Stop::pause`].
+    Paused(Paused),
+}
+
+impl Outcome {
+    /// For a program that nobody pauses.
+    pub fn finished(self) -> io::Result<Finished> {
+        match self {
+            Self::Finished(finished) => Ok(finished),
+            Self::Paused(_) => Err(io::Error::other("nobody looks after it any more")),
+        }
+    }
+}
+
+/// A program that goes on, although nobody looks after it at the moment. What it writes waits in its
+/// pipes, and if those are full, the program waits. Dropping this ends it.
+pub struct Paused {
+    running: Running,
+    /// All so far.
+    notes: Vec<u8>,
+    /// How long its command has been running.
+    ran: Duration,
+}
+
+/// A pipe or a process that's open: a file descriptor on Unix, a handle on Windows.
+#[cfg(unix)]
+pub type Thing = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type Thing = std::os::windows::io::OwnedHandle;
+
+/// The same, but somebody else has it.
+#[cfg(unix)]
+pub type ThingRef<'a> = std::os::fd::BorrowedFd<'a>;
+#[cfg(windows)]
+pub type ThingRef<'a> = std::os::windows::io::BorrowedHandle<'a>;
+
+/// What another process has to know to look after a program from now on. It also needs its [`Thing`]s.
+///
+/// The other one can be another version of Sepulkit, so this may only grow.
+#[derive(Serialize, Deserialize)]
+pub struct Packed {
+    notes: Vec<u8>,
+    ran: Duration,
+    parts: Parts,
+}
+
+impl Paused {
+    pub fn pack(&self) -> (Packed, Vec<ThingRef<'_>>) {
+        let mut things = Vec::new();
+        let packed = Packed {
+            notes: self.notes.clone(),
+            ran: self.ran,
+            parts: self.running.pack(&mut things),
+        };
+        (packed, things)
+    }
+
+    /// Fails if one of the things is missing. If it does, nothing happens to the program.
+    pub fn unpack(packed: Packed, things: Vec<Thing>) -> io::Result<Self> {
+        let Packed { notes, ran, parts } = packed;
+        let mut things = things.into_iter();
+        let mut next = || {
+            let missing = || io::Error::new(io::ErrorKind::InvalidData, "something is missing");
+            things.next().ok_or_else(missing)
+        };
+        Ok(Self {
+            running: Running::unpack(parts, &mut next)?,
+            notes,
+            ran,
+        })
+    }
+
+    /// Another process looks after it now, and has everything that it needs for that.
+    pub fn let_go(self) {
+        self.running.let_go();
+    }
 }
 
 pub struct Finished {

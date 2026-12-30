@@ -70,6 +70,8 @@ pub enum Flavour {
     CrashesLater,
     /// No model understands it.
     CantTalkToModels,
+    /// It can't take over commands from the last host. The ones before 0.7 couldn't, either.
+    TakesNoCommands,
     /// Its host is fine, but its window finds out by itself that it isn't.
     WindowFailsItsCheck,
     /// Its window never comes.
@@ -82,13 +84,14 @@ pub enum Flavour {
     WindowHangs,
 }
 
-const FLAVOURS: [(Flavour, &str); 11] = [
+const FLAVOURS: [(Flavour, &str); 12] = [
     (Flavour::Good, "good"),
     (Flavour::FailsItsCheck, "fails its check"),
     (Flavour::CrashesAtTheStart, "crashes at the start"),
     (Flavour::HangsAtTheStart, "hangs at the start"),
     (Flavour::CrashesLater, "crashes later"),
     (Flavour::CantTalkToModels, "can't talk to models"),
+    (Flavour::TakesNoCommands, "takes no commands"),
     (Flavour::WindowFailsItsCheck, "window fails its check"),
     (
         Flavour::WindowCrashesAtTheStart,

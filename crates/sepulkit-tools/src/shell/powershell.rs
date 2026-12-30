@@ -11,10 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Command, Ran, Snapshot, Trouble, changes};
+use super::{Command, Ran, Snapshot, Trouble, Went, changes};
 use crate::{
     irreversible::Language,
-    process::{self, Channels, End, Launch, Progress, Running, Variables, Watch},
+    process::{self, Channels, End, Launch, Outcome, Paused, Progress, Running, Variables, Watch},
 };
 
 pub const LANGUAGE: Language = Language::PowerShell;
@@ -134,7 +134,7 @@ impl Interpreter {
     }
 
     /// `begins` is called when the command begins, because PowerShell may have to start before that.
-    pub fn run(&self, command: &Command, watch: Watch, begins: &dyn Fn()) -> Result<Ran, Trouble> {
+    pub fn run(&self, command: &Command, watch: Watch, begins: &dyn Fn()) -> Result<Went, Trouble> {
         let Watch {
             limit,
             stop,
@@ -165,12 +165,7 @@ impl Interpreter {
                 begins();
                 self.warm_up();
             }
-            let shell = reports.shell;
-            match reports.exit_code {
-                Some(code) => Progress::Done { shell, code },
-                None if reports.started => Progress::Running { shell },
-                None => Progress::Starting,
-            }
+            reports.progress()
         };
         loop {
             let is_spare = spare.is_some();
@@ -197,7 +192,14 @@ impl Interpreter {
                 output: &mut show,
                 used,
             };
-            let finished = running.finish(&message, LONGEST_START, look_at_notes, watch)?;
+            let finished = match running.finish(&message, LONGEST_START, look_at_notes, watch)? {
+                Outcome::Finished(finished) => finished,
+                Outcome::Paused(paused) => {
+                    output(Some(&early));
+                    output(None);
+                    return Ok(Went::Paused(paused));
+                }
+            };
             let reports = Reports::new(&finished.notes);
             if reports.started && !early.is_empty() {
                 output(Some(&early));
@@ -235,13 +237,26 @@ impl Interpreter {
                 }
                 _ => None,
             };
-            return Ok(Ran {
+            return Ok(Went::Ended(Ran {
                 is_from_shell: reports.is_from_shell,
                 changes,
                 ..Ran::unchanged(finished)
-            });
+            }));
         }
     }
+}
+
+/// Goes on with a command whose call has returned. So it doesn't matter any more what it changes for the
+/// next one.
+pub fn go_on(paused: Paused, _command: &str, watch: Watch) -> Result<Went, Trouble> {
+    let progress = |notes: &[u8]| Reports::new(notes).progress();
+    Ok(match paused.finish(progress, watch)? {
+        Outcome::Paused(paused) => Went::Paused(paused),
+        Outcome::Finished(finished) => Went::Ended(Ran {
+            is_from_shell: Reports::new(&finished.notes).is_from_shell,
+            ..Ran::unchanged(finished)
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -420,6 +435,15 @@ impl Reports {
             reports.after = snapshot(after);
         }
         reports
+    }
+
+    fn progress(&self) -> Progress {
+        let shell = self.shell;
+        match self.exit_code {
+            Some(code) => Progress::Done { shell, code },
+            None if self.started => Progress::Running { shell },
+            None => Progress::Starting,
+        }
     }
 }
 

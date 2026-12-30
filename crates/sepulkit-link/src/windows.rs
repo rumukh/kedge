@@ -15,7 +15,7 @@ use std::{
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, LocalFree},
+    Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_SUCCESS, HANDLE, LocalFree},
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -26,7 +26,10 @@ use windows_sys::Win32::{
         TokenElevationTypeFull, TokenUser,
     },
     Storage::FileSystem::{CreateDirectoryW, GetLogicalDrives},
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
+    System::{
+        Pipes::GetNamedPipeClientProcessId,
+        Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE},
+    },
 };
 
 /// Memory that Windows allocated for us.
@@ -126,6 +129,44 @@ pub fn create_pipe(
         // SAFETY: Points to a complete `SECURITY_ATTRIBUTES` that's alive during the call.
         unsafe { options.create_with_security_attributes_raw(name, (&raw mut *attributes).cast()) }
     })
+}
+
+/// The process at the other end, for [`take_from`]. As long as it says something, it's really that one,
+/// and not another one that has got its number.
+pub fn client_of(pipe: &NamedPipeServer) -> io::Result<OwnedHandle> {
+    let mut process = 0;
+    // SAFETY: The handle is open, and the place to write to is valid.
+    check(unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut process) })?;
+    // SAFETY: It has no requirements.
+    let process = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, process) };
+    own(process)
+}
+
+/// Opens something here that's open in this other process, and has this number there.
+pub fn take_from(process: &OwnedHandle, number: u64) -> io::Result<OwnedHandle> {
+    let mut taken = null_mut();
+    // SAFETY: Both processes are open, and the place to write to is valid. Whatever the number stands for
+    // is only looked up in the other process.
+    check(unsafe {
+        DuplicateHandle(
+            process.as_raw_handle(),
+            number as usize as HANDLE,
+            GetCurrentProcess(),
+            &mut taken,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    })?;
+    own(taken)
+}
+
+fn own(handle: HANDLE) -> io::Result<OwnedHandle> {
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Only used on handles that Windows has just created for us.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 /// Creates a folder that nobody but this user can open, except the system and administrators.

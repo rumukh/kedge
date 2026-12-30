@@ -18,9 +18,10 @@ use sepulkit_link::{
 use sepulkit_store::{Store, StoreError, Swept};
 use sepulkit_supervisor::{
     link::{self, Link},
-    message::{self, CANT_RUN_HERE, INSTANCE, NEW, Order, Phase, ToHost, VERSION_FOLDER},
+    message::{self, CANT_RUN_HERE, Heir, INSTANCE, NEW, Order, Phase, ToHost, VERSION_FOLDER},
     run::own_folder,
 };
+use sepulkit_tools::Ongoing;
 use tokio::{
     runtime::{Builder, Handle, Runtime},
     sync::mpsc::{UnboundedReceiver, unbounded_channel},
@@ -35,6 +36,7 @@ use crate::{
     connection::{self, Who},
     devices::Devices,
     handover::{self, Handover},
+    heir,
     host::{Found, Host},
     log::Log,
     memory, network,
@@ -149,7 +151,7 @@ pub fn main_with_check(
         eprintln!("Can't write a log: {error}");
     }
     let ran = || {
-        let supervised = instance.map(|instance| Supervised::start(&place, instance));
+        let supervised = instance.map(|instance| Supervised::start(&place, instance, is_new));
         let supervised = supervised
             .transpose()
             .map_err(|error| Problem::Other(format!("Can't talk to the supervisor: {error}.")))?;
@@ -191,10 +193,13 @@ struct Supervised {
     messages: UnboundedReceiver<ToHost>,
     /// The threads that serve clients, once there are any.
     front: Arc<OnceLock<Handle>>,
+    /// Takes commands from the last host, until it's this one's turn.
+    waiting: Option<heir::Waiting>,
 }
 
 impl Supervised {
-    fn start(place: &Place, instance: Uuid) -> io::Result<Self> {
+    /// `is_new` if this host takes over from another one that's still there.
+    fn start(place: &Place, instance: Uuid, is_new: bool) -> io::Result<Self> {
         let (to, messages) = unbounded_channel();
         let front = Arc::new(OnceLock::<Handle>::new());
         let own_link = Arc::new(OnceLock::<Link>::new());
@@ -212,18 +217,27 @@ impl Supervised {
                 message => drop(to.send(message)),
             }
         };
-        let link = Link::start(place, instance, None, listener)?;
+        // Any other host starts because the last one is gone. If that's in the middle of a change, the
+        // next one is already listening there.
+        let waiting = is_new.then(|| heir::Waiting::start(place, instance));
+        let waiting = waiting.transpose().unwrap_or_else(|error| {
+            tracing::warn!(%error, "this host can't take over any commands");
+            None
+        });
+        let takes_commands = waiting.as_ref().map(|waiting| waiting.pipe.clone());
+        let link = Link::start(place, instance, takes_commands, listener)?;
         let _ = own_link.set(link.clone());
         Ok(Self {
             link,
             messages,
             front,
+            waiting,
         })
     }
 
     /// Blocks until the supervisor wants this host to work. `None` if it should end instead.
-    /// Otherwise, what it has said besides.
-    fn wait_for_turn(&mut self) -> Option<Vec<ToHost>> {
+    /// Otherwise, what it has said besides, and the commands from the last host.
+    fn wait_for_turn(&mut self) -> Option<(Vec<ToHost>, Ongoing)> {
         self.link.set_phase(Phase::Ready);
         let mut others = Vec::new();
         loop {
@@ -239,24 +253,32 @@ impl Supervised {
             }
         }
         self.link.set_phase(Phase::TakingOver);
-        Some(others)
+        let ongoing = self.waiting.take().map(heir::Waiting::end);
+        Some((others, ongoing.unwrap_or_default()))
     }
 }
 
-/// Listens to the supervisor until it wants this host to end.
-async fn follow(host: Arc<Host>, before: Vec<ToHost>, mut messages: UnboundedReceiver<ToHost>) {
+/// Listens to the supervisor until it wants this host to end. Returns the host that comes next, if that
+/// one takes over commands.
+async fn follow(
+    host: Arc<Host>,
+    before: Vec<ToHost>,
+    mut messages: UnboundedReceiver<ToHost>,
+) -> Option<Heir> {
     for message in before {
         handover::hear(&host, message).await;
     }
     while let Some(message) = messages.recv().await {
         if let ToHost::Do {
-            order: Order::End, ..
+            order: Order::End,
+            heir,
         } = message
         {
-            return;
+            return heir;
         }
         handover::hear(&host, message).await;
     }
+    None
 }
 
 /// Runs a host until somebody wants it to end.
@@ -285,13 +307,15 @@ fn run(
     let work = runtime("work", None).map_err(no_threads)?;
 
     let mut said = Vec::new();
+    // What the last host has given to this one. If something goes wrong from here on, that ends with it.
+    let mut ongoing = Ongoing::default();
     if let Some(supervised) = &mut supervised {
         let _ = supervised.front.set(front.handle().clone());
         let Some(before) = supervised.wait_for_turn() else {
             tracing::info!("nobody needs this host");
             return Ok(());
         };
-        said = before;
+        (said, ongoing) = before;
     }
     let link = supervised
         .as_ref()
@@ -309,6 +333,7 @@ fn run(
     })?;
     begin("getting ready");
     let parts = parts(place, &store).map_err(Problem::Other)?;
+    parts.ongoing.join(&ongoing);
     let remembered = Remembered::open(&place.folder).map_err(Problem::Other)?;
     let is_new = remembered.is_new() && store.list()?.is_empty();
     let choices = Choices::open(&place.folder, &settings, &remembered, is_new);
@@ -383,7 +408,12 @@ fn run(
                 tracing::info!("the system wants the host to end");
                 host.handover.leave();
             }
-            () = wanted_by_supervisor => tracing::info!("the supervisor wants the host to end"),
+            heir = wanted_by_supervisor => {
+                tracing::info!(?heir, "the supervisor wants the host to end");
+                if let Some(heir) = heir {
+                    heir::give(&host, &heir).await;
+                }
+            }
         }
         stop.cancel();
         host.sessions.tell_all(|| Job::Stop);
@@ -479,7 +509,7 @@ async fn open_websocket(host: &Arc<Host>, folder: &Path, port: u16) {
 /// clear which ones that are.
 fn go_on(host: &Arc<Host>) {
     let mut pause = Duration::from_secs(1);
-    let sessions = loop {
+    let mut sessions = loop {
         match host.store.unfinished() {
             Ok(sessions) => break sessions,
             Err(error) => {
@@ -492,6 +522,11 @@ fn go_on(host: &Arc<Host>) {
             return;
         }
     };
+    // The last host may have given us something that it couldn't save any more. Whoever opens its session
+    // notices that.
+    let given = host.ongoing.sessions().into_iter();
+    let given: Vec<_> = given.filter(|it| !sessions.contains(it)).collect();
+    sessions.extend(given);
     tracing::info!(count = sessions.len(), "going on with unfinished sessions");
     host.handover.sessions_go_on(host, &sessions);
     for session in sessions {

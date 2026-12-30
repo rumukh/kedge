@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
+
 /// How many bytes the model gets from the beginning, and the same number from the end.
 ///
 /// These are bytes and not characters, because that's closer to the number of tokens.
@@ -47,6 +49,17 @@ pub struct Output {
     last: Instant,
 }
 
+/// What another host has to know to go on with this, once a call has [returned](Output::so_far). It can be
+/// another version, so this may only grow.
+#[derive(Serialize, Deserialize)]
+pub struct Packed {
+    cleaner: Cleaner,
+    excerpt: Excerpt,
+    recent: String,
+    silence: Duration,
+    file: PackedFile,
+}
+
 pub struct Collected {
     pub text: String,
     /// The file with everything, if the text doesn't have it, or if somebody may still want it.
@@ -64,6 +77,30 @@ impl Output {
             shown: None,
             recent: String::new(),
             last: Instant::now(),
+        }
+    }
+
+    pub fn pack(&self) -> Packed {
+        Packed {
+            cleaner: self.cleaner.clone(),
+            excerpt: self.excerpt.clone(),
+            recent: self.recent.clone(),
+            silence: self.silence(),
+            file: self.file.pack(),
+        }
+    }
+
+    pub fn unpack(packed: Packed) -> Self {
+        let now = Instant::now();
+        Self {
+            cleaner: packed.cleaner,
+            excerpt: packed.excerpt,
+            file: Saved::unpack(packed.file),
+            show: Arc::new(|_| {}),
+            unseen: String::new(),
+            shown: None,
+            recent: packed.recent,
+            last: now.checked_sub(packed.silence).unwrap_or(now),
         }
     }
 
@@ -193,6 +230,17 @@ struct Saved {
     problem: Option<io::Error>,
 }
 
+/// See [`Packed`].
+#[derive(Serialize, Deserialize)]
+struct PackedFile {
+    path: PathBuf,
+    largest: u64,
+    written: u64,
+    is_full: bool,
+    #[serde(default)]
+    problem: Option<String>,
+}
+
 impl Saved {
     fn new(path: PathBuf, largest: u64) -> Self {
         Self {
@@ -204,6 +252,37 @@ impl Saved {
             is_kept: false,
             problem: None,
         }
+    }
+
+    fn pack(&self) -> PackedFile {
+        PackedFile {
+            path: self.path.clone(),
+            largest: self.largest,
+            written: self.written,
+            is_full: self.is_full,
+            problem: self.problem.as_ref().map(ToString::to_string),
+        }
+    }
+
+    fn unpack(packed: PackedFile) -> Self {
+        let mut saved = Self {
+            written: packed.written.min(packed.largest),
+            is_full: packed.is_full,
+            is_kept: true,
+            problem: packed.problem.map(io::Error::other),
+            ..Self::new(packed.path, packed.largest)
+        };
+        if saved.problem.is_none() {
+            let current = match saved.is_full {
+                true => saved.other("latest"),
+                false => saved.path.clone(),
+            };
+            match File::options().append(true).open(current) {
+                Ok(file) => saved.file = Some(file),
+                Err(problem) => saved.problem = Some(problem),
+            }
+        }
+        saved
     }
 
     /// From now on, there's a file, also if the command hasn't written anything yet.
@@ -320,7 +399,7 @@ pub fn file(scratch: &Path, execution: impl std::fmt::Display) -> PathBuf {
 /// Makes text out of what programs write for a terminal: no colours, no control characters, and
 /// every line ends with `\n`. A `\r` in the result means that the line starts again from the
 /// beginning, as progress bars do.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Cleaner {
     /// The first bytes of a character whose rest hasn't arrived.
     partial: Vec<u8>,
@@ -329,7 +408,8 @@ struct Cleaner {
     hidden: usize,
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Place {
     #[default]
     Text,
@@ -430,6 +510,7 @@ impl Cleaner {
 }
 
 /// The beginning and the end of a text of any length.
+#[derive(Clone, Serialize, Deserialize)]
 struct Excerpt {
     /// How much there's room for at the beginning, and at the end.
     most: (usize, usize),
@@ -441,7 +522,7 @@ struct Excerpt {
     left_out: LeftOut,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct LeftOut {
     lines: usize,
     bytes: usize,
@@ -733,6 +814,61 @@ mod tests {
         for file in [&path, &latest, &before] {
             assert!(place.contains(&file.display().to_string()), "{place}");
         }
+    }
+
+    /// Wherever it's interrupted, nothing gets lost or comes twice.
+    #[test]
+    fn another_host_goes_on_with_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("out.txt");
+        let early = "early é \x1b[31mred\x1b[0m\r\n 1%\r 50%\r".as_bytes();
+        let later = "100%\n\x1b]0;title\x07later 日本\n".as_bytes();
+        let whole = [early, later].concat();
+        let mut expected = None;
+        for at in 0..whole.len() {
+            let mut output = Output::new(path.clone(), Arc::new(|_| {}));
+            output.push(b"first\n");
+            assert_eq!(output.so_far().text, "first\n");
+            output.push(&whole[..at]);
+            output.show();
+            let packed = serde_json::to_vec(&output.pack()).unwrap();
+            let mut output = Output::unpack(serde_json::from_slice(&packed).unwrap());
+            output.push(&whole[at..]);
+            let latest = output.latest(RECENT);
+            let end = (output.finish().text, latest);
+            assert_eq!(*expected.get_or_insert(end.clone()), end, "at {at}");
+            assert_eq!(fs::read(&path).unwrap(), [b"first\n", &*whole].concat());
+        }
+        let (rest, latest) = expected.unwrap();
+        assert_eq!(rest, "early é red\n100%\nlater 日本\n");
+        assert_eq!(latest, "first\nearly é red\n 1%\n 50%\n100%\nlater 日本\n");
+    }
+
+    #[test]
+    fn a_full_file_stays_full_for_the_next_host() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("out.txt");
+        let mut saved = Saved::new(path.clone(), 1_000);
+        saved.keep();
+        for number in 0..500 {
+            saved.write(format!("line {number:03}\n").as_bytes());
+            let packed = serde_json::to_vec(&saved.pack()).unwrap();
+            saved = Saved::unpack(serde_json::from_slice(&packed).unwrap());
+        }
+        assert!(saved.problem.is_none());
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        let end = read(&saved.other("before")) + &read(&saved.other("latest"));
+        assert!(read(&path).starts_with("line 000\n"));
+        assert!(end.len() >= 1_000 && end.ends_with("line 498\nline 499\n"));
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+
+        // Somebody has deleted all of it. The command goes on, and the agent hears that.
+        let packed = saved.pack();
+        drop(saved);
+        fs::remove_dir_all(folder.path()).unwrap();
+        let mut saved = Saved::unpack(packed);
+        saved.write(b"more");
+        assert!(saved.place().starts_with("Saving its output failed: "));
     }
 
     /// The command goes on, and the agent hears that.

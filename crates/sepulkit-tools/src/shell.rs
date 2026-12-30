@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -31,13 +31,13 @@ use crate::{
     SESSION_MARK, arguments, call_check, failure,
     irreversible::{Found, Situation, why_ask},
     paths,
-    process::{self, End, Finished, Limit, Stop, Variables, Watch},
+    process::{self, End, Finished, Limit, Paused, Stop, Variables, Watch},
     trust::{CurrentSettings, UNTRUSTED},
 };
 
 mod ongoing;
 use ongoing::Watched;
-pub use ongoing::{Look, Ongoing};
+pub use ongoing::{Held, Look, Ongoing};
 mod meaning;
 mod output;
 mod own_programs;
@@ -123,6 +123,14 @@ impl From<io::Error> for Trouble {
     fn from(problem: io::Error) -> Self {
         Self::Shell(problem)
     }
+}
+
+/// What has become of a command.
+enum Went {
+    Ended(Ran),
+    /// It goes on, but nobody looks after it any more. That only happens to those whose calls have
+    /// returned.
+    Paused(Paused),
 }
 
 struct Ran {
@@ -268,8 +276,9 @@ impl Shell {
         let ran = self.interpreter.run(&command, watch, &|| {});
         let output = String::from_utf8_lossy(&output);
         match ran {
-            Ok(ran) if ran.end == End::Exited(0) && output.trim() == "works" => Ok(()),
-            Ok(ran) => Err(problem(format!("{:?}. {}", ran.end, output.trim()))),
+            Ok(Went::Ended(ran)) if ran.end == End::Exited(0) && output.trim() == "works" => Ok(()),
+            Ok(Went::Ended(ran)) => Err(problem(format!("{:?}. {}", ran.end, output.trim()))),
+            Ok(Went::Paused(_)) => Err(problem("nobody has waited for the first one.".into())),
             Err(Trouble::Folder) => Err(problem("there's no folder for them.".into())),
             Err(Trouble::Shell(error)) => Err(problem(format!("{error}."))),
         }
@@ -336,8 +345,9 @@ impl Tool for Shell {
             Ok(command) => Arc::new(command),
             Err(problem) => return failure(format!("The command wasn't started: {problem}")),
         };
+        self.ongoing.add(Arc::clone(&command));
         // If nobody waits for the result any more, the command has to end as well.
-        let _guard = StopOnDrop(Arc::clone(&command));
+        let _guard = StopOnDrop(&self.ongoing, Arc::clone(&command));
         let folder = call.folder().to_owned();
         let has_own_limit = call.has_own_limit;
         let (sender, mut result) = oneshot::channel();
@@ -349,14 +359,13 @@ impl Tool for Shell {
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
                 let run = || call.run(&interpreter, &own_programs, &command);
-                let (was_let_go, outcome) = panic::catch_unwind(AssertUnwindSafe(run))
-                    .unwrap_or_else(|_| {
-                        let outcome = failure("Sepulkit failed while it ran the command.");
-                        (command.is_over(), outcome)
-                    });
-                match was_let_go {
-                    true => command.has_ended(outcome),
-                    false => drop(sender.send(outcome)),
+                let ended = panic::catch_unwind(AssertUnwindSafe(run));
+                let ended = ended.unwrap_or_else(|_| Some((command.is_over(), failure(CRASHED))));
+                match ended {
+                    Some((true, outcome)) => command.has_ended(outcome),
+                    Some((false, outcome)) => drop(sender.send(outcome)),
+                    // Somebody else looks after it by now.
+                    None => {}
                 }
             })
         };
@@ -385,15 +394,16 @@ impl Tool for Shell {
                     if !has_own_limit {
                         command.limit.lift();
                     }
-                    self.ongoing.add(Arc::clone(&command));
                     return self.goes_on(&command, so_far, kind, &folder);
                 }
                 None => result.await,
             },
         };
-        result.unwrap_or_else(|_| failure("Sepulkit failed while it ran the command."))
+        result.unwrap_or_else(|_| failure(CRASHED))
     }
 }
+
+const CRASHED: &str = "Sepulkit failed while it ran the command.";
 
 impl Shell {
     /// What a call returns while its command goes on.
@@ -435,11 +445,16 @@ impl Shell {
     }
 }
 
-struct StopOnDrop(Arc<Watched>);
+struct StopOnDrop<'a>(&'a Ongoing, Arc<Watched>);
 
-impl Drop for StopOnDrop {
+impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.stop_unless_let_go();
+        let Self(ongoing, command) = self;
+        // If it goes on without its call, it can do so.
+        if !command.was_let_go() {
+            command.stop.fire();
+            ongoing.forget(command.call);
+        }
     }
 }
 
@@ -492,44 +507,35 @@ impl Call {
     }
 
     /// Runs it until it has ended. Returns whether its call has returned before that. Then the outcome is
-    /// only about the rest.
+    /// only about the rest. `None` if somebody else looks after it by now.
     fn run(
         self,
         interpreter: &Interpreter,
         own_programs: &OwnPrograms,
         command: &Watched,
-    ) -> (bool, ToolOutcome) {
+    ) -> Option<(bool, ToolOutcome)> {
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
         variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
-        let begun = Instant::now();
-        let mut output = |bytes: Option<&[u8]>| match bytes {
-            Some(bytes) => command.output().push(bytes),
-            None => command.output().show(),
+        let shell_command = Command {
+            text: &self.command,
+            folder: self.folder(),
+            variables: &variables,
         };
-        let watch = Watch {
-            limit: &command.limit,
-            stop: &command.stop,
-            output: &mut output,
-            used: &|time| command.has_used(time),
+        let run = |watch: Watch| interpreter.run(&shell_command, watch, &|| command.begins());
+        let ran = match command.watch(run) {
+            Ok(Went::Paused(paused)) => return Some((true, look_after(command, paused)?)),
+            Ok(Went::Ended(ran)) => Ok(ran),
+            Err(trouble) => Err(trouble),
         };
-        let ran = interpreter.run(
-            &Command {
-                text: &self.command,
-                folder: self.folder(),
-                variables: &variables,
-            },
-            watch,
-            &|| command.begins(),
-        );
-        let took = begun.elapsed();
+        let took = command.age();
         let was_let_go = command.is_over();
         let collected = command.output().finish();
         let outcome = match was_let_go {
             true => end_of(command, ran, collected, took),
             false => self.outcome(own_programs, command, ran, collected, took),
         };
-        (was_let_go, outcome)
+        Some((was_let_go, outcome))
     }
 
     fn outcome(
@@ -606,6 +612,43 @@ impl Call {
             state: changed.then(|| json!(state)),
             background: None,
         }
+    }
+}
+
+/// Goes on looking after a command whose call has returned, until it has ended. Returns what the agent has
+/// to know about that, or `None` if somebody else looks after it by now.
+fn look_after(command: &Watched, mut paused: Paused) -> Option<ToolOutcome> {
+    let ran = loop {
+        // Whoever has wanted it may have given up.
+        paused = command.hand_out(paused)?;
+        let go_on = |watch: Watch| interpreter::go_on(paused, command.text(), watch);
+        match command.watch(go_on) {
+            Ok(Went::Paused(again)) => paused = again,
+            Ok(Went::Ended(ran)) => break Ok(ran),
+            Err(trouble) => break Err(trouble),
+        }
+    };
+    let rest = command.output().finish();
+    Some(end_of(command, ran, rest, command.age()))
+}
+
+/// The same on a thread of its own.
+fn go_on(command: Arc<Watched>, paused: Paused) {
+    let started = {
+        let command = Arc::clone(&command);
+        thread::Builder::new().name("shell".into()).spawn(move || {
+            let ended = AssertUnwindSafe(|| look_after(&command, paused));
+            let ended = panic::catch_unwind(ended).unwrap_or_else(|_| Some(failure(CRASHED)));
+            if let Some(outcome) = ended {
+                command.has_ended(outcome);
+            }
+        })
+    };
+    if let Err(problem) = started {
+        // It has ended because of that.
+        let name = in_short(command.text());
+        let text = format!("This was stopped: {name}\nNobody could look after it: {problem}");
+        command.has_ended(failure(text));
     }
 }
 

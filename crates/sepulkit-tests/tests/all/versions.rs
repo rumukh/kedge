@@ -11,7 +11,11 @@ use std::{
 };
 
 use ahp_types::state::Turn;
-use sepulkit_link::{AGENT_MARK, SESSION_MARK, extension::NoteExtra, versions::Decision};
+use sepulkit_link::{
+    AGENT_MARK, SESSION_MARK,
+    extension::{BackgroundKind, NoteExtra},
+    versions::Decision,
+};
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::{
     FLAVOUR, Flavour, PATIENCE,
@@ -259,12 +263,156 @@ async fn the_user_decides_about_commands_that_take_long() {
     }
 }
 
-/// Whoever knows it already doesn't have to wait for the question.
-/// Hours of work could be lost, so somebody has to agree to that.
+/// Neither a server nor a long job has to stop for that, and nobody is asked. The same goes for a
+/// command that the agent is still waiting for.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_go_on_in_the_next_version() {
+    const LINES: usize = 600;
+    let rig = Rig::supervised();
+    let mut client = start(&rig).await;
+    let talk = client.new_session(&rig).await;
+    for id in ["server", "film", "tests"] {
+        rig.hold(id);
+    }
+    let shell = |arguments| call("run", arguments);
+    let film = json!({ "id": "film", "background": "task", "ms": 12_000, "lines": LINES });
+    let steps = [
+        shell(json!({ "id": "server", "background": "server" })),
+        shell(film),
+        shell(json!({ "id": "tests", "shell": true })),
+        say("They all run."),
+        say("The tests have passed."),
+        say("The film is ready."),
+    ];
+    let all = prompt("Do three things", &steps);
+    client.prompt(&talk, "all", &all).await.unwrap();
+    rig.command("tests").await;
+    // The last one goes back in a hurry.
+    for name in ["second", "third", "back"] {
+        let begun = Instant::now();
+        if name == "back" {
+            client.settles("third").await;
+            let back = rig
+                .sepulkit(&["versions", "back", "--now"])
+                .output()
+                .unwrap();
+            assert!(
+                words(&back).contains("the version second again"),
+                "{back:?}"
+            );
+            client.settles("second").await;
+        } else {
+            rig.add_version(name, Flavour::Good);
+            let id = client.want(name, None).await;
+            assert_eq!(client.end(id).await.problem, None);
+            assert_eq!(client.version(), name);
+        }
+        // Whoever is asked gets a minute for that.
+        assert!(
+            begun.elapsed() < Duration::from_secs(50),
+            "{:?}",
+            begun.elapsed()
+        );
+        for id in ["server", "film", "tests"] {
+            assert_eq!(rig.ledger()[id], (1, 0), "{id} in {name}");
+        }
+    }
+    let turn = client.end_of(&talk, "all").await;
+    assert_eq!(text(&turn), "They all run.");
+    let result = json!(turn).to_string();
+    assert!(result.contains("It goes on in the background."), "{result}");
+    let running = client.extra(&talk).background;
+    let kinds: Vec<_> = running.iter().map(|it| (it.kind, it.awaited)).collect();
+    let (server, task) = (BackgroundKind::Server, BackgroundKind::Task);
+    assert_eq!(kinds, [(server, false), (task, true), (task, true)]);
+
+    let turn = |number: usize| {
+        let talk = talk.clone();
+        move |it: &Follower| it.chat(&talk).turns.get(number).cloned()
+    };
+    rig.release("tests");
+    let tests = client.until("the end of the tests", turn(1)).await;
+    assert_eq!(text(&tests), "The tests have passed.");
+    let said = &tests.message.text;
+    assert!(
+        said.contains(" with exit code 0: ") && said.contains("\ntests is done\n"),
+        "{said}"
+    );
+    rig.release("film");
+    let film = client.until("the end of the film", turn(2)).await;
+    assert_eq!(text(&film), "The film is ready.");
+    let file = film.message.text.rsplit_once("Its output: ").unwrap().1;
+    let output = fs::read_to_string(file).unwrap();
+    let lines = (0..LINES).map(|line| format!("line {line} of film"));
+    let expected: Vec<String> = lines.chain(["film is done".into()]).collect();
+    assert_eq!(output.lines().collect::<Vec<_>>(), expected);
+
+    let id = client.extra(&talk).background[0].id.clone();
+    let stop = rig
+        .sepulkit(&["running", "--stop", &id[28..]])
+        .output()
+        .unwrap();
+    assert!(words(&stop).starts_with("Stopped: "), "{stop:?}");
+    let ledger = rig.ledger();
+    assert_eq!(
+        [ledger["server"], ledger["film"], ledger["tests"]],
+        [(1, 0), (1, 1), (1, 1)]
+    );
+}
+
+/// If the new version has to go again, what it has taken over goes with it. Nothing starts again by
+/// itself, and the agent hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_bad_version_has_taken_over_ends_with_it() {
+    let flavours = [
+        // This one never gets that far.
+        (Flavour::FailsItsCheck, false),
+        (Flavour::CrashesAtTheStart, true),
+        (Flavour::CrashesLater, true),
+    ];
+    for (flavour, has_taken_it) in flavours {
+        println!("{flavour:?}");
+        let rig = Rig::supervised();
+        let mut client = start(&rig).await;
+        let talk = client.new_session(&rig).await;
+        rig.hold("film");
+        let film = call("run", json!({ "id": "film", "background": "task" }));
+        let steps = [film, say("It takes hours."), say("I see.")];
+        client.ask(&talk, &prompt("Render it", &steps)).await;
+        rig.command("film").await;
+
+        rig.add_version("bad", flavour);
+        let id = client.want("bad", None).await;
+        assert!(client.end(id).await.problem.is_some());
+        client.settles("first").await;
+        if !has_taken_it {
+            assert_eq!(client.extra(&talk).background.len(), 1);
+            rig.release("film");
+        }
+        let turn = client.until("what follows from that", |it| {
+            it.chat(&talk).turns.get(1).cloned()
+        });
+        let turn = turn.await;
+        assert_eq!(text(&turn), "I see.");
+        if has_taken_it {
+            rig.release("film");
+        }
+        let (said, ran) = match has_taken_it {
+            true => ("Outcome unknown: ", (1, 0)),
+            false => (" with exit code 0: ", (1, 1)),
+        };
+        assert!(turn.message.text.contains(said), "{turn:?}");
+        assert_eq!(rig.ledger()["film"], ran);
+        assert_eq!(client.extra(&talk).background, []);
+    }
+}
+
+/// Hours of work could be lost if the next version can't take them over, so somebody has to agree to
+/// that.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_decides_about_what_goes_on_in_the_background() {
     let rig = Rig::supervised();
-    rig.add_version("second", Flavour::Good);
+    rig.add_version("second", Flavour::TakesNoCommands);
     let variables = [(PATIENCE, "1000")];
     let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
     assert!(listed.status.success(), "{listed:?}");
@@ -297,6 +445,7 @@ async fn the_user_decides_about_what_goes_on_in_the_background() {
     assert_eq!(client.version(), "second");
 }
 
+/// Whoever knows it already doesn't have to wait for the question.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_can_decide_before_anyone_asks() {
     let rig = Rig::supervised();

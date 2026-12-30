@@ -22,7 +22,7 @@ use crate::{
     files::{self, explain},
     irreversible::{Found, Language, Situation, why_ask},
     paths,
-    process::{End, Launch, Limit, Running, Stop, Variables, Watch, no_error_dialogs},
+    process::{End, Launch, Limit, Outcome, Running, Stop, Variables, Watch, no_error_dialogs},
     shell::{OwnPrograms, variables},
     text::Encoding,
     trust::CurrentSettings,
@@ -330,6 +330,7 @@ fn run(program: &Program, variables: &Variables, stop: &Stop) -> Result<Ended, S
         #[cfg(unix)]
         running.finish(program.input.as_bytes(), watch)
     });
+    let finished = finished.and_then(Outcome::finished);
     let finished = finished.map_err(|problem| format!("{name} wasn't started: {problem}"))?;
     if is_too_long || finished.notes.len() > LARGEST {
         return Err(format!(
@@ -741,8 +742,9 @@ mod tests {
         };
         let progress = |_: &[u8]| crate::process::Progress::Starting;
         let finished = running.unwrap().finish(b"", limit, progress, watch);
+        let finished = finished.and_then(Outcome::finished).unwrap();
         let output = String::from_utf8_lossy(&output);
-        assert_eq!(finished.unwrap().end, End::Exited(0), "{output}");
+        assert_eq!(finished.end, End::Exited(0), "{output}");
         assert_eq!(output.trim(), "[\"a b\"] [\"c&d|e\"]");
     }
 

@@ -137,6 +137,8 @@ impl Open {
     /// Ends one, or all. That takes a moment.
     pub fn stop_background(&mut self, only: Option<ExecutionId>, why: Stopped) -> Accepted {
         let all = self.agent.agent().background().iter().map(|it| it.call);
+        // Whoever has it now looks after it.
+        let all = all.filter(|call| !self.host.ongoing.has_moved(*call));
         let calls: Vec<ExecutionId> = all
             .filter(|call| only.is_none_or(|only| only == *call))
             .collect();

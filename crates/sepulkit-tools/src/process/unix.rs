@@ -19,7 +19,7 @@ use std::{
     io,
     mem::zeroed,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::ffi::OsStrExt,
     },
     ptr::{null, null_mut},
@@ -28,9 +28,11 @@ use std::{
 };
 
 use libc::{c_char, c_int, pid_t};
+use serde::{Deserialize, Serialize};
 
 use super::{
-    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, Watch, keep,
+    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, Outcome, PATIENCE, PAUSE, Paused,
+    Watch, keep,
 };
 
 /// How long processes have to clean up after being asked to end. Then they're killed.
@@ -38,8 +40,8 @@ const GRACE: Duration = Duration::from_millis(500);
 
 /// Dropping this ends the program and everything it has started.
 pub struct Running {
-    /// The guardian acts as soon as this is closed, whatever the reason.
-    control: OwnedFd,
+    /// The guardian acts as soon as this is closed, whatever the reason. `None` once it was.
+    control: Option<OwnedFd>,
     status: OwnedFd,
     /// Whether it's told that its message is complete, see [`Launch`].
     is_plain: bool,
@@ -47,9 +49,19 @@ pub struct Running {
     notes: OwnedFd,
     output: OwnedFd,
     guardian: Guardian,
+    /// Once the guardian has started it.
+    program: Option<pid_t>,
 }
 
-/// Our child. It has to be waited for, or it stays in the list of processes after its end.
+/// See [`Packed`](super::Packed).
+#[derive(Serialize, Deserialize)]
+pub struct Parts {
+    guardian: pid_t,
+    program: Option<pid_t>,
+}
+
+/// Our child. It has to be waited for, or it stays in the list of processes after its end. If another
+/// process has started it, the system does that, and waiting for it here returns at once.
 struct Guardian(pid_t);
 
 /// Guardians that were still busy when nobody wanted to wait for them any more.
@@ -57,7 +69,7 @@ static LEFT: Mutex<Vec<pid_t>> = Mutex::new(Vec::new());
 
 impl Guardian {
     fn wait(self) {
-        // SAFETY: It's our child, and it's ending or has ended.
+        // SAFETY: If it's our child, it's ending or has ended.
         unsafe { libc::waitpid(self.0, null_mut(), 0) };
         std::mem::forget(self);
     }
@@ -65,7 +77,7 @@ impl Guardian {
     /// Waits for those that have ended in the meantime.
     fn clean_up() {
         let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
-        // SAFETY: They're our children. This returns 0 as long as one is still there.
+        // SAFETY: This only waits for our children, and returns 0 as long as one is still there.
         left.retain(|guardian| unsafe { libc::waitpid(*guardian, null_mut(), libc::WNOHANG) == 0 });
     }
 }
@@ -158,40 +170,49 @@ impl Running {
             guardian
         };
         Ok(Running {
-            control,
+            control: Some(control),
             status,
             is_plain: launch.is_plain,
             message: Some(message),
             notes,
             output,
             guardian: Guardian(guardian),
+            program: None,
         })
     }
 
     /// Sends the program its message and waits until it has ended. Then ends what it left behind.
-    pub fn finish(mut self, mut message: &[u8], watch: Watch) -> io::Result<Finished> {
+    pub fn finish(self, message: &[u8], watch: Watch) -> io::Result<Outcome> {
+        self.follow(Instant::now(), Vec::new(), message, watch)
+    }
+
+    fn follow(
+        mut self,
+        begun: Instant,
+        mut notes: Vec<u8>,
+        mut message: &[u8],
+        watch: Watch,
+    ) -> io::Result<Outcome> {
         let Watch {
             limit,
             stop,
             output,
             used,
         } = watch;
-        let begun = Instant::now();
         let mut buffer = vec![0; 64 * 1024];
         // How long to wait for the end, once it was told to come to it.
         let mut patience = None;
-        let mut control = Some(self.control);
         let mut end = None;
-        let mut program = None;
         let mut failure = None;
         let mut reports = Vec::new();
-        let mut notes = Vec::new();
         let mut survivors = false;
         // When to take more output, and when to say that there's nothing new.
         let mut next_output = None;
         let mut next_silence = None;
         #[cfg(target_os = "linux")]
-        let mut next_measure = super::next_measure(begun, begun);
+        let started = Instant::now();
+        #[cfg(target_os = "linux")]
+        let mut next_measure = super::next_measure(started, started);
         #[cfg(not(target_os = "linux"))]
         let _ = used;
         let [mut notes_open, mut output_open] = [true, true];
@@ -206,7 +227,7 @@ impl Running {
                 poll(&mut status, Duration::ZERO).is_ok_and(|ready| ready > 0)
             };
             if until <= now && !has_news() {
-                if control.take().is_none() {
+                if self.control.take().is_none() {
                     survivors = true;
                     break;
                 }
@@ -216,7 +237,7 @@ impl Running {
             }
             #[cfg(target_os = "linux")]
             if next_measure <= now {
-                next_measure = super::next_measure(begun, now);
+                next_measure = super::next_measure(started, now);
                 used(used_below(self.guardian.0));
             }
             if is_due(next_output) {
@@ -235,9 +256,15 @@ impl Running {
             let next = next.chain([next_measure]);
             let next = next.fold(until, Instant::min);
             let to_program = self.message.as_ref().filter(|_| !message.is_empty());
+            // There has to be something that goes on, and nobody else can send the rest of this.
+            let can_pause = self.control.is_some()
+                && self.program.is_some()
+                && failure.is_none()
+                && reports.is_empty()
+                && message.is_empty();
             let mut waiting = [
                 wait_for(&self.status, libc::POLLIN, true),
-                wait_for(&stop.receiver, libc::POLLIN, control.is_some()),
+                wait_for(&stop.now.0, libc::POLLIN, self.control.is_some()),
                 match to_program {
                     Some(pipe) => wait_for(pipe, libc::POLLOUT, true),
                     None => wait_for(&self.status, 0, false),
@@ -248,6 +275,7 @@ impl Running {
                     libc::POLLIN,
                     output_open && next_output.is_none(),
                 ),
+                wait_for(&stop.pause.0, libc::POLLIN, can_pause),
             ];
             let wait = next.saturating_duration_since(Instant::now());
             if poll(&mut waiting, wait)? == 0 {
@@ -259,7 +287,20 @@ impl Running {
                 message_ready,
                 notes_ready,
                 output_ready,
+                paused,
             ] = waiting.map(|one| one.revents != 0);
+            if paused && !status_ready && !stopped {
+                read(&stop.pause.0, &mut buffer)?;
+                output(None);
+                // The program has got all of it.
+                self.message = None;
+                let (running, ran) = (self, begun.elapsed());
+                return Ok(Outcome::Paused(Paused {
+                    running,
+                    notes,
+                    ran,
+                }));
+            }
 
             if status_ready {
                 let length = read(&self.status, &mut buffer)?.unwrap_or(0);
@@ -268,11 +309,11 @@ impl Running {
                 for &[kind, a, b, c, d] in complete {
                     let number = i32::from_ne_bytes([a, b, c, d]);
                     match kind {
-                        STARTED => program = Some(number),
+                        STARTED => self.program = Some(number),
                         FAILED => failure = Some(io::Error::from_raw_os_error(number)),
                         _ => {
                             end.get_or_insert(End::Exited(number));
-                            if control.take().is_some() {
+                            if self.control.take().is_some() {
                                 patience = Some(Instant::now() + PATIENCE);
                             }
                         }
@@ -284,7 +325,7 @@ impl Running {
                     break;
                 }
             }
-            if stopped && control.take().is_some() {
+            if stopped && self.control.take().is_some() {
                 end.get_or_insert(End::Stopped);
                 patience = Some(Instant::now() + PATIENCE);
             }
@@ -335,17 +376,57 @@ impl Running {
         }
         let Some(end) = end else {
             // Someone has killed the guardian, so what it watched over is on its own.
-            if let Some(program) = program {
+            if let Some(program) = self.program {
                 // SAFETY: Only sends a signal, to the group that the program was started in.
                 unsafe { libc::kill(-program, libc::SIGKILL) };
             }
             return Err(io::Error::other("the process that watches it was killed"));
         };
-        Ok(Finished {
+        Ok(Outcome::Finished(Finished {
             end,
             notes,
             survivors,
+        }))
+    }
+
+    pub(super) fn pack<'a>(&'a self, things: &mut Vec<BorrowedFd<'a>>) -> Parts {
+        // It's there as long as the program isn't about to end.
+        things.extend(self.control.as_ref().map(OwnedFd::as_fd));
+        things.extend([&self.status, &self.notes, &self.output].map(OwnedFd::as_fd));
+        Parts {
+            guardian: self.guardian.0,
+            program: self.program,
+        }
+    }
+
+    pub(super) fn unpack(
+        parts: Parts,
+        next: &mut impl FnMut() -> io::Result<OwnedFd>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            control: Some(next()?),
+            status: next()?,
+            is_plain: false,
+            message: None,
+            notes: next()?,
+            output: next()?,
+            guardian: Guardian(parts.guardian),
+            program: parts.program,
         })
+    }
+
+    /// The guardian doesn't notice, because the other process has the same pipe open.
+    pub(super) fn let_go(self) {
+        drop(self);
+    }
+}
+
+impl Paused {
+    /// Goes on where [`Running::finish`] has paused.
+    pub fn finish(self, watch: Watch) -> io::Result<Outcome> {
+        let now = Instant::now();
+        let begun = now.checked_sub(self.ran).unwrap_or(now);
+        self.running.follow(begun, self.notes, &[], watch)
     }
 }
 
@@ -388,19 +469,29 @@ fn used_below(process: pid_t) -> Duration {
 
 /// Interrupts [`Running::finish`] from another thread.
 pub struct Stop {
-    receiver: OwnedFd,
-    sender: OwnedFd,
+    /// Where that arrives, and where it's sent from.
+    now: (OwnedFd, OwnedFd),
+    pause: (OwnedFd, OwnedFd),
 }
 
 impl Stop {
     pub fn new() -> io::Result<Stop> {
-        let (receiver, sender) = pipe()?;
-        never_block(&sender)?;
-        Ok(Stop { receiver, sender })
+        let (now, pause) = (pipe()?, pipe()?);
+        for (receiver, sender) in [&now, &pause] {
+            never_block(receiver)?;
+            never_block(sender)?;
+        }
+        Ok(Stop { now, pause })
     }
 
     pub fn fire(&self) {
-        write(&self.sender, b"!");
+        write(&self.now.1, b"!");
+    }
+
+    /// The program goes on, but nobody looks after it any more. That only happens once it runs, and
+    /// not if it's just ending.
+    pub fn pause(&self) {
+        write(&self.pause.1, b"!");
     }
 }
 

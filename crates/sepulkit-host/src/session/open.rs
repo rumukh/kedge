@@ -62,7 +62,7 @@ use super::{
 };
 use crate::{
     branches, customizations,
-    handover::Business,
+    handover::{Business, RunningCall},
     history,
     host::Host,
     hub::ConnectionId,
@@ -678,16 +678,37 @@ impl Open {
     pub fn business(&self) -> Business {
         let calls = self.runs.keys();
         let calls = calls.map(|call| (*call, self.title_of(*call)));
-        // The next version can't take these over yet.
         let background = self.agent.agent().background().iter();
         let background = background.map(|it| (it.call, it.title.clone()));
+        let calls = calls.chain(background).map(|(id, title)| RunningCall {
+            id,
+            title,
+            can_move: self.host.ongoing.can_move(id),
+        });
         Business {
             round: 0,
             session: self.session_uri.clone(),
             is_waiting: self.runs.is_empty() && !self.is_at_rest(),
-            calls: calls.chain(background).collect(),
+            calls: calls.collect(),
             unsaved: self.unsaved.as_ref().map(|it| it.problem.clone()),
         }
+    }
+
+    /// The agent starts nothing new, and calls return whose commands can go on without them.
+    pub fn let_go(&mut self) {
+        self.report(Input::Hold);
+        self.report(Input::Detach);
+    }
+
+    /// The calls whose commands go on without them. `None` as long as another one could still become one
+    /// of them, or if that isn't saved.
+    pub fn on_their_own(&self) -> Option<Vec<ExecutionId>> {
+        let is_attached = |call: &ExecutionId| self.host.ongoing.can_move(*call);
+        if self.runs.keys().any(is_attached) || !self.is_saved() {
+            return None;
+        }
+        let background = self.agent.agent().background().iter();
+        Some(background.map(|it| it.call).collect())
     }
 
     fn title_of(&self, call: ExecutionId) -> String {

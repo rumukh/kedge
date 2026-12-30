@@ -46,9 +46,31 @@ fn misbehave(flavour: Flavour) {
     }
 }
 
+/// Somebody else is where the last host would bring its commands.
+fn block_the_way() {
+    let Ok(place) = Place::from_env() else { return };
+    let mut name = place.pipe.into_os_string();
+    name.push("-next");
+    #[cfg(windows)]
+    {
+        use tokio::{net::windows::named_pipe::ServerOptions, runtime::Runtime};
+        let runtime = Runtime::new().expect("there are threads");
+        let _here = runtime.enter();
+        let blocked = ServerOptions::new().first_pipe_instance(true).create(name);
+        std::mem::forget(blocked.expect("it's free"));
+        drop(_here);
+        std::mem::forget(runtime);
+    }
+    #[cfg(unix)]
+    fs::create_dir_all(name).expect("it's free");
+}
+
 fn main() -> ExitCode {
     needs_a_folder();
     allocated::tell_if_wanted();
+    if Flavour::own() == Flavour::TakesNoCommands {
+        block_the_way();
+    }
     sepulkit_host::main_with_check(check, |place, _| {
         hosts::write_down(&place.folder).map_err(|error| error.to_string())?;
         let flavour = Flavour::own();

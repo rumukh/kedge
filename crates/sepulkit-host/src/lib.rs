@@ -33,6 +33,7 @@ mod extensions;
 mod files;
 mod finder;
 mod handover;
+mod heir;
 mod history;
 mod host;
 mod hub;

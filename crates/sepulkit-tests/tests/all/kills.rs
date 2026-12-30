@@ -79,9 +79,12 @@ impl Task {
                     arguments["killed_after"] = dice.below(120).into();
                 } else if dice.percent(20) {
                     arguments["background"] = "task".into();
+                    arguments["ms"] = dice.below(4_000).into();
                 } else if dice.percent(20) {
-                    // It only goes there if somebody has something new to say in the meantime.
+                    // It only goes there if somebody has something new to say in the meantime, or if
+                    // Sepulkit changes to another version.
                     arguments["shell"] = true.into();
+                    arguments["ms"] = dice.below(1_500).into();
                 }
                 wanted.push(("run", arguments));
                 commands.push(id);
@@ -823,6 +826,12 @@ fn check(world: World, seen: &[Witness]) {
                 count(&changes.killed_supervisors)
             );
             assert!(done > 0, "Sepulkit has never changed");
+            let moved = log.lines().filter_map(|line| {
+                let (_, count) =
+                    line.split_once("these commands go on in the next version count=")?;
+                count.trim().parse::<u32>().ok()
+            });
+            println!("{} commands have moved to another host", moved.sum::<u32>());
         }
         None => assert!(crashes.is_empty(), "{}", crashes.join("\n")),
     }

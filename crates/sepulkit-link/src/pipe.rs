@@ -331,7 +331,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
     }
 }
 #[cfg(windows)]
-mod system {
+pub(crate) mod system {
     use std::{
         ffi::{OsStr, OsString},
         io, mem,
@@ -340,7 +340,9 @@ mod system {
     };
 
     use tokio::{
-        net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+        net::windows::named_pipe::{
+            ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+        },
         time::{Duration, Instant, sleep},
     };
 
@@ -391,11 +393,15 @@ mod system {
         }
 
         pub async fn accept(&mut self) -> io::Result<Stream> {
+            self.accept_raw().await.map(Stream::new)
+        }
+
+        pub async fn accept_raw(&mut self) -> io::Result<NamedPipeServer> {
             let connected = self.waiting.connect().await;
             // Also after an error, because then this instance is used up.
             let next = create(&self.name, &self.user, false)?;
             let current = mem::replace(&mut self.waiting, next);
-            connected.map(|()| Stream::new(current))
+            connected.map(|()| current)
         }
     }
 
@@ -407,6 +413,10 @@ mod system {
     }
 
     pub async fn connect(name: &Path) -> io::Result<Stream> {
+        connect_raw(name).await.map(Stream::new)
+    }
+
+    pub async fn connect_raw(name: &Path) -> io::Result<NamedPipeClient> {
         let start = Instant::now();
         loop {
             match ClientOptions::new().open(name) {
@@ -417,7 +427,7 @@ mod system {
                             "the pipe of the Sepulkit host belongs to someone else",
                         ));
                     }
-                    return Ok(Stream::new(pipe));
+                    return Ok(pipe);
                 }
                 // The host is there, but someone else was faster.
                 Err(error)
@@ -519,7 +529,7 @@ mod system {
 }
 
 #[cfg(unix)]
-mod system {
+pub(crate) mod system {
     use std::{fs, io, os::unix::fs::PermissionsExt, path::Path};
 
     use tokio::{
@@ -559,23 +569,33 @@ mod system {
         }
 
         pub async fn accept(&mut self) -> io::Result<Stream> {
+            let stream = self.accept_raw().await?;
+            Ok(Stream::new(Frugal::new(stream)))
+        }
+
+        pub async fn accept_raw(&mut self) -> io::Result<UnixStream> {
             loop {
                 let (stream, _) = self.0.accept().await?;
                 match check(&stream, "a client") {
                     // It has gone already. On macOS, nobody can say any more who it was.
                     Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
-                    checked => return checked.map(|()| Stream::new(Frugal::new(stream))),
+                    checked => return checked.map(|()| stream),
                 }
             }
         }
     }
 
     pub async fn connect(path: &Path) -> io::Result<Stream> {
+        let stream = connect_raw(path).await?;
+        Ok(Stream::new(Frugal::new(stream)))
+    }
+
+    pub async fn connect_raw(path: &Path) -> io::Result<UnixStream> {
         let connected = timeout(LONGEST_CONNECT, UnixStream::connect(path)).await;
         let connected = connected.unwrap_or_else(|_| Err(io::ErrorKind::ConnectionReset.into()));
         let checked = connected.and_then(|stream| {
             check(&stream, "the Sepulkit host")?;
-            Ok(Stream::new(Frugal::new(stream)))
+            Ok(stream)
         });
         checked.map_err(|error| match error.kind() {
             // It was there, and now it's gone.
