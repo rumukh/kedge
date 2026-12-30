@@ -74,7 +74,6 @@ fn supervisor(flavour: &str) -> ExitCode {
             probation: Duration::from_millis(500),
             proof: Duration::from_secs(3),
             silence: Duration::from_secs(5),
-            silence_on_probation: Duration::from_secs(3),
             failures: 3,
             failing: Duration::from_secs(60),
             trouble: Duration::from_millis(100),

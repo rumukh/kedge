@@ -21,6 +21,12 @@ use uuid::Uuid;
 
 const TICK: Duration = Duration::from_millis(50);
 
+/// No test takes that long.
+const END_OF_TIME: Duration = Duration::from_secs(20_000);
+
+/// How long a film takes until it's rendered.
+const FILM: Duration = Duration::from_secs(100_000);
+
 /// What's wrong with a version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flavour {
@@ -193,6 +199,8 @@ struct World {
     /// The system has a problem, and can't start anything.
     nothing_starts: bool,
     has_gone_back: bool,
+    /// The disk was full when a supervisor was killed, so the next one doesn't know everything.
+    has_forgotten: bool,
     is_over: bool,
     trace: Vec<String>,
 }
@@ -236,6 +244,7 @@ impl World {
             heard: Vec::new(),
             nothing_starts: false,
             has_gone_back: false,
+            has_forgotten: false,
             is_over: false,
             trace: Vec::new(),
         }
@@ -271,6 +280,25 @@ impl World {
         });
     }
 
+    /// As soon as a host works, an agent starts something that takes longer than any test.
+    fn start_film(&mut self) {
+        let host = loop {
+            let mut hosts = self.hosts.iter();
+            if let Some(index) = hosts.position(|host| works(&host.phase)) {
+                break index;
+            }
+            self.tick();
+        };
+        self.run_command(host, FILM);
+    }
+
+    fn check_film(&self) {
+        let mut commands = self.commands.iter();
+        let film = commands.find(|command| command.until == FILM);
+        let film = film.expect("the film is lost");
+        assert_eq!(film.owner, self.hosts[0].instance);
+    }
+
     fn is_busy(&self, index: usize) -> bool {
         let host = self.hosts[index].instance;
         let mut commands = self.commands.iter();
@@ -287,6 +315,7 @@ impl World {
     fn tick(&mut self) {
         self.now += TICK;
         let now = self.now;
+        assert!(now < END_OF_TIME, "what the test waits for never happens");
         self.commands.retain(|command| now < command.until);
         self.harm();
         if self.supervisor.is_none() && !self.is_over && self.now >= self.next_supervisor {
@@ -385,7 +414,8 @@ impl World {
     }
 
     fn lose_supervisor(&mut self) {
-        self.supervisor = None;
+        let last = self.supervisor.take().map(|it| it.machine);
+        self.has_forgotten |= last.is_some_and(|last| last.saved() != Some(last.state()));
         for host in &mut self.hosts {
             host.is_linked = false;
             host.link_at = self.now + self.random.time(50..1000);
@@ -458,6 +488,12 @@ impl World {
             new == Some(version) || state.current.as_ref() == Some(version)
         };
         self.complaints.retain(|(_, version)| is_there(version));
+        // If a version stays all the same, its window fails once more at the next start.
+        for (id, _) in &mut self.complaints {
+            if state.end_of(*id).is_some() {
+                *id = Uuid::from_u128(u128::from(self.random.next()));
+            }
+        }
         if self.now.as_millis().is_multiple_of(500) {
             for request in self.asks.clone() {
                 supervisor.machine.handle(Input::Wanted(request));
@@ -604,7 +640,11 @@ impl World {
                     self.heard.push(outcome);
                 }
             }
-            Action::Trust(_) => {}
+            Action::Trust(_) => {
+                let change = self.state().change.as_ref();
+                let is_undone = change.is_some_and(|change| change.undoes.is_some());
+                assert!(!is_undone, "it's about to go");
+            }
             Action::TidyUp => {
                 // After a change, the supervisor of another version takes over.
                 if let Some(supervisor) = &mut self.supervisor {
@@ -767,14 +807,13 @@ impl World {
             return;
         };
         let state = supervisor.machine.state();
-        let is_current = Some(&host.version) == state.current.as_ref();
+        let is_broken = host.is_stuck(self.now) || host.is_deaf(self.now);
         let is_urgent = |change: &sepulkit_supervisor::state::Change| change.request.at_once;
-        let is_excused = !is_current
-            || supervisor.machine.is_ending()
+        let is_excused = supervisor.machine.is_ending()
             || state.change.as_ref().is_some_and(is_urgent)
-            || self.has_gone_back
             || self.chaos.connection > 0
-            || (is_killed && host.is_told_to_end)
+            || self.has_forgotten
+            || (is_killed && (is_broken || host.is_told_to_end))
             // It didn't have to wait for them. If the next host is gone now, and so was the
             // supervisor, nobody knows whether this one is ending already.
             || host.heir.is_some();
@@ -961,9 +1000,16 @@ impl World {
             && state.change.is_none()
             && state.waiting.is_empty()
             && supervisor.machine.host() == Some(&Phase::Serving)
-            && flavour != DiesLater
+            // Everything else has to go sooner or later.
+            && matches!(flavour, Good | NeverProven | HatesToEnd)
             && self.hosts.len() == 1
             && self.hosts[0].is_linked
+    }
+
+    /// What whoever has wanted a version knows about it in the end.
+    fn last_heard(&self, id: Uuid) -> &Outcome {
+        let mut heard = self.heard.iter();
+        heard.rfind(|outcome| outcome.id == id).unwrap()
     }
 
     /// What has to be true in the end, whatever has happened.
@@ -977,6 +1023,9 @@ impl World {
         assert!(FINE.contains(&host.flavour), "a bad version has stayed");
         assert_eq!(self.folder, Some(host.number));
         assert_eq!(state.candidate, None);
+        let counted = state.current.iter().chain(&state.before);
+        let names: HashSet<_> = counted.map(|version| &version.name).collect();
+        assert_eq!(names.len(), 1 + state.before.len(), "{state:?}");
         for request in &self.requests {
             let of_it = |outcome: &&Outcome| outcome.id == request.id && !outcome.was_fine;
             let ended = self.heard.iter().filter(of_it).collect::<Vec<_>>();
@@ -988,7 +1037,8 @@ impl World {
             );
             let flavour = self.flavours[&request.to.name];
             if BAD.contains(&flavour) {
-                assert!(ended[0].problem.is_some(), "{flavour:?} counts as fine");
+                let last = self.last_heard(request.id);
+                assert!(last.problem.is_some(), "{flavour:?} counts as fine");
             }
         }
     }
@@ -1076,12 +1126,11 @@ fn every_version_ends_as_it_deserves() {
                 let id = world.want("second", flavour, false);
                 world.settle();
                 world.check();
-                let mut heard = world.heard.iter();
-                let ended = heard.find(|it| it.id == id && !it.was_fine).unwrap();
-                assert_eq!(ended.problem.is_none(), FINE.contains(&flavour));
-                let was_fine = world.heard.iter().any(|it| it.id == id && it.was_fine);
-                assert_eq!(was_fine, flavour == DiesLater);
+                let last = world.last_heard(id);
                 let is_second = !BAD.contains(&flavour) && flavour != DiesLater;
+                assert_eq!(last.problem.is_none(), is_second);
+                // Its host has worked, so what it did went back like with any other version.
+                assert_eq!(last.was_fine, matches!(flavour, DiesLater | BadWindow));
                 let name = if is_second { "second" } else { "first" };
                 assert_eq!(world.state().current, Some(version(name)));
                 // The old version has never stopped while the new one was only checked.
@@ -1346,21 +1395,13 @@ fn a_change_waits_for_commands_and_can_be_hurried() {
 /// Also if one supervisor after the other is killed in the middle of it.
 #[test]
 fn commands_go_on_in_the_next_version() {
-    const VERY_LONG: Duration = Duration::from_secs(100_000);
     for seed in worlds(300) {
         let chaos = Chaos {
             supervisor: 5 + seed % 40,
             ..Chaos::default()
         };
         play(seed, chaos, |world| {
-            let first = loop {
-                let mut hosts = world.hosts.iter();
-                if let Some(index) = hosts.position(|host| works(&host.phase)) {
-                    break index;
-                }
-                world.tick();
-            };
-            world.run_command(first, VERY_LONG);
+            world.start_film();
             for number in 0..3 {
                 let name = format!("number {number}");
                 world.takers.insert(name.clone());
@@ -1373,14 +1414,109 @@ fn commands_go_on_in_the_next_version() {
             world.settle();
             world.check();
             assert_eq!(world.state().current, Some(version("number 2")));
-            let mut commands = world.commands.iter();
-            let command = commands.find(|command| command.until == VERY_LONG);
-            let command = command.expect("the command has ended");
-            assert_eq!(command.owner, world.hosts[0].instance);
+            world.check_film();
         });
     }
 }
 
+/// At any moment of the change, and also if nothing but its window is broken. Sometimes, the user
+/// wants the version before the last one.
+#[test]
+fn commands_come_back_from_a_version_that_nobody_wants() {
+    for seed in worlds(600) {
+        let chaos = Chaos {
+            supervisor: [0, 5 + seed % 40][seed as usize % 2],
+            ..Chaos::default()
+        };
+        play(seed, chaos, |world| {
+            let names = ["first", "second", "new"];
+            world.takers.extend(names.map(Into::into));
+            world.start_film();
+            let goes_further = world.random.once_in(3);
+            if goes_further {
+                world.want("second", Good, false);
+                world.settle();
+                world.chaos = chaos;
+            }
+            let has_window = !world.random.once_in(3);
+            let flavour = if has_window { Good } else { BadWindow };
+            let is_hasty = world.random.once_in(4);
+            let new = world.want("new", flavour, is_hasty);
+            while world.disk.change.is_none() {
+                world.tick();
+            }
+            let back = Uuid::from_u128(1);
+            if has_window {
+                let start = world.now + world.random.time(0..25_000);
+                let at_once = world.random.once_in(4);
+                while world.now < start || !world.disk.has_heard_of(back) {
+                    world.tick();
+                    if world.now >= start {
+                        world.go_back(back, goes_further.then_some("first"), at_once);
+                    }
+                }
+            }
+            wait(world, 60);
+            world.settle();
+            world.check();
+            world.check_film();
+            let last_one = goes_further && !has_window;
+            let expected = if last_one { "second" } else { "first" };
+            assert_eq!(world.state().current, Some(version(expected)));
+            if has_window {
+                assert_eq!(world.state().end_of(back), Some(None));
+            }
+            // After the probation, nobody has to hear that the user wants something else.
+            let last = world.last_heard(new);
+            let was_undone = last.problem.is_some();
+            assert_eq!(last.is_wanted, has_window && was_undone);
+            // It was never more than an attempt then, and nobody goes back to that.
+            let counted = world.state().before.contains(&version("new"));
+            assert_eq!(counted, !was_undone);
+            // Only the version that has just worked doesn't have to show that it does.
+            let check = r#"Check(Version { name: "first""#;
+            let was_checked = world.trace.iter().any(|line| line.contains(check));
+            let is_known = world.state().current == Some(version("second")) || !goes_further;
+            assert_eq!(was_checked, !(is_known && was_undone));
+        });
+    }
+}
+
+/// It has just worked. So whatever happens to its host, the version that nobody wants doesn't stay,
+/// and it isn't started again either.
+#[test]
+fn whoever_comes_back_gets_another_try() {
+    let kill = |world: &mut World, number: u32, name: &str| {
+        let index = loop {
+            let mut hosts = world.hosts.iter();
+            if let Some(index) = hosts.position(|host| host.number == number) {
+                break index;
+            }
+            world.tick();
+        };
+        assert_eq!(world.hosts[index].version, version(name));
+        world.exit(index, End::Crashed("It was killed.".into()));
+    };
+    for both_crash in [false, true] {
+        play(1, Chaos::default(), |world| {
+            world.settle();
+            world.want("second", NeverProven, false);
+            while !matches!(&world.state().change, Some(it) if it.stage == Stage::Probation) {
+                world.tick();
+            }
+            world.go_back(Uuid::from_u128(1), None, false);
+            kill(world, 3, "first");
+            if both_crash {
+                kill(world, 2, "second");
+            }
+            kill(world, 4, "first");
+            world.settle();
+            world.check();
+            assert_eq!(world.state().current, Some(version("first")));
+            assert_eq!((world.processes, world.hosts[0].number), (5, 5));
+        });
+    }
+}
 #[test]
 fn what_works_counts_if_the_state_is_lost() {
     play(1, Chaos::default(), |world| {

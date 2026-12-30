@@ -470,7 +470,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 4. **Exactly one host has it at any time.** The new one says whether it can look after it, and the old one has the last word, because somebody may have stopped it in the meantime. If a host is gone in the middle of that, the system ends what nobody has. What hasn't moved after three seconds is stopped, and the new host stops what its agent doesn't know. If that happens, the agent hears it.
 
 - **What can't move** is everything that isn't a command, above all calls of extensions. If the try fails, or if the version that comes is from before this, commands can't, either. Then the question is about them, too, and the user decides whether hours of work may be lost.
-- **If the new version fails on probation,** what it has taken over ends with it. The last version only starts when it's gone, so nobody is there to give it to.
+- **If the new version crashes or hangs on probation,** what it has taken over ends with it, and the agents hear that. If it works, but has to go all the same, everything moves back.
 - **Versions differ.** The new host says first which formats it understands, and in each of them, things may only be added. A test keeps what the first version has written.
 - **A command keeps its programs.** It may look for `rg` or `sepulkit` in the folder of its own version at any time. So that folder stays as long as the command runs, also after many changes.
 - **On Linux with systemd,** a command stays in the control group of the host that has started it. So that group stays until the last one in there has ended, but only if the host ends as it should. If it crashes, all of its group goes, and with it what has moved.
@@ -502,6 +502,7 @@ versions/
 - **Whoever is left starts the others.** The supervisor starts the host, the host starts a supervisor, and clients start both. If the supervisor dies, the host and its commands go on, and the next supervisor finds them.
 - **The supervisor changes, too.** Once a version counts, its own supervisor takes over. If that one doesn't work, the old one stays.
 - **Slow isn't stuck.** The host answers the supervisor from a thread of its own and says what its main loop is doing. Simple pings killed healthy hosts on a busy machine. Time in which the supervisor couldn't run itself doesn't count.
+- **A version that works never just ends.** On probation, it already has what was running in the last one. So if it has to go although it works, because the user wants that or because of its window, the way back is a change like any other one, and nothing that runs is stopped without a question. The last version was in use a moment ago, so it needs no check and no probation, and it gets more than one try.
 - **Some failures say nothing about the version:** no network, an expired sign-in, a rate limit, a window that nobody had open, or a computer without a screen. Then the probation goes on, and after ten minutes the version counts.
 - **A program that can't start at the moment gets ten seconds,** for example if a virus scanner wants to look at it first. Only then does it count against its version.
 - **One damaged session file isn't a broken version.** It's set aside, and everything else opens.

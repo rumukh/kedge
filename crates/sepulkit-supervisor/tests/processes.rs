@@ -19,7 +19,7 @@ use sepulkit_supervisor::{
     client,
     message::{Heir, Phase, ToClient, ToSupervisor},
     platform, start,
-    state::{self, Outcome, Process, Request, State, StateFile, Version},
+    state::{self, Outcome, Process, Request, Stage, State, StateFile, Version},
     version::{Manifest, Source, Versions, program},
 };
 use tokio::{process::Child, runtime::Runtime};
@@ -175,6 +175,20 @@ impl Rig {
         events.map(|event| event.words).collect()
     }
 
+    /// What the last host hears if the one that works now can take over its commands.
+    fn orders_with_heir(&self) -> [String; 2] {
+        let next = self.state().active.unwrap();
+        let mut pipe = self.place.pipe.clone().into_os_string();
+        pipe.push("-next");
+        let heir = Heir {
+            instance: next.instance,
+            process: next.process.unwrap(),
+            pipe: pipe.into(),
+        };
+        let heir = serde_json::to_string(&heir).unwrap();
+        ["Pause", "End"].map(|order| format!("hears {order} {heir}"))
+    }
+
     /// What the hosts have heard about this request.
     fn outcomes(&self, id: Uuid) -> Vec<Outcome> {
         let events = self.events().into_iter();
@@ -216,6 +230,20 @@ impl Rig {
                 && active.is_some_and(|active| active.version == *version)
                 // It has written that itself, and it isn't about to be replaced.
                 && state.process == Some(supervisor)
+        });
+        found.unwrap()
+    }
+
+    /// Waits until this version works, but doesn't count yet.
+    fn on_probation(&self, version: &Version) -> Process {
+        let mut found = None;
+        until(&format!("{} is on probation", version.name), || {
+            found = self.status().and_then(|(state, ..)| {
+                let is_it = state.change?.stage == Stage::Probation;
+                let host = state.candidate.filter(|host| host.version == *version);
+                host.filter(|_| is_it)?.process
+            });
+            found.is_some()
         });
         found.unwrap()
     }
@@ -675,22 +703,14 @@ fn the_user_can_go_back() {
     // The window of a new version is broken.
     let blind = rig.version("blind", "never proven");
     let id = rig.want(&blind);
-    until("it's on probation", || {
-        rig.status().is_some_and(|(state, _, host)| {
-            let candidate = state.candidate.as_ref();
-            candidate.is_some_and(|it| it.version == blind) && host == Some(Phase::Serving)
-        })
-    });
+    rig.on_probation(&blind);
     rig.tell(&ToSupervisor::WindowFailed {
         id: Uuid::new_v4(),
         version: blind.clone(),
         problem: "It's all black.".into(),
     });
-    let outcome = rig.outcome(id);
-    if outcome.problem.is_none() {
-        // On a slow computer, the probation is over by then.
-        until("it's out", || rig.outcomes(id).len() == 2);
-    }
+    // Its host works, so its end is like the one of any other version.
+    until("it's out", || rig.outcomes(id).len() == 2);
     let last = rig.outcomes(id).pop().unwrap();
     assert_eq!(last.problem.as_deref(), Some("It's all black."));
     rig.settle(&rig.first);
@@ -733,18 +753,30 @@ fn a_change_doesnt_wait_for_commands_that_can_go_on() {
     assert_eq!(rig.outcome(rig.want(&version)).problem, None);
     rig.settle(&version);
 
-    // The old host has heard who comes next, and where that one takes them over.
-    let next = rig.state().active.unwrap();
-    let mut pipe = rig.place.pipe.clone().into_os_string();
-    pipe.push("-next");
-    let heir = Heir {
-        instance: next.instance,
-        process: next.process.unwrap(),
-        pipe: pipe.into(),
-    };
-    let heir = serde_json::to_string(&heir).unwrap();
-    let [pause, end] = ["Pause", "End"].map(|order| format!("hears {order} {heir}"));
+    let [pause, end] = rig.orders_with_heir();
     assert_eq!(rig.words(old), ["works", &pause, &end, "ends"]);
+}
+
+/// Commands run in it by then, so it doesn't just end.
+#[test]
+fn a_version_on_probation_can_hand_over_as_well() {
+    let rig = Rig::new();
+    rig.version("first", "takes commands");
+    let _supervisor = rig.start();
+    rig.settle(&rig.first);
+    let version = rig.version("second", "never proven");
+    rig.want(&version);
+    let new = rig.on_probation(&version);
+    fs::write(rig.place.folder.join("busy"), "").unwrap();
+    rig.tell(&ToSupervisor::Back {
+        id: Uuid::new_v4(),
+        to: None,
+        at_once: false,
+    });
+    rig.settle(&rig.first);
+    let [pause, end] = rig.orders_with_heir();
+    let words = rig.words(new);
+    assert_eq!(words[words.len() - 3..], [pause, end, "ends".into()]);
 }
 
 #[test]
