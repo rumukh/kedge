@@ -1107,6 +1107,24 @@ fn a_position_is_right_after_a_restart() {
     assert_eq!(before.position(1_000, 0.0), None);
 }
 
+/// Some models begin with an empty text. Then a group of steps has the number of that.
+#[test]
+fn a_position_in_a_group_is_right() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    chat.say("");
+    for name in ["a.png", "b.png", "c.png"] {
+        chat.look_at(name, &format!("x:/{name}"));
+    }
+    chat.end(1_000);
+    let document = Document::new(&chat.state);
+    assert!(show(&document)[2].contains("Strip"));
+    for row in 0..document.rows().len() {
+        let position = document.position(row, 0.25).unwrap();
+        assert_eq!(document.find_position(&position), Some((row, 0.25)));
+    }
+}
+
 /// Whatever happens in a chat, and however much of it comes at once.
 #[test]
 fn following_a_chat_is_the_same_as_reading_it() {
