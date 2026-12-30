@@ -99,10 +99,7 @@ impl Core {
         let is_there = sessions.is_some_and(|all| all.get(&session.session).is_some());
         if is_late && is_there {
             self.tell(Show::Problem {
-                text:
-                    "The agent may have got your prompt in the meantime, so the session is still \
-                       there."
-                        .into(),
+                text: "The agent may have got it by now, so the session is still there.".into(),
             });
         }
     }
@@ -114,12 +111,17 @@ impl Core {
         }
         let desk = self.desks.iter().find(|desk| desk.session == *session);
         // A new one may only be here so far.
-        let may_exist = desk.is_none_or(|it| it.start.is_none() || it.outbox.may_be_there())
+        let mut may_exist = desk.is_none_or(|it| it.start.is_none() || it.outbox.may_be_there())
             && !self.is_deleted(session);
         let host = self.host(&session.host);
         let refusal = host.and_then(|host| host.refusal(Instant::now()));
         if let Some(text) = refusal.filter(|_| may_exist) {
-            return self.tell(Show::Problem { text });
+            if !is_unsent {
+                return self.tell(Show::Problem { text });
+            }
+            // After a restart, nobody knows how far a prompt got. If it got there, its session will be in the
+            // list. What matters is that it doesn't go out any more.
+            may_exist = false;
         }
         let gone = self.desks.extract_if(.., |desk| desk.session == *session);
         let gone: Vec<_> = gone.collect();

@@ -2432,6 +2432,12 @@ async fn a_new_session_can_be_thrown_away() {
         (screen.list.sessions.first()?.state == State::Waits).then_some(())
     });
     app.wait_until_saved(|text| text.contains("A bad idea"));
+    // After this, the phone doesn't know any more how far it got.
+    app.restart();
+    app.until("that it still waits", |screen| {
+        let is_away = screen.hosts.first()?.connection == Connection::Away;
+        (is_away && screen.list.sessions.first()?.state == State::Waits).then_some(())
+    });
     app.order(Order::Delete {
         session,
         is_unsent: true,
