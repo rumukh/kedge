@@ -186,6 +186,10 @@ pub struct TakenBack {
     /// It wanted the latest release of Sepulkit, and that wasn't there yet.
     #[serde(default)]
     pub update: bool,
+    /// The names of the automations that it had set up. They're still there, but they don't start any
+    /// more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automations: Vec<String>,
     /// So many sessions can't say anything at the moment, for example because of a slow disk. If the
     /// device has set something going there, it ends as soon as they get on.
     #[serde(default)]

@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 mod access;
+mod automations;
 mod diff;
 mod edit;
 mod files;
@@ -31,10 +32,12 @@ mod text;
 mod trust;
 
 pub use access::{Access, Ended, Program, Reach};
+use automations::KnownAutomations;
+pub use automations::{AutomationCall, AutomationEffect, Automations};
 use edit::{Edit, Write};
 use files::Permit;
 use read::Read;
-pub use shell::{Look, Ongoing, folder as shell_folder};
+pub use shell::{Commands, Look, Ongoing, folder as shell_folder};
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 
@@ -88,7 +91,13 @@ impl Tools {
 
     /// For the code of extensions. The same own settings and programs count for it.
     pub fn access(&self) -> Access {
-        Access::new(self.own_settings.clone(), &self.own_programs)
+        let automations = self.shell.automations().clone();
+        Access::new(self.own_settings.clone(), &self.own_programs, automations)
+    }
+
+    /// For commands that the host runs by itself.
+    pub fn commands(&self) -> Commands {
+        Commands::new(&self.shell)
     }
 
     /// The shell that commands are written for, in words for a model: `bash on Linux`.
@@ -122,6 +131,9 @@ impl Tools {
 
 /// The ID of the session whose agent runs this command. The same in `sepulkit-link`.
 pub const SESSION_MARK: &str = "SEPULKIT_SESSION";
+
+/// The time zone of whoever that agent works for. The same as in `sepulkit-link`.
+pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
 
 /// Says that an agent runs this command. The same in `sepulkit-link`.
 pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
@@ -246,6 +258,7 @@ mod tests {
             folder: folder.into(),
             scratch: folder.join("scratch"),
             trusted: true,
+            time_zone: None,
             trusted_folder: None,
             state: None,
             shell_folder: None,

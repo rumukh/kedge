@@ -910,7 +910,7 @@ impl Core {
                     self.tell_around(id);
                     self.note_talks(id);
                 }
-                News::Guests => {}
+                News::Guests | News::Automations => {}
                 News::List => {
                     self.list_news.note();
                     self.note_talks(id);

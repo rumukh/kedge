@@ -1,6 +1,7 @@
 //! How Sepulkit programs on one machine find each other and talk.
 //!
 //! - [`attention`]: what needs the user, for a phone in a pocket.
+//! - [`automations`]: prompts that start by themselves.
 //! - [`place`]: the folder of a host, and the name of its pipe.
 //! - [`pipe`]: the local connection, which only the current user can open.
 //! - [`extension`]: what Sepulkit adds to the Agent Host Protocol.
@@ -17,10 +18,12 @@
 //! - [`text`]: text that comes from somewhere else.
 //! - [`versions`]: what a host says about its version, and how it changes to another one.
 //! - [`web`]: a search, and pages as text.
+//! - [`when`]: times at which something happens by itself, in words and as cron expressions.
 //!
 //! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
 
 pub mod attention;
+pub mod automations;
 pub mod choices;
 pub mod client;
 pub mod devices;
@@ -37,6 +40,7 @@ pub mod save;
 pub mod text;
 pub mod versions;
 pub mod web;
+pub mod when;
 #[cfg(windows)]
 mod windows;
 
@@ -49,6 +53,10 @@ pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
 
 /// The ID of the session whose agent runs this command. The same in `sepulkit-tools`.
 pub const SESSION_MARK: &str = "SEPULKIT_SESSION";
+
+/// The time zone of whoever that agent works for, if somebody knows it. This computer may be in another
+/// one. The same in `sepulkit-tools`.
+pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
 
 /// Set for `sepulkit update` if the host runs it for another device, see [`versions::Asked`].
 pub const UPDATE_MARK: &str = "SEPULKIT_UPDATE";

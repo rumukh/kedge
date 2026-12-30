@@ -868,6 +868,7 @@ impl<O: Output> Speaker<'_, O> {
                 model: self.talk.model.clone().unwrap_or_default(),
                 effort: self.talk.effort.clone(),
                 extra,
+                after: Vec::new(),
             },
         )?;
         self.talk.turn = Some(Turn::new(id, self.at));

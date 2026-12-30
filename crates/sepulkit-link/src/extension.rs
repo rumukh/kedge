@@ -8,7 +8,7 @@
 //! | [`Identity`] in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
 //! | [`Welcome`], in the same place | What a client on another device may do, and where the device can be reached |
 //! | [`ADDRESSES_CHANGED`] and [`LISTENING`], for other devices | Where the host can be reached from now on, and that it's still receiving a long message |
-//! | [`Introduction`] in the parameters of `initialize` | A phone in a pocket doesn't say anything for long, and it isn't gone |
+//! | [`Introduction`] in the parameters of `initialize` | A phone in a pocket doesn't say anything for long, and it isn't gone. And 9:00 is somewhere else at another time |
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
@@ -18,16 +18,18 @@
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
+//! | [`GIVE_WORK`], and [`NewSession`] in the parameters of `createSession` | An agent can start another one or send it a prompt, and that one can do the same. Nothing says where that ends |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
 //! | [`CHOOSE`](crate::choices::CHOOSE) | Whether the host does something by itself that costs disk space or credits |
-//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, and what's wrong with one |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, which agent has started one, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
 //! | [`ImageInText`] in the `contentRef`s of answers | Where in the text an image belongs, and how large it is |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
+//! | Everything in [`automations`](crate::automations) | What AHP doesn't have for prompts that start by themselves |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Sepulkit runs |
 //! | Everything in [`versions`](crate::versions) | Changing Sepulkit itself while it runs |
@@ -120,14 +122,18 @@ impl From<Identity> for Welcome {
     }
 }
 
-/// What a client on another device can say about itself when it says hello for the first time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What a client can say about itself when it says hello for the first time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Introduction {
+    /// The time zone of its user, such as `Europe/Berlin`. The host may be somewhere else, and have
+    /// another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     /// Whether it sleeps most of the time and still wants to hear of something. Then the host waits
     /// much longer until it takes the connection for dead, see [`Welcome::silence`]. Each device has
     /// one of these connections at most: a new one ends the last one.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub rests: bool,
 }
 
@@ -158,6 +164,17 @@ pub struct AddressesChanged {
 /// for so long that it would take the connection for dead.
 pub const LISTENING: &str = "x-sepulkit/listening";
 
+/// A notification from a client with [`ZoneChanged`]. Its user has come to another time zone since it has
+/// said hello, and a connection can last for weeks. It counts for everything that they write after this.
+pub const ZONE_CHANGED: &str = "x-sepulkit/timeZoneChanged";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoneChanged {
+    /// See [`Introduction::time_zone`].
+    pub time_zone: String,
+}
+
 /// What the host should know about a client that comes back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,6 +187,9 @@ pub struct Resume {
     /// has missed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<Uuid>,
+    /// See [`Introduction::time_zone`]. By now, it can be another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
 
 /// A request with the parameters of AHP's `dispatchAction` that does the same, but has an answer:
@@ -382,6 +402,66 @@ pub struct ReadBackground {
 pub struct BackgroundOutput {
     /// The latest lines. All of it is in [`InBackground::file`].
     pub text: String,
+}
+
+/// A request with [`GiveWork`], answered with [`FromAgent`]. An agent asks this about its own session
+/// before it gives work to another agent, a new one or one that's there already.
+///
+/// It's refused if that has gone too far since the user has last said something, and then the error
+/// says what the agent should do instead. A prompt from an agent has the origin `agent`, because all
+/// others count as a word from the user.
+pub const GIVE_WORK: &str = "x-sepulkit/giveWork";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GiveWork {
+    /// The session of the agent that asks.
+    pub channel: Uri,
+    /// It's about to create a session. Only prompts are counted, so it asks once more before the first
+    /// one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_new: bool,
+}
+
+/// Under [`META`] in the parameters of `createSession`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSession {
+    /// The agent that creates it. Missing if it's the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<FromAgent>,
+}
+
+/// An agent that gives work to another one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FromAgent {
+    #[serde(flatten)]
+    pub starter: Starter,
+    pub chain: Chain,
+}
+
+/// The agent that has started a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Starter {
+    /// Its own session. Missing if that's on another device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uri>,
+    /// What that was called at the time.
+    pub title: String,
+}
+
+/// How a session goes back to the user. The default stands for one where they've had the last word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chain {
+    /// The session where they've had it. That one counts how often agents have given each other work
+    /// since then. Missing if it's this one, or if it's on another device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<Uuid>,
+    /// How many agents have started each other on the way from there.
+    pub level: u32,
 }
 
 /// How hard a model thinks. It's an ordinary setting of AHP: `configSchema` of the model has the
@@ -631,6 +711,9 @@ pub struct SessionExtra {
     /// Missing if it's from Sepulkit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportExtra>,
+    /// Missing if the user has started it, or if nobody knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<Starter>,
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,
@@ -646,6 +729,10 @@ pub struct SessionExtra {
     /// anyway: before the first one, after a long break, or if another level was just chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_of_new_level: Option<Cost>,
+    /// The time zone of whoever has written the last prompt, such as `Europe/Berlin`. When the agent
+    /// sets up something for 9:00, it's 9:00 there. Missing in lists, and if nobody knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     /// What goes on in the background, and what has ended there by itself without the agent knowing it
     /// yet. The latest comes last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -976,6 +1063,42 @@ pub struct Cost {
     pub nanos: u64,
     /// For example `copilot_ai_credit`.
     pub unit: String,
+}
+
+impl Cost {
+    /// `1.3 credits`
+    pub fn words(&self) -> String {
+        let (one, many) = match &*self.unit {
+            "copilot_ai_credit" => ("credit", "credits"),
+            other => (other, other),
+        };
+        let amount = self.nanos as f64 / 1e9;
+        let amount = match amount {
+            0.0 => "0".to_owned(),
+            ..0.01 => return format!("less than 0.01 {many}"),
+            ..10.0 => format!("{amount:.2}"),
+            _ => grouped(amount.round() as usize),
+        };
+        let amount = match amount.contains('.') {
+            true => amount.trim_end_matches('0').trim_end_matches('.'),
+            false => &amount,
+        };
+        let unit = if amount == "1" { one } else { many };
+        format!("{amount} {unit}")
+    }
+}
+
+/// `15,400`
+pub fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.char_indices() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 #[cfg(test)]

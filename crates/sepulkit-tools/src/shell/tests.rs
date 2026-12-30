@@ -13,9 +13,11 @@ use sepulkit_core::{id::ExecutionId, tool::ToolOutcome};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::{
+    AutomationEffect, Automations,
     edit::{Edit, Write as WriteFile},
     read::Read,
     testing::{Session, link_folder, text, write_program},
@@ -164,6 +166,60 @@ async fn a_shell_that_works_passes_its_try() {
     }
 }
 
+/// What an automation looks for.
+#[tokio::test]
+async fn the_host_gets_what_a_command_prints_or_why_it_does_not_work() {
+    let _turn = turn().await;
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("notes.txt"), "one\ntwo\n").unwrap();
+    let cancel = CancellationToken::new();
+    for shell in shells() {
+        let commands = Commands::new(&shell);
+        let run = async |powershell: &str, bash: &str, seconds: u64| {
+            let (command, limit) = (on(powershell, bash).into(), Duration::from_secs(seconds));
+            let folder = folder.path().to_owned();
+            commands.run(command, folder, limit, &cancel).await
+        };
+        let printed = run("Get-Content notes.txt", "cat notes.txt", 60).await;
+        assert_eq!(printed.unwrap().trim_end(), "one\ntwo");
+        let nothing = run("findstr three notes.txt", "grep three notes.txt", 60).await;
+        assert_eq!(nothing.unwrap().trim_end(), "");
+        let colours = run(
+            "Write-Output \"$([char]27)[31mred$([char]27)[0m\"",
+            r"printf '\033[31mred\033[0m\n'",
+            60,
+        );
+        assert_eq!(colours.await.unwrap().trim_end(), "red");
+        for (powershell, bash, seconds, problem) in [
+            (
+                "'half'; exit 3",
+                "echo half; exit 3",
+                60,
+                "exit code 3. half",
+            ),
+            (
+                "'x' * 100000",
+                "head -c 100000 /dev/zero | tr '\\0' x",
+                60,
+                "more than 64 KB",
+            ),
+            (
+                "Start-Sleep 60",
+                "sleep 60",
+                1,
+                "come to an end after 1 seconds",
+            ),
+        ] {
+            let error = run(powershell, bash, seconds).await.unwrap_err();
+            assert!(error.contains(problem), "{error}");
+        }
+        let gone = folder.path().join("gone");
+        let limit = Duration::from_secs(60);
+        let error = commands.run("echo a".into(), gone, limit, &cancel).await;
+        assert!(error.unwrap_err().contains("no folder"));
+    }
+}
+
 /// What has to be asked is in the tables of the check. This is about real files, and about what
 /// earlier calls have changed.
 #[test]
@@ -227,6 +283,88 @@ fn irreversible_commands_need_approval() {
 
         place.trusted = false;
         assert_eq!(ask("echo a", &place).unwrap(), "This folder isn't trusted.");
+    }
+}
+
+/// Whatever is after the fourth word looks first, in the folder where the command runs.
+struct Fake;
+
+impl Automations for Fake {
+    fn look_at(&self, call: &AutomationCall) -> AutomationEffect {
+        let look = call.arguments.get(3).cloned();
+        AutomationEffect {
+            why_ask: (call.arguments[1] == "add").then(|| "It goes on for ever.".into()),
+            look: look.map(|look| (look, call.folder.into())),
+        }
+    }
+}
+
+/// The host runs it again and again, and nobody checks it any more.
+#[test]
+fn a_command_that_looks_first_is_checked_like_all_others() {
+    for shell in shells() {
+        let session = Session::new();
+        let mut place = session.place(&shell);
+        let ask = |command: &str, place: &Workplace| {
+            let checked = shell.check(&json!({ "command": command }), place).unwrap();
+            checked.needs_approval.unwrap_or_default()
+        };
+        let add = "sepulkit automation add News";
+        let unknown = "This is about automations, and Sepulkit can't check it.";
+        assert_eq!(ask(add, &place), unknown);
+        Commands::new(&shell).tell_check(Arc::new(Fake));
+        for (command, expected) in [
+            (add, "It goes on for ever."),
+            ("sepulkit automation change News 'echo a'", ""),
+            (
+                "sepulkit automation change News 'git push --force'",
+                "The command that looks first: `git push --force` can remove commits from the server.",
+            ),
+            ("sepulkit automation change News 'sepulkit list'", ""),
+            (
+                "sepulkit automation change News 'sepulkit.exe --on server new \"Go on\"'",
+                "The command that looks first: It runs again and again and uses Sepulkit itself. So it \
+                 could start agents each time, and nobody would count that.",
+            ),
+        ] {
+            assert_eq!(ask(command, &place), expected, "{command}");
+        }
+        // What `sepulkit` gets may be something else than what's written there.
+        let is_old = shell.name().contains("5.1");
+        for (command, is_unclear) in [
+            ("sepulkit automation change News 'echo \"a\"'", is_old),
+            ("sepulkit automation change News ''", is_old),
+            ("sepulkit automation change \"News\" 'echo a'", false),
+            (
+                on(
+                    "$PSNativeCommandArgumentPassing = 'Legacy'; sepulkit automation change News ''",
+                    "sepulkit automation change News ''",
+                ),
+                cfg!(windows),
+            ),
+            (
+                on(
+                    "$env:Sepulkit_Session = 'x'; sepulkit automation change News 'echo a'",
+                    "SEPULKIT_SESSION=x sepulkit automation change News 'echo a'",
+                ),
+                true,
+            ),
+            (
+                on(
+                    "$env:SEPULKIT_TIME_ZONE = 'UTC'; sepulkit automation change News 'echo a'",
+                    "SEPULKIT_TIME_ZONE=UTC sepulkit automation change News 'echo a'",
+                ),
+                true,
+            ),
+        ] {
+            let asked = ask(command, &place);
+            let says_so = asked.contains("o Sepulkit can't tell");
+            assert_eq!(says_so, is_unclear, "{}, {command}: {asked}", shell.name());
+        }
+        // Whoever allows it there has to know that it isn't only for once.
+        place.trusted = false;
+        let expected = "This folder isn't trusted.\nIt goes on for ever.";
+        assert_eq!(ask(add, &place), expected);
     }
 }
 
@@ -496,18 +634,23 @@ async fn folder_and_variables_carry_over() {
 }
 
 #[tokio::test]
-async fn a_command_knows_its_session_and_nothing_can_change_that() {
+async fn a_command_knows_its_session_and_its_user_and_nothing_can_change_that() {
     let _turn = turn().await;
     for shell in shells() {
         let mut session = Session::new();
         let id = session.place(&shell).session.to_string();
-        for _ in 0..2 {
+        for zone in ["", "", "Asia/Tokyo", "Asia/Tokyo"] {
+            if !zone.is_empty() {
+                session.set_time_zone(zone);
+            }
             let command = on(
-                "$env:SEPULKIT_SESSION; $env:SEPULKIT_SESSION = 'x'",
-                "echo $SEPULKIT_SESSION; export SEPULKIT_SESSION=x",
+                "\"$env:SEPULKIT_SESSION, $env:SEPULKIT_TIME_ZONE\"; \
+                 $env:SEPULKIT_SESSION = $env:SEPULKIT_TIME_ZONE = 'x'",
+                "echo \"$SEPULKIT_SESSION, $SEPULKIT_TIME_ZONE\"; \
+                 export SEPULKIT_SESSION=x SEPULKIT_TIME_ZONE=x",
             );
             let outcome = run(&mut session, &shell, command).await;
-            assert_eq!(text(&outcome), format!("{id}\nExit code: 0"));
+            assert_eq!(text(&outcome), format!("{id}, {zone}\nExit code: 0"));
         }
     }
 }

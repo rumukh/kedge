@@ -1,0 +1,143 @@
+//! Where it ends when agents give work to each other.
+//!
+//! An agent can start another one with `sepulkit`, send it a prompt, or set up an automation, and that
+//! one can do the same. Every agent knows that another one could check its work, also the one that's
+//! checking, and small models like to share theirs. Without a limit, that could go on all night until
+//! the credits are gone.
+//!
+//! So there are two. An agent that was started by an agent can start another one, and that one can't
+//! start any. And the session where the user has had the last word counts how often agents have given
+//! work to each other since then. Beyond that, everything is refused, with a sentence that says what
+//! to do instead. With the next word of the user, it begins anew.
+//!
+//! This is for accidents. A program that talks to the host itself can claim what it likes.
+
+use ahp_types::{errors::ahp_error_codes as ahp, state::MessageKind};
+use sepulkit_core::id::SessionId;
+use sepulkit_link::extension::{Chain, FromAgent, Starter};
+
+use super::{Actor, Job, open::Open};
+use crate::rpc::Fault;
+
+/// The user's agent can start others, and those can have their work checked. Nobody needs more.
+const MOST_LEVELS: u32 = 2;
+
+/// Nobody notices this in normal work. While a dozen agents were building Sepulkit, it was about 60
+/// times in the busiest night.
+const MOST_GIVEN: u32 = 100;
+
+const TOO_DEEP: &str = "You can't start another agent. One has started you, and another one has \
+                        started that one. So do this yourself. If somebody else should look at \
+                        something, say so in your answer.";
+
+const NOBODY_LEFT: &str = "The session where the user has said what they want doesn't exist any more. So \
+                           ask them in your answer whether other agents should still work on this.";
+
+/// An agent wants to give work to another one.
+pub struct Wish {
+    /// Whether it starts that one. An automation doesn't, not even in a new session: whoever has set it
+    /// up goes on later.
+    pub starts_agent: bool,
+    /// Whether it counts. Otherwise this only finds out whether it's fine.
+    pub counts: bool,
+    /// Who wants that. `None` if it's the agent of the session that gets this.
+    pub from: Option<FromAgent>,
+    pub answer: Box<dyn FnOnce(Result<FromAgent, Fault>) + Send>,
+}
+
+impl Actor {
+    /// This first comes to the session of the agent, and then to the one that counts.
+    pub fn give_work(&mut self, mut wish: Wish) {
+        let from = match wish.from.take() {
+            Some(from) => Ok(from),
+            None => self.next_in_chain(wish.starts_agent),
+        };
+        let from = match from {
+            Ok(from) => from,
+            Err(fault) => return (wish.answer)(Err(fault)),
+        };
+        let root = from.chain.root.map(SessionId);
+        if let Some(root) = root.filter(|root| *root != self.id) {
+            wish.from = Some(from);
+            let host = &self.host;
+            return host.sessions.send(host, root, Job::GiveWork(wish));
+        }
+        let counted = match root {
+            Some(_) => self.open().and_then(|open| open.count_work(wish.counts)),
+            None => Ok(()),
+        };
+        (wish.answer)(match counted {
+            Ok(()) => Ok(from),
+            Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => Err(Fault::invalid(NOBODY_LEFT)),
+            Err(fault) => Err(fault),
+        });
+    }
+
+    /// What the agent of this session passes on.
+    fn next_in_chain(&mut self, starts_agent: bool) -> Result<FromAgent, Fault> {
+        let id = self.id;
+        let open = match self.open() {
+            Ok(open) => open,
+            // Somebody tries out another Sepulkit, for example, and the agent is from the usual one.
+            // Nobody here knows how far it has gone, so this is where it ends.
+            Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => {
+                return Ok(FromAgent {
+                    starter: Starter::default(),
+                    chain: Chain {
+                        root: None,
+                        level: MOST_LEVELS,
+                    },
+                });
+            }
+            Err(fault) => return Err(fault),
+        };
+        let own = open.marks.chain.unwrap_or_default();
+        if starts_agent && own.level >= MOST_LEVELS {
+            return Err(Fault::invalid(TOO_DEEP));
+        }
+        Ok(FromAgent {
+            starter: Starter {
+                session: Some(open.session_uri.clone()),
+                title: open.agent.info().title.clone(),
+            },
+            chain: Chain {
+                root: own.root.or(Some(id.0)),
+                level: own.level + u32::from(starts_agent),
+            },
+        })
+    }
+}
+
+impl Open {
+    fn count_work(&mut self, counts: bool) -> Result<(), Fault> {
+        let given = self.marks.given;
+        if given >= MOST_GIVEN {
+            tracing::warn!(session = %self.id, given, "agents have given each other too much work");
+            return Err(Fault::invalid(format!(
+                "Agents have given work to each other {given} times without a word from the user. So \
+                 nothing more starts until they say something. Ask them in your answer whether this \
+                 should go on, and say what's left to do."
+            )));
+        }
+        if counts {
+            self.marks.given += 1;
+            self.marks_have_changed();
+        }
+        Ok(())
+    }
+
+    /// Somebody writes a prompt for this session.
+    pub fn has_heard_from(&mut self, whom: &MessageKind) {
+        if *whom != MessageKind::Agent {
+            self.user_has_spoken();
+        }
+    }
+
+    /// They know what's going on here, so agents can give work to each other again.
+    pub fn user_has_spoken(&mut self) {
+        if self.marks.chain.take().is_some() || self.marks.given > 0 {
+            self.marks.given = 0;
+            self.marks_have_changed();
+        }
+    }
+}

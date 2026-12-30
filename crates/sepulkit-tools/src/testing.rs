@@ -41,6 +41,7 @@ impl Session {
                 folder,
                 scratch,
                 trusted: true,
+                time_zone: None,
                 trusted_folder: None,
                 state: None,
                 shell_folder: None,
@@ -58,6 +59,10 @@ impl Session {
 
     pub fn set_folder(&mut self, folder: &Path) {
         self.place.folder = folder.into();
+    }
+
+    pub fn set_time_zone(&mut self, zone: &str) {
+        self.place.time_zone = Some(zone.into());
     }
 
     pub fn scratch(&self) -> &Path {

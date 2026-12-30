@@ -32,7 +32,7 @@ use ahp_types::{
 };
 use sepulkit_host::Programs;
 use sepulkit_link::{
-    AGENT_MARK, SESSION_MARK,
+    AGENT_MARK, SESSION_MARK, ZONE_MARK,
     client::{Client, Event, Failure, Options, Patience, Target},
     extension::{self, Dispatched, SessionExtra},
     mirror::Mirror,
@@ -288,7 +288,9 @@ impl Rig {
         let mut command = Command::new(program);
         command.envs(self.environment()).stdin(Stdio::null());
         // An agent of Sepulkit may run these tests.
-        command.env_remove(AGENT_MARK).env_remove(SESSION_MARK);
+        for mark in [AGENT_MARK, SESSION_MARK, ZONE_MARK] {
+            command.env_remove(mark);
+        }
         // These programs belong to the test, and Cargo doesn't start them.
         command.env_remove("CARGO_MANIFEST_DIR");
         hide_window(&mut command);

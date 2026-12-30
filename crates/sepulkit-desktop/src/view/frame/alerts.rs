@@ -7,6 +7,7 @@ use gpui_kit::{Context, SystemNotification, Window, component::WindowExt as _};
 
 use super::Frame;
 use crate::{
+    automations,
     key::SessionKey,
     message,
     sessions::{Moment, State},
@@ -22,6 +23,7 @@ pub struct Alert {
     pub key: SessionKey,
     pub title: String,
     pub text: String,
+    moment: Moment,
 }
 
 impl Alert {
@@ -64,19 +66,34 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if moment == Moment::Over {
-            return self.take_back(|alert| alert.key == key, cx);
-        }
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                // As long as nobody sees this window, another one says it.
-                if !window.is_window_active() && !this.is_coming {
+                if moment == Moment::Over {
+                    // The user still hasn't seen what was there before an automation has begun.
+                    let has_result = !this.is_only_an_automation(&key, cx);
+                    let is_over = |alert: &Alert| has_result || alert.moment == Moment::Asks;
+                    this.take_back(|alert| alert.key == key && is_over(alert), cx);
+                } else if !window.is_window_active() && !this.is_coming {
+                    // As long as nobody sees this window, another one says it.
                     this.alert(key, moment, window, cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Whether an automation works there, or has found nothing to report.
+    fn is_only_an_automation(&self, key: &SessionKey, cx: &Context<Self>) -> bool {
+        let hosts = self.hosts.read(cx);
+        let host = hosts.get(&key.host);
+        match hosts.entry(key).map(|entry| entry.state) {
+            Some(State::Works) => automations::works_in(host, &key.session),
+            Some(State::New) => {
+                automations::last_run(host, &key.session).is_some_and(|run| run.is_quiet)
+            }
+            _ => false,
+        }
     }
 
     fn alert(
@@ -100,12 +117,19 @@ impl Frame {
                 "The agent couldn't go on.".to_owned()
             }
             (Moment::Done, State::New) => {
+                let run = automations::last_run(host, &key.session);
+                if run.as_ref().is_some_and(|run| run.is_quiet) {
+                    return;
+                }
+                // Only those that somebody has looked at are here.
                 let chat = host.chat(&key.chat());
                 let words = chat.and_then(message::last_words);
+                let words = words.or_else(|| Some(run?.said));
+                let words = words.filter(|words| !words.is_empty());
                 words.unwrap_or_else(|| "The agent is done.".into())
             }
             // It isn't like that any more, or somebody has seen it.
-            _ => return,
+            _ => return self.take_back(|alert| alert.key == key, cx),
         };
         // Windows cuts off the end of a long title.
         let title = match host.place() {
@@ -113,7 +137,12 @@ impl Frame {
             None => entry.title.clone(),
         };
         self.take_back(|alert| alert.key == key, cx);
-        let alert = Alert { key, title, text };
+        let alert = Alert {
+            key,
+            title,
+            text,
+            moment,
+        };
         if !cx.global::<IsTest>().0 {
             cx.show_system_notification(SystemNotification {
                 tag: alert.tag().into(),

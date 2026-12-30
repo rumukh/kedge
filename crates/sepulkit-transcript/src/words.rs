@@ -1,7 +1,7 @@
 //! Words for numbers.
 
 use jiff::{Timestamp, tz::TimeZone};
-use sepulkit_link::extension::Cost;
+pub use sepulkit_link::extension::grouped;
 pub use sepulkit_text::size;
 
 /// How long something took, in milliseconds.
@@ -36,39 +36,6 @@ pub fn count(number: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// `2,000`
-pub fn grouped(number: usize) -> String {
-    let digits = number.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.char_indices() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
-pub fn cost(cost: &Cost) -> String {
-    let (one, many) = match &*cost.unit {
-        "copilot_ai_credit" => ("credit", "credits"),
-        other => (other, other),
-    };
-    let amount = cost.nanos as f64 / 1e9;
-    let amount = match amount {
-        0.0 => "0".to_owned(),
-        ..0.01 => return format!("less than 0.01 {many}"),
-        ..10.0 => format!("{amount:.2}"),
-        _ => grouped(amount.round() as usize),
-    };
-    let amount = match amount.contains('.') {
-        true => amount.trim_end_matches('0').trim_end_matches('.'),
-        false => &amount,
-    };
-    let unit = if amount == "1" { one } else { many };
-    format!("{amount} {unit}")
-}
-
 /// When something was, as short as it can be said today.
 pub fn time(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone.clone()));
@@ -84,6 +51,8 @@ pub fn time(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
 
 #[cfg(test)]
 mod tests {
+    use sepulkit_link::extension::Cost;
+
     use super::*;
 
     #[test]
@@ -119,10 +88,8 @@ mod tests {
     #[test]
     fn amounts_are_short() {
         let credits = |nanos| {
-            cost(&Cost {
-                nanos,
-                unit: "copilot_ai_credit".into(),
-            })
+            let unit = "copilot_ai_credit".into();
+            Cost { nanos, unit }.words()
         };
         for (nanos, shown) in [
             (0, "0 credits"),

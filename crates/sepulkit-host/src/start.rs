@@ -10,7 +10,7 @@ use std::{
 };
 
 use sepulkit_link::{
-    AGENT_MARK,
+    AGENT_MARK, ZONE_MARK,
     client::{IN_USE, START_PROBLEM},
     pipe::{self, Listener},
     place::Place,
@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    Parts,
+    Parts, automations,
     choices::Choices,
     connection::{self, Who},
     devices::Devices,
@@ -333,6 +333,7 @@ fn run(
     };
     let host = Arc::new(Host::new(&place.folder, found, parts, ends)?);
     host.extensions.connect(&host);
+    host.automations.tell_check(automations::Check::new(&host));
     begin("opening the pipe for clients");
     let listener = front.block_on(Listener::bind(&place.pipe));
     let listener = listener.map_err(|error| {
@@ -368,6 +369,7 @@ fn run(
             let host = host.clone();
             move || host.notices.complete(&host)
         });
+        work.spawn(automations::run(host.clone()));
         work.spawn({
             let extensions = host.extensions.all.clone();
             async move { extensions.check_again().await }
@@ -562,6 +564,8 @@ fn mark_children() {
     // SAFETY: Nobody reads the environment at the same time, because there's no other thread yet.
     unsafe {
         std::env::set_var(AGENT_MARK, "1");
+        // An agent may have started this one.
+        std::env::remove_var(ZONE_MARK);
         std::env::remove_var(INSTANCE);
         std::env::remove_var(VERSION_FOLDER);
     }

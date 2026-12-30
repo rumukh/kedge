@@ -92,6 +92,8 @@ pub struct Walker<'a> {
     origins: Vec<Origin>,
     /// Files that it has written, with their content. It may well run them.
     files: HashMap<String, String>,
+    /// The arguments of each `sepulkit automation` so far.
+    automations: Vec<Vec<String>>,
     /// Whether it may have made folders or files that aren't there yet.
     makes_things: bool,
     /// Why nobody can say what all of it does.
@@ -231,6 +233,7 @@ impl<'a> Walker<'a> {
             has_more_reasons: false,
             origins: Vec::new(),
             files: HashMap::new(),
+            automations: Vec::new(),
             makes_things: false,
             unclear: None,
             depth: 0,
@@ -266,6 +269,7 @@ impl<'a> Walker<'a> {
             self.state = start.clone();
             self.origins.clear();
             self.files.clear();
+            self.automations.clear();
             self.makes_things = false;
             self.round = round;
             self.branches = 0;
@@ -1411,6 +1415,16 @@ impl<'a> Walker<'a> {
         }
         let mut name = programs::name(&program, self.state.language);
         let shown = programs::shown(&program);
+        if name == "sepulkit" && rules::is_about_automations(&line) {
+            let is_elsewhere = self.state.is_remote || self.state.is_contained;
+            let before = &self.automations;
+            let why_ask =
+                (self.situation.automation)(&self.state.folder, is_elsewhere, &line, before);
+            self.automations.push(line.clone());
+            if let Some(reason) = why_ask {
+                return Err(reason);
+            }
+        }
         if name == "sc" && self.state.language == Language::PowerShell {
             // The old PowerShell takes it for `Set-Content`, and everybody else for the program that's
             // about services.
@@ -1439,7 +1453,11 @@ impl<'a> Walker<'a> {
         };
         if !is_only_a_test && let Some((culprit, does)) = rules::look_up(&name, &line, &around) {
             let culprit = format!("{shown} {culprit}");
-            return Err(format!("{} {does}.", trust::quote(culprit.trim())));
+            let reason = format!("{} {does}.", trust::quote(culprit.trim()));
+            if does != rules::LATER {
+                return Err(reason);
+            }
+            self.note(reason);
         }
         // Only the shell itself knows all of its functions, and none of the programs that it starts.
         let is_shell = [
