@@ -5,9 +5,11 @@
 
 mod background;
 mod carry_out;
+pub mod chain;
 mod coming;
 mod open;
 mod pictures;
+pub mod run;
 pub mod summary;
 mod work;
 
@@ -30,14 +32,14 @@ use ahp_types::{
     state::{ModelSelection, SessionActiveClient, Snapshot, SnapshotState},
 };
 use sepulkit_core::{
-    agent::{Input, NoteReason, Prompt, Stopped},
+    agent::{Input, ModelChoice, NoteReason, Prompt, Stopped},
     id::{ExecutionId, GrantId, RequestId, SessionId},
     message::UserMessage,
 };
 use sepulkit_extensions as extensions;
 use sepulkit_link::{
     devices::TakenBackIn,
-    extension::{AddFile, Dispatched},
+    extension::{AddFile, Chain, Dispatched, FromAgent, Starter},
     files,
 };
 use sepulkit_store::{NewSession, StoreError};
@@ -47,9 +49,11 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 pub use self::{carry_out::Part, open::now};
 use self::{
     carry_out::{Accepted, Trouble},
+    chain::Wish,
     coming::{Arrival, Coming},
     open::Open,
-    summary::Marks,
+    run::{About, RunJob},
+    summary::{Marks, RunOf},
 };
 use crate::{
     handover::Business,
@@ -74,6 +78,8 @@ pub enum Job {
         /// `None` means the user's home folder.
         folder: Option<PathBuf>,
         client: Option<(SessionActiveClient, ConnectionId)>,
+        /// If it isn't the user who creates it.
+        from: Option<FromAgent>,
         reply: Reply,
     },
     Delete {
@@ -103,6 +109,8 @@ pub enum Job {
         action: Box<StateAction>,
         connection: ConnectionId,
         origin: ActionOrigin,
+        /// See [`Marks::zone`].
+        zone: Option<Arc<str>>,
         answer: Answer,
     },
     UseModel(ModelSelection, Reply),
@@ -122,11 +130,24 @@ pub enum Job {
     Then(Box<dyn FnOnce() + Send>),
     /// The same for something that has to know where the session works.
     Where(Box<dyn FnOnce(Result<extensions::Place, Fault>) + Send>),
+    /// An agent wants to give work to another one.
+    GiveWork(Wish),
     /// The user has done something in an extension that sends this.
     Prompt {
         prompt: Prompt,
         answer: Answer,
     },
+    /// From an automation.
+    Run(Box<RunJob>),
+    /// An automation wants to know this.
+    About(oneshot::Sender<Result<About, Fault>>),
+    /// An automation goes on in this session from now on.
+    Keep,
+    /// The next run of the automation has begun that had made this session.
+    TidyUp,
+    /// The automation doesn't know anything of this session any more, and there was nothing to report.
+    /// The text is the name of the session.
+    Forget(String),
     /// A client that took part in the session has gone.
     Left {
         client: String,
@@ -197,7 +218,10 @@ impl Job {
             | Self::ReadBackground(..)
             | Self::Then(_)
             | Self::Where(_)
-            | Self::Prompt { .. } => true,
+            | Self::GiveWork(_)
+            | Self::Prompt { .. }
+            | Self::Run(_)
+            | Self::About(_) => true,
             _ => false,
         }
     }
@@ -284,6 +308,40 @@ impl Answer {
                 };
                 hub.reject(connection, &channel, &action, &origin, &problem);
             }
+        }
+    }
+}
+
+/// A new session.
+struct Create {
+    name: String,
+    /// `None` means the user's home folder.
+    folder: Option<PathBuf>,
+    client: Option<(SessionActiveClient, ConnectionId)>,
+    /// Empty if the first prompt says what it's about.
+    title: String,
+    /// `None` means the one that was chosen last.
+    model: Option<ModelChoice>,
+    run: Option<RunOf>,
+    /// See [`Marks::zone`].
+    zone: Option<String>,
+    /// See [`Marks`] for these two.
+    started_by: Option<Starter>,
+    chain: Option<Chain>,
+}
+
+impl Create {
+    fn new(name: String, folder: Option<PathBuf>) -> Self {
+        Self {
+            name,
+            folder,
+            client: None,
+            title: String::new(),
+            model: None,
+            run: None,
+            zone: None,
+            started_by: None,
+            chain: None,
         }
     }
 }
@@ -538,9 +596,16 @@ impl Actor {
                 name,
                 folder,
                 client,
+                from,
                 reply,
             } => {
-                let created = self.create(name, folder, client);
+                let (started_by, chain) = from.map(|it| (it.starter, it.chain)).unzip();
+                let created = self.create(Create {
+                    client,
+                    started_by,
+                    chain,
+                    ..Create::new(name, folder)
+                });
                 reply.send(created.map(|()| Value::Null));
             }
             Job::Delete { name, reply } => self.delete(name, reply),
@@ -565,10 +630,14 @@ impl Actor {
                 action,
                 connection,
                 origin,
+                zone,
                 answer,
             } => {
                 let done = match self.open() {
-                    Ok(open) => open.carry_out(part, *action, origin, connection, by),
+                    Ok(open) => {
+                        open.note_zone(&action, zone.as_deref());
+                        open.carry_out(part, *action, origin, connection, by)
+                    }
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(answer, done);
@@ -602,12 +671,33 @@ impl Actor {
                 let open = self.open();
                 work(open.map(|open| open.whereabouts()));
             }
+            Job::GiveWork(wish) => self.give_work(wish),
             Job::Prompt { prompt, answer } => {
                 let done = match self.open() {
-                    Ok(open) => open.take_prompt(prompt, by),
+                    Ok(open) => {
+                        open.note_taken();
+                        open.user_has_spoken();
+                        open.take_prompt(prompt, by)
+                    }
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(answer, done);
+            }
+            Job::Run(job) => self.do_run(*job),
+            Job::About(answer) => {
+                let about = self.open().map(|open| open.about());
+                let _ = answer.send(about);
+            }
+            Job::Keep => {
+                if let Ok(open) = self.open() {
+                    open.note_taken();
+                }
+            }
+            Job::TidyUp => self.tidy_up(),
+            Job::Forget(name) => {
+                if self.is_forgettable() {
+                    self.delete_for(name, None);
+                }
             }
             Job::Outdated => {
                 if self.open.as_ref().is_some_and(Open::may_be_replaced) {
@@ -779,12 +869,18 @@ impl Actor {
         Ok(())
     }
 
-    fn create(
-        &mut self,
-        name: String,
-        folder: Option<PathBuf>,
-        client: Option<(SessionActiveClient, ConnectionId)>,
-    ) -> Result<(), Fault> {
+    fn create(&mut self, new: Create) -> Result<(), Fault> {
+        let Create {
+            name,
+            folder,
+            client,
+            title,
+            model,
+            run,
+            zone,
+            started_by,
+            chain,
+        } = new;
         let host = self.host.clone();
         if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
             return Err(StoreError::AlreadyExists.into());
@@ -800,9 +896,9 @@ impl Actor {
             .ok_or_else(|| Fault::invalid(format!("There's no folder {}.", folder.display())))?;
         let new = NewSession {
             id: self.id,
-            title: String::new(),
+            title,
             folder: folder.clone(),
-            model: host.default_model()?,
+            model: model.map_or_else(|| host.default_model(), Ok)?,
         };
         let created = host.store.create(new, host.setup(None), now());
         if matches!(created, Err(StoreError::AlreadyExists)) {
@@ -812,6 +908,13 @@ impl Actor {
         let marks = Marks {
             name: Some(name).filter(|name| names::is_special(name)),
             project: Some(summary::project_of(&folder)),
+            // Until the run has something to say, there's nothing in here for the user.
+            read: run.is_some(),
+            chat_read: run.is_some(),
+            run,
+            zone,
+            started_by,
+            chain,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
@@ -871,6 +974,11 @@ impl Actor {
             by.push(self.by);
             return;
         }
+        self.delete_for(name, Some(reply));
+    }
+
+    /// `None` if nobody waits for that.
+    fn delete_for(&mut self, name: String, reply: Option<Reply>) {
         if let Some(open) = &mut self.open {
             // If deleting fails, the agent mustn't go on as if nothing had happened.
             open.report(Input::Hold);
@@ -881,7 +989,7 @@ impl Actor {
         }
         let ending = Ending::Delete {
             name,
-            replies: vec![reply],
+            replies: reply.into_iter().collect(),
             by: vec![self.by],
         };
         self.ending = Some((ending, Instant::now() + LONGEST_END));

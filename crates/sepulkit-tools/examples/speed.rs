@@ -173,6 +173,7 @@ impl Lab {
                 folder: self.folder.clone(),
                 scratch: self.folder.join("scratch"),
                 trusted: true,
+                time_zone: None,
                 trusted_folder: None,
                 state: None,
                 shell_folder: None,

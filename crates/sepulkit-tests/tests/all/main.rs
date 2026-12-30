@@ -1,13 +1,16 @@
 //! Tests of the whole of Sepulkit. Every test starts a real host, see `rig`.
 
 mod android;
+mod automations;
 mod autostart;
 mod background;
 mod beyond;
 mod boards;
+mod chain;
 mod changes;
 mod choices;
 mod cli;
+mod cli_automations;
 mod connections;
 #[allow(dead_code)]
 #[path = "../../../sepulkit-import/tests/import/copilot.rs"]

@@ -157,6 +157,7 @@ pub use self::{
     },
     state::{Carried, InBackground, KnownPrompt},
     turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead, texts_of},
+    words::from_automation,
 };
 use crate::tool::ToolSpec;
 

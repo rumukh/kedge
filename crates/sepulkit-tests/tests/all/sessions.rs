@@ -686,6 +686,30 @@ async fn results_say_what_the_agent_could_get_wrong() {
     assert_eq!(fs::read_to_string(file).unwrap(), "OLD");
 }
 
+/// The host may be on a server far away from its user. With this, `sepulkit` knows what they call 9:00.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_knows_the_clock_of_the_user() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    trust(&client, &rig).await;
+    let print = match cfg!(windows) {
+        true => "$env:SEPULKIT_TIME_ZONE",
+        false => "echo $SEPULKIT_TIME_ZONE",
+    };
+    let print = calls([("shell", json!({ "command": print }))]);
+    let repeat = Step {
+        repeat_result: true,
+        ..Step::default()
+    };
+    let turn = client.ask(&talk, &prompt("Say it", &[print, repeat])).await;
+    let zone = client.extra(&talk).time_zone;
+    assert_eq!(zone, sepulkit_link::when::own_zone());
+    let expected = format!("{}\nExit code: 0", zone.unwrap_or_default());
+    assert_eq!(text(&turn).trim(), expected.trim());
+}
+
 /// Whoever writes something new instead of answering has answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_prompt_takes_the_place_of_an_answer() {

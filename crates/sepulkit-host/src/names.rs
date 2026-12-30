@@ -6,7 +6,9 @@ use sepulkit_core::{
     time::Timestamp,
 };
 use sepulkit_link::{
-    attention, devices, extension,
+    attention,
+    automations::{AUTOMATION, AUTOMATIONS, RUN},
+    devices, extension,
     extensions::{EXTENSIONS, Panel},
 };
 use uuid::Uuid;
@@ -41,6 +43,10 @@ pub enum Channel<'a> {
     /// The list of all extensions.
     Extensions,
     Panel(Panel<'a>),
+    /// The list of all automations.
+    Automations,
+    /// A run of one.
+    Run(Uuid),
 }
 
 impl<'a> Channel<'a> {
@@ -57,6 +63,11 @@ impl<'a> Channel<'a> {
             Some(Self::Devices)
         } else if uri == EXTENSIONS {
             Some(Self::Extensions)
+        } else if uri == AUTOMATIONS {
+            Some(Self::Automations)
+        } else if let Some(run) = uri.strip_prefix(RUN) {
+            let id = Uuid::try_parse(run).ok()?;
+            (id.to_string() == run).then_some(Self::Run(id))
         } else if let Some(panel) = Panel::parse(uri) {
             let names = [panel.extension, panel.panel, panel.session];
             names.iter().all(is_fine).then_some(Self::Panel(panel))
@@ -90,8 +101,24 @@ pub fn talk(chat: &str) -> Option<Talk> {
         | Channel::Devices
         | Channel::Session(_)
         | Channel::Extensions
-        | Channel::Panel(_) => None,
+        | Channel::Panel(_)
+        | Channel::Automations
+        | Channel::Run(_) => None,
     }
+}
+
+/// The name that a client has given to an automation. AHP allows any text here, too.
+pub fn automation_id(uri: &str) -> Option<&str> {
+    let is_fine = |id: &&str| !id.is_empty() && id.len() <= LONGEST_NAME;
+    uri.strip_prefix(AUTOMATION).filter(is_fine)
+}
+
+pub fn automation_uri(id: &str) -> String {
+    format!("{AUTOMATION}{id}")
+}
+
+pub fn run_uri(run: Uuid) -> String {
+    format!("{RUN}{run}")
 }
 
 pub fn session_uri(name: &str) -> String {

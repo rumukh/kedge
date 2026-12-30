@@ -57,6 +57,7 @@ use super::{
     background::{self, Watch},
     carry_out::{Accepted, Part, Trouble},
     coming::View,
+    run::OpenRun,
     summary::{self, CHAT_TITLE, Marks, chat_summary},
     work::{self, Asking, Running},
 };
@@ -150,6 +151,8 @@ pub struct Open {
     wake: Option<Wake>,
     /// Over what goes on in the background.
     pub watch: Watch,
+    /// If the last thing here is from an automation.
+    pub open_run: Option<OpenRun>,
     pub reports: Inbox,
 }
 
@@ -304,10 +307,12 @@ impl Open {
             scratch: None,
             wake: None,
             watch: Watch::default(),
+            open_run: None,
             reports,
             host,
             agent,
         };
+        open.open_run = open.find_run()?;
         open.state.customizations = Some(open.read_instructions());
         open.look_at_gauges();
         open.state.meta = open.meta();
@@ -340,12 +345,8 @@ impl Open {
 
     /// Whether the user may come back to this conversation soon.
     fn keeps_cache(&self) -> bool {
-        self.host.choices.keeps_cache() && !self.is_archived()
-    }
-
-    pub fn is_archived(&self) -> bool {
-        SessionStatus(self.state.status).contains(SessionStatus::IsArchived)
-            || self.marks.chat_archived
+        let is_archived = self.is_archived() || self.marks.chat_archived;
+        self.host.choices.keeps_cache() && !is_archived && !self.is_only_for_run()
     }
 
     /// The same for something that nobody waits for.
@@ -617,6 +618,7 @@ impl Open {
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
+            time_zone: self.marks.zone.clone(),
             trusted_folder: self.host.remembered.trusted_folder(&self.folder),
             state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
@@ -1002,7 +1004,8 @@ impl Open {
         self.marks_due.get_or_insert_with(Instant::now);
     }
 
-    fn save_marks(&mut self) {
+    /// Returns whether it has worked. If not, it's done later.
+    pub fn save_marks(&mut self) -> bool {
         let marks = self.marks.to_json();
         self.marks_due = match self.agent.set_extra(Marks::KEY, Some(marks)) {
             Ok(()) => None,
@@ -1011,6 +1014,7 @@ impl Open {
                 Some(Instant::now() + LONGEST_SAVE_PAUSE)
             }
         };
+        self.marks_due.is_none()
     }
 
     // What clients see.
@@ -1020,12 +1024,21 @@ impl Open {
             self.watch.has_news();
         }
         self.show_waiting_first(&mut events);
-        for event in events {
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
             match &event {
-                Event::TurnStarted { model, .. } => {
+                Event::TurnStarted {
+                    turn,
+                    model,
+                    message,
+                    extra,
+                    after,
+                    ..
+                } => {
                     self.model.clone_from(&model.model);
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
+                    self.turn_starts(*turn, message, extra, after);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),
@@ -1044,6 +1057,10 @@ impl Open {
             // Whoever looks at a session may say so a moment late, when its next turn is already
             // running. So the end of that one is news again.
             if (starts || ends) && self.marks.read {
+                if let Some(before) = &mut self.marks.read_before_run {
+                    // By now, they have seen what was here before the run.
+                    *before = true;
+                }
                 self.set_read(false);
             }
             if starts {
@@ -1064,6 +1081,11 @@ impl Open {
                     host.sign_in_has_ended(self.sign_in, &failure.message);
                 }
             }
+            let ended = match &event {
+                Event::TurnEnded { turn, end, .. } => Some((*turn, end.clone())),
+                _ => None,
+            };
+            self.tell_automation(&event);
             let show = Show {
                 talk: self.id.into(),
                 chat: &self.chat,
@@ -1073,12 +1095,24 @@ impl Open {
             for action in show.event(event) {
                 self.tell_chat(action);
             }
+            if let Some((turn, end)) = ended {
+                // If something in the background had ended just before that, the next one starts in the
+                // same step.
+                let mut later = events.as_slice().iter();
+                let next = later.find_map(|event| match event {
+                    Event::TurnStarted { after, .. } => Some(after.as_slice()),
+                    _ => None,
+                });
+                self.turn_has_ended(turn, &end, next.unwrap_or_default());
+                self.tell_waiting_runs();
+            }
             if let Some(title) = title
                 && let Err(error) = self.agent.set_title(title)
             {
                 tracing::warn!(session = %self.id, %error, "couldn't save a title");
             }
         }
+        self.look_at_run();
     }
 
     /// If nothing is running, a prompt starts at once. But a client that has added it to the
@@ -1146,7 +1180,7 @@ impl Open {
     }
 
     /// Whoever hears of a change may ask for the list at once, and has to find it there.
-    fn update_list(&self) -> SessionSummary {
+    pub fn update_list(&self) -> SessionSummary {
         let activity = self.chat.activity.clone();
         let source = self.source.as_ref();
         let mut summary = summary::summary(self.agent.info(), &self.marks, source, activity);
@@ -1269,7 +1303,8 @@ impl Open {
 
     fn sync_need(&mut self) {
         let (last, running) = (self.chat.turns.last(), self.chat.active_turn.as_ref());
-        let need = notices::need(&self.summary, last, running);
+        let unseen = self.marks.unseen.as_ref();
+        let need = notices::need(&self.summary, last, running, unseen);
         if self.need.as_ref() != Some(&need) {
             self.host.notices.set(&self.host, self.id, need.clone());
             self.need = Some(need);
@@ -1420,10 +1455,12 @@ impl Open {
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
             import,
+            started_by: self.marks.started_by.clone(),
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
             cost_of_new_level: of_new_level.map(show::cost),
+            time_zone: self.marks.zone.clone(),
             background: self.in_background(),
         })
     }
@@ -1436,6 +1473,9 @@ impl Open {
 
     pub fn set_read(&mut self, is_read: bool) {
         self.marks.read = is_read;
+        if is_read {
+            self.marks.unseen = None;
+        }
         self.marks_have_changed();
         let action = SessionIsReadChangedAction { is_read };
         self.tell_session(StateAction::SessionIsReadChanged(action));
@@ -1451,8 +1491,7 @@ impl Open {
     /// Somebody goes on with a session that was archived in the program that it comes from. So it
     /// isn't archived any more, and everyone gets to know that.
     fn want_back(&mut self) {
-        let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
-        if is_archived && self.marks.archived.is_none() {
+        if self.is_archived() && self.marks.archived.is_none() {
             self.set_archived(false);
         }
     }

@@ -49,6 +49,13 @@ pub const FORGET: &str = "SEPULKIT_TEST_FORGET";
 /// The same for something that the agent waits for, until the agent has to look at it.
 pub const SILENCE: &str = "SEPULKIT_TEST_SILENCE";
 
+/// How often an agent asks once more if it can't reach the model.
+pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
+
+/// A file in the folder of a host. It says by how many seconds the clock is wrong by which automations
+/// go.
+pub const CLOCK: &str = "test-clock.txt";
+
 /// How many milliseconds the app's process stays after its end, as if Windows was too busy to clean
 /// up after it.
 pub const STAYS: &str = "SEPULKIT_TEST_STAYS";

@@ -29,7 +29,7 @@ use tokio::time::sleep;
 use crate::{
     host::Host,
     hub::{ConnectionId, Hub, Place},
-    session::summary,
+    session::summary::{self, Marks, Unseen},
     shared::Needs,
     show,
 };
@@ -168,19 +168,36 @@ fn need_of(store: &Store, listed: &Listed) -> Result<Option<Need>, StoreError> {
         return Ok(None);
     };
     let summary = summary::listed(listed);
+    let unseen = Marks::of(&listed.info).unseen;
     Ok(match turn.head.ended {
-        Some(_) => need(&summary, Some(&show::turn(id.into(), &turn)), None),
-        None => need(&summary, None, Some(&show::active_turn(id.into(), &turn))),
+        Some(_) => {
+            let turn = show::turn(id.into(), &turn);
+            need(&summary, Some(&turn), None, unseen.as_ref())
+        }
+        None => {
+            let turn = show::active_turn(id.into(), &turn);
+            need(&summary, None, Some(&turn), unseen.as_ref())
+        }
     })
 }
 
-/// What a session needs the user for. That's about its last turn, or about the one that's running.
+/// What a session needs the user for. That's about its last turn, or about the one that's running. But if
+/// that's from an automation that has said nothing new, it's still about what they hadn't seen before.
 pub fn need(
     summary: &SessionSummary,
     last: Option<&Turn>,
     running: Option<&ActiveTurn>,
+    unseen: Option<&Unseen>,
 ) -> Option<Need> {
-    let kind = kind(summary.status)?;
+    let kind = kind(summary.status);
+    let is_archived = SessionStatus(summary.status).contains(SessionStatus::IsArchived);
+    if let Some(unseen) = unseen
+        && !is_archived
+        && matches!(kind, None | Some(NeedKind::Done))
+    {
+        return unseen.need.clone();
+    }
+    let kind = kind?;
     let extra = extension::from_meta::<SessionExtra>(summary.meta.as_ref());
     if kind == NeedKind::Done && extra.is_some_and(|it| it.will_go_on()) {
         // Something still runs in the background, and the agent will say how that has ended.

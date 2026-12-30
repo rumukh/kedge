@@ -82,6 +82,7 @@ fn turn(number: u128) -> Vec<Entry> {
             model: "m".into(),
             effort: None,
             extra: Value::Null,
+            after: Vec::new(),
         },
         Record::Replied {
             request: RequestId(Uuid::from_u128(number)),

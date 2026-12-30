@@ -42,6 +42,7 @@ harness = false
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
+jiff.workspace = true
 sepulkit-cli.workspace = true
 sepulkit-core.workspace = true
 sepulkit-desktop = { workspace = true, features = ["view"] }

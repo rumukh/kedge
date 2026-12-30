@@ -12,6 +12,7 @@ use sepulkit_link::client::Failure;
 use sepulkit_transcript::safe;
 
 use super::{
+    automations::AutomationsPage,
     commands,
     devices::DevicesPage,
     files::{is_choosing, show_in_folder},
@@ -1098,6 +1099,13 @@ impl Frame {
             .on_action(
                 cx.listener(|this, _: &commands::ShowExtensions, window, cx| {
                     this.show_extensions(None, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &commands::ShowAutomations, window, cx| {
+                    if !window.has_active_dialog(cx) {
+                        AutomationsPage::open(&this.hosts, window, cx);
+                    }
                 }),
             )
             .on_action(cx.listener(|this, _: &commands::ShowDevices, window, cx| {

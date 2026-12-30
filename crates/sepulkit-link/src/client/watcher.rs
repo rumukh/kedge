@@ -223,7 +223,10 @@ impl Task {
         let channels = vec![ATTENTION.to_owned()];
         let params = InitializeParams {
             channel: ROOT_RESOURCE_URI.to_owned(),
-            meta: extension::to_meta(&Introduction { rests: true }),
+            meta: extension::to_meta(&Introduction {
+                rests: true,
+                ..Introduction::default()
+            }),
             protocol_versions: VERSIONS.map(str::to_owned).into(),
             client_id: NAME.into(),
             client_info: Some(self.about.clone()),
@@ -237,6 +240,7 @@ impl Task {
         Greeting {
             message: message.to_string(),
             channels,
+            zone: None,
         }
     }
 

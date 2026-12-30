@@ -75,6 +75,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 - **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
 - **Trust:** Sepulkit asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments", "Draw CSV in your answers as a chart" or "Give Sepulkit a dark green theme". It's there a moment later, without a restart. **Ctrl+Shift+E** shows all of them, with their versions and a way back.
+- **Automations** are prompts that start by themselves. Tell an agent what should happen, and when, such as "Look at the new issues every weekday at 9". If it repeats, you're asked once. **Ctrl+Shift+R** shows all of them, on all your devices: when each comes next, what its last run has found, and what it has cost. There you can also run, pause, change and remove them.
 - **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.
 
 ## The command line
@@ -87,6 +88,7 @@ sepulkit new "Fix the tests"      # start a session, print the answer
 sepulkit prompt last "And now?"   # go on with it
 sepulkit list                     # also has the sessions of GitHub Copilot
 sepulkit web "What's new in Go?"  # search the web, or print a page as text
+sepulkit automation               # what starts by itself, and what has come of it
 sepulkit pair                     # let another device work with the sessions here
 sepulkit --on server list         # do the same with the sessions on another device
 sepulkit --help
@@ -100,6 +102,7 @@ sepulkit --help
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `sepulkit sign-in` shows a code to enter on any device.
 - **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md` or `CLAUDE.md`. That also counts for an agent that's already at work.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
+- **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. An agent with nothing to report doesn't disturb you.
 - **Servers and long jobs** go on in the background when an agent starts them, also after it's done or was stopped. The window and the phone show them above the prompt, with what they print and a button that stops them. `sepulkit running` lists those of all sessions, and with `--stop ID`, it ends one.
 - **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
 - **Outputs:** `sepulkit output SESSION` prints everything that the last call has returned to the agent. With `--list`, it shows all calls and their IDs, and with an ID, it prints that one.

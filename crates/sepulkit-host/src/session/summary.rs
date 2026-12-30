@@ -9,19 +9,21 @@ use ahp_types::{
     common::Uri,
     notifications::PartialSessionSummary,
     state::{
-        ChatState, ChatSummary, Message, ProjectInfo, SessionChatSummary, SessionLifecycle,
-        SessionState, SessionStatus, SessionSummary,
+        AutomationSessionOrigin, ChatState, ChatSummary, Message, ProjectInfo, SessionChatSummary,
+        SessionLifecycle, SessionOrigin, SessionState, SessionStatus, SessionSummary,
     },
 };
 use sepulkit_core::{agent::Status, id::SessionId};
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
-    extension::{self, ImportClient, ImportExtra, InBackground, SessionExtra},
+    attention::Need,
+    extension::{self, Chain, ImportClient, ImportExtra, InBackground, SessionExtra, Starter},
     files,
 };
 use sepulkit_store::{Listed, SessionInfo, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::{models::PROVIDER, names};
 
@@ -49,6 +51,65 @@ pub struct Marks {
     /// See [`project_of`]. `None` if that's the same as what the import says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// If it was made for a run of an automation, which one that was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunOf>,
+    /// Something else has happened in that session since then, so there's more in it than that run. Mostly
+    /// it was the user who has gone on with it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
+    /// While a run is going on: whether the user had read everything before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_before_run: Option<bool>,
+    /// The same for the archive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archived_before_run: bool,
+    /// If the user hadn't read everything before the last run, and that one has said nothing new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unseen: Option<Unseen>,
+    /// Nobody needs this session any more. But something still goes on in its background, and the archive
+    /// would end that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archive_later: bool,
+    /// The agent that has started this session, if it was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<Starter>,
+    /// See [`chain`](super::chain) for these two. `None` if the user has had the last word here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<Chain>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub given: u32,
+    /// The time zone of whoever has written the last prompt, if that's known. If they talk about
+    /// 9:00, it's theirs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unseen {
+    /// What the session needed them for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<Need>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunOf {
+    /// The name that its client has given to it.
+    pub automation: String,
+    pub id: Uuid,
+}
+
+impl RunOf {
+    fn origin(&self) -> SessionOrigin {
+        SessionOrigin::Automation(AutomationSessionOrigin {
+            automation: names::automation_uri(&self.automation),
+            run: names::run_uri(self.id),
+        })
+    }
 }
 
 impl Marks {
@@ -190,12 +251,17 @@ pub fn summary(
         }]
     };
     let is_archived = marks.is_archived(info, source);
+    let extra = SessionExtra {
+        import: source.map(|source| import(info, source)),
+        started_by: marks.started_by.clone(),
+        ..SessionExtra::default()
+    };
     SessionSummary {
         provider: PROVIDER.into(),
         title: title(info),
         status: status(info.status, marks.read, is_archived),
         activity,
-        origin: None,
+        origin: marks.run.as_ref().map(RunOf::origin),
         project: project(info, marks, source),
         working_directories: has_folder.then(|| vec![files::uri(&info.folder)]),
         annotations: None,
@@ -203,12 +269,9 @@ pub fn summary(
         created_at: names::time(info.created),
         modified_at: names::time(info.changed),
         changes: None,
-        meta: source.and_then(|source| {
-            extension::to_meta(&SessionExtra {
-                import: Some(import(info, source)),
-                ..SessionExtra::default()
-            })
-        }),
+        meta: Some(extra)
+            .filter(|extra| *extra != SessionExtra::default())
+            .and_then(|extra| extension::to_meta(&extra)),
         // An imported session can have hundreds of them, one for each sub-agent. They're only in
         // its state.
         chats: source.is_none().then(chats),
@@ -339,7 +402,7 @@ pub fn state(summary: &SessionSummary, chats: Vec<ChatSummary>) -> SessionState 
         title: summary.title.clone(),
         status: summary.status,
         activity: None,
-        origin: None,
+        origin: summary.origin.clone(),
         project: summary.project.clone(),
         working_directories: summary.working_directories.clone(),
         annotations: None,
