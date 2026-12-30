@@ -53,10 +53,18 @@ impl OwnSettings {
         self.0.iter().any(|own| paths::is_in(own, folder))
     }
 
+    /// Whether a folder is the one that some of them are in, such as `~/.copilot`. Whatever is put there
+    /// can be one of them.
+    pub fn are_right_in(&self, folder: &Path) -> bool {
+        let is_it = |parent: &Path| paths::is_in(folder, parent) && paths::is_in(parent, folder);
+        self.0.iter().any(|own| own.parent().is_some_and(is_it))
+    }
+
     /// Whether it's worth finding out where a path leads. That takes much longer than this.
     pub fn may_contain(&self, path: &str) -> bool {
         let path = path.to_lowercase();
-        let mut names = self.0.iter().filter_map(|own| own.file_name());
+        let names = self.0.iter().flat_map(|own| [own.parent(), Some(own)]);
+        let mut names = names.filter_map(|path| path?.file_name());
         names.any(|name| path.contains(&name.to_string_lossy().to_lowercase()))
     }
 }

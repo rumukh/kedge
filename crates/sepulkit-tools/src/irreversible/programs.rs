@@ -1,7 +1,11 @@
 //! What has to be known about programs to find the one that does the work: other names, and
 //! programs that only run others.
 
-use super::{Language, rules::words};
+use super::{
+    Language, code,
+    files::{Parameters, folders_of, moves, plain, value, values},
+    rules::{is_in_local_cluster, words},
+};
 
 pub fn is_option(argument: &str) -> bool {
     argument.len() > 1 && argument.starts_with('-')
@@ -72,8 +76,12 @@ pub fn name(program: &str, language: Language) -> String {
     if name.starts_with("python") && !name.contains(".py") || name == "py" {
         return "python".into();
     }
-    if let Some((_, program)) = PACKAGES.iter().find(|(package, _)| *package == name) {
+    if let Some((_, program)) = OTHER_NAMES.iter().find(|(other, _)| *other == name) {
         return (*program).into();
+    }
+    let gnu = name.strip_prefix('g');
+    if let Some(plain) = gnu.filter(|name| GNU.split(' ').any(|it| it == *name)) {
+        return plain.into();
     }
     if language == Language::PowerShell
         && let Some((_, full)) = ALIASES
@@ -85,19 +93,32 @@ pub fn name(program: &str, language: Language) -> String {
     name.into()
 }
 
-/// Packages whose program has another name: `npx firebase-tools deploy`.
-const PACKAGES: &[(&str, &str)] = &[
+/// Other names of programs. For some, it's that of their package: `npx firebase-tools deploy`.
+const OTHER_NAMES: &[(&str, &str)] = &[
     ("firebase-tools", "firebase"),
     ("netlify-cli", "netlify"),
+    ("ntl", "netlify"),
+    ("vc", "vercel"),
     ("aws-cdk", "cdk"),
     ("eas-cli", "eas"),
     ("aws-amplify", "amplify"),
+    ("bfs", "find"),
+    ("fdfind", "fd"),
+    ("bsdtar", "tar"),
+    ("7za", "7z"),
+    ("7zr", "7z"),
+    ("7zz", "7z"),
 ];
+
+/// macOS has its own ones, so there these have a `g` in front of their name if they come from Homebrew.
+const GNU: &str = "awk cat chgrp chmod chown cp dd find head install ln ls mv rm rmdir sed shred sort \
+     tail tar tee timeout truncate unlink xargs";
 
 const ALIASES: &[(&str, &str)] = &[
     ("rm del erase rd rmdir ri", "remove-item"),
     ("cp copy cpi", "copy-item"),
     ("mv move mi", "move-item"),
+    ("ren rni", "rename-item"),
     ("cat gc type", "get-content"),
     ("ls dir gci", "get-childitem"),
     ("cd chdir sl", "set-location"),
@@ -108,6 +129,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("% foreach", "foreach-object"),
     ("? where", "where-object"),
     ("select", "select-object"),
+    ("sls", "select-string"),
     ("sort", "sort-object"),
     ("tee", "tee-object"),
     ("iex", "invoke-expression"),
@@ -124,43 +146,244 @@ const ALIASES: &[(&str, &str)] = &[
     ("rp", "remove-itemproperty"),
     ("sv set", "set-variable"),
     ("nv", "new-variable"),
+    ("sal", "set-alias"),
+    ("nal", "new-alias"),
+    ("cli", "clear-item"),
+    ("rwmi", "remove-wmiobject"),
+    ("rcim", "remove-ciminstance"),
+    ("kill spps", "stop-process"),
+    ("ps gps", "get-process"),
 ];
+
+/// Programs that build something. They change the folder that they're in, or one that they're told.
+/// Most of their words are names of something else: `npm run build`.
+pub fn builds(name: &str) -> bool {
+    const BUILDING: &str = "pip pip3 uv poetry npm npx pnpm yarn bun cargo go dotnet docker podman \
+         make just gh";
+    BUILDING.split_whitespace().any(|it| it == name)
+}
+
+/// Whether a program makes something new with the names that it gets.
+pub fn creates(name: &str) -> bool {
+    const CREATING: &str = "ln mkdir touch mklink new-item cp mv install copy-item move-item tee \
+         truncate git rsync scp robocopy xcopy ditto [io.directory]::createdirectory";
+    CREATING.split_whitespace().any(|it| it == name)
+}
+
+/// Where a program that builds something puts it, if it's told.
+pub fn built_in(name: &str, arguments: &[String]) -> Vec<String> {
+    const TOLD: &[(&str, &[&str])] = &[
+        (
+            "pip pip3 uv",
+            &["-t", "--target", "--prefix", "--root", "--directory"],
+        ),
+        (
+            "npm npx pnpm yarn bun",
+            &["-C", "--prefix", "--dir", "--cwd"],
+        ),
+        ("cargo", &["--root", "--target-dir"]),
+        ("go dotnet docker podman", &["-o", "--output", "-C"]),
+        ("make just poetry", &["-C", "--directory"]),
+        ("gh", &["-D", "--dir"]),
+    ];
+    let mut told = TOLD.iter();
+    let told = told.find(|(names, _)| names.split(' ').any(|it| it == name));
+    let told = told.map_or_else(Vec::new, |(_, options)| values(arguments, options));
+    // `docker build -o type=local,dest=x`
+    let place = |told: String| match told.split_once("dest=") {
+        Some((_, place)) => place.split(',').next().unwrap_or_default().into(),
+        None => told,
+    };
+    told.into_iter().map(place).collect()
+}
+
+/// The arguments with which a program can change something.
+pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Vec<&'a str> {
+    /// What these name is only read.
+    const GIVEN: &str = "-r --requirement -c --constraint -f --file --manifest-path --path --project \
+         --env-file --config";
+    let has = |option| find_option(arguments, option).is_some();
+    let all = || arguments.iter().map(String::as_str).collect();
+    let words = words(name, arguments);
+    let from = |at: usize| words.get(at..).unwrap_or_default().to_vec();
+    let only = |word: Option<&&'a str>| word.into_iter().copied().collect();
+    match name {
+        // They can also take something away from where it was.
+        "rsync" if has("--remove-source-files") => all(),
+        "zip" if has("-m") || has("--move") => all(),
+        "7z" if arguments.iter().any(|it| it == "-sdel") => all(),
+        "rsync" | "scp" => from(1),
+        "zip" => only(words.first()),
+        "7z" if matches!(words.first(), Some(&("a" | "u"))) => only(words.get(1)),
+        "7z" => arguments
+            .iter()
+            .filter_map(|it| it.strip_prefix("-o"))
+            .collect(),
+        "robocopy" if moves(arguments) => all(),
+        "robocopy" | "xcopy" => folders_of(arguments).into_iter().skip(1).collect(),
+        "compress-archive" => {
+            let parameters = Parameters::new(arguments);
+            let to = parameters.get("destination");
+            to.or_else(|| parameters.plain.get(1).copied())
+                .into_iter()
+                .collect()
+        }
+        "docker" | "podman" if words.contains(&"cp") => only(words.last()),
+        "gh" if !words.iter().any(|it| ["clone", "download"].contains(it)) => Vec::new(),
+        _ if builds(name) => {
+            let mut arguments = arguments.iter();
+            let mut changed = Vec::new();
+            while let Some(argument) = arguments.next() {
+                let option = argument.split('=').next().unwrap_or_default();
+                if !GIVEN.split_whitespace().any(|it| it == option) {
+                    changed.push(argument.as_str());
+                } else if option == argument {
+                    arguments.next();
+                }
+            }
+            changed
+        }
+        _ => all(),
+    }
+}
 
 /// Whether a program does nothing to the files that are given to it, or only what `files.rs` knows.
 pub fn only_reads(name: &str, arguments: &[String]) -> bool {
-    const READING: &str = "cat less more head tail ls stat file wc grep egrep fgrep rg diff cmp \
+    /// `files.rs` knows what these change.
+    const KNOWN: &str = "cp copy-item sed perl";
+    /// Nobody knows what's in there, but nothing happens to the files themselves.
+    const RUNNING: &str = "source . pytest code";
+    [KNOWN, RUNNING]
+        .iter()
+        .any(|names| names.split(' ').any(|it| it == name))
+        || name == "tar" && !unpacks(name, arguments)
+        || reads(name, arguments)
+}
+
+/// Whether nothing at all is different after a program has run.
+fn reads(name: &str, arguments: &[String]) -> bool {
+    const READING: &str = "cat less more head tail ls stat file wc grep egrep fgrep findstr rg diff cmp \
          comm cd echo printf test [ md5sum sha256sum sha1sum realpath readlink dirname basename \
-         tree bat jq yq awk gawk cut tr sort uniq nl column shuf tac strings hexdump xxd od base64 \
-         du find fd fdfind sed gsed perl cp source . pushd \
+         tree bat jq yq awk cut tr sort uniq nl column shuf tac strings hexdump xxd od base64 \
+         du find fd pushd which type date whoami hostname uname id ps jobs wait \
          get-content get-childitem get-item select-string test-path resolve-path convert-path \
          join-path split-path set-location push-location get-acl get-filehash get-itemproperty \
          import-csv import-clixml write-output write-host format-hex compare-object measure-object \
-         copy-item";
-    const READING_GIT: &str =
-        "status log diff show ls-files rev-parse branch remote fetch blame grep";
+         get-command get-date get-process";
+    /// Of the files in the folder, at least.
+    const READING_GIT: &str = "status log diff show ls-files rev-parse branch remote fetch blame grep \
+         add commit push tag";
     READING.split_whitespace().any(|reading| reading == name)
         && !(name == "yq" && find_option(arguments, "-i").is_some())
         || name.starts_with("[io.path]::")
         || name.starts_with("[io.file]::read")
         || name.starts_with("[io.file]::exists")
         || name == "git"
-            && words(name, arguments)
-                .first()
-                .is_some_and(|word| READING_GIT.split(' ').any(|reading| reading == *word))
+            && words(name, arguments).first().is_some_and(|word| {
+                READING_GIT
+                    .split_whitespace()
+                    .any(|reading| reading == *word)
+            })
+}
+
+/// Whether a program adds something to files.
+pub fn adds(name: &str) -> bool {
+    ["tee", "tee-object", "add-content", "out-file"].contains(&name)
+}
+
+/// Whether the arguments of a program can be variables that get another value.
+pub fn changes_variables(name: &str) -> bool {
+    [
+        "unset",
+        "env",
+        "export",
+        "set-item",
+        "clear-item",
+        "remove-item",
+        "[environment]::setenvironmentvariable",
+        "setx",
+    ]
+    .contains(&name)
+}
+
+/// Whether there's certainly nothing new after a program has run.
+pub fn makes_nothing(name: &str, arguments: &[String]) -> bool {
+    const NOTHING: &str = "rm rmdir unlink remove-item sleep start-sleep kill stop-process clear \
+         cls clear-host true false exit out-null foreach-object where-object select-object \
+         sort-object pwd get-location set-strictmode command hash where where.exe df free uptime \
+         locale nproc stty chcp pkill killall taskkill tasklist ping get-module get-variable break \
+         continue return : wait ulimit umask";
+    /// These only show something if this is the next word.
+    const SHOWING: &[(&str, &str)] = &[
+        (
+            "docker podman nerdctl",
+            "ps images logs inspect version info stats top port",
+        ),
+        ("kubectl oc", "get describe logs version explain top"),
+        ("npm pnpm yarn", "ls list view outdated why"),
+    ];
+    let shows = || {
+        let mut showing = SHOWING.iter();
+        let known = showing.find(|(names, _)| names.split(' ').any(|it| it == name));
+        let verb = words(name, arguments).first().copied();
+        known
+            .zip(verb)
+            .is_some_and(|((_, verbs), verb)| verbs.split(' ').any(|it| it == verb))
+    };
+    let is_about_version =
+        || matches!(arguments, [it] if ["-v", "-V", "--version"].contains(&&**it));
+    reads(name, arguments)
+        || NOTHING.split_whitespace().any(|it| it == name)
+        || is_about_version()
+        || shows()
+}
+
+/// Whether a program puts files into the current folder without saying which ones.
+pub fn unpacks(name: &str, arguments: &[String]) -> bool {
+    let has = |option| find_option(arguments, option).is_some();
+    match name {
+        "tar" => {
+            // `xzf` is as good as `-xzf`.
+            let first = arguments.first().filter(|first| !is_option(first));
+            first.is_some_and(|first| first.contains('x'))
+                || has("-x")
+                || has("--extract")
+                || has("--get")
+        }
+        "curl" => has("-O") || has("--remote-name") || has("--remote-name-all"),
+        "wget" => !has("-O") && !has("--output-document") && !has("--spider"),
+        "gh" => {
+            let words = words(name, arguments);
+            words.iter().any(|it| ["clone", "download"].contains(it))
+        }
+        "docker" | "podman" => {
+            let words = words(name, arguments);
+            words.contains(&"cp") && words.last().is_some_and(|to| !to.contains(':'))
+        }
+        "7z" => !arguments
+            .first()
+            .is_some_and(|it| ["l", "t"].contains(&&**it)),
+        "patch" => {
+            let given = plain(arguments, "-p -i -d -o -r -B -F -V -Y -z");
+            given.is_empty() && !has("--dry-run")
+        }
+        "unzip" | "expand-archive" | "git" => true,
+        _ => false,
+    }
 }
 
 /// Programs that run another one: their names, the word that has to follow, if any, the options that
 /// take a value, and how many arguments of its own come before the other program.
 const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     (
-        "sudo doas gsudo",
+        "sudo doas gsudo pkexec",
         "",
         "-u -g -p -C -D -h -r -t -T -U --user --group --chdir",
         0,
     ),
     ("env cross-env", "", "-u -C --unset --chdir", 0),
     (
-        "command builtin exec nohup setsid winpty busybox caffeinate corepack",
+        "command builtin exec nohup setsid winpty busybox toybox caffeinate corepack",
         "",
         "-a",
         0,
@@ -171,14 +394,35 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         "-n -c -f -o --adjustment --class --format --output",
         0,
     ),
-    ("timeout gtimeout", "", "-s -k --signal --kill-after", 1),
-    ("sshpass", "", "-p -f -d -P", 0),
+    ("timeout", "", "-s -k --signal --kill-after", 1),
     (
-        "stdbuf strace ltrace watch",
+        "flock",
         "",
-        "-i -o -e -n -p --interval",
+        "-w -E --wait --timeout --conflict-exit-code",
+        1,
+    ),
+    ("script", "", "-E -F -I -O -B -T -m -o -t", 1),
+    ("runuser", "", "-u -g -G --user --group --supp-group", 0),
+    (
+        "tmux",
+        "new-session|new",
+        "-s -n -c -t -x -y -F -e -f -L -S",
         0,
     ),
+    (
+        "tmux",
+        "new-window|neww|split-window|splitw|respawn-pane",
+        "-n -c -t -F -e -l -p -L -S",
+        0,
+    ),
+    ("tmux", "run-shell|run", "-c -t -d -L -S", 0),
+    ("tmux", "send-keys|send", "-t -N -L -S", 0),
+    ("screen", "", "-S -t -c -h -s -T -e -p -dmS -DmS", 0),
+    ("sshpass", "", "-p -f -d -P", 0),
+    ("stdbuf", "", "-i -o -e --input --output --error", 0),
+    ("strace", "", "-a -b -e -E -I -o -O -p -P -s -S -u -X", 0),
+    ("ltrace", "", "-a -A -D -e -F -l -n -o -p -s -u -w -x -X", 0),
+    ("watch", "", "-n -q -s --interval --equexit --shotsdir", 0),
     (
         "xargs",
         "",
@@ -207,6 +451,7 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         0,
     ),
     ("deno", "run", "", 0),
+    ("go", "run", "-C -exec -tags -ldflags -gcflags -mod", 0),
     (
         "doppler op infisical",
         "run",
@@ -229,6 +474,19 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         0,
     ),
     ("ssh", "", SSH_VALUES, 0),
+    (
+        "plink",
+        "",
+        "-P -l -pw -pwfile -i -m -D -L -R -hostkey -load",
+        0,
+    ),
+    ("tailscale", "ssh", "", 1),
+    (
+        "heroku",
+        "run|run:detached",
+        "-a --app -r --remote -s --size -e --env --type",
+        0,
+    ),
 ];
 const SSH_VALUES: &str = "-B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w";
 const PACKAGE_MANAGER_VALUES: &str = "-p --package -C --dir --cwd --filter -F";
@@ -272,17 +530,59 @@ const PACKAGE_MANAGERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Whether a program puts the words together again and gives them to a shell.
+pub fn takes_script(name: &str) -> bool {
+    ["tmux", "watch"].contains(&name)
+}
+
+/// The folder in which a program starts another one, if its own arguments say so.
+pub fn folder_for(name: &str, own: &[String]) -> Option<String> {
+    let options: &[&str] = match name {
+        "env" | "pnpm" => &["-C", "--chdir", "--dir"],
+        "sudo" => &["-D", "--chdir"],
+        "yarn" | "bun" => &["--cwd"],
+        "uv" => &["--directory"],
+        "tmux" => &["-c"],
+        _ => return None,
+    };
+    value(own, options)
+}
+
 /// If a program only runs another one, returns that with its arguments.
 pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
+    let after = |options: &[&str]| {
+        let at = arguments.iter().position(|it| options.contains(&&**it))?;
+        Some(&arguments[at + 1..])
+    };
+    match name {
+        // `env -S 'a b' c`
+        "env" if let Some([text, rest @ ..]) = after(&["-S", "--split-string"]) => {
+            let own = &arguments[..arguments.len() - rest.len() - 2];
+            return inner(name, &[own, &split(text), rest].concat());
+        }
+        "nix" => return after(&["-c", "--command"]).map(Into::into),
+        "git" => {
+            let shell = |script: String| Some(vec!["sh".into(), "-c".into(), script]);
+            return match *words(name, arguments) {
+                ["submodule", "foreach", ..] => shell(after(&["foreach"])?.join(" ")),
+                ["rebase", ..] => shell(value(arguments, &["-x", "--exec"])?),
+                ["bisect", "run", ..] => after(&["run"]).map(Into::into),
+                _ => None,
+            };
+        }
+        _ => {}
+    }
     if let Some(script) = script(name, arguments) {
-        return Some(script.into());
+        return Some(without_dot(script.into()));
     }
     if let Some(line) = from_project(name, arguments) {
-        return Some(line);
+        return Some(without_dot(line));
     }
-    let (_, word, values, own) = WRAPPERS
-        .iter()
-        .find(|(names, ..)| names.split(' ').any(|wrapper| wrapper == name))?;
+    let is_there = |word: &str| arguments.iter().any(|argument| argument == word);
+    let (_, word, values, own) = WRAPPERS.iter().find(|(names, word, ..)| {
+        names.split(' ').any(|wrapper| wrapper == name)
+            && (word.is_empty() || word.split('|').any(is_there))
+    })?;
     let first = arguments.first().map(String::as_str).unwrap_or_default();
     let is_about_itself = match name {
         // `command -v git` only says where it is.
@@ -311,7 +611,7 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     while let [first, others @ ..] = rest {
         if word.is_some_and(|word| word.split('|').any(|word| word == first)) {
             word = None;
-        } else if values.split(' ').any(|option| option == first) {
+        } else if takes_next(values, first).is_some() {
             rest = others.get(1..).unwrap_or_default();
             continue;
         } else if first == "--" && own == UP_TO_DASHES {
@@ -327,7 +627,179 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
         }
         rest = others;
     }
-    word.is_none().then(|| rest.into())
+    word.is_none()
+        .then(|| match ["command", "builtin", "time"].contains(&name) {
+            true => rest.into(),
+            false => without_dot(rest.into()),
+        })
+}
+
+/// Whether only a shell itself can do that. Other programs don't find it, or it changes nothing for the
+/// shell that has started them.
+pub fn is_part_of_shells(name: &str) -> bool {
+    const PARTS: &str = "cd pushd popd export set unset read source shift";
+    PARTS.split(' ').any(|it| it == name)
+}
+
+/// `go run .` runs the program in the current folder. In a shell, that name would mean `source`.
+fn without_dot(mut line: Vec<String>) -> Vec<String> {
+    if let Some(program) = line.first_mut().filter(|it| *it == ".") {
+        *program = "./program".into();
+    }
+    line
+}
+
+/// What a container gets from this computer.
+#[derive(Default)]
+pub struct Container {
+    /// Where its program starts.
+    pub folder: Option<String>,
+    /// Folders that it may change, and where they are in there.
+    pub mounts: Vec<(String, String)>,
+}
+
+/// If a program runs another one on another computer or in a container, returns that with its
+/// arguments. A shell without arguments gets its commands through the pipe.
+/// `cluster` is the one of `kubectl`.
+pub fn elsewhere(
+    name: &str,
+    arguments: &[String],
+    cluster: &dyn Fn() -> Option<String>,
+) -> Option<(Vec<String>, Option<Container>)> {
+    let shell = |script: Option<String>| {
+        let shell = ["sh", "-c"].iter().map(ToString::to_string);
+        match script {
+            Some(script) => shell.chain([script]).collect(),
+            None => shell.take(1).collect(),
+        }
+    };
+    let script = |line: Vec<String>| shell((!line.is_empty()).then(|| line.join(" ")));
+    let after_dashes = || {
+        let start = arguments.iter().position(|argument| argument == "--");
+        start.map(|start| arguments[start + 1..].to_vec())
+    };
+    let words = words(name, arguments);
+    let has_both = |one, other| words.windows(2).any(|pair| *pair == [one, other]);
+    let line = match (name, &*words) {
+        ("ssh" | "plink", _) => {
+            // The first one is the computer. More options may follow.
+            let line = inner(name, arguments).unwrap_or_default();
+            script(inner(name, line.get(1..)?).unwrap_or_default())
+        }
+        ("tailscale", ["ssh", ..]) | ("heroku", ["run" | "run:detached", ..]) => {
+            script(inner(name, arguments)?)
+        }
+        ("gcloud", _) if has_both("compute", "ssh") => {
+            let given = value(arguments, &["--command"]);
+            shell(given.or_else(|| after_dashes().map(|line| line.join(" "))))
+        }
+        ("fly" | "flyctl", ["ssh", "console", ..]) => shell(value(arguments, &["-C", "--command"])),
+        ("ansible", _) => {
+            let module = value(arguments, &["-m", "--module-name"]);
+            let runs = ["shell", "command", "raw"];
+            if module.is_some_and(|module| !runs.iter().any(|it| module.ends_with(it))) {
+                return None;
+            }
+            shell(Some(value(arguments, &["-a", "--args"])?))
+        }
+        ("kubectl" | "oc", ["exec", ..]) => {
+            // One on this computer is like any other container.
+            let is_here = is_in_local_cluster(name, arguments, cluster);
+            return Some((after_dashes()?, is_here.then(Container::default)));
+        }
+        ("docker" | "podman" | "nerdctl", ["compose" | "container", verb, ..] | [verb, ..])
+        | ("docker-compose" | "podman-compose", [verb, ..])
+            if ["exec", "run"].contains(verb) =>
+        {
+            let start = arguments.iter().position(|argument| argument == verb)?;
+            return contained(&arguments[start + 1..]);
+        }
+        _ => return None,
+    };
+    Some((line, None))
+}
+
+/// The options of `docker run`, `docker exec` and `docker compose run` that take a value.
+const CONTAINER_VALUES: &str = "-v --volume --mount -w --workdir --entrypoint -e --env --env-file \
+     --name -p --publish --network --net --network-alias -u --user --group-add -m --memory \
+     --memory-swap --cpus --cpu-shares --cpuset-cpus --platform --gpus -h --hostname --add-host \
+     --label -l --label-file --restart --pull --shm-size --ipc --pid --uts --userns --cgroupns \
+     --device --cap-add --cap-drop --security-opt --tmpfs --ulimit --log-driver --log-opt --link \
+     --dns --ip --ip6 --mac-address --expose --volumes-from --volume-driver --runtime --isolation \
+     --stop-signal --stop-timeout --health-cmd --health-interval --health-retries \
+     --health-timeout --health-start-period --cidfile --sysctl --annotation --detach-keys --index \
+     -a --attach";
+
+/// The program that runs in a container, from the options on.
+fn contained(arguments: &[String]) -> Option<(Vec<String>, Option<Container>)> {
+    let mut container = Container::default();
+    let mut line = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if !is_option(argument) {
+            // This one is the image or the container.
+            line.extend(arguments.cloned());
+            break;
+        }
+        let (option, value) = match argument.split_once('=') {
+            Some((option, value)) => (option, Some(value)),
+            None => match takes_next(CONTAINER_VALUES, argument) {
+                Some(option) => (option, arguments.next().map(String::as_str)),
+                None => (argument.as_str(), None),
+            },
+        };
+        match (option, value) {
+            ("-w" | "--workdir", value) => container.folder = value.map(Into::into),
+            ("-v" | "--volume", Some(value)) => container.mounts.extend(volume(value)),
+            ("--mount", Some(value)) => container.mounts.extend(mount(value)),
+            ("--entrypoint", Some(program)) => line.push(program.to_owned()),
+            _ => {}
+        }
+    }
+    // Without a program, it's the one of the image. That gets the folders, too.
+    let is_something = !line.is_empty() || !container.mounts.is_empty();
+    is_something.then_some((line, Some(container)))
+}
+
+/// `~/x:/x:rw`, but not `name:/x`, which isn't a folder of this computer.
+fn volume(text: &str) -> Option<(String, String)> {
+    // `C:/x:/x`
+    let has_drive = text.starts_with(char::is_alphabetic) && text.get(1..2) == Some(":");
+    let drive = if has_drive { 2 } else { 0 };
+    let at = drive + text.get(drive..)?.find(":/")?;
+    let (from, to) = (&text[..at], &text[at + 1..]);
+    let (to, options) = to.split_once(':').unwrap_or((to, ""));
+    let is_folder = from.starts_with(['.', '~']) || from.contains(['/', '\\']);
+    let is_open = !options.split(',').any(|option| option == "ro");
+    (is_folder && is_open).then(|| (from.into(), to.into()))
+}
+
+/// `type=bind,source=~/x,target=/x`
+fn mount(text: &str) -> Option<(String, String)> {
+    let value = |names: &[&str]| {
+        let mut parts = text.split(',').filter_map(|part| part.split_once('='));
+        parts.find_map(|(name, value)| names.contains(&name).then(|| value.to_owned()))
+    };
+    let is_open = !text
+        .split(',')
+        .any(|part| part.starts_with("readonly") || part == "ro");
+    if value(&["type"]).as_deref() != Some("bind") || !is_open {
+        return None;
+    }
+    value(&["source", "src"]).zip(value(&["target", "destination", "dst"]))
+}
+
+/// Which of these options takes the next argument. Of several letters, that can only be the last
+/// one: `-itv a:b`
+pub fn takes_next<'a>(options: &'a str, argument: &str) -> Option<&'a str> {
+    let find = |argument: &str| options.split_whitespace().find(|it| *it == argument);
+    let letters = argument.strip_prefix('-').unwrap_or_default();
+    let is_group = letters.chars().all(|letter| letter.is_ascii_alphanumeric());
+    find(argument).or_else(|| {
+        let mut each = letters.chars().filter(|_| is_group);
+        let first = each.find_map(|letter| find(&format!("-{letter}")));
+        first.filter(|_| each.next().is_none())
+    })
 }
 
 /// The script that an interpreter runs, or `python -m module`, with its arguments.
@@ -342,10 +814,10 @@ fn script<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
             // The code is among the arguments, or it comes through the pipe. The last two only look
             // for mistakes in it.
             "-" | "-c" | "-e" | "-p" | "--eval" | "--print" | "--check" | "-l" => return None,
-            "-r" if name == "php" => return None,
-            option if values.split(' ').any(|it| it == option) => {
+            option if takes_next(values, option).is_some() => {
                 rest = others.get(1..).unwrap_or_default();
             }
+            option if code::is_before_code(name, option) => return None,
             option if is_option(option) => rest = others,
             _ => return Some(rest),
         }
@@ -363,7 +835,7 @@ fn from_project(name: &str, arguments: &[String]) -> Option<Vec<String>> {
         while let [first, others @ ..] = rest
             && is_option(first)
         {
-            let has_value = PACKAGE_MANAGER_VALUES.split(' ').any(|it| it == first);
+            let has_value = takes_next(PACKAGE_MANAGER_VALUES, first).is_some();
             rest = others.get(usize::from(has_value)..).unwrap_or_default();
         }
         rest.to_vec()
@@ -482,6 +954,7 @@ pub fn bash_script(arguments: &[String]) -> Script<'_> {
     }
     match rest {
         [text, given @ ..] if is_text => Script::Text(text.clone(), given),
+        [file, given @ ..] if file == "/dev/stdin" => Script::Input(given),
         given if is_input || given.is_empty() => Script::Input(given),
         line => Script::File(line),
     }
@@ -662,6 +1135,9 @@ mod tests {
     fn wrappers_come_off() {
         for (line, expected) in [
             ("sudo -u root rm x", Some("rm x")),
+            ("sudo -Hu root rm x", Some("rm x")),
+            ("sudo -Hnuroot rm x", Some("rm x")),
+            ("xargs -0tI % rm %", Some("rm %")),
             ("env -i A=1 B= rm x", Some("rm x")),
             ("timeout -k 5 10m rm -f x", Some("rm -f x")),
             ("npx --yes rimraf x", Some("rimraf x")),
@@ -671,6 +1147,11 @@ mod tests {
             ("python -m twine upload", Some("twine upload")),
             ("python -u x.py -m a", Some("x.py -m a")),
             ("python -c x", None),
+            ("python -uc x", None),
+            ("python -uW a x.py b", Some("x.py b")),
+            ("node -pe x", None),
+            ("ruby -wE a x.rb b", Some("x.rb b")),
+            ("php -nr x", None),
             ("python - x", None),
             ("node --check x.js", None),
             ("sshpass -p x ssh a", Some("ssh a")),
@@ -684,6 +1165,7 @@ mod tests {
             ("yarn add vite", None),
             ("pnpm run vite", None),
             ("pnpm -F a vite", Some("vite")),
+            ("pnpm -rF a exec rimraf x", Some("rimraf x")),
             ("bun x.ts", Some("x.ts")),
             ("aws-vault exec prod -- a b", Some("a b")),
             ("mise exec node@20 npm@9 -- a b", Some("a b")),
@@ -694,10 +1176,69 @@ mod tests {
             ("wsl -d x --cd y -- rm z", Some("rm z")),
             ("wsl --unregister x", None),
             ("git push", None),
+            ("env -i -S \"a b\" c", Some("a b c")),
+            ("nix develop .#x -c a b", Some("a b")),
+            ("flock -w 5 /x a -b", Some("a -b")),
+            ("flock -F /x a -b", Some("a -b")),
+            ("runuser -u me -- a", Some("a")),
+            ("tmux -L x new -d -s y \"a b\"", Some("a b")),
+            ("tmux new -ds y \"a b\"", Some("a b")),
+            ("tmux splitw -hf \"a b\"", Some("a b")),
+            ("tmux send -t x -l \"a b\"", Some("a b")),
+            ("tmux ls", None),
+            ("watch -de \"a b\"", Some("a b")),
+            ("strace -fi -o x a b", Some("a b")),
+            (
+                "git submodule foreach --recursive a b",
+                Some("sh -c --recursive a b"),
+            ),
+            ("git rebase -x \"a b\" main", Some("sh -c a b")),
+            ("git bisect run a b", Some("a b")),
         ] {
             let words = split(line);
             let found = inner(&words[0], &words[1..]).map(|line| line.join(" "));
             assert_eq!(found.as_deref(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn containers_get_folders() {
+        for (line, expected) in [
+            ("docker run --rm alpine rm -rf /x", "rm -rf /x"),
+            ("docker run -v /:/a x y", "y, /:/a"),
+            ("docker run -d postgres", ""),
+            ("docker run -dp 1:2 -itv /:/a x y", "y, /:/a"),
+            ("docker ps", ""),
+            (
+                "docker run -v C:/a:/b -v c:/d -v ./e:/f:ro,z --volume=~/g:/h:z x y",
+                "y, C:/a:/b ~/g:/h",
+            ),
+            (
+                "podman run --mount type=bind,src=/a,dst=/b --mount type=volume,src=c,dst=/d x y",
+                "y, /a:/b",
+            ),
+            ("docker run -w /a --entrypoint sh x -c y", "sh -c y in /a"),
+            ("docker compose -f a.yml exec -T db psql", "psql"),
+            ("docker-compose run --rm -e A=1 web x", "x"),
+            ("docker container exec -it a b", "b"),
+        ] {
+            let words = split(line);
+            let found = elsewhere(&words[0], &words[1..], &|| None).map(|(line, container)| {
+                let container = container.unwrap();
+                let mounts = container
+                    .mounts
+                    .iter()
+                    .map(|(from, to)| format!("{from}:{to}"));
+                let mut text = line.join(" ");
+                if let Some(folder) = &container.folder {
+                    text += &format!(" in {folder}");
+                }
+                if !container.mounts.is_empty() {
+                    text += &format!(", {}", mounts.collect::<Vec<_>>().join(" "));
+                }
+                text
+            });
+            assert_eq!(found.unwrap_or_default(), expected, "{line}");
         }
     }
 

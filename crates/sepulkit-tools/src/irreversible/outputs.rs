@@ -6,17 +6,18 @@
 use std::path::Path;
 
 use super::{
-    Kind, Language, UNKNOWN,
-    files::{Parameters, found, new_items, one_of, plain, value},
+    Kind, Language, SOME, UNKNOWN,
+    files::{Parameters, found, new_items, one_of, plain, value, within},
+    programs::find_option,
     rules::words,
-    walk::{MOST, Walker},
+    walk::{MOST_VALUES, Walker},
 };
 
 impl Walker<'_> {
     /// Returns one value for each thing that a program writes. `input` is what comes through the
     /// pipe.
     pub fn written(&self, name: &str, arguments: &[String], input: &[String]) -> Vec<String> {
-        let arguments = &arguments[..arguments.len().min(MOST)];
+        let arguments = &arguments[..arguments.len().min(MOST_VALUES)];
         let unknown = || vec![UNKNOWN.to_string()];
         let passes_on = || {
             if input.is_empty() {
@@ -29,6 +30,7 @@ impl Walker<'_> {
         let passes_some_on =
             || -> Vec<String> { passes_on().iter().map(|item| one_of(item)).collect() };
         let paths = || Parameters::new(arguments).paths();
+        let first = || -> Vec<String> { arguments.iter().take(1).cloned().collect() };
         let absolute = |paths: Vec<String>| -> Vec<String> {
             paths.iter().map(|path| self.absolute(path)).collect()
         };
@@ -50,10 +52,17 @@ impl Walker<'_> {
                 vec![if has_escapes { with_lines(&text) } else { text }]
             }
             "printf" => match arguments {
-                [format, values @ ..] if format.contains('%') => values.to_vec(),
+                [format, values @ ..] if format.contains('%') => {
+                    // The format can be there once for each value.
+                    match self.spend(format.len() * values.len().max(1)) {
+                        true => formatted(format, values),
+                        false => unknown(),
+                    }
+                }
                 [text, ..] => vec![with_lines(text)],
                 [] => Vec::new(),
             },
+            "which" => plain(arguments, ""),
             "tr" if matches!(arguments, [from, to] if from == " " && to == "\\n") => passes_on()
                 .iter()
                 .map(|text| text.replace(' ', "\n"))
@@ -114,7 +123,25 @@ impl Walker<'_> {
                     .map(|folder| format!("{folder}/{UNKNOWN}"));
                 folder.map_or_else(unknown, |folder| vec![folder])
             }
-            ".trim" | ".trimend" | ".tostring" => arguments.iter().take(1).cloned().collect(),
+            ".trim" | ".trimend" | ".tostring" => first(),
+            ".getenumerator" => arguments.to_vec(),
+            // An object for a file or a folder stands for its path.
+            "[io.fileinfo]::new" | "[io.directoryinfo]::new" => absolute(first()),
+            "new-object" => {
+                let parameters = Parameters::new(arguments);
+                match &*parameters.plain {
+                    [kind, path, ..]
+                        if ["io.fileinfo", "io.directoryinfo"]
+                            .iter()
+                            .any(|it| kind.to_lowercase().ends_with(it)) =>
+                    {
+                        absolute(vec![path.to_string()])
+                    }
+                    _ => unknown(),
+                }
+            }
+            "get-process" => paths(),
+            "yes" => vec![arguments.first().map_or("y", String::as_str).into()],
 
             "get-childitem" => {
                 let parameters = Parameters::new(arguments);
@@ -132,16 +159,20 @@ impl Walker<'_> {
                 }
                 absolute(paths)
                     .into_iter()
-                    .map(|mut path| {
+                    .flat_map(|mut path| {
                         if !file_name(&path).contains(['*', '?']) {
                             path.push_str("/*");
                         }
-                        if are_filtered { one_of(&path) } else { path }
+                        if are_filtered {
+                            parameters.filtered(&path)
+                        } else {
+                            vec![path]
+                        }
                     })
                     .collect()
             }
             "find" => found(arguments),
-            "fd" | "fdfind" => {
+            "fd" => {
                 let folders = plain(arguments, "-e -E -t -d --extension --exclude --type");
                 let mut folders: Vec<String> = folders.into_iter().skip(1).collect();
                 if folders.is_empty() {
@@ -160,8 +191,46 @@ impl Walker<'_> {
 
             "cat" | "get-content" | "tee" | "tee-object" | "sort-object" | "get-unique"
             | "out-string" | "sort" | "uniq" | "tac" | "column" | "shuf" => passes_on(),
+            // The names of files that have something in them, or of all.
+            "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack"
+                if [
+                    "-l",
+                    "-L",
+                    "--files-with-matches",
+                    "--files-without-match",
+                    "--files",
+                ]
+                .iter()
+                .any(|it| find_option(arguments, it).is_some()) =>
+            {
+                let given = plain(
+                    arguments,
+                    "-e -f -A -B -C -m -g -t --include --exclude --glob",
+                );
+                let has_none = ["-e", "--files"];
+                let has_none = has_none
+                    .iter()
+                    .any(|it| find_option(arguments, it).is_some());
+                let is_pattern = usize::from(!has_none);
+                let mut places: Vec<String> = given.into_iter().skip(is_pattern).collect();
+                if places.is_empty() {
+                    places.push(".".into());
+                }
+                places.iter().map(|place| within(place, SOME)).collect()
+            }
+            // Each match knows the path of its file.
+            "select-string" => {
+                let parameters = Parameters::new(arguments);
+                let named = parameters.get("path").into_iter();
+                let given = named.chain(parameters.plain.get(1).copied());
+                let given = given.map(Into::into).collect::<Vec<_>>();
+                match given.is_empty() {
+                    true => passes_some_on(),
+                    false => absolute(given),
+                }
+            }
             "where-object" | "select-object" | "grep" | "egrep" | "fgrep" | "rg" | "head"
-            | "tail" | "sed" | "gsed" | "awk" | "gawk" | "tr" | "cut" => passes_some_on(),
+            | "tail" | "sed" | "awk" | "tr" | "cut" => passes_some_on(),
             _ => unknown(),
         }
     }
@@ -207,6 +276,29 @@ impl Walker<'_> {
         let folder = folder.unwrap_or_else(|| "/tmp".into());
         folder.trim_end_matches(['/', '\\']).into()
     }
+}
+
+/// `printf 'rm %s\n' a b` goes through the text once more for each value that's left.
+fn formatted(format: &str, values: &[String]) -> Vec<String> {
+    let parts: Vec<&str> = format.split('%').collect();
+    let values = match values {
+        [] => &[String::new()],
+        values => values,
+    };
+    let texts = values.chunks(parts.len() - 1).map(|values| {
+        let mut text = parts[0].to_owned();
+        let mut values = values.iter();
+        for part in &parts[1..] {
+            // `%-5s`
+            let end = part
+                .find(char::is_alphabetic)
+                .map_or(part.len(), |at| at + 1);
+            text.push_str(values.next().map_or("", String::as_str));
+            text.push_str(part.get(end..).unwrap_or_default());
+        }
+        with_lines(&text).trim_end_matches('\n').to_owned()
+    });
+    texts.collect()
 }
 
 /// What `\n` means in some texts.

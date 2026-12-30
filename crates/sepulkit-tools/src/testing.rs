@@ -41,6 +41,7 @@ impl Session {
                 folder,
                 scratch,
                 trusted: true,
+                trusted_folder: None,
                 state: None,
             },
             states: HashMap::new(),

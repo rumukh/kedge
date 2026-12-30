@@ -1273,7 +1273,8 @@ impl Client {
                 "The ID of the client has to be a short text.",
             ));
         }
-        self.host.hub.introduce(self.id, &client);
+        let device = self.who.device();
+        self.host.hub.introduce(self.id, device.as_ref(), &client);
         self.name = Some(client);
         // While nobody was here, other programs may have got new sessions.
         self.host.imports.look_again();

@@ -8,7 +8,6 @@ use std::{
     env,
     fmt::Write,
     io,
-    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -26,8 +25,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    SESSION_MARK, arguments, call_check, failure,
-    irreversible::{Found, Situation, why_ask},
+    AGENT_MARK, SESSION_MARK, arguments, call_check, failure,
+    irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
     trust::{CurrentSettings, UNTRUSTED},
@@ -175,27 +174,6 @@ impl Shell {
         self.interpreter.description
     }
 
-    fn why_ask(&self, call: &Call, place: &Workplace) -> Option<String> {
-        if !place.trusted {
-            return Some(UNTRUSTED.into());
-        }
-        let mut variables = self.interpreter.variables().clone();
-        variables.change(&call.state.variables);
-        let scratch = paths::scratch(&place.scratch);
-        why_ask(
-            &call.command,
-            &Situation {
-                language: LANGUAGE,
-                project: &paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone()),
-                scratch: scratch.as_deref(),
-                folder: call.folder(),
-                variable: &|name| variables.get(name)?.to_str().map(Into::into),
-                own_settings: &self.own_settings.get(),
-                look: &Found::at,
-            },
-        )
-    }
-
     /// Makes the next command start faster. Call this when one is likely to come soon.
     pub fn warm_up(&self) {
         self.interpreter.warm_up();
@@ -251,9 +229,14 @@ impl Tool for Shell {
         if lines.next().is_some() {
             title.push_str(" ...");
         }
-        // If the check itself fails, it's better to ask than to run something nobody has looked at.
-        let why_ask = panic::catch_unwind(AssertUnwindSafe(|| self.why_ask(&call, place)));
-        let why_ask = why_ask.unwrap_or_else(|_| Some("Sepulkit couldn't check this.".into()));
+        let why_ask = if place.trusted {
+            let interpreter = Arc::clone(&self.interpreter);
+            let own_settings = Arc::clone(&self.own_settings);
+            let place = place.clone();
+            in_time(move || look_at(&call, &place, &interpreter, &own_settings))?
+        } else {
+            Some(UNTRUSTED.into())
+        };
         Ok(call_check(&title, false, why_ask.as_deref()))
     }
 
@@ -300,6 +283,36 @@ impl Tool for Shell {
         };
         result.unwrap_or_else(|_| failure("Sepulkit failed while it ran the command."))
     }
+}
+
+/// Why the user has to approve a command in a folder that they trust.
+fn look_at(
+    call: &Call,
+    place: &Workplace,
+    interpreter: &Interpreter,
+    own_settings: &CurrentSettings,
+) -> Option<String> {
+    let mut variables = interpreter.variables().clone();
+    let start = Start::of(&|name| variables.get(name)?.to_str().map(Into::into));
+    variables.change(&call.state.variables);
+    let scratch = paths::scratch(&place.scratch);
+    let session = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
+    let project = project(&session, place.trusted_folder.as_deref(), &start);
+    why_ask(
+        &call.command,
+        &Situation {
+            language: LANGUAGE,
+            project: &project,
+            session: &session,
+            scratch: scratch.as_deref(),
+            folder: call.folder(),
+            variable: &|name| variables.get(name)?.to_str().map(Into::into),
+            start: &start,
+            own_settings: &own_settings.get(),
+            look: &|path| Found::from(&session, path),
+            read: &|path| read_settings(&session, path),
+        },
+    )
 }
 
 struct FireOnDrop(Arc<Stop>);
@@ -359,6 +372,8 @@ impl Call {
         let folder = self.folder();
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
+        // Whatever another command has made of them.
+        variables.insert(AGENT_MARK.into(), Some("1".into()));
         variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
         let begun = Instant::now();
         let ran = interpreter.run(
