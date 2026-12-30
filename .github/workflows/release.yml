@@ -51,9 +51,13 @@ jobs:
           number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sepulkit-cli").version')
           IFS=. read -r major minor patch <<< "${number%%-*}"
           if [[ "$GITHUB_REF" != refs/tags/* ]]; then
-            released=$(git ls-remote --tags origin "refs/tags/v$number")
-            if [[ -n "$released" ]]; then
-              # That one is out, and this is newer.
+            # A branch can be older than the last releases. But this has to be newer than all of them.
+            # Otherwise nobody who has one of those could install it.
+            released=$(git ls-remote --tags origin "refs/tags/v*" |
+              sed -nE 's|.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$|\1|p' | sort --version-sort | tail -n 1)
+            latest=$(printf '%s\n' "$number" "$released" | sort --version-sort | tail -n 1)
+            if [[ "$latest" == "$released" ]]; then
+              IFS=. read -r major minor patch <<< "$released"
               number="$major.$minor.$((patch + 1))"
             fi
             # This comes before the real one. So whoever has installed it can still update to that.
