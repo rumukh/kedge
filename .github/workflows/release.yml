@@ -338,9 +338,24 @@ jobs:
           FIRST: ${{ needs.number.outputs.number }}
           NEXT: ${{ needs.number.outputs.next }}
         run: |
+          # The packages come from servers of others, and sometimes one of them doesn't answer. So each system
+          # gets three tries of three minutes for them. The test itself only gets one.
+          prepare() {
+            for attempt in 1 2 3; do
+              if printf 'FROM %s\nRUN %s\n' "$1" "$2" |
+                timeout --kill-after=10 180 docker build --tag ready - > setup.txt 2>&1; then
+                return
+              fi
+              tail -n 30 setup.txt
+              echo "::warning::$1 couldn't install its packages. That was try $attempt of 3."
+              sleep 20
+            done
+            echo "::error::$1 couldn't install its packages, so nobody has tried Sepulkit there."
+            return 1
+          }
           try() {
-            docker run --rm --volume /srv:/srv:ro "$1" sh -c "
-              ($2) > /tmp/setup.txt 2>&1 || { tail -n 20 /tmp/setup.txt; exit 1; }
+            prepare "$1" "$2"
+            docker run --rm --volume /srv:/srv:ro ready sh -c "
               useradd --create-home --shell /bin/bash somebody
               su - somebody -c 'CI=true bash /srv/test.sh /srv/both $FIRST $NEXT'"
           }
@@ -388,7 +403,7 @@ jobs:
             echo "- **Android 10 and later:** \`sepulkit-android.apk\`, see [Sepulkit on a phone](https://github.com/$GH_REPO/blob/v$NUMBER/docs/android.md)."
             echo "- **You have Sepulkit already?** \`sepulkit update\`"
             echo
-            echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has the hashes of all files."
+            echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has the hashes of those for Windows and Linux."
           } > notes.md
           kind=(); [[ "$NUMBER" != *-* ]] || kind=(--prerelease)
           # It only becomes visible when all files are there. If one of them can't be uploaded, nothing stays
