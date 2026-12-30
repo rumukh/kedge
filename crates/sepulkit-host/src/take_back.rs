@@ -18,7 +18,10 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{host::Host, session::Job};
+use crate::{
+    host::Host,
+    session::{Job, summary::Marks},
+};
 
 /// How long the user waits for sessions that are busy with something else.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -62,6 +65,8 @@ pub async fn take_back(host: &Arc<Host>, grant: GrantId) -> TakenBack {
             taken.busy += 1;
         }
     }
+    let here = host.clone();
+    (host.work).spawn_blocking(move || here.forget_lost_allow_all(grant));
     // From now on, only the sessions have it. If one crashes, nobody waits for that one.
     drop(answer);
 
@@ -85,7 +90,9 @@ fn find_others(host: &Host, grant: GrantId) -> Result<Vec<SessionId>, StoreError
     // Right after the start, not all of these are open yet.
     let mut found = host.store.unfinished()?;
     for listed in host.store.list()? {
-        if listed.info.grants.contains(&grant) {
+        let allow_all = Marks::of(&listed.info).allow_all;
+        let has_allowed = allow_all.is_some_and(|said| said.by == Some(grant));
+        if has_allowed || listed.info.grants.contains(&grant) {
             found.push(listed.info.id);
         }
     }

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::{SIGN_IN_FIRST, is_signed_in};
+use crate::{SIGN_IN_FIRST, is_signed_in, leaks::Leak};
 
 /// One reply.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -51,6 +51,8 @@ pub struct Step {
     pub held: Option<String>,
     pub crash: bool,
     /// The model declines to go on.
+    // Some tests depend on how long a script is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refuses: bool,
     /// Say what the last tool has returned.
     pub repeat_result: bool,
@@ -134,6 +136,7 @@ pub struct ScriptedModel {
     count: Mutex<u64>,
     /// The host has made a mistake in how it talks to models.
     pub is_misunderstood: bool,
+    pub leak: Option<Arc<Leak>>,
 }
 
 /// A line in the log of requests.
@@ -161,6 +164,7 @@ impl ScriptedModel {
             log,
             count: Mutex::default(),
             is_misunderstood: false,
+            leak: None,
         }
     }
 
@@ -277,6 +281,9 @@ impl ModelProvider for ScriptedModel {
         }
         if current.tokens == 0 {
             current.tokens = self.count(&request.history);
+        }
+        if let Some(leak) = &self.leak {
+            current.think.push_str(&leak.ballast());
         }
         let fails = current.error.clone().unwrap_or(Failure::Connection);
         let breaks_off = current.fail > 0 && self.requests(&title, step) <= current.fail;

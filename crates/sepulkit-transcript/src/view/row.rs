@@ -7,6 +7,7 @@ use gpui_kit::{
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
+        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -117,6 +118,10 @@ impl Shared {
 /// The space between a sign and its text.
 const REMARK: f32 = 0.5;
 
+/// What the button does that allows everything.
+const ABOUT_ALL: &str = "Allows this, and nothing in this session asks any more. You can switch that \
+                         off below the prompt.  Alt+A";
+
 /// How far a row is to the right of what it belongs to.
 const INDENT: f32 = 1.5;
 /// The same for what's in a list.
@@ -124,6 +129,11 @@ const LIST: f32 = 1.7;
 
 /// The space between a frame and what's in it.
 const INSIDE: f32 = 0.8;
+
+/// So much of the title of a line is enough to tell it from others.
+const ENOUGH_OF_A_TITLE: f32 = 20.0;
+/// What else is in such a line: the icons, and the space between everything.
+const AROUND_A_TITLE: f32 = 5.5;
 
 /// The space beside what the user has written, in the box around that.
 pub const BUBBLE: f32 = 0.9;
@@ -344,7 +354,7 @@ impl RowView {
                 let images = self.images(window, cx);
                 grown(self.block(block, 0, *is_thought, space, width, images))
             }
-            Content::Line(line) => grown(self.line(line)),
+            Content::Line(line) => grown(self.line(line, window)),
             Content::Detail(detail) => grown(self.detail(detail)),
             Content::Images(_) => grown(self.images(window, cx).unwrap_or_else(div)),
             Content::Question(question) => grown(self.question(question)),
@@ -703,7 +713,7 @@ impl RowView {
             .child(div().flex().flex_col().children(rows.collect::<Vec<_>>()))
     }
 
-    fn line(&self, line: &Line) -> Stateful<Div> {
+    fn line(&self, line: &Line, window: &Window) -> Stateful<Div> {
         let palette = self.palette();
         let small = self.look(Class::Small);
         let (icon, color) = match line.what {
@@ -739,6 +749,7 @@ impl RowView {
             Time::Took(took) => Some(words::duration(took)),
             Time::Since(since) => Some(words::elapsed(since, Timestamp::now())),
         });
+        let time = time.map(SharedString::from);
         let mut title = self.look(Class::Line);
         if let What::Thought { .. } = line.what {
             title.color = palette.muted;
@@ -748,6 +759,20 @@ impl RowView {
         let mut runs = palette.runs(&line.title, 0..code, &title);
         runs.extend(palette.runs(&line.title, code..end, &self.look(Class::Code)));
         let text = SharedString::from(line.title.text().to_owned());
+        let note = SharedString::from(line.note.clone());
+        let width = |text: &SharedString, look: &Look, runs: &[TextRun]| {
+            let system = window.text_system();
+            system.shape_line(text.clone(), look.size, runs, None).width
+        };
+        let beside = |text: &SharedString| width(text, &small, &[small.run(text.len())]);
+        let has_room = || {
+            let enough = width(&text, &title, &runs).min(palette.space(ENOUGH_OF_A_TITLE));
+            let others = beside(&note) + time.as_ref().map_or(Pixels::ZERO, beside);
+            enough + others + palette.space(AROUND_A_TITLE) <= self.inside()
+        };
+        // It says nothing bad then. So it goes first, because the title says what this is about.
+        let can_go = line.what == What::Call(Status::Done);
+        let has_note = !note.is_empty() && (!can_go || has_room());
         let passage = Passage::new(text, runs, Place::new(&self.row, 0), &self.shared.texts);
         let passage = self.marked(passage.in_one_line(title.clone()));
         let chevron = line.is_open.map(|is_open| {
@@ -783,13 +808,14 @@ impl RowView {
                     .whitespace_nowrap()
                     .child(passage),
             )
-            .when(!line.note.is_empty(), |row| {
-                let note = sized(&small)
+            .when(has_note, |row| {
+                let place = sized(&small)
+                    .debug_selector(|| "note".into())
                     .text_color(note_color)
                     .flex_none()
                     .max_w(relative(0.5))
                     .truncate();
-                row.child(note.child(SharedString::from(line.note.clone())))
+                row.child(place.child(note))
             })
             .child(div().flex_1())
             .children(time.map(|time| sized(&small).flex_none().child(time)))
@@ -1103,6 +1129,18 @@ impl RowView {
             Known::Failed | Known::Hidden => allow.outline(),
         };
         let deny = Button::new("deny").label("Deny").outline();
+        // It's a bit apart, because it's about more than this question.
+        let all = choice.offers_all.then(|| {
+            let all = Button::new("allow-all").label("Allow all").outline();
+            let all = self.button(all, Spot::ApproveAll, is_ready);
+            let widest = palette.space(22.0);
+            let about = move |window: &mut Window, cx: &mut App| {
+                let words = move |_: &mut Window, _: &mut App| div().max_w(widest).child(ABOUT_ALL);
+                Tooltip::element(words).build(window, cx)
+            };
+            let all = all.ml(palette.space(1.0)).id("about-all");
+            all.tooltip(about)
+        });
         // Beside a long name, there may not be enough space for the longest hint that this question
         // can have. Then hints go below it.
         let longest = palette.space(match choice.known {
@@ -1111,6 +1149,7 @@ impl RowView {
         });
         row.child(self.button(allow, Spot::Approve, is_ready).min_w_0())
             .child(self.button(deny, Spot::Deny, is_ready))
+            .children(all)
             .children(load)
             // It may come and go, but the height has to stay the same.
             .child(

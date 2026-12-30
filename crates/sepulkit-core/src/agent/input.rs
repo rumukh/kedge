@@ -60,6 +60,10 @@ pub enum Input {
     Resume {
         turn: PromptId,
     },
+    /// Whether the user has said yes to everything. As long as they have, no call waits for them, and
+    /// those that [need approval](super::CallState::NeedsApproval) at the moment go on. The model is told
+    /// with the next request. It's off after a start.
+    AllowAll(bool),
     /// Counts from the next request on.
     UseModel(ModelChoice),
     /// The session works in another folder now. Its [`Setup`](super::Setup) has to be the new one
@@ -132,6 +136,12 @@ pub enum Input {
     StopBackground {
         call: ExecutionId,
         why: Stopped,
+    },
+    /// The next host looks after this by now, so its end comes there, and nobody can stop it here any
+    /// more. If somebody wanted to do that just before, it goes on all the same. Nothing of this is
+    /// saved, because it's the same agent that goes on there.
+    BackgroundMoved {
+        call: ExecutionId,
     },
 
     /// What came of an [`Action::Consult`](super::Action::Consult). Each note goes to the model, and

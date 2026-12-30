@@ -5,7 +5,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    mem, thread,
+    mem,
     time::{Duration, Instant},
 };
 
@@ -28,6 +28,7 @@ use sepulkit_link::{
     extension::{
         self, CONTEXT_TIER, DEFAULT_CONTEXT, HostState, SessionExtra, THINKING_LEVEL, Welcome,
     },
+    memory,
     remote::known,
 };
 use sepulkit_transcript::document::Document;
@@ -549,6 +550,22 @@ impl Host {
         trusted.any(|trusted| self.paths.is_in(folder, &trusted))
     }
 
+    /// Whether nothing asks in the sessions there, unless one of them says something else.
+    pub fn allows_all(&self) -> bool {
+        self.allows_all_in(&SessionExtra::default())
+    }
+
+    pub fn allows_all_in(&self, session: &SessionExtra) -> bool {
+        let about = self.about.as_ref();
+        about.is_some_and(|about| about.allows_all_in(session))
+    }
+
+    /// Whether the user can choose that there. An older host doesn't know it yet.
+    pub fn can_allow_all(&self) -> bool {
+        let about = self.about.as_ref();
+        self.can_change() && about.is_some_and(|about| about.allows_all.is_some())
+    }
+
     // Models.
 
     pub fn model(&self, id: &str) -> Option<&SessionModelInfo> {
@@ -567,8 +584,7 @@ impl Host {
 /// Taking a long chat apart takes a while, and the window shouldn't wait for that.
 fn drop_elsewhere<T: Send + 'static>(old: Option<T>) {
     if let Some(old) = old {
-        // Without another thread, it happens right here.
-        let _ = thread::Builder::new().spawn(move || drop(old));
+        memory::free(old);
     }
 }
 

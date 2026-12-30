@@ -556,7 +556,9 @@ impl<'a> Parser<'a> {
             });
         }
         if !self.reader.eat("(") {
+            let file = self.file_of_commands();
             let mut word = self.word();
+            word.pieces.splice(..0, file);
             word.is_quoted = true;
             match words.first_mut() {
                 Some(first) if before == Before::Continues => first.pieces.extend(word.pieces),
@@ -759,6 +761,13 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            // `--file=<(x)` is one word.
+            if !word.pieces.is_empty()
+                && let Some(file) = self.file_of_commands()
+            {
+                word.pieces.push(file);
+                continue;
+            }
             match self.reader.peek() {
                 None => return word,
                 Some(next) if ends_word(next) || ends(next) => return word,
@@ -773,6 +782,12 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    /// Takes in `<(...)` or `>(...)`, which stands for the name of a file.
+    fn file_of_commands(&mut self) -> Option<Piece> {
+        let is_one = self.reader.eat("<(") || self.reader.eat(">(");
+        is_one.then(|| Piece::File(self.in_brackets()))
     }
 
     /// `{a,b}` stands for several words.
@@ -1281,6 +1296,7 @@ mod tests {
         );
         check("> a", "> a");
         check("a <(b c) x", "a <(b c) x");
+        check("a --b=<(c d) e", "a --b=<(c d) e");
         check("{ a; } > b", "> b {a}");
         check("a < <(b c); d", "a < $(b c)\nd");
         check("a 3< <(b) 4<<X 0<c\ne\nX\nd", "a < $(cat c) {b}\nd");

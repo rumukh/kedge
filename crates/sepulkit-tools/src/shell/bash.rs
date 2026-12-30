@@ -8,10 +8,10 @@ use std::{
     process::Stdio,
 };
 
-use super::{Command, Ran, Snapshot, Trouble, changes};
+use super::{Command, Ran, Snapshot, Trouble, Went, changes};
 use crate::{
     irreversible::Language,
-    process::{Launch, Running, Variables, Watch},
+    process::{Launch, Outcome, Paused, Running, Variables, Watch},
 };
 
 pub const LANGUAGE: Language = Language::Bash;
@@ -138,7 +138,7 @@ impl Interpreter {
     pub fn warm_up(&self) {}
 
     /// `begins` is called when the command begins.
-    pub fn run(&self, command: &Command, watch: Watch, begins: &dyn Fn()) -> Result<Ran, Trouble> {
+    pub fn run(&self, command: &Command, watch: Watch, begins: &dyn Fn()) -> Result<Went, Trouble> {
         // The folder and the variables take the same way as the command. If bash had to start with
         // them, one that's too long would keep it from starting ever again.
         let mut message = command.folder.as_os_str().as_bytes().to_vec();
@@ -174,7 +174,10 @@ impl Interpreter {
             variables: &self.variables,
         })?;
         begins();
-        let finished = running.finish(&message, watch)?;
+        let finished = match running.finish(&message, watch)? {
+            Outcome::Finished(finished) => finished,
+            Outcome::Paused(paused) => return Ok(Went::Paused(paused)),
+        };
         if finished.notes == b"!\0\0" {
             return Err(Trouble::Folder);
         }
@@ -187,22 +190,34 @@ impl Interpreter {
             .collect();
         let mut left_running = Vec::new();
         let changes = report(&finished.notes).map(|report| {
-            left_running = jobs(report.jobs);
-            if left_running.is_empty() && !report.last.is_empty() && command.text.contains("disown")
-            {
-                left_running.push(format!("process {}", report.last));
-            }
+            left_running = report.left_running(command.text);
             // What isn't known stays as it was.
             let variables = report.variables.unwrap_or_else(|| before.clone());
             let folder = report.folder;
             changes(&before, Snapshot { folder, variables })
         });
-        Ok(Ran {
+        Ok(Went::Ended(Ran {
             left_running,
             changes,
             ..Ran::unchanged(finished)
-        })
+        }))
     }
+}
+
+/// Goes on with a command whose call has returned. So it doesn't matter any more what it changes for the
+/// next one.
+pub fn go_on(paused: Paused, command: &str, watch: Watch) -> Result<Went, Trouble> {
+    Ok(match paused.finish(watch)? {
+        Outcome::Paused(paused) => Went::Paused(paused),
+        Outcome::Finished(finished) => {
+            let report = report(&finished.notes);
+            let left_running = report.map(|report| report.left_running(command));
+            Went::Ended(Ran {
+                left_running: left_running.unwrap_or_default(),
+                ..Ran::unchanged(finished)
+            })
+        }
+    })
 }
 
 /// Whether this bash can list its variables. Some are built without that.
@@ -230,6 +245,16 @@ struct Report<'a> {
     last: &'a str,
     /// `None` if nobody can see them.
     variables: Option<Variables>,
+}
+
+impl Report<'_> {
+    fn left_running(&self, command: &str) -> Vec<String> {
+        let mut all = jobs(self.jobs);
+        if all.is_empty() && !self.last.is_empty() && command.contains("disown") {
+            all.push(format!("process {}", self.last));
+        }
+        all
+    }
 }
 
 /// The commands in the background, as they were written. `jobs` has each of them on a line like

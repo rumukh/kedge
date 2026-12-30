@@ -1,6 +1,9 @@
 //! The window: the list of sessions on the left, and the one that the user works in.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use ahp_types::common::Uri;
 use gpui_kit::{
@@ -34,6 +37,7 @@ use crate::{
     host::{self, News},
     key::{HostId, SessionKey},
     link::Link,
+    sessions::Moment,
     settings::Settings,
     store::{self, Late, Loaded, Saved, State, Store},
     work::When,
@@ -94,6 +98,8 @@ pub struct Frame {
     looked: Instant,
     painter: Option<Painter>,
     alerts: Vec<alerts::Alert>,
+    /// What has just happened in the sessions, the oldest first.
+    moments: VecDeque<(SessionKey, Moment)>,
     /// On the page without a session.
     first_run: Entity<FirstRun>,
     /// For that page.
@@ -194,6 +200,7 @@ impl Frame {
             looked: Instant::now(),
             painter: Painter::of(window),
             alerts: Vec::new(),
+            moments: VecDeque::new(),
             first_run,
             scroll: ScrollHandle::new(),
             picker: None,
@@ -1047,6 +1054,12 @@ impl Frame {
             }))
             .on_action(cx.listener(|this, _: &commands::Deny, window, cx| {
                 this.with_pane(cx, |pane, cx| pane.answer(false, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &commands::AllowAll, window, cx| {
+                this.with_pane(cx, |pane, cx| pane.answer_all(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &commands::AskAgain, _, cx| {
+                this.with_pane(cx, |pane, cx| pane.allow_all(false, cx));
             }))
             .on_action(cx.listener(|this, _: &commands::AddFiles, _, cx| {
                 this.with_pane(cx, Pane::browse_files);

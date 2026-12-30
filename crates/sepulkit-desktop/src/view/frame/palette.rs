@@ -13,7 +13,7 @@ use crate::{
     settings::{ChosenTheme, Settings},
     view::{
         choices::Choice,
-        commands::{COMMANDS, HINTS, describe, describe_hint},
+        commands::{AllowAll, COMMANDS, HINTS, describe, describe_hint},
     },
 };
 
@@ -50,7 +50,12 @@ impl Frame {
         let run =
             move |this: &mut Self, index: usize, window: &mut Window, cx: &mut Context<Self>| {
                 if let Some(command) = COMMANDS.get(index) {
-                    return window.dispatch_action((command.action)(), cx);
+                    let action = (command.action)();
+                    if action.partial_eq(&AllowAll) {
+                        // This list may have been above the question, so its buttons wouldn't count.
+                        return this.with_pane(cx, |pane, cx| pane.allow_all(true, cx));
+                    }
+                    return window.dispatch_action(action, cx);
                 }
                 match added.get(index - COMMANDS.len()) {
                     Some(Added::Command { extension, command }) => {

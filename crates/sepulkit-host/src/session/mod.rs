@@ -3,6 +3,7 @@
 //! Each open session has one. It owns the agent and does one [`Job`] after the other, so nothing
 //! in here needs a lock, and a slow disk only holds up the one session that writes to it.
 
+pub mod allow_all;
 mod background;
 mod carry_out;
 pub mod chain;
@@ -40,14 +41,14 @@ use sepulkit_extensions as extensions;
 use sepulkit_link::{
     devices::TakenBackIn,
     extension::{AddFile, Chain, Dispatched, FromAgent, Starter},
-    files,
+    files, memory,
 };
 use sepulkit_store::{NewSession, StoreError};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 
-pub use self::{carry_out::Part, open::now};
 use self::{
+    allow_all::AllowAll,
     carry_out::{Accepted, Trouble},
     chain::Wish,
     coming::{Arrival, Coming},
@@ -55,12 +56,13 @@ use self::{
     run::{About, RunJob},
     summary::{Marks, RunOf},
 };
+pub use self::{carry_out::Part, open::now};
 use crate::{
     handover::Business,
     history::{self, Limit},
     host::Host,
     hub::{ConnectionId, Hub, Place, Reply},
-    memory, names,
+    names,
     rpc::Fault,
     sessions::{Inbox, Pulse},
 };
@@ -116,6 +118,8 @@ pub enum Job {
     UseModel(ModelSelection, Reply),
     /// From now on, the agent works in this folder.
     MoveTo(PathBuf, Reply),
+    /// See [`Open::allow_all`].
+    AllowAll(Option<bool>, Reply),
     /// A file for the agent.
     AddFile(AddFile, Reply),
     /// This goes on in the background, and shouldn't any more. `None` means everything there.
@@ -170,6 +174,8 @@ pub enum Job {
     },
     /// The user trusts other folders now.
     TrustChanged,
+    /// The user has said something else about all sessions, see [`allow_all`].
+    AllowAllChanged,
     /// There are other models now.
     ModelsChanged,
     /// The user has said whether long conversations are kept in the server's cache.
@@ -179,6 +185,9 @@ pub enum Job {
     LookAtChange,
     /// Nobody can wait any longer for the answer of the model. The next host asks again.
     StopAsking,
+    /// The next host can have the commands of this session. The answer says which ones go on without
+    /// their calls by now.
+    LetGo(UnboundedSender<Vec<ExecutionId>>),
     /// The program that has recorded this session has more of it now.
     Outdated,
     /// This session was imported in the background.
@@ -213,6 +222,7 @@ impl Job {
             | Self::Act { .. }
             | Self::UseModel(..)
             | Self::MoveTo(..)
+            | Self::AllowAll(..)
             | Self::AddFile(..)
             | Self::StopBackground { .. }
             | Self::ReadBackground(..)
@@ -325,9 +335,10 @@ struct Create {
     run: Option<RunOf>,
     /// See [`Marks::zone`].
     zone: Option<String>,
-    /// See [`Marks`] for these two.
+    /// See [`Marks`] for these three.
     started_by: Option<Starter>,
     chain: Option<Chain>,
+    allow_all: Option<AllowAll>,
 }
 
 impl Create {
@@ -342,6 +353,7 @@ impl Create {
             zone: None,
             started_by: None,
             chain: None,
+            allow_all: None,
         }
     }
 }
@@ -374,6 +386,8 @@ pub struct Actor {
     by: Option<GrantId>,
     /// What has ended here because its grant is gone, until somebody [asks](Job::TakeBack).
     taken_back: HashMap<GrantId, TakenBackIn>,
+    /// Whoever waits for the answer to [`Job::LetGo`].
+    letting_go: Option<UnboundedSender<Vec<ExecutionId>>>,
 }
 
 impl Actor {
@@ -389,6 +403,7 @@ impl Actor {
             last_job: Instant::now(),
             by: None,
             taken_back: HashMap::new(),
+            letting_go: None,
         }
     }
 
@@ -424,6 +439,7 @@ impl Actor {
                 open.sync();
                 open.answer_late_ones();
             }
+            self.go_on_letting_go();
             self.go_on_ending();
             if let Some(round) = self.host.handover.round() {
                 let business = self.open.as_ref().map(Open::business);
@@ -482,6 +498,7 @@ impl Actor {
     fn take_back(&mut self) {
         let Some(open) = &mut self.open else { return };
         self.taken_back.extend(open.take_back());
+        open.look_at_allow_all();
         let devices = &self.host.devices;
         let is_lost = |(ending, _): &mut (Ending, Instant)| match ending {
             Ending::Stop => false,
@@ -600,8 +617,10 @@ impl Actor {
                 reply,
             } => {
                 let (started_by, chain) = from.map(|it| (it.starter, it.chain)).unzip();
+                let session = started_by.as_ref().and_then(|it| it.session.as_deref());
                 let created = self.create(Create {
                     client,
+                    allow_all: self.host.allowed_like_in(session, by),
                     started_by,
                     chain,
                     ..Create::new(name, folder)
@@ -656,11 +675,19 @@ impl Actor {
                 };
                 self.answer(Answer::Reply(reply), done);
             }
+            Job::AllowAll(on, reply) => {
+                let done = match self.open() {
+                    Ok(open) => open.allow_all(on, by),
+                    Err(fault) => Err(fault.into()),
+                };
+                self.answer(Answer::Reply(reply), done);
+            }
             Job::AddFile(piece, reply) => {
                 reply.send(self.open().and_then(|open| open.add_file(&piece)));
             }
             Job::StopBackground { call, why, reply } => {
-                let done = self.open().map(|open| open.stop_background(call, why));
+                let done = self.open();
+                let done = done.and_then(|open| open.stop_background(call, why));
                 self.answer(Answer::Reply(reply), done.map_err(Trouble::from));
             }
             Job::ReadBackground(call, reply) => {
@@ -721,8 +748,8 @@ impl Actor {
                 }
             }
             Job::Arrived(Arrival::Done(imported)) => self.has_arrived(imported),
-            // It's only for what follows after every job.
-            Job::ModelsChanged => {}
+            // These are only for what comes before or follows after every job.
+            Job::ModelsChanged | Job::AllowAllChanged => {}
             // With any input, the agent looks again what there's to do, and when.
             Job::KeepingChanged => {
                 if let Some(open) = &mut self.open {
@@ -769,20 +796,33 @@ impl Actor {
             }
             // It goes on by itself when the session is here.
             Job::GoOn { .. } if self.coming.is_some() => {}
-            Job::GoOn { failures } => {
-                if let Err(fault) = self.open()
-                    && fault.code != ahp::SESSION_NOT_FOUND
-                {
+            Job::GoOn { failures } => match self.open().map(drop) {
+                Ok(()) => {}
+                // Nobody will ever look after what's left of it.
+                Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => {
+                    for call in self.host.ongoing.of(self.id) {
+                        self.host.ongoing.stop(call);
+                        self.host.ongoing.forget(call);
+                    }
+                }
+                Err(fault) => {
                     let session = self.id;
                     tracing::error!(%session, "couldn't go on with a session: {}", fault.message);
                     self.go_on_later(failures + 1);
+                }
+            },
+            Job::LetGo(answer) => {
+                if let Some(open) = &mut self.open {
+                    open.let_go();
+                    self.letting_go = Some(answer);
                 }
             }
             Job::Stop => {
                 self.coming = None;
                 if let Some(open) = &mut self.open {
                     open.report(Input::Hold);
-                    open.stop_background(None, Stopped::HostEnds);
+                    // What has moved goes on.
+                    let _ = open.stop_background(None, Stopped::HostEnds);
                     open.interrupt(Input::Interrupt);
                     self.ending = Some((Ending::Stop, Instant::now() + LONGEST_END));
                 }
@@ -863,6 +903,8 @@ impl Actor {
         open.act(output.actions);
         open.follow(&alive);
         self.taken_back.extend(open.take_back());
+        // Before the agent goes on.
+        open.look_at_allow_all();
         open.look_at_change();
         self.host.sessions.remember(self.id, open.summary.clone());
         self.open = Some(open);
@@ -880,6 +922,7 @@ impl Actor {
             zone,
             started_by,
             chain,
+            allow_all,
         } = new;
         let host = self.host.clone();
         if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
@@ -915,10 +958,12 @@ impl Actor {
             zone,
             started_by,
             chain,
+            allow_all,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
+        open.look_at_allow_all();
         open.look_at_change();
         if let Some((client, connection)) = client {
             open.client_joined(&client, connection);
@@ -968,6 +1013,19 @@ impl Actor {
 
     // The end.
 
+    fn go_on_letting_go(&mut self) {
+        if self.letting_go.is_none() {
+            return;
+        }
+        let calls = self.open.as_ref().and_then(Open::on_their_own);
+        if let Some(calls) = calls
+            && let Some(answer) = self.letting_go.take()
+        {
+            // Nobody may wait for it any more.
+            let _ = answer.send(calls);
+        }
+    }
+
     fn delete(&mut self, name: String, reply: Reply) {
         if let Some((Ending::Delete { replies, by, .. }, _)) = &mut self.ending {
             replies.push(reply);
@@ -982,7 +1040,7 @@ impl Actor {
         if let Some(open) = &mut self.open {
             // If deleting fails, the agent mustn't go on as if nothing had happened.
             open.report(Input::Hold);
-            open.stop_background(None, Stopped::ByUser);
+            let _ = open.stop_background(None, Stopped::ByUser);
             if let Some(turn) = open.agent.agent().turn() {
                 open.interrupt(Input::Stop { turn });
             }

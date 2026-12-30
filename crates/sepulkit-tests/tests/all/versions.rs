@@ -11,10 +11,14 @@ use std::{
 };
 
 use ahp_types::state::Turn;
-use sepulkit_link::{AGENT_MARK, SESSION_MARK, extension::NoteExtra, versions::Decision};
+use sepulkit_link::{
+    AGENT_MARK, SESSION_MARK,
+    extension::{BackgroundEnd, BackgroundKind, NoteExtra},
+    versions::Decision,
+};
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::{
-    FLAVOUR, Flavour, PATIENCE,
+    FLAVOUR, FORGET, Flavour, PATIENCE, PROOF,
     script::{Step, call, prompt, say},
 };
 use serde_json::json;
@@ -23,7 +27,10 @@ use uuid::Uuid;
 
 use crate::{
     extensions::notes,
-    rig::{CLI, Follower, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete, text},
+    rig::{
+        CLI, Follower, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete, text,
+        wait_until,
+    },
 };
 
 /// Starts Sepulkit the way a user of the command line does. The client that's returned never starts
@@ -60,14 +67,7 @@ async fn improve(rig: &Rig, client: &mut Follower, talk: &Talk, version: &str) -
     rig.command(&build).await;
     let id = client.want(version, Some(talk)).await;
     rig.release(&build);
-    // If the new version can't talk to models, the turn fails there. Then the last version goes on
-    // with it.
-    let turn = client.until("the end of the work", |it| {
-        let turns = it.mirror.chats.get(&talk.chat)?.turns.iter();
-        let turn = turns.rev().find(|it| it.id == version)?;
-        is_complete(turn).then(|| turn.clone())
-    });
-    (id, turn.await)
+    (id, client.end_of(talk, version).await)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -259,12 +259,304 @@ async fn the_user_decides_about_commands_that_take_long() {
     }
 }
 
-/// Whoever knows it already doesn't have to wait for the question.
-/// Hours of work could be lost, so somebody has to agree to that.
+/// Neither a server nor a long job has to stop for that, and nobody is asked. The same goes for a
+/// command that the agent is still waiting for. And whoever waits for its end goes on waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_go_on_in_the_next_version() {
+    const LINES: usize = 600;
+    let rig = Rig::supervised();
+    let mut client = start(&rig).await;
+    let talk = client.new_session(&rig).await;
+    for id in ["server", "film", "tests"] {
+        rig.hold(id);
+    }
+    let shell = |arguments| call("run", arguments);
+    let film = json!({ "id": "film", "background": "task", "ms": 12_000, "lines": LINES });
+    let steps = [
+        shell(json!({ "id": "server", "background": "server" })),
+        shell(film),
+        shell(json!({ "id": "tests", "shell": true })),
+        say("They all run."),
+        say("The tests have passed."),
+        say("The film is ready."),
+    ];
+    let all = prompt("Do three things", &steps);
+    client.prompt(&talk, "all", &all).await.unwrap();
+    rig.command("tests").await;
+    let id_of =
+        |it: &Follower, at: usize| it.extra(&talk).background.get(at).map(|it| it.id.clone());
+    let film = client.until("the film", |it| id_of(it, 1)).await;
+    let mut waits = rig.sepulkit(&["running", "--wait", &film[28..]]);
+    let mut waits = waits.stdout(Stdio::piped()).spawn().unwrap();
+    // The last one goes back in a hurry.
+    for name in ["second", "third", "back"] {
+        let begun = Instant::now();
+        if name == "back" {
+            client.settles("third").await;
+            let back = rig
+                .sepulkit(&["versions", "back", "--now"])
+                .output()
+                .unwrap();
+            assert!(
+                words(&back).contains("the version second again"),
+                "{back:?}"
+            );
+            client.settles("second").await;
+        } else {
+            rig.add_version(name, Flavour::Good);
+            let id = client.want(name, None).await;
+            assert_eq!(client.end(id).await.problem, None);
+            assert_eq!(client.version(), name);
+        }
+        // Whoever is asked gets a minute for that.
+        assert!(
+            begun.elapsed() < Duration::from_secs(50),
+            "{:?}",
+            begun.elapsed()
+        );
+        for id in ["server", "film", "tests"] {
+            assert_eq!(rig.ledger()[id], (1, 0), "{id} in {name}");
+        }
+        assert_eq!(waits.try_wait().unwrap(), None, "the film goes on");
+    }
+    let turn = client.end_of(&talk, "all").await;
+    assert_eq!(text(&turn), "They all run.");
+    let result = json!(turn).to_string();
+    assert!(result.contains("It goes on in the background."), "{result}");
+    let running = client.extra(&talk).background;
+    let kinds: Vec<_> = running.iter().map(|it| (it.kind, it.awaited)).collect();
+    let (server, task) = (BackgroundKind::Server, BackgroundKind::Task);
+    assert_eq!(kinds, [(server, false), (task, true), (task, true)]);
+
+    let turn = |number: usize| {
+        let talk = talk.clone();
+        move |it: &Follower| it.chat(&talk).turns.get(number).cloned()
+    };
+    rig.release("tests");
+    let tests = client.until("the end of the tests", turn(1)).await;
+    assert_eq!(text(&tests), "The tests have passed.");
+    let said = &tests.message.text;
+    assert!(
+        said.contains(" with exit code 0: ") && said.contains("\ntests is done\n"),
+        "{said}"
+    );
+    rig.release("film");
+    let film = client.until("the end of the film", turn(2)).await;
+    assert_eq!(text(&film), "The film is ready.");
+    let waited = waits.wait_with_output().unwrap();
+    assert!(words(&waited).starts_with("It has ended"), "{waited:?}");
+    let file = film.message.text.rsplit_once("Its output: ").unwrap().1;
+    let output = fs::read_to_string(file).unwrap();
+    let lines = (0..LINES).map(|line| format!("line {line} of film"));
+    let expected: Vec<String> = lines.chain(["film is done".into()]).collect();
+    assert_eq!(output.lines().collect::<Vec<_>>(), expected);
+
+    let id = client.extra(&talk).background[0].id.clone();
+    let stop = rig
+        .sepulkit(&["running", "--stop", &id[28..]])
+        .output()
+        .unwrap();
+    assert!(words(&stop).starts_with("Stopped: "), "{stop:?}");
+    let ledger = rig.ledger();
+    assert_eq!(
+        [ledger["server"], ledger["film"], ledger["tests"]],
+        [(1, 0), (1, 1), (1, 1)]
+    );
+}
+
+/// The disk is busy, or a backup has the file of the session for a moment. What has run in there for hours
+/// doesn't wait for that. A call that's still waiting for its command does, and there's time for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_go_on_although_it_takes_long_to_save_that() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let mut client = start(&rig).await;
+    let talk = client.new_session(&rig).await;
+    for id in ["film", "tests"] {
+        rig.hold(id);
+    }
+    let steps = [
+        call("run", json!({ "id": "film", "background": "task" })),
+        call("run", json!({ "id": "tests", "shell": true })),
+        say("They run."),
+        say("Both have ended."),
+    ];
+    let both = prompt("Do both", &steps);
+    client.prompt(&talk, "both", &both).await.unwrap();
+    rig.command("tests").await;
+    let file = rig.lock_file_of(&talk);
+    let id = client.want_at_once("second").await;
+    wait_until("the film", || {
+        rig.log().contains("a command goes on in this version")
+    });
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    drop(file);
+    assert_eq!(client.end(id).await.problem, None);
+    let turn = client.end_of(&talk, "both").await;
+    assert_eq!(text(&turn), "They run.");
+    assert_eq!(client.extra(&talk).background.len(), 2);
+    let film_and_tests = || ["film", "tests"].map(|id| rig.ledger()[id]);
+    assert_eq!(film_and_tests(), [(1, 0); 2]);
+    for id in ["film", "tests"] {
+        rig.release(id);
+    }
+    let are_through = |it: &Follower| it.extra(&talk).background.is_empty().then_some(());
+    client.until("the end of both", are_through).await;
+    assert_eq!(film_and_tests(), [(1, 1); 2]);
+}
+
+/// The owner of a server that nobody needs may change versions every day. If each host started to count
+/// again, it would stay forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_everybody_has_forgotten_ends_in_the_next_version_too() {
+    // On macOS, nobody can say how much a command computes.
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let variables = [(FORGET, "24000")];
+    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+    let talk = client.new_session(&rig).await;
+    // Without a hold, because waiting for that takes some processor time.
+    let server = json!({ "id": "server", "background": "server", "ms": 600_000 });
+    let start_it = prompt("Start it", &[call("run", server), say("It runs.")]);
+    client.ask(&talk, &start_it).await;
+    // The first seconds don't count, because nobody knows yet how much it computes.
+    let quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_secs(20) {
+        let _ = timeout(Duration::from_millis(100), client.next()).await;
+    }
+    client.want("second", None).await;
+    let is_there = |it: &Follower| (it.version() == "second").then_some(());
+    client.until("the next version", is_there).await;
+    let begun = Instant::now();
+    let how_it_ended = |it: &Follower| it.extra(&talk).background[0].ended;
+    let ended = client.until("its end", how_it_ended).await;
+    assert_eq!(ended, BackgroundEnd::Forgotten);
+    let left = begun.elapsed();
+    assert!(left < Duration::from_secs(18), "{left:?}");
+}
+
+/// If the new version crashes, what it has taken over goes with it. Nothing starts again by itself, and
+/// the agent hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_bad_version_has_taken_over_ends_with_it() {
+    let flavours = [
+        // This one never gets that far.
+        (Flavour::FailsItsCheck, false),
+        (Flavour::CrashesAtTheStart, true),
+        (Flavour::CrashesLater, true),
+    ];
+    for (flavour, has_taken_it) in flavours {
+        println!("{flavour:?}");
+        let rig = Rig::supervised();
+        let mut client = start(&rig).await;
+        let talk = client.new_session(&rig).await;
+        rig.hold("film");
+        let film = call("run", json!({ "id": "film", "background": "task" }));
+        let steps = [film, say("It takes hours."), say("I see.")];
+        client.ask(&talk, &prompt("Render it", &steps)).await;
+        rig.command("film").await;
+
+        rig.add_version("bad", flavour);
+        let id = client.want("bad", None).await;
+        assert!(client.end(id).await.problem.is_some());
+        client.settles("first").await;
+        if !has_taken_it {
+            assert_eq!(client.extra(&talk).background.len(), 1);
+            rig.release("film");
+        }
+        let turn = client.until("what follows from that", |it| {
+            it.chat(&talk).turns.get(1).cloned()
+        });
+        let turn = turn.await;
+        assert_eq!(text(&turn), "I see.");
+        if has_taken_it {
+            rig.release("film");
+        }
+        let (said, ran) = match has_taken_it {
+            true => ("Outcome unknown: ", (1, 0)),
+            false => (" with exit code 0: ", (1, 1)),
+        };
+        assert!(turn.message.text.contains(said), "{turn:?}");
+        assert_eq!(rig.ledger()["film"], ran);
+        assert_eq!(client.extra(&talk).background, []);
+    }
+}
+
+/// That's a mistake which an agent makes easily, and it has nothing to do with what the others are doing.
+/// So whatever runs goes back, and so does everybody's turn. If no agent has brought that version, the
+/// user has to notice it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_cant_talk_to_models_costs_the_others_nothing() {
+    for by_hand in [false, true] {
+        let rig = Rig::supervised();
+        rig.add_version("bad", Flavour::CantTalkToModels);
+        let mut client = start(&rig).await;
+        let other = client.new_session(&rig).await;
+        for id in ["film", "tests"] {
+            rig.hold(id);
+        }
+        let steps = [
+            call("run", json!({ "id": "film", "background": "task" })),
+            call("run", json!({ "id": "tests", "shell": true })),
+            say("They both run."),
+            say("The tests have passed."),
+            say("The film is ready."),
+        ];
+        let both = prompt("Do two things", &steps);
+        client.prompt(&other, "both", &both).await.unwrap();
+        rig.command("tests").await;
+
+        if by_hand {
+            // It has to show a window as well, so it stays on probation.
+            client.has_window("first").await;
+            client.want("bad", None).await;
+            let is_in_trouble = |it: &Follower| {
+                let activity = it.mirror.chats.get(&other.chat)?.activity.as_ref()?;
+                activity.contains("Nobody understands").then_some(())
+            };
+            client.until("the trouble", is_in_trouble).await;
+            let back = rig.sepulkit(&["versions", "back"]).output().unwrap();
+            assert!(words(&back).contains("the version first again"), "{back:?}");
+        } else {
+            let talk = client.new_session(&rig).await;
+            let (_, turn) = improve(&rig, &mut client, &talk, "bad").await;
+            assert_eq!(text(&turn), "Done.");
+            // It only goes on when it knows why the version is gone.
+            let parts = json!(turn.response_parts).to_string();
+            let at = |words: &str| parts.find(words).unwrap();
+            assert!(at("Nobody understands") < at("look-bad"), "{parts}");
+        }
+        client.settles("first").await;
+        let turn = client.end_of(&other, "both").await;
+        assert!(is_complete(&turn), "{turn:?}");
+        assert_eq!(text(&turn), "They both run.");
+        let ends = [
+            ("tests", "The tests have passed."),
+            ("film", "The film is ready."),
+        ];
+        for (number, (id, said)) in (1..).zip(ends) {
+            assert_eq!(rig.ledger()[id], (1, 0), "{id}");
+            rig.release(id);
+            let next = |it: &Follower| it.chat(&other).turns.get(number).cloned();
+            let turn = client.until("what follows from that", next).await;
+            assert_eq!(text(&turn), said);
+            assert_eq!(rig.ledger()[id], (1, 1), "{id}");
+        }
+    }
+}
+
+/// Hours of work could be lost if the next version can't take them over, so somebody has to agree to
+/// that.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_decides_about_what_goes_on_in_the_background() {
     let rig = Rig::supervised();
-    rig.add_version("second", Flavour::Good);
+    rig.add_version("second", Flavour::TakesNoCommands);
     let variables = [(PATIENCE, "1000")];
     let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
     assert!(listed.status.success(), "{listed:?}");
@@ -297,6 +589,7 @@ async fn the_user_decides_about_what_goes_on_in_the_background() {
     assert_eq!(client.version(), "second");
 }
 
+/// Whoever knows it already doesn't have to wait for the question.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_can_decide_before_anyone_asks() {
     let rig = Rig::supervised();
@@ -401,6 +694,76 @@ async fn users_go_back_in_a_hurry() {
     let turn = client.end_of(&talk, "longer").await;
     assert!(is_complete(&turn), "{turn:?}");
     assert_eq!(rig.ledger()["longer"], (1, 0));
+}
+
+/// Nobody knows yet whether the new version is any good. But it works, so what runs in it isn't
+/// stopped just because the user wants the last one back.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_can_go_back_early_and_lose_nothing() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let variables = [(PATIENCE, "1000"), (PROOF, "300000")];
+    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+
+    // This one moves there and back.
+    let other = client.new_session(&rig).await;
+    rig.hold("server");
+    let server = call("run", json!({ "id": "server", "background": "server" }));
+    let start_it = prompt("Start it", &[server, say("It runs.")]);
+    client.ask(&other, &start_it).await;
+    rig.command("server").await;
+
+    // The agent that brings it in gets no whole answer there, so it stays on probation.
+    let talk = client.new_session(&rig).await;
+    rig.hold("build");
+    rig.hold("answer");
+    let answer = Step {
+        held: Some("answer".into()),
+        ..say("Done.")
+    };
+    let steps = prompt("Bring it in", &[run("build"), answer]);
+    client.prompt(&talk, "bring", &steps).await.unwrap();
+    rig.command("build").await;
+    client.want("second", Some(&talk)).await;
+    rig.release("build");
+    client.runs("What's new in second").await;
+    assert_eq!(rig.ledger()["server"], (1, 0));
+
+    rig.hold("film");
+    let film = prompt("Render it", &[run("film"), say("It's beautiful.")]);
+    client.prompt(&other, "film", &film).await.unwrap();
+    rig.command("film").await;
+    assert!(client.host().running.as_ref().unwrap().is_on_probation);
+    let mut back = rig.sepulkit(&["versions", "back"]);
+    back.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let back = back.spawn().unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    rig.release("film");
+    rig.release("answer");
+
+    let output = back.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+    assert!(words(&output).contains("the version first again"));
+    client.settles("first").await;
+    let turn = client.end_of(&other, "film").await;
+    assert_eq!(text(&turn), "It's beautiful.");
+    assert_eq!(rig.ledger()["film"], (1, 1));
+    assert_eq!(rig.ledger()["server"], (1, 0));
+    rig.release("server");
+    let how_it_ended = |it: &Follower| it.extra(&other).background[0].ended;
+    let ended = client.until("its end", how_it_ended).await;
+    assert_eq!(ended, BackgroundEnd::Exited { code: Some(0) });
+    // The agent hears that its version is out, and why.
+    let turn = client.end_of(&talk, "bring").await;
+    let next = client.ask(&talk, "What now?").await;
+    let heard = [heard(&turn), heard(&next)].concat();
+    let reasons = heard
+        .iter()
+        .filter(|it| it.contains("wanted the old version"));
+    assert_eq!(reasons.count(), 1, "{heard:?}");
 }
 
 /// The user wants to stop everything, and nobody starts it again.

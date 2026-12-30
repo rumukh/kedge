@@ -305,7 +305,8 @@ fn check(result: i32) -> io::Result<()> {
     }
 }
 
-/// Not needed here: the commands of a host end with it, because Windows closes their jobs.
+/// Not needed here: the commands of a host end with it, because Windows closes their jobs, unless the
+/// next host has them by then.
 #[derive(Clone, Default)]
 pub struct Groups;
 

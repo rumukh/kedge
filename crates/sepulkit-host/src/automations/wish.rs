@@ -321,9 +321,11 @@ impl Who {
         }
     }
 
-    /// The run that this one is for. If it repeats, the user has said what it may cost by itself.
+    /// The run that this one is for. If it repeats, the user has agreed to what it may cost by itself, unless
+    /// nobody asks them any more.
     fn payer(&self, definition: &AutomationDefinition) -> Option<PromptId> {
-        self.work.filter(|_| !repeats(definition))
+        let is_asked = self.about.as_ref().is_some_and(|it| !it.allows_all);
+        self.work.filter(|_| !is_asked || !repeats(definition))
     }
 
     /// A day of the limit goes by the clock of whoever has set it up.

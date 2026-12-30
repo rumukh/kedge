@@ -326,7 +326,7 @@ fn an_end_in_the_background_is_one_line() {
         ":> Done: This has ended after 18 s with exit code 1: cargo build",
         ":Quiet Outcome unknown.",
         ":Done claude-opus-5.6, 20 s",
-        "=> This has ended after 18 s with exit code 1: `cargo build` (Sepulkit) (Show all 4 lines)",
+        "=> This has ended after 18 s with exit code 1: cargo build (Sepulkit) (Show all 4 lines)",
         "#working",
     ];
     assert_eq!(show(&follower.document), expected);
@@ -341,7 +341,7 @@ fn an_end_in_the_background_is_one_line() {
     assert_eq!(
         shown[7..9],
         [
-            "=> This has ended after 18 s with exit code 1: `cargo build` (Sepulkit)".to_owned(),
+            "=> This has ended after 18 s with exit code 1: cargo build (Sepulkit)".to_owned(),
             format!("> {output} (Sepulkit) (Show less)"),
         ]
     );

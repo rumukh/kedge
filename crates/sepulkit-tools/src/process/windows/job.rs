@@ -20,7 +20,7 @@ use std::{
     mem::{size_of, size_of_val, zeroed},
     os::windows::{
         ffi::OsStringExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
     ptr::{null, null_mut},
@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use serde::{Deserialize, Serialize};
 use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
     Win32::{
@@ -96,6 +97,27 @@ pub struct Family {
     ended: Option<bool>,
     /// Those that were still there when it began. See [`settle`](super::settle).
     pub leaving: Vec<OwnedHandle>,
+}
+
+/// See [`Packed`](super::super::Packed).
+#[derive(Serialize, Deserialize)]
+pub struct Parts {
+    main: Option<usize>,
+    mark: Vec<u8>,
+    begun: SystemTime,
+    #[serde(default)]
+    past: Duration,
+    #[serde(default)]
+    strays: Vec<StrayParts>,
+    #[serde(default)]
+    relatives: Vec<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StrayParts {
+    /// Its number.
+    id: usize,
+    has_job: bool,
 }
 
 struct Stray {
@@ -322,6 +344,65 @@ impl Family {
     pub fn used(&self) -> Duration {
         let strays = self.strays.iter().map(Stray::used);
         self.job.used() + self.past + strays.sum::<Duration>()
+    }
+
+    pub fn pack<'a>(&'a self, things: &mut Vec<BorrowedHandle<'a>>) -> Parts {
+        things.push(self.job.0.as_handle());
+        for stray in &self.strays {
+            things.push(stray.process.as_handle());
+            things.extend(stray.job.as_ref().map(|job| job.0.as_handle()));
+        }
+        things.extend(self.relatives.values().map(OwnedHandle::as_handle));
+        let strays = self.strays.iter().map(|it| StrayParts {
+            id: it.id,
+            has_job: it.job.is_some(),
+        });
+        Parts {
+            main: self.main,
+            mark: self.mark.clone(),
+            begun: self.begun,
+            past: self.past,
+            strays: strays.collect(),
+            // In the same order as their handles.
+            relatives: self.relatives.keys().copied().collect(),
+        }
+    }
+
+    pub fn unpack(
+        parts: Parts,
+        next: &mut impl FnMut() -> io::Result<OwnedHandle>,
+    ) -> io::Result<Family> {
+        let job = Job(next()?);
+        let mut strays = Vec::new();
+        for StrayParts { id, has_job } in parts.strays {
+            strays.push(Stray {
+                process: next()?,
+                id,
+                job: has_job.then(&mut *next).transpose()?.map(Job),
+            });
+        }
+        let mut relatives = HashMap::new();
+        for id in parts.relatives {
+            relatives.insert(id, next()?);
+        }
+        // Not before everything is there, because dropping it ends all of them.
+        Ok(Family {
+            job,
+            main: parts.main,
+            mark: parts.mark,
+            begun: parts.begun,
+            strays,
+            relatives,
+            strangers: HashSet::new(),
+            past: parts.past,
+            ended: None,
+            leaving: Vec::new(),
+        })
+    }
+
+    /// Somebody else ends them now. The jobs stay, because the other one has them open, too.
+    pub fn let_go(&mut self) {
+        self.ended = Some(true);
     }
 
     /// Ends everything and waits for it. Returns whether that worked. If it didn't, there's no

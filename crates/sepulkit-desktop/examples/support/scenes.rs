@@ -250,7 +250,7 @@ const SCENES: &[Scene] = &[
     Scene {
         name: "background-narrow",
         updates: || {
-            let all = [world::server(), world::build(true)];
+            let all = [world::server(), world::build(false), world::broken()];
             in_background(&all, true)
         },
         there: nothing,

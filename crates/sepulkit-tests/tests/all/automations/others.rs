@@ -544,6 +544,14 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
         let mut all = it.mirror.automations.as_ref()?.entries.iter();
         all.find(|it| it.definition.title == name).cloned()
     };
+    // The user has agreed to what repeats, and so to its limit, unless nobody asks them any more.
+    for (allow_all, payer) in [("off", None), ("on", Some("Check"))] {
+        fine(&end(start(&mut rig.sepulkit(&["allow-all", allow_all]))));
+        fine(&later(allow_all, "every day at 5:00", &[say("Never.")]));
+        let added = |it: &Follower| Some(EntryExtra::of(&named(it, allow_all)?).paid_by);
+        let paid_by = client.until("what repeats", added).await;
+        assert_eq!(paid_by.as_deref(), payer);
+    }
     set_clock(&rig, &at("09:09:59"));
     let is_over = |it: &Follower| {
         let first = named(it, "First")?;
@@ -561,7 +569,9 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
 
     let count = rig.requests().len();
     stops_at_limit(&later("Third", soon, &[say("Never.")]), "Check");
-    let run = ["automation", "run", "Second"];
+    let own = define(&rig, "Own", "every day at 5:00", "Never.");
+    add(&client, "own", own).await.unwrap();
+    let run = ["automation", "run", "Own"];
     let run = end(start(&mut agent(&rig, "check", None, &run)));
     stops_at_limit(&run, "Check");
     set_clock(&rig, &at("09:59:59"));

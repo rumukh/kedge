@@ -7,7 +7,7 @@ use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{Command, Interpreter, LANGUAGE, OwnPrograms, Shell, Trouble, meaning, output};
+use super::{Command, Interpreter, LANGUAGE, OwnPrograms, Shell, Trouble, Went, meaning, output};
 use crate::{
     Automations, KnownAutomations,
     access::FireOnDrop,
@@ -112,7 +112,9 @@ impl Commands {
             return Err(format!("It printed more than {most} KB."));
         }
         let ran = match ran {
-            Ok(ran) => ran,
+            Ok(Went::Ended(ran)) => ran,
+            // Only what an agent has started can go on somewhere else.
+            Ok(Went::Paused(_)) => return Err("It was interrupted.".into()),
             Err(Trouble::Folder) => {
                 let folder = folder.display();
                 return Err(format!(

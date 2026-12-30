@@ -894,6 +894,8 @@ impl<D: Disk> World<D> {
                     self.schedule(time, Happening::LetsGo { call, kind });
                 }
             }
+            // That's up to the next host by now.
+            Action::EndBackground { call } if self.alive.contains(&call) => {}
             Action::EndBackground { call } => {
                 self.checks.ends_background(call);
                 assert!(self.commands.contains_key(&call), "it isn't there any more");
@@ -998,15 +1000,23 @@ impl<D: Disk> World<D> {
             self.checks.counts.handovers += 1;
             self.version += 1;
             self.tools += self.rng.below(2);
-            if let Some(host) = self.host.take() {
-                let all = host.session.agent().background().iter();
-                let all: Vec<ExecutionId> = all.map(|it| it.call).collect();
-                self.end_host(host);
-                // Now and then, one of them can't come along.
-                let can_move = |_: &ExecutionId| self.rng.percent(90);
-                self.alive = all.into_iter().filter(can_move).collect();
-                self.commands.retain(|call, _| self.alive.contains(call));
+            let background = host.session.agent().background().iter();
+            let mut moving: Vec<ExecutionId> = background.map(|it| it.call).collect();
+            // Now and then, one of them can't come along.
+            moving.retain(|_| self.rng.percent(90));
+            for call in moving {
+                if !self.move_over(call) {
+                    return;
+                }
             }
+            if let Some(host) = self.host.take() {
+                assert!(
+                    host.session.agent().is_at_rest(),
+                    "nobody can wait for that"
+                );
+                self.end_host(host);
+            }
+            self.commands.retain(|call, _| self.alive.contains(call));
             return self.schedule(20, Happening::HostStarts);
         }
         if self.now > since + 1_500 && self.deliver(Input::Interrupt).is_none() {
@@ -1014,6 +1024,22 @@ impl<D: Disk> World<D> {
         }
         let step = Handover::Waiting { since };
         self.schedule(100, Happening::Handover { life, step });
+    }
+
+    /// Gives this to the next host. Returns whether this one is still there.
+    fn move_over(&mut self, call: ExecutionId) -> bool {
+        self.alive.push(call);
+        // Somebody may want to stop it before the agent knows, or after that.
+        for is_late in [false, true] {
+            let why = Stopped::ByUser;
+            if self.rng.percent(10) && self.deliver(Input::StopBackground { call, why }).is_none() {
+                return false;
+            }
+            if !is_late && self.deliver(Input::BackgroundMoved { call }).is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     // The clients.

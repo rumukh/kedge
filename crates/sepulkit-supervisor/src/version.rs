@@ -51,8 +51,9 @@ const ROOM: u64 = 200 * 1024 * 1024;
 /// So many earlier versions stay, to go back to.
 const KEPT: usize = 2;
 
-/// Nobody deletes a version that's younger than this. It may not be in the state yet.
-const YOUNG: Duration = Duration::from_secs(60 * 60);
+/// Nobody deletes a version that's younger than this. It may not be in the state yet, or somebody still
+/// [needs it](Versions::keep).
+pub const YOUNG: Duration = Duration::from_secs(60 * 60);
 
 /// The programs of Sepulkit. A version may have more files.
 pub mod program {
@@ -361,6 +362,25 @@ impl Versions {
             .collect()
     }
 
+    /// For as long as a version is [young](YOUNG), it stays, and this makes it young again. A command that
+    /// has moved on to a later version may still look for programs in there. `programs` is the folder of
+    /// the version, or one inside it. All others are none of our business. Blocks.
+    pub fn keep(&self, programs: &Path) -> io::Result<()> {
+        let real = |folder: &Path| match fs::canonicalize(folder) {
+            // Then there's nothing left to keep.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            real => real.map(Some),
+        };
+        let (Some(all), Some(programs)) = (real(&self.folder)?, real(programs)?) else {
+            return Ok(());
+        };
+        let inside = programs.strip_prefix(&all).ok();
+        match inside.and_then(|inside| inside.iter().next()) {
+            Some(name) => change_time(&all.join(name), SystemTime::now()),
+            None => Ok(()),
+        }
+    }
+
     /// Deletes everything that none of these states mention, unless it's young or in use. Blocks.
     pub fn tidy_up<'a>(&self, states: impl IntoIterator<Item = &'a State>) {
         let mut used = HashSet::new();
@@ -396,6 +416,24 @@ impl Versions {
             }
         }
     }
+}
+
+/// Says that a folder was changed at this time.
+fn change_time(folder: &Path, time: SystemTime) -> io::Result<()> {
+    let mut options = File::options();
+    #[cfg(unix)]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        // Without this flag, Windows only opens files.
+        let options = options.access_mode(FILE_WRITE_ATTRIBUTES);
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(folder)?.set_modified(time)
 }
 
 fn check_files(folder: &Path, manifest: &Manifest) -> Result<(), String> {
@@ -573,18 +611,7 @@ mod tests {
 
         fn age(&self, name: &str) {
             let folder = self.versions.folder.join(name);
-            let long_ago = SystemTime::now() - YOUNG * 2;
-            #[cfg(unix)]
-            let folder = File::open(folder).unwrap();
-            #[cfg(windows)]
-            let folder = {
-                use std::os::windows::fs::OpenOptionsExt;
-                const BACKUP_SEMANTICS: u32 = 0x0200_0000;
-                let mut options = fs::OpenOptions::new();
-                options.write(true).custom_flags(BACKUP_SEMANTICS);
-                options.open(folder).unwrap()
-            };
-            folder.set_modified(long_ago).unwrap();
+            change_time(&folder, SystemTime::now() - YOUNG * 2).unwrap();
         }
     }
 
@@ -696,6 +723,7 @@ mod tests {
                 problem: None,
                 tries: 0,
                 has_worked: false,
+                undoes: None,
             }),
             ..State::default()
         };
@@ -716,6 +744,26 @@ mod tests {
         rig.age("10.new");
         rig.versions.tidy_up([&state]);
         assert_eq!(rig.names(), ["3", "5", "6", "7", "8", "9"]);
+    }
+
+    /// A command that has moved on may still look for `rg` or `sepulkit` in there.
+    #[test]
+    fn a_version_stays_as_long_as_somebody_needs_it() {
+        let rig = Rig::new();
+        for name in ["1", "2", "3"] {
+            rig.add(name, false);
+            rig.age(name);
+        }
+        let folder = |name: &str| rig.versions.folder.join(name);
+        for programs in [folder("1"), folder("3").join("tools")] {
+            rig.versions.keep(&programs).unwrap();
+        }
+        // Neither of these is a version.
+        for programs in [folder("4"), folder(""), folder("..")] {
+            rig.versions.keep(&programs).unwrap();
+        }
+        rig.versions.tidy_up([]);
+        assert_eq!(rig.names(), ["1", "3"]);
     }
 
     #[test]

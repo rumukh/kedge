@@ -6,6 +6,8 @@
 //! beginning. It goes on in the new version, or here if there's no change after all, and gets a note
 //! that says how it went.
 //!
+//! Nobody waits for commands that can go on in the next host, see [`heir`](crate::heir).
+//!
 //! What the next host has to know is in `host.json`. How a change has ended is something that every
 //! host hears from the supervisor again.
 
@@ -20,9 +22,10 @@ use std::{
 };
 
 use sepulkit_core::{
-    agent::{Delivery, Failure, FailureKind, Prompt, TurnEnd},
+    agent::{Delivery, Prompt, TurnEnd},
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Author, Part, UserMessage},
+    model::{ModelError, ModelErrorKind},
 };
 use sepulkit_link::versions::{
     ChangeEnd, ChangeVersion, ChangeWanted, Decision, RunningCommand, RunningVersion,
@@ -44,6 +47,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    heir,
     host::Host,
     hub::ConnectionId,
     names::{self, Channel},
@@ -79,9 +83,6 @@ pub struct Wish {
     /// The user had a window, so the new version has to show one, too.
     #[serde(default)]
     pub had_window: bool,
-    /// The turn of the agent that has failed in the new version, maybe because of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failed_turn: Option<PromptId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<WishEnd>,
     /// In milliseconds since 1970.
@@ -120,6 +121,8 @@ pub struct Handover {
 struct Inner {
     /// The supervisor wants this host to pause.
     is_pausing: bool,
+    /// The next host takes over commands that are running.
+    takes_commands: bool,
     /// Somebody is taking care of that.
     has_task: bool,
     /// No agent starts anything new.
@@ -147,15 +150,31 @@ pub struct Business {
     pub session: String,
     /// The model is just answering, or something else that takes a moment.
     pub is_waiting: bool,
-    /// The titles of the calls that are running.
-    pub calls: Vec<(ExecutionId, String)>,
+    /// What's running, also in the background.
+    pub calls: Vec<RunningCall>,
     /// Why it isn't saved.
     pub unsaved: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningCall {
+    pub id: ExecutionId,
+    pub title: String,
+    /// Its command could go on in another host.
+    pub can_move: bool,
 }
 
 impl Business {
     fn is_at_rest(&self) -> bool {
         !self.is_waiting && self.calls.is_empty() && self.unsaved.is_none()
+    }
+
+    /// What's left if this next host comes. A session that only waits for commands of that kind is at
+    /// rest, because its agent starts nothing new.
+    fn for_next(self, takes_commands: bool) -> Self {
+        let mut calls = self.calls;
+        calls.retain(|call| !(takes_commands && call.can_move));
+        Self { calls, ..self }
     }
 }
 
@@ -261,26 +280,6 @@ impl Handover {
         notes.collect()
     }
 
-    /// The turn that this agent should go on with. It has failed in a version that's gone, so that
-    /// was probably not the agent's fault.
-    pub fn turn_to_resume(&self, host: &Host, session: SessionId) -> Option<PromptId> {
-        let is_it = |wish: &Wish| {
-            wish.session == Some(session)
-                && wish.request.to != self.own
-                && self.lock().ended.contains_key(&wish.request.id)
-        };
-        let wishes = host.remembered.get().wishes;
-        let mut wishes = wishes.iter().rev().filter(|wish| is_it(wish));
-        let turn = wishes.find_map(|wish| wish.failed_turn)?;
-        let changed = host.remembered.change(|memory| {
-            for wish in memory.wishes.iter_mut().filter(|wish| is_it(wish)) {
-                wish.failed_turn = None;
-            }
-        });
-        // Otherwise it would start again and again.
-        changed.is_ok().then_some(turn)
-    }
-
     // The proof.
 
     fn is_watched(&self) -> bool {
@@ -304,44 +303,44 @@ impl Handover {
         self.look_at_proof(host);
     }
 
+    /// Whether this agent has brought this version, and it's still on probation.
+    fn has_brought_this(&self, host: &Host, session: SessionId) -> bool {
+        self.is_watched() && self.own_wish(host).and_then(|wish| wish.session) == Some(session)
+    }
+
     /// The model has answered, so this agent works in this version.
     pub fn has_answer(&self, host: &Host, session: SessionId) {
-        if self.is_watched() && self.own_wish(host).and_then(|wish| wish.session) == Some(session) {
+        if self.has_brought_this(host, session) {
             self.lock().agent_works = true;
             self.look_at_proof(host);
         }
     }
 
-    /// If the agent that has brought this version can't go on, that may be the fault of the version.
-    pub fn turn_ended(&self, host: &Host, session: SessionId, turn: PromptId, end: &TurnEnd) {
-        if !self.is_watched() || self.own_wish(host).and_then(|wish| wish.session) != Some(session)
-        {
+    /// Nobody has to wait for an agent that has nothing more to do. But if it has failed, a later answer
+    /// still counts, and without one, this version counts all the same after some minutes.
+    pub fn turn_ended(&self, host: &Host, session: SessionId, end: &TurnEnd) {
+        if !matches!(end, TurnEnd::Failed(_)) {
+            self.has_answer(host, session);
+        }
+    }
+
+    /// An agent can't have its answer from the model. As long as this version is on probation, that may
+    /// be its fault. Then nobody's turn should end with that: the agent tries it again after a pause, and
+    /// if this version has to go, the last one goes on with the turn as if nothing had happened.
+    ///
+    /// It has to go if this is the agent that has brought it.
+    pub fn request_failed(&self, host: &Host, session: SessionId, error: &mut ModelError) {
+        if !is_real(error) || !self.is_watched() {
             return;
         }
-        match end {
-            TurnEnd::Failed(failure) if is_real(failure) => {
-                let changed = host.remembered.change(|memory| {
-                    let wishes = memory.wishes.iter_mut();
-                    for wish in wishes.filter(|wish| wish.request.to == self.own) {
-                        wish.failed_turn = Some(turn);
-                    }
-                });
-                if let Err(error) = changed {
-                    tracing::warn!(%error, "couldn't remember which turn has failed");
-                }
-                let problem = format!("The agent can't go on in it. {}", failure.message);
-                tracing::error!("this version has to go: {problem}");
-                if let Some(link) = &self.link {
-                    link.set_phase(Phase::Failed(problem));
-                }
-            }
-            // Without a network or a sign-in, no version would work. A later answer still counts,
-            // and without one, this version counts all the same after some minutes.
-            TurnEnd::Failed(_) => {}
-            _ => {
-                self.lock().agent_works = true;
-                self.look_at_proof(host);
-            }
+        tracing::warn!(%session, %error, "this may be the fault of the new version");
+        error.kind = ModelErrorKind::Unavailable;
+        if self.has_brought_this(host, session) {
+            let problem = format!("The agent can't go on in it. {error}");
+            tracing::error!("this version has to go: {problem}");
+            self.set_phase(Phase::Failed(problem));
+            // What anybody starts now would only be interrupted.
+            self.keep_still(host, true);
         }
     }
 
@@ -421,7 +420,6 @@ impl Handover {
                 session,
                 by,
                 had_window,
-                failed_turn: None,
                 end: None,
                 at: state::now(),
             });
@@ -628,6 +626,13 @@ impl Handover {
         self.lock().is_pausing
     }
 
+    /// What all sessions are doing that keeps this host from ending.
+    fn business(&self, host: &Host) -> Vec<Business> {
+        let takes_commands = self.lock().takes_commands;
+        let all = host.sessions.business().into_iter();
+        all.map(|it| it.for_next(takes_commands)).collect()
+    }
+
     fn has_decision(&self) -> bool {
         self.lock().decision.is_some()
     }
@@ -643,9 +648,13 @@ impl Handover {
     }
 }
 
-/// Whether the version could be the reason. Everything else happens to all versions now and then.
-fn is_real(failure: &Failure) -> bool {
-    matches!(failure.kind, FailureKind::Rejected | FailureKind::Protocol)
+/// Whether the version could be the reason. Everything else happens to all versions now and then. Without
+/// a network or a sign-in, for example, none would work.
+fn is_real(error: &ModelError) -> bool {
+    matches!(
+        error.kind,
+        ModelErrorKind::Rejected | ModelErrorKind::Protocol
+    )
 }
 
 /// For several notes about one change.
@@ -674,11 +683,17 @@ pub async fn hear(host: &Arc<Host>, message: ToHost) {
     match message {
         ToHost::Do {
             order: Order::Pause,
-            ..
+            heir,
         } => {
+            // It can come again with something else, for example if the next host has died.
+            let takes_commands = match &heir {
+                Some(heir) => heir::can_take(heir).await,
+                None => false,
+            };
             let has_task = {
                 let mut inner = handover.lock();
                 inner.is_pausing = true;
+                inner.takes_commands = takes_commands;
                 std::mem::replace(&mut inner.has_task, true)
             };
             if !has_task {
@@ -753,7 +768,7 @@ async fn pause(host: Arc<Host>) {
             );
             handover.keep_still(&host, false);
             let is_there = || {
-                let business = host.sessions.business().into_iter();
+                let business = handover.business(&host).into_iter();
                 let mut left = business.flat_map(Blocker::of);
                 left.any(|left| blockers.contains(&left))
             };
@@ -793,7 +808,7 @@ impl Blocker {
     fn of(business: Business) -> impl Iterator<Item = Self> {
         let calls = business.calls.into_iter();
         let unsaved = business.unsaved.map(|_| Self::Unsaved(business.session));
-        calls.map(|(call, _)| Self::Call(call)).chain(unsaved)
+        calls.map(|call| Self::Call(call.id)).chain(unsaved)
     }
 }
 
@@ -804,7 +819,7 @@ async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<Blocker> 
     let start = Instant::now();
     let mut has_stopped_models = false;
     loop {
-        let business = host.sessions.business();
+        let business = handover.business(host);
         let is_done = |it: &Business| it.round >= round && it.is_at_rest();
         handover.set_phase(match business.iter().all(is_done) {
             true => Phase::Paused,
@@ -816,7 +831,7 @@ async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<Blocker> 
             host.sessions.tell_all(|| Job::StopAsking);
         }
         let commands = business.iter().flat_map(|it| {
-            let calls = it.calls.iter().map(|(_, title)| title.clone());
+            let calls = it.calls.iter().map(|call| call.title.clone());
             let unsaved = it.unsaved.iter();
             let unsaved = unsaved.map(|problem| format!("Save this session: {problem}"));
             calls.chain(unsaved).map(|title| RunningCommand {
@@ -860,8 +875,8 @@ mod words {
         let (from, to) = (&outcome.from.name, &outcome.to.name);
         let what = match (outcome.was_fine, outcome.has_worked) {
             (true, _) => format!(
-                "The version {to} of Sepulkit, which you had brought in, was fine at first. Now it had \
-                 to go, and the version {from} is back."
+                "The version {to} of Sepulkit, which you had brought in, had to go, and the version \
+                 {from} is back. What you've done in the meantime still counts."
             ),
             (false, true) => format!(
                 "The version {to} of Sepulkit had to go again, and the version {from} is back. What \

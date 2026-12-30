@@ -14,6 +14,8 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
+#[cfg(windows)]
+use ahp_types::{notifications::PartialSessionSummary, state::SessionStatus};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::size;
 use gpui_kit::{App, MouseButton, Pixels, Point, Window, point, px, test::TestWindowExt as _};
@@ -25,6 +27,8 @@ use sepulkit_desktop::{
     store::Store,
     view::{frame::Frame, next::Here, pane::Pane},
 };
+#[cfg(windows)]
+use sepulkit_desktop::{key::HostId, link::Update};
 use sepulkit_editor::Part;
 use sepulkit_link::{
     choices::{Choice, What},
@@ -510,11 +514,11 @@ pub async fn until_told(app: &mut Driver, name: &str) {
 }
 
 /// This command won't end before [`release`].
-fn hold(id: &str) {
+pub fn hold(id: &str) {
     tell_the_rig(&format!("{id}.hold"));
 }
 
-fn release(id: &str) {
+pub fn release(id: &str) {
     std::fs::remove_file(data().join(format!("{id}.hold"))).unwrap();
 }
 
@@ -527,7 +531,7 @@ pub async fn start(app: &mut Driver) {
     app.until_editor().await;
 }
 
-async fn choose_folder(app: &mut Driver) {
+pub async fn choose_folder(app: &mut Driver) {
     app.write(&project());
     app.press("enter");
     app.until_pane("folder", |pane, cx| pane.folder(cx).is_some())
@@ -540,7 +544,7 @@ pub async fn send(app: &mut Driver, title: &str, steps: &[Step]) {
 }
 
 /// The first lines of the prompts that wait, and when the agent gets them.
-fn waiting_prompts(pane: &Pane, cx: &App) -> Vec<(String, PendingMessageKind)> {
+pub fn waiting_prompts(pane: &Pane, cx: &App) -> Vec<(String, PendingMessageKind)> {
     let chat = pane.state(cx);
     let waiting = chat.and_then(|chat| chat.queued_messages.as_ref());
     let waiting = waiting.into_iter().flatten().map(|waiting| {
@@ -1784,6 +1788,49 @@ async fn alerts(app: &mut Driver) {
         frame.alerts().is_empty() && state_of(frame, "Work", cx) == Some(State::Quiet)
     })
     .await;
+
+    // An agent can also fail as soon as it works, and its start doesn't take the news back.
+    app.leave().await;
+    let count = 50;
+    let hosts = app.hosts();
+    app.window(|_, cx| {
+        hosts.update(cx, |hosts, cx| {
+            let updates = (0..count).flat_map(short_session);
+            updates.for_each(|update| hosts.take(&HostId::here(), update, cx));
+        });
+    });
+    app.until_it("a notification for each of them", |frame, _| {
+        frame.alerts().len() == count
+    })
+    .await;
+    app.wait(Duration::from_millis(500)).await;
+    assert_eq!(app.frame_now(|frame, _| frame.alerts().len()), count);
+}
+
+/// What the host says about a session whose agent fails right after its start.
+#[cfg(windows)]
+fn short_session(number: usize) -> [Update; 3] {
+    let session = format!("ahp-session:/short-{number}");
+    let summary = json!({
+        "resource": session,
+        "title": "Short",
+        "status": SessionStatus::Idle.bits(),
+        "provider": "sepulkit",
+        "createdAt": "2026-06-10T12:00:00Z",
+        "modifiedAt": "2026-06-10T12:00:00Z",
+    });
+    let change = |status: SessionStatus| Update::SessionChanged {
+        session: session.clone(),
+        changes: Box::new(PartialSessionSummary {
+            status: Some(status.bits()),
+            ..PartialSessionSummary::default()
+        }),
+    };
+    [
+        Update::SessionAdded(serde_json::from_value(summary).unwrap()),
+        change(SessionStatus::InProgress),
+        change(SessionStatus::Error),
+    ]
 }
 
 /// As if this app was installed, so that the page with the settings has everything.

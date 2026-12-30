@@ -14,7 +14,7 @@ on:
         description: Lets the hosts lose something. Then the test has to fail
         type: choice
         default: nothing
-        options: [nothing, memory, handles, threads, processes, files, rest, speed]
+        options: [nothing, memory, handles, threads, processes, files, rest, speed, sessions]
   schedule:
     # In the night to Sunday, and not at the full hour, when everybody else's runs start.
     - cron: "23 1 * * 0"

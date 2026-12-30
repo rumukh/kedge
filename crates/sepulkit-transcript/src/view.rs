@@ -32,6 +32,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use sepulkit_link::memory;
 
 use crate::{
     contents::{self, Read},
@@ -234,10 +235,7 @@ impl Drop for Transcript {
         let document = std::mem::take(&mut self.document);
         let index = self.finding.as_mut().and_then(|it| it.take_index());
         if document.rows().len() > MANY_ROWS {
-            // If there's no thread for it, that's done here.
-            let _ = std::thread::Builder::new()
-                .name("free-transcript".into())
-                .spawn(move || drop((document, index)));
+            memory::free((document, index));
         }
     }
 }
@@ -782,6 +780,13 @@ impl Transcript {
         self.apply(&changes, cx);
     }
 
+    /// Whether a question also has a button that allows everything from now on. Whoever offers that has to
+    /// tell the host about it, see [`Want::ApproveAll`].
+    pub fn set_offers_all(&mut self, offers_all: bool, cx: &mut Context<Self>) {
+        let changes = self.document.set_offers_all(offers_all);
+        self.apply(&changes, cx);
+    }
+
     /// Allows what the agent asks for, as a click on the button does, and only if that would
     /// count. If there are several questions in view, it only shows which one it's about, and
     /// counts the next time. This is meant for a key, and holding that down counts once.
@@ -789,7 +794,12 @@ impl Transcript {
         self.answer(Spot::Approve, window, cx);
     }
 
-    /// The same for the other button.
+    /// The same for the button that allows everything from now on.
+    pub fn approve_all(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.answer(Spot::ApproveAll, window, cx);
+    }
+
+    /// The same for the one that denies it.
     pub fn deny(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.answer(Spot::Deny, window, cx);
     }
@@ -804,7 +814,8 @@ impl Transcript {
         questions.retain(|(_, rows)| rows.clone().any(|row| self.scroll.find(row).is_some()));
         let questions: Vec<Key> = questions.into_iter().map(|(key, _)| key).collect();
         let marked = self.current.filter(|(key, spot)| {
-            let is_visible = matches!(spot, Spot::Approve | Spot::Deny | Spot::Load);
+            let is_answer = matches!(spot, Spot::Approve | Spot::ApproveAll | Spot::Deny);
+            let is_visible = is_answer || *spot == Spot::Load;
             is_visible && questions.contains(key)
         });
         let chosen = match (marked, &questions[..]) {
@@ -912,13 +923,14 @@ impl Transcript {
                     cx.emit(Want::Open(link.target.clone()));
                 }
             }
-            (Spot::Approve | Spot::Deny, Content::Choice(choice)) => {
+            (Spot::Approve | Spot::ApproveAll | Spot::Deny, Content::Choice(choice)) => {
                 if self.ready(key, cx) != Ready::Now {
                     return;
                 }
                 let (turn, call) = (choice.turn.clone(), choice.call.clone());
                 let want = match spot {
                     Spot::Approve => Want::Approve { turn, call },
+                    Spot::ApproveAll => Want::ApproveAll { turn, call },
                     _ => Want::Deny { turn, call },
                 };
                 self.decide(want, cx);
@@ -940,7 +952,7 @@ impl Transcript {
                 }
             }
             (Spot::LoadOlder, _) => self.load_older(cx),
-            (Spot::Approve | Spot::Deny | Spot::Resume, _) => {}
+            (Spot::Approve | Spot::ApproveAll | Spot::Deny | Spot::Resume, _) => {}
             // They need the window, see `touch`.
             (Spot::Entry(_) | Spot::Control(_), _) => {}
         }

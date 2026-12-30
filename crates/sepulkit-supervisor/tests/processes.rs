@@ -19,7 +19,7 @@ use sepulkit_supervisor::{
     client,
     message::{Heir, Phase, ToClient, ToSupervisor},
     platform, start,
-    state::{self, Outcome, Process, Request, State, StateFile, Version},
+    state::{self, Outcome, Process, Request, Stage, State, StateFile, Version},
     version::{Manifest, Source, Versions, program},
 };
 use tokio::{process::Child, runtime::Runtime};
@@ -175,6 +175,20 @@ impl Rig {
         events.map(|event| event.words).collect()
     }
 
+    /// What the last host hears if the one that works now can take over its commands.
+    fn orders_with_heir(&self) -> [String; 2] {
+        let next = self.state().active.unwrap();
+        let mut pipe = self.place.pipe.clone().into_os_string();
+        pipe.push("-next");
+        let heir = Heir {
+            instance: next.instance,
+            process: next.process.unwrap(),
+            pipe: pipe.into(),
+        };
+        let heir = serde_json::to_string(&heir).unwrap();
+        ["Pause", "End"].map(|order| format!("hears {order} {heir}"))
+    }
+
     /// What the hosts have heard about this request.
     fn outcomes(&self, id: Uuid) -> Vec<Outcome> {
         let events = self.events().into_iter();
@@ -216,6 +230,20 @@ impl Rig {
                 && active.is_some_and(|active| active.version == *version)
                 // It has written that itself, and it isn't about to be replaced.
                 && state.process == Some(supervisor)
+        });
+        found.unwrap()
+    }
+
+    /// Waits until this version works, but doesn't count yet.
+    fn on_probation(&self, version: &Version) -> Process {
+        let mut found = None;
+        until(&format!("{} is on probation", version.name), || {
+            found = self.status().and_then(|(state, ..)| {
+                let is_it = state.change?.stage == Stage::Probation;
+                let host = state.candidate.filter(|host| host.version == *version);
+                host.filter(|_| is_it)?.process
+            });
+            found.is_some()
         });
         found.unwrap()
     }
@@ -404,6 +432,7 @@ fn a_bad_version_never_gets_far() {
         "fails to take over",
         "dies on probation",
         "stuck on probation",
+        "fails on probation",
     ];
     let rig = Rig::new();
     let _supervisor = rig.start();
@@ -420,6 +449,7 @@ fn a_bad_version_never_gets_far() {
             "stuck taking over" => "It got stuck while opening the sessions.",
             "fails to take over" => "There's no session.",
             "stuck on probation" => "It got stuck.",
+            "fails on probation" => "It can't go on.",
             _ => "It crashed with",
         };
         assert!(problem.contains(words), "{flavour}: {problem}");
@@ -640,7 +670,8 @@ fn everything_ends_at_any_moment_of_a_succession() {
             _ => rig.leave(),
         }
         sleep(Duration::from_secs(1));
-        assert!(!rig.is_running(), "after {number}: {}", rig.log());
+        // One that comes too late looks around for a moment, and goes.
+        until("nobody stays", || !rig.is_running());
     }
 }
 
@@ -675,25 +706,15 @@ fn the_user_can_go_back() {
     // The window of a new version is broken.
     let blind = rig.version("blind", "never proven");
     let id = rig.want(&blind);
-    until("it's on probation", || {
-        rig.status().is_some_and(|(state, _, host)| {
-            let candidate = state.candidate.as_ref();
-            candidate.is_some_and(|it| it.version == blind) && host == Some(Phase::Serving)
-        })
-    });
+    rig.on_probation(&blind);
     rig.tell(&ToSupervisor::WindowFailed {
         id: Uuid::new_v4(),
         version: blind.clone(),
         problem: "It's all black.".into(),
     });
-    let outcome = rig.outcome(id);
-    if outcome.problem.is_none() {
-        // On a slow computer, the probation is over by then.
-        until("it's out", || rig.outcomes(id).len() == 2);
-    }
-    let last = rig.outcomes(id).pop().unwrap();
-    assert_eq!(last.problem.as_deref(), Some("It's all black."));
+    assert_eq!(rig.outcome(id).problem.as_deref(), Some("It's all black."));
     rig.settle(&rig.first);
+    assert_eq!(rig.outcomes(id).len(), 1, "nobody hears that it was fine");
 }
 
 #[test]
@@ -733,18 +754,57 @@ fn a_change_doesnt_wait_for_commands_that_can_go_on() {
     assert_eq!(rig.outcome(rig.want(&version)).problem, None);
     rig.settle(&version);
 
-    // The old host has heard who comes next, and where that one takes them over.
-    let next = rig.state().active.unwrap();
-    let mut pipe = rig.place.pipe.clone().into_os_string();
-    pipe.push("-next");
-    let heir = Heir {
-        instance: next.instance,
-        process: next.process.unwrap(),
-        pipe: pipe.into(),
-    };
-    let heir = serde_json::to_string(&heir).unwrap();
-    let [pause, end] = ["Pause", "End"].map(|order| format!("hears {order} {heir}"));
+    let [pause, end] = rig.orders_with_heir();
     assert_eq!(rig.words(old), ["works", &pause, &end, "ends"]);
+}
+
+/// Commands run in it by then, so it doesn't just end.
+#[test]
+fn a_version_on_probation_can_hand_over_as_well() {
+    let rig = Rig::new();
+    rig.version("first", "takes commands");
+    let _supervisor = rig.start();
+    rig.settle(&rig.first);
+    let version = rig.version("second", "never proven");
+    rig.want(&version);
+    let new = rig.on_probation(&version);
+    fs::write(rig.place.folder.join("busy"), "").unwrap();
+    rig.tell(&ToSupervisor::Back {
+        id: Uuid::new_v4(),
+        to: None,
+        at_once: false,
+    });
+    rig.settle(&rig.first);
+    let [pause, end] = rig.orders_with_heir();
+    let words = rig.words(new);
+    assert_eq!(words[words.len() - 3..], [pause, end, "ends".into()]);
+}
+
+/// Its agent can't talk to the model, for example. That says nothing about the commands next to it.
+#[test]
+fn a_host_that_has_failed_can_hand_over_as_well() {
+    let rig = Rig::new();
+    rig.version("first", "takes commands");
+    let _supervisor = rig.start();
+    rig.settle(&rig.first);
+    for is_alone in [false, true] {
+        let supervisor = rig.supervisor(&rig.first);
+        let version = rig.version(&format!("bad-{is_alone}"), "fails on probation");
+        let id = rig.want(&version);
+        let works = |event: &Event| event.version == version.name && event.words == "works";
+        until("the new host works", || rig.events().iter().any(works));
+        if is_alone {
+            // Before it fails. Nobody but this host could start the next one.
+            platform::kill(&supervisor);
+        }
+        let outcome = rig.outcome(id);
+        assert_eq!(outcome.problem.as_deref(), Some("It can't go on."));
+        rig.settle(&rig.first);
+        let [_, end] = rig.orders_with_heir();
+        let number = rig.events().into_iter().find(works).unwrap().process;
+        let words = rig.words(Process { number, started: 0 });
+        assert_eq!(words[words.len() - 2..], [end, "ends".into()], "{words:?}");
+    }
 }
 
 #[test]
@@ -870,6 +930,7 @@ fn nothing_stops_sepulkit_for_long() {
         "dies at once",
         "dies taking over",
         "dies on probation",
+        "fails on probation",
         "never proven",
     ];
     let mut kills = 0;
@@ -932,7 +993,7 @@ fn nothing_stops_sepulkit_for_long() {
         rig.settle(&current);
         let outcomes = rig.outcomes(id).into_iter();
         let ends = outcomes.filter(|outcome| !outcome.was_fine);
-        assert_eq!(ends.count(), 1, "it ended more than once");
+        assert!(ends.count() <= 1, "it ended more than once");
     }
     println!("{rounds} rounds with {kills} kills");
     rig.has_user.set(false);

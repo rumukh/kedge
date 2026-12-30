@@ -33,8 +33,8 @@ use ahp_types::{
 };
 use sepulkit_core::{
     agent::{
-        Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal,
-        Status, Taken, TurnEnd,
+        Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal, Taken,
+        TurnEnd,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{self, UserMessage},
@@ -63,7 +63,7 @@ use super::{
 };
 use crate::{
     automations, branches, customizations,
-    handover::Business,
+    handover::{Business, RunningCall},
     history,
     host::Host,
     hub::ConnectionId,
@@ -147,6 +147,9 @@ pub struct Open {
     runs: HashMap<ExecutionId, Running>,
     /// Calls that may run without a question, but only because the user trusts the folder.
     trusted_calls: HashSet<ExecutionId>,
+    /// With which right the user has allowed everything here, as the agent knows it. The outer `None`
+    /// means that they're asked.
+    pub allowed: Option<Option<GrantId>>,
     scratch: Option<PathBuf>,
     wake: Option<Wake>,
     /// Over what goes on in the background.
@@ -308,6 +311,7 @@ impl Open {
             sign_in: 0,
             runs: HashMap::new(),
             trusted_calls: HashSet::new(),
+            allowed: None,
             scratch: None,
             wake: None,
             watch: Watch::default(),
@@ -359,16 +363,22 @@ impl Open {
     }
 
     /// The same for something that nobody waits for.
-    pub fn report(&mut self, input: Input) {
+    pub fn report(&mut self, mut input: Input) {
         self.lift_old_limits();
         let mut ended = None;
+        // If the agent has given it up already, nobody waits for it any more.
+        if let Input::ReplyFailed { request, error } = &mut input
+            && self.asks.remove(request).is_some()
+        {
+            let handover = &self.host.handover;
+            handover.request_failed(&self.host, self.id, error);
+        }
         match &input {
             Input::Refreshed { request, .. } => {
                 self.asks.remove(request);
                 // Clients see what it has cost, and nothing else.
                 self.gauges.is_old = true;
             }
-            Input::ReplyFailed { request, .. } => drop(self.asks.remove(request)),
             Input::Reply {
                 request,
                 event: ReplyEvent::Finished(_),
@@ -477,7 +487,7 @@ impl Open {
             let runs = calls.filter_map(|call| self.runs.get(call));
             runs.for_each(|run| run.cancel.cancel());
             let background = under_way.iter().flat_map(|it| &it.background);
-            background.for_each(|call| self.host.ongoing.stop(*call));
+            background.for_each(|call| _ = self.host.ongoing.stop(*call));
         }
         lost
     }
@@ -587,7 +597,7 @@ impl Open {
                 let was_trusted = self.trusted_calls.remove(&call);
                 let scratch = match self.scratch() {
                     // It was about to run when the user took the trust back.
-                    Ok(_) if was_trusted && !place.trusted => Err(
+                    Ok(_) if was_trusted && !place.trusted && self.allowed.is_none() => Err(
                         "It didn't run, because the user doesn't trust this folder any more. If \
                          you still need it, make the same call again, so that they can approve it."
                             .into(),
@@ -620,7 +630,8 @@ impl Open {
                 }
             }
             // Somebody has been waiting for its end since its call has returned.
-            Action::EndBackground { call } => self.host.ongoing.stop(call),
+            // If it has moved, the agent hears that next.
+            Action::EndBackground { call } => _ = self.host.ongoing.stop(call),
             Action::Wake { at } => self.wake = Some(Wake { at, since: now() }),
         }
     }
@@ -689,27 +700,42 @@ impl Open {
             }
             _ => {}
         }
-        if self.agent.agent().status() == Status::Failed
-            && let Some(turn) = handover.turn_to_resume(&host, self.id)
-            && self.may_resume(turn).is_ok()
-        {
-            self.report(Input::Resume { turn });
-        }
     }
 
     pub fn business(&self) -> Business {
         let calls = self.runs.keys();
         let calls = calls.map(|call| (*call, self.title_of(*call)));
-        // The next version can't take these over yet.
         let background = self.agent.agent().background().iter();
         let background = background.map(|it| (it.call, it.title.clone()));
+        let calls = calls.chain(background).map(|(id, title)| RunningCall {
+            id,
+            title,
+            can_move: self.host.ongoing.can_move(id),
+        });
         Business {
             round: 0,
             session: self.session_uri.clone(),
             is_waiting: self.runs.is_empty() && !self.is_at_rest(),
-            calls: calls.chain(background).collect(),
+            calls: calls.collect(),
             unsaved: self.unsaved.as_ref().map(|it| it.problem.clone()),
         }
+    }
+
+    /// The agent starts nothing new, and calls return whose commands can go on without them.
+    pub fn let_go(&mut self) {
+        self.report(Input::Hold);
+        self.report(Input::Detach);
+    }
+
+    /// The calls whose commands go on without them. `None` as long as another one could still become one
+    /// of them, or if that isn't saved.
+    pub fn on_their_own(&self) -> Option<Vec<ExecutionId>> {
+        let is_attached = |call: &ExecutionId| self.host.ongoing.can_move(*call);
+        if self.runs.keys().any(is_attached) || !self.is_saved() {
+            return None;
+        }
+        let background = self.agent.agent().background().iter();
+        Some(background.map(|it| it.call).collect())
     }
 
     fn title_of(&self, call: ExecutionId) -> String {
@@ -1091,9 +1117,9 @@ impl Open {
                 }
                 _ => None,
             };
-            if let Event::TurnEnded { turn, end, .. } = &event {
+            if let Event::TurnEnded { end, .. } = &event {
                 let host = &self.host;
-                host.handover.turn_ended(host, self.id, *turn, end);
+                host.handover.turn_ended(host, self.id, end);
                 if let TurnEnd::Failed(failure) = end
                     && failure.kind == FailureKind::SignInNeeded
                 {
@@ -1471,6 +1497,7 @@ impl Open {
             started_by: self.marks.started_by.clone(),
             is_paused: self.is_paused(),
             for_agents: self.marks.for_agents,
+            allows_all: self.marks.allow_all.map(|said| said.on),
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),

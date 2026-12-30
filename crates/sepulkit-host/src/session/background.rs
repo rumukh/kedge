@@ -25,6 +25,8 @@ use sepulkit_link::{
     files,
 };
 use sepulkit_tools::{Look, Ongoing};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::{carry_out::Accepted, open::Open, work};
 use crate::{names, rpc::Fault, show::texts};
@@ -46,7 +48,30 @@ pub struct Watch {
     silent: Round,
 }
 
+/// How far the looks at one command have come, for the next host.
+#[derive(Default, Serialize, Deserialize)]
+struct Looks {
+    #[serde(default)]
+    forgotten: Quiet,
+    #[serde(default)]
+    silent: Quiet,
+}
+
 impl Watch {
+    fn looks_at(&self, call: ExecutionId) -> Looks {
+        let quiet = |round: &Round| round.quiet.get(&call).copied().unwrap_or_default();
+        Looks {
+            forgotten: quiet(&self.forgotten),
+            silent: quiet(&self.silent),
+        }
+    }
+
+    /// Goes on where the last host has stopped looking.
+    fn goes_on(&mut self, call: ExecutionId, looks: Looks) {
+        self.forgotten.quiet.insert(call, looks.forgotten);
+        self.silent.quiet.insert(call, looks.silent);
+    }
+
     pub fn next_look(&self) -> Option<Instant> {
         self.forgotten
             .next
@@ -96,7 +121,8 @@ impl Round {
 }
 
 /// For how long a command has done hardly anything.
-#[derive(Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Quiet {
     looks: u32,
     /// How much processor time it had used before that.
@@ -121,35 +147,57 @@ impl Quiet {
 }
 
 impl Open {
-    /// Waits for the ends of what this host still runs, although the session was just opened. That's
-    /// only so if the last one has crashed.
-    pub fn follow(&self, alive: &[ExecutionId]) {
+    /// Waits for the ends of what this host still runs, although the session was just opened. That's so
+    /// if the last host has handed it over, or if the session has crashed.
+    pub fn follow(&mut self, alive: &[ExecutionId]) {
         for call in alive {
             let mut known = self.agent.agent().background().iter();
             if !known.any(|it| it.call == *call) {
                 // That it goes on wasn't saved any more, so the agent doesn't know it.
                 self.host.ongoing.stop(*call);
             }
+            let looks = self.host.ongoing.remembered(*call);
+            let looks = looks.and_then(|looks| serde_json::from_value(looks).ok());
+            self.watch.goes_on(*call, looks.unwrap_or_default());
             work::follow(&self.host, *call, self.reports.clone());
         }
     }
 
-    /// Ends one, or all. That takes a moment.
-    pub fn stop_background(&mut self, only: Option<ExecutionId>, why: Stopped) -> Accepted {
+    /// The next host goes on with looking at what they do.
+    fn remember_looks(&self) {
+        for it in self.agent.agent().background() {
+            let looks = json!(self.watch.looks_at(it.call));
+            self.host.ongoing.remember(it.call, looks);
+        }
+    }
+
+    /// Ends one, or all. That takes a moment. Fails if another host has one of them by now.
+    pub fn stop_background(
+        &mut self,
+        only: Option<ExecutionId>,
+        why: Stopped,
+    ) -> Result<Accepted, Fault> {
         let all = self.agent.agent().background().iter().map(|it| it.call);
         let calls: Vec<ExecutionId> = all
             .filter(|call| only.is_none_or(|only| only == *call))
             .collect();
-        for call in &calls {
-            self.report(Input::StopBackground { call: *call, why });
+        let mut done = match calls.is_empty() {
+            true => Ok(Accepted::Already),
+            false => Ok(Accepted::Done),
+        };
+        for call in calls {
             // The agent only says so when it has saved everything, and that can take as long as it
             // takes.
-            self.host.ongoing.stop(*call);
+            match self.host.ongoing.stop(call) {
+                true => self.report(Input::StopBackground { call, why }),
+                false => {
+                    done = Err(Fault::invalid(
+                        "Sepulkit is just changing to another version. Try again in a moment.",
+                    ));
+                }
+            }
         }
-        match calls.is_empty() {
-            true => Accepted::Already,
-            false => Accepted::Done,
-        }
+        done
     }
 
     /// What one of them has printed lately. It may have ended, and its agent doesn't know that yet.
@@ -176,6 +224,7 @@ impl Open {
     }
 
     pub fn look_at_background(&mut self) {
+        let next_look = self.watch.next_look();
         let agent = self.agent.agent();
         let is_working = agent.turn().is_some();
         let all: Vec<ExecutionId> = agent.background().iter().map(|it| it.call).collect();
@@ -183,7 +232,7 @@ impl Open {
         let awaited: Vec<ExecutionId> = awaited.map(|it| it.call).collect();
         let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
         if is_archived && !is_working && !all.is_empty() {
-            self.stop_background(None, Stopped::Archived);
+            let _ = self.stop_background(None, Stopped::Archived);
         }
 
         let (host, news) = (self.host.clone(), self.watch.news);
@@ -194,13 +243,16 @@ impl Open {
         };
         let forgotten = &mut self.watch.forgotten;
         for call in forgotten.find(&host.ongoing, &all, host.forget, is_needed) {
-            self.stop_background(Some(call), Stopped::Forgotten);
+            let _ = self.stop_background(Some(call), Stopped::Forgotten);
         }
         let silent = &mut self.watch.silent;
         for call in silent.find(&host.ongoing, &awaited, host.silence, |_, _| false) {
             if let Some(parts) = host.ongoing.silence_of(call) {
                 self.report(Input::BackgroundSilent { call, parts });
             }
+        }
+        if self.watch.next_look() != next_look {
+            self.remember_looks();
         }
     }
 

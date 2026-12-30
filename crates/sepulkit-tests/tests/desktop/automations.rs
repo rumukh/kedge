@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ahp_types::state::{AutomationEntry, AutomationRunLifecycle};
+use ahp_types::state::{AutomationEntry, AutomationRunLifecycle, ChatState};
 use gpui_kit::{App, ElementId, SharedString};
 use sepulkit_desktop::{
     automations::Key,
@@ -23,7 +23,10 @@ use crate::{
     driver::{Driver, Part, Test, play as play_with},
     pair::Weather,
     rig::Rig,
-    tests::{asked, install, is_called, state_of, tell_the_rig},
+    tests::{
+        asked, hold, install, is_called, release, send, start, state_of, tell_the_rig,
+        waiting_prompts,
+    },
 };
 
 pub const ALL: &[Test] = &[
@@ -108,6 +111,21 @@ pub const ALL: &[Test] = &[
         until_none(&rig, "Anna");
         part.finish();
     }),
+    ("what_the_user_has_stopped_waits_next_to_a_run", || {
+        let rig = Rig::with_host();
+        let part = Part::start(&rig, "automations/stopped");
+        rig.wait_for_file("stopped");
+        let list = rig.sepulkit(&["list", "--json"]).output().unwrap().stdout;
+        let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+        let session = list[0]["resource"].as_str().unwrap();
+        rig.hold("look");
+        let look = call("run", json!({ "id": "look" }));
+        let look = prompt("Look", &[look, say("Nothing new.")]);
+        let when = "every weekday at 9:00";
+        add(&rig, &["Look", "--when", when, "--session", session, &look]);
+        sepulkit(&rig, &["run", "Look", "--no-wait"]);
+        part.finish();
+    }),
     ("automations_on_other_devices_are_there_too", || {
         with_server(Rights::Full, async |pair| {
             let run = call("run", json!({ "id": "there" }));
@@ -153,6 +171,7 @@ pub fn play(part: &str) {
         "automations/closed" => play_with(close_it),
         #[cfg(windows)]
         "automations/away" => play_with(hear_of_it),
+        "automations/stopped" => play_with(go_on_next_to_it),
         "automations/there" => play_with(use_it_there),
         _ => panic!("nobody knows the part {part}"),
     }
@@ -377,6 +396,36 @@ async fn hear_of_it(app: &mut Driver) {
     let alerts = alerts.iter().map(|it| (&*it.title, &*it.text));
     let expected = [("News", "Two new issues."), ("Anna", "Call Anna.")];
     assert_eq!(alerts.collect::<Vec<_>>(), expected);
+}
+
+async fn go_on_next_to_it(app: &mut Driver) {
+    start(app).await;
+    hold("long");
+    let long = call("run", json!({ "id": "long" }));
+    send(app, "Work", &[long, say("Never.")]).await;
+    app.until_chat("work", |chat| chat.active_turn.is_some())
+        .await;
+    app.write(&prompt("Next", &[say("Here it is.")]));
+    app.press("alt-enter");
+    app.until_pane("waiting prompt", |pane, cx| {
+        waiting_prompts(pane, cx).len() == 1
+    })
+    .await;
+    app.click("stop");
+    let is_idle = |chat: &ChatState| chat.active_turn.is_none();
+    app.until_chat("the end of the turn", is_idle).await;
+    tell_the_rig("stopped");
+    app.until_chat("the run", |chat| chat.active_turn.is_some())
+        .await;
+    // It doesn't come by itself after this turn.
+    app.until_there(("start", 0_usize)).await;
+    assert!(!app.is_there(("when", 0_usize)));
+    app.picture("next-to-a-run");
+    app.click(("start", 0_usize));
+    app.until_there(("when", 0_usize)).await;
+    release("look");
+    app.until_turns(3).await;
+    assert_eq!(app.look(asked), ["Work", "Look", "Next"]);
 }
 
 async fn use_it_there(app: &mut Driver) {

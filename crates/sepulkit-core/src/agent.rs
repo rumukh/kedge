@@ -50,7 +50,8 @@
 //! After a turn that was stopped or has failed, no end of the same work starts another one. Stopping a
 //! turn doesn't stop what goes on in the background, only [somebody](Stopped) who doesn't want that any
 //! more does. After a crash, all of it is gone, and nothing is started again, but the agent hears that,
-//! too. Only what one host has handed over to the next [goes on](Saved::alive).
+//! too. Only what one host has handed over to the next [goes on](Saved::alive), and
+//! [from then on](Input::BackgroundMoved), only that one can stop it.
 //!
 //! # What others do in a session
 //!

@@ -13,6 +13,8 @@
 //! On Linux and macOS, nothing can hide the window. So there, the tests only run if `SEPULKIT_WINDOWS`
 //! says that nobody minds, such as in CI.
 
+#[path = "desktop/allow.rs"]
+mod allow;
 #[path = "desktop/automations.rs"]
 mod automations;
 #[path = "desktop/boards.rs"]
@@ -84,6 +86,8 @@ mod wander;
 mod windows;
 
 fn main() {
+    // As the app itself does it.
+    sepulkit_link::memory::prepare();
     // With this, only the one test runs that's meant for the screen.
     #[cfg(windows)]
     if std::env::var_os(screen::ON_SCREEN).is_none() {
@@ -94,11 +98,18 @@ fn main() {
         return println!("Without SEPULKIT_WINDOWS, no test of the desktop app runs here.");
     }
     match std::env::var(driver::PART) {
+        Ok(part) if part.starts_with("allow/") => allow::play(&part),
         Ok(part) if part.starts_with("automations/") => automations::play(&part),
         Ok(part) if part.starts_with("devices/") => devices::play(&part),
         Ok(part) => tests::play(&part),
         Err(_) => driver::run_all(
-            &[tests::ALL, finding::ALL, automations::ALL, devices::ALL],
+            &[
+                tests::ALL,
+                allow::ALL,
+                finding::ALL,
+                automations::ALL,
+                devices::ALL,
+            ],
             tests::ON_REQUEST,
         ),
     }

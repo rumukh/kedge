@@ -24,7 +24,8 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    args::{Command, ExtensionCommand, How, Origin, QueueChange, Switch},
+    allow_all,
+    args::{Allow, Command, ExtensionCommand, How, Origin, QueueChange, Switch},
     automations,
     calls::{self, Output},
     choices, devices, editor,
@@ -78,7 +79,12 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let hidden = all - list.len();
             list.truncate(limit.unwrap_or(usize::MAX));
             if json {
-                print_json(&list);
+                let list = list.iter().map(|it| {
+                    let mut shown = json!(it);
+                    shown["allowsAll"] = work::allows_all(link, it).into();
+                    shown
+                });
+                print_json(&list.collect::<Vec<_>>());
                 return match is_complete {
                     true => Ok(DONE),
                     false => Err(NOT_ALL.into()),
@@ -100,8 +106,14 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             how,
             prompt,
         } => {
+            if how.allow_all {
+                allow_all::check(link)?;
+            }
             let folder = work::folder(link, folder.as_deref()).await?;
             let talk = work::create(link, &folder, how.id.as_deref()).await?;
+            if how.allow_all {
+                allow_all::change(link, Some(&talk), Some(true)).await?;
+            }
             if prompt.is_empty() {
                 if let Some(model) = &how.model {
                     work::use_model(link, Some(&talk), model).await?;
@@ -138,6 +150,9 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             prompt,
         } => {
             let talk = work::find_session(link, &session).await?;
+            if how.allow_all {
+                allow_all::change(link, Some(&talk), Some(true)).await?;
+            }
             return prompt_and_wait(link, &talk, &prompt, steer, how, json).await;
         }
         Command::Wait {
@@ -391,6 +406,9 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         Command::Automation { what } => return automations::run(link, what, json).await,
         Command::Trust { folder } => trust(link, folder, true, json).await?,
         Command::Untrust { folder } => trust(link, folder, false, json).await?,
+        Command::AllowAll { wish, session } => {
+            allow_all(link, wish.map(Allow::is_on), session.as_deref(), json).await?;
+        }
         Command::Devices { change: None } => devices::list(link, json).await?,
         Command::Devices {
             change: Some(change),
@@ -1153,6 +1171,7 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
             "session": talk.id(),
             "title": link.session(talk)?.title,
             "import": import,
+            "allowsAll": link.host().allows_all_in(&work::extra_of(link, talk)),
             "turns": turns,
             "activeTurn": chat.active_turn,
             "waiting": work::waiting(chat),
@@ -1163,6 +1182,10 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
     let mut page = Page;
     if let Some(problem) = import.and_then(|import| import.problem) {
         page.note(&problem);
+    }
+    if link.host().allows_all_in(&work::extra_of(link, talk)) {
+        let command = format!("{} allow-all", link.program());
+        page.note(&allow_all::describe(link, talk, &command));
     }
     turns.iter().for_each(|turn| show_turn(turn, &mut page));
     if chat.active_turn.is_some() {
@@ -1205,6 +1228,45 @@ async fn trust(link: &mut Link, folder: Option<PathBuf>, trusted: bool, json: bo
         "Not trusted any more"
     };
     line(&format!("{now}: {folder}"));
+    Ok(())
+}
+
+async fn allow_all(
+    link: &mut Link,
+    wish: Option<Option<bool>>,
+    session: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    if (wish, session) == (Some(None), None) {
+        return Err("`reset` is for a session. For all of them, it's either on or off.".into());
+    }
+    let talk = match session {
+        Some(session) => Some(open(link, session).await?),
+        None => None,
+    };
+    if let Some(wish) = wish {
+        allow_all::change(link, talk.as_ref(), wish).await?;
+    }
+    let command = format!("{} allow-all", link.program());
+    let (now, text) = match &talk {
+        Some(talk) => {
+            // What counts there comes with the session, and it's here before the answer.
+            let extra = work::extra_of(link, talk);
+            let text = allow_all::describe(link, talk, &command);
+            (link.host().allows_all_in(&extra), text)
+        }
+        None => (
+            allow_all::for_all(link)?,
+            allow_all::describe_all(link, &command)?,
+        ),
+    };
+    match json {
+        true => {
+            let session = talk.as_ref().map(Talk::id);
+            print_json(&json!({ "session": session, "allowsAll": now }));
+        }
+        false => line(&text),
+    }
     Ok(())
 }
 
@@ -1277,6 +1339,10 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
         line("From here, you can only watch.");
     }
     line(&work::describe_sign_in(link));
+    if host.allows_all == Some(true) {
+        let command = format!("{} allow-all", link.program());
+        line(&allow_all::describe_all(link, &command)?);
+    }
     line(&format!(
         "{} sessions. {working} are working, and {asking} of those ask for your approval.",
         list.len()

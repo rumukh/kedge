@@ -74,7 +74,7 @@ impl Core {
             confirmed,
         };
         let work = async move { door.ask::<CommandDone>(RUN_COMMAND, &request).await };
-        self.spawn(work, |core, done| core.has_run(command, done));
+        self.begin(work, |core, done| core.has_run(command, done));
     }
 
     fn has_run(&mut self, command: Command, done: Result<CommandDone, Failure>) {

@@ -19,7 +19,8 @@ use std::{
 /// model.
 pub const LEAK: &str = "SEPULKIT_TEST_LEAK";
 
-/// With this number, it only happens every so many times. Lost time still gets longer each time.
+/// With this number, it only happens every so many times. That's not for what gets a little more each
+/// time: "rest", "speed" and "sessions".
 pub const LEAK_EVERY: &str = "SEPULKIT_TEST_LEAK_EVERY";
 
 pub const KINDS: &[&str] = &[
@@ -30,6 +31,7 @@ pub const KINDS: &[&str] = &[
     "files",
     "rest",
     "speed",
+    "sessions",
 ];
 
 /// How much "memory" is each time. The memory of a process goes up and down by half a megabyte by
@@ -67,8 +69,8 @@ impl Leak {
         let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
         match &*self.kind {
             "speed" => thread::sleep(Duration::from_micros(10) * count),
-            // See `disturb`.
-            "rest" => {}
+            // See `disturb` and `ballast`.
+            "rest" | "sessions" => {}
             _ if !count.is_multiple_of(self.every) => {}
             "memory" => mem::forget(black_box(vec![1_u8; MEMORY])),
             "handles" => mem::forget(File::open(&self.probe).expect("the program is there")),
@@ -92,6 +94,16 @@ impl Leak {
                 fs::write(file, [0; 1_000]).expect("there's room for one more");
             }
         }
+    }
+
+    /// For "sessions", this is in each reply, a byte more each time. So whatever a prompt adds to the
+    /// file of a session gets larger and larger.
+    pub fn ballast(&self) -> String {
+        let length = match &*self.kind {
+            "sessions" => self.count.load(Ordering::Relaxed),
+            _ => 0,
+        };
+        "x".repeat(length as usize)
     }
 }
 

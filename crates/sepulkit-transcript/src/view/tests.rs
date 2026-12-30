@@ -624,6 +624,31 @@ fn the_button_shows_the_whole_name_of_the_device(cx: &mut TestAppContext) {
     }
 }
 
+/// The start of a command says more than that it's in the background. But a failure stays.
+#[gpui::test]
+fn a_note_goes_before_the_command_does(cx: &mut TestAppContext) {
+    let long = "npm run dev -- --port 5173 --host 0.0.0.0 --open".repeat(3);
+    for (command, code, expected) in [
+        ("npm start", None, [true, true, false]),
+        (&long, None, [true, false, false]),
+        (&long, Some(1), [true; 3]),
+    ] {
+        let mut user = User::new(cx, |chat| {
+            chat.prompt("Go");
+            match code {
+                Some(code) => chat.command(command, "", code, 1000),
+                None => chat.command_in_background(command, "server"),
+            };
+        });
+        let shown = [800.0, 500.0, 300.0].map(|width| {
+            user.cx.simulate_resize(size(px(width), px(600.0)));
+            user.wait(1000);
+            user.button("note").is_some()
+        });
+        assert_eq!(shown, expected, "{command} {code:?}");
+    }
+}
+
 /// Its title isn't visible any more, and what comes and goes beside the buttons moves nothing.
 #[gpui::test]
 fn the_end_of_a_long_question_says_where_it_is(cx: &mut TestAppContext) {
@@ -782,6 +807,48 @@ fn the_app_can_answer_for_the_user(cx: &mut TestAppContext) {
     assert!(matches!(&wants[..], [Want::Approve { .. }]), "{wants:?}");
     user.wait(3000);
     assert_eq!(user.answer(true), []);
+}
+
+/// The same rules are for the button that allows everything from now on, and for its key.
+#[gpui::test]
+fn everything_is_allowed_with_one_click(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    let press_key = |user: &mut User| {
+        let transcript = user.transcript.clone();
+        user.cx.update(|window, cx| {
+            transcript.update(cx, |transcript, cx| transcript.approve_all(window, cx));
+        });
+        user.cx.run_until_parked();
+        user.wants()
+    };
+    user.wait(3000);
+    assert_eq!(user.button("ApproveAll"), None);
+    assert_eq!(press_key(&mut user), []);
+
+    user.update(|transcript, cx| transcript.set_offers_all(true, cx));
+    user.press("ApproveAll");
+    assert_eq!(user.wants(), [], "that was too early");
+    user.wait(1000);
+    user.press("ApproveAll");
+    let wants = user.wants();
+    let [want @ Want::ApproveAll { .. }] = &wants[..] else {
+        panic!("{wants:?}");
+    };
+    assert!(
+        user.find("Allowing").is_none(),
+        "that's a label, and no text"
+    );
+    user.press("ApproveAll");
+    user.press("Deny");
+    assert_eq!(user.wants(), [], "one answer is enough");
+    user.update(|transcript, cx| transcript.failed(want, "No connection".into(), cx));
+    assert_eq!(press_key(&mut user), [], "that was too early");
+    user.wait(3000);
+    let wants = press_key(&mut user);
+    assert!(matches!(&wants[..], [Want::ApproveAll { .. }]), "{wants:?}");
 }
 
 /// Each press is about what the user sees at that moment.

@@ -434,7 +434,7 @@ impl Core {
                 let session = session.clone();
                 async move { link.mark_read(&session, true).await }
             };
-            self.spawn(mark, move |core, done| {
+            self.begin(mark, move |core, done| {
                 if let Err(problem) = done {
                     tracing::warn!("can't mark a session as read: {problem}");
                     // It may be that the user has just lost the right to do that.

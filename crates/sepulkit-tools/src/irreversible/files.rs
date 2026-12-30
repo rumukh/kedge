@@ -545,6 +545,11 @@ pub fn duplicated(name: &str, arguments: &[String]) -> Option<Moved> {
             plain(arguments, "-e -f --rsh --filter --exclude --include"),
             None,
         ),
+        "robocopy" => {
+            is_itself = true;
+            let mut paths = folders_of(arguments).into_iter().map(Into::into);
+            (paths.next().into_iter().collect(), paths.next())
+        }
         "cp" | "install" | "ln" => {
             let values = "-t -S -m -o -g --target-directory --mode --suffix";
             let to = value(arguments, &["-t", "--target-directory"]);

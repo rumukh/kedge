@@ -2666,6 +2666,9 @@ fn nobody_gets_around_a_limit_by_setting_up_the_next_one() {
     assert!(!world.one().is_visible());
     world.set_up("b", "c", "today at 15:00", Some(200));
     world.set_up("b", "d", "today at 16:00", Some(200));
+    world.go_on_until(world.at("2027-01-04T14:30"));
+    let next = world.host.next(world.now);
+    assert_eq!(next, Some(world.at("2027-01-04T15:00")), "it keeps busy");
     world.go_on_until(world.at("2027-01-04T15:01"));
     world.set_up("c", "e", "tomorrow at 9:00", Some(200));
     world.go_on_until(world.at("2027-01-04T22:00"));

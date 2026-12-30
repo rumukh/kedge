@@ -46,6 +46,7 @@ pub struct Context<'a> {
     pub failure: Option<u32>,
     pub device: Option<&'a str>,
     pub is_view_only: bool,
+    pub offers_all: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -588,6 +589,7 @@ impl Item {
                     call: id,
                     device,
                     is_view_only: context.is_view_only,
+                    offers_all: context.offers_all,
                     known,
                     answer: (approve.0 || deny.0).then_some(approve.0),
                     problem: approve.1.or(deny.1),

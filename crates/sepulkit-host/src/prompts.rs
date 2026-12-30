@@ -666,6 +666,22 @@ mod tests {
         assert_eq!(shown["_meta"], expected);
     }
 
+    /// The user has clicked on "Send it now instead". So it's their decision that something else stops for it.
+    #[test]
+    fn the_user_can_want_the_prompt_of_an_agent_now() {
+        let read = || {
+            let message = json!({ "text": "hi", "origin": { "kind": "agent" } });
+            read_json("turn-1", message).unwrap()
+        };
+        let waiting = read();
+        let mut again = read();
+        keep_sender(&mut again, &waiting);
+        assert!(again.from_agent, "it has only come twice");
+        again.delivery = Delivery::Steer;
+        keep_sender(&mut again, &waiting);
+        assert!(!again.from_agent);
+    }
+
     #[test]
     fn a_waiting_prompt_keeps_its_sender_until_somebody_changes_it() {
         let waiting = from_extension("tidy", "Go on");

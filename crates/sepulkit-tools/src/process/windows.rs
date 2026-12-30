@@ -8,7 +8,7 @@ use std::{
     mem::{size_of, size_of_val, zeroed},
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle},
     },
     path::Path,
     ptr::{null, null_mut},
@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
@@ -44,7 +45,7 @@ use windows_sys::Win32::{
             GetCurrentThread, GetExitCodeProcess, GetPriorityClass, GetThreadPriority,
             IDLE_PRIORITY_CLASS, INFINITE, InitializeProcThreadAttributeList,
             NORMAL_PRIORITY_CLASS, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResetEvent, ResumeThread,
             STARTF_USECOUNTCHARS, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, SetPriorityClass,
             SetThreadPriority, THREAD_PRIORITY_HIGHEST, TerminateProcess,
             UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
@@ -53,8 +54,8 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, PIPE_SIZE,
-    Variables, Watch, keep, next_measure,
+    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, Outcome, PATIENCE, PAUSE,
+    PIPE_SIZE, Paused, Variables, Watch, keep, next_measure,
 };
 
 mod job;
@@ -91,6 +92,20 @@ pub struct Running {
     message: Option<OwnedHandle>,
     notes: Incoming,
     output: Incoming,
+}
+
+/// See [`Packed`](super::Packed).
+#[derive(Serialize, Deserialize)]
+pub struct Parts {
+    #[serde(default)]
+    goes_ahead: bool,
+    family: job::Parts,
+}
+
+/// Until when the command of a program has to begin, or when it has.
+enum Start {
+    Until(Instant),
+    At(Instant),
 }
 
 impl Running {
@@ -233,27 +248,35 @@ impl Running {
         longest_start: Duration,
         progress: impl Fn(&[u8]) -> Progress,
         watch: Watch,
-    ) -> io::Result<Finished> {
+    ) -> io::Result<Outcome> {
+        let _ahead = Ahead::new();
+        settle();
+        let start = Start::Until(Instant::now() + longest_start);
+        self.family.begin();
+        let message = match self.message.take() {
+            Some(pipe) => Some(Outgoing::start(pipe, message)?),
+            None => None,
+        };
+        self.follow(start, Vec::new(), message, progress, watch)
+    }
+
+    fn follow(
+        mut self,
+        mut start: Start,
+        mut notes: Vec<u8>,
+        mut message: Option<Outgoing>,
+        progress: impl Fn(&[u8]) -> Progress,
+        watch: Watch,
+    ) -> io::Result<Outcome> {
         let Watch {
             limit,
             stop,
             output,
             used,
         } = watch;
-        let _ahead = Ahead::new();
-        settle();
-        let start_until = Instant::now() + longest_start;
-        // When its command has begun.
-        let mut begun = None;
         let started = Instant::now();
         let mut next_look = started + LOOK_INTERVAL;
         let mut measure_at = next_measure(started, started);
-        self.family.begin();
-        let mut notes = Vec::new();
-        let mut message = match self.message.take() {
-            Some(pipe) => Some(Outgoing::start(pipe, message)?),
-            None => None,
-        };
         self.notes.start();
         self.output.start();
         // When to take more output, and when to say that there's nothing new.
@@ -263,7 +286,10 @@ impl Running {
         let mut end = loop {
             let now = Instant::now();
             let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
-            let deadline = begun.map_or(start_until, |begun| limit.end(begun));
+            let deadline = match start {
+                Start::Until(until) => until,
+                Start::At(begun) => limit.end(begun),
+            };
             let is_over = deadline <= now;
             if next_look <= now {
                 // They'll be ended with the others anyway. But if this process is killed before
@@ -293,8 +319,11 @@ impl Running {
             };
             // If several are ready, the first one wins. A program that floods us with output
             // can't keep us from noticing the others.
-            let mut handles = vec![self.process.as_raw_handle(), stop.0.as_raw_handle()];
+            let mut handles = vec![self.process.as_raw_handle(), stop.now.as_raw_handle()];
             handles.extend(self.notes.event());
+            // If one of these is ready, there may be nothing left to pause.
+            let pause_at = matches!(start, Start::At(_)).then_some(handles.len());
+            handles.extend(pause_at.map(|_| stop.pause.as_raw_handle()));
             handles.extend(self.output.event());
             let message_at = handles.len();
             let outgoing = message.as_ref().filter(|_| self.is_plain);
@@ -309,6 +338,29 @@ impl Running {
                     break End::Exited(code.cast_signed());
                 }
                 Some(1) => break End::Stopped,
+                Some(at) if Some(at) == pause_at && is_over => break End::TimedOut,
+                Some(at) if Some(at) == pause_at => {
+                    stop.has_paused();
+                    // The next host looks for them, too. But if nobody has the program for a moment,
+                    // only those that were found end.
+                    self.family.look_for_strays(true);
+                    self.notes.pause(|bytes| keep(&mut notes, bytes));
+                    self.output.pause(|bytes| output(Some(bytes)));
+                    output(None);
+                    if let Progress::Done { code, .. } = progress(&notes) {
+                        break End::Exited(code);
+                    }
+                    let ran = match start {
+                        Start::Until(_) => Duration::ZERO,
+                        Start::At(begun) => begun.elapsed(),
+                    };
+                    let running = Box::new(self);
+                    return Ok(Outcome::Paused(Paused {
+                        running,
+                        notes,
+                        ran,
+                    }));
+                }
                 // Closing it says that there's no more.
                 Some(at) if at == message_at => message = None,
                 Some(2) if self.notes.event().is_some() => {
@@ -316,8 +368,8 @@ impl Running {
                     match progress(&notes) {
                         Progress::Starting => {}
                         Progress::Running { .. } => {
-                            if begun.is_none() {
-                                begun = Some(Instant::now());
+                            if let Start::Until(_) = start {
+                                start = Start::At(Instant::now());
                                 self.go_ahead(false);
                             }
                         }
@@ -361,12 +413,56 @@ impl Running {
         }
         self.output.take_rest(|bytes| output(Some(bytes)));
         output(None);
-        Ok(Finished {
+        Ok(Outcome::Finished(Finished {
             end,
             notes,
             survivors,
             left_running,
+        }))
+    }
+
+    pub(super) fn pack<'a>(&'a self, things: &mut Vec<BorrowedHandle<'a>>) -> Parts {
+        let pipes = [&self.notes, &self.output].map(|it| it.pipe.as_handle());
+        things.push(self.process.as_handle());
+        things.extend(pipes);
+        Parts {
+            goes_ahead: self.goes_ahead,
+            family: self.family.pack(things),
+        }
+    }
+
+    pub(super) fn unpack(
+        parts: Parts,
+        next: &mut impl FnMut() -> io::Result<OwnedHandle>,
+    ) -> io::Result<Self> {
+        let (process, notes, output) = (next()?, next()?, next()?);
+        let (notes, output) = (Incoming::new(notes)?, Incoming::new(output)?);
+        Ok(Self {
+            // Goes last. From then on, dropping it ends the program.
+            family: Family::unpack(parts.family, next)?,
+            process,
+            goes_ahead: parts.goes_ahead,
+            is_plain: false,
+            message: None,
+            notes,
+            output,
         })
+    }
+
+    pub(super) fn let_go(mut self) {
+        self.family.let_go();
+    }
+}
+
+impl Paused {
+    /// Goes on where [`Running::finish`] has paused.
+    pub fn finish(self, progress: impl Fn(&[u8]) -> Progress, watch: Watch) -> io::Result<Outcome> {
+        let _ahead = Ahead::new();
+        let now = Instant::now();
+        let begun = now.checked_sub(self.ran).unwrap_or(now);
+        let start = Start::At(begun);
+        self.running
+            .follow(start, self.notes, None, progress, watch)
     }
 }
 
@@ -433,16 +529,35 @@ impl Drop for Ahead {
 }
 
 /// Interrupts [`Running::finish`] from another thread.
-pub struct Stop(OwnedHandle);
+pub struct Stop {
+    now: OwnedHandle,
+    pause: OwnedHandle,
+}
 
 impl Stop {
     pub fn new() -> io::Result<Stop> {
-        event().map(Stop)
+        Ok(Stop {
+            now: event()?,
+            pause: event()?,
+        })
     }
 
     pub fn fire(&self) {
         // SAFETY: The handle is valid for as long as `self` lives.
-        unsafe { SetEvent(self.0.as_raw_handle()) };
+        unsafe { SetEvent(self.now.as_raw_handle()) };
+    }
+
+    /// The program goes on, but nobody looks after it any more. That only happens once its command
+    /// runs, and not if it's just ending.
+    pub fn pause(&self) {
+        // SAFETY: As above.
+        unsafe { SetEvent(self.pause.as_raw_handle()) };
+    }
+
+    /// The next pause needs another call.
+    fn has_paused(&self) {
+        // SAFETY: As above.
+        unsafe { ResetEvent(self.pause.as_raw_handle()) };
     }
 }
 
@@ -520,6 +635,13 @@ impl Incoming {
         };
         receive(&self.transfer.buffer[..length]);
         length
+    }
+
+    /// Doesn't ask for more any longer. Hands over what has just come.
+    fn pause(&mut self, receive: impl FnOnce(&[u8])) {
+        if let Some(length) = self.transfer.cancel(&self.pipe) {
+            receive(&self.transfer.buffer[..length]);
+        }
     }
 
     /// Hands over what's in the pipe, without waiting for more.
@@ -617,12 +739,14 @@ impl Transfer {
         (worked != 0).then_some(length as usize)
     }
 
-    fn cancel(&mut self, pipe: &OwnedHandle) {
-        if self.is_pending {
-            // SAFETY: As in `result`, which then waits until Windows no longer uses the buffer.
-            unsafe { CancelIoEx(pipe.as_raw_handle(), &*self.state) };
-            self.result(pipe);
+    /// Returns the number of bytes if it was faster than this.
+    fn cancel(&mut self, pipe: &OwnedHandle) -> Option<usize> {
+        if !self.is_pending {
+            return None;
         }
+        // SAFETY: As in `result`, which then waits until Windows no longer uses the buffer.
+        unsafe { CancelIoEx(pipe.as_raw_handle(), &*self.state) };
+        self.result(pipe)
     }
 }
 
