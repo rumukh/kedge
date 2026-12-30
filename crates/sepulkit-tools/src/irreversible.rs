@@ -22,6 +22,7 @@ use std::{
 
 use crate::{paths, trust::OwnSettings};
 
+mod base64;
 mod bash;
 mod cmd;
 mod code;

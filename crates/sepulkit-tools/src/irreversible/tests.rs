@@ -28,6 +28,7 @@ const TEMPORARY: &str = if cfg!(windows) {
 };
 
 static OWN_SETTINGS: OnceLock<OwnSettings> = OnceLock::new();
+static START: OnceLock<Start> = OnceLock::new();
 
 fn ask(language: Language, command: &str) -> Option<String> {
     ask_where(&everything_exists, language, command)
@@ -72,7 +73,8 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
         scratch: Some(&home.join(".sepulkit/scratch/mine")),
         folder: &home.join("project"),
         variable: &variable,
-        start: &Start::of(&variable),
+        // It looks for the real home folder, and macOS takes long for each look at something in `/home`.
+        start: START.get_or_init(|| Start::of(&variable)),
         own_settings: OWN_SETTINGS.get_or_init(|| {
             let copilot = home.join(".copilot");
             OwnSettings::new(vec![
@@ -1008,6 +1010,7 @@ fn replacing_outside() {
         [IO.File]::WriteAllText("$HOME\notes.txt", 'x')         ## outside
         [IO.File]::Copy('a.txt', "$HOME\notes.txt", $true)      ## outside
         iwr https://example.com -OutFile ~\notes.txt            ## outside
+        wget https://example.com -OutFile ~\notes.txt           ## outside
         cmd /c "echo x > ..\notes.txt"                          ## outside
         "#,
     );

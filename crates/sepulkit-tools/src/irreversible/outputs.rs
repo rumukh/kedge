@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use super::{
-    Kind, Language, SOME, UNKNOWN,
+    Kind, Language, SOME, UNKNOWN, base64,
     files::{Parameters, found, new_items, one_of, plain, value, within},
     network,
     programs::find_option,
@@ -137,6 +137,32 @@ impl Walker<'_> {
                 folder.map_or_else(unknown, |folder| vec![folder])
             }
             ".trim" | ".trimend" | ".tostring" => first(),
+            // It's still the same text, whatever it's written in.
+            ".getbytes" | ".getstring" if arguments.len() == 2 => arguments[1..].to_vec(),
+            "[convert]::tobase64string" => {
+                let encoded = |text: &String| match text.contains(UNKNOWN) {
+                    true => text.clone(),
+                    false => base64::encoded_for_powershell(text),
+                };
+                arguments.iter().take(1).map(encoded).collect()
+            }
+            "[convert]::frombase64string" => {
+                let decoded = arguments.first().and_then(|text| base64::decoded(text));
+                decoded.map_or_else(derived, |text| vec![text])
+            }
+            "base64" => {
+                let given = self.texts(&plain(arguments, "-w -b -i -o"));
+                let text = given.unwrap_or_else(|| input.to_vec()).join("\n");
+                let options = ["-d", "-D", "--decode"];
+                let is_back = options
+                    .iter()
+                    .any(|it| find_option(arguments, it).is_some());
+                match is_back {
+                    true => base64::decoded(&text).map_or_else(derived, |text| vec![text]),
+                    false if text.is_empty() || text.contains(UNKNOWN) => derived(),
+                    false => vec![base64::encoded(text.as_bytes())],
+                }
+            }
             ".getenumerator" => arguments.to_vec(),
             // An object for a file or a folder stands for its path.
             "[io.fileinfo]::new" | "[io.directoryinfo]::new" => absolute(first()),

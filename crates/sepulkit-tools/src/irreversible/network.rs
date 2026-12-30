@@ -8,6 +8,8 @@
 //! stands for its computer. So it can go through pipes, variables and files, and still says where it's
 //! from when it gets to a shell.
 
+use std::net::Ipv4Addr;
+
 use super::{
     UNKNOWN,
     files::{Parameters, harms, plain, value, values, within},
@@ -80,6 +82,7 @@ pub fn loaded(name: &str, arguments: &[String]) -> Option<Loaded> {
         "nc" | "ncat" | "netcat" => words(name, arguments).into_iter().take(1).collect(),
         "gh" => match *words(name, arguments) {
             ["api", ..] | ["gist", "view", ..] => vec!["github.com"],
+            ["release", "download", ..] if has("-O") || has("--output") => vec!["github.com"],
             _ => return None,
         },
         "sepulkit" => match *words(name, arguments) {
@@ -93,7 +96,7 @@ pub fn loaded(name: &str, arguments: &[String]) -> Option<Loaded> {
     let computer = match &*computers {
         [] if !is_unclear() => return None,
         [] => "",
-        computers => computers.iter().find(|computer| !is_private(computer))?,
+        computers => computers.iter().find(|computer| !is_own(computer))?,
     };
 
     let from_address = |folder: &str| -> Vec<String> {
@@ -132,6 +135,7 @@ pub fn loaded(name: &str, arguments: &[String]) -> Option<Loaded> {
             Some(file) => vec![within(&folder(&["-d", "--dir"]), &file)],
             None => from_address(&folder(&["-d", "--dir"])),
         },
+        "gh" => values(arguments, &["-O", "--output"]),
         // The file comes behind the address.
         "certutil" | "bitsadmin" => {
             let mut rest = arguments.iter().skip_while(|it| !it.contains("://"));
@@ -176,6 +180,11 @@ pub fn unpacked(name: &str, arguments: &[String]) -> Option<String> {
             to.or_else(|| paths.next()).or_else(own)
         }
         "[io.compression.zipfile]::extracttodirectory" => arguments.get(1).cloned(),
+        "gh" if downloads(arguments) => {
+            let has_name = ["-O", "--output"].map(|it| find_option(arguments, it));
+            let folder = value(arguments, &["-D", "--dir"]).unwrap_or_else(here);
+            has_name.iter().all(Option::is_none).then_some(folder)
+        }
         "git" | "gh" => {
             let (address, folder) = cloned(name, arguments)?;
             let own = || {
@@ -185,6 +194,29 @@ pub fn unpacked(name: &str, arguments: &[String]) -> Option<String> {
             folder.or_else(own)
         }
         _ => None,
+    }
+}
+
+/// `gh release download`. What `gh run download` gets, the user's own repository has built.
+fn downloads(arguments: &[String]) -> bool {
+    words("gh", arguments).starts_with(&["release", "download"])
+}
+
+/// After this, nothing in the folder comes straight from the network any more: a program has made it, or
+/// a package manager or a build tool has been in there. These run what's in there anyway.
+pub fn built(name: &str, arguments: &[String]) -> Option<String> {
+    const BUILDING: &str = "cmake ninja meson mvn gradle composer bundle msbuild swift zig mix rake \
+         task tox nox";
+    let words = words(name, arguments);
+    let builds = || {
+        let is_known = programs::builds(name) || BUILDING.split_whitespace().any(|it| it == name);
+        is_known && !programs::makes_nothing(name, arguments)
+    };
+    match name {
+        "docker" | "podman" | "gh" => None,
+        "venv" | "virtualenv" => plain(arguments, "-p --python --prompt").into_iter().next(),
+        "uv" if words.first() == Some(&"venv") => Some((*words.get(1).unwrap_or(&".venv")).into()),
+        _ => builds().then(|| ".".into()),
     }
 }
 
@@ -208,6 +240,8 @@ fn cloned(name: &str, arguments: &[String]) -> Option<(String, Option<String>)> 
 pub fn cloned_from(name: &str, arguments: &[String]) -> Option<String> {
     if !["git", "gh"].contains(&name) {
         return None;
+    } else if name == "gh" && downloads(arguments) {
+        return Some("github.com".into());
     }
     let (address, _) = cloned(name, arguments)?;
     let computer = match address.split_once("://") {
@@ -221,31 +255,82 @@ pub fn cloned_from(name: &str, arguments: &[String]) -> Option<String> {
             Some(name).filter(|name| name.len() > 1)?
         }
     };
-    let is_far = !is_private(computer) && !computer.contains(['/', '\\', UNKNOWN]);
+    let is_far = !is_own(computer) && !computer.contains(['/', '\\', UNKNOWN]);
     is_far.then(|| computer.into())
 }
 
-/// Whether a program runs or installs a file that's among its arguments. Those that get their packages
-/// themselves are among them, because they also take one that's already there.
-pub fn starts_files(name: &str) -> bool {
-    const STARTING: &str = "msiexec add-appxpackage add-appxprovisionedpackage dpkg rpm installer java \
-         cscript wscript mshta regsvr32 rundll32 import-module apt apt-get dnf yum zypper pacman";
-    STARTING.split_whitespace().any(|it| it == name)
+/// Whether a computer belongs to the user, as far as its name says that. Only in the own network, one
+/// has a name without a dot. Tailscale has its own names and addresses.
+fn is_own(computer: &str) -> bool {
+    let is_shared = |it: Ipv4Addr| it.octets()[0] == 100 && it.octets()[1] & 0xc0 == 64;
+    let has_dot = computer.contains(['.', ':', UNKNOWN]) || computer.is_empty();
+    is_private(computer)
+        || !has_dot
+        || computer.ends_with(".ts.net")
+        || computer.parse().is_ok_and(is_shared)
+}
+
+/// The files among the arguments that a program runs or installs. Package managers get theirs
+/// themselves, but they also take one that's already there.
+pub fn started_files(name: &str, arguments: &[String]) -> Vec<String> {
+    const STARTING: &str = "msiexec add-appxpackage add-appxprovisionedpackage installer cscript \
+         wscript mshta regsvr32 rundll32 import-module add-type [reflection.assembly]::loadfrom \
+         [reflection.assembly]::loadfile";
+    let has = |options: &[&str]| {
+        let mut options = options.iter();
+        options.any(|option| find_option(arguments, option).is_some())
+    };
+    let starts = match name {
+        "java" => return values(arguments, &["-jar", "-cp", "-classpath"]),
+        "dpkg" => has(&["-i", "--install", "--unpack"]),
+        "rpm" => installs_rpm(arguments),
+        "pacman" => has(&["-U", "--upgrade"]),
+        "apt" | "apt-get" | "dnf" | "yum" | "zypper" => installs(name, arguments),
+        _ => STARTING.split_whitespace().any(|it| it == name),
+    };
+    let given = arguments.iter().filter(|_| starts);
+    given.cloned().collect()
+}
+
+/// `apt install` and `yum localinstall`
+fn installs(name: &str, arguments: &[String]) -> bool {
+    words(name, arguments)
+        .iter()
+        .any(|it| it.ends_with("install"))
+}
+
+/// `rpm -Uvh`, but not `rpm -qip` or `rpm --import`
+fn installs_rpm(arguments: &[String]) -> bool {
+    let is_it = |it: &String| {
+        it.starts_with(['-']) && it[1..].starts_with(['i', 'U', 'F'])
+            || ["--install", "--upgrade", "--freshen"].contains(&&**it)
+    };
+    arguments.iter().any(is_it)
 }
 
 /// The computer from which a program gets what it runs, if that's among its arguments.
 pub fn started_from(name: &str, arguments: &[String]) -> Option<String> {
-    const STARTING: [&str; 5] = ["deno", "msiexec", "mshta", "regsvr32", "add-appxpackage"];
     let is_address = |it: &&String| it.contains("http://") || it.contains("https://");
     let address = arguments.iter().find(is_address)?;
     let is_it = match name {
-        "deno" => words(name, arguments).starts_with(&["run", address]),
-        _ => STARTING.contains(&name),
+        "deno" | "uv" | "pipx" => words(name, arguments).starts_with(&["run", address]),
+        "msiexec" | "mshta" | "regsvr32" | "add-appxpackage" => true,
+        "rpm" => installs_rpm(arguments),
+        "dnf" | "yum" | "zypper" => installs(name, arguments),
+        _ => false,
     };
     // `/i:https://a.example/x`
     let at = address.find("http").filter(|_| is_it)?;
     let computer = computer(&address[at..]);
-    (!is_private(computer)).then(|| computer.into())
+    (!is_own(computer)).then(|| computer.into())
+}
+
+/// Whether a program shows a file with this name, and doesn't run it.
+pub fn is_document(file: &str) -> bool {
+    const ENDS: &str = "html htm pdf png jpg jpeg gif svg webp bmp ico txt md csv tsv json xml yaml \
+         yml log zip tar gz tgz 7z rar mp3 mp4 wav avi mov docx xlsx pptx rtf odt epub";
+    let end = file.rsplit_once('.').map(|(_, end)| end.to_lowercase());
+    end.is_some_and(|end| ENDS.split_whitespace().any(|it| it == end))
 }
 
 #[cfg(test)]
