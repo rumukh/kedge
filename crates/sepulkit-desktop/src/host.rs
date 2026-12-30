@@ -497,6 +497,22 @@ impl Host {
         trusted.any(|trusted| self.paths.is_in(folder, &trusted))
     }
 
+    /// Whether nothing asks in the sessions there, unless one of them says something else.
+    pub fn allows_all(&self) -> bool {
+        self.allows_all_in(&SessionExtra::default())
+    }
+
+    pub fn allows_all_in(&self, session: &SessionExtra) -> bool {
+        let about = self.about.as_ref();
+        about.is_some_and(|about| about.allows_all_in(session))
+    }
+
+    /// Whether the user can choose that there. An older host doesn't know it yet.
+    pub fn can_allow_all(&self) -> bool {
+        let about = self.about.as_ref();
+        self.can_change() && about.is_some_and(|about| about.allows_all.is_some())
+    }
+
     // Models.
 
     pub fn model(&self, id: &str) -> Option<&SessionModelInfo> {

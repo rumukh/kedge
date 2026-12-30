@@ -28,8 +28,8 @@ use sepulkit_link::{
         Rights, STOP_PAIRING, StartPairing, StopPairing, TakenBack,
     },
     extension::{
-        self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, ReadImage, SmallerImage,
-        StartSignIn, TrustFolder, UseModel,
+        self, ALLOW_ALL, AllowAll, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession,
+        ReadImage, SmallerImage, StartSignIn, TrustFolder, UseModel,
     },
     files,
     remote::key::DeviceId,
@@ -398,6 +398,15 @@ impl Link {
             choice: is_on.into(),
         };
         self.request::<Value>(CHOOSE, params).await.map(drop)
+    }
+
+    /// Whether nothing asks the user in a session, or with [`HOST`] in all of them. See [`ALLOW_ALL`].
+    pub async fn allow_all(&self, channel: &str, on: Option<bool>) -> Done {
+        let params = AllowAll {
+            channel: channel.to_owned(),
+            on,
+        };
+        self.request::<Value>(ALLOW_ALL, params).await.map(drop)
     }
 
     /// How it goes on is in the state of the host.

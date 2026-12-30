@@ -306,7 +306,7 @@ pub fn in_the_background(work: impl AsyncFnOnce()) {
     runtime.unwrap().block_on(work());
 }
 
-fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
+pub fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
     in_the_background(async || {
         let pair = Pair::with_rights(rights).await;
         pair.laptop.start_host();
@@ -361,7 +361,7 @@ async fn make_code(owner: &Follower) -> String {
 }
 
 /// The host on the other device.
-fn server<'a>(frame: &Frame, cx: &'a App) -> Option<&'a Host> {
+pub fn server<'a>(frame: &Frame, cx: &'a App) -> Option<&'a Host> {
     let mut hosts = frame.hosts().read(cx).iter();
     hosts.find(|host| host.device.is_some())
 }

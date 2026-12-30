@@ -695,6 +695,11 @@ impl Driver {
 
     /// Answers the question of the agent with the keyboard. Returns when the agent has the answer.
     pub async fn answer(&mut self, is_allowed: bool) {
+        let keys = if is_allowed { "alt-y" } else { "alt-n" };
+        self.answer_with(keys).await;
+    }
+
+    pub async fn answer_with(&mut self, keys: &str) {
         let question = self.look(question);
         assert!(question.is_some(), "the agent doesn't ask anything");
         let start = Instant::now();
@@ -704,7 +709,7 @@ impl Driver {
             // The keys don't count at once, so that nobody presses them by mistake. And if one of
             // them comes again too soon, it could have been held down.
             self.wait(Duration::from_millis(1_300)).await;
-            self.press(if is_allowed { "alt-y" } else { "alt-n" });
+            self.press(keys);
             for _ in 0..100 {
                 if self.look(self::question) != question {
                     return;
