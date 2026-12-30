@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum, builder::PossibleValue};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, builder::PossibleValue};
 use sepulkit_link::choices::What;
+
+use crate::work::is_agent;
 
 /// The help for a session argument, with optional text in front of it.
 macro_rules! session_help {
@@ -48,7 +50,15 @@ pub struct Arguments {
 impl Arguments {
     /// Ends the program if they don't fit together.
     pub fn read() -> Self {
-        let arguments = Self::parse();
+        let mut command = Self::command();
+        if is_agent() {
+            let help = help_for_agents(&command);
+            command = command.override_help(help);
+        }
+        let arguments = Self::from_arg_matches(&command.get_matches());
+        let arguments = arguments.unwrap_or_else(|problem| {
+            problem.format(&mut Self::command()).exit();
+        });
         let needs_person = matches!(
             arguments.command,
             None | Some(Command::Open { .. } | Command::SignIn { .. })
@@ -84,6 +94,47 @@ impl Arguments {
     }
 }
 
+/// What an agent gets to see with `sepulkit --help`. The list of all commands doesn't say what it could
+/// use them for, and most of them aren't for it.
+///
+/// The system prompt has one sentence about all of this. Whatever else agents can do comes here, too:
+/// what it's good for, and the command as they'd write it.
+const FOR_AGENTS: &str = "\
+You're an agent in Sepulkit, so this only has what helps you. `sepulkit COMMAND --help` says more.
+
+See again what one of your calls has returned, also if it isn't in your conversation any more:
+  sepulkit output                   lists your calls and their IDs, one per line, the latest first
+  sepulkit output | rg 'npm test'   lists only those with this in their title
+  sepulkit output 2b68b7            prints what this one has returned, as it was then
+
+Have another agent check your work with fresh eyes, once it's done:
+  sepulkit new 'Check the uncommitted changes in this folder. They should make imports twice as
+    fast and change nothing else. Look for mistakes and for what is missing, run the tests, and
+    tell me what you have found. Do not change anything.'
+  This starts the agent in this folder, waits for it and prints its answer. It knows nothing about
+  your work but what you write there. It can take a while, so set the `timeout` of your shell call
+  to 3600. That's worth it if a mistake would be expensive. But don't split your own work among
+  several agents. Each has to read everything again, so it costs several times as much and is rarely
+  faster.
+
+Look at other sessions, and talk to their agents:
+  sepulkit list -n 20               lists the latest 20. Without `-n`, it's all of them
+  sepulkit show SESSION             shows its last turns. SESSION is its ID or a part of its title
+  sepulkit prompt SESSION 'TEXT'    sends its agent a prompt, and prints the answer
+  sepulkit wait SESSION             waits until its agent is done
+  sepulkit stop SESSION             stops its agent
+";
+
+fn help_for_agents(command: &clap::Command) -> String {
+    let others = command.get_subcommands().map(clap::Command::get_name);
+    let others = others.filter(|name| !FOR_AGENTS.contains(&format!("  sepulkit {name}")));
+    format!(
+        "{FOR_AGENTS}\nThe rest is for what the user may ask you to do: {}. If only they may do it, \
+         `sepulkit` says so.\n",
+        others.collect::<Vec<_>>().join(", ")
+    )
+}
+
 const EXIT_CODES: &str = "\
 Exit codes:
   0  done
@@ -110,7 +161,12 @@ pub enum Command {
         #[arg(long, value_enum)]
         from: Option<Origin>,
     },
-    /// Create a session. Prints its ID, or the answer if you add a prompt.
+    /// Start a session with a new agent. Prints its answer if you add a prompt, or else the ID.
+    ///
+    /// The agent knows nothing but the prompt and what's in the folder. That makes it good at checking
+    /// finished work that somebody else has done. To split a task among several agents mostly isn't
+    /// worth it: each one has to read everything again, so that costs several times as much and is
+    /// rarely faster.
     New {
         /// Where the agent works. The current folder if you leave it out. On another device, you
         /// have to say it, and it starts in your home folder there.
@@ -126,7 +182,7 @@ pub enum Command {
         #[arg(help = SESSION_HELP)]
         session: String,
     },
-    /// Send a prompt and print the answer.
+    /// Send a prompt to the agent of a session, and print the answer.
     Prompt {
         #[arg(help = SESSION_HELP)]
         session: String,
@@ -744,6 +800,55 @@ mod tests {
     #[test]
     fn the_arguments_make_sense() {
         Arguments::command().debug_assert();
+    }
+
+    /// The command at the start of this text, word by word. What it does comes behind a gap, or on the
+    /// next line.
+    fn first_command(text: &str) -> Vec<String> {
+        let mut words = vec![String::new()];
+        let mut is_quoted = false;
+        let mut rest = text.chars().peekable();
+        while let Some(next) = rest.next() {
+            match next {
+                '\'' => is_quoted = !is_quoted,
+                '\n' if !is_quoted => break,
+                '|' if !is_quoted => {
+                    words.pop();
+                    break;
+                }
+                ' ' if !is_quoted => match rest.peek() {
+                    Some(' ') => break,
+                    _ => words.push(String::new()),
+                },
+                _ => words.last_mut().unwrap().push(next),
+            }
+        }
+        words
+    }
+
+    /// Agents take these as they are.
+    #[test]
+    fn the_examples_for_agents_are_right() {
+        let commands = FOR_AGENTS.split("\n  sepulkit ").skip(1);
+        let commands: Vec<_> = commands.map(first_command).collect();
+        for words in &commands {
+            let line = ["sepulkit"].into_iter().chain(words.iter().map(|it| &**it));
+            assert!(Arguments::try_parse_from(line).is_ok(), "{words:?}");
+        }
+        let names: Vec<&str> = commands.iter().map(|words| &*words[0]).collect();
+        assert_eq!(
+            names,
+            [
+                "output", "output", "output", "new", "list", "show", "prompt", "wait", "stop"
+            ]
+        );
+        let help = help_for_agents(&Arguments::command());
+        let (_, others) = help.rsplit_once("ask you to do: ").unwrap();
+        for command in Arguments::command().get_subcommands() {
+            let name = command.get_name();
+            let is_other = others.split([',', '.']).any(|other| other.trim() == name);
+            assert_ne!(is_other, names.contains(&name), "{name}");
+        }
     }
 
     #[test]

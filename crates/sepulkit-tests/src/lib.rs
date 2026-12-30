@@ -16,6 +16,7 @@ pub mod tools;
 use std::{
     env, fs, io,
     path::Path,
+    process,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -103,6 +104,20 @@ impl Flavour {
         let mut all = FLAVOURS.iter();
         let own = all.find(|(_, it)| *it == words);
         own.map_or(Self::Good, |(flavour, _)| *flavour)
+    }
+}
+
+/// Whoever starts one of these programs by hand and forgets the folder would reach the sessions that
+/// they work with. Tests know what they do, and installed copies have other names and know their
+/// folder.
+pub fn needs_a_folder() {
+    let own = env::current_exe().unwrap_or_default();
+    let name = own.file_name().unwrap_or_default().to_string_lossy();
+    let is_set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
+    let is_safe = is_set("SEPULKIT_FOLDER") || is_set(CLIENT_LOGS);
+    if name.starts_with("sepulkit-test-") && !is_safe {
+        eprintln!("This program is only for tests. Set SEPULKIT_FOLDER to a folder for them.");
+        process::exit(1);
     }
 }
 
