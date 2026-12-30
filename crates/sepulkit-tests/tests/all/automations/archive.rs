@@ -151,10 +151,16 @@ async fn whoever_lets_something_go_on_keeps_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_host_knows_where_a_reminder_has_left_its_session() {
     let build = call("run", json!({ "id": "build" }));
-    // One has something to say. The other one leaves a server, so its session only goes back once that has ended.
+    // One has something to say. The second one leaves a server, so its session only goes back once that has ended. And
+    // the third one is still at work.
     let news = vec![build.clone(), say("Call Anna.")];
-    let nothing = vec![build, left("server", "server"), say(NOTHING)];
-    for (steps, words) in [(news, BROUGHT_BACK), (nothing, ARCHIVED)] {
+    let nothing = vec![build.clone(), left("server", "server"), say(NOTHING)];
+    let at_work = vec![build, say(NOTHING)];
+    for (steps, words, is_through) in [
+        (news, BROUGHT_BACK, true),
+        (nothing, ARCHIVED, true),
+        (at_work, ARCHIVED, false),
+    ] {
         let rig = Rig::new();
         set_clock(&rig, &at("08:00:00"));
         rig.start_host();
@@ -167,15 +173,18 @@ async fn the_next_host_knows_where_a_reminder_has_left_its_session() {
         waits_for(&mut client, "anna", None).await;
         let file = rig.place.folder.join("automations.json");
         let before = fs::read(&file).unwrap();
-        rig.release("build");
         let is_over = |it: &Follower| find(it, "anna").is_none().then_some(());
-        client.until("the end of the reminder", is_over).await;
+        if is_through {
+            rig.release("build");
+            client.until("the end of the reminder", is_over).await;
+        }
         drop(client);
         rig.kill_host();
         fs::write(&file, before).unwrap();
 
         rig.start_host();
         let mut client = follow(&rig).await;
+        client.until("its end in the next host", is_over).await;
         client
             .until("the reason", has_stopped("daily", words))
             .await;

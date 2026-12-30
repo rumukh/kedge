@@ -524,7 +524,9 @@ async fn see_many(app: &mut Driver) {
     app.picture("many");
     let height = app.window(|window, _| window.viewport_size().height);
     let top_of_many = top(app);
-    assert_eq!(top_of_many, height / 10.0);
+    // It begins with a whole pixel of the screen.
+    let off = (top_of_many - height / 10.0).abs();
+    assert!(off < px(1.0), "{top_of_many} of {height}");
     // As the page has them: by time.
     let names = app.frame_now(|frame, cx| {
         let entries = all(frame.hosts().read(cx)).map(|(_, entry)| entry);

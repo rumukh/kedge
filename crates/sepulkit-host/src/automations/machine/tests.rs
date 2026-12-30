@@ -1256,6 +1256,10 @@ fn a_higher_limit_brings_nothing_back_that_the_user_has_paused() {
             continue;
         }
         assert_eq!(state(&world), before, "{how}: it comes tomorrow");
+        world.change(id, set_limit(Some(70)));
+        world.go_on_until(world.at("2027-01-04T16:00"));
+        let last = world.host.find(id).unwrap().runs[0].ended.clone();
+        assert_eq!(last.unwrap().how, End::Completed, "{how}: they want more");
 
         // They try it while it's paused, and that's another run. If they want more for this one, it goes on.
         world.pause(id);
@@ -3293,7 +3297,11 @@ fn whoever_had_to_stop_at_a_shared_limit_hears_that_it_is_over() {
 /// not for a run that the user has stopped.
 #[test]
 fn nobody_goes_on_for_a_run_that_the_user_has_stopped() {
-    for how in [End::Completed, End::Cancelled] {
+    for (how, pauses) in [
+        (End::Completed, false),
+        (End::Cancelled, false),
+        (End::Completed, true),
+    ] {
         let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
         world.add_with("a", "every hour", |extra| extra.limit = Some(5));
         let run = due(&mut world, "2027-01-04T13:00");
@@ -3308,10 +3316,14 @@ fn nobody_goes_on_for_a_run_that_the_user_has_stopped() {
         hear(&mut world, run, ended(how.clone()));
         let halts = theirs(&mut world, costs(5 * CREDIT));
         assert_eq!(halts, [Action::Halt("a".into(), run)]);
+        if pauses {
+            world.pause("a");
+        }
         world.change("a", set_limit(Some(9)));
         let it = world.one();
         assert!(it.runs[0].halted.contains(&helper));
-        assert_eq!(it.goes_on_with(&it.runs[0]), how == End::Completed);
+        let goes_on = how == End::Completed && !pauses;
+        assert_eq!(it.goes_on_with(&it.runs[0]), goes_on);
     }
 }
 
