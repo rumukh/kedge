@@ -226,6 +226,14 @@ pub(super) fn moved(from: &Path, to: &Path) -> String {
     )
 }
 
+/// The model knows this one and the next by their words, and hears them once more if they've changed.
+pub(super) const NOBODY_IS_ASKED: &str = "The user has allowed everything in this session, so nobody \
+     is asked before your calls run. You don't have to avoid calls that would need a yes, or announce \
+     them. Whatever can't be undone happens at once, so be sure that it's what they want.";
+
+pub(super) const USER_IS_ASKED: &str = "From now on, the user is asked again before some of your \
+     calls run.";
+
 pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
 
 pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";

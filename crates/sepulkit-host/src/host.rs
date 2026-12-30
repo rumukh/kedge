@@ -182,6 +182,8 @@ impl Host {
         let extensions = Extensions::new(&store, folder, hub.clone(), work.clone(), extensions)?;
         let mut tools = parts.tools;
         tools.push(Arc::new(Ext::new(extensions.all.clone())));
+        let allows_all = memory.allow_all;
+        let allows_all = allows_all.is_some_and(|said| devices.check(said.by).is_ok());
         Ok(Self {
             root: Root::new(
                 models::agent(&memory.models, memory.long_context()),
@@ -197,6 +199,7 @@ impl Host {
                 running: handover.about(),
                 change: None,
                 choices: Some(choices.show(&memory, None)),
+                allows_all: Some(allows_all),
                 last_change: None,
             }),
             notices: Notices::new(),

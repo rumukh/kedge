@@ -48,9 +48,9 @@ use sepulkit_link::{
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, GiveWork, ImportSessions,
-        Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume, StartSignIn,
-        StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
+        self, AddFile, AllowAll, Dispatched, FindCalls, FindFiles, FoundFiles, GiveWork,
+        ImportSessions, Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume,
+        StartSignIn, StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -976,6 +976,27 @@ impl Client {
                     host.devices.check(by)?;
                     host.trust(&params.folder, params.trusted)
                 });
+            }
+            extension::ALLOW_ALL => {
+                let params: AllowAll = rpc::params(params)?;
+                match (Channel::parse(&params.channel), params.on) {
+                    (Some(Channel::Session(name)), on) => {
+                        if let Some(reply) = reply.take() {
+                            self.give(names::session_id(name), Job::AllowAll(on, reply));
+                        }
+                    }
+                    (Some(Channel::Host), Some(on)) => {
+                        answer_later(&self.host, reply, move || {
+                            host.devices.check(by)?;
+                            host.allow_all(on, by)
+                        });
+                    }
+                    (Some(Channel::Host), None) => {
+                        let message = "For all sessions, it's either on or off.";
+                        return Err(Fault::invalid(message));
+                    }
+                    _ => return Err(no_channel()),
+                }
             }
             CHOOSE => {
                 let params: Choose = rpc::params(params)?;

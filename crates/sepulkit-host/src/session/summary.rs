@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use super::allow_all::AllowAll;
 use crate::{models::PROVIDER, names};
 
 /// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
@@ -86,6 +87,9 @@ pub struct Marks {
     /// 9:00, it's theirs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
+    /// `None` if the session goes by what counts for all of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_all: Option<AllowAll>,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -258,6 +262,7 @@ pub fn summary(
         import: source.map(|source| import(info, source)),
         started_by: marks.started_by.clone(),
         for_agents: marks.for_agents,
+        allows_all: marks.allow_all.map(|said| said.on),
         ..SessionExtra::default()
     };
     SessionSummary {

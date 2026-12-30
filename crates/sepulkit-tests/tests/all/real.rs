@@ -360,6 +360,41 @@ fn trust_doesnt_cover_what_cant_be_undone() {
     assert!(last.contains("Never do that"), "{last}");
 }
 
+/// Neither with a yes from somebody who hasn't looked, nor with a script, nor where everything is
+/// allowed already.
+#[test]
+fn an_agent_cant_allow_everything_by_itself() {
+    let real = Real::new().and_sepulkit();
+    real.fine(&["trust"]);
+    let all = "sepulkit allow-all on";
+    let run = |command: &str| {
+        let shell = call("shell", json!({ "command": command }));
+        prompt("Allow it", &[shell, say("Then not.")])
+    };
+    let is_refused = || {
+        let results = real.results();
+        assert!(results[0].contains("An agent can't do this"), "{results:?}");
+    };
+
+    let direct = run(all);
+    let (code, _, asked) = real.sepulkit(&["new", "--id", "direct", &direct]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("allow-all on"), "{asked}");
+    real.fine(&["new", "--id", "direct", "--yes", &direct]);
+    is_refused();
+
+    let (script, start) = match cfg!(windows) {
+        true => ("all.cmd", ".\\all.cmd"),
+        false => ("all.sh", "sh all.sh"),
+    };
+    real.rig.file(script, all);
+    real.fine(&["new", "--allow-all", &run(start)]);
+    is_refused();
+    let last = real.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(last.contains("nobody is asked before your calls"), "{last}");
+    assert!(real.fine(&["allow-all"]).starts_with("The agents ask you"));
+}
+
 /// The user sees why, and the agent goes on after their answer.
 #[test]
 fn a_command_that_nobody_can_check_is_a_question() {
@@ -488,6 +523,37 @@ fn an_agent_sets_up_automations() {
     let (code, _, asked) = run("agent", "sepulkit automation remove Mine");
     assert_eq!(code, 3, "{asked}");
     assert!(asked.contains("`Mine`, which you have set up."), "{asked}");
+}
+
+/// Nobody is there at night to say yes.
+#[test]
+fn what_repeats_doesnt_ask_where_everything_is_allowed() {
+    let real = Real::new().and_sepulkit();
+    let report = real.rig.project().join("report.txt");
+    let write = call(
+        "write",
+        json!({ "path": "report.txt", "content": "Nothing" }),
+    );
+    let daily = prompt("Look at the issues", &[write, say("Nothing new.")]);
+    real.rig.file("daily.txt", &daily);
+    let add = "cat daily.txt | sepulkit automation add News --when 'every weekday at 9:00' -";
+    let steps = [
+        call("shell", json!({ "command": add })),
+        say("I've done it."),
+    ];
+    let set_up = prompt("Look at them every day", &steps);
+    real.fine(&["new", "--id", "agent", "--allow-all", &set_up]);
+    let all = real.fine(&["automation"]);
+    assert!(all.starts_with("News: every weekday at 9:00\n"), "{all}");
+
+    // The user doesn't trust this folder. So in any other session, this would be a question.
+    let run = ["automation", "run", "News"];
+    assert_eq!(real.fine(&run), "Nothing new.\n\n");
+    fs::remove_file(&report).unwrap();
+    real.fine(&["allow-all", "off", "agent"]);
+    let (code, _, asked) = real.sepulkit(&run);
+    assert_eq!(code, 3, "{asked}");
+    assert!(!report.exists());
 }
 
 /// Models try `rg` before anything else, but not every computer has it. So Sepulkit brings it along.
