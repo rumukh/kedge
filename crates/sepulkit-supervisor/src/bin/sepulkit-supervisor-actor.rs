@@ -131,11 +131,17 @@ fn host(own: &Path, flavour: &str) -> ExitCode {
     let instance = link::instance().expect("a supervisor has started it");
     let (outbox, inbox) = channel();
     let listener = move |message| drop(outbox.send(message));
+    let takes_commands = (flavour == "takes commands").then(|| {
+        let mut pipe = place.pipe.clone().into_os_string();
+        pipe.push("-next");
+        pipe.into()
+    });
+    let link = Link::start(&place, instance, takes_commands, listener);
     let host = Host {
         folder: place.folder.clone(),
         name: own.file_name().unwrap_or_default().to_string_lossy().into(),
         flavour: flavour.to_owned(),
-        link: Link::start(&place, instance, listener).expect("it can start a thread"),
+        link: link.expect("it can start a thread"),
         inbox,
     };
     host.play(is_new)
@@ -171,8 +177,12 @@ impl Host {
             match self.inbox.recv() {
                 Ok(ToHost::Do {
                     order: Order::TakeOver,
+                    ..
                 }) => break,
-                Ok(ToHost::Do { order: Order::End }) | Err(_) => return ExitCode::SUCCESS,
+                Ok(ToHost::Do {
+                    order: Order::End, ..
+                })
+                | Err(_) => return ExitCode::SUCCESS,
                 Ok(_) => {}
             }
         }
@@ -217,6 +227,7 @@ impl Host {
     fn work(&self, is_new: bool) -> ExitCode {
         let start = Instant::now();
         let mut is_paused = false;
+        let mut has_heir = false;
         loop {
             sleep(Duration::from_millis(5));
             let age = start.elapsed();
@@ -234,8 +245,14 @@ impl Host {
             self.pass_on_wishes();
             while let Ok(message) = self.inbox.try_recv() {
                 match message {
-                    ToHost::Do { order } => {
-                        self.write_down(&format!("hears {order:?}"));
+                    ToHost::Do { order, heir } => {
+                        has_heir = heir.is_some();
+                        let heir = heir.map(|heir| {
+                            let text = serde_json::to_string(&heir).expect("it's plain data");
+                            format!(" {text}")
+                        });
+                        let heir = heir.unwrap_or_default();
+                        self.write_down(&format!("hears {order:?}{heir}"));
                         match order {
                             Order::Pause => is_paused = true,
                             Order::GoOn => {
@@ -266,11 +283,11 @@ impl Host {
             }
             if is_paused {
                 // Commands are running as long as this is there.
-                self.link
-                    .set_phase(match self.folder.join("busy").exists() {
-                        true => Phase::Pausing,
-                        false => Phase::Paused,
-                    });
+                let is_busy = self.folder.join("busy").exists();
+                self.link.set_phase(match is_busy && !has_heir {
+                    true => Phase::Pausing,
+                    false => Phase::Paused,
+                });
             }
         }
     }

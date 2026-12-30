@@ -10,8 +10,8 @@
 //! | [`Stage`] | What happens | What ends it |
 //! |---|---|---|
 //! | `Checking` | The new version shows that it can start. The old one works on | The new host is ready |
-//! | `Pausing` | The old host starts nothing new, and waits for what's running | Nothing runs any more |
-//! | `Leaving` | The old host closes everything | It's gone |
+//! | `Pausing` | The old host starts nothing new, and waits for what can't [move](Heir) | Nothing like that runs any more |
+//! | `Leaving` | The old host gives its commands to the new one, and closes everything | It's gone |
 //! | `TakingOver` | The new host opens the sessions | Clients can connect |
 //! | `Probation` | The new host works, and is watched | Some time, and a [proof](Input::Proven) |
 //! | `GoingBack` | The new version has failed, or somebody doesn't want it | Its host is gone |
@@ -28,7 +28,7 @@ use std::{collections::VecDeque, time::Duration};
 use uuid::Uuid;
 
 use crate::{
-    message::{Order, Phase},
+    message::{Heir, Order, Phase},
     state::{
         Change, Known, Outcome, Process, Request, Stage, State, TOO_LATE, Version, WANTED_BACK,
     },
@@ -56,7 +56,8 @@ pub struct Limits {
     pub check: Duration,
     /// Until a host has connected after its start, or got on with starting.
     pub start: Duration,
-    /// Until a host has closed everything and ended. It gives itself 28 s.
+    /// Until a host has closed everything and ended. It gives itself 28 s for the sessions, 3 s to
+    /// hand over commands, and up to 5 s for the rest.
     pub leave: Duration,
     /// How long a host may be busy with one step while it takes over, and with all of them.
     pub step: Duration,
@@ -92,7 +93,7 @@ impl Default for Limits {
         Self {
             check: Duration::from_secs(180),
             start: Duration::from_secs(60),
-            leave: Duration::from_secs(35),
+            leave: Duration::from_secs(40),
             step: Duration::from_secs(20),
             take_over: Duration::from_secs(120),
             probation: Duration::from_secs(10),
@@ -183,7 +184,11 @@ pub enum Action {
     },
     /// At once, without asking it. If it's just being started, as soon as that's done.
     Kill(Uuid),
-    Tell(Uuid, Order),
+    Tell {
+        instance: Uuid,
+        order: Order,
+        heir: Option<Heir>,
+    },
     Ping(Uuid, u64),
     /// Tells the host how a change has ended. It hears the same ones each time it connects.
     Report(Uuid, Outcome),
@@ -381,6 +386,15 @@ impl Machine {
         };
         machine.active = find(&machine.state.active);
         machine.candidate = find(&machine.state.candidate);
+        // The last supervisor may have told it so already.
+        let leaves = match machine.stage() {
+            Some(Stage::Leaving) => machine.active.as_mut(),
+            Some(Stage::GoingBack) => machine.candidate.as_mut(),
+            _ => None,
+        };
+        if let Some(host) = leaves.filter(|host| !host.is_rumour) {
+            host.leaving = Some(Duration::ZERO);
+        }
         machine.note(Role::Active);
         machine.note(Role::Candidate);
         machine
@@ -432,6 +446,12 @@ impl Machine {
     pub fn knows_all(&self) -> bool {
         let mut hosts = self.active.iter().chain(&self.candidate);
         hosts.all(|host| host.known.process.is_some())
+    }
+
+    /// Whether it's in order if this host ends. Somebody has told it to, maybe the last supervisor.
+    pub fn may_end(&self, instance: Uuid) -> bool {
+        let mut hosts = self.active.iter().chain(&self.candidate);
+        hosts.any(|host| host.is(instance) && host.leaving.is_some())
     }
 
     /// Whether nothing is going on that needs a closer look.
@@ -682,6 +702,7 @@ impl Machine {
             None => (false, &mut stranger),
         };
         host.known.process = known.process;
+        host.known.takes_commands = known.takes_commands;
         host.is_rumour = false;
         host.is_fresh = false;
         host.is_linked = true;
@@ -935,8 +956,11 @@ impl Machine {
     }
 
     fn send_away(&mut self, mut stranger: Host) {
-        let end = Action::Tell(stranger.known.instance, Order::End);
-        self.actions.push(end);
+        self.actions.push(Action::Tell {
+            instance: stranger.known.instance,
+            order: Order::End,
+            heir: None,
+        });
         stranger.leaving.get_or_insert(self.now);
         self.strangers.push(stranger);
     }
@@ -1057,9 +1081,25 @@ impl Machine {
         false
     }
 
+    /// The host that comes next, if the commands of the old one can go on there.
+    fn heir(&self) -> Option<Heir> {
+        let is_time = matches!(self.stage(), Some(Stage::Pausing | Stage::Leaving));
+        let next = self.candidate.as_ref();
+        let next = next.filter(|host| is_time && !self.is_ending && host.killed.is_none())?;
+        Some(Heir {
+            instance: next.known.instance,
+            process: next.known.process?,
+            pipe: next.known.takes_commands.clone()?,
+        })
+    }
+
     /// Says something once over each connection.
     fn tell(&mut self, role: Role, order: Order) {
         let now = self.now;
+        let heir = match (role, &order) {
+            (Role::Active, Order::Pause | Order::End) => self.heir(),
+            _ => None,
+        };
         if let Some(host) = self.host_mut(role)
             && host.is_linked
             && host.told.as_ref() != Some(&order)
@@ -1067,8 +1107,12 @@ impl Machine {
             // However long it has waited for this.
             host.active = now;
             host.told = Some(order.clone());
-            let tell = Action::Tell(host.known.instance, order);
-            self.actions.push(tell);
+            let instance = host.known.instance;
+            self.actions.push(Action::Tell {
+                instance,
+                order,
+                heir,
+            });
         }
     }
 
@@ -1190,6 +1234,7 @@ impl Machine {
             instance: self.new_id(),
             version: version.clone(),
             process: None,
+            takes_commands: None,
         };
         let patience = match role {
             Role::Active => self.limits.start,
