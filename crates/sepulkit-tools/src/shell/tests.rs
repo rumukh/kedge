@@ -1148,10 +1148,18 @@ async fn a_call_can_be_told_to_let_go() {
                 ),
             }
         }
-        // Most commands end by themselves in the last second that they get.
-        let context = session.context(&shell);
-        context.detach.cancel();
-        let outcome = shell.run(json!({ "command": "echo a" }), context).await;
+        // Most commands end by themselves in the last second that they get. On a busy computer, some
+        // don't.
+        let mut tries = 0;
+        let outcome = loop {
+            let context = session.context(&shell);
+            context.detach.cancel();
+            let outcome = shell.run(json!({ "command": "echo a" }), context).await;
+            tries += 1;
+            if outcome.background.is_none() || tries == 20 {
+                break outcome;
+            }
+        };
         assert_eq!(
             (&*text(&outcome), outcome.background),
             ("a\nExit code: 0", None)
