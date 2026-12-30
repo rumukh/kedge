@@ -18,7 +18,7 @@ use crate::{
     link::Link,
     markdown::Kind,
     parts::Part,
-    select::{Selected, Selection, Unit, length, whole_code},
+    select::{Selection, Unit, whole_box},
     spot::Spot,
     want::Want,
 };
@@ -368,19 +368,9 @@ impl Transcript {
 
     /// Copies all of a piece of code.
     pub(super) fn copy_box(&mut self, key: Key, cx: &mut Context<Self>) {
-        let Some(first) = self.document.find(key) else {
-            return;
-        };
-        if let Some((_, code)) = self.document.written(first) {
-            return self.copy_text(whole_code(&code), cx);
+        if let Some(first) = self.document.find(key) {
+            self.copy_text(whole_box(&self.document, first), cx);
         }
-        let last = self.document.end_of_box(first);
-        let end = length(&self.document.rows()[last].content);
-        let selected = Selected {
-            start: (first, 0),
-            end: (last, end),
-        };
-        self.copy_text(selected.copy(&self.document), cx);
     }
 
     /// What a click with the right button offers.

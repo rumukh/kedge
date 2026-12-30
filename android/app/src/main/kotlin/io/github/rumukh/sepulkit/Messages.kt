@@ -66,9 +66,15 @@ sealed interface Order {
     @SerialName("markRead")
     data class MarkRead(val session: SessionKey, val isRead: Boolean) : Order
 
-    @Serializable @SerialName("delete") data class Delete(val session: SessionKey) : Order
+    /** If the user has only heard that this [isUnsent], nothing else goes. */
+    @Serializable
+    @SerialName("delete")
+    data class Delete(val session: SessionKey, val isUnsent: Boolean) : Order
 
-    @Serializable @SerialName("list") data class List(val search: String, val most: Int) : Order
+    /** With [isArchive], it's what the user has put away, instead of everything else. */
+    @Serializable
+    @SerialName("list")
+    data class List(val search: String, val most: Int, val isArchive: Boolean) : Order
 
     @Serializable
     @SerialName("lookInto")
@@ -102,6 +108,14 @@ sealed interface Order {
     @Serializable
     @SerialName("tryAgain")
     data class TryAgain(val session: SessionKey, val row: Int) : Order
+
+    /**
+     * The user wants to have all of the code that starts with this row. If the row is the last one of a
+     * turn, it's what the agent has said there.
+     */
+    @Serializable
+    @SerialName("copy")
+    data class Copy(val session: SessionKey, val row: Int) : Order
 
     @Serializable
     @SerialName("watch")
@@ -178,6 +192,11 @@ sealed interface Order {
     @SerialName("write")
     data class Write(val session: SessionKey, val text: String) : Order
 
+    /** The user has written something for a session that doesn't exist any more, and it goes to this one. */
+    @Serializable
+    @SerialName("moveDraft")
+    data class MoveDraft(val from: SessionKey, val to: SessionKey) : Order
+
     @Serializable
     @SerialName("send")
     data class Send(val session: SessionKey, val text: String, val `when`: When) : Order
@@ -193,6 +212,10 @@ sealed interface Order {
     @Serializable
     @SerialName("inPanel")
     data class InPanel(val panel: PanelKey, val what: Did) : Order
+
+    @Serializable
+    @SerialName("confirm")
+    data class Confirm(val number: Long, val isYes: Boolean) : Order
 }
 
 /** A panel of an extension, in one session. */
@@ -232,8 +255,10 @@ sealed interface Did {
 
     @Serializable @SerialName("refresh") data object Refresh : Did
 
-    /** To [PanelState.question]. */
-    @Serializable @SerialName("answer") data class Answer(val isYes: Boolean) : Did
+    /** To the [PanelState.question] with this number. */
+    @Serializable
+    @SerialName("answer")
+    data class Answer(val number: Long, val isYes: Boolean) : Did
 
     @Serializable @SerialName("hideProblem") data object HideProblem : Did
 
@@ -263,6 +288,9 @@ data class Seen(
 @JsonClassDiscriminator("show")
 sealed interface Show {
     @Serializable @SerialName("hosts") data class Hosts(val hosts: kotlin.collections.List<Host>) : Show
+
+    /** Nothing that's from this device stays here, also not on the screen. */
+    @Serializable @SerialName("forgotten") data class Forgotten(val host: String) : Show
 
     @Serializable
     @SerialName("pairing")
@@ -329,9 +357,29 @@ sealed interface Show {
 
     @Serializable @SerialName("noticeOver") data class NoticeOver(val session: SessionKey) : Show
 
+    /** What extensions of this device have for each of its sessions. */
     @Serializable
-    @SerialName("panels")
-    data class Panels(val host: String, val panels: kotlin.collections.List<PanelName>) : Show
+    @SerialName("extensions")
+    data class Extensions(
+        val host: String,
+        val panels: kotlin.collections.List<PanelName>,
+        val commands: kotlin.collections.List<CommandName>,
+    ) : Show
+
+    /** An extension says this after a command of the user. */
+    @Serializable
+    @SerialName("said")
+    data class Said(val host: String, val extension: String, val text: String) : Show
+
+    /** It wants to know something before it does what the user wants. */
+    @Serializable
+    @SerialName("asks")
+    data class Asks(
+        val host: String,
+        val number: Long,
+        val extension: String,
+        val question: String,
+    ) : Show
 
     @Serializable
     @SerialName("panel")
@@ -345,6 +393,9 @@ sealed interface Show {
     @Serializable @SerialName("awake") data class Awake(val isNeeded: Boolean) : Show
 
     @Serializable @SerialName("checked") data object Checked : Show
+
+    /** This is for the clipboard. */
+    @Serializable @SerialName("copied") data class Copied(val text: String) : Show
 
     @Serializable @SerialName("problem") data class Problem(val text: String) : Show
 
@@ -361,6 +412,9 @@ data class PanelName(
     val canRefresh: Boolean = false,
 )
 
+/** The user writes these into a prompt, with a `/` before the [name]. */
+@Serializable data class CommandName(val name: String, val title: String)
+
 /** What the user sees of a panel. */
 @Serializable
 data class PanelState(
@@ -374,13 +428,16 @@ data class PanelState(
     /** Why the last thing that the user wanted didn't work. */
     val failed: String? = null,
     /** The extension wants to know something before it does what the user wants. */
-    val question: String? = null,
+    val question: Question? = null,
     val isRefreshing: Boolean = false,
     /** The extension wants to know which keys the user presses. */
     val hearsKeys: Boolean = false,
     /** What's in the fields, by their IDs. */
     val fields: Map<String, Field> = emptyMap(),
-)
+) {
+    /** Each has another [number]. */
+    @Serializable data class Question(val number: Long, val text: String)
+}
 
 /** Some rows of a panel. Those of long lists only come when somebody is about to see them. */
 @Serializable
@@ -421,6 +478,8 @@ data class Host(
     val connection: Connection,
     val problem: String?,
     val seen: Long?,
+    /** That's so long ago that nothing from there is kept here any more. */
+    val isForgotten: Boolean,
     val version: String?,
     val alerts: Alerts,
     val need: Need? = null,
@@ -497,6 +556,7 @@ sealed interface Pairing {
 data class Sessions(
     val sessions: List<Session> = emptyList(),
     val more: Int = 0,
+    val archived: Int = 0,
     val isComing: Boolean = false,
 )
 
@@ -569,6 +629,8 @@ data class About(
     val trouble: String? = null,
     val isGone: Boolean = false,
     val isComing: Boolean = false,
+    /** What's there is from the last time: from then. */
+    val since: Long? = null,
     val notes: List<Note> = emptyList(),
     val background: Strip? = null,
     val waiting: List<Waiting> = emptyList(),

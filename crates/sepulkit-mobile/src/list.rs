@@ -8,7 +8,7 @@ use std::time::Instant;
 use jiff::Zoned;
 use sepulkit_desktop::{
     host::Host,
-    key::SessionKey,
+    key::{HostId, SessionKey},
     sessions::{self, Entry, Row, Wish},
 };
 
@@ -23,6 +23,8 @@ pub struct Wanted {
     pub search: String,
     /// How many of those that don't need the user.
     pub most: usize,
+    /// Only what they've put away.
+    pub is_archive: bool,
 }
 
 impl Default for Wanted {
@@ -30,6 +32,7 @@ impl Default for Wanted {
         Self {
             search: String::new(),
             most: 50,
+            is_archive: false,
         }
     }
 }
@@ -45,7 +48,7 @@ fn section(entry: &Entry) -> Section {
     }
 }
 
-fn show(entry: &Entry, host: &Host, desks: &[Desk], now: Instant) -> Session {
+fn show(entry: &Entry, host: &Host, desks: &[&Desk], now: Instant) -> Session {
     let project = Some(&entry.project.name).filter(|name| !name.is_empty());
     let desk = desks.iter().find(|desk| desk.session == entry.key);
     Session {
@@ -78,10 +81,18 @@ fn show(entry: &Entry, host: &Host, desks: &[Desk], now: Instant) -> Session {
     }
 }
 
-/// A new session that its device doesn't know yet.
-fn show_new(desk: &Desk, host: &Host, now: Instant) -> Option<Session> {
-    let start = desk.start.as_ref().filter(|_| !desk.is_empty())?;
-    let folder = start.folder.as_ref();
+/// What the user has written for a session that isn't in the list: its device doesn't know it yet, or
+/// somebody has deleted it. Or the phone has forgotten all sessions from there, because it was away
+/// for so long. Nobody would find it otherwise.
+fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Option<Session> {
+    let sessions = &host.sessions;
+    // Without a connection, this is what the phone remembers of them, if anything.
+    let has_list = is_forgotten || sessions.is_complete || sessions.iter().next().is_some();
+    let is_missing = || has_list && sessions.get(&desk.session.session).is_none();
+    if desk.is_empty() || desk.start.is_none() && !is_missing() {
+        return None;
+    }
+    let folder = desk.start.as_ref().and_then(|start| start.folder.as_ref());
     Some(Session {
         key: desk.session.clone(),
         title: desk.line(),
@@ -104,8 +115,15 @@ fn show_new(desk: &Desk, host: &Host, now: Instant) -> Option<Session> {
     })
 }
 
-/// Puts the sessions of all hosts into one list, with those that are only on this phone so far.
-pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) -> List {
+/// Puts the sessions of all hosts into one list, with those that are only on this phone so far. The phone
+/// doesn't keep what's on the `forgotten` ones, see [`Host::is_forgotten`](crate::message::Host).
+pub fn arrange(
+    hosts: &[Host],
+    desks: &[&Desk],
+    wanted: &Wanted,
+    forgotten: &[&HostId],
+    now: Instant,
+) -> List {
     let is_searching = !wanted.search.trim().is_empty();
     let mut sessions: Vec<Session> = if is_searching {
         let found = find(hosts, &wanted.search).into_iter();
@@ -115,7 +133,10 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
         });
         found.collect()
     } else {
-        let is_wanted = |entry: &Entry| !entry.is_archived || entry.is_busy();
+        let is_wanted = |entry: &Entry| match wanted.is_archive {
+            true => entry.is_archived,
+            false => !entry.is_archived || entry.is_busy(),
+        };
         let all = hosts.iter();
         let all = all.flat_map(|host| host.sessions.iter().map(move |entry| (entry, host)));
         let shown = all.filter(|(entry, _)| is_wanted(entry));
@@ -132,9 +153,10 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
             });
             order.then_with(|| b.key.cmp(&a.key))
         });
-        let new = desks.iter().filter_map(|desk| {
+        let new = desks.iter().filter(|_| !wanted.is_archive);
+        let new = new.filter_map(|desk| {
             let host = hosts.iter().find(|host| host.id == desk.session.host)?;
-            show_new(desk, host, now)
+            show_unsent(desk, host, forgotten.contains(&&host.id), now)
         });
         let shown = shown.into_iter();
         let shown = shown.map(|(_, entry, host)| show(entry, host, desks, now));
@@ -146,10 +168,15 @@ pub fn arrange(hosts: &[Host], desks: &[Desk], wanted: &Wanted, now: Instant) ->
     };
     let more = sessions.len().saturating_sub(urgent + wanted.most);
     sessions.truncate(urgent + wanted.most);
+    let all = hosts.iter().flat_map(|host| host.sessions.iter());
     List {
         sessions,
         more,
-        is_coming: hosts.iter().any(|host| !host.sessions.is_complete),
+        archived: all.filter(|entry| entry.is_archived).count(),
+        // From a device that isn't there, nothing comes at the moment.
+        is_coming: hosts
+            .iter()
+            .any(|host| !host.sessions.is_complete && host.is_there(now)),
     }
 }
 

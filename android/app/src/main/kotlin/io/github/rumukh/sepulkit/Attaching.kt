@@ -1,15 +1,20 @@
 package io.github.rumukh.sepulkit
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
+import android.graphics.Rect
+
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.graphics.createBitmap
+import androidx.core.net.toUri
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -44,6 +49,35 @@ class Attaching(private val context: Context, private val phone: Phone) {
             null
         }
 
+    /** Another app has this for the agent. */
+    fun add(conversation: Conversation, shared: Shared) {
+        add(conversation, shared.text)
+        shared.pictures.take(MOST_PICTURES).forEach { add(conversation, it.toUri()) }
+        if (shared.pictures.size > MOST_PICTURES) {
+            fails("That's too much for one prompt, so only the first $MOST_PICTURES pictures are here.")
+        }
+        for (address in shared.texts) {
+            scope.launch {
+                val text =
+                    withContext(Dispatchers.IO) {
+                        try {
+                            readShared(context, address)
+                        } catch (_: IOException) {
+                            null
+                        } catch (_: RuntimeException) {
+                            null
+                        }
+                    }
+                if (text != null) add(conversation, text) else fails("This text can't be read.")
+            }
+        }
+    }
+
+    private fun add(conversation: Conversation, text: String) {
+        if (text.length > LONGEST_TEXT) fails("This text is too long for a prompt.")
+        else if (text.isNotEmpty()) conversation.add(text)
+    }
+
     fun fails(problem: String) {
         phone.say(Word(problem))
     }
@@ -53,11 +87,10 @@ class Attaching(private val context: Context, private val phone: Phone) {
         val file = newFile(context)
         conversation.isComing(file.path)
         scope.launch {
-            val order =
+            val orders =
                 try {
                     val name = withContext(Dispatchers.IO) { fetch(file) }
-                    val (type, width, height) = withContext(oneByOne) { prepare(file.readBytes(), file) }
-                    Order.Attach(conversation.key, file.path, name, type, width, height)
+                    withContext(oneByOne) { orders(conversation, file, name) }
                 } catch (_: IOException) {
                     null
                 } catch (_: RuntimeException) {
@@ -66,13 +99,33 @@ class Attaching(private val context: Context, private val phone: Phone) {
                 } catch (_: OutOfMemoryError) {
                     null
                 }
-            if (order != null) {
-                phone.order(order)
+            if (file.path !in conversation.coming) {
+                // The user didn't want to wait for it any longer.
+                val files = orders.orEmpty().map { File(it.file) } + file
+                withContext(Dispatchers.IO) { files.forEach(File::delete) }
+            } else if (orders != null) {
+                orders.drop(1).forEach { conversation.isComing(it.file) }
+                orders.forEach(phone::order)
+                if (orders.size > 1) {
+                    phone.say(Word("It's in ${orders.size} parts, because models can't read such a long picture."))
+                }
             } else {
                 withContext(Dispatchers.IO) { file.delete() }
                 conversation.isNotComing(file.path)
                 fails("This picture can't be read.")
             }
+        }
+    }
+
+    /** Makes everything in this [file] ready for a model. A long picture becomes several. Blocks. */
+    private fun orders(conversation: Conversation, file: File, name: String?): List<Order.Attach> {
+        val pieces = pieces(file.readBytes())
+        return pieces.mapIndexed { index, piece ->
+            val part = if (index == 0) file else newFile(context)
+            val (type, width, height) = prepare(piece(), part)
+            val number = "${name ?: "Picture"}, part ${index + 1} of ${pieces.size}"
+            val title = if (pieces.size == 1) name else number
+            Order.Attach(conversation.key, part.path, title, type, width, height)
         }
     }
 
@@ -128,6 +181,54 @@ private const val LONGEST_SIDE = 8_000
 /** Models make larger images smaller before they look at them, so nothing gets lost with this. */
 private const val USEFUL_SIDE = 2_048
 
+/** How many times as high as wide a picture can be. The screens of phones are far below that. */
+private const val LONGEST_SHAPE = 3
+
+/** More of them would be too much for one prompt, so they're longer then. */
+private const val MOST_PIECES = 12
+
+/**
+ * Before a model looks at a picture, it gets smaller until its longer side fits. After that, nobody could
+ * read a long screenshot of a whole page. So it's cut into pieces. They overlap a bit, and so each line is
+ * whole in one of them. Each is only made when somebody asks for it, because all of them together can need
+ * a lot of memory. Blocks.
+ */
+fun pieces(content: ByteArray): List<() -> ByteArray> {
+    val all = listOf({ content })
+    val header = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(content, 0, content.size, header)
+    val (width, height) = header.outWidth to header.outHeight
+    if (width <= 0 || height <= width * LONGEST_SHAPE || isTurned(content)) return all
+    val whole =
+        try {
+            @Suppress("DEPRECATION") BitmapRegionDecoder.newInstance(content, 0, content.size, false)
+        } catch (_: IOException) {
+            // It's of a kind that Android can't cut.
+            return all
+        }
+    val overlap = width / 8
+    val length = max(width * 2, height / MOST_PIECES + overlap + 1)
+    val last = height - length
+    val tops = (0 until last step length - overlap).toList() + last
+    val isPhoto = header.outMimeType == "image/jpeg"
+    val format = if (isPhoto) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
+    val colors = BitmapFactory.Options()
+    colors.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+    return tops.map { top ->
+        {
+            val piece = whole.decodeRegion(Rect(0, top, width, top + length), colors)
+            compress(piece ?: throw IOException("it's damaged"), format, 95)
+        }
+    }
+}
+
+/** Whether it was taken with a camera that was on its side. There's nothing to read in a photo. */
+@SuppressLint("ExifInterface") // The other one is for an Android that's too old for this app.
+private fun isTurned(content: ByteArray): Boolean {
+    val notes = android.media.ExifInterface(content.inputStream())
+    val usual = android.media.ExifInterface.ORIENTATION_NORMAL
+    return notes.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, usual) > usual
+}
 /**
  * Writes a picture into this [file] so that a model can see it. What cameras and programs have noted
  * down in there stays on the phone, such as where a photo was taken. Blocks.

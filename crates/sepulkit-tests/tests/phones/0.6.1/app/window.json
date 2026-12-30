@@ -1,0 +1,40 @@
+{
+  "window": null,
+  "list": {
+    "is_open": true,
+    "width": 280.0,
+    "by": "project",
+    "closed": []
+  },
+  "panels": {
+    "is_open": false,
+    "width": 380.0,
+    "tabs": {
+      "open": [],
+      "current": null
+    }
+  },
+  "shown": null,
+  "shown_is_new": false,
+  "skills": [],
+  "places": [
+    [
+      {
+        "host": "pprhbpq09ze7nqw8rnn4gtnj3m",
+        "session": "ahp-session:/01a2c36c-bb94-70d8-a131-36ff452e3773"
+      },
+      "ahp-chat:/01a2c36c-bb94-70d8-a131-36ff452e3773",
+      {
+        "turn": "01a2c36c-bbb0-75e3-898c-8eff21d3ffea",
+        "part": 1,
+        "row": 5,
+        "share": 0.5
+      }
+    ]
+  ],
+  "heard": {
+    "version": null,
+    "earlier": [],
+    "change": null
+  }
+}

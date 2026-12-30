@@ -82,8 +82,8 @@ pub struct Panel {
     /// Why the host doesn't say anything about it.
     trouble: Option<String>,
     failed: Option<Failed>,
-    /// Something needs a yes first.
-    question: Option<(Event, Confirmation)>,
+    /// What needs a yes first, by the numbers from [`Outgoing`]. The user hears of one after the other.
+    questions: BTreeMap<u64, (Event, Confirmation)>,
     /// It has been open for a while, and there's still nothing to see.
     pub is_late: bool,
     pub is_open: bool,
@@ -151,7 +151,7 @@ impl Panel {
             asked: 0,
             trouble: None,
             failed: None,
-            question: None,
+            questions: BTreeMap::new(),
             is_late: false,
             is_open: false,
             is_followed: false,
@@ -319,8 +319,8 @@ impl Panel {
                 self.act(Event::Submit { id, value: text }.into());
             }
             Did::Refresh => self.act_once(Event::Refresh),
-            Did::Answer { is_yes } => {
-                if let Some((event, confirmed)) = self.question.take()
+            Did::Answer { number, is_yes } => {
+                if let Some((event, confirmed)) = self.questions.remove(&number)
                     && is_yes
                 {
                     self.act(Sending {
@@ -531,7 +531,9 @@ impl Panel {
                 self.outgoing.again(number, event);
             }
             Err(problem) => match confirmation(&problem) {
-                Some(confirmation) => self.question = Some((event, confirmation)),
+                Some(confirmation) => {
+                    self.questions.insert(number, (event, confirmation));
+                }
                 None => self.could_not(&event, number, &problem),
             },
         }
@@ -680,7 +682,11 @@ impl Panel {
             let more = " What you did after that wasn't done either.";
             format!("{}{}", failed.why, if failed.had_more { more } else { "" })
         });
-        let question = self.question.as_ref();
+        let question = self.questions.first_key_value();
+        let question = question.map(|(number, (_, confirmation))| message::Question {
+            number: *number,
+            text: quoted(&safe::text(&confirmation.question)),
+        });
         let fields = self.fields.iter().map(|(id, field)| {
             let field = message::Field {
                 text: field.text.clone(),
@@ -697,7 +703,7 @@ impl Panel {
             is_late: self.is_late && self.sheet.is_none(),
             rows,
             failed,
-            question: question.map(|(_, it)| quoted(&safe::text(&it.question))),
+            question,
             is_refreshing: self.slow.values().any(|event| *event == Event::Refresh),
             hears_keys: self.sheet.is_some() && self.shown.keys,
             fields: fields.collect(),

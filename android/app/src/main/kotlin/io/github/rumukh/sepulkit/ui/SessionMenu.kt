@@ -81,7 +81,7 @@ fun SessionMenu(chosen: Chosen, phone: Phone, leave: () -> Unit, close: () -> Un
         Step.Delete ->
             DeleteDialog(chosen, close) {
                 gate.pass {
-                    phone.order(Order.Delete(chosen.key))
+                    phone.delete(chosen.key, chosen.isUnsent)
                     leave()
                 }
             }
