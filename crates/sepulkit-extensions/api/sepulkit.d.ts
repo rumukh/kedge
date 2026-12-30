@@ -1,3 +1,5 @@
+//# Lines like this one say who needs what follows. See `src/guide.rs`.
+//#
 /**
  * Everything that an extension of Sepulkit can use. An extension is one TypeScript file with
  * `export default extension({ ... })`. All of it is optional, except for the name and description.
@@ -18,6 +20,7 @@ declare module "sepulkit" {
     /** For the user, in one sentence. */
     description: string;
 
+    //# tool panel hook
     /**
      * What it remembers for each session, with the values that a new session starts with. Change it
      * directly, wherever you get it: Sepulkit saves it and draws the panels again.
@@ -45,24 +48,31 @@ declare module "sepulkit" {
     /** What it needs beyond that. */
     needs?: Needs;
 
+    //# tool
     /** For agents. They call them `extension.tool`, for example `todo.add`. */
     tools?: {
       [Name in keyof Tools]: Tool<Tools[Name], Context<SessionState, ProjectState, SharedState>>;
     };
+    //# panel hook
     /** For the user, who runs them as `/extension.command` or with a key. */
     commands?: Record<string, Command<Context<SessionState, ProjectState, SharedState>>>;
+    //# panel
     /** Shown next to a session. */
     panels?: Record<string, Panel<Context<SessionState, ProjectState, SharedState>>>;
+    //# hook
     /** Follow what agents do. */
     hooks?: Hooks<Context<SessionState, ProjectState, SharedState>>;
+    //# panel
     /**
      * Draw code blocks in replies, for example as a chart. The name is the language in lower case,
      * such as `csv`. If one returns nothing, the block stays as it is. Only links in there can be
      * clicked, and the user can always look at the code, too.
      */
     renderers?: Record<string, (code: string) => Node | undefined>;
+    //# theme hook
     themes?: Record<string, Theme>;
 
+    //# tool panel hook
     /**
      * Sepulkit runs them before a version goes live. Each gets its own copy of the extension, with
      * fresh state, with the same random numbers every time, and without the rest of the world:
@@ -72,8 +82,10 @@ declare module "sepulkit" {
       string,
       (test: Test<SessionState, ProjectState, SharedState, Tools>) => unknown
     >;
+    //#
   }
 
+  //# tool panel hook
   export interface Context<SessionState, ProjectState, SharedState> {
     /** Of this session, and of its project. */
     sessionState: SessionState;
@@ -104,12 +116,14 @@ declare module "sepulkit" {
     ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
   }
 
+  //# panel hook
   /** In handlers of commands and panels, because there the user has asked for something. */
   export interface Prompting {
     /** Sends a prompt to the agent of this session. It and the user see where that comes from. */
     prompt(text: string): void;
   }
 
+  //# tool panel hook
   // --- What it needs
 
   /**
@@ -129,11 +143,13 @@ declare module "sepulkit" {
     programs?: Record<string, string>;
     /** Folders such as `~/notes`. `.` is the one of the session. */
     folders?: Record<string, { access: "read" | "write"; why: string }>;
+    //# hook
     /**
      * For hooks. They hear what the user writes and what agents do, in all sessions, and what they
      * say reaches the agents there.
      */
     conversation?: string;
+    //# tool panel hook
     /** For `costs`. */
     costs?: string;
   }
@@ -166,6 +182,7 @@ declare module "sepulkit" {
     session: string;
   }
 
+  //# tool
   // --- Tools
 
   export interface Tool<P, Context> {
@@ -204,6 +221,7 @@ declare module "sepulkit" {
     | { type: "object"; properties: Record<string, Parameter> }
   );
 
+  //# panel hook
   // --- Commands
 
   export interface Command<Context> {
@@ -221,6 +239,7 @@ declare module "sepulkit" {
     run(text: string, context: Context & Prompting): void | string | Promise<void | string>;
   }
 
+  //# hook
   // --- Hooks
 
   /**
@@ -263,6 +282,7 @@ declare module "sepulkit" {
     input: Record<string, any>;
   }
 
+  //# panel
   // --- Panels
 
   export interface Panel<Context> {
@@ -297,10 +317,12 @@ declare module "sepulkit" {
     typed: string;
   }
 
+  //# tool panel
   /** Something to draw. The functions below make them. */
   export interface Node {
     readonly kind: string;
   }
+  //# panel
   /** Empty ones are left out, so `isDone && text("Done")` works. */
   export type Child = Node | string | number | false | null | undefined;
   /** What it means. The theme has the colour for it. */
@@ -318,7 +340,11 @@ declare module "sepulkit" {
     value: string | number,
     options?: { tone?: Tone; style?: "body" | "heading" | "small" | "code" },
   ): Node;
+  //# tool panel
   export function markdown(value: string): Node;
+  //# just tool
+  // The part for panels has many more, such as tables and drawings.
+  //# panel
   /** `language` is a name or a file ending, such as `rust` or `rs`. */
   export function code(value: string, options?: { language?: string }): Node;
   /** What has changed from one text to the other. */
@@ -490,9 +516,11 @@ declare module "sepulkit" {
   );
   /** A tone fits every theme. */
   export type Color = Tone | Hex;
+  //# panel theme hook
   /** Such as `#ff8800`. */
   export type Hex = `#${string}`;
 
+  //# theme hook
   // --- Themes
 
   export interface Theme {
@@ -532,17 +560,22 @@ declare module "sepulkit" {
     };
   }
 
+  //# tool panel hook
   // --- Tests
 
   export interface Test<SessionState, ProjectState, SharedState, Tools> {
     sessionState: SessionState;
     projectState: ProjectState;
     sharedState: SharedState;
+    //# tool
     /** Calls a tool the way an agent does. Returns what the agent gets, or fails like the tool. */
     call<Name extends keyof Tools>(tool: Name, args: Arguments<Tools[Name]>): Promise<string>;
+    //# panel hook
     /** Returns what the user sees. */
     command(name: string, text?: string): Promise<string | undefined>;
+    //# panel
     panel(name: string): TestPanel;
+    //# hook
     /** Runs a hook. Returns what it returns. */
     hooks: {
       beforePrompt(event: { prompt: string }): Promise<string | undefined>;
@@ -550,8 +583,10 @@ declare module "sepulkit" {
       afterCall(event: Call & { output: string; failed: boolean }): Promise<string | undefined>;
       beforeEnd(event: { notes: number }): Promise<string | undefined>;
     };
+    //# panel
     /** Draws a code block. Returns its text. */
     render(language: string, code: string): string | undefined;
+    //# tool panel hook
     fake: {
       /** What there is to read, by path. `writeFile` changes it. */
       files: Record<string, string>;
@@ -574,6 +609,7 @@ declare module "sepulkit" {
     json?: unknown;
   }
 
+  //# panel
   export interface TestPanel {
     /** All it shows, with a line for each text, label and value. */
     readonly text: string;
@@ -591,6 +627,7 @@ declare module "sepulkit" {
     refresh(): Promise<void>;
   }
 
+  //# tool panel hook
   export function assert(condition: unknown, message?: string): asserts condition;
   /** Also compares what's in objects and arrays. */
   export function assertEqual<T>(actual: T, expected: T, message?: string): void;
@@ -600,6 +637,7 @@ declare module "sepulkit" {
   /** With 0, it's a break. Without one, code can run for 2 s until Sepulkit stops it. */
   export function sleep(milliseconds: number): Promise<void>;
 
+  //# whole
   // --- How the types above work. There's nothing to use in here.
 
   export interface Extension {
@@ -655,8 +693,10 @@ declare module "sepulkit" {
     | ReadonlySet<unknown>
     | ArrayBuffer
     | ArrayBufferView;
+//#
 }
 
+//# tool panel hook
 /** Only reaches the servers in `needs.network`. Has 30 seconds and up to 10 MB for the answer. */
 declare function fetch(
   url: string,

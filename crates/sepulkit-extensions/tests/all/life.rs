@@ -124,6 +124,7 @@ async fn every_example_passes_its_own_tests() {
     let world = World::new();
     for (name, source) in [
         ("checks", include_str!("../../api/examples/checks.ts")),
+        ("decisions", include_str!("../../api/examples/decisions.ts")),
         ("dots", include_str!("../../api/examples/dots.ts")),
         ("night", include_str!("../../api/examples/night.ts")),
         ("todo", include_str!("../../api/examples/todo.ts")),
@@ -144,6 +145,29 @@ async fn every_example_passes_its_own_tests() {
         .ok("sepulkit.guide", json!({ "example": "night" }))
         .await;
     assert!(example.starts_with("import {"), "{example}");
+}
+
+/// The whole guide is long, and a theme needs next to nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_gets_the_part_that_it_needs() {
+    let world = World::new();
+    let session = world.session();
+    let guide = session
+        .ok("sepulkit.guide", json!({ "for": ["theme"] }))
+        .await;
+    assert!(guide.contains("interface Theme") && !guide.contains("interface Panel"));
+    let (_, example) = guide.split_once("## An example: dusk\n\n```ts\n").unwrap();
+    let (example, _) = example.split_once("```").unwrap();
+    session.file("dusk.ts", example);
+    let publish = json!({ "path": "dusk.ts" });
+    let published = session.ok("sepulkit.publish", publish).await;
+    assert!(published.contains("The user can choose the theme dusk"));
+    // The guide says that it needs none.
+    assert!(!published.contains("no tests"), "{published}");
+    let game = json!({ "for": ["game"] });
+    let problem = session.err("sepulkit.guide", game).await;
+    let expected = "one of: tool, panel, theme, hook";
+    assert!(problem.contains(expected), "{problem}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

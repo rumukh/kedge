@@ -431,6 +431,10 @@ jobs:
             -storepass:env ANDROID_KEY_PASSWORD | sha256sum | cut -d ' ' -f 1)
           export ANDROID_KEY ANDROID_KEY_FINGERPRINT
           bash android/sign.sh "$BUILT" "$RUNNER_TEMP/right.apk"
+          # Windows PowerShell may have put this before both of them.
+          mark=$'\xef\xbb\xbf'
+          ANDROID_KEY=$mark$ANDROID_KEY ANDROID_KEY_PASSWORD=$mark$ANDROID_KEY_PASSWORD \
+            bash android/sign.sh "$BUILT" "$RUNNER_TEMP/marked.apk"
           if ANDROID_KEY_FINGERPRINT=0 bash android/sign.sh "$BUILT" "$RUNNER_TEMP/wrong.apk"; then
             echo "::error::It takes any key."
             exit 1

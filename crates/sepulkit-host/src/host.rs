@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
-    agent::{Limits, ModelChoice, Setup},
+    agent::{Limits, ModelChoice, Setup, Trust},
     id::GrantId,
     model::{ModelErrorKind, ModelProvider},
     tool::{Tool, ToolSpec},
@@ -249,10 +249,15 @@ impl Host {
         }
     }
 
-    /// What an agent works with.
-    pub fn setup(&self, system: Arc<str>) -> Setup {
+    /// What an agent works with. Without a system prompt, it can't do anything yet.
+    pub fn setup(&self, prompt: Option<SystemPrompt>) -> Setup {
+        let (system, trust) = match prompt {
+            Some(prompt) => (prompt.text, prompt.trust),
+            None => ("".into(), Trust::new()),
+        };
         Setup {
             system,
+            trust,
             tools: self.tools.specs.clone(),
             limits: Limits::default(),
         }

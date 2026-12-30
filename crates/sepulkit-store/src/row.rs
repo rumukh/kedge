@@ -131,6 +131,8 @@ fn read_stretch(json: &str) -> Result<Stretch> {
     struct Raw<'a> {
         why: Value,
         system: Arc<str>,
+        #[serde(default)]
+        trust: Value,
         tools: Arc<[ToolSpec]>,
         #[serde(borrow)]
         history: Vec<&'a RawValue>,
@@ -155,6 +157,7 @@ fn read_stretch(json: &str) -> Result<Stretch> {
     Ok(Stretch {
         why: serde_json::from_value(raw.why).unwrap_or(StretchReason::Full),
         system: raw.system,
+        trust: serde_json::from_value(raw.trust).unwrap_or_default(),
         tools: raw.tools,
         history: history.collect::<Result<_>>()?,
         cleared: raw.cleared,
@@ -358,7 +361,8 @@ mod tests {
         let model =
             r#"{"model":"m","effort":null,"max_input_tokens":1,"accepts_images":true,"eyes":2}"#;
         let bulk = format!(
-            r#"{{"why":{{"moon":1}},"system":"s","tools":[],"cleared":0,"summary":null,"history":[
+            r#"{{"why":{{"moon":1}},"system":"s","trust":{{"/work":true}},"tools":[],"cleared":0,
+                "summary":null,"history":[
                 {{"user":{{"author":"user","parts":[{{"text":"hi"}}]}}}},
                 {{"assistant":{{"model":"m","parts":[{{"hum":"la"}}],"native":{native},
                     "stop":"end_turn","usage":null}}}},
@@ -367,6 +371,7 @@ mod tests {
         );
         let stretch = read_stretch(&bulk).unwrap();
         assert_eq!(stretch.why, StretchReason::Full);
+        assert_eq!(stretch.trust, [("/work".into(), true)].into());
         assert_eq!(stretch.history.len(), 3);
         let Message::Assistant(reply) = &*stretch.history[1] else {
             panic!();

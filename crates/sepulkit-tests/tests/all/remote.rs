@@ -292,6 +292,11 @@ async fn every_command_works_for_another_device() {
     let print = prompt("Print", &[call("print", json!({ "bytes": 200_000 }))]);
     fine(&["prompt", &session, &print]);
     assert!(fine(&["output", &session]).len() > 200_000);
+    let list = fine(&["output", &session, "--list"]);
+    assert!(
+        list.lines().next().unwrap().ends_with("  Print something"),
+        "{list}"
+    );
 
     let models = fine(&["model", "--session", &session, "scripted-small"]);
     assert!(models.contains("* scripted-small"), "{models}");
@@ -349,6 +354,10 @@ async fn imported_sessions_work_from_another_device() {
     assert!(agents.ends_with("  The one who looks\n"), "{agents}");
     let shown = fine(&["show", "Session 1", "--agent", "looks"]);
     assert!(shown.starts_with("> Look.\n"), "{shown}");
+    let list = fine(&["output", "Session 1", "--list"]);
+    let (id, _) = list.split_once("  ").unwrap();
+    let output = fine(&["output", "Session 1", id]);
+    assert!(output.ends_with("\n\nI see.\n"), "{list}{output}");
     let folder = pair.server.project().join("other");
     std::fs::create_dir(&folder).unwrap();
     let folder = files::real_path(&folder).unwrap();

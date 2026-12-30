@@ -52,6 +52,7 @@ fn setup() -> Setup {
     };
     Setup {
         system: "You are Sepulkit. é".into(),
+        trust: [("somewhere".into(), true)].into(),
         tools: Arc::from([tool("shell"), tool("read")]),
         limits: Limits::default(),
     }
@@ -269,8 +270,13 @@ fn write_everything(folder: &Path) -> Vec<String> {
         kept_from: 1_000,
         ..Limits::default()
     };
-    let short = Setup { limits, ..setup() };
-    let mut session = store.create(new, short, now).unwrap();
+    let careful = Setup {
+        system: "Ask before you do something.".into(),
+        trust: [("somewhere".into(), false)].into(),
+        limits,
+        ..setup()
+    };
+    let mut session = store.create(new, careful, now).unwrap();
     session.keeps_cache(true);
     session.set_extra("read", Some(json!(false))).unwrap();
     let mut player = Player {
@@ -300,6 +306,8 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.now.0 += 57 * 60_000;
     player.send(Input::Wake);
     player.keep();
+    // They've decided to trust the folder.
+    player.session.set_setup(setup());
     let decision = Decision::Approve;
     // From another device.
     player.by = Some(GrantId(Uuid::from_u128(0xde1)));
@@ -578,7 +586,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
         TurnEnd::Stopped,
         "the closest we know"
     );
-    assert_eq!(first.items.len(), 8);
+    assert_eq!(first.items.len(), 9);
 
     let db = Connection::open(&file).unwrap();
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |row| row.get(0)).unwrap() };
@@ -605,6 +613,10 @@ fn the_written_session_has_everything_in_it() {
         Item::Call(shell),
         Item::Call(fly),
         Item::Note { .. },
+        Item::FreshStretch {
+            why: StretchReason::NewTrust,
+            ..
+        },
         Item::Call(refused),
         Item::Text { .. },
     ] = &first.items[..]
@@ -648,6 +660,7 @@ fn the_written_session_has_everything_in_it() {
         .collect();
     let expected = [
         (StretchReason::First, 0, 0),
+        (StretchReason::NewTrust, 0, 0),
         (StretchReason::NewTools, 0, 0),
         (StretchReason::Break, 0, 0),
         (StretchReason::TooLong, 2, 2),

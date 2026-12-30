@@ -724,14 +724,14 @@ impl Open {
     }
 
     /// Gives the agent the current instructions and skills. They count when its next stretch
-    /// starts.
+    /// starts. If the user trusts other folders than before, that's with the next request.
     fn read_instructions(&mut self) -> Vec<Customization> {
         self.has_old_instructions = false;
         self.is_folder_missing = !self.is_far && !self.folder.is_dir();
         let folder = (!self.is_far).then_some(&*self.folder);
         let prompt = self.host.system_prompt(folder);
         let shown = customizations::show(&prompt);
-        self.agent.set_setup(self.host.setup(prompt.text));
+        self.agent.set_setup(self.host.setup(Some(prompt)));
         shown
     }
 
@@ -762,7 +762,7 @@ impl Open {
         }
         let prompt = self.host.system_prompt(Some(&folder));
         let customizations = customizations::show(&prompt);
-        let setup = self.host.setup(prompt.text);
+        let setup = self.host.setup(Some(prompt));
         let output = self.agent.move_to(now(), folder.clone(), setup);
         // Even if it isn't saved yet, the agent is there from now on.
         self.marks.project = Some(summary::project_of(&folder));
