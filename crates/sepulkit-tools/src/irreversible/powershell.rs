@@ -100,8 +100,9 @@ impl<'a> Parser<'a> {
         // What only runs if there was a folder, or if something else has failed: `cd a && b || c`
         let mut open: Vec<Open> = Vec::new();
         let mut is_next = false;
-        let mut was_next = false;
         let mut was_fallback = false;
+        // Whether something in front of the last one can fail.
+        let mut is_unsure = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -120,7 +121,8 @@ impl<'a> Parser<'a> {
             if is_fallback || self.reader.eat("&&") {
                 is_next = true;
                 let goes = steps.last().is_some_and(Step::goes);
-                let is_after_going = is_fallback && was_next && goes;
+                let is_after_going = is_fallback && is_unsure && goes;
+                is_unsure |= !goes;
                 if is_after_going {
                     // Behind `a && cd b ||`, the shell is where it was before.
                     steps.insert(steps.len() - 1, Step::Maybe(Vec::new()));
@@ -140,8 +142,8 @@ impl<'a> Parser<'a> {
                 if !is_next {
                     close(&mut open, &mut steps);
                     was_fallback = false;
+                    is_unsure = false;
                 }
-                was_next = is_next;
                 is_next = false;
                 self.statement(&mut steps);
             }

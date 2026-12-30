@@ -22,13 +22,14 @@ pub enum Does {
     Starts(Vec<String>),
 }
 
-/// Interpreters, and the options that have code behind them.
-const LANGUAGES: &[(&str, &str)] = &[
-    ("python", "-c"),
-    ("node tsx ts-node bun", "-e --eval -p --print"),
-    ("deno", "eval"),
-    ("ruby perl", "-e -E"),
-    ("php", "-r"),
+/// Interpreters, the options that have code behind them, and the letters that take the rest of an
+/// option for themselves.
+const LANGUAGES: &[(&str, &str, &str)] = &[
+    ("python", "-c", "WXm"),
+    ("node tsx ts-node bun", "-e --eval -p --print", "r"),
+    ("deno", "eval", ""),
+    ("ruby perl", "-e -E", "rMI"),
+    ("php", "-r", "dz"),
 ];
 
 /// Functions by their last names. Those with a dot are only meant with the part in front of it, and
@@ -59,21 +60,35 @@ const MOST_TOKENS: usize = 200;
 /// In an expression, one of them costs as much as this many characters.
 const TOKEN: usize = 50;
 
+fn is_language(name: &str) -> bool {
+    let mut all = LANGUAGES.iter().flat_map(|(names, ..)| names.split(' '));
+    all.any(|it| it == name)
+}
+
+/// Whether code comes behind an argument: `-c`, and also `-uc` or `-ne`, but not `-rdate`.
+pub fn is_before_code(name: &str, argument: &str) -> bool {
+    let mut languages = LANGUAGES.iter();
+    let known = languages.find(|(names, ..)| names.split(' ').any(|it| it == name));
+    let Some((_, options, taking)) = known else {
+        return false;
+    };
+    let letters = argument.strip_prefix('-').unwrap_or_default();
+    let ends_with = |option: &str| {
+        let letter = option.strip_prefix('-').filter(|it| it.len() == 1);
+        letter.is_some_and(|letter| letters.ends_with(letter))
+    };
+    let is_group = letters.len() <= 4 && !letters.contains(|it| it == '-' || taking.contains(it));
+    let mut options = options.split(' ');
+    options.any(|option| option == argument || is_group && ends_with(option))
+}
+
 /// The code that a program gets, if it's an interpreter.
 pub fn of(name: &str, arguments: &[String], input: &[String]) -> Option<String> {
-    let mut languages = LANGUAGES.iter();
-    let (_, options) = languages.find(|(names, _)| names.split(' ').any(|it| it == name))?;
-    let letter = options.chars().nth(1)?;
-    // `-uc` and `-ne`, but not `-rdate`
-    let is_cluster = |argument: &str| {
-        let letters = argument.strip_prefix('-').unwrap_or_default();
-        letters.len() <= 4 && letters.ends_with(letter) && !letters.contains(['-', 'r', 'M', 'I'])
-    };
-    let is_it = |argument: &String| options.split(' ').any(|it| it == argument);
-    let at = arguments
-        .iter()
-        .position(|argument| is_it(argument) || is_cluster(argument));
-    if let Some(at) = at {
+    if !is_language(name) {
+        return None;
+    }
+    let is_before_code = |argument: &String| is_before_code(name, argument);
+    if let Some(at) = arguments.iter().position(is_before_code) {
         return arguments.get(at + 1).cloned();
     }
     let file = arguments.iter().find(|argument| !is_option(argument));
@@ -625,6 +640,8 @@ mod tests {
         for (line, input, expected) in [
             ("python -c \"a b\" x", "", "a b"),
             ("python -uc a", "", "a"),
+            ("python -Ic a", "", "a"),
+            ("node -pe a", "", "a"),
             ("python - x", "a", "a"),
             ("python", "a", "a"),
             ("python x.py", "a", ""),

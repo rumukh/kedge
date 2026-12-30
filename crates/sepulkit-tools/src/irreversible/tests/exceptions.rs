@@ -195,6 +195,11 @@ fn a_private_address_can_be_about_something_else() {
         ./deploy.sh --production --host localhost    ## sounds like it puts something online
         ENV=local gh workflow run deploy.yml         ## sounds like it puts something online
         LOCAL=1 ./deploy.sh prod                     ## sounds like it puts something online
+        LOCAL=1 make deploy CLUSTER=prod             ## sounds like it puts something online
+        ./deploy.sh --local prod                     ## sounds like it puts something online
+        ./deploy.sh --force prod --registry localhost:5000 ## sounds like it puts something online
+        make deploy CLUSTER=prod REGISTRY=localhost:5000 ## sounds like it puts something online
+        gh workflow run deploy.yml -f local=true     ## sounds like it puts something online
         ./deploy.sh --dry-run false                  ## sounds like it puts something online
         mvn -Dargs deploy                            ## publishes
         ./gradlew -Plib publish; gradle -Pmodule=web publish ## publishes
@@ -240,7 +245,9 @@ fn a_private_address_can_be_about_something_else() {
         yarn deploy --network localhost; make deploy IMG=localhost:5000/controller:latest
         ./deploy.sh --local; ENV=local ./deploy.sh; podman push app docker-archive:app.tar
         LOCAL=1 ./deploy.sh; make deploy LOCAL=1; make deploy HOST=localhost NODE_ENV=production
-        cargo publish -n; cargo publish -np app
+        cargo publish -n; cargo publish -np app; ./deploy.sh --mode production --host localhost
+        ENV=local ./deploy.sh --mode production
+        dropdb -fU me app_test; oras push -du me localhost:5000/a:v1 a.txt
         oras push --username me localhost:5000/a:v1 a.txt
         "#,
     );
@@ -462,6 +469,7 @@ fn what_may_not_have_happened_is_no_excuse() {
         if a; then RUN=:; fi; $RUN rm -rf ~/other    ## outside the project
         cd sub; if a; then b || cd sub; cd ..; fi; rm -rf * ## the whole project
         a && cd sub || rm -rf *                      ## the whole project
+        L=""; [ -n "$X" ] && L=LOCAL=1; make deploy $L ## sounds like it puts something online
         cd ~/other; a && cd "$OLDPWD" || rm -rf dist ## outside the project
         if a; then RUN="printf %s"; fi; $RUN npm publish ## publishes
         C=$([ "$1" = prod ] && echo prod || echo kind-dev); kubectl --context "$C" delete ns y ## on a server
@@ -498,6 +506,7 @@ fn what_may_not_have_happened_is_no_excuse() {
         $d = if ($x) { 'dist' } else { 'build' }; Remove-Item $d -Recurse
         $i = 0; while ($i -lt 3) { Remove-Item "out\$i" -Recurse; $i++ }; do { a } while ($x)
         try { Set-Location build -ErrorAction Stop } catch { exit 1 }; Remove-Item * -Recurse
+        cd build && cd sub || cd ..; Remove-Item * -Recurse
         foreach ($f in Get-ChildItem dist) { Remove-Item $f.FullName -Recurse }
         "#,
     );

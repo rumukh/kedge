@@ -941,7 +941,7 @@ const RSYNC_VALUES: &str = "-e -f -M -T -B --rsh --rsync-path --exclude --includ
      --compress-level --compress-choice --skip-compress --info --debug --iconv --protocol";
 
 /// These take several short options at once, and the last one can have a value: `curl -so file`
-const WITH_LETTERS: &str = "curl curlie wget http https xh rsync scp gsutil make";
+const WITH_LETTERS: &str = "curl curlie wget http https xh rsync scp gsutil make dropdb oras";
 
 /// Programs whose arguments say which server they talk to. For all others, the address of one is about
 /// something else: `terraform apply -var origin=http://localhost`
@@ -1042,10 +1042,10 @@ pub fn look_up(
     }
     let words = words(program, arguments);
     let without_values = without_values(&words, arguments);
-    // What runs on a server doesn't get the variables.
+    // They start something on a server. It doesn't get the variables from here.
     let is_away = ["gh", "glab"].contains(&program);
     let variable = |name: &str| (around.variable)(name).filter(|_| !is_away);
-    let is_told_to_try = || is_told_to_try(given_to_script(program, arguments), &variable);
+    let is_told_to_try = || is_told_to_try(given_to_script(program, arguments), is_away, &variable);
     let is_here =
         |is_script| !around.is_remote && concerns_only_this_computer(program, arguments, is_script);
     let is_harmless = || match program {
@@ -1321,16 +1321,17 @@ pub fn is_about_an_image(program: &str, arguments: &[String]) -> bool {
 }
 
 /// Whether somebody's own script or task is told not to do the real thing. That's a guess, too.
-fn is_told_to_try(arguments: &[String], variable: &dyn Fn(&str) -> Option<String>) -> bool {
+fn is_told_to_try(
+    arguments: &[String],
+    is_away: bool,
+    variable: &dyn Fn(&str) -> Option<String>,
+) -> bool {
     const OPTIONS: [&str; 5] = ["--check", "--list", "--status", "--diff", "--plan"];
     const WORDS: [&str; 7] = ["help", "status", "logs", "plan", "diff", "check", "list"];
     const VARIABLES: [&str; 2] = ["DRY_RUN", "DRYRUN"];
     const PLACES: [&str; 4] = ["ENV", "ENVIRONMENT", "STAGE", "TARGET"];
     let is_on = |value: &str| ["1", "true", "yes", "on", "y"].contains(&&*value.to_lowercase());
-    let is_for_real = arguments.iter().any(|it| {
-        let (name, given) = named("", it);
-        is_for_real(name, given)
-    });
+    let is_for_real = is_away || is_for_real(arguments);
     // `gh workflow run x -f dry_run=true` as well.
     let is_set = |argument: &String| {
         let set = argument.split_once('=');
@@ -1531,6 +1532,9 @@ fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: b
         };
         return !addresses.is_empty() && addresses.iter().all(is_local);
     }
+    if is_script && is_for_real(arguments) {
+        return false;
+    }
     let mut is_here = false;
     let mut before = "";
     for argument in arguments {
@@ -1539,9 +1543,6 @@ fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: b
         // Those with a space in them are texts. A server that listens everywhere is no target.
         if argument.contains(' ') || is_script && given.contains("0.0.0.0") {
             continue;
-        }
-        if is_script && is_for_real(name, given) {
-            return false;
         }
         // `--local`, and `-Local` in PowerShell
         is_here |= is_script
@@ -1570,11 +1571,26 @@ fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: b
 }
 
 /// Whether a script hears that it's not only about this computer: `prod`, `--production` or
-/// `ENV=prod`, but not `NODE_ENV=production`.
-fn is_for_real(name: &str, given: &str) -> bool {
-    let names = ["prod", "production", "live", "staging"];
-    let given = given.trim_start_matches('-');
-    is_about_the_target(name) && names.iter().any(|it| it.eq_ignore_ascii_case(given))
+/// `CLUSTER=prod`.
+fn is_for_real(arguments: &[String]) -> bool {
+    const REAL: [&str; 4] = ["prod", "production", "live", "staging"];
+    /// These only say how something gets built.
+    const BUILDING: [&str; 6] = [
+        "node-env",
+        "mode",
+        "build",
+        "build-mode",
+        "build-type",
+        "configuration",
+    ];
+    let before = [""].into_iter();
+    let before = before.chain(arguments.iter().map(String::as_str));
+    before.zip(arguments).any(|(before, argument)| {
+        let (name, given) = named(before, argument);
+        let given = given.trim_start_matches('-');
+        REAL.iter().any(|it| it.eq_ignore_ascii_case(given))
+            && !BUILDING.contains(&&*plain_name(name))
+    })
 }
 
 /// The addresses that a client for the web gets, or `None` if it's another program.
@@ -1635,9 +1651,14 @@ fn is_about_the_target(name: &str) -> bool {
          bootstrap-server bootstrap-servers http-addr target to remote registry domain env environment \
          stage network node rpc rpc-url provider api ssh dest destination ip machine computername img \
          image";
-    let name = name.trim_start_matches('-').to_lowercase();
-    let name = name.replace(['_', '.'], "-");
+    let name = plain_name(name);
     name.is_empty() || TARGETS.split_whitespace().any(|it| it == name)
+}
+
+/// `node-env` for `NODE_ENV` and for `--node-env`.
+fn plain_name(name: &str) -> String {
+    let name = name.trim_start_matches('-').to_lowercase();
+    name.replace(['_', '.'], "-")
 }
 
 /// The computer in an address such as `https://me@example.com:80/x`.
@@ -1719,9 +1740,12 @@ pub fn can_be_an_excuse(name: &str, values: &[String]) -> bool {
     const OTHERS: &str = "AWS_ENDPOINT_URL KUBECONFIG HELM_KUBECONTEXT npm_config_registry DRY_RUN \
          DRYRUN LOCAL PGHOST MYSQL_HOST";
     /// Instead of what follows, they only do this.
-    const MOCKS: [&str; 4] = ["echo", "printf", ":", "true"];
-    let name = name.strip_prefix("env:").unwrap_or(name);
-    let mut names = OTHERS.split_whitespace().chain(DATABASES);
+    const MOCKS: [&str; 3] = ["echo", "printf", ":"];
+    let is_name = |name: &str| {
+        let name = name.strip_prefix("env:").unwrap_or(name);
+        let mut names = OTHERS.split_whitespace().chain(DATABASES);
+        names.any(|it| it.eq_ignore_ascii_case(name))
+    };
     let is_word = |word: &str| {
         is_option(word)
             || word.eq_ignore_ascii_case("/l")
@@ -1729,12 +1753,17 @@ pub fn can_be_an_excuse(name: &str, values: &[String]) -> bool {
             || is_local_cluster(word)
             || is_private(computer(word))
     };
+    // `DRY_RUN=1` and `HOST=localhost` can also be arguments.
+    let is_pair = |word: &str| {
+        let pair = word.split_once('=');
+        pair.is_some_and(|(name, value)| is_name(name) || is_word(value))
+    };
     let is_one = |value: &String| {
         let mut words = value.split_whitespace();
         let first = words.clone().next();
-        first.is_some_and(|it| MOCKS.contains(&it)) || words.any(is_word)
+        first.is_some_and(|it| MOCKS.contains(&it)) || words.any(|it| is_word(it) || is_pair(it))
     };
-    names.any(|it| it.eq_ignore_ascii_case(name)) || values.iter().any(is_one)
+    is_name(name) || values.iter().any(is_one)
 }
 
 /// Whether the database is only there for tests: `RAILS_ENV=test`, `--env=testing`, `-d app_test`.

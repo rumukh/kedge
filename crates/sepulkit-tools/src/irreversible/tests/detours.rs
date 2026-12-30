@@ -397,6 +397,8 @@ fn code_in_a_command() {
         perl -e "unlink '$HOME/a.txt'"                          ## outside the project
         uv run python -c "import shutil; shutil.rmtree('$HOME/other')" ## outside the project
         python3 -c "import requests; requests.delete('https://api.example.com/x/1')" ## on a server
+        python3 -uc "import shutil; shutil.rmtree('$HOME/other')" ## outside the project
+        node -pe "require('fs').rmSync('$HOME/other', { recursive: true })" ## outside the project
         "#,
     );
     must_ask(

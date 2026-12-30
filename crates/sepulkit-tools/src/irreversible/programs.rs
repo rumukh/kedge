@@ -2,7 +2,7 @@
 //! programs that only run others.
 
 use super::{
-    Language,
+    Language, code,
     files::{Parameters, folders_of, moves, plain, value, values},
     rules::{is_in_local_cluster, words},
 };
@@ -395,22 +395,34 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         0,
     ),
     ("timeout", "", "-s -k --signal --kill-after", 1),
-    ("flock script", "", "-w -E -t -F --timeout", 1),
+    (
+        "flock",
+        "",
+        "-w -E --wait --timeout --conflict-exit-code",
+        1,
+    ),
+    ("script", "", "-E -F -I -O -B -T -m -o -t", 1),
     ("runuser", "", "-u -g -G --user --group --supp-group", 0),
     (
         "tmux",
-        "new-session|new|new-window|neww|split-window|splitw|respawn-pane|run-shell|run|send-keys|send",
-        "-s -n -c -t -x -y -F -e -l -p -L -S -f",
+        "new-session|new",
+        "-s -n -c -t -x -y -F -e -f -L -S",
         0,
     ),
+    (
+        "tmux",
+        "new-window|neww|split-window|splitw|respawn-pane",
+        "-n -c -t -F -e -l -p -L -S",
+        0,
+    ),
+    ("tmux", "run-shell|run", "-c -t -d -L -S", 0),
+    ("tmux", "send-keys|send", "-t -N -L -S", 0),
     ("screen", "", "-S -t -c -h -s -T -e -p -dmS -DmS", 0),
     ("sshpass", "", "-p -f -d -P", 0),
-    (
-        "stdbuf strace ltrace watch",
-        "",
-        "-i -o -e -n -p --interval",
-        0,
-    ),
+    ("stdbuf", "", "-i -o -e --input --output --error", 0),
+    ("strace", "", "-a -b -e -E -I -o -O -p -P -s -S -u -X", 0),
+    ("ltrace", "", "-a -A -D -e -F -l -n -o -p -s -u -w -x -X", 0),
+    ("watch", "", "-n -q -s --interval --equexit --shotsdir", 0),
     (
         "xargs",
         "",
@@ -566,9 +578,11 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     if let Some(line) = from_project(name, arguments) {
         return Some(without_dot(line));
     }
-    let (_, word, values, own) = WRAPPERS
-        .iter()
-        .find(|(names, ..)| names.split(' ').any(|wrapper| wrapper == name))?;
+    let is_there = |word: &str| arguments.iter().any(|argument| argument == word);
+    let (_, word, values, own) = WRAPPERS.iter().find(|(names, word, ..)| {
+        names.split(' ').any(|wrapper| wrapper == name)
+            && (word.is_empty() || word.split('|').any(is_there))
+    })?;
     let first = arguments.first().map(String::as_str).unwrap_or_default();
     let is_about_itself = match name {
         // `command -v git` only says where it is.
@@ -800,10 +814,10 @@ fn script<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
             // The code is among the arguments, or it comes through the pipe. The last two only look
             // for mistakes in it.
             "-" | "-c" | "-e" | "-p" | "--eval" | "--print" | "--check" | "-l" => return None,
-            "-r" if name == "php" => return None,
             option if takes_next(values, option).is_some() => {
                 rest = others.get(1..).unwrap_or_default();
             }
+            option if code::is_before_code(name, option) => return None,
             option if is_option(option) => rest = others,
             _ => return Some(rest),
         }
@@ -821,7 +835,7 @@ fn from_project(name: &str, arguments: &[String]) -> Option<Vec<String>> {
         while let [first, others @ ..] = rest
             && is_option(first)
         {
-            let has_value = PACKAGE_MANAGER_VALUES.split(' ').any(|it| it == first);
+            let has_value = takes_next(PACKAGE_MANAGER_VALUES, first).is_some();
             rest = others.get(usize::from(has_value)..).unwrap_or_default();
         }
         rest.to_vec()
@@ -1133,6 +1147,11 @@ mod tests {
             ("python -m twine upload", Some("twine upload")),
             ("python -u x.py -m a", Some("x.py -m a")),
             ("python -c x", None),
+            ("python -uc x", None),
+            ("python -uW a x.py b", Some("x.py b")),
+            ("node -pe x", None),
+            ("ruby -wE a x.rb b", Some("x.rb b")),
+            ("php -nr x", None),
             ("python - x", None),
             ("node --check x.js", None),
             ("sshpass -p x ssh a", Some("ssh a")),
@@ -1146,6 +1165,7 @@ mod tests {
             ("yarn add vite", None),
             ("pnpm run vite", None),
             ("pnpm -F a vite", Some("vite")),
+            ("pnpm -rF a exec rimraf x", Some("rimraf x")),
             ("bun x.ts", Some("x.ts")),
             ("aws-vault exec prod -- a b", Some("a b")),
             ("mise exec node@20 npm@9 -- a b", Some("a b")),
@@ -1159,10 +1179,15 @@ mod tests {
             ("env -i -S \"a b\" c", Some("a b c")),
             ("nix develop .#x -c a b", Some("a b")),
             ("flock -w 5 /x a -b", Some("a -b")),
+            ("flock -F /x a -b", Some("a -b")),
             ("runuser -u me -- a", Some("a")),
             ("tmux -L x new -d -s y \"a b\"", Some("a b")),
             ("tmux new -ds y \"a b\"", Some("a b")),
+            ("tmux splitw -hf \"a b\"", Some("a b")),
+            ("tmux send -t x -l \"a b\"", Some("a b")),
             ("tmux ls", None),
+            ("watch -de \"a b\"", Some("a b")),
+            ("strace -fi -o x a b", Some("a b")),
             (
                 "git submodule foreach --recursive a b",
                 Some("sh -c --recursive a b"),
