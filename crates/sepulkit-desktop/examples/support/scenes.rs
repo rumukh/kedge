@@ -609,6 +609,48 @@ const SCENES: &[Scene] = &[
         keys: &[],
     },
     Scene {
+        name: "automations-stuck",
+        updates: || with(finished(), [world::stuck_automations()]),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
+        name: "automation-waits",
+        updates: || {
+            with(
+                host(),
+                [
+                    world::sessions(8),
+                    world::session("Drafts survive a crash", world::details(true, 104_000)),
+                    world::chat(&world::before_a_run()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "automation-at-work",
+        updates: || {
+            with(
+                host(),
+                [
+                    world::sessions(8),
+                    world::session("Drafts survive a crash", world::details(true, 104_000)),
+                    world::chat(&world::in_a_run()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "Also mention the new menu",
+        keys: &[],
+    },
+    Scene {
         name: "automation-in-conversation",
         updates: || {
             with(

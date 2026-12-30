@@ -8,7 +8,7 @@ use std::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DismissEvent, Div, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString,
+    MouseDownEvent, ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, anchored,
     base::TestSupportExt as _,
@@ -644,6 +644,15 @@ impl List {
                     .font_weight(FontWeight::NORMAL)
             }))
             .children(in_background(entry.background, cx).filter(|_| is_there))
+            .children(entry.is_automatic.then(|| {
+                let clock = div()
+                    .id(("automatic", index))
+                    .test_support()
+                    .flex_none()
+                    .role(Role::Image)
+                    .aria_label("From an automation");
+                clock.child(Icon::Clock.show(cx.space(0.85), cx.quiet()))
+            }))
             .child(
                 div()
                     .flex_none()

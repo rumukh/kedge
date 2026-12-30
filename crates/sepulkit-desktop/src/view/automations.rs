@@ -5,20 +5,22 @@
 mod change;
 
 use std::{
+    array,
     collections::HashMap,
     time::{Duration, Instant},
 };
 
 use gpui_kit::{
-    Action as _, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    Action as _, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
+        scroll::ScrollableElement as _,
     },
-    div,
+    div, px,
 };
 use jiff::Zoned;
 use sepulkit_link::{
@@ -54,11 +56,24 @@ const MOST_LINES: usize = 3;
 /// Of the title of a session, in characters.
 const LONGEST_TITLE: usize = 48;
 
+const TITLE: &str = "Automations";
+
+/// The buttons of a row, from the first to the last.
+const BUTTONS: usize = 4;
+const TURN: usize = 1;
+const REMOVE: usize = 3;
+
 pub struct AutomationsPage {
     hosts: Entity<Hosts>,
     /// They keep their places for as long as the user looks at them. Otherwise, a click could hit
     /// another one than the user means.
     order: Vec<Key>,
+    /// Where the keys are in a row. They stay there when the button gets another meaning.
+    places: HashMap<Key, [FocusHandle; BUTTONS]>,
+    /// The same for the button for a new one.
+    new: FocusHandle,
+    /// The user has removed this one, so the keys go on to the next one.
+    removed: Option<Key>,
     /// Their hosts are just doing something with these. If that can take a while, this is what the user
     /// sees.
     busy: HashMap<Key, Option<&'static str>>,
@@ -81,8 +96,11 @@ impl AutomationsPage {
     pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
         let page = cx.new(|cx| Self::new(hosts.clone(), window, cx));
         window.open_dialog(cx, move |dialog, _, cx| {
-            let width = cx.space(52.0);
-            dialog.title("Automations").width(width).child(page.clone())
+            let dialog = dialog.width(cx.space(52.0)).child(page.clone());
+            match page.read(cx).order.is_empty() {
+                true => dialog.title(TITLE),
+                false => dialog.title(page.read(cx).heading(cx)),
+            }
         });
     }
 
@@ -90,9 +108,9 @@ impl AutomationsPage {
         let autostart = StartWithWindows::new(window, cx);
         let subscriptions = [
             cx.observe(&autostart, |_, _, cx| cx.notify()),
-            cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
+            cx.subscribe_in(&hosts, window, |this, _, changed: &Changed, window, cx| {
                 match changed.news {
-                    News::Automations | News::Device => this.arrange(cx),
+                    News::Automations | News::Device => this.arrange(window, cx),
                     // What sessions are called, and whether they need the user.
                     News::List | News::Connection | News::Models => {}
                     _ => return,
@@ -111,31 +129,57 @@ impl AutomationsPage {
         let mut page = Self {
             hosts,
             order: Vec::new(),
+            places: HashMap::new(),
+            new: cx.focus_handle(),
+            removed: None,
             busy: HashMap::new(),
             problem: None,
             autostart,
             _clock: clock,
             _subscriptions: subscriptions,
         };
-        page.arrange(cx);
+        page.arrange(window, cx);
         page
     }
 
-    fn arrange(&mut self, cx: &App) {
+    fn arrange(&mut self, window: &Window, cx: &App) {
         let hosts = self.hosts.read(cx).iter();
         let all = hosts.flat_map(|host| {
             let entries = host.automations.iter().flat_map(|it| &it.entries);
             entries.map(|entry| (rank(entry), Key::new(&host.id, &entry.resource)))
         });
         let mut all: Vec<_> = all.collect();
-        let is_there = |key: &Key| all.iter().any(|(_, known)| known == key);
-        self.order.retain(is_there);
+        let is_gone = |key: &Key| all.iter().all(|(_, known)| known != key);
+        while let Some(index) = self.order.iter().position(is_gone) {
+            self.take_out(index, window);
+        }
         all.retain(|(_, key)| !self.order.contains(key));
         all.sort_by(|(a, _), (b, _)| a.cmp(b));
         self.order.extend(all.into_iter().map(|(_, key)| key));
+        for key in &self.order {
+            let places = self.places.entry(key.clone());
+            places.or_insert_with(|| array::from_fn(|_| cx.focus_handle()));
+        }
         let is_over = |it: &Problem| self.modified(&it.key, cx) != it.modified;
         if self.problem.as_ref().is_some_and(is_over) {
             self.problem = None;
+        }
+    }
+
+    /// If the keys were in this row, they go on to the one that comes to its place.
+    fn take_out(&mut self, index: usize, window: &Window) {
+        let key = self.order.remove(index);
+        let Some(places) = self.places.remove(&key) else {
+            return;
+        };
+        // The question whether to remove it may still have them.
+        let is_removed = self.removed.take_if(|it| *it == key).is_some();
+        if !is_removed && !places.iter().any(|place| place.is_focused(window)) {
+            return;
+        }
+        match self.order.get(index).or(self.order.last()) {
+            Some(next) => drop(self.places.insert(next.clone(), places)),
+            None => self.new = places[REMOVE].clone(),
         }
     }
 
@@ -217,6 +261,7 @@ impl AutomationsPage {
     }
 
     fn remove(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.removed = Some(key.clone());
         let automation = key.automation.clone();
         let remove = |link: Link| async move { link.remove_automation(&automation).await };
         self.ask(key, remove, cx);
@@ -355,34 +400,52 @@ impl AutomationsPage {
         Some(About::new(entry, host, &Zoned::now()))
     }
 
-    fn intro(cx: &App) -> AnyElement {
-        let text = "Prompts that start by themselves. Tell an agent what should happen, and when. For \
-                    example: “Look at the new issues every weekday at 9.”";
-        let tell = Button::new("new-automation")
+    fn new_one(&self) -> Button {
+        Button::new("new-automation")
             .outline()
             .small()
             .label("New automation…")
+            .track_focus(&self.new)
             .on_click(|_, window, cx| {
                 window.close_dialog(cx);
                 window.dispatch_action(NewAutomation.boxed_clone(), cx);
-            });
+            })
+    }
+
+    /// The title of the page once there are some.
+    fn heading(&self, cx: &App) -> Div {
+        div()
+            .w_full()
+            // The button that closes the page comes next.
+            .pr(px(26.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(cx.space(0.7))
+            .child(TITLE)
+            .child(div().font_weight(FontWeight::NORMAL).child(self.new_one()))
+    }
+
+    /// What's on the page before there are any.
+    fn intro(&self, cx: &App) -> AnyElement {
+        let text = "An automation is a prompt that starts by itself. For example, an agent can look at \
+                    the new issues every weekday at 9:00, also while this window is closed.";
         let intro = div()
             .w_full()
-            .pb(cx.space(0.9))
             .flex()
             .items_center()
             .gap(cx.space(1.2))
             .child(quiet(text, cx).flex_1().min_w_0())
-            .child(div().flex_none().child(tell));
+            .child(div().flex_none().child(self.new_one()));
         intro.into_any_element()
     }
 
-    fn row(&self, key: &Key, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn row(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let about = self.about(key, cx)?;
         let (host, now) = (self.hosts.read(cx).get(&key.host), Instant::now());
         let (is_there, refusal) = (host.is_there(now), host.refusal(now));
         let mark = mark(&about, is_there, cx);
-        let mut lines = vec![self.head(key, &about, refusal, cx)];
+        let mut lines = vec![self.head(key, &about, refusal, window, cx)];
         lines.extend(Self::lines(key, &about, cx));
         let doing = self.busy.get(key).copied().flatten();
         lines.extend(doing.map(|doing| quiet(doing, cx).into_any_element()));
@@ -409,12 +472,13 @@ impl AutomationsPage {
         key: &Key,
         about: &About,
         refusal: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let title = self.title(key, about, cx);
         let buttons = match refusal {
             Some(refusal) => quiet(refusal, cx).into_any_element(),
-            None => self.buttons(key, about, cx),
+            None => self.buttons(key, about, window, cx),
         };
         let head = div()
             .w_full()
@@ -452,7 +516,13 @@ impl AutomationsPage {
         title.into_any_element()
     }
 
-    fn buttons(&self, key: &Key, about: &About, cx: &mut Context<Self>) -> AnyElement {
+    fn buttons(
+        &self,
+        key: &Key,
+        about: &About,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // At its limit, or without its session, it couldn't run now.
         let first = match (&about.at_work, &about.way_out) {
             (Some(_), _) => What::Show,
@@ -470,9 +540,17 @@ impl AutomationsPage {
             Some(WayOut::GoOn) => What::Resume,
             _ => first,
         };
-        let all = [Some(first), turn, Some(What::Change), Some(What::Remove)];
-        let all = all.into_iter().flatten();
-        let all = all.map(|what| self.button(key, about, what, what == main, cx));
+        let places = &self.places[key];
+        // What's only for once has nothing to go on with while it's at work.
+        if turn.is_none() && places[TURN].is_focused(window) {
+            window.focus(&places[0], cx);
+        }
+        let all: [_; BUTTONS] = [Some(first), turn, Some(What::Change), Some(What::Remove)];
+        let all = all.into_iter().zip(places);
+        let all = all.filter_map(|(what, place)| {
+            let what = what?;
+            Some(self.button(key, about, what, what == main, place, cx))
+        });
         let all: Vec<_> = all.collect();
         let buttons = div()
             .flex_none()
@@ -489,24 +567,29 @@ impl AutomationsPage {
         about: &About,
         what: What,
         is_main: bool,
+        place: &FocusHandle,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Button {
         let (id, label) = what.names();
         let pressed = {
-            let key = key.clone();
-            cx.listener(move |this, _, window, cx| this.press(what, &key, window, cx))
+            let (key, place) = (key.clone(), place.clone());
+            cx.listener(move |this, _, window, cx| {
+                // Without this, they'd only be there after a key, and not after a click.
+                window.focus(&place, cx);
+                this.press(what, &key, window, cx);
+            })
         };
         let button = Button::new(name(id, key))
             .xsmall()
             .label(label)
             .accessibility_label(format!("{label}: {}", about.name))
             .disabled(self.busy.contains_key(key))
+            .track_focus(place)
             .on_click(pressed);
-        let button = match is_main {
+        match is_main {
             true => button.outline(),
             false => button.ghost(),
-        };
-        button.into_any_element()
+        }
     }
 
     /// Everything below its name.
@@ -656,17 +739,34 @@ fn mark(about: &About, is_there: bool, cx: &App) -> AnyElement {
 }
 
 impl Render for AutomationsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keys = self.order.clone();
-        let mut rows = vec![Self::intro(cx)];
-        rows.extend(keys.iter().filter_map(|key| self.row(key, cx)));
+        let mut rows = Vec::new();
+        if keys.is_empty() {
+            rows.push(self.intro(cx));
+        }
+        rows.extend(keys.iter().filter_map(|key| self.row(key, window, cx)));
         rows.extend(self.restart(cx));
         rows.extend(self.without(cx));
-        div()
+        // A dialog begins below a tenth of the window. If it were too high for the rest, it would move up with
+        // every new line, and a click would hit another button. So it's never that high.
+        let around = px(56.0) + cx.space(2.0);
+        let most = window.viewport_size().height * 0.9 - around;
+        let page = div()
+            .id("automations-page")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(TITLE)
             .w_full()
+            .max_h(most)
+            // Room for the frame around the button that has the keys, and for the bar.
+            .pl(px(4.0))
+            .pr(px(16.0))
             .flex()
             .flex_col()
             .text_size(cx.theme().font_size)
             .children(rows)
+            .overflow_y_scrollbar();
+        div().ml(px(-4.0)).mr(px(-16.0)).child(page)
     }
 }

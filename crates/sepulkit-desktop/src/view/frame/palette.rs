@@ -42,6 +42,7 @@ impl Frame {
         };
         let commands = COMMANDS.iter().map(|command| Choice {
             label: name(command).into(),
+            words: command.words.into(),
             note: describe_all(command.keys).into(),
             group: command.group.into(),
             ..Choice::default()

@@ -47,7 +47,7 @@ impl Waiting {
 }
 
 /// Whether this is for the run of an automation, and not for the user.
-pub fn is_for_run(message: &Message) -> bool {
+pub(super) fn is_for_run(message: &Message) -> bool {
     let extra: Option<MessageExtra> = from_meta(message.meta.as_ref());
     message.origin.kind == MessageKind::Automation || extra.is_some_and(|it| it.work.is_some())
 }

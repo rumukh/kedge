@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ahp_types::state::{AutomationEntry, AutomationRunLifecycle, ChatState, PendingMessageKind};
 use gpui_kit::{
-    App, ElementId, SharedString,
+    App, ElementId, Pixels, SharedString,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use sepulkit_desktop::{
@@ -43,6 +43,17 @@ pub const ALL: &[Test] = &[
         Part::start(&rig, "automations/page").finish();
         let all = String::from_utf8(sepulkit(&rig, &[])).unwrap();
         assert!(all.starts_with("There are no automations"), "{all}");
+    }),
+    ("a_long_page_of_automations_stays_where_it_is", || {
+        let rig = Rig::with_host();
+        for number in 1..=10 {
+            let when = format!("every day at {number}:00");
+            add(
+                &rig,
+                &[&format!("Number {number}"), "--when", &when, "Look"],
+            );
+        }
+        Part::start(&rig, "automations/many").finish();
     }),
     ("whoever_wants_a_new_automation_sees_what_to_say", || {
         Part::start(&Rig::with_host(), "automations/new").finish();
@@ -238,6 +249,7 @@ const MOVE: Duration = Duration::from_millis(400);
 pub fn play(part: &str) {
     match part {
         "automations/page" => play_with(use_the_page),
+        "automations/many" => play_with(see_many),
         "automations/new" => play_with(want_a_new_one),
         "automations/asks" => play_with(answer_it),
         "automations/closed" => play_with(close_it),
@@ -296,12 +308,26 @@ async fn until_page(app: &mut Driver) {
     app.until_dialog(true).await;
 }
 
+/// The sign of an automation in the list, if there's only one session, below the name of its folder.
+const CLOCK: (&str, usize) = ("automatic", 1);
+
 /// Whether the keys go to the field with this label.
 fn has_focus(app: &mut Driver, field: &str) -> bool {
     app.window(|window, cx| {
         window.render_frame(cx);
         window.find_by_label(field).focused() == Some(true)
     })
+}
+
+/// Waits until this button is there and has the keys.
+async fn until_focus(app: &mut Driver, button: ElementId) {
+    app.until_there(button.clone()).await;
+    app.until_enabled(button.clone()).await;
+    let has_focus = app.window(|window, cx| {
+        window.render_frame(cx);
+        window.find(button.clone()).focused()
+    });
+    assert_eq!(has_focus, Some(true), "{button}");
 }
 
 async fn until_ran(app: &mut Driver, name: &str) {
@@ -332,6 +358,7 @@ async fn use_the_page(app: &mut Driver) {
     app.picture("page");
     app.click(button(app, "run", "News"));
     until_ran(app, "News").await;
+    until_focus(app, button(app, "run", "News")).await;
     let last = button(app, "last", "News");
     app.until_there(last.clone()).await;
     app.picture("ran");
@@ -341,14 +368,16 @@ async fn use_the_page(app: &mut Driver) {
     })
     .await;
     app.until_dialog(false).await;
+    // In the list, it doesn't look like one of the user's.
+    assert_eq!(app.label(CLOCK), "From an automation");
 
+    // The keys stay where they are.
     open_page(app).await;
     app.click(button(app, "pause", "News"));
-    let resume = button(app, "resume", "News");
-    app.until_there(resume.clone()).await;
+    until_focus(app, button(app, "resume", "News")).await;
     app.picture("paused");
-    app.click(resume);
-    app.until_there(button(app, "pause", "News")).await;
+    app.press("enter");
+    until_focus(app, button(app, "pause", "News")).await;
 
     app.click(button(app, "change", "News"));
     app.until_there("save-automation").await;
@@ -383,6 +412,7 @@ async fn use_the_page(app: &mut Driver) {
     assert_eq!(DefinitionExtra::of(&new.definition).limit, None);
     assert!(app.is_there("new-automation"), "the page is still there");
     app.wait(MOVE).await;
+    until_focus(app, button(app, "change", "News")).await;
     app.picture("changed");
 
     // Whoever gives up only leaves the page on top.
@@ -410,7 +440,65 @@ async fn use_the_page(app: &mut Driver) {
     app.click("ok");
     app.until_gone("automations").await;
     app.wait(MOVE).await;
+    until_focus(app, "new-automation".into()).await;
     app.picture("none");
+
+    // Without any, there's still a way to the page, whatever people call it.
+    app.press("escape");
+    app.until_dialog(false).await;
+    app.press("f1");
+    app.write("every day");
+    app.press("enter");
+    until_page(app).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    app.press("ctrl-,");
+    app.until_dialog(true).await;
+    app.click("show-automations");
+    until_page(app).await;
+}
+
+/// How high the page is in the window.
+fn top(app: &mut Driver) -> Pixels {
+    app.window(|window, cx| {
+        window.render_frame(cx);
+        window.find("surface").bounds().top()
+    })
+}
+
+/// A new line must not move what somebody is about to click on.
+async fn see_many(app: &mut Driver) {
+    app.until_there("automations").await;
+    open_page(app).await;
+    app.wait(MOVE).await;
+    app.picture("many");
+    let height = app.window(|window, _| window.viewport_size().height);
+    let top_of_many = top(app);
+    assert_eq!(top_of_many, height / 10.0);
+    // As the page has them: by time.
+    let names = app.frame_now(|frame, cx| {
+        let entries = all(frame.hosts().read(cx)).map(|(_, entry)| entry);
+        let mut entries: Vec<_> = entries.collect();
+        entries.sort_by_key(|entry| entry.next_run_at.clone());
+        let names = entries.iter().map(|entry| entry.definition.title.clone());
+        names.collect::<Vec<_>>()
+    });
+    app.click(button(app, "pause", &names[6]));
+    until_focus(app, button(app, "resume", &names[6])).await;
+    assert_eq!(top(app), top_of_many);
+
+    // The next one comes to the place of one that's gone, and the keys are there.
+    app.click(button(app, "remove", &names[2]));
+    app.until_there("ok").await;
+    app.wait(MOVE).await;
+    app.click("ok");
+    app.until_it("the end of one", |frame, cx| {
+        find(frame, &names[2], cx).is_none()
+    })
+    .await;
+    app.wait(MOVE).await;
+    until_focus(app, button(app, "remove", &names[3])).await;
+    app.picture("one-less");
 }
 
 /// What an empty editor says to whoever wants a new one.
@@ -434,11 +522,13 @@ async fn want_a_new_one(app: &mut Driver) {
     send(app, "Every day", &[say("It's set up.")]).await;
     app.until_turns(1).await;
     assert!(!app.look(says_what_to_write), "the user has said it");
+    assert!(!app.is_there(CLOCK), "it's the user's own");
 
-    // Now there's an agent already.
+    // Now there's an agent already. The page opens with the keys on its first button.
     app.press("f6");
     open_page(app).await;
-    app.click("new-automation");
+    until_focus(app, "new-automation".into()).await;
+    app.press("enter");
     app.until_dialog(false).await;
     app.until_editor().await;
     assert!(app.look(says_what_to_write));
@@ -544,7 +634,7 @@ async fn close_it(app: &mut Driver) {
     app.picture("again");
     write_into(app, LOOK, "exit 4");
     assert!(!app.is_there("why-not-saved"));
-    app.press("ctrl-enter");
+    app.press("enter");
     app.press("escape");
     app.until_gone("save-automation").await;
     app.wait(MOVE).await;

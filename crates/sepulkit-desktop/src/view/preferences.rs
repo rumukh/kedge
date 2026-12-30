@@ -23,7 +23,7 @@ use sepulkit_transcript::safe;
 use super::{
     autostart::StartWithWindows,
     change_settings,
-    commands::ShowDevices,
+    commands::{ShowAutomations, ShowDevices},
     frame::offered,
     hosts::{Changed, Hosts},
     icon::Icon,
@@ -458,6 +458,19 @@ impl Preferences {
         row("Extensions", Some(text.into()), show, cx)
     }
 
+    fn automations(cx: &App) -> Div {
+        let text = "Prompts that start by themselves, for example every morning.";
+        let show = Button::new("show-automations")
+            .label("Show them")
+            .outline()
+            .small()
+            .on_click(|_, window, cx| {
+                window.close_dialog(cx);
+                window.dispatch_action(ShowAutomations.boxed_clone(), cx);
+            });
+        row("Automations", Some(text.into()), show, cx)
+    }
+
     fn account(&self, cx: &mut Context<Self>) -> Div {
         let about = self.hosts.read(cx).here().about.as_ref();
         let sign_in = about.map(|about| about.sign_in.clone());
@@ -617,6 +630,7 @@ impl Render for Preferences {
             .children(self.trusted_folders(cx))
             .child(line())
             .child(self.extensions(cx))
+            .child(Self::automations(cx))
             .child(line())
             .child(self.account(cx))
             .children(self.choices(cx))

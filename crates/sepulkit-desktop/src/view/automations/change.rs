@@ -140,17 +140,23 @@ impl Change {
         let name = line(&texts.name, window, cx);
         let when = line(&texts.when, window, cx);
         let limit = line(&texts.limit, window, cx);
-        let lines = |text: &str, (least, most), window: &mut Window, cx: &mut Context<Self>| {
-            let text = text.to_owned();
+        let prompt = cx.new(|cx| {
+            let (least, most) = LINES_OF_PROMPT;
+            let mut field = TextareaState::new(window, cx).auto_grow(least, most);
+            field.set_value(texts.prompt.clone(), window, cx);
+            field
+        });
+        let has_look = !before.look.is_empty() || !texts.look.is_empty();
+        let look = has_look.then(|| {
             cx.new(|cx| {
-                let mut field = TextareaState::new(window, cx).auto_grow(least, most);
-                field.set_value(text, window, cx);
+                let (least, most) = LINES_OF_LOOK;
+                let field = TextareaState::new(window, cx).auto_grow(least, most);
+                // It's mostly a single line, so Enter saves, and Shift+Enter begins another one.
+                let mut field = field.submit_on_enter(true);
+                field.set_value(texts.look.clone(), window, cx);
                 field
             })
-        };
-        let prompt = lines(&texts.prompt, LINES_OF_PROMPT, window, cx);
-        let has_look = !before.look.is_empty() || !texts.look.is_empty();
-        let look = has_look.then(|| lines(&texts.look, LINES_OF_LOOK, window, cx));
+        });
         let mut subscriptions = vec![
             Self::listen(&name, Field::Name, window, cx),
             Self::listen(&prompt, Field::Prompt, window, cx),
@@ -204,8 +210,7 @@ impl Change {
                 self.problem = None;
                 cx.notify();
             }
-            // In a field with several lines, only Ctrl+Enter can save. Without Ctrl, it's a key of the
-            // dialog.
+            // In the prompt, only Ctrl+Enter saves. In the other fields, Enter is a key of the dialog.
             InputEvent::PressEnter {
                 secondary: true, ..
             } => self.save(window, cx),
@@ -362,6 +367,7 @@ impl Render for Change {
         const WHEN: &str = "When";
         const LOOK: &str = "Only if this command prints something new";
         const LIMIT: &str = "At most";
+        const OTHERS: &str = "For everything else, such as the folder or the model, tell an agent.";
 
         let host = self.hosts.read(cx).get(&self.key.host);
         let hint = host.automation(&self.key.automation).map(|entry| {
@@ -429,8 +435,9 @@ impl Render for Change {
                 div()
                     .w_full()
                     .flex()
-                    .justify_end()
+                    .items_center()
                     .gap(cx.space(0.5))
+                    .child(quiet(OTHERS, cx).flex_1().min_w_0())
                     .child(cancel)
                     .child(save),
             )
