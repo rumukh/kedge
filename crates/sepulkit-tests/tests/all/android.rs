@@ -374,7 +374,7 @@ async fn somebody_pairs_and_answers_and_asks() {
     assert_eq!(turns.await, "Thanks a lot");
 }
 
-/// The user starts a session, and trusts its folder.
+/// The user starts a session, trusts its folder, and puts the phone away until the agent is done.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn somebody_starts_a_session() {
@@ -382,7 +382,8 @@ async fn somebody_starts_a_session() {
     let known = there.new_session(&server).await;
     there.ask(&known, &prompt("Known", &[say("Hi.")])).await;
     let phone = Phone::with_new_app();
-    phone.pair(&there, &line, "Not at all").await;
+    phone.allow_everything();
+    phone.pair(&there, &line, "At once").await;
     phone.tap("New session");
     let project = server.project();
     phone.tap(&project.file_name().unwrap().to_string_lossy());
@@ -396,6 +397,20 @@ async fn somebody_starts_a_session() {
     let talk = Talk::named(new.unwrap().resource.rsplit('/').next().unwrap());
     there.open(&talk, None).await;
     assert_eq!(there.extra(&talk).trusted, Some(true));
+
+    phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
+    // Somebody who has just left is still there for a while, so it doesn't ring.
+    sleep(Duration::from_secs(8));
+    there.ask(&talk, &prompt("Go on", &[say("One.")])).await;
+    phone.wait_for_notice("One.");
+    phone.shell(["cmd", "statusbar", "expand-notifications"]);
+    phone.tap("One.");
+    phone.find("What should it do?");
+    phone.find("One.");
+    // The conversation has to stay open, whatever was on the screen before.
+    sleep(Duration::from_secs(2));
+    there.ask(&talk, &prompt("Go on", &[say("Two.")])).await;
+    phone.find("Two.");
 }
 
 /// Somebody writes in the underground, and then looks at something else.

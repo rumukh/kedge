@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performMouseInput
 import io.github.rumukh.sepulkit.ui.ConversationScreen
 import io.github.rumukh.sepulkit.ui.Theme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -37,5 +38,19 @@ class ConversationTest {
         }
         screen.emulateSavedInstanceStateRestore()
         compose.onNodeWithText("What helps").assertExists()
+    }
+
+    /** One screen comes, and the other one fades out for a moment. It's the last to say something. */
+    @Test
+    fun `a conversation is open for as long as any screen shows it`() {
+        val session = (scene("reply").first() as Show.Talk).session
+        val orders = mutableListOf<Order>()
+        val phone = Phone(orders::add)
+        phone.open(session, "/srv/website")
+        phone.open(session)
+        phone.close(session)
+        assertEquals(emptyList<Order>(), orders.filterIsInstance<Order.Close>())
+        phone.close(session)
+        assertEquals(listOf(Order.Close(session)), orders.filterIsInstance<Order.Close>())
     }
 }

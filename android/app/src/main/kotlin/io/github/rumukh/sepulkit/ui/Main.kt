@@ -82,11 +82,12 @@ fun Main(
         background.apply()
     }
     LaunchedEffect(wanted) {
-        val place = Screen.Conversation(wanted ?: return@LaunchedEffect)
-        if (places.lastOrNull() != place) {
+        if (wanted == null) return@LaunchedEffect
+        // If the session was started here, this place also has its folder.
+        if ((places.lastOrNull() as? Screen.Conversation)?.session != wanted) {
             // From there, it goes back to the list.
             while (places.size > 1) places.removeAt(places.lastIndex)
-            places += place
+            places += Screen.Conversation(wanted)
         }
         hasShown()
     }
