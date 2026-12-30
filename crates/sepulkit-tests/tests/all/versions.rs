@@ -18,7 +18,7 @@ use sepulkit_link::{
 };
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::{
-    FLAVOUR, FORGET, Flavour, PATIENCE, PROOF,
+    FLAVOUR, FORGET, Flavour, PATIENCE, PROOF, REAL_TOOLS,
     script::{Step, call, prompt, say},
 };
 use serde_json::json;
@@ -362,6 +362,72 @@ async fn commands_go_on_in_the_next_version() {
         [ledger["server"], ledger["film"], ledger["tests"]],
         [(1, 0), (1, 1), (1, 1)]
     );
+}
+
+/// Some servers start helpers that are as independent of them as a process can be. These go along, too:
+/// whoever is gone couldn't write down its end any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_command_has_started_goes_on_with_it() {
+    let rig = Rig::supervised();
+    let variables = [(REAL_TOOLS, "1")];
+    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+    let talk = client.new_session(&rig).await;
+
+    let ledger = rig.place.folder.join("ledger.txt");
+    let ledger = ledger.display();
+    let run = |id: &str| format!("'{PROBE}' '{ledger}' {id} 0 0");
+    let mut helpers = vec!["child", "detached"];
+    let mut lines = if cfg!(windows) {
+        let start = |id: &str| {
+            format!(
+                "Start-Process -WindowStyle Hidden '{PROBE}' -ArgumentList '\"{ledger}\"', '{id}', 0, 0"
+            )
+        };
+        let from_another = start("detached").replace('\'', "''");
+        vec![
+            start("child"),
+            format!("pwsh -NoProfile -Command '{from_another}'"),
+        ]
+    } else {
+        vec![
+            format!("{} &", run("child")),
+            format!("nohup {} >/dev/null 2>&1 & disown", run("detached")),
+        ]
+    };
+    if cfg!(target_os = "linux") {
+        helpers.push("own-session");
+        lines.push(format!("setsid -f {}", run("own-session")));
+    }
+    let call_it = if cfg!(windows) { "& " } else { "" };
+    lines.push(format!("{call_it}{}", run("main")));
+    let all: Vec<&str> = helpers.iter().copied().chain(["main"]).collect();
+    all.iter().for_each(|id| rig.hold(id));
+    let server = json!({ "command": lines.join("\n"), "background": "server" });
+    let steps = [call("shell", server), say("It runs.")];
+    let steps = prompt("Start it", &steps);
+    client.prompt(&talk, "start", &steps).await.unwrap();
+    let question = client.question(&talk).await;
+    client.answer(&talk, &question, true, None).await.unwrap();
+    client.end_of(&talk, "start").await;
+    for id in &all {
+        rig.command(id).await;
+    }
+
+    for name in ["second", "third", "fourth"] {
+        rig.add_version(name, Flavour::Good);
+        let id = client.want(name, None).await;
+        assert_eq!(client.end(id).await.problem, None);
+        client.settles(name).await;
+    }
+    helpers.iter().for_each(|id| rig.release(id));
+    wait_until("the ends of the helpers", || {
+        let ledger = rig.ledger();
+        helpers.iter().all(|id| ledger[*id] == (1, 1))
+    });
+    assert_eq!(rig.ledger()["main"], (1, 0));
 }
 
 /// The disk is busy, or a backup has the file of the session for a moment. What has run in there for hours
