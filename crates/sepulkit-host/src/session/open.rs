@@ -585,12 +585,14 @@ impl Open {
     }
 
     fn place(&self, state: Option<serde_json::Value>) -> Workplace {
+        let shell = self.agent.agent().tool_state("shell");
         Workplace {
             session: self.id,
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
             state,
+            shell_folder: shell.and_then(sepulkit_tools::shell_folder),
         }
     }
 

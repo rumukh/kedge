@@ -42,6 +42,7 @@ impl Session {
                 scratch,
                 trusted: true,
                 state: None,
+                shell_folder: None,
             },
             states: HashMap::new(),
             blobs: Arc::default(),
@@ -69,6 +70,7 @@ impl Session {
     pub fn place(&self, tool: &dyn Tool) -> Workplace {
         Workplace {
             state: self.state(tool).cloned(),
+            shell_folder: self.states.get("shell").and_then(crate::shell_folder),
             ..self.place.clone()
         }
     }

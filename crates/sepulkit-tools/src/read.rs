@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Count, arguments, blocking, call_check, failure, files, image, paths,
+    Count, arguments, blocking, call_check, failure, files, image, is_unclear, paths,
     text::Encoding,
     trust::{MOVED_AWAY, away},
 };
@@ -99,13 +99,22 @@ impl Tool for Read {
         let cancel = context.cancel.clone();
         blocking(&cancel, move |_| {
             let arguments: Arguments = arguments(&arguments_)?;
-            let folder = &context.place.folder;
-            let path = paths::absolute(folder, &arguments.path);
-            if context.approved.is_none() && why_ask(&path, &context.place).is_some() {
-                return Err(format!("{}: {MOVED_AWAY}", paths::short(&path, folder)));
+            let place = &context.place;
+            let path = paths::absolute(&place.folder, &arguments.path);
+            let is_unclear = is_unclear(&arguments.path, place);
+            let name = match std::path::absolute(&path) {
+                Ok(whole) if is_unclear => whole.display().to_string(),
+                _ => paths::short(&path, &place.folder).to_string(),
+            };
+            if context.approved.is_none() && why_ask(&path, place).is_some() {
+                return Err(format!("{name}: {MOVED_AWAY}"));
             }
-            read(&path, &arguments, &context.blobs)
-                .map_err(|problem| format!("{}: {problem}", paths::short(&path, folder)))
+            let mut outcome = read(&path, &arguments, &context.blobs)
+                .map_err(|problem| format!("{name}: {problem}"))?;
+            if is_unclear {
+                outcome.parts.push(Part::Text(format!("[From {name}]")));
+            }
+            Ok(outcome)
         })
         .await
         .unwrap_or_else(failure)

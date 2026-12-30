@@ -21,7 +21,7 @@ use crate::{
     diff::Diff,
     failure, files,
     irreversible::{Found, Language, Situation, may_change},
-    paths,
+    is_unclear, paths,
     text::{self, Encoding},
     trust::{CurrentSettings, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away, quote},
 };
@@ -323,7 +323,10 @@ async fn change<A: DeserializeOwned + HasPath>(
             return Err(format!("{}: {MOVED_AWAY}", arguments.path()));
         }
         let path = target(arguments.path(), place)?;
-        let name = name(&path, &context.place);
+        let name = match is_unclear(arguments.path(), place) {
+            true => path.display().to_string(),
+            false => name(&path, place),
+        };
         let changed = files::change(&path, &name, permit, |old| {
             let mut changed = make(&arguments, old, &name)?;
             let content = changed.content.take();

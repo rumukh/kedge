@@ -45,6 +45,9 @@ const MOST_CUT_OFF: u32 = 3;
 /// How often a turn goes on because [somebody else](Action::Consult) says so when it's about to
 /// complete.
 pub const MOST_REMINDERS: u32 = 3;
+/// Tools that change a file, and those that may try the change out. Models write both in one reply.
+const CHANGES: [&str; 2] = ["edit", "write"];
+const COMMANDS: [&str; 2] = ["shell", "ext"];
 const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// If the clock is set back by more than this, waits are over.
 const CLOCK_TOLERANCE: Duration = Duration::from_secs(60);
@@ -320,6 +323,11 @@ impl Agent {
     /// The running turn.
     pub fn turn(&self) -> Option<PromptId> {
         self.state.carried.turn.as_ref().map(|turn| turn.id)
+    }
+
+    /// What this tool has [returned](ToolOutcome::state) last time.
+    pub fn tool_state(&self, tool: &str) -> Option<&Value> {
+        self.state.carried.tool_states.get(tool)
     }
 
     /// The waiting prompts in their order. Steering ones go first all the same.
@@ -1014,6 +1022,8 @@ impl Agent {
         } else if parts.is_empty() {
             parts.push(Part::Text(words::NO_OUTPUT.to_owned()));
         }
+        let missing = self.missing_changes(call);
+        parts.splice(..0, missing.map(Part::Text));
         let end = match note {
             Some(_) => CallEnd::Cancelled,
             None => CallEnd::Finished,
@@ -1033,6 +1043,24 @@ impl Agent {
             },
         );
         Taken::Done
+    }
+
+    /// Says that this call has run without changes that the same reply wanted to make before it.
+    fn missing_changes(&self, id: ExecutionId) -> Option<String> {
+        let calls = &self.state.calls;
+        let at = calls.iter().position(|call| call.id == id)?;
+        let is_one_of = |call: &PlannedCall, tools: [&str; 2]| tools.contains(&&*call.call.name);
+        if !is_one_of(&calls[at], COMMANDS) {
+            return None;
+        }
+        let failed = calls[..at].iter().filter(|call| match &call.phase {
+            // If nobody knows whether it was made, its own result says so.
+            Phase::Ended(ended) if ended.end == CallEnd::Unknown => false,
+            Phase::Ended(ended) => ended.is_error && is_one_of(call, CHANGES),
+            _ => false,
+        });
+        let files: Vec<String> = failed.map(|call| file_of(&call.call)).collect();
+        (!files.is_empty()).then(|| words::without_changes(&files))
     }
 
     fn interrupt(&mut self, fx: &mut Effects) {
@@ -1111,6 +1139,9 @@ impl Agent {
 
         // The step has ended.
         if let Some(prompt) = self.state.next_steering().cloned() {
+            if !self.state.fresh.is_ending {
+                self.note(fx, turn.id, words::NOT_DONE, NoteReason::Steered);
+            }
             self.end_turn(fx, TurnEnd::Steered);
             return self.start_turn(fx, prompt);
         }
@@ -1641,6 +1672,13 @@ fn parse_arguments(arguments: &str) -> Result<Value, String> {
         Ok(_) => Err("it's something else".into()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Which file a call is about, as the model has written it.
+fn file_of(call: &ToolCall) -> String {
+    let arguments = parse_arguments(&call.arguments).unwrap_or_default();
+    let path = arguments["path"].as_str().unwrap_or("a file");
+    context::shorten(path, 300)
 }
 
 fn is_over(now: Timestamp, since: Timestamp, until: Timestamp) -> bool {

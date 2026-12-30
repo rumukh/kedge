@@ -28,6 +28,10 @@ pub const LANGUAGE: Language = Language::Bash;
 ///
 /// If the command ends in a function, that function's own variables are still there, and nobody can
 /// see those behind them. Then the report has `?` instead of the variables.
+///
+/// Behind the folder is what the command has left running: the list of its jobs, and the number of the
+/// last process that it has started in the background, because `disown` takes that one off the list.
+/// What was just told to end gets a moment for it.
 const START: &str = "\
     IFS= read -r -d '' -u {message} __sepulkit_folder || exit; \
     cd -- \"$__sepulkit_folder\" 2>/dev/null || { printf '!\\0\\0' >&{notes}; exit 1; }; \
@@ -47,8 +51,16 @@ const START: &str = "\
       if [ -z \"${__sepulkit_reported-}\" ]; then \
         __sepulkit_reported=1; \
         local IFS=$'\\n' __sepulkit_names __sepulkit_name; \
+        local __sepulkit_jobs= __sepulkit_last= __sepulkit_looks=0; \
         __sepulkit_names=$(builtin compgen -e) || return; \
-        builtin printf '%s\\0' \"$PWD\"; \
+        while [ -n \"$!\" ]; do \
+          __sepulkit_jobs=$(LC_ALL=C; builtin jobs -r); \
+          __sepulkit_last=; builtin kill -0 \"$!\" && __sepulkit_last=$!; \
+          [ -n \"$__sepulkit_jobs$__sepulkit_last\" ] || break; \
+          [ $((__sepulkit_looks += 1)) -lt 5 ] || break; \
+          command sleep 0.05; \
+        done 2>/dev/null; \
+        builtin printf '%s\\0:%s\\0:%s\\0' \"$PWD\" \"$__sepulkit_jobs\" \"$__sepulkit_last\"; \
         if [ ${#FUNCNAME[@]} -gt 1 ]; then builtin printf '?\\0'; __sepulkit_names=; fi; \
         for __sepulkit_name in $__sepulkit_names; do \
           if [ -n \"${!__sepulkit_name+set}\" ]; then \
@@ -178,12 +190,20 @@ impl Interpreter {
             .iter()
             .filter(|(name, _)| name.to_str().is_some_and(is_ordinary))
             .collect();
-        let changes = snapshot(&finished.notes).map(|(folder, variables)| {
+        let mut left_running = Vec::new();
+        let changes = report(&finished.notes).map(|report| {
+            left_running = jobs(report.jobs);
+            if left_running.is_empty() && !report.last.is_empty() && command.text.contains("disown")
+            {
+                left_running.push(format!("process {}", report.last));
+            }
             // What isn't known stays as it was.
-            let variables = variables.unwrap_or_else(|| before.clone());
+            let variables = report.variables.unwrap_or_else(|| before.clone());
+            let folder = report.folder;
             changes(&before, Snapshot { folder, variables })
         });
         Ok(Ran {
+            left_running,
             changes,
             ..Ran::unchanged(finished)
         })
@@ -206,22 +226,60 @@ fn is_complete(program: &Path) -> bool {
     })
 }
 
-/// The folder and the variables. Returns `None` if the report isn't complete.
-fn snapshot(notes: &[u8]) -> Option<(PathBuf, Option<Variables>)> {
+/// What `__sepulkit_report` writes.
+struct Report<'a> {
+    folder: PathBuf,
+    /// What `jobs` says about those that still run.
+    jobs: &'a str,
+    /// The number of a process, if that one still runs.
+    last: &'a str,
+    /// `None` if nobody can see them.
+    variables: Option<Variables>,
+}
+
+/// The commands in the background, as they were written. `jobs` has each of them on a line like
+/// `[1]+  Running                 sleep 9 > a &`, with their folder behind it if they have another one.
+fn jobs(list: &str) -> Vec<String> {
+    let lines = list.lines().filter(|line| line.starts_with('['));
+    let commands = lines.filter_map(|line| Some(line.split_once("Running")?.1));
+    commands
+        .map(|command| {
+            command
+                .rsplit_once(" &")
+                .map_or(command, |(command, _)| command)
+        })
+        .map(|command| command.trim().to_owned())
+        .collect()
+}
+
+/// Returns `None` if it isn't complete.
+fn report(notes: &[u8]) -> Option<Report<'_>> {
     let mut parts = notes.strip_suffix(b"\0\0")?.split(|byte| *byte == 0);
     // It's empty after `unset PWD`.
     let folder = parts.next().filter(|folder| folder.starts_with(b"/"))?;
     let folder = PathBuf::from(OsStr::from_bytes(folder));
+    let mut text = || {
+        let text = parts.next()?.strip_prefix(b":")?;
+        Some(str::from_utf8(text).unwrap_or_default())
+    };
+    let (jobs, last) = (text()?, text()?);
+    let mut report = Report {
+        folder,
+        jobs,
+        last,
+        variables: None,
+    };
     let mut parts = parts.peekable();
     if parts.next_if_eq(&b"?".as_slice()).is_some() {
-        return Some((folder, None));
+        return Some(report);
     }
     let variables = parts.filter_map(|pair| {
         let at = pair.iter().position(|byte| *byte == b'=')?;
         let name = str::from_utf8(&pair[..at]).ok()?;
         is_ordinary(name).then(|| (name, OsStr::from_bytes(&pair[at + 1..])))
     });
-    Some((folder, Some(variables.collect())))
+    report.variables = Some(variables.collect());
+    Some(report)
 }
 
 #[cfg(test)]
@@ -250,20 +308,20 @@ mod tests {
             let is_whole = length == whole.len();
             let expected = if is_whole { &b"1 there\n"[..] } else { b"" };
             assert_eq!(output.stdout, expected, "{length} bytes");
-            assert_eq!(snapshot(&output.stderr).is_some(), is_whole);
+            assert_eq!(report(&output.stderr).is_some(), is_whole);
         }
     }
 
     #[test]
     fn half_a_report_counts_for_nothing() {
-        let whole = b"/a\0PATH=/bin\0A=\0\0";
-        let (folder, variables) = snapshot(whole).unwrap();
-        assert_eq!(folder, Path::new("/a"));
-        assert_eq!(variables.unwrap().iter().count(), 2);
-        assert!(snapshot(b"/a\0?\0\0").is_some_and(|(_, variables)| variables.is_none()));
-        assert!(snapshot(b"\0A=\0\0").is_none());
+        let whole = b"/a\0:\0:\0PATH=/bin\0A=\0\0";
+        let complete = report(whole).unwrap();
+        assert_eq!(complete.folder, Path::new("/a"));
+        assert_eq!(complete.variables.unwrap().iter().count(), 2);
+        assert!(report(b"/a\0:\0:\0?\0\0").is_some_and(|report| report.variables.is_none()));
+        assert!(report(b"\0:\0:\0A=\0\0").is_none());
         for length in 0..whole.len() {
-            assert!(snapshot(&whole[..length]).is_none(), "{length} bytes");
+            assert!(report(&whole[..length]).is_none(), "{length} bytes");
         }
     }
 }

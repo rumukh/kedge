@@ -50,6 +50,9 @@ pub struct Workplace {
     pub trusted: bool,
     /// What this tool returned as [`ToolOutcome::state`] last time in this session.
     pub state: Option<Value>,
+    /// Where the next command starts, if the shell has ever left `folder`. A model that writes a
+    /// relative path may mean this one.
+    pub shell_folder: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

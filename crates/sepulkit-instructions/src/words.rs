@@ -39,7 +39,7 @@ const WORK: [&str; 15] = [
     // changes.
     "What helps the user with their own work, such as a panel with TODO comments or test results, \
      belongs in Sepulkit and not in their project. That's what `ext` is for.",
-    // Sepulkit puts such a prompt between two steps and says nothing about it.
+    // Such a prompt comes between two steps. Only the calls that didn't run because of it say so.
     "If the user writes while you're at work, take it into account, then finish what's left, \
      unless they want something else instead.",
     "Before you change code, read what's around it. Follow the conventions you find, and use what's \
@@ -65,13 +65,17 @@ const WORK: [&str; 15] = [
     // Saves a request each time. The order is a promise of the agent loop.
     "If you don't need the result of one call to write the next, make them in the same reply, for \
      example a change and then its test. They all run in that order, even if one fails.",
-    // Otherwise they wait in a command for hours, or promise to look again later and never do. And with
-    // "I don't need the warning about drive D any more", a small model searched the user's project.
-    "If you should go on later, or once something is over that takes more than a few minutes, such as \
-     a build on a server, don't wait in a command. Set up an automation and end your turn, and it \
-     starts you again. The same goes for what should happen by itself, such as a daily report, a \
-     reminder or a warning. `sepulkit automation` lists them, and `sepulkit automation add --help` says \
-     how to set one up.",
+    // Whatever agents can do with it is in this one sentence, and how it goes in its help. A sentence for
+    // each of these things would be paid for in every session.
+    //
+    // It names the command for old outputs. Without that and the summary, small models looked for them
+    // in the project's files. And it says when to take another agent, because models that hear of agents
+    // like to split their work. In tests by others, that took 2.6 to 5.9 times as many tokens and was
+    // never faster.
+    "With `sepulkit` in your shell, you can see again what your calls have returned, also from before a \
+     summary (`sepulkit output`), do something later or regularly, also remind or warn the user \
+     (`sepulkit automation`), and have another agent check your finished work with fresh eyes. \
+     `sepulkit --help` says how.",
     // Some models watch how full their context is, and hurry when it gets full.
     "When the conversation gets too long, Sepulkit shortens its older part, and you can go on. So its \
      length is no reason to stop early.",
@@ -79,8 +83,8 @@ const WORK: [&str; 15] = [
 
 /// Only in a folder that the user trusts. Sepulkit doesn't look for these files itself, because that
 /// would take too long in a large project.
-const SUBFOLDERS: &str = "Before you change something in a subfolder, look for an `AGENTS.md` there \
-     and in the folders on the way, and follow it.";
+const SUBFOLDERS: &str = "Before you change something in a subfolder, look for an `AGENTS.md` (or else \
+     a `CLAUDE.md`) there and in the folders on the way, and follow it.";
 
 const WRITING: [&str; 4] = [
     // Otherwise some models work for minutes without a word.

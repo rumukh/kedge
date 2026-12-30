@@ -1,6 +1,6 @@
 //! Everything a user does with sessions, through the real protocol and a real host.
 
-use std::fs;
+use std::{fs, path::Path};
 
 use ahp_types::{
     actions::{
@@ -18,7 +18,7 @@ use sepulkit_link::{
     extension::{self, ImageExtra, ImageInText, SessionExtra, UsageExtra},
 };
 use sepulkit_tests::{
-    KEEP_CONTENT, LINGER,
+    KEEP_CONTENT, LINGER, REAL_TOOLS,
     script::{SHORT_CACHE, Step, call, calls, prompt, say},
 };
 use serde_json::{Value, json};
@@ -29,6 +29,14 @@ use crate::{
     copilot::drawn,
     rig::{Follower, Rig, Talk, calls as calls_of, eventually, is_complete, text, turn_started},
 };
+
+async fn trust(client: &Follower, rig: &Rig) {
+    let trust = json!({ "channel": extension::HOST, "folder": rig.project(), "trusted": true });
+    let trusted = client
+        .client
+        .request::<Value>(extension::TRUST_FOLDER, trust);
+    trusted.await.unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_arrives_piece_by_piece() {
@@ -591,12 +599,7 @@ async fn a_file_that_the_user_doesnt_want_any_more_isnt_written() {
         let rig = Rig::with_host();
         let mut client = rig.client().await;
         let talk = client.new_session(&rig).await;
-        let folder = rig.project();
-        let trust = json!({ "channel": extension::HOST, "folder": folder, "trusted": true });
-        let trusted = client
-            .client
-            .request::<Value>(extension::TRUST_FOLDER, trust);
-        trusted.await.unwrap();
+        trust(&client, &rig).await;
         let write = |file: &str| ("write", json!({ "path": file, "content": "Oh no." }));
         // The model is still writing the call, or a command from the same reply is running.
         let writing = Step {
@@ -645,6 +648,42 @@ async fn a_file_that_the_user_doesnt_want_any_more_isnt_written() {
             assert!(!rig.project().join(file).exists(), "{file}, dies: {dies}");
         }
     }
+}
+
+/// With the real tools, because this is about how they work together.
+#[tokio::test(flavor = "multi_thread")]
+async fn results_say_what_the_agent_could_get_wrong() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    trust(&client, &rig).await;
+    fs::write(rig.project().join("value"), "OLD").unwrap();
+    fs::create_dir(rig.project().join("sub")).unwrap();
+    let repeat = || Step {
+        repeat_result: true,
+        ..Step::default()
+    };
+    let shell = |command: &str| ("shell", json!({ "command": command }));
+
+    // The change fails, and the test passes on the old file.
+    let change = json!({ "path": "value", "old_text": "missing", "new_text": "NEW" });
+    let steps = [calls([("edit", change), shell("echo PASS")]), repeat()];
+    let turn = client.ask(&talk, &prompt("Change it", &steps)).await;
+    assert_eq!(
+        text(&turn),
+        "[A change to value before this wasn't made, so this ran without it.]\nPASS\nExit code: 0"
+    );
+
+    // The shell is in another folder, and `read` isn't.
+    let read = ("read", json!({ "path": "value" }));
+    let steps = [calls([shell("cd sub"), read]), repeat()];
+    let turn = client.ask(&talk, &prompt("Read it", &steps)).await;
+    let shown = text(&turn);
+    let file = shown.strip_prefix("OLD\n[From ").unwrap();
+    let file = Path::new(file.strip_suffix(']').unwrap());
+    assert!(file.is_absolute() && file.ends_with("value"), "{shown}");
+    assert_eq!(fs::read_to_string(file).unwrap(), "OLD");
 }
 
 /// Whoever writes something new instead of answering has answered.

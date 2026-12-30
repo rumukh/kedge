@@ -9,7 +9,7 @@ use std::{ops::AddAssign, sync::Arc};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::blob::BlobId;
+use crate::{blob::BlobId, id::ExecutionId};
 
 /// One entry of the history that a model gets.
 ///
@@ -117,6 +117,10 @@ pub struct ToolResult {
     pub call_id: String,
     pub parts: Vec<Part>,
     pub is_error: bool,
+    /// Under which ID the whole result is saved. No model gets this one. `None` if an older version has
+    /// saved this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

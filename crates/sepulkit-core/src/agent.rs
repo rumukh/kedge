@@ -24,7 +24,8 @@
 //! that the prompt is saved. It may say that the next call would be wrong. What's running comes to
 //! its end, and a reply that the model is writing does, too. Then the calls that haven't begun get a
 //! result that says so, the turn ends as [`TurnEnd::Steered`], and the next one takes over, all in one
-//! step. The agent decides then which of these calls are still right.
+//! step. The agent decides then which of these calls are still right. If it wasn't done, a note says
+//! so, because a prompt alone looks like the next task.
 //!
 //! A turn that completes is followed by the next waiting prompt. After any other end the waiting
 //! prompts stay where they are: the user may want to change them first. A prompt that arrives

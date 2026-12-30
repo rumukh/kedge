@@ -10,13 +10,16 @@ use std::{
 };
 
 use sepulkit_link::{AGENT_MARK, SESSION_MARK};
-use sepulkit_tests::script::{self, Failure, Step, call, calls, prompt, say};
+use sepulkit_tests::{
+    CLIENT_LOGS,
+    script::{self, Failure, Step, call, calls, prompt, say},
+};
 use serde_json::{Value, json};
 
 use crate::{
     copilot::{Copilot, drawn},
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
-    rig::{PATIENCE, Rig, end_of, output_within, wait_until},
+    rig::{CLI, HOST, PATIENCE, Rig, SUPERVISOR, end_of, output_within, wait_until},
 };
 
 /// What a run of `sepulkit` has left behind.
@@ -160,6 +163,27 @@ fn a_host_that_cant_start_says_why() {
     let broken = end(start(command.env("SEPULKIT_PIPE", broken)));
     assert_eq!(broken.code, 1);
     assert!(broken.err.starts_with("sepulkit: "), "{broken:?}");
+}
+
+/// Somebody who tries something out and forgets the folder doesn't reach their own sessions.
+#[test]
+fn test_programs_need_a_folder_of_their_own() {
+    let rig = Rig::new();
+    let home = rig.project().join("home");
+    fs::create_dir(&home).unwrap();
+    for program in [CLI, HOST, SUPERVISOR] {
+        let mut command = rig.command_for(program);
+        for variable in ["LOCALAPPDATA", "XDG_DATA_HOME", "HOME"] {
+            command.env(variable, &home);
+        }
+        for variable in ["SEPULKIT_FOLDER", CLIENT_LOGS] {
+            command.env_remove(variable);
+        }
+        let refused = end(start(&mut command));
+        assert_eq!(refused.code, 1, "{program}: {refused:?}");
+        assert!(refused.err.contains("only for tests"), "{refused:?}");
+    }
+    assert_eq!(fs::read_dir(home).unwrap().count(), 0);
 }
 
 /// Runs commands that have to wait for something. It only comes once each of them has said that it
@@ -465,10 +489,38 @@ fn agents_cant_widen_what_they_may_do() {
         assert_eq!(done.code, 1, "{arguments:?}: {done:?}");
         assert!(done.err.contains("An agent can't do this"), "{done:?}");
     }
-    let mut command = rig.sepulkit(&["prompt", &session, "--no-wait", "Later"]);
-    let done = end(start(command.env(AGENT_MARK, "1")));
+    let agent = |arguments: &[&str]| {
+        let mut command = rig.sepulkit(arguments);
+        end(start(command.env(AGENT_MARK, "1")))
+    };
+    let waited = agent(&["wait", &session]);
+    let hint =
+        format!("tell them. Once they've answered, `sepulkit wait {session}` shows the rest.\n");
+    assert!(waited.code == 3 && waited.err.contains(&hint), "{waited:?}");
+    let done = agent(&["prompt", &session, "--no-wait", "Later"]);
     assert_eq!(done.code, 0, "everything else is fine: {done:?}");
     assert!(!rig.project().join("a.txt").exists());
+}
+
+/// The list of all commands doesn't tell an agent what it could use them for.
+#[test]
+fn agents_get_help_of_their_own() {
+    let rig = Rig::new();
+    let help = |is_agent: bool, arguments: &[&str]| {
+        let mut command = rig.sepulkit(arguments);
+        if is_agent {
+            command.env(AGENT_MARK, "1");
+        }
+        let done = end(start(&mut command));
+        assert_eq!((done.code, &*done.err), (0, ""), "{arguments:?}");
+        done.out
+    };
+    let (usage, page) = ("Usage: sepulkit", "You're an agent in Sepulkit");
+    let [user, agent] = [false, true].map(|is_agent| help(is_agent, &["--help"]));
+    assert!(user.contains(usage) && !user.contains(page), "{user}");
+    assert!(agent.starts_with(page) && !agent.contains(usage), "{agent}");
+    let [user, agent] = [false, true].map(|is_agent| help(is_agent, &["new", "--help"]));
+    assert_eq!(user, agent);
 }
 
 #[test]
@@ -546,9 +598,13 @@ fn prompts_wait_in_a_queue() {
         let all = [&["prompt", &session, "--no-wait"], arguments].concat();
         fine(&rig, &all)
     };
-    for name in ["One", "Two", "Three"] {
+    for name in ["One", "Two"] {
         send(&[name]);
     }
+    // An agent that has something to say waits for the end of the turn, too.
+    let mut command = rig.sepulkit(&["prompt", &session, "--no-wait", "Three"]);
+    let sent = end(start(command.env(AGENT_MARK, "1")));
+    assert_eq!(sent.code, 0, "{sent:?}");
     let queue = |change: &[&str]| fine(&rig, &[&["queue", &session], change].concat());
     assert_eq!(queue(&[]), "1. One\n2. Two\n3. Three\n");
     assert_eq!(queue(&["order", "3", "1"]), "1. Three\n2. One\n3. Two\n");

@@ -172,9 +172,10 @@ impl Interpreter {
             if reports.started && !is_running.replace(true) {
                 self.warm_up();
             }
+            let shell = reports.shell;
             match reports.exit_code {
-                Some(code) => Progress::Done(code),
-                None if reports.started => Progress::Running,
+                Some(code) => Progress::Done { shell, code },
+                None if reports.started => Progress::Running { shell },
                 None => Progress::Starting,
             }
         };
@@ -389,6 +390,8 @@ fn strings(mut notes: &[u8]) -> Vec<&str> {
 /// What `powershell.ps1` writes.
 #[derive(Default)]
 struct Reports {
+    /// The number of its process.
+    shell: usize,
     /// While it's waiting for a command.
     before: Option<Snapshot>,
     /// Whether the command may have done something.
@@ -406,7 +409,8 @@ impl Reports {
     fn new(notes: &[u8]) -> Self {
         let strings = strings(notes);
         let mut reports = Self::default();
-        if let Some([_, before @ ..]) = strings.get(..4) {
+        if let Some([shell, before @ ..]) = strings.get(..4) {
+            reports.shell = shell.parse().unwrap_or_default();
             reports.before = snapshot(before);
         }
         reports.started = strings.get(4) == Some(&"started");

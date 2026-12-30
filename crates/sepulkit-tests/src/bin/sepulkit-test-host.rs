@@ -15,7 +15,7 @@ use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
     COPILOT, FakeAccount, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS, RETRIES, allocated,
-    hosts, leaks::Leak, script::ScriptedModel, tools,
+    hosts, leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
 };
 use sepulkit_tools::Tools;
 
@@ -61,6 +61,7 @@ fn misbehave(flavour: Flavour) {
 }
 
 fn main() -> ExitCode {
+    needs_a_folder();
     allocated::tell_if_wanted();
     sepulkit_host::main_with_check(check, |place, _| {
         hosts::write_down(&place.folder).map_err(|error| error.to_string())?;

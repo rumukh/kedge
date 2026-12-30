@@ -454,6 +454,10 @@ fn waiting_prompts_can_be_put_in_another_order() {
 const OVERTAKEN: &str = "Result!: Not run: a new prompt came before this had begun. If it's still \
      right after that, make the call again.";
 
+/// Comes before a new prompt.
+const NOT_DONE: &str = "Sepulkit: A new prompt came before you were done. What was left to do still \
+     counts, unless the prompt changes it.";
+
 #[test]
 fn what_is_running_ends_before_a_new_prompt_takes_over() {
     let mut rig = Rig::new();
@@ -472,6 +476,7 @@ fn what_is_running_ends_before_a_new_prompt_takes_over() {
         sent[2..],
         [
             "Result: built",
+            NOT_DONE,
             "User: wait, use make",
             "Sepulkit: An extension was rolled back."
         ]
@@ -494,7 +499,10 @@ fn nothing_else_begins_before_a_new_prompt() {
     let delete = vec![call("shell", "{\"rm\":1}")];
     rig.answer(request, delete, StopReason::ToolCalls);
     let sent = rig.reply(vec![call("edit", "{\"n\":1}"), call("edit", "{\"n\":2}")]);
-    assert_eq!(sent[2..], [OVERTAKEN, "User: don't delete anything"]);
+    assert_eq!(
+        sent[2..],
+        [OVERTAKEN, NOT_DONE, "User: don't delete anything"]
+    );
 
     // This time, the first of two is running, and even the host dies.
     rig.check(false, None);
@@ -504,8 +512,8 @@ fn nothing_else_begins_before_a_new_prompt() {
     let begins = |action: &Action| matches!(action, Action::Check(_) | Action::Run(_));
     assert!(!rig.actions.iter().any(begins), "{:?}", rig.actions);
     let sent = rig.reply(vec![text("ok")]);
-    assert!(sent[5].starts_with("Result!: Outcome unknown"), "{sent:?}");
-    assert_eq!(sent[6..], [OVERTAKEN, "User: leave it"]);
+    assert!(sent[6].starts_with("Result!: Outcome unknown"), "{sent:?}");
+    assert_eq!(sent[7..], [OVERTAKEN, NOT_DONE, "User: leave it"]);
     for (turn, end) in [(1, TurnEnd::Steered), (2, TurnEnd::Steered)] {
         assert_eq!(rig.turn(turn).head.ended.unwrap().end, end);
     }
@@ -527,9 +535,27 @@ fn what_runs_side_by_side_ends_before_a_new_prompt() {
     let sent = rig.reply(vec![text("ok")]);
     assert_eq!(
         sent[2..],
-        ["Result: 1", "Result: 2", OVERTAKEN, OVERTAKEN, "User: wait"]
+        [
+            "Result: 1",
+            "Result: 2",
+            OVERTAKEN,
+            OVERTAKEN,
+            NOT_DONE,
+            "User: wait"
+        ]
     );
     assert!(rig.actions.is_empty(), "{:?}", rig.actions);
+}
+
+#[test]
+fn an_agent_that_was_done_only_hears_the_new_prompt() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "hi", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    rig.send(say(2, "and now?", Delivery::Steer)).unwrap();
+    rig.answer(request, vec![text("hello")], StopReason::EndTurn);
+    let sent = rig.reply(vec![text("fine")]);
+    assert_eq!(sent, ["User: hi", "Model: hello", "User: and now?"]);
 }
 
 /// Whoever writes something new instead of answering has answered.
@@ -560,6 +586,7 @@ fn a_new_prompt_takes_the_place_of_an_answer() {
             "Result: two logs",
             "Result!: Not run: a new prompt came before anybody had allowed this. If it's still \
              right after that, make the call again.",
+            NOT_DONE,
             "User: only the logs"
         ]
     );
@@ -595,6 +622,48 @@ fn a_prompt_that_is_taken_back_in_time_changes_nothing() {
         let sent = rig.reply(vec![text("ok")]);
         assert_eq!(sent[2..], ["Result: 1", "Result: 2"]);
     }
+}
+
+/// Models write a change and its test in one reply. A test that passes on the old file would look like
+/// a proof that the change works.
+#[test]
+fn a_command_says_which_changes_are_missing() {
+    let mut rig = Rig::new();
+    let run = |rig: &mut Rig, text: &str, is_error: bool| {
+        let call = rig.check(false, None);
+        assert_eq!(rig.runs().len(), 1);
+        rig.ran(call, outcome(text, is_error));
+    };
+    let edit = |file: &str| call("edit", &format!("{{\"path\":\"{file}\"}}"));
+    rig.send(say(1, "fix it", Delivery::Queue)).unwrap();
+    rig.reply(vec![edit("a.rs"), call("read", "{}"), call("shell", "{}")]);
+    run(&mut rig, "no match", true);
+    run(&mut rig, "old", false);
+    run(&mut rig, "PASS", false);
+
+    let broken = call("edit", "{\"path\":");
+    let calls = vec![edit("a.rs"), edit("b.rs"), broken, call("shell", "{}")];
+    let sent = rig.reply(calls);
+    let missing =
+        "Result: [A change to a.rs before this wasn't made, so this ran without it.] PASS";
+    assert_eq!(sent[2..], ["Result!: no match", "Result: old", missing]);
+    run(&mut rig, "edited", false);
+    let denied = rig.check(false, Some("It's outside."));
+    rig.send(Input::Decide {
+        call: denied,
+        decision: Decision::Deny { message: None },
+    })
+    .unwrap();
+    run(&mut rig, "FAIL", true);
+
+    // The next reply already knows about it.
+    let sent = rig.reply(vec![call("shell", "{}")]);
+    let missing = "Result!: [2 changes before this weren't made, so this ran without them: b.rs, a \
+                   file] FAIL";
+    assert_eq!(sent.last().unwrap(), missing);
+    run(&mut rig, "PASS", false);
+    let sent = rig.reply(vec![text("done")]);
+    assert_eq!(sent.last().unwrap(), "Result: PASS");
 }
 
 #[test]
@@ -1159,8 +1228,17 @@ fn a_full_context_is_cleared_first_and_summarised_only_if_necessary() {
     let sent = readable(&sent);
     assert_eq!(sent.len(), 11);
     assert_eq!(sent[0], "User: find the bug");
-    let cleared = |line: &&String| line.contains("7 KB of old output cleared");
-    assert_eq!(sent.iter().filter(cleared).count(), 3);
+    let calls = rig.turn(1).items.into_iter().filter_map(|item| match item {
+        Item::Call(call) => Some(call.id.to_string()),
+        _ => None,
+    });
+    // The whole output is still saved, and each of these says how to find its own one.
+    for (index, id) in calls.enumerate() {
+        let line = &sent[2 + 2 * index];
+        let start = "Result: [7 KB of old output cleared. To see it: sepulkit output ";
+        let end = line.strip_prefix(start).and_then(|it| it.strip_suffix("]"));
+        assert_eq!(end, (index < 3).then(|| &id[id.len() - 6..]), "{line}");
+    }
     assert!(sent[8].len() > 7_000 && sent[10].len() > 7_000);
     let stretch = rig.turn(1).items.into_iter().rev().find_map(|item| {
         let Item::FreshStretch { why, cleared, .. } = item else {
@@ -1380,7 +1458,7 @@ fn a_huge_system_prompt_doesnt_keep_outputs_from_being_cut() {
     rig.send(say(1, "go", Delivery::Queue)).unwrap();
     rig.step("{}", outcome(&"y".repeat(100_000), false));
     let sent = rig.reply(vec![text("ok")]);
-    assert!(sent[2].contains("left out to save space") && sent[2].len() < 2_200);
+    assert!(sent[2].contains("KB left out. To see it: sepulkit output ") && sent[2].len() < 2_200);
 }
 
 #[test]
@@ -1610,7 +1688,7 @@ fn a_session_on_hold_starts_nothing_and_can_be_handed_over() {
     let sent = rig.reply(vec![text("ok")]);
     assert_eq!(sent[2], "Result: asked for a handover");
     assert!(sent[3].starts_with("Result!: partly Sepulkit had to stop this"));
-    assert_eq!(sent[4], "User: hm");
+    assert_eq!(sent[4..], [NOT_DONE, "User: hm"]);
 }
 
 /// What others are told when the model gets the next request.

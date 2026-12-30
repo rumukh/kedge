@@ -18,7 +18,11 @@ use std::{
     ffi::OsString,
     io,
     mem::{size_of, size_of_val, zeroed},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
     ptr::{null, null_mut},
     sync::{
         OnceLock,
@@ -45,7 +49,8 @@ use windows_sys::{
             Threading::{
                 GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
-                PROCESS_TERMINATE, PROCESS_VM_READ, TerminateProcess, WaitForSingleObject,
+                PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW, TerminateProcess,
+                WaitForSingleObject,
             },
         },
     },
@@ -60,6 +65,10 @@ pub const MARK: &str = "SEPULKIT_SHELL";
 const LOOKING: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
 const ENDING: u32 = LOOKING | PROCESS_SET_QUOTA | PROCESS_TERMINATE;
 const READING: u32 = LOOKING | PROCESS_VM_READ;
+
+/// How long something may take to end that a command has just told to end. Usually it's a few
+/// milliseconds.
+const A_MOMENT: Duration = Duration::from_millis(200);
 
 /// Every program has a few strays at most, because what a stray starts stays with it.
 const MOST_RELATIVES: usize = 10_000;
@@ -244,6 +253,56 @@ impl Family {
         (is_marked || has_them).then_some(is_marked)
     }
 
+    /// The names of what this process has started and left running, and of what that has started.
+    ///
+    /// Others can still be there, too, such as the server of a compiler. But that was started by the
+    /// compiler, which has ended, and nobody waits for it.
+    pub fn left_running_by(&mut self, shell: usize) -> Vec<String> {
+        let start = Instant::now();
+        loop {
+            self.look_for_strays(true);
+            let names = self.names_below(shell);
+            if names.is_empty() || start.elapsed() > A_MOMENT {
+                return names;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn names_below(&self, process: usize) -> Vec<String> {
+        let mut all: Vec<_> = self
+            .processes()
+            .filter(is_alive)
+            .filter_map(|process| Some((created(&process)?, basic_information(&process)?, process)))
+            .collect();
+        // Parents come before their children.
+        all.sort_by_key(|(created, ..)| *created);
+        let mut parents = vec![process];
+        let mut names = Vec::new();
+        for (_, info, process) in &all {
+            // Every console has one of these.
+            let name = name(process).filter(|name| name != "conhost");
+            if let Some(name) = name
+                && parents.contains(&info.InheritedFromUniqueProcessId)
+            {
+                parents.push(info.UniqueProcessId);
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Those that are there right now, except for strays that Windows doesn't let into a job.
+    fn processes(&self) -> impl Iterator<Item = OwnedHandle> {
+        let strays = self.strays.iter().filter_map(|stray| stray.job.as_ref());
+        [&self.job]
+            .into_iter()
+            .chain(strays)
+            .flat_map(Job::processes)
+    }
+
     /// Ends everything and waits for it. Returns whether that worked. If it didn't, there's no
     /// second try.
     pub fn end(&mut self) -> bool {
@@ -253,12 +312,7 @@ impl Family {
         let start = Instant::now();
         // As long as their parents are there.
         self.look_for_strays(false);
-        let strays = self.strays.iter().filter_map(|stray| stray.job.as_ref());
-        self.leaving = [&self.job]
-            .into_iter()
-            .chain(strays)
-            .flat_map(Job::processes)
-            .collect();
+        self.leaving = self.processes().collect();
         // One of them could end just after it has started another one, and just before we get to it.
         // So a single look that finds nothing isn't enough.
         let mut empty_looks = 0;
@@ -472,6 +526,19 @@ fn has_started(
 pub fn is_alive(process: &OwnedHandle) -> bool {
     // SAFETY: The handle is open.
     unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+}
+
+/// The name of its program, without the ending.
+fn name(process: &OwnedHandle) -> Option<String> {
+    let mut path = vec![0u16; 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: The handle is open. Pointer and length describe `path`.
+    let known = unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+    };
+    let path = OsString::from_wide(path.get(..length as usize).filter(|_| known != 0)?);
+    let name = Path::new(&path).file_stem()?;
+    Some(name.to_string_lossy().into_owned())
 }
 
 fn basic_information(process: &OwnedHandle) -> Option<PROCESS_BASIC_INFORMATION> {

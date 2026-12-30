@@ -206,7 +206,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
         }),
         // The state of the turn already says it.
         Item::Note {
-            why: NoteReason::Stopped,
+            why: NoteReason::Stopped | NoteReason::Steered,
             ..
         } => return None,
         Item::Note { message, why } => {
@@ -216,7 +216,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
                 NoteReason::Advice => NoteExtra::Extension,
                 NoteReason::News => NoteExtra::News,
                 NoteReason::Unfinished => NoteExtra::Unfinished,
-                NoteReason::Stopped | NoteReason::Prompt => NoteExtra::Other,
+                NoteReason::Stopped | NoteReason::Steered | NoteReason::Prompt => NoteExtra::Other,
             };
             notification(texts(&message.parts), about)
         }
