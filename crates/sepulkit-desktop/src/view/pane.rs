@@ -742,10 +742,12 @@ impl Pane {
             .place()
             .map(|place| SharedString::from(place.to_owned()));
         let (can_change, can_allow_all) = (host.can_change(), host.can_allow_all());
+        let is_run = self.is_run(cx);
         transcript.update(cx, |transcript, cx| {
             transcript.set_device(place, cx);
             transcript.set_view_only(!can_change, cx);
             transcript.set_offers_all(can_allow_all, cx);
+            transcript.set_run(is_run);
         });
     }
 

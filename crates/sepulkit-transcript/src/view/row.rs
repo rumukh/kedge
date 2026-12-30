@@ -121,6 +121,9 @@ const REMARK: f32 = 0.5;
 /// What the button does that allows everything.
 const ABOUT_ALL: &str = "Allows this, and nothing in this session asks any more. You can switch that \
                          off below the prompt.  Alt+A";
+/// The same in a session that an automation has started. Its next run gets another one.
+const ABOUT_RUN: &str = "Allows this, and nothing asks any more, but only in this run. You can switch \
+                         that off below the prompt.  Alt+A";
 
 /// How far a row is to the right of what it belongs to.
 const INDENT: f32 = 1.5;
@@ -1134,8 +1137,14 @@ impl RowView {
             let all = Button::new("allow-all").label("Allow all").outline();
             let all = self.button(all, Spot::ApproveAll, is_ready);
             let widest = palette.space(22.0);
+            let transcript = self.shared.transcript.clone();
             let about = move |window: &mut Window, cx: &mut App| {
-                let words = move |_: &mut Window, _: &mut App| div().max_w(widest).child(ABOUT_ALL);
+                let transcript = transcript.upgrade();
+                let text = match transcript.is_some_and(|it| it.read(cx).is_run()) {
+                    true => ABOUT_RUN,
+                    false => ABOUT_ALL,
+                };
+                let words = move |_: &mut Window, _: &mut App| div().max_w(widest).child(text);
                 Tooltip::element(words).build(window, cx)
             };
             let all = all.ml(palette.space(1.0)).id("about-all");

@@ -80,7 +80,7 @@ pub const ALL: &[Test] = &[
         let asks = prompt("May I?", &[asks, say("Thanks.")]);
         add(&rig, &["Careful", "--when", "every weekday at 9:00", &asks]);
         Part::start(&rig, "automations/asks").finish();
-        assert_eq!(rig.ledger()["asks"], (1, 1));
+        assert_eq!(rig.ledger()["asks"], (3, 3));
     }),
     (
         "whoever_does_not_wait_for_a_change_still_hears_what_came_of_it",
@@ -668,6 +668,23 @@ async fn answer_it(app: &mut Driver) {
         .await;
     app.answer(true).await;
     until_ran(app, "Careful").await;
+    // Whoever allows all sees that it's only for this run, because the next one asks again.
+    for _ in 0..2 {
+        open_page(app).await;
+        app.click(button(app, "run", "Careful"));
+        let show = button(app, "show", "Careful");
+        app.until_there(show.clone()).await;
+        app.click(show);
+        app.until_pane("the question of the next run", |pane, cx| {
+            pane.is_asking(cx)
+        })
+        .await;
+        app.until_dialog(false).await;
+        app.answer_with("alt-a").await;
+        app.until_turns(1).await;
+        app.until_label("trust", "Allow all in this run").await;
+    }
+    app.picture("allowed");
 }
 
 /// The new command looks once before it's saved, and that can take two minutes.

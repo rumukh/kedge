@@ -44,17 +44,18 @@ impl Asks {
         })
     }
 
-    /// For the line below the prompt, where there's little room.
-    fn label(self) -> (Icon, &'static str) {
+    /// For the line below the prompt, where there's little room. See [`Pane::is_only_for_this_run`].
+    fn label(self, is_run: bool) -> (Icon, &'static str) {
         match self {
             Self::Often => (Icon::ShieldOff, "Asks before changes"),
             Self::Seldom => (Icon::Shield, "Trusted"),
+            Self::Never if is_run => (Icon::Warning, "Allow all in this run"),
             Self::Never => (Icon::Warning, "Allow all"),
         }
     }
 
     /// For the menu: what it's called there, and what it means.
-    fn describe(self, host: &Host) -> (&'static str, String) {
+    fn describe(self, host: &Host, is_run: bool) -> (&'static str, String) {
         let on = host.on();
         match self {
             Self::Often => (
@@ -69,6 +70,10 @@ impl Asks {
                 "Allow all",
                 format!("That's on for all sessions{on}, see the settings."),
             ),
+            Self::Never if is_run => (
+                "Allow all in this run",
+                "Nothing in it asks any more, also before what can't be undone.".into(),
+            ),
             Self::Never => (
                 "Allow all",
                 "Nothing asks any more, also before what can't be undone.".into(),
@@ -78,6 +83,17 @@ impl Asks {
 }
 
 impl Pane {
+    /// Whether an automation has started this session. Its next run gets another one.
+    pub(super) fn is_run(&self, cx: &App) -> bool {
+        let session = self.host(cx).sessions.get(&self.key.session);
+        session.is_some_and(|session| session.is_automatic)
+    }
+
+    /// Whether "Allow all" is over with this run. Nobody should think that the next one doesn't ask either.
+    fn is_only_for_this_run(&self, cx: &App) -> bool {
+        self.is_run(cx) && !self.host(cx).allows_all()
+    }
+
     /// How often the agent asks here. Whoever may change that gets a menu.
     pub(super) fn asks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let host = self.host(cx);
@@ -85,12 +101,13 @@ impl Pane {
             // The session isn't there yet, so it can't have a choice of its own.
             let text = "Agents do everything at once, in all sessions. You can switch that off in the \
                         settings.";
-            let line = line(Asks::Never, cx);
+            let line = line(Asks::Never, false, cx);
             let line = line.id("allows-all").tooltip(explain(text));
             let line = line.test_support();
             return host.allows_all().then(|| line.into_any_element());
         }
         let asks = Asks::of(host, &self.key.session)?;
+        let is_run = self.is_only_for_this_run(cx);
         Some(match host.can_change() {
             true => self.asks_button(asks, cx).into_any_element(),
             false => {
@@ -98,25 +115,27 @@ impl Pane {
                     Asks::Never => "allows-all",
                     Asks::Often | Asks::Seldom => "asks",
                 };
-                line(asks, cx).id(id).test_support().into_any_element()
+                let line = line(asks, is_run, cx).id(id).test_support();
+                line.into_any_element()
             }
         })
     }
 
     fn asks_button(&self, now: Asks, cx: &Context<Self>) -> impl IntoElement + use<> {
         let host = self.host(cx);
+        let is_run = self.is_only_for_this_run(cx);
         let mut choices = Asks::ALL.to_vec();
         choices.retain(|choice| *choice != Asks::Never || host.can_allow_all());
         let choices: Vec<_> = choices
             .into_iter()
-            .map(|choice| (choice, choice.describe(host)))
+            .map(|choice| (choice, choice.describe(host, is_run)))
             .collect();
-        let (icon, label) = now.label();
+        let (icon, label) = now.label(is_run);
         let button = Button::new("trust").ghost().xsmall();
         let button = match now {
             Asks::Never => button
                 .accessibility_label(label)
-                .child(line(now, cx).px_0()),
+                .child(line(now, is_run, cx).px_0()),
             Asks::Often | Asks::Seldom => button.icon(icon.in_button()).label(label),
         };
         let this = cx.entity().downgrade();
@@ -232,8 +251,8 @@ impl Pane {
 }
 
 /// The same for whoever can't change it. If nothing asks any more, everybody has to see that at once.
-fn line(asks: Asks, cx: &App) -> Div {
-    let (icon, label) = asks.label();
+fn line(asks: Asks, is_run: bool, cx: &App) -> Div {
+    let (icon, label) = asks.label(is_run);
     let color = match asks {
         Asks::Never => cx.theme().warning,
         Asks::Often | Asks::Seldom => cx.quiet(),
