@@ -101,8 +101,8 @@ private fun DeviceDialog(host: Host, order: (Order) -> Unit, close: () -> Unit) 
             title = { Text("Forget ${host.name}?") },
             text = {
                 val text =
-                    "Its sessions won't be here any more. To see them again, you'd have to pair " +
-                        "this phone with it once more."
+                    "Its sessions won't be here any more, and neither will anything that you've written for " +
+                        "it and not sent. To see them again, you'd have to pair this phone with it once more."
                 Text(text)
             },
             confirmButton = {

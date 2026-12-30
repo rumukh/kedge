@@ -1,6 +1,7 @@
 package io.github.rumukh.sepulkit.ui
 
 import androidx.navigation3.runtime.NavKey
+import io.github.rumukh.sepulkit.LONGEST_TEXT
 import io.github.rumukh.sepulkit.PanelKey
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.Shared
@@ -15,14 +16,20 @@ sealed interface Screen : NavKey {
     @Serializable
     data class Conversation(val session: SessionKey, val folder: String? = null) : Screen
 
-    /** Another app has this for an agent. */
-    @Serializable data class Share(val shared: Shared) : Screen
+    /** Another app has this for an agent. Its [number] is always the same. */
+    @Serializable
+    data class Share(val shared: Shared) : Screen {
+        val number: Int
+            get() = shared.hashCode()
+    }
 
     @Serializable data class Panel(val panel: PanelKey) : Screen
 
-    /** Where a new session should work, or this one from now on. A new one gets what was [shared]. */
-    @Serializable
-    data class Folder(val session: SessionKey?, val shared: Shared? = null) : Screen
+    /**
+     * Where a new session should work, or this one from now on. A new one can be for the [Share] with this
+     * number. What was shared is only there, because Android would end an app that remembers too much.
+     */
+    @Serializable data class Folder(val session: SessionKey?, val share: Int? = null) : Screen
 
     @Serializable data object Devices : Screen
 
@@ -57,10 +64,17 @@ class Places(private val all: MutableList<NavKey>) {
         if (last != next) all += next
     }
 
+    /** What a new session in this [folder] should get. */
+    fun sharedFor(folder: Screen.Folder): Shared? = shares.find { it.number == folder.share }?.shared
+
     /** A session has got this, so it doesn't wait any more. */
     fun given(shared: Shared) {
-        all.removeAll { it is Screen.Share && it.shared == shared || it is Screen.Folder && it.shared == shared }
+        val number = Screen.Share(shared).number
+        all.removeAll { it is Screen.Share && it.number == number || it is Screen.Folder && it.share == number }
     }
+
+    private val shares: List<Screen.Share>
+        get() = all.filterIsInstance<Screen.Share>()
 
     /** Nothing from this device stays on the screen. */
     fun leave(host: String) {
@@ -78,7 +92,13 @@ class Places(private val all: MutableList<NavKey>) {
 
     /** The user wants to see this now, wherever they are. From there, it goes back to the list. */
     fun jump(next: Screen) {
-        all.retainAll { it == Screen.Sessions || isWaiting(it) && it != next }
+        // If they share the same thing once more, it begins from the start.
+        if (next is Screen.Share) given(next.shared)
+        all.retainAll { it == Screen.Sessions || isWaiting(it) }
+        // Hardly anybody ever has several long texts waiting. The oldest ones go, or all of them would.
+        while (next is Screen.Share && shares.sumOf { it.shared.text.length } > LONGEST_TEXT) {
+            given(shares.first().shared)
+        }
         all += next
     }
 
@@ -88,7 +108,7 @@ class Places(private val all: MutableList<NavKey>) {
     }
 
     private fun isWaiting(place: NavKey) =
-        place is Screen.Share || place is Screen.Folder && place.shared != null
+        place is Screen.Share || place is Screen.Folder && place.share != null
 }
 
 /**

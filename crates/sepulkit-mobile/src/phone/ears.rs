@@ -9,11 +9,11 @@ use std::{
     collections::HashMap,
     fs, io, mem,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use ahp_types::common::Uri;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use sepulkit_desktop::{
     host::{self, Host},
     key::{HostId, SessionKey},
@@ -27,7 +27,7 @@ use sepulkit_link::{
 use sepulkit_transcript::{safe, want::Want};
 use tokio::time::sleep;
 
-use super::{Core, Event, NAME};
+use super::{Core, Event, NAME, shelf::Reason};
 use crate::{
     bell::{self, Eyes, Heard, News},
     message::{Alerts, Notice, NoticeKind, Show},
@@ -44,6 +44,9 @@ const LONGEST_WORK: Duration = Duration::from_secs(60);
 /// on.
 const STILL_THERE: Duration = Duration::from_secs(60);
 
+/// When a device was there is written down this often. It only counts after weeks.
+const OFTEN_ENOUGH: SignedDuration = SignedDuration::from_hours(24);
+
 /// If an answer takes longer than this, the user should hear that the question is still open.
 const LONGEST_ANSWER: Duration = Duration::from_secs(60);
 
@@ -55,6 +58,8 @@ pub(super) struct Ear {
     watch: Option<Watch>,
     /// When the device was there for the last time, as far as the one that listens knows.
     seen: Option<Timestamp>,
+    /// When that was written down for the last time.
+    noted: Timestamp,
     heard: Heard,
     /// Where that's saved.
     path: PathBuf,
@@ -90,6 +95,7 @@ impl Ear {
             number,
             watch: None,
             seen: None,
+            noted: Timestamp::now(),
             path,
             is_saving: false,
             is_unsaved: false,
@@ -259,8 +265,11 @@ impl Core {
             Watched::State(state) => {
                 tracing::info!("listening to a device: {:?}", ear.alerts());
                 self.hosts_news.note();
-                if state == WatcherState::LockedOut {
-                    self.empty(id);
+                match state {
+                    // The two talk to each other again.
+                    WatcherState::Connected => drop(self.emptied.remove(id)),
+                    WatcherState::LockedOut => self.empty(id, Reason::LockedOut),
+                    _ => {}
                 }
             }
             Watched::Attention(attention) => {
@@ -277,8 +286,26 @@ impl Core {
         deaf.for_each(Ear::look_again);
     }
 
+    /// A connection only writes down when it begins and ends, and one that listens can be there for weeks.
+    /// If the phone is off after that, it still has to know that it wasn't away for so long.
+    fn note_seen(&mut self) {
+        let now = Timestamp::now();
+        for ear in self.ears.iter_mut().filter(|it| it.alerts() == Alerts::On) {
+            ear.seen = Some(now);
+            let Some(device) = ear.host.device() else {
+                continue;
+            };
+            if now.duration_since(ear.noted) > OFTEN_ENOUGH {
+                ear.noted = now;
+                let known = self.known.clone();
+                known.later(move |known| known.note_seen(&device, SystemTime::now()));
+            }
+        }
+    }
+
     /// The phone has woken up, and it's only worth it if it finds out everything that it can.
     pub(super) fn check(&mut self) {
+        self.note_seen();
         self.forget_old();
         let now = Instant::now();
         self.works = Some(now + LONGEST_WORK);
@@ -306,6 +333,7 @@ impl Core {
         self.is_visible = is_visible;
         if is_visible {
             (self.leaves, self.touched) = (None, Some(now));
+            self.forget_old();
             for host in self.hosts.iter_mut().filter(|host| !host.is_connected()) {
                 // Its connection was only resting. Nobody has to see that.
                 host.since = now;

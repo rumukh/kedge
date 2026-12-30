@@ -94,10 +94,14 @@ class ConversationTest {
         val places = Places(all)
         val (link, picture) = Screen.Share(Shared("a link")) to Screen.Share(Shared("a picture"))
         places.jump(link)
-        val folder = Screen.Folder(null, link.shared)
+        val folder = Screen.Folder(null, link.number)
         // They can still change their mind about a new session.
         From(places, link).to(folder)
+        assertEquals(link.shared, places.sharedFor(folder))
         From(places, folder).back()
+        assertEquals(listOf(Screen.Sessions, link), all)
+        From(places, link).to(folder)
+        places.jump(link)
         assertEquals(listOf(Screen.Sessions, link), all)
         From(places, link).to(folder)
         // Before they choose a folder, something else needs them, and then they share one more thing.
@@ -114,6 +118,16 @@ class ConversationTest {
         // Its notification leads to where they are already.
         places.jump(one)
         assertEquals(listOf(Screen.Sessions, Screen.Conversation(one, "/srv/website")), all)
+    }
+
+    /** Android ends an app that it has to remember too much of, and then nothing is left at all. */
+    @Test
+    fun `only so many long texts wait`() {
+        val all = mutableListOf<NavKey>(Screen.Sessions)
+        val places = Places(all)
+        val texts = listOf("a", "b", "c").map { Screen.Share(Shared(it.repeat(LONGEST_TEXT * 2 / 3))) }
+        texts.forEach(places::jump)
+        assertEquals(listOf(Screen.Sessions, texts[1], texts[2]), all)
     }
 
     @Test
@@ -140,8 +154,14 @@ class ConversationTest {
         val screen = phone.open(session)
         phone.take(Show.Draft(session, ""))
         screen.add("Half a thought")
+        for (host in listOf(session.host, "another one")) {
+            phone.take(Show.Said(host, "todo", "Milk\n".repeat(20)))
+            phone.take(Show.Asks(host, 1, "todo", "Delete all?"))
+        }
         phone.take(Show.Forgotten(session.host))
         assertEquals(0 to null, screen.rows.size to screen.about)
+        assertEquals(listOf("another one"), phone.said.map { it.host })
+        assertEquals(listOf("another one"), phone.asks.map { it.host })
         assertTrue(Order.Write(session, "Half a thought") in orders)
         assertEquals(listOf(session.host), phone.forgotten)
         phone.close(session)
@@ -153,7 +173,7 @@ class ConversationTest {
         val orders = mutableListOf<Order>()
         val phone = phone(orders = orders)
         listOf("Delete one?", "Delete all?").forEachIndexed { number, question ->
-            phone.take(Show.Asks(number.toLong(), "kit", question))
+            phone.take(Show.Asks("server", number.toLong(), "kit", question))
         }
         compose.mainClock.autoAdvance = false
         compose.setContent { Theme { CommandDialogs(phone) } }

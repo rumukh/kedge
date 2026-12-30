@@ -342,9 +342,14 @@ pub enum Show {
         commands: Vec<Command>,
     },
     /// An extension says this after a command of the user.
-    Said { extension: String, text: String },
+    Said {
+        host: HostId,
+        extension: String,
+        text: String,
+    },
     /// It wants to know something before it does what the user wants.
     Asks {
+        host: HostId,
         number: u64,
         extension: String,
         question: String,

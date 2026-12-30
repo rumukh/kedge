@@ -354,12 +354,17 @@ sealed interface Show {
     /** An extension says this after a command of the user. */
     @Serializable
     @SerialName("said")
-    data class Said(val extension: String, val text: String) : Show
+    data class Said(val host: String, val extension: String, val text: String) : Show
 
     /** It wants to know something before it does what the user wants. */
     @Serializable
     @SerialName("asks")
-    data class Asks(val number: Long, val extension: String, val question: String) : Show
+    data class Asks(
+        val host: String,
+        val number: Long,
+        val extension: String,
+        val question: String,
+    ) : Show
 
     @Serializable
     @SerialName("panel")

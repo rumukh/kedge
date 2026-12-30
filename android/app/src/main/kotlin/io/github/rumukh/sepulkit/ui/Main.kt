@@ -63,6 +63,14 @@ fun Main(
         wishes.hear(hears)
         background.apply()
     }
+    // This comes first: what somebody has tapped on is newer than all of it.
+    LaunchedEffect(phone, places) {
+        snapshotFlow { phone.forgotten.toList() }
+            .collect { hosts ->
+                hosts.forEach(places::leave)
+                phone.forgotten.removeAll(hosts)
+            }
+    }
     LaunchedEffect(wanted) {
         if (wanted == null) return@LaunchedEffect
         places.jump(wanted)
@@ -72,13 +80,6 @@ fun Main(
         if (shared == null) return@LaunchedEffect
         places.jump(Screen.Share(shared))
         hasShown()
-    }
-    LaunchedEffect(phone, places) {
-        snapshotFlow { phone.forgotten.toList() }
-            .collect { hosts ->
-                hosts.forEach(places::leave)
-                phone.forgotten.removeAll(hosts)
-            }
     }
     val suggested = phone.suggested
     LaunchedEffect(suggested) {
@@ -137,7 +138,7 @@ fun Main(
                         // What's shared can be long, and Android doesn't save much of it.
                         entry<Screen.Share>({ "share ${it.hashCode()}" }) { place ->
                             val from = from(place)
-                            val start = { from.to(Screen.Folder(null, place.shared)) }
+                            val start = { from.to(Screen.Folder(null, place.number)) }
                             ShareScreen(phone, place.shared, from::back, start) { session ->
                                 if (!from.isLast) return@ShareScreen
                                 from.done(Screen.Conversation(session))
@@ -154,8 +155,9 @@ fun Main(
                                 // If it's for another folder of this session, the user is back there already.
                                 val isBack = (places.last as? Screen.Conversation)?.session == session
                                 if (from.isLast) {
+                                    val shared = places.sharedFor(place)
                                     from.done(next)
-                                    place.shared?.let { give(it, session) }
+                                    if (shared != null) give(shared, session)
                                 } else if (isBack) {
                                     places.jump(next)
                                 }

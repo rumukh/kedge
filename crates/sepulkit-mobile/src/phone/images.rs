@@ -71,6 +71,7 @@ impl Core {
         };
         let larger = pictures::names_of_larger(&name, most);
         let known: Vec<_> = own.into_iter().chain(larger).collect();
+        let files = self.files.clone();
         let work = async move {
             let mut known = known.into_iter().map(move |name| folder.join(name));
             let find = move || known.find(|file| pictures::use_again(file));
@@ -92,7 +93,7 @@ impl Core {
             };
             let content = content.ok_or(DAMAGED)?;
             let new = file.clone();
-            let written = blocking(move || pictures::write(&new, &content)).await;
+            let written = files.give(move || pictures::write(&new, &content)).await;
             written.unwrap_or_else(|| Err("This picture can't be shown.".into()))?;
             Ok((file, true))
         };
@@ -128,7 +129,7 @@ impl Core {
 
     fn keep_pictures(&self, most: u64) {
         let folder = self.start.pictures.clone();
-        let work = blocking(move || pictures::make_room(&folder, most));
+        let work = self.files.give(move || pictures::make_room(&folder, most));
         self.spawn(work, |_, done| {
             if let Some(Err(error)) = done {
                 tracing::debug!("can't make room for new pictures: {error}");

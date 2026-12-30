@@ -209,8 +209,8 @@ fn read(file: &Path) -> Option<Kept<ChatState>> {
         .ok()
 }
 
-/// Deletes what doesn't belong to one of these hosts. Blocks.
-fn keep_hosts(folder: &Path, hosts: &[HostId]) -> io::Result<()> {
+/// Deletes what doesn't belong to one of these hosts. Returns how many files that were. Blocks.
+fn keep_hosts(folder: &Path, hosts: &[HostId]) -> io::Result<usize> {
     let is_known = |name: &str| {
         let mut hosts = hosts.iter();
         hosts.any(|host| {
@@ -220,7 +220,8 @@ fn keep_hosts(folder: &Path, hosts: &[HostId]) -> io::Result<()> {
     };
     let mut files = list(folder)?;
     files.retain(|(name, _)| !is_known(name));
-    files.iter().try_for_each(|(_, file)| remove(file))
+    files.iter().try_for_each(|(_, file)| remove(file))?;
+    Ok(files.len())
 }
 
 /// Whether nothing from this device stays here, because the phone hasn't reached it for too long.
@@ -230,24 +231,34 @@ pub(super) fn is_forgotten(host: &Host, ear: Option<&Ear>) -> bool {
     !is_there && last_seen(host, ear).is_some_and(|seen| seen < oldest)
 }
 
+/// Why nothing from a device stays here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reason {
+    /// The user doesn't want anything from it any more.
+    Forgotten,
+    /// It doesn't let this phone in any more, maybe because that's lost.
+    LockedOut,
+    /// The phone hasn't reached it for [too long](LONGEST_AWAY), so it may be lost, too.
+    TooLong,
+}
+
 impl Core {
-    /// The phone may be lost: this device doesn't let it in any more, or the phone hasn't reached it for
-    /// too long. So nothing that's from there stays here until the two talk to each other again.
-    pub(super) fn empty(&mut self, id: &HostId) {
-        let Some(link) = self.host(id).map(|host| host.link.clone()) else {
-            return;
-        };
+    /// Nothing that's from this device stays here until the two talk to each other again.
+    pub(super) fn empty(&mut self, id: &HostId, reason: Reason) {
+        let Some(host) = self.host(id) else { return };
+        let (link, seen) = (host.link.clone(), last_seen(host, self.ear(id)));
         if !self.emptied.insert(id.clone()) {
             return;
         }
-        let rest = self.clear_out(id, &link);
+        let rest = self.clear_out(id, &link, reason);
         let id = id.clone();
         self.spawn(rest, move |core, ()| {
             // The user may have forgotten it in the meantime.
             let Some(place) = core.hosts.iter().position(|host| host.id == id) else {
                 return;
             };
-            if let Some(device) = core.hosts.remove(place).device {
+            if let Some(mut device) = core.hosts.remove(place).device {
+                device.seen = device.seen.max(seen);
                 core.connect(place, id, device);
             }
             core.hosts_news.note();
@@ -261,16 +272,27 @@ impl Core {
         &mut self,
         id: &HostId,
         link: &Link,
+        reason: Reason,
     ) -> impl Future<Output = ()> + Send + use<> {
         self.forget_extensions(id);
+        self.unsure
+            .retain(|_, unsure| unsure.command.session.host != *id);
         self.panels.retain(|panel| panel.key.session.host != *id);
         self.talks.retain(|talk| talk.key.host != *id);
         self.forget_ear(id);
+        for desk in self.desks.iter_mut().filter(|it| it.session.host == *id) {
+            desk.outbox.begin_again();
+        }
         self.shelf.keep_only(id, Vec::new());
         self.forget_pictures();
         self.tell(Show::Forgotten { host: id.clone() });
         let end = link.end();
-        let paths = ["devices", "heard"].map(|kind| self.memory(id, kind));
+        // What the user has heard of doesn't say more than when that was. Without it, nothing would ring
+        // that waits for them once the device is back.
+        let heard = (reason != Reason::TooLong).then_some("heard");
+        // The list of sessions goes last: as long as it's there, all of this can happen once more.
+        let kinds = heard.into_iter().chain(["devices"]);
+        let paths: Vec<PathBuf> = kinds.map(|kind| self.memory(id, kind)).collect();
         let files = self.files.clone();
         async move {
             // Until then, some of it can still be written once more.
@@ -291,14 +313,21 @@ impl Core {
             self.store.remove_draft(&desk.session, &desk.chat);
         }
         let folders = ["talks", "devices", "heard"].map(|kind| self.store.folder().join(kind));
-        let work = blocking(move || {
+        let work = self.files.give(move || {
+            let mut count = 0;
             for folder in folders {
-                if let Err(error) = keep_hosts(&folder, &hosts) {
-                    tracing::warn!("can't tidy up {}: {error}", folder.display());
+                match keep_hosts(&folder, &hosts) {
+                    Ok(files) => count += files,
+                    Err(error) => tracing::warn!("can't tidy up {}: {error}", folder.display()),
                 }
             }
+            count
         });
-        self.spawn(work, |_, _| {});
+        self.spawn(work, |core, count| {
+            if count.is_some_and(|count| count > 0) {
+                core.forget_pictures();
+            }
+        });
     }
 
     /// Empties the devices that the phone hasn't reached for too long. Blocks for a moment.
@@ -308,7 +337,7 @@ impl Core {
         // Android starts the app every quarter of an hour, and mostly, all of this is done already.
         let old = old.filter(|host| self.memory(&host.id, "devices").exists());
         let old: Vec<HostId> = old.map(|host| host.id.clone()).collect();
-        old.iter().for_each(|id| self.empty(id));
+        old.iter().for_each(|id| self.empty(id, Reason::TooLong));
     }
 
     /// The user has left this conversation, so it's saved if there's something new in it.
@@ -399,7 +428,7 @@ mod tests {
         ] {
             fs::write(folder.path().join(name), "{}").unwrap();
         }
-        keep_hosts(folder.path(), &hosts).unwrap();
+        assert_eq!(keep_hosts(folder.path(), &hosts).unwrap(), 3);
         let mut left = list(folder.path()).unwrap();
         left.sort();
         let left: Vec<_> = left.into_iter().map(|(name, _)| name).collect();

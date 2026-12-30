@@ -122,6 +122,8 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             if (conversation.key !in screens) conversations.remove(conversation.key)
         }
         opened.values.filter { it.key.session.host == host }.forEach(Panel::clear)
+        said.removeAll { it.host == host }
+        asks.removeAll { it.host == host }
         pictures.forget()
         extensions.remove(host)
         folders = folders?.takeIf { it.host != host }

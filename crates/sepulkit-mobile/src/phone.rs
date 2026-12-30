@@ -61,7 +61,7 @@ use self::{
     ears::{Ear, last_seen},
     images::Added,
     panels::Offers,
-    shelf::{Files, Shelf, is_forgotten},
+    shelf::{Files, Reason, Shelf, is_forgotten},
 };
 use crate::{
     desk::Desk,
@@ -157,6 +157,7 @@ impl Phone {
             with_extensions: HashSet::new(),
             offers: HashMap::new(),
             unsure: HashMap::new(),
+            questions: 0,
             emptied: HashSet::new(),
             panels: Vec::new(),
             wanted: Wanted::default(),
@@ -261,8 +262,10 @@ struct Core {
     /// The devices whose extensions this follows, and what those have for the user.
     with_extensions: HashSet<HostId>,
     offers: HashMap<HostId, Offers>,
-    /// The commands of extensions that need a yes first.
+    /// The commands of extensions that need a yes first, by the numbers of the questions.
     unsure: HashMap<u64, Unsure>,
+    /// How many of these questions there were since the start.
+    questions: u64,
     /// Nothing of what's on these stays here, because the phone may be lost, see [`Core::empty`].
     emptied: HashSet<HostId>,
     /// The panels that were open lately. The last one comes first.
@@ -352,7 +355,10 @@ impl Core {
             }
         }
         if self.list_news.take(now) {
-            let list = list::arrange(&self.hosts, &self.desks, &self.wanted, now);
+            let hosts = self.hosts.iter();
+            let old = hosts.filter(|host| is_forgotten(host, self.ear(&host.id)));
+            let old: Vec<&HostId> = old.map(|host| &host.id).collect();
+            let list = list::arrange(&self.hosts, &self.desks, &self.wanted, &old, now);
             if self.told_list.as_ref() != Some(&list) {
                 self.told_list = Some(list.clone());
                 self.tell(Show::List { list });
@@ -728,7 +734,7 @@ impl Core {
             self.store.remove_draft(&desk.session, &desk.chat);
         }
         self.emptied.remove(&host.id);
-        let rest = self.clear_out(&host.id, &host.link);
+        let rest = self.clear_out(&host.id, &host.link, Reason::Forgotten);
         self.spawn(rest, |_, ()| {});
     }
 
@@ -845,7 +851,7 @@ impl Core {
             match news {
                 News::Connection => {
                     if self.host(id).is_some_and(Host::is_locked_out) {
-                        self.empty(id);
+                        self.empty(id, Reason::LockedOut);
                     }
                     self.hosts_news.note();
                     self.list_news.note();
@@ -1238,6 +1244,10 @@ impl Core {
 
     /// Takes the next prompt to the host, unless there's one on its way already.
     fn deliver(&mut self, session: &SessionKey) {
+        // Its last link has ended, and the next one isn't here yet, see `empty`.
+        if self.ear(&session.host).is_none() {
+            return;
+        }
         let Some(host) = self.hosts.iter().find(|host| host.id == session.host) else {
             return;
         };

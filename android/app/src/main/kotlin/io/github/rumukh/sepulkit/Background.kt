@@ -1,5 +1,6 @@
 package io.github.rumukh.sepulkit
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.PowerManager
 import android.util.Log
@@ -29,10 +30,23 @@ class Background(private val context: Context, private val core: Core, private v
         Listening.set(context, isOn = wishes.hears == Hears.AtOnce)
     }
 
-    /** The app is open. */
+    /** Whether somebody looks at the app. */
+    @Volatile private var isOpen = false
+
     fun open() {
+        isOpen = true
         beat()
         apply()
+    }
+
+    fun close() {
+        isOpen = false
+    }
+
+    /** Among the recent apps, Android shows what was on the screen the last time, also if that's gone now. */
+    private fun leaveRecentApps() {
+        val tasks = context.getSystemService(ActivityManager::class.java).appTasks
+        if (!isOpen) tasks.forEach(ActivityManager.AppTask::finishAndRemoveTask)
     }
 
     /** The phone has just started, and lets the app work from now on. */
@@ -83,6 +97,10 @@ class Background(private val context: Context, private val core: Core, private v
             Show.Checked -> awake.checked()
             is Show.Hosts -> {
                 Listening.say(context, show.hosts)
+                return true
+            }
+            is Show.Forgotten -> {
+                leaveRecentApps()
                 return true
             }
             else -> return true

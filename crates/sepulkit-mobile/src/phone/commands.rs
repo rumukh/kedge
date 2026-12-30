@@ -18,7 +18,7 @@ use crate::message::Show;
 #[derive(Clone)]
 pub(super) struct Command {
     pub id: PromptId,
-    session: SessionKey,
+    pub session: SessionKey,
     extension: String,
     name: String,
     text: String,
@@ -28,7 +28,7 @@ pub(super) struct Command {
 
 /// A command that needs a yes first.
 pub(super) struct Unsure {
-    command: Command,
+    pub command: Command,
     confirmation: Confirmation,
 }
 
@@ -84,6 +84,7 @@ impl Core {
                 let text = text.filter(|text| !text.trim().is_empty());
                 if let Some(text) = text {
                     self.tell(Show::Said {
+                        host: command.session.host,
                         extension: command.extension,
                         text: safe::text(&text).into_owned(),
                     });
@@ -95,8 +96,10 @@ impl Core {
         let Some(confirmation) = confirmation(&problem) else {
             return self.give_back(&command, problem.to_string());
         };
-        let number = self.unsure.keys().max().map_or(1, |last| last + 1);
+        self.questions += 1;
+        let number = self.questions;
         self.tell(Show::Asks {
+            host: command.session.host.clone(),
             number,
             extension: command.extension.clone(),
             question: quoted(&safe::text(&confirmation.question)),

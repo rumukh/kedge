@@ -1055,7 +1055,8 @@ async fn a_lost_phone_forgets_the_conversations() {
         app.until("that it's locked out", |screen| {
             let is_locked_out = screen.hosts[0].alerts == Alerts::LockedOut;
             let is_empty = screen.list.sessions.is_empty() && screen.talks.is_empty();
-            (is_locked_out && is_empty && screen.notices.is_empty()).then_some(())
+            let is_over = !screen.list.is_coming && screen.notices.is_empty();
+            (is_locked_out && is_empty && is_over).then_some(())
         });
         app.until_nothing_is_kept();
         // It was still on the screen. Usually, that's saved when somebody leaves it.
@@ -1068,6 +1069,36 @@ async fn a_lost_phone_forgets_the_conversations() {
         // What the user has written isn't from there.
         app.wait_until_saved(|text| text.contains("Half a thou"));
     }
+}
+
+/// Somebody has locked out the wrong device. So they pair their phone again, and go on where they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_survives_that_somebody_locks_out_the_wrong_device() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    app.send(&talk, &prompt("Go on", &[say("Yes.")]), When::Now);
+    app.wait_until_saved(|text| text.contains("Go on"));
+    fine(&mut server.sepulkit(&["devices", "revoke", "phone"]));
+    line.set(Weather::Fine);
+    app.until("that it's locked out", |screen| {
+        (screen.hosts[0].connection == Connection::LockedOut).then_some(())
+    });
+    app.order(Order::Pair {
+        address: line.address.to_string(),
+        code: show_code(&server, Rights::Full).await,
+    });
+    app.until_paired();
+    app.open(&talk);
+    app.wait_for_words(&talk, "Yes.");
+    assert_eq!(server.requests().len(), 1);
 }
 
 /// A phone that's lost and has no network can't hear that it's locked out. So after two weeks, nothing
@@ -1083,9 +1114,15 @@ async fn after_two_weeks_nothing_of_a_computer_stays() {
     let mut app = App::paired(&server, &line, Rights::Full).await;
     app.open(&talk);
     app.wait_for_words(&talk, "An answer.");
-    app.order(Order::Look { is_visible: false });
+    app.order(Order::Write {
+        session: app.key(&talk),
+        text: "Half a thou".into(),
+    });
+    app.wait_until_saved(|text| text.contains("Half a thou"));
+    app.put_into_the_pocket();
     app.wait_for_file("app/talks", |text| text.contains("An answer."));
     app.wait_for_file("app/devices", |text| text.contains("A title"));
+    app.wait_until_heard(|text| text.contains("true"));
     line.set(Weather::Gone);
     line.forget();
     for (days, is_kept) in [(13, true), (15, false)] {
@@ -1096,24 +1133,45 @@ async fn after_two_weeks_nothing_of_a_computer_stays() {
         let seen = now.as_secs() - days * 24 * 60 * 60;
         known[0]["last_seen"]["secs_since_epoch"] = seen.into();
         fs::write(&file, known.to_string()).unwrap();
-        app.restart();
+        app.restart_in_the_pocket();
+        app.order(Order::Listen { always: true });
+        // What the user has written stays, and they still find it.
+        let expected = match is_kept {
+            true => ("A title", Section::Rest),
+            false => ("Half a thou", Section::Unsent),
+        };
         app.until("the list", |screen| {
-            let is_there = !screen.list.sessions.is_empty();
-            let is_right = screen.hosts.first()?.is_forgotten != is_kept && is_there == is_kept;
-            is_right.then_some(())
+            let sessions = screen.list.sessions.iter();
+            let sessions: Vec<_> = sessions.map(|it| (&*it.title, it.section)).collect();
+            let is_right = screen.hosts.first()?.is_forgotten != is_kept;
+            (is_right && sessions == [expected]).then_some(())
         });
         if !is_kept {
-            app.until_nothing_is_kept();
+            // It only knows when there was something new.
+            wait_until("nothing else of it", || {
+                let mut files = app.what_is_kept().into_iter();
+                files.all(|file| file.parent().unwrap().ends_with("heard"))
+            });
         }
     }
+
+    // Meanwhile, an agent has asked something, and it rings as soon as the phone hears that.
+    let write = call("write", json!({ "path": "a.txt", "content": "x" }));
+    there
+        .prompt(&talk, "late", &prompt("Write it", &[write]))
+        .await
+        .unwrap();
+    there.question(&talk).await;
+    // The host waits for a moment before it says so, and then it wouldn't be the first thing.
+    std::thread::sleep(Duration::from_secs(3));
     line.set(Weather::Fine);
-    app.until("everything", |screen| {
-        (!screen.hosts[0].is_forgotten && screen.list.sessions.len() == 1).then_some(())
+    app.until("a ring", |screen| screen.rings.first().map(drop));
+    // If somebody has found the phone, that has to go, although nobody has opened the app since then.
+    fine(&mut server.sepulkit(&["devices", "revoke", "phone"]));
+    app.until("no notification", |screen| {
+        screen.notices.is_empty().then_some(())
     });
-    app.open(&talk);
-    app.wait_for_words(&talk, "An answer.");
-    app.order(Order::Look { is_visible: false });
-    app.wait_for_file("app/talks", |text| text.contains("An answer."));
+    app.until_nothing_is_kept();
 }
 
 /// Somebody looks into a few conversations without a connection. Nobody has heard that, so later, the
@@ -2780,11 +2838,14 @@ async fn commands_of_extensions_work_on_the_phone() {
     let said = app.until("an answer", |screen| screen.said.first().cloned());
     assert_eq!(said, "Hello, Ada!");
 
+    let mut last = 0;
     for is_yes in [false, true] {
         app.screen.asked = None;
         app.send(&talk, "/kit.wipe", When::Now);
         let (number, question) = app.until("a question", |screen| screen.asked.clone());
         assert!(question.contains("Everything?"), "{question}");
+        assert!(number > last, "a second tap could still mean the last one");
+        last = number;
         app.order(Order::Confirm { number, is_yes });
     }
     app.until("its end", |screen| {

@@ -713,10 +713,12 @@ fn shows() -> Vec<Show> {
             }],
         },
         Show::Said {
+            host: host(),
             extension: "charts".into(),
             text: "All are gone.".into(),
         },
         Show::Asks {
+            host: host(),
             number: 1,
             extension: "charts".into(),
             question: "\"Remove all?\"".into(),
