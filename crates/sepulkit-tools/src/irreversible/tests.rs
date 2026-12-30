@@ -1327,6 +1327,8 @@ fn deleting_elsewhere() {
         Format-Volume -DriveLetter D                            ## isn't part of the project
         format d: /q                                            ## everything on that drive
         schtasks /Delete /TN x /F                               ## isn't part of the project
+        schtasks -Delete -TN x -F                               ## isn't part of the project
+        bcdedit -delete x; cmdkey -delete:x                     ## isn't part of the project
         sc.exe delete x                                         ## isn't part of the project
         Restart-Computer -Force                                 ## shuts the computer down
         shutdown /r /t 0                                        ## shuts the computer down
@@ -1463,6 +1465,8 @@ fn starting_something_later() {
     let everywhere = r#"
         schtasks /Create /TN x /TR "node x.js" /SC DAILY           ## `schtasks /Create` makes this computer do something by itself later, where you don't see it. With `sepulkit automation`, you would.
         schtasks.exe /change /tn x /tr "node y.js"                 ## `schtasks /change` makes this computer
+        schtasks -Create -tn x -tr "node x.js" -sc daily           ## `schtasks -Create` makes this computer
+        schtasks -change -tn x -tr "node y.js"                     ## `schtasks -change` makes this computer
         systemctl --user enable --now backup.timer                 ## `systemctl enable backup.timer` makes
         sudo systemctl start backup.timer                          ## makes this computer do something
         systemd-run --user --on-active=1h make                     ## `systemd-run --on-active=1h` makes
@@ -1473,6 +1477,7 @@ fn starting_something_later() {
     "#;
     let harmless = "
         schtasks /query /tn x; schtasks /run /tn x; schtasks /create /?
+        schtasks -query -tn create; schtasks -run -tn change
         systemctl list-timers; systemctl --user status backup.timer; systemctl enable nginx
         systemd-run --user --scope make; launchctl list; launchctl print gui/501
         at -l; atq; crontab -l

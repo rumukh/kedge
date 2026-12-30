@@ -658,8 +658,8 @@ async fn a_command_knows_its_session_and_its_user_and_nothing_can_change_that() 
             );
             let outcome = run(&mut session, &shell, command).await;
             let work = work.map(|it| it.to_string()).unwrap_or_default();
-            let expected = format!("{id}, {zone}, {work}");
-            assert_eq!(text(&outcome), format!("{}\nExit code: 0", expected.trim()));
+            let expected = format!("{id}, {zone}, {work}\nExit code: 0");
+            assert_eq!(text(&outcome), expected);
         }
     }
 }

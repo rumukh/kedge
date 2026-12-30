@@ -1923,9 +1923,13 @@ fn matches(pattern: &str, words: &[&str], arguments: &[String]) -> Option<String
             let found = find_option(arguments, token);
             let is_off = |found: &&str| found.ends_with("=false") && !token.contains('=');
             culprit.push(found.filter(|found| !is_off(found))?);
-        } else if token.starts_with('/') {
-            let mut arguments = arguments.iter();
-            culprit.push(arguments.find(|argument| fits(argument, token))?);
+        } else if let Some(option) = token.strip_prefix('/') {
+            // Programs on Windows also take `-delete`.
+            let is_it = |argument: &&String| {
+                let name = argument.strip_prefix(['/', '-']);
+                name.is_some_and(|name| fits(name, option))
+            };
+            culprit.push(arguments.iter().find(is_it)?);
         } else {
             let at = rest.iter().position(|word| fits(word, token))?;
             if at > 0 && !skips {
