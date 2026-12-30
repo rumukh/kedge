@@ -32,55 +32,65 @@ class Attaching(private val context: Context, private val phone: Phone) {
 
     /** The user has chosen or pasted this one. */
     fun add(conversation: Conversation, picture: Uri) =
-        add(conversation) { read(picture) to nameOf(picture) }
+        add(conversation) { file ->
+            copy(picture, file)
+            nameOf(picture)
+        }
 
     /** The camera has put it into this file, and nobody else needs that. */
     fun add(conversation: Conversation, photo: File) =
-        add(conversation) { photo.readBytes().also { photo.delete() } to null }
+        add(conversation) { file ->
+            if (!photo.renameTo(file)) throw IOException("it's gone")
+            null
+        }
 
     fun fails(problem: String) {
         phone.say(Word(problem))
     }
 
-    private fun add(conversation: Conversation, read: () -> Pair<ByteArray, String?>) {
+    /** [fetch] puts the picture into a file, and says what it's called. */
+    private fun add(conversation: Conversation, fetch: (File) -> String?) {
         val file = newFile(context)
         conversation.isComing(file.path)
         scope.launch {
             val order =
-                withContext(Dispatchers.IO) {
-                    try {
-                        val (content, name) = read()
-                        val (type, width, height) = prepare(content, file)
-                        Order.Attach(conversation.key, file.path, name, type, width, height)
-                    } catch (_: IOException) {
-                        null
-                    } catch (_: SecurityException) {
-                        // Whoever it's from has taken it back.
-                        null
-                    }
+                try {
+                    val name = withContext(Dispatchers.IO) { fetch(file) }
+                    val (type, width, height) = withContext(oneByOne) { prepare(file.readBytes(), file) }
+                    Order.Attach(conversation.key, file.path, name, type, width, height)
+                } catch (_: IOException) {
+                    null
+                } catch (_: RuntimeException) {
+                    // Whoever it's from can throw anything, for example because they've taken it back.
+                    null
+                } catch (_: OutOfMemoryError) {
+                    null
                 }
             if (order != null) {
                 phone.order(order)
             } else {
+                withContext(Dispatchers.IO) { file.delete() }
                 conversation.isNotComing(file.path)
                 fails("This picture can't be read.")
             }
         }
     }
 
-    private fun read(picture: Uri): ByteArray {
-        val content = ByteArrayOutputStream()
+    private fun copy(picture: Uri, file: File) {
         val part = ByteArray(1 shl 16)
+        var size = 0L
         val stream = context.contentResolver.openInputStream(picture) ?: throw IOException()
-        stream.use {
-            while (true) {
-                val length = it.read(part)
-                if (length < 0) break
-                content.write(part, 0, length)
-                if (content.size() > MOST_BYTES) throw IOException("it's too large")
+        stream.use { from ->
+            file.outputStream().use { to ->
+                while (true) {
+                    val length = from.read(part)
+                    if (length < 0) break
+                    to.write(part, 0, length)
+                    size += length
+                    if (size > MOST_BYTES) throw IOException("it's too large")
+                }
             }
         }
-        return content.toByteArray()
     }
 
     /** The gallery only has numbers for its pictures, and they say nothing to anybody. */
@@ -95,6 +105,12 @@ class Attaching(private val context: Context, private val phone: Phone) {
 
     companion object {
         private const val MOST_BYTES = 100 shl 20
+
+        /**
+         * A photo needs a lot of memory until it's small. If somebody chooses ten of them, the app
+         * couldn't have all of them in there at once.
+         */
+        private val oneByOne = Dispatchers.IO.limitedParallelism(1)
 
         /** For a picture that's only on its way. If Android ends the app, nobody needs it any more. */
         fun newFile(context: Context): File =
