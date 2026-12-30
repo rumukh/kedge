@@ -616,6 +616,13 @@ impl Client {
         }
     }
 
+    fn asker(&self) -> web::Asker {
+        web::Asker {
+            device: self.who.device_that_acts(),
+            has_gone: self.outbox.end.clone(),
+        }
+    }
+
     fn leave(&mut self) {
         self.host.hub.disconnect(self.id);
         self.host.handover.left(self.id);
@@ -965,19 +972,19 @@ impl Client {
             }
             SEARCH_WEB => {
                 let params: SearchWeb = rpc::params(params)?;
-                let device = self.who.device_that_acts();
+                let asker = self.asker();
                 if let Some(reply) = reply.take() {
                     self.host.work.spawn(async move {
-                        reply.send(web::search(&host, &params.question, device).await);
+                        reply.send(web::search(&host, &params.question, asker).await);
                     });
                 }
             }
             OPEN_PAGE => {
                 let params: OpenPage = rpc::params(params)?;
-                let device = self.who.device_that_acts();
+                let asker = self.asker();
                 if let Some(reply) = reply.take() {
                     self.host.work.spawn(async move {
-                        reply.send(web::open(&host, &params, device).await);
+                        reply.send(web::open(&host, &params, asker).await);
                     });
                 }
             }

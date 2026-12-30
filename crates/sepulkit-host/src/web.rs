@@ -31,40 +31,50 @@ pub trait Search: Send + Sync {
     async fn find(&self, question: &str) -> Result<Found, String>;
 }
 
-/// The device that wants something, if it's another one: its right, and what fires when that ends.
-type Device = Option<(GrantId, CancellationToken)>;
-
-pub async fn search(host: &Host, question: &str, device: Device) -> Result<Found, Fault> {
-    let find = async { host.search.find(question).await.map_err(Fault::internal) };
-    as_long_as_allowed(host, device, find).await
+/// Who wants something.
+pub struct Asker {
+    /// If it's another device: its right, and what fires when that ends.
+    pub device: Option<(GrantId, CancellationToken)>,
+    /// Fires when nobody waits for the answer any more. After a lost connection, a client asks again.
+    pub has_gone: CancellationToken,
 }
 
-pub async fn open(host: &Host, wanted: &OpenPage, device: Device) -> Result<Page, Fault> {
-    as_long_as_allowed(host, device, read(host, wanted)).await
-}
-
-async fn as_long_as_allowed<T>(
-    host: &Host,
-    device: Device,
-    work: impl Future<Output = Result<T, Fault>>,
-) -> Result<T, Fault> {
-    host.devices.check(device.as_ref().map(|(by, _)| *by))?;
-    let is_over = async {
-        match &device {
-            Some((_, revoked)) => revoked.cancelled().await,
-            None => pending().await,
+impl Asker {
+    async fn wait_for<T>(
+        &self,
+        host: &Host,
+        work: impl Future<Output = Result<T, Fault>>,
+    ) -> Result<T, Fault> {
+        host.devices
+            .check(self.device.as_ref().map(|(by, _)| *by))?;
+        let is_over = async {
+            match &self.device {
+                Some((_, revoked)) => revoked.cancelled().await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = is_over => Err(not_any_more()),
+            () = self.has_gone.cancelled() => Err(Fault::internal("Nobody waits for this.")),
+            done = work => done,
         }
-    };
-    tokio::select! {
-        biased;
-        () = is_over => Err(not_any_more()),
-        done = work => done,
     }
+}
+
+pub async fn search(host: &Host, question: &str, asker: Asker) -> Result<Found, Fault> {
+    let find = async { host.search.find(question).await.map_err(Fault::internal) };
+    asker.wait_for(host, find).await
+}
+
+pub async fn open(host: &Host, wanted: &OpenPage, asker: Asker) -> Result<Page, Fault> {
+    asker.wait_for(host, read(host, wanted)).await
 }
 
 async fn read(host: &Host, wanted: &OpenPage) -> Result<Page, Fault> {
     let address = &wanted.address;
-    let is_page = address.starts_with("https://") || address.starts_with("http://");
+    let start = address.to_lowercase();
+    let is_page = start.starts_with("https://") || start.starts_with("http://");
     if !is_page || address.contains(char::is_whitespace) {
         return Err(Fault::invalid("This isn't the address of a page."));
     }
@@ -76,7 +86,7 @@ async fn read(host: &Host, wanted: &OpenPage) -> Result<Page, Fault> {
     command.args(wanted.all.then_some("--all")).arg(address);
     command.stdin(Stdio::null());
     hide_window(&mut command);
-    // If the device doesn't wait any more, or has waited for too long, that ends as well.
+    // If nobody waits for it any more, or it takes too long, that ends as well.
     let output = Command::from(command).kill_on_drop(true).output();
     let output = timeout(LONGEST, output).await;
     let output = output.map_err(|_| Fault::internal("`sepulkit web` doesn't come to an end."))?;

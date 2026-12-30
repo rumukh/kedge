@@ -3,6 +3,7 @@
 
 use std::{
     io::{self, Read, Write},
+    process::Child,
     sync::{Mutex, mpsc::channel},
     time::Duration,
 };
@@ -116,6 +117,7 @@ fn no_page_leads_into_the_own_network() {
             let head = "302 Found\r\nLocation: http://192.168.0.1/restart";
             say(stream, head, b"")
         }
+        "http://192.168.0.1/out" => say(stream, "302 Found\r\nLocation: http://news.example/", b""),
         "http://news.example/later" => {
             let page = b"<meta http-equiv=refresh content='0; url=http://localhost:1/'>";
             say(stream, HTML, page)
@@ -129,18 +131,25 @@ fn no_page_leads_into_the_own_network() {
         }
         end(start(command.env("http_proxy", &site.address)))
     };
-    for (address, next) in [
-        ("http://news.example/", "http://192.168.0.1/restart"),
-        ("http://news.example/later", "http://localhost:1/"),
+    let [news, later] = ["http://news.example/", "http://news.example/later"];
+    for (address, last, next) in [
+        (news, news, "http://192.168.0.1/restart"),
+        (later, later, "http://localhost:1/"),
+        // It doesn't matter where the way began.
+        ("http://192.168.0.1/out", news, "http://192.168.0.1/restart"),
     ] {
         let done = open(address);
         let why = format!(
-            "sepulkit: {address} leads into your own network, to {next}. If that's right, open that \
+            "sepulkit: {last} leads into your own network, to {next}. If that's right, open that \
              address.\n"
         );
         assert_eq!((done.code, done.err), (1, why));
     }
-    assert_eq!(site.asked().len(), 2);
+    let asked = site.asked().join("\n");
+    assert!(
+        !asked.contains("/restart") && !asked.contains("localhost"),
+        "{asked}"
+    );
     // The user or an agent may want just that.
     assert_eq!(
         open("http://192.168.0.1/restart").out,
@@ -161,7 +170,7 @@ async fn another_device_looks_something_up_from_here() {
     let found = as_json(&mut pair.sepulkit(&["web", "clocks"]));
     assert_eq!(found["pages"][0]["text"], "About: clocks");
     assert_eq!(fine(&mut pair.sepulkit(&["web", page])), "It works.\n");
-    let all = fine(&mut pair.sepulkit(&["web", "--all", page]));
+    let all = fine(&mut pair.sepulkit(&["web", "--all", &page.to_uppercase()]));
     assert_eq!(all, "Menu\n\nIt works.\n");
     let gone = run(&mut pair.sepulkit(&["web", &missing]));
     let why = format!("sepulkit: There's nothing at {missing} (404).\n");
@@ -181,7 +190,7 @@ async fn another_device_looks_something_up_from_here() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lost_device_looks_nothing_up_any_more() {
+async fn nothing_goes_on_for_somebody_who_has_gone() {
     let (server, line) = pair::supervised_server().await;
     fine(&mut server.sepulkit(&["list"]));
     let pair = Pair::between(server, line, Rights::Full).await;
@@ -193,21 +202,35 @@ async fn a_lost_device_looks_nothing_up_any_more() {
         tell.lock().unwrap().send(()).map_err(io::Error::other)
     });
     let waiting = pair.server.place.folder.join("searching");
-    let search = start(&mut pair.sepulkit(&["web", "forever"]));
-    let page = start(&mut pair.sepulkit(&["web", &site.address]));
-    wait_until("both", || waiting.exists() && !site.asked().is_empty());
+    let begin = || {
+        let before = site.asked().len();
+        let search = start(&mut pair.sepulkit(&["web", "forever"]));
+        let page = start(&mut pair.sepulkit(&["web", &site.address]));
+        wait_until("both", || waiting.exists() && site.asked().len() > before);
+        [search, page]
+    };
+    let give_up = |clients: [Child; 2]| {
+        for mut client in clients {
+            client.kill().unwrap();
+            client.wait().unwrap();
+        }
+    };
+    let until_over = || {
+        wait_until("the end of the search", || !waiting.exists());
+        // By itself, the command here would wait for 45 seconds.
+        has_gone.recv_timeout(Duration::from_secs(30)).unwrap();
+    };
+
+    give_up(begin());
+    until_over();
+    let clients = begin();
     let laptop = pair.laptop_id();
     fine(
         &mut pair
             .server
             .sepulkit(&["devices", "revoke", laptop.as_str()]),
     );
-    wait_until("the end of the search", || !waiting.exists());
-    // By itself, the command here would wait for 45 seconds.
-    has_gone.recv_timeout(Duration::from_secs(30)).unwrap();
-    // These would still hope for a while that they can come back.
-    for mut client in [search, page] {
-        client.kill().unwrap();
-        client.wait().unwrap();
-    }
+    until_over();
+    // They still hope for a while that they can come back.
+    give_up(clients);
 }

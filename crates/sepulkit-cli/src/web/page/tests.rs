@@ -100,6 +100,10 @@ async fn what_already_is_text_stays_as_it_is() {
             "{kind}"
         );
     }
+    // In this kind of HTML, every element can end at once.
+    let page = "<html><script src='a.js'/><p/><p>Hello</p></html>";
+    let site = always("200 OK\r\nContent-Type: application/xhtml+xml", page);
+    assert_eq!(site.open("/").await.unwrap().text, "Hello");
     // Nobody says what this is.
     let site = always("200 OK", " \n<!DOCTYPE html><p>Hello");
     assert_eq!(site.open("/").await.unwrap().text, "Hello");
@@ -113,6 +117,31 @@ async fn a_packed_page_is_there_to_its_end() {
         let page = always(head, packed(text.as_bytes())).open("/").await;
         assert!(page.unwrap().text == text, "{count}");
     }
+}
+
+/// Not every server says how much there is.
+#[tokio::test]
+async fn a_packed_page_without_its_end_has_a_note() {
+    let text = (0..50_000)
+        .map(|number| format!("{number} "))
+        .collect::<String>();
+    let page = packed(text.as_bytes());
+    let site = Site::new(move |path, stream| {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\n\r\n";
+        stream.write_all(head.as_bytes())?;
+        let part = if path == "/whole" {
+            page.len()
+        } else {
+            page.len() / 2
+        };
+        stream.write_all(&page[..part])
+    });
+    let whole = site.open("/whole").await.unwrap();
+    assert!(whole.text == text && whole.missing.is_none());
+    let half = site.open("/half").await.unwrap();
+    assert!(text.starts_with(&half.text) && half.text.len() > 10_000);
+    let missing = half.missing.as_deref();
+    assert_eq!(missing, Some("the server has sent only a part of it"));
 }
 
 #[tokio::test]
@@ -195,6 +224,7 @@ async fn one_address_can_lead_to_another_but_not_forever() {
             "/back" => "/circle#again".into(),
             "/file" => "file:///etc/passwd".into(),
             "/wrong" => "http://[".into(),
+            "/long" => format!("/{}", "x".repeat(10_000)),
             "/soon" => {
                 let page = b"<meta http-equiv=refresh content='0; url=/9'>One moment";
                 return say(stream, HTML, page);
@@ -225,6 +255,7 @@ async fn one_address_can_lead_to_another_but_not_forever() {
             "/wrong",
             "SITE/wrong leads to an address that can't be right: http://[",
         ),
+        ("/long", "This address at 127.0.0.1 is too long."),
     ] {
         assert_eq!(site.problem(start).await, problem);
     }
@@ -341,7 +372,9 @@ async fn every_page_has_its_letters() {
         b"<meta http-equiv=Content-Type content='text/html; charset=windows-1251'>",
         russian,
     ];
+    let wrong = "<meta charset=utf-16>Привет";
     for (kind, body, expected) in [
+        ("text/html", wrong.into(), "Привет"),
         (
             "text/plain; charset=windows-1251",
             russian.to_vec(),
@@ -418,5 +451,19 @@ fn the_own_network_is_known() {
     ] {
         let url = Url::parse(&format!("http://{host}/")).unwrap();
         assert_eq!(is_near(&url), expected, "{host}");
+    }
+}
+
+/// Anybody can have a name that leads to several addresses.
+#[test]
+fn a_server_is_only_near_if_all_of_it_is() {
+    for (addresses, expected) in [
+        (&["192.168.0.1", "::1"][..], Nearness::Near),
+        (&["93.184.216.34", "192.168.0.1"], Nearness::Partly),
+        (&["93.184.216.34"], Nearness::Far),
+        (&[], Nearness::Far),
+    ] {
+        let all = addresses.iter().map(|address| address.parse().unwrap());
+        assert_eq!(Nearness::of_all(all), expected, "{addresses:?}");
     }
 }

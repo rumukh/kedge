@@ -151,12 +151,27 @@ fn describe(page: &FoundPage) -> String {
     ];
     let parts: Vec<_> = parts.iter().map(|part| part.trim()).collect();
     let parts = parts.into_iter().filter(|part| !part.is_empty());
-    parts.collect::<Vec<_>>().join("\n")
+    let text = parts.collect::<Vec<_>>().join("\n");
+    // Strangers have written this as well.
+    markdown::visible(&text).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_hidden_in_a_result() {
+        let page = FoundPage {
+            title: " A\npage\u{e0041} ".into(),
+            address: "https://example.com".into(),
+            changed: None,
+            seen: None,
+            text: "in\u{200b}visible\n\nText\n".into(),
+        };
+        let expected = "A page\nhttps://example.com\ninvisible\n\nText";
+        assert_eq!(describe(&page), expected);
+    }
 
     #[test]
     fn an_address_in_a_question_is_found() {

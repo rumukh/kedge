@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use flate2::write::MultiGzDecoder;
 use reqwest::{
     Client, Response, StatusCode,
@@ -53,6 +53,9 @@ const LANGUAGES: &str = "en, *;q=0.5";
 
 /// So often, an address can lead to another one. Browsers allow 20.
 const MOST_STEPS: usize = 10;
+
+/// In bytes. A page may repeat its own address for each link.
+const LONGEST_ADDRESS: usize = 8_000;
 
 /// In bytes. If there's less in it, a page that leads to another one by itself has nothing to say.
 const SHORT: usize = 1000;
@@ -110,12 +113,15 @@ async fn read_within(address: &str, all: bool, limits: Limits) -> Result<Page> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("`sepulkit web` never signs in, so an address can't have a password.".into());
     }
-    let start = url.clone();
-    let client = client(&start, limits).map_err(|error| describe(&error))?;
+    let client = client(&url, limits).map_err(|error| describe(&error))?;
     let until = Instant::now() + limits.all;
     let mut seen = HashSet::new();
     loop {
         url.set_fragment(None);
+        if url.as_str().len() > LONGEST_ADDRESS {
+            let address = url.host_str().unwrap_or_default();
+            return Err(format!("This address at {address} is too long."));
+        }
         if seen.len() == MOST_STEPS {
             return Err(format!(
                 "{address} leads from one address to the next, without an end."
@@ -144,7 +150,10 @@ async fn read_within(address: &str, all: bool, limits: Limits) -> Result<Page> {
         }
         // Strangers could make the user's own devices do something. But within the own network, one page
         // may lead to another.
-        if leads_near(&next).await && !leads_near(&start).await {
+        if next.host() != url.host()
+            && Nearness::of(&next).await != Nearness::Far
+            && Nearness::of(&url).await != Nearness::Near
+        {
             return Err(format!(
                 "{url} leads into your own network, to {next}. If that's right, open that address."
             ));
@@ -257,8 +266,9 @@ async fn read_answer(
         }));
     }
     let here = url.clone();
+    let is_xml = kind_of_file.contains("xhtml");
     // On a thread of its own. If it breaks, the user still gets a sentence.
-    let read = spawn_blocking(move || markdown::from_html(&text, &here, all));
+    let read = spawn_blocking(move || markdown::from_html(&text, is_xml, &here, all));
     let read = timeout(limits.all, read).await;
     let Ok(Ok(page)) = read else {
         return Err(format!("Sepulkit can't make text of {url}."));
@@ -306,7 +316,12 @@ async fn receive(mut response: Response, until: Instant, limits: Limits) -> Resu
         let patience = until.min(Instant::now() + limits.silence);
         let piece = match timeout_at(patience, response.chunk()).await {
             Ok(Ok(Some(piece))) => piece,
-            Ok(Ok(None)) => break None,
+            Ok(Ok(None)) => {
+                // Not every server says how much there is, but whatever is packed has an end.
+                let end = packed.as_mut().map(MultiGzDecoder::try_finish);
+                let is_whole = end.is_none_or(|end| end.is_ok());
+                break (!is_whole).then(|| "the server has sent only a part of it".into());
+            }
             Ok(Err(error)) => {
                 break Some(format!("the connection broke: {}", describe(&error)));
             }
@@ -465,8 +480,14 @@ fn decode(bytes: &[u8], kind: &str, is_html: bool) -> String {
         let is_it = name.trim().eq_ignore_ascii_case("charset");
         is_it.then(|| value.trim().trim_matches(['"', '\'']).to_owned())
     });
-    let named = named.or_else(|| is_html.then(|| named_in_page(bytes)).flatten());
-    let named = named.and_then(|name| Encoding::for_label(name.as_bytes()));
+    let encoding = |name: String| Encoding::for_label(name.as_bytes());
+    // Whoever can read that this is UTF-16 has just seen that it isn't.
+    let in_page = || match named_in_page(bytes).and_then(encoding)? {
+        it if it == UTF_16LE || it == UTF_16BE => Some(UTF_8),
+        it => Some(it),
+    };
+    let named = named.and_then(encoding);
+    let named = named.or_else(|| is_html.then(in_page).flatten());
     let is_utf_8 = || match std::str::from_utf8(bytes) {
         Ok(_) => true,
         // The last letter may have been cut.
@@ -518,15 +539,36 @@ fn is_near_address(address: IpAddr) -> bool {
     }
 }
 
-/// The same, but also for a name that belongs to such an address.
-async fn leads_near(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    let port = url.port_or_known_default().unwrap_or(443);
-    if is_near(url) {
-        return true;
+/// Where a server is, as far as names say it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Nearness {
+    /// On this computer or in the same network.
+    Near,
+    /// It has several addresses, and only some of them are near. Anybody can have such a name.
+    Partly,
+    Far,
+}
+
+impl Nearness {
+    async fn of(url: &Url) -> Self {
+        if is_near(url) {
+            return Self::Near;
+        }
+        let host = url.host_str().unwrap_or_default();
+        let port = url.port_or_known_default().unwrap_or(443);
+        let found = timeout(Duration::from_secs(5), lookup_host((host, port))).await;
+        // Without an answer, the request won't work either, or it goes through a proxy.
+        let found = found.ok().and_then(io::Result::ok);
+        Self::of_all(found.into_iter().flatten().map(|address| address.ip()))
     }
-    let found = timeout(Duration::from_secs(5), lookup_host((host, port))).await;
-    // Without an answer, the request won't work either, or it goes through a proxy.
-    let found = found.ok().and_then(io::Result::ok);
-    found.is_some_and(|mut found| found.any(|address| is_near_address(address.ip())))
+
+    fn of_all(addresses: impl Iterator<Item = IpAddr>) -> Self {
+        let (near, far): (Vec<_>, Vec<_>) =
+            addresses.partition(|address| is_near_address(*address));
+        match (near.is_empty(), far.is_empty()) {
+            (true, _) => Self::Far,
+            (false, true) => Self::Near,
+            (false, false) => Self::Partly,
+        }
+    }
 }

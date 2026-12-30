@@ -20,15 +20,18 @@ use std::{
     ops::Range,
 };
 
-use html5gum::{DefaultEmitter, StartTag, Token, Tokenizer};
 use sepulkit_link::text::is_tricky;
 use url::{Position, Url};
 
 mod elements;
+mod formula;
+mod pieces;
 #[cfg(test)]
 mod tests;
 
 use elements::*;
+use formula::Math;
+use pieces::{Piece, Pieces, Tag};
 
 /// So many elements with a meaning can be open at the same time.
 const DEEPEST: usize = 100;
@@ -41,9 +44,18 @@ const MOST_TABLES: usize = 6;
 /// Any number can be in the page.
 const MOST_COLUMNS: usize = 50;
 
-/// In bytes. A short page can still make a long text, for example with the same table cell for many
-/// columns.
+/// In bytes. A short page can still make a long text, for example with a list around each line of code.
 const LARGEST: usize = 10 << 20;
+
+/// The same for everything that was written on the way. What's in a table is written again at its end, and
+/// it can be in several of them.
+const MOST_WRITTEN: usize = (MOST_TABLES + 2) * LARGEST;
+
+/// In bytes. All addresses in the page can start with this one, so it's written again and again.
+const LONGEST_BASE: usize = 2_000;
+
+/// In characters.
+const LONGEST_TITLE: usize = 300;
 
 /// In bytes. A table with more in a cell only puts things side by side.
 const LARGEST_CELL: usize = 2_000;
@@ -63,29 +75,25 @@ pub struct Page {
     pub is_cut: bool,
 }
 
-/// `address` is where the page is. `all` also gives what's around the text.
-pub fn from_html(html: &str, address: &Url, all: bool) -> Page {
-    let page = read(html, Writer::new(address, all));
+/// `address` is where the page is. In `xml`, tags such as `<div/>` are complete. `all` also gives what's
+/// around the text.
+pub fn from_html(html: &str, xml: bool, address: &Url, all: bool) -> Page {
+    let page = read(Pieces::new(html, xml), Writer::new(address, all));
     if !page.text.is_empty() {
         return page;
     }
     // Some pages hide everything until their scripts are there.
     let mut writer = Writer::new(address, all);
     writer.shows_hidden = true;
-    read(html, writer)
+    read(Pieces::new(html, xml), writer)
 }
 
-fn read(html: &str, mut writer: Writer) -> Page {
-    let mut emitter = DefaultEmitter::default();
-    // Otherwise, a script would be text.
-    emitter.naively_switch_states(true);
-    for token in Tokenizer::new_with_emitter(html, emitter) {
-        let Ok(token) = token;
-        match token {
-            Token::StartTag(tag) => writer.start(&tag),
-            Token::EndTag(tag) => writer.end(&tag.name),
-            Token::String(text) => writer.text(&String::from_utf8_lossy(&text)),
-            _ => {}
+fn read(pieces: Pieces, mut writer: Writer) -> Page {
+    for piece in pieces {
+        match piece {
+            Piece::Start(tag) => writer.start(&tag),
+            Piece::End(name) => writer.end(&name),
+            Piece::Text(text) => writer.text(&text),
         }
         if writer.written > LARGEST {
             writer.page.is_cut = true;
@@ -108,6 +116,7 @@ struct Open {
 enum Does {
     Title,
     Part(Part),
+    Section,
     Heading,
     /// See [`Writer::indents`].
     Indent,
@@ -128,6 +137,8 @@ enum Does {
     Code,
     Raised,
     Formula,
+    /// Something in a formula.
+    Math(Math),
     Table,
     Row,
     Cell,
@@ -161,6 +172,8 @@ struct Code {
     language: Option<String>,
     /// There was a `code` in it, and that has ended.
     is_over: bool,
+    /// What isn't code any more starts here, unless there's more of it.
+    rest: Option<usize>,
 }
 
 #[derive(Default)]
@@ -218,7 +231,7 @@ struct Writer<'a> {
 
 /// Without characters that nobody can see. They could hide something, and nobody finds a word that has
 /// one in it.
-fn visible(text: &str) -> Cow<'_, str> {
+pub fn visible(text: &str) -> Cow<'_, str> {
     match text.contains(is_tricky) {
         true => Cow::Owned(text.chars().filter(|c| !is_tricky(*c)).collect()),
         false => Cow::Borrowed(text),
@@ -244,6 +257,11 @@ impl Hidden {
         } else if self.inside.len() < DEEPEST {
             self.inside.insert(name.to_owned(), 1);
         }
+    }
+
+    fn keeps_open(&self, next: &[u8]) -> bool {
+        let mut inside = self.inside.iter().filter(|(_, count)| **count > 0);
+        inside.any(|(name, _)| keeps_open(name, next))
     }
 
     /// Whether it's over.
@@ -286,18 +304,24 @@ impl<'a> Writer<'a> {
 
     // What the page says.
 
-    fn start(&mut self, tag: &StartTag<()>) {
+    fn start(&mut self, tag: &Tag) {
         let name = tag.name.as_slice();
+        let is_single = is_void(name) || tag.is_closed;
         if let Some(hidden) = &mut self.hidden {
-            if !is_void(name) {
-                hidden.start(name);
+            let is_over = !hidden.keeps_open(name) && ends_before(&hidden.name, name);
+            if !is_over {
+                if !is_single {
+                    hidden.start(name);
+                }
+                return;
             }
-            return;
+            self.hidden = None;
         }
         self.page.has_scripts |= name == b"script";
         if self.is_hidden(tag) {
+            self.end_before(name);
             self.begin(gap_of(name));
-            if !is_void(name) {
+            if !is_single {
                 self.hidden = Some(Hidden::new(name));
             }
             return;
@@ -307,10 +331,11 @@ impl<'a> Writer<'a> {
         }
         self.end_before(name);
         self.end_marks(name);
+        self.start_part();
         // A list within an item belongs to the text before it.
         let is_nested = is_list(name) && !self.indents.is_empty();
         self.begin(if is_nested { Gap::Line } else { gap_of(name) });
-        if is_void(name) {
+        if is_single {
             return self.single(tag);
         }
         let is_too_deep = self.open.len() == DEEPEST;
@@ -375,8 +400,12 @@ impl<'a> Writer<'a> {
         }
         if let Some(Does::Title) = self.open.last().map(|open| &open.does) {
             if self.page.title.is_empty() {
-                self.page.title = one_line(text);
+                self.page.title = one_line(text).chars().take(LONGEST_TITLE).collect();
             }
+            return;
+        }
+        // Between its parts, that only makes the page easier to write.
+        if self.is_in_formula() && text.trim_ascii().is_empty() {
             return;
         }
         let mut rest = text;
@@ -396,17 +425,21 @@ impl<'a> Writer<'a> {
 
     // What an element does.
 
-    fn is_hidden(&self, tag: &StartTag<()>) -> bool {
+    fn is_hidden(&self, tag: &Tag) -> bool {
         match audience_of(tag) {
             Audience::Everyone => false,
-            // Many pages have a heading that opens and closes what's below it.
+            // Many pages have a heading or a question that opens and closes what's below it.
             Audience::Browsers => {
-                let opens_text = self.heading.as_ref().is_some_and(|heading| heading.is_new);
-                &*tag.name.0 != b"button" || !opens_text
+                let is_heading = self.heading.as_ref().is_some_and(|heading| heading.is_new);
+                let is_question = self.open.last().is_some_and(|open| open.name == b"dt");
+                tag.name != b"button" || !is_heading && !is_question
             }
             Audience::Nobody => !self.shows_hidden,
             Audience::Visitors => !self.all,
-            Audience::VisitorsIfOutside => !self.all && !self.is_in_part(),
+            Audience::VisitorsIfOutside => {
+                let is_section = |open: &Open| matches!(open.does, Does::Section);
+                !self.all && !self.is_in_part() && !self.open.iter().any(is_section)
+            }
         }
     }
 
@@ -415,36 +448,26 @@ impl<'a> Writer<'a> {
         open.any(|open| matches!(open.does, Does::Part(_)))
     }
 
-    /// Some elements end where the next one begins, and nothing says so.
-    fn end_before(&mut self, name: &[u8]) {
-        let find = |ends: fn(&[u8]) -> bool, around: fn(&[u8]) -> bool| {
-            let is_one = |open: &Open| ends(&open.name) || around(&open.name);
-            let at = self.open.iter().rposition(is_one)?;
-            ends(&self.open[at].name).then_some(at)
-        };
-        let is_cell: fn(&[u8]) -> bool = |it| matches!(it, b"td" | b"th");
-        let at = match name {
-            b"li" => find(|it| it == b"li", is_list),
-            b"dt" | b"dd" => find(|it| matches!(it, b"dt" | b"dd"), is_list),
-            b"td" | b"th" => find(is_cell, |it| matches!(it, b"tr" | b"table")),
-            b"tr" | b"thead" | b"tbody" | b"tfoot" => find(|it| it == b"tr", |it| it == b"table"),
-            b"a" => find(|it| it == b"a", is_cell),
-            _ if is_heading(name) || is_list(name) || matches!(name, b"p" | b"pre" | b"table") => {
-                find(is_heading, is_cell)
-            }
-            _ => None,
-        };
-        if let Some(at) = at {
+    /// Closes what ends where this one starts.
+    fn end_before(&mut self, next: &[u8]) {
+        let open = self.open.iter().enumerate().rev();
+        let inside = open.take_while(|(_, open)| !keeps_open(&open.name, next));
+        let ended = inside.filter(|(_, open)| ends_before(&open.name, next));
+        if let Some((at, _)) = ended.last() {
             self.close_from(at);
         }
     }
 
     /// `None` if it means nothing, or if it's all done.
-    fn does(&mut self, tag: &StartTag<()>) -> Option<Does> {
+    fn does(&mut self, tag: &Tag) -> Option<Does> {
         let name = tag.name.as_slice();
+        let is_in_main = |open: &Open| matches!(open.does, Does::Part(Part::Main));
         if let Some(part) = part_of(tag)
             && self.cells.is_empty()
-            && (part == Part::Main || !self.is_in_part())
+            && match part {
+                Part::Main => !self.open.iter().any(is_in_main),
+                _ => !self.is_in_part(),
+            }
         {
             // Whoever only gets this part needs all addresses in it.
             self.known.clear();
@@ -462,7 +485,10 @@ impl<'a> Writer<'a> {
             return Some(Does::Heading);
         }
         Some(match name {
+            b"annotation" => return self.annotation(tag),
+            _ if self.is_in_formula() => Does::Math(Math::default()),
             b"title" => Does::Title,
+            b"section" => Does::Section,
             b"ul" | b"menu" | b"dl" => Does::List {
                 next: None,
                 is_new: true,
@@ -486,15 +512,14 @@ impl<'a> Writer<'a> {
             b"del" | b"s" | b"strike" => Does::Mark("~~"),
             b"code" | b"kbd" | b"samp" | b"tt" => Does::Code,
             b"sup" => Does::Raised,
-            b"math" => match value(tag, "alttext") {
+            b"math" => match tag.value("alttext") {
                 Some(formula) => {
-                    self.word(&format!("${}$", one_line(&formula)));
+                    self.word(&format!("${}$", one_line(formula)));
                     self.hidden = Some(Hidden::new(name));
                     return None;
                 }
                 None => Does::Formula,
             },
-            b"annotation" => return self.annotation(tag),
             b"pre" => {
                 let around = self.language.take();
                 let around = around.filter(|(at, _)| *at == self.text.len());
@@ -522,7 +547,7 @@ impl<'a> Writer<'a> {
         })
     }
 
-    fn item(&mut self, tag: &StartTag<()>) -> Option<Does> {
+    fn item(&mut self, tag: &Tag) -> Option<Does> {
         let mut lists = self.open.iter_mut().rev();
         let list = lists.find_map(|open| match &mut open.does {
             Does::List { next, is_new } => Some((next, is_new)),
@@ -559,8 +584,8 @@ impl<'a> Writer<'a> {
         Some(Does::Indent)
     }
 
-    fn link(&self, tag: &StartTag<()>) -> Option<Does> {
-        let target = value(tag, "href")?;
+    fn link(&self, tag: &Tag) -> Option<Does> {
+        let target = tag.value("href")?;
         let url = self.base.join(target.trim()).ok()?;
         let is_here = url[..Position::AfterQuery] == self.address[..Position::AfterQuery];
         let is_open = matches!(url.scheme(), "http" | "https" | "mailto");
@@ -573,20 +598,20 @@ impl<'a> Writer<'a> {
     }
 
     /// If a formula also has its source, that's much easier to read than its parts.
-    fn annotation(&mut self, tag: &StartTag<()>) -> Option<Does> {
-        let is_formula = |open: &&Open| matches!(open.does, Does::Formula);
-        let formula = self.open.iter().rfind(is_formula)?;
-        if !value(tag, "encoding").unwrap_or_default().contains("tex") {
+    fn annotation(&mut self, tag: &Tag) -> Option<Does> {
+        let mut open = self.open.iter().rev();
+        let formula = open.find(|open| matches!(open.does, Does::Formula | Does::Cell))?;
+        if !tag.value("encoding").unwrap_or_default().contains("tex") {
             self.hidden = Some(Hidden::new(&tag.name));
             return None;
         }
-        if let Some(at) = formula.at {
-            self.text.truncate(at);
+        if let (Does::Formula, Some(at)) = (&formula.does, formula.at) {
+            self.cut(at);
         }
         Some(Does::Mark("$"))
     }
 
-    fn cell(&mut self, tag: &StartTag<()>) -> Option<Does> {
+    fn cell(&mut self, tag: &Tag) -> Option<Does> {
         // There's no row if the table is nested too deep.
         let is_around = |open: &&Open| matches!(open.does, Does::Table | Does::Cell);
         let around = self.open.iter().rfind(is_around)?;
@@ -614,8 +639,8 @@ impl<'a> Writer<'a> {
     }
 
     /// Elements without an end.
-    fn single(&mut self, tag: &StartTag<()>) {
-        match &*tag.name.0 {
+    fn single(&mut self, tag: &Tag) {
+        match tag.name.as_slice() {
             b"br" => {
                 let is_second = self.gap >= Gap::Line;
                 self.begin(if is_second { Gap::Blank } else { Gap::Line });
@@ -626,18 +651,19 @@ impl<'a> Writer<'a> {
             }
             b"img" => self.image(tag),
             // Something to do. Others can be clicked.
-            b"input" if has(tag, "type", "checkbox") && value(tag, "disabled").is_some() => {
-                let is_done = value(tag, "checked").is_some();
+            b"input" if has(tag, "type", "checkbox") && tag.value("disabled").is_some() => {
+                let is_done = tag.value("checked").is_some();
                 self.word(if is_done { "[x]" } else { "[ ]" });
                 self.begin(Gap::Space);
             }
             b"base" => {
-                let base = value(tag, "href").and_then(|it| self.address.join(it.trim()).ok());
+                let base = tag.value("href").filter(|it| it.len() < LONGEST_BASE);
+                let base = base.and_then(|it| self.address.join(it.trim()).ok());
                 self.base = base.unwrap_or_else(|| self.address.clone());
             }
             b"meta" if has(tag, "http-equiv", "refresh") => {
-                let content = value(tag, "content").unwrap_or_default();
-                self.page.leads_to = self.refresh(&content);
+                let content = tag.value("content").unwrap_or_default();
+                self.page.leads_to = self.refresh(content);
             }
             _ => {}
         }
@@ -654,9 +680,9 @@ impl<'a> Writer<'a> {
         (is_soon && is_url && url != *self.address).then_some(url)
     }
 
-    fn image(&mut self, tag: &StartTag<()>) {
+    fn image(&mut self, tag: &Tag) {
         // Most images without a word are only there to look nice.
-        let about = one_line(&value(tag, "alt").unwrap_or_default());
+        let about = one_line(tag.value("alt").unwrap_or_default());
         if about.is_empty() {
             return;
         }
@@ -674,7 +700,7 @@ impl<'a> Writer<'a> {
         }
         // Many pages only load it when somebody gets there.
         let sources = ["src", "data-src"].into_iter();
-        let sources = sources.filter_map(|name| self.base.join(value(tag, name)?.trim()).ok());
+        let sources = sources.filter_map(|name| self.base.join(tag.value(name)?.trim()).ok());
         let source = { sources }.find(|url| matches!(url.scheme(), "http" | "https"));
         let source = source.map(|url| url.to_string());
         match source.filter(|source| self.known.insert(source.clone())) {
@@ -707,6 +733,7 @@ impl<'a> Writer<'a> {
             Does::Cell => return self.end_cell(),
             Does::Table => return self.end_table(),
             Does::Heading if open.at.is_none() => self.heading = None,
+            Does::Math(_) => return self.end_math(&mut open),
             Does::Link { image, .. } if open.at.is_none() => {
                 if let Some(image) = image.take() {
                     self.word(&image);
@@ -721,7 +748,7 @@ impl<'a> Writer<'a> {
         };
         let text = &self.text[at..];
         match open.does {
-            Does::Part(part) => self.parts.push((part, at..self.text.len())),
+            Does::Part(part) if !text.is_empty() => self.parts.push((part, at..self.text.len())),
             Does::Heading => self.end_heading(at),
             Does::Link {
                 address, is_here, ..
@@ -766,7 +793,7 @@ impl<'a> Writer<'a> {
         let text = &self.text[at..];
         // Many headings have a sign that leads to themselves.
         if is_here && !text.contains(char::is_alphanumeric) {
-            return self.text.truncate(at);
+            return self.cut(at);
         }
         let Some(address) = address.filter(|address| !self.known.contains(address)) else {
             return;
@@ -794,7 +821,7 @@ impl<'a> Writer<'a> {
         self.known.insert(address);
     }
 
-    fn start_in_code(&mut self, tag: &StartTag<()>) {
+    fn start_in_code(&mut self, tag: &Tag) {
         let name = tag.name.as_slice();
         let language = language_of(tag);
         let is_block = gap_of(name) >= Gap::Line;
@@ -814,9 +841,11 @@ impl<'a> Writer<'a> {
                 language,
                 ..Code::default()
             });
+        } else if name == b"code" {
+            code.rest = None;
         } else if code.is_over && is_block {
             // What comes after the code is its language again, or something to click.
-            self.hidden = Some(Hidden::new(name));
+            code.rest.get_or_insert(code.text.len());
         }
     }
 
@@ -831,14 +860,16 @@ impl<'a> Writer<'a> {
     }
 
     fn end_code(&mut self) {
-        let Some(Code { text, language, .. }) = self.code.take() else {
+        let Some(code) = self.code.take() else {
             return;
         };
+        let Code { text, language, .. } = code;
+        let text = &text[..code.rest.unwrap_or(text.len())];
         let text = text.trim_start_matches(['\n', '\r']).trim_end();
         if text.is_empty() {
             return;
         }
-        if !self.cells.is_empty() {
+        if !self.cells.is_empty() && !self.is_listing(text) {
             for line in text.lines().filter(|line| !line.trim().is_empty()) {
                 self.begin(Gap::Line);
                 self.word(&format!("`{}`", line.trim_end()));
@@ -851,14 +882,33 @@ impl<'a> Writer<'a> {
         // Many pages also have it as a word above the code.
         let line = self.text.rfind('\n').map_or(0, |end| end + 1);
         if self.text[line..].trim().eq_ignore_ascii_case(&language) && !language.is_empty() {
-            self.text.truncate(line);
-            self.text.truncate(self.text.trim_end().len());
+            self.cut(self.text[..line].trim_end().len());
         }
         self.word(&format!("{fence}{language}"));
         for line in text.lines().chain(iter::once(&*fence)) {
             self.line(line.trim_end());
         }
         self.begin(Gap::Blank);
+    }
+
+    /// Many pages show code in a table, with the numbers of its lines in the first column. Takes those
+    /// away if this is one.
+    fn is_listing(&mut self, code: &str) -> bool {
+        let is_part = |c: char| c.is_ascii_digit() || c.is_whitespace() || c == '`';
+        let is_number = |text: &str| text.chars().all(is_part);
+        let Some(table) = self.tables.last_mut() else {
+            return false;
+        };
+        let [row] = &mut table.rows[..] else {
+            return false;
+        };
+        let has_numbers = !row.is_empty() && row.iter().all(|cell| is_number(&cell.text));
+        if !has_numbers || is_number(code) {
+            return false;
+        }
+        row.clear();
+        table.is_layout = true;
+        true
     }
 
     fn end_cell(&mut self) {
@@ -975,7 +1025,7 @@ impl<'a> Writer<'a> {
             self.push_indents();
         } else if gap >= Gap::Line && (self.heading.is_none() || starts_heading.is_some()) {
             if gap == Gap::Blank {
-                self.text.push('\n');
+                self.push("\n");
             }
             self.new_line();
         } else if gap > Gap::None {
@@ -1004,27 +1054,42 @@ impl<'a> Writer<'a> {
     }
 
     fn new_line(&mut self) {
-        let end = self.text.trim_end_matches(' ').len();
-        self.text.truncate(end);
-        self.text.push('\n');
+        self.cut(self.text.trim_end_matches(' ').len());
+        self.push("\n");
         self.push_indents();
     }
 
     fn push_indents(&mut self) {
-        let before = self.text.len();
+        let mut before = String::new();
         for indent in &mut self.indents {
             match (take(&mut indent.is_new), indent.number) {
-                (true, Some(number)) => self.text.push_str(&format!("{number}. ")),
-                (true, None) => self.text.push_str(indent.first),
-                _ => self.text.push_str(&indent.rest),
+                (true, Some(number)) => before.push_str(&format!("{number}. ")),
+                (true, None) => before.push_str(indent.first),
+                _ => before.push_str(&indent.rest),
             }
         }
-        self.written += self.text.len() - before;
+        self.push(&before);
     }
 
+    /// Everything goes through here. So whatever is in the page, there's an end to it.
     fn push(&mut self, text: &str) {
-        self.text.push_str(text);
+        if self.text.len() + text.len() > LARGEST || self.written > MOST_WRITTEN {
+            self.page.is_cut = true;
+            return;
+        }
         self.written += text.len();
+        self.text.push_str(text);
+    }
+
+    /// Takes away what comes after this.
+    fn cut(&mut self, at: usize) {
+        self.text.truncate(at);
+        if self.cells.is_empty() {
+            let parts = self.parts.iter_mut().rev();
+            for (_, range) in parts.take_while(|(_, range)| range.end > at) {
+                *range = range.start.min(at)..at;
+            }
+        }
     }
 
     fn finish(mut self) -> Page {
@@ -1045,7 +1110,10 @@ impl<'a> Writer<'a> {
             () if articles.len() == 1 && is_most(&articles) => articles,
             () => vec![whole],
         };
-        let parts = counts.iter().map(|range| self.text[range.clone()].trim());
+        let parts = counts.iter().map(|range| {
+            let [start, end] = [range.start, range.end].map(|at| self.text.floor_char_boundary(at));
+            self.text[start..end].trim()
+        });
         let parts: Vec<_> = parts.filter(|part| !part.is_empty()).collect();
         let mut text = parts.join("\n\n");
         let mut lines = text.lines();

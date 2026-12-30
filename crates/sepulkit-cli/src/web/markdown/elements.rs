@@ -1,8 +1,6 @@
 //! What the elements of a page mean for its text.
 
-use std::borrow::Cow;
-
-use html5gum::StartTag;
+use super::pieces::Tag;
 
 /// What has to be in front of the next word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,26 +35,23 @@ pub enum Audience {
     VisitorsIfOutside,
 }
 
-pub fn value<'a>(tag: &'a StartTag<()>, name: &str) -> Option<Cow<'a, str>> {
-    let value = tag.attributes.get(name.as_bytes())?;
-    Some(String::from_utf8_lossy(&value.value))
+pub fn number(tag: &Tag, name: &str) -> Option<i64> {
+    tag.value(name)?.trim().parse().ok()
 }
 
-pub fn number(tag: &StartTag<()>, name: &str) -> Option<i64> {
-    value(tag, name)?.trim().parse().ok()
+pub fn has(tag: &Tag, name: &str, expected: &str) -> bool {
+    let value = tag.value(name);
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
 }
 
-pub fn has(tag: &StartTag<()>, name: &str, expected: &str) -> bool {
-    value(tag, name).is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
-fn has_class(tag: &StartTag<()>, name: &str) -> bool {
-    value(tag, "class").is_some_and(|class| class.split_whitespace().any(|it| it == name))
+fn has_class(tag: &Tag, name: &str) -> bool {
+    let class = tag.value("class").unwrap_or_default();
+    class.split_whitespace().any(|it| it == name)
 }
 
 /// Whether it's a line of code, and nothing but the page's style says so.
-pub fn is_line(tag: &StartTag<()>) -> bool {
-    has_class(tag, "line") || has_class(tag, "token-line") || value(tag, "data-line").is_some()
+pub fn is_line(tag: &Tag) -> bool {
+    has_class(tag, "line") || has_class(tag, "token-line") || tag.value("data-line").is_some()
 }
 
 /// These have no end.
@@ -80,6 +75,61 @@ pub fn is_of_table(name: &[u8]) -> bool {
     is_section || matches!(name, b"table" | b"tr" | b"td" | b"th")
 }
 
+fn is_part_of_table(name: &[u8]) -> bool {
+    matches!(name, b"tr" | b"thead" | b"tbody" | b"tfoot")
+}
+
+/// Images and formulas are other languages within a page.
+pub fn is_foreign(name: &[u8]) -> bool {
+    matches!(name, b"svg" | b"math")
+}
+
+/// Whether such an element can't be in an image or a formula. If it seems to be, somebody has forgotten
+/// their end.
+pub fn breaks_out(name: &[u8]) -> bool {
+    let is_block = is_heading(name) || is_list(name);
+    is_block
+        || matches!(
+            name,
+            b"b" | b"blockquote" | b"body" | b"br" | b"center" | b"code" | b"dd" | b"div" | b"dt"
+        )
+        || matches!(
+            name,
+            b"em" | b"hr" | b"i" | b"img" | b"li" | b"p" | b"pre" | b"span" | b"strong" | b"table"
+        )
+}
+
+/// Some elements end where the next one starts, and nothing says so. This says whether one with this name
+/// does, if nothing in between [keeps it open](keeps_open).
+pub fn ends_before(name: &[u8], next: &[u8]) -> bool {
+    match name {
+        b"p" => gap_of(next) >= Gap::Line || is_of_table(next),
+        b"li" => next == b"li",
+        b"dt" | b"dd" => matches!(next, b"dt" | b"dd"),
+        b"td" | b"th" => matches!(next, b"td" | b"th") || is_part_of_table(next),
+        b"tr" => is_part_of_table(next),
+        b"thead" | b"tbody" | b"tfoot" => next != b"tr" && is_part_of_table(next),
+        b"svg" | b"math" => breaks_out(next),
+        b"a" => next == b"a",
+        // This isn't in the rules. But otherwise, the whole page would be a heading if its end is missing.
+        _ if is_heading(name) => {
+            is_heading(next) || is_list(next) || matches!(next, b"p" | b"pre" | b"table")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the next element belongs to this one, and so it doesn't end anything around it. For example,
+/// a list within an item has items of its own.
+pub fn keeps_open(around: &[u8], next: &[u8]) -> bool {
+    match next {
+        b"li" | b"dt" | b"dd" => is_list(around),
+        b"td" | b"th" => matches!(around, b"tr" | b"table"),
+        _ if is_part_of_table(next) => around == b"table",
+        _ => matches!(around, b"td" | b"th" | b"foreignobject"),
+    }
+}
+
 /// What's in front of such an element and behind it.
 pub fn gap_of(name: &[u8]) -> Gap {
     if is_heading(name) || is_list(name) {
@@ -101,7 +151,7 @@ pub fn holds_others(name: &[u8]) -> bool {
     gap_of(name) >= Gap::Line && !is_heading(name) && !matches!(name, b"p" | b"dt" | b"dd")
 }
 
-pub fn part_of(tag: &StartTag<()>) -> Option<Part> {
+pub fn part_of(tag: &Tag) -> Option<Part> {
     match tag.name.as_slice() {
         b"main" => return Some(Part::Main),
         _ if has(tag, "role", "main") => return Some(Part::Main),
@@ -120,10 +170,9 @@ pub fn part_of(tag: &StartTag<()>) -> Option<Part> {
     is_content.then_some(Part::Content)
 }
 
-pub fn audience_of(tag: &StartTag<()>) -> Audience {
+pub fn audience_of(tag: &Tag) -> Audience {
     let name = tag.name.as_slice();
-    let role = value(tag, "role").unwrap_or_default();
-    let role = role.trim();
+    let role = tag.value("role").unwrap_or_default().trim();
     // A click shows the others, for example the same command for another system.
     let is_one_of_several = matches!(role, "tab" | "tabpanel");
     match name {
@@ -134,9 +183,9 @@ pub fn audience_of(tag: &StartTag<()>) -> Audience {
         }
         _ => {}
     }
-    let is_off = value(tag, "hidden").is_some() && !has(tag, "hidden", "until-found");
-    let is_closed = name == b"dialog" && value(tag, "open").is_none();
-    let is_invisible = value(tag, "style").is_some_and(|style| {
+    let is_off = tag.value("hidden").is_some() && !has(tag, "hidden", "until-found");
+    let is_closed = name == b"dialog" && tag.value("open").is_none();
+    let is_invisible = tag.value("style").is_some_and(|style| {
         let style: String = style.split_whitespace().collect();
         style.to_lowercase().contains("display:none")
     });
@@ -158,7 +207,7 @@ pub fn audience_of(tag: &StartTag<()>) -> Audience {
 
 /// The language of code, if there's a class such as `language-rust`, `highlight-source-rust` or
 /// `brush: rust`. Often it's on something around the code.
-pub fn language_of(tag: &StartTag<()>) -> Option<String> {
+pub fn language_of(tag: &Tag) -> Option<String> {
     const STARTS: [&str; 6] = [
         "language-",
         "lang-",
@@ -167,8 +216,9 @@ pub fn language_of(tag: &StartTag<()>) -> Option<String> {
         "highlight-",
         "brush:",
     ];
-    let named = value(tag, "data-lang").or_else(|| value(tag, "data-language"));
-    let class = value(tag, "class").unwrap_or_default();
+    let named = tag.value("data-lang");
+    let named = named.or_else(|| tag.value("data-language"));
+    let class = tag.value("class").unwrap_or_default();
     let words: Vec<_> = class.split_whitespace().collect();
     let in_class = || {
         words.iter().enumerate().find_map(|(at, word)| {
@@ -187,7 +237,7 @@ pub fn language_of(tag: &StartTag<()>) -> Option<String> {
         ["sourceCode", language, ..] if is_code => Some(language),
         _ => None,
     };
-    let found = named.as_deref().or_else(in_class).or_else(by_itself)?;
+    let found = named.or_else(in_class).or_else(by_itself)?;
     let found = found.trim_end_matches(';').to_lowercase();
     let is_name = |c: char| c.is_ascii_alphanumeric() || "+#-_.".contains(c);
     let says_something = !["none", "text", "plaintext", "default"].contains(&&*found);
