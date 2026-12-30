@@ -72,6 +72,36 @@ pub struct Start {
     _subscriptions: [Subscription; 2],
 }
 
+/// What it means whether a folder is trusted.
+struct Words {
+    if_so: &'static str,
+    if_not: &'static str,
+    about_yes: &'static str,
+    no: &'static str,
+    about_no: &'static str,
+}
+
+const WITH_QUESTIONS: Words = Words {
+    if_so: "If you do, the agent works in it without asking you. It changes files, runs commands, and \
+            follows the instructions and skills that it finds there. It only asks before it does \
+            something that can't be undone.",
+    if_not: "If you don't, it asks before every change and every command, and doesn't follow what the \
+             folder says.",
+    about_yes: "The agent works without asking",
+    no: "Ask me every time",
+    about_no: "The agent asks before every change",
+};
+
+/// If the user allows all in all sessions.
+const WITHOUT_QUESTIONS: Words = Words {
+    if_so: "If you do, the agent follows the instructions and skills that it finds there.",
+    if_not: "If you don't, it doesn't follow what the folder says. It never asks you before it does \
+             something, because you allow all in all sessions.",
+    about_yes: "The agent follows what the folder says",
+    no: "Don't trust it",
+    about_no: "The agent doesn't follow what the folder says",
+};
+
 impl EventEmitter<Event> for Start {}
 
 impl Start {
@@ -366,6 +396,10 @@ impl Start {
             true => "Trust this folder".into(),
             false => format!("Trust it{on}"),
         };
+        let words = match self.host(cx).allows_all() {
+            true => &WITHOUT_QUESTIONS,
+            false => &WITH_QUESTIONS,
+        };
         div()
             .border_t_1()
             .border_color(theme.border)
@@ -378,15 +412,8 @@ impl Start {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("Do you trust what's in \"{name}\"{on}?")),
             )
-            .child(text(
-                "If you do, the agent works in it without asking you. It changes files, runs \
-                 commands, and follows the instructions and skills that it finds there. It only \
-                 asks before it does something that can't be undone.",
-            ))
-            .child(text(
-                "If you don't, it asks before every change and every command, and doesn't follow \
-                 what the folder says.",
-            ))
+            .child(text(words.if_so))
+            .child(text(words.if_not))
             .children(self.problem.clone().map(|problem| {
                 div()
                     .text_size(cx.small())
@@ -404,15 +431,15 @@ impl Start {
                             .primary()
                             .small()
                             .label(trust)
-                            .tooltip(tip("The agent works without asking", &commands::Allow))
+                            .tooltip(tip(words.about_yes, &commands::Allow))
                             .on_click(cx.listener(|this, _, _, cx| this.trust(cx))),
                     )
                     .child(
                         Button::new("ask")
                             .outline()
                             .small()
-                            .label("Ask me every time")
-                            .tooltip(tip("The agent asks before every change", &commands::Deny))
+                            .label(words.no)
+                            .tooltip(tip(words.about_no, &commands::Deny))
                             .on_click(cx.listener(|this, _, _, cx| this.decline(cx))),
                     ),
             )

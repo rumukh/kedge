@@ -11,7 +11,11 @@ use gpui_kit::{
     },
     div,
 };
-use sepulkit_link::{choices::What, client::Failure, extension::SignIn};
+use sepulkit_link::{
+    choices::What,
+    client::Failure,
+    extension::{HOST, SignIn},
+};
 use sepulkit_panels::{Extensions, manage};
 use sepulkit_supervisor::by_hand::{self, Listed};
 use sepulkit_transcript::safe;
@@ -365,6 +369,42 @@ impl Preferences {
         lists.collect()
     }
 
+    /// Whether agents do everything without asking, on this computer and on others.
+    fn allow_all(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let hosts = self.hosts.read(cx).iter();
+        let hosts = hosts.filter(|host| host.can_allow_all());
+        let hosts: Vec<_> = hosts
+            .map(|host| (host.link.clone(), host.on(), host.allows_all()))
+            .collect();
+        let hosts = hosts.into_iter().enumerate();
+        let rows = hosts.map(|(index, (link, on, allows_all))| {
+            let id = SharedString::from(format!("allow-all-{index}"));
+            let buttons = [(true, "On"), (false, "Off")].map(|(is_on, name)| {
+                let link = link.clone();
+                Button::new((id.clone(), usize::from(is_on)))
+                    .label(name)
+                    .selected(is_on == allows_all)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let link = link.clone();
+                        this.try_to(async move { link.allow_all(HOST, Some(is_on)).await }, cx);
+                    }))
+            });
+            let buttons = ButtonGroup::new(id).outline().small().children(buttons);
+            let text = "Agents then do everything at once, also what can't be undone.";
+            let row = row(
+                format!("Allow all in all sessions{on}"),
+                Some(text.into()),
+                buttons,
+                cx,
+            );
+            match allows_all {
+                true => row.text_color(cx.theme().warning),
+                false => row,
+            }
+        });
+        rows.collect()
+    }
+
     /// What this computer and others do by themselves although it costs something.
     fn choices(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let hosts = self.hosts.read(cx).places();
@@ -573,6 +613,7 @@ impl Render for Preferences {
             .child(row("Text", Some("Ctrl+= and Ctrl+-".into()), text, cx))
             .child(row("Enter", Some(about_enter.into()), enter, cx))
             .child(line())
+            .children(self.allow_all(cx))
             .children(self.trusted_folders(cx))
             .child(line())
             .child(self.extensions(cx))

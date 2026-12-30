@@ -127,7 +127,9 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             let before = user.current();
             user.change(|chat| talk.go_on(chat, random));
             // The keyboard never gets to an answer by itself.
-            let is_answer = |(_, spot): &(Key, Spot)| matches!(spot, Spot::Approve | Spot::Deny);
+            let is_answer = |(_, spot): &(Key, Spot)| {
+                matches!(spot, Spot::Approve | Spot::ApproveAll | Spot::Deny)
+            };
             let after = user.current().filter(is_answer);
             assert!(after.is_none() || after == before, "{before:?} {after:?}");
         }
@@ -150,7 +152,7 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
         21..25 => {
             let name = [
                 "Approve",
-                "Approve",
+                "ApproveAll",
                 "Deny",
                 "Resume",
                 "Load",
@@ -232,6 +234,8 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
         41 => {
             let is_view_only = random.below(2) == 0;
             user.update(|transcript, cx| transcript.set_view_only(is_view_only, cx));
+            let offers_all = random.below(2) == 0;
+            user.update(|transcript, cx| transcript.set_offers_all(offers_all, cx));
         }
         42 | 43 => {
             let painter = |version| {
@@ -286,10 +290,12 @@ fn answer(user: &mut User, random: &mut Random, step: usize) -> u64 {
         }
         1 => return [500, 1_300, 1_300][random.below(3)],
         _ => {
-            let name = ["Approve", "Deny"][random.below(2)];
+            let name = ["Approve", "ApproveAll", "Deny"][random.below(3)];
             match random.below(3) {
-                0 => user.press_key(name == "Approve"),
-                1 => user.keys(["tab enter", "tab tab enter"][random.below(2)]),
+                0 => user.press_key(name != "Deny"),
+                1 => {
+                    user.keys(["tab enter", "tab tab enter", "tab tab tab enter"][random.below(3)])
+                }
                 _ if user.button(name).is_some() => user.press(name),
                 _ => {}
             }
@@ -308,7 +314,10 @@ fn follow(
 ) -> usize {
     let mut answers = 0;
     for want in user.wants() {
-        if let Want::Approve { call, .. } | Want::Deny { call, .. } = &want {
+        if let Want::Approve { call, .. }
+        | Want::ApproveAll { call, .. }
+        | Want::Deny { call, .. } = &want
+        {
             assert!(witness.borrow().agrees(user, call), "{want:?}");
             answers += 1;
         }
@@ -318,7 +327,9 @@ fn follow(
             continue;
         }
         match want {
-            Want::Approve { call, .. } => user.change(|chat| talk.answer(chat, &call, true)),
+            Want::Approve { call, .. } | Want::ApproveAll { call, .. } => {
+                user.change(|chat| talk.answer(chat, &call, true));
+            }
             Want::Deny { call, .. } => user.change(|chat| talk.answer(chat, &call, false)),
             Want::Stop { .. } => user.change(|chat| chat.stop(10)),
             Want::Resume { .. } => user.change(|chat| {

@@ -782,6 +782,48 @@ fn the_app_can_answer_for_the_user(cx: &mut TestAppContext) {
     assert_eq!(user.answer(true), []);
 }
 
+/// The same rules are for the button that allows everything from now on, and for its key.
+#[gpui::test]
+fn everything_is_allowed_with_one_click(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    let press_key = |user: &mut User| {
+        let transcript = user.transcript.clone();
+        user.cx.update(|window, cx| {
+            transcript.update(cx, |transcript, cx| transcript.approve_all(window, cx));
+        });
+        user.cx.run_until_parked();
+        user.wants()
+    };
+    user.wait(3000);
+    assert_eq!(user.button("ApproveAll"), None);
+    assert_eq!(press_key(&mut user), []);
+
+    user.update(|transcript, cx| transcript.set_offers_all(true, cx));
+    user.press("ApproveAll");
+    assert_eq!(user.wants(), [], "that was too early");
+    user.wait(1000);
+    user.press("ApproveAll");
+    let wants = user.wants();
+    let [want @ Want::ApproveAll { .. }] = &wants[..] else {
+        panic!("{wants:?}");
+    };
+    assert!(
+        user.find("Allowing").is_none(),
+        "that's a label, and no text"
+    );
+    user.press("ApproveAll");
+    user.press("Deny");
+    assert_eq!(user.wants(), [], "one answer is enough");
+    user.update(|transcript, cx| transcript.failed(want, "No connection".into(), cx));
+    assert_eq!(press_key(&mut user), [], "that was too early");
+    user.wait(3000);
+    let wants = press_key(&mut user);
+    assert!(matches!(&wants[..], [Want::ApproveAll { .. }]), "{wants:?}");
+}
+
 /// Each press is about what the user sees at that moment.
 #[gpui::test]
 fn a_key_only_answers_the_marked_question(cx: &mut TestAppContext) {

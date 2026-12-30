@@ -518,7 +518,7 @@ pub async fn start(app: &mut Driver) {
     app.until_editor().await;
 }
 
-async fn choose_folder(app: &mut Driver) {
+pub async fn choose_folder(app: &mut Driver) {
     app.write(&project());
     app.press("enter");
     app.until_pane("folder", |pane, cx| pane.folder(cx).is_some())

@@ -13,6 +13,8 @@
 //! On Linux and macOS, nothing can hide the window. So there, the tests only run if `SEPULKIT_WINDOWS`
 //! says that nobody minds, such as in CI.
 
+#[path = "desktop/allow.rs"]
+mod allow;
 #[path = "desktop/boards.rs"]
 mod boards;
 #[allow(dead_code)]
@@ -90,8 +92,9 @@ fn main() {
         return println!("Without SEPULKIT_WINDOWS, no test of the desktop app runs here.");
     }
     match std::env::var(driver::PART) {
+        Ok(part) if part.starts_with("allow/") => allow::play(&part),
         Ok(part) if part.starts_with("devices/") => devices::play(&part),
         Ok(part) => tests::play(&part),
-        Err(_) => driver::run_all(&[tests::ALL, devices::ALL], tests::ON_REQUEST),
+        Err(_) => driver::run_all(&[tests::ALL, allow::ALL, devices::ALL], tests::ON_REQUEST),
     }
 }

@@ -116,6 +116,10 @@ impl Shared {
 /// The space between a sign and its text.
 const REMARK: f32 = 0.5;
 
+/// What the button does that allows everything.
+const ABOUT_ALL: &str = "Allows this, and nothing in this session asks any more. You can switch it off \
+                         below the prompt  Alt+A";
+
 /// How far a row is to the right of what it belongs to.
 const INDENT: f32 = 1.5;
 /// The same for what's in a list.
@@ -1091,6 +1095,13 @@ impl RowView {
             Known::Failed | Known::Hidden => allow.outline(),
         };
         let deny = Button::new("deny").label("Deny").outline();
+        // It's a bit apart, because it's about more than this question.
+        let all = choice.offers_all.then(|| {
+            let all = Button::new("allow-all").label("Allow all").outline();
+            let all = all.tooltip(ABOUT_ALL);
+            self.button(all, Spot::ApproveAll, is_ready)
+                .ml(palette.space(1.0))
+        });
         // Beside a long name, there may not be enough space for the longest hint that this question
         // can have. Then hints go below it.
         let longest = palette.space(match choice.known {
@@ -1099,6 +1110,7 @@ impl RowView {
         });
         row.child(self.button(allow, Spot::Approve, is_ready).min_w_0())
             .child(self.button(deny, Spot::Deny, is_ready))
+            .children(all)
             .children(load)
             // It may come and go, but the height has to stay the same.
             .child(

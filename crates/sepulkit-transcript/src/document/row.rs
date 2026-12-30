@@ -245,6 +245,8 @@ pub struct Choice {
     pub device: Option<String>,
     /// Somebody else has to answer.
     pub is_view_only: bool,
+    /// Besides yes and no, there's a yes to everything from now on.
+    pub offers_all: bool,
     pub known: Known,
     /// The answer that's on its way to the host.
     pub answer: Option<bool>,

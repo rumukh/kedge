@@ -1,0 +1,244 @@
+//! How often the agent asks, and the menu below the prompt that changes it.
+
+use super::Pane;
+use crate::{
+    host::{self, Host},
+    view::{
+        icon::Icon,
+        look::{Look as _, explain},
+    },
+};
+use gpui_kit::{
+    AnyElement, App, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    component::{
+        ActiveTheme as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        menu::{DropdownMenu as _, PopupMenuItem},
+    },
+    div,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    /// Before every change.
+    Often,
+    /// Before what can't be undone, because the user trusts the folder.
+    Seldom,
+    Never,
+}
+
+impl Asks {
+    const ALL: [Self; 3] = [Self::Often, Self::Seldom, Self::Never];
+
+    /// Nothing before the host has said how it is.
+    fn of(host: &Host, session: &str) -> Option<Self> {
+        let extra = host::extra(host.session(session)?);
+        if host.allows_all_in(&extra) {
+            return Some(Self::Never);
+        }
+        extra.trusted.map(|is_trusted| match is_trusted {
+            true => Self::Seldom,
+            false => Self::Often,
+        })
+    }
+
+    /// For the line below the prompt, where there's little room.
+    fn label(self) -> (Icon, &'static str) {
+        match self {
+            Self::Often => (Icon::ShieldOff, "Asks before changes"),
+            Self::Seldom => (Icon::Shield, "Trusted"),
+            Self::Never => (Icon::Warning, "Allow all"),
+        }
+    }
+
+    /// For the menu: what it's called there, and what it means.
+    fn describe(self, host: &Host) -> (&'static str, String) {
+        let on = host.on();
+        match self {
+            Self::Often => (
+                "Asks before changes",
+                format!("Every change and every command{on} needs your yes."),
+            ),
+            Self::Seldom => (
+                "Asks before what can't be undone",
+                format!("You trust this folder{on}, so the agent works in it by itself."),
+            ),
+            Self::Never if host.allows_all() => (
+                "Allow all",
+                format!("Nothing asks any more. That's on for all sessions{on}, see the settings."),
+            ),
+            Self::Never => (
+                "Allow all",
+                "Nothing in this session asks any more, also before what can't be undone.".into(),
+            ),
+        }
+    }
+}
+
+impl Pane {
+    /// How often the agent asks here. Whoever may change that gets a menu.
+    pub(super) fn asks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let host = self.host(cx);
+        if self.start.is_some() {
+            // The session isn't there yet, so it can't have a choice of its own.
+            let text = "Agents do everything at once, in all sessions. You can switch that off in the \
+                        settings.";
+            let line = line(Asks::Never, cx);
+            let line = line.id("allows-all").tooltip(explain(text));
+            return host.allows_all().then(|| line.into_any_element());
+        }
+        let asks = Asks::of(host, &self.key.session)?;
+        Some(match host.can_change() {
+            true => self.asks_button(asks, cx).into_any_element(),
+            false => {
+                let id = match asks {
+                    Asks::Never => "allows-all",
+                    Asks::Often | Asks::Seldom => "asks",
+                };
+                line(asks, cx).id(id).into_any_element()
+            }
+        })
+    }
+
+    fn asks_button(&self, now: Asks, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let host = self.host(cx);
+        let mut choices = Asks::ALL.to_vec();
+        choices.retain(|choice| *choice != Asks::Never || host.can_allow_all());
+        let choices: Vec<_> = choices
+            .into_iter()
+            .map(|choice| (choice, choice.describe(host)))
+            .collect();
+        let (icon, label) = now.label();
+        let button = Button::new("trust").ghost().xsmall();
+        let button = match now {
+            Asks::Never => button
+                .accessibility_label(label)
+                .child(line(now, cx).px_0()),
+            Asks::Often | Asks::Seldom => button.icon(icon.in_button()).label(label),
+        };
+        let this = cx.entity().downgrade();
+        button.dropdown_menu(move |menu, _, _| {
+            choices.iter().fold(menu, |menu, (choice, (name, about))| {
+                let (this, choice) = (this.clone(), *choice);
+                let (name, about) = (*name, SharedString::from(about.clone()));
+                let item = PopupMenuItem::element({
+                    let about = about.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let about = div()
+                            .text_size(cx.smaller())
+                            .text_color(cx.quiet())
+                            .child(about.clone());
+                        div()
+                            .w(cx.space(23.0))
+                            .py(cx.space(0.35))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                            .child(about)
+                    }
+                });
+                let item = item
+                    .accessibility_label(format!("{name}. {about}"))
+                    .checked(choice == now)
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.choose_asks(choice, cx));
+                    });
+                menu.item(item)
+            })
+        })
+    }
+
+    /// Whether the folder is trusted counts for all sessions in it, the rest only for this one.
+    fn choose_asks(&mut self, asks: Asks, cx: &mut Context<Self>) {
+        let extra = self.extra(cx);
+        let is_trusted = match asks {
+            Asks::Often => Some(false),
+            Asks::Seldom => Some(true),
+            Asks::Never => None,
+        };
+        let is_trusted = is_trusted.filter(|it| extra.trusted != Some(*it));
+        let trust = self.folder(cx).zip(is_trusted);
+        let allows_all = asks == Asks::Never;
+        let changes_all = self.host(cx).allows_all_in(&extra) != allows_all;
+        let on = self.own_choice(allows_all, cx);
+        let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
+        self.try_to(
+            async move {
+                // Before anything can ask again, it has to be clear what for.
+                if let Some((folder, is_trusted)) = trust {
+                    link.trust(&folder, is_trusted).await?;
+                }
+                match changes_all {
+                    true => link.allow_all(&session, on).await,
+                    false => Ok(()),
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn trust(&mut self, is_trusted: bool, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder(cx) else {
+            return;
+        };
+        let link = self.host(cx).link.clone();
+        self.try_to(async move { link.trust(&folder, is_trusted).await }, cx);
+    }
+
+    /// Does what "Allow all" does in the question on the screen, and only if a click would count. If
+    /// nothing is asked here, it only counts from now on.
+    pub fn answer_all(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let has_button = self.is_asking(cx) && self.host(cx).can_allow_all();
+        match &self.transcript {
+            Some(transcript) if has_button => {
+                transcript.update(cx, |transcript, cx| transcript.approve_all(window, cx));
+            }
+            _ => self.allow_all(true, cx),
+        }
+    }
+
+    /// Whether nothing in this session asks any more. If something is asked at the moment, it's answered
+    /// with yes.
+    pub fn allow_all(&mut self, is_on: bool, cx: &mut Context<Self>) {
+        let host = self.host(cx);
+        // A new session is only there with its first prompt.
+        let is_there = self.start.is_none() && host.about.is_some();
+        if !is_there || !host.can_change() {
+            return;
+        }
+        if !host.can_allow_all() {
+            let text = format!(
+                "Sepulkit{} is too old for that. You can update it in \"Other devices\".",
+                host.on()
+            );
+            self.problem = Some(text.into());
+            return cx.notify();
+        }
+        let (link, session) = (host.link.clone(), self.key.session.clone());
+        let on = self.own_choice(is_on, cx);
+        self.try_to(async move { link.allow_all(&session, on).await }, cx);
+    }
+
+    /// What the user has to say about this session to have it like that. If it's off for all sessions
+    /// anyway, that's nothing. So the switch for all of them counts here, too, if it's on later.
+    fn own_choice(&self, is_on: bool, cx: &App) -> Option<bool> {
+        (is_on || self.host(cx).allows_all()).then_some(is_on)
+    }
+}
+
+/// The same for whoever can't change it. If nothing asks any more, everybody has to see that at once.
+fn line(asks: Asks, cx: &App) -> Div {
+    let (icon, label) = asks.label();
+    let color = match asks {
+        Asks::Never => cx.theme().warning,
+        Asks::Often | Asks::Seldom => cx.quiet(),
+    };
+    div()
+        .flex_none()
+        .px(cx.space(0.4))
+        .flex()
+        .items_center()
+        .gap(cx.space(0.35))
+        .text_color(color)
+        .child(icon.show(cx.space(1.0), color))
+        .child(label)
+}

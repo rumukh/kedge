@@ -118,6 +118,8 @@ struct Around {
     device: Option<String>,
     /// The user may see everything and change nothing.
     is_view_only: bool,
+    /// They can also allow everything from now on.
+    offers_all: bool,
 }
 
 /// How much is shown of the name of a device, in characters. Sepulkit never gives them longer ones.
@@ -596,6 +598,15 @@ impl Document {
 
     pub fn is_view_only(&self) -> bool {
         self.around.is_view_only
+    }
+
+    /// Whether a question also has a button that allows everything from now on.
+    pub fn set_offers_all(&mut self, offers_all: bool) -> Vec<Change> {
+        if offers_all == self.around.offers_all {
+            return Vec::new();
+        }
+        self.around.offers_all = offers_all;
+        self.renew(Turn::forget_decisions)
     }
 
     /// The turn that a row belongs to, and all rows of it. Without a chat, that's everything.
