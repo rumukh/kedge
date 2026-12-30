@@ -25,10 +25,10 @@ use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
 use crate::{
-    devices::with_server,
+    devices::{find as find_session, make_session, server, with_server},
     driver::{Driver, Part, Test, play as play_with},
     pair::Weather,
-    rig::{Rig, wait_until},
+    rig::{Rig, Talk, wait_until},
     tests::{
         asked, choose_folder, hold, install, is_called, release, send, start, state_of,
         tell_the_rig, waiting_prompts,
@@ -205,6 +205,33 @@ pub const ALL: &[Test] = &[
         sepulkit(&rig, &["run", "Look", "--no-wait"]);
         part.finish();
     }),
+    ("a_prompt_that_comes_late_does_not_end_a_run", || {
+        with_server(Rights::Full, async |pair| {
+            let mut owner = pair.server.client().await;
+            make_session(&mut owner, &pair.server, "Made there").await;
+            let part = Part::start(&pair.laptop, "automations/late");
+            pair.laptop.wait_for_file("open");
+            pair.line.set(Weather::Gone);
+            pair.laptop.wait_for_file("sent");
+            // Meanwhile, an automation begins there and asks something, and the window can't know that.
+            let session = owner.list().await[0].resource.clone();
+            let talk = Talk::named(session.rsplit('/').next().unwrap());
+            let look = call("run", json!({ "id": "look", "ask": true }));
+            let look = prompt("Look", &[look, say("Nothing new.")]);
+            let when = "every weekday at 9:00";
+            add(
+                &pair.server,
+                &["Look", "--when", when, "--session", &session, &look],
+            );
+            sepulkit(&pair.server, &["run", "Look", "--no-wait"]);
+            let question = owner.question(&talk).await;
+            pair.line.set(Weather::Fine);
+            pair.laptop.wait_for_file("arrived");
+            owner.answer(&talk, &question, true, None).await.unwrap();
+            part.finish();
+            assert_eq!(pair.server.ledger()["look"], (1, 1));
+        });
+    }),
     ("automations_on_other_devices_are_there_too", || {
         with_server(Rights::Full, async |pair| {
             let run = call("run", json!({ "id": "there" }));
@@ -277,6 +304,7 @@ pub fn play(part: &str) {
         #[cfg(windows)]
         "automations/away" => play_with(hear_of_it),
         "automations/stopped" => play_with(go_on_next_to_it),
+        "automations/late" => play_with(send_it_late),
         "automations/there" => play_with(use_it_there),
         _ => panic!("nobody knows the part {part}"),
     }
@@ -900,6 +928,33 @@ async fn go_on_next_to_it(app: &mut Driver) {
     release("look");
     app.until_turns(5).await;
     assert_eq!(app.look(asked), ["Work", "Look", "At once", "Next", "Last"]);
+}
+
+/// Enter only means "now" if that doesn't end the run of an automation.
+async fn send_it_late(app: &mut Driver) {
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    find_session(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    app.until_editor().await;
+    tell_the_rig("open");
+    app.until_it("the end of the connection", |frame, cx| {
+        server(frame, cx).is_some_and(|host| !host.is_connected())
+    })
+    .await;
+    send(app, "Also this", &[say("Fine.")]).await;
+    tell_the_rig("sent");
+    let expected = ("Also this".to_owned(), PendingMessageKind::Queued);
+    app.until_pane("the prompt at the server", |pane, cx| {
+        waiting_prompts(pane, cx).contains(&expected)
+    })
+    .await;
+    tell_the_rig("arrived");
+    app.until_turns(3).await;
+    let all = app.look(asked);
+    assert_eq!(all[1..], ["Look", "Also this"]);
 }
 
 async fn use_it_there(app: &mut Driver) {

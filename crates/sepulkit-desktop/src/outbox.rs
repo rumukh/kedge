@@ -20,6 +20,8 @@
 //!   outbox [how it has ended](Outbox::ended). Then something is different again, so the next one
 //!   follows.
 //! - **There's a connection:** [say so](Outbox::connected).
+//! - **The user has only pressed Enter,** and that can mean two things: [leave that open](Outbox::leave_open),
+//!   and [decide](Outbox::decide) it before you ask what goes out.
 //! - **Something in the chat is different:** ask which prompts [can still be
 //!   changed](Outbox::waiting).
 //! - **The user has forgotten the device, or the session is gone:** [take everything
@@ -69,6 +71,10 @@ pub struct OnItsWay {
     pub name: String,
     pub what: What,
     pub when: When,
+    /// The user hasn't said when, so that's [decided](Outbox::decide) as soon as it can go out. Until then,
+    /// `when` is only what's likely.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
     /// Attachments that the editor doesn't know.
@@ -249,6 +255,7 @@ impl Outbox {
         if let Some(index) = index {
             let old = &self.prompts[index];
             about.when = wish.when.unwrap_or(old.when);
+            about.is_open = wish.when.is_none() && old.is_open;
             about.model.clone_from(&old.model);
             about.kept.clone_from(&old.kept);
         } else if let Some(old) = chat.and_then(|chat| find_waiting(chat, &about.name)) {
@@ -268,6 +275,15 @@ impl Outbox {
                 self.prompts.push(sending);
                 Vec::new()
             }
+        }
+    }
+
+    /// They have only pressed Enter for this one. What that means depends on what the agent does once the prompt
+    /// can go out, so [`Self::decide`] has to say that.
+    pub fn leave_open(&mut self, id: PromptId) {
+        let mut prompts = self.prompts.iter_mut();
+        if let Some(sending) = prompts.find(|sending| sending.id == id) {
+            sending.about.is_open = true;
         }
     }
 
@@ -325,6 +341,7 @@ impl Outbox {
             let removal = OnItsWay {
                 id: PromptId::new(),
                 what: What::Remove,
+                is_open: false,
                 when: waiting.map_or(old.when, |waiting| When::of(waiting.kind)),
                 ..old.about
             };
@@ -456,6 +473,31 @@ impl Outbox {
 
 /// On the way to the host.
 impl Outbox {
+    /// Says when the agent should get the next one, if the user has [left that open](Self::leave_open). `usual` is
+    /// what Enter means at the moment, or nothing as long as nobody knows what the agent does there. Returns
+    /// whether it can go out.
+    pub fn decide(&mut self, usual: Option<When>) -> bool {
+        let mut prompts = self.prompts.iter_mut();
+        let next = prompts.find(|sending| !sending.is_stuck);
+        let next = next.filter(|next| next.is_open && self.going.is_none());
+        match (next, usual) {
+            (Some(next), Some(usual)) => next.about.when = usual,
+            (Some(_), None) => return false,
+            (None, _) => {}
+        }
+        true
+    }
+
+    /// There's no connection any more. If somebody still has to [decide](Self::decide) about the one that was on
+    /// its way, that may be different by the time that there's one again. The host counts it once.
+    pub fn disconnected(&mut self) {
+        let going = self.going.as_ref().map(|going| going.id);
+        let going = going.filter(|id| self.prompts.iter().any(|it| it.id == *id && it.is_open));
+        if let Some(id) = going {
+            self.give_up(id);
+        }
+    }
+
     /// What goes out now. `None` if there's nothing, or if one is still on its way. If
     /// `is_connected`, the host may have it from now on.
     ///
@@ -725,6 +767,7 @@ fn describe(outgoing: &Outgoing, when: When) -> OnItsWay {
         },
         name: name.unwrap_or_else(|| outgoing.id.to_string()),
         when,
+        is_open: false,
         model: None,
         kept: Vec::new(),
     }
@@ -839,6 +882,30 @@ mod tests {
         );
         assert_eq!(outbox.saved(), saved[..3]);
         assert!(outbox.may_be_there(), "nobody knows how far they got");
+    }
+
+    #[test]
+    fn what_enter_means_is_decided_when_it_goes_out() {
+        let mut outbox = Outbox::default();
+        let name = add(&mut outbox, "One");
+        let when = |outbox: &Outbox| outbox.find(&name).unwrap().when;
+        outbox.leave_open(outbox.find(&name).unwrap().id);
+        assert!(!outbox.decide(None), "nobody knows what the agent does");
+        assert!(outbox.decide(Some(When::Later)));
+        assert_eq!(when(&outbox), When::Later);
+        // On its way, nothing about it changes any more, unless that ends.
+        assert!(outbox.deliver(None, true).is_some());
+        assert!(outbox.decide(Some(When::Now)));
+        assert_eq!(when(&outbox), When::Later);
+        outbox.disconnected();
+        assert!(!outbox.decide(None));
+        assert!(outbox.decide(Some(When::Now)));
+        assert_eq!(when(&outbox), When::Now);
+
+        // The user has said it for this one, so it doesn't have to wait for anything.
+        let mut outbox = Outbox::default();
+        add(&mut outbox, "Two");
+        assert!(outbox.decide(None));
     }
 
     #[test]

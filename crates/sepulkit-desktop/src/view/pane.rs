@@ -114,6 +114,8 @@ pub struct Pane {
     when: Option<When>,
     /// Prompts that the host doesn't have yet.
     outbox: Outbox,
+    /// See [`Self::catch_up`].
+    catching_up: Option<Task<()>>,
     /// See [`Self::set_leaving`].
     is_leaving: bool,
     /// Those of the prompts that the draft still has that are commands of extensions.
@@ -284,6 +286,7 @@ impl Pane {
             editor,
             when: None,
             outbox: Outbox::default(),
+            catching_up: None,
             is_leaving: false,
             orders: Vec::new(),
             early: HashMap::new(),
@@ -569,6 +572,7 @@ impl Pane {
         } else {
             self.trouble = Some(Trouble::NotShown(problem.to_string().into()));
             self.look_for_obstacles(cx);
+            self.deliver(cx);
         }
         cx.notify();
     }
@@ -578,6 +582,7 @@ impl Pane {
         self.transcript = None;
         self.finder = None;
         self.look_for_obstacles(cx);
+        self.deliver(cx);
         if self.is_unsure {
             cx.emit(Event::NeverThere);
         }
@@ -630,6 +635,9 @@ impl Pane {
                 if self.host(cx).is_connected() {
                     self.outbox.connected();
                     self.try_again(cx);
+                    self.catch_up(cx);
+                } else {
+                    self.outbox.disconnected();
                 }
                 cx.notify();
             }
@@ -657,6 +665,7 @@ impl Pane {
             cx.emit(Event::Started);
         }
         self.look_for_obstacles(cx);
+        self.deliver(cx);
         cx.notify();
     }
 
