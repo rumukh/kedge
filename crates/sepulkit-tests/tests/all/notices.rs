@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use ahp_types::{
     actions::{SessionIsReadChangedAction, StateAction},
-    state::SnapshotState,
+    state::{SessionStatus, SnapshotState, Turn},
 };
 use sepulkit_link::{
     attention::{ATTENTION, Attention, Need, NeedKind},
@@ -15,6 +15,7 @@ use sepulkit_tests::script::{Failure, Step, call, prompt, say};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{sync::mpsc::UnboundedReceiver, time::sleep};
+use uuid::Uuid;
 
 use crate::{
     pair::{Pair, Weather},
@@ -141,6 +142,78 @@ async fn an_agent_that_waits_for_something_isnt_done() {
     client.ask(&talk, &prompt("Test it", &steps)).await;
     sleep(LATER).await;
     assert_eq!(said(&phone).len(), 1, "only the start");
+    rig.release("tests");
+    until(&mut phone, &[(NeedKind::Done, "They've passed.")]).await;
+}
+
+/// Another agent sends a prompt, and hears what came of it.
+async fn ask_as_agent(client: &mut Follower, talk: &Talk, text: &str) -> Turn {
+    let id = Uuid::now_v7().to_string();
+    let action = json!({
+        "type": "chat/turnStarted",
+        "turnId": id,
+        "startedAt": "2026-01-01T00:00:00.000Z",
+        "message": { "text": text, "origin": { "kind": "agent" } },
+    });
+    let action = serde_json::from_value(action).unwrap();
+    client.client.dispatch(&talk.chat, &action).await.unwrap();
+    client.end_of(talk, &id).await
+}
+
+/// That one waits for it, and the user only for the end of all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_rings_for_what_another_agent_has_asked_for() {
+    let rig = Rig::with_host();
+    let (mut client, phone) = (rig.client().await, phone(&rig).await);
+    let talk = client.new_session(&rig).await;
+    rig.hold("tests");
+    let steps = [
+        call("run", json!({ "id": "tests", "background": "task" })),
+        say("They run."),
+        say("They've passed."),
+    ];
+    ask_as_agent(&mut client, &talk, &prompt("Test it", &steps)).await;
+    rig.release("tests");
+    client
+        .until("the end of the tests", |it| {
+            (it.chat(&talk).turns.len() == 2).then_some(())
+        })
+        .await;
+    sleep(LATER).await;
+    assert_eq!(said(&phone).len(), 1, "only the start");
+    let status = SessionStatus(client.list().await[0].status);
+    assert!(!status.contains(SessionStatus::IsRead), "it's still new");
+
+    // The next host only knows the session from the disk.
+    rig.kill_host();
+    rig.start_host();
+    let mut phone = self::phone(&rig).await;
+    assert_eq!(needs(&phone).unwrap(), []);
+    ask_as_agent(&mut client, &talk, &prompt("Again", &[broken(1)])).await;
+    until(&mut phone, &[(NeedKind::Failed, "No, thanks.")]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_agent_gets_between_the_user_and_what_they_wait_for() {
+    let rig = Rig::with_host();
+    let (mut client, mut phone) = (rig.client().await, phone(&rig).await);
+    let talk = client.new_session(&rig).await;
+    // They haven't seen this answer yet.
+    client.ask(&talk, &prompt("One", &[say("My own.")])).await;
+    ask_as_agent(&mut client, &talk, &prompt("Two", &[say("Not mine.")])).await;
+    until(&mut phone, &[(NeedKind::Done, "Not mine.")]).await;
+
+    // They've seen this one, but it isn't the end.
+    rig.hold("tests");
+    let steps = [
+        call("run", json!({ "id": "tests", "background": "task" })),
+        say("They run."),
+    ];
+    client.ask(&talk, &prompt("Test it", &steps)).await;
+    read(&client, &talk).await;
+    until(&mut phone, &[]).await;
+    let steps = [say("Not mine."), say("They've passed.")];
+    ask_as_agent(&mut client, &talk, &prompt("Three", &steps)).await;
     rig.release("tests");
     until(&mut phone, &[(NeedKind::Done, "They've passed.")]).await;
 }

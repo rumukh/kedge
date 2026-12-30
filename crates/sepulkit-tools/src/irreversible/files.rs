@@ -533,6 +533,52 @@ pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Vec<Moved> {
     one_moved(name, arguments, input).into_iter().collect()
 }
 
+/// The same for a program that only makes a copy.
+pub fn duplicated(name: &str, arguments: &[String]) -> Option<Moved> {
+    let mut is_itself = false;
+    let (mut from, to) = match name {
+        "[io.file]::copy" => (
+            arguments.iter().take(1).cloned().collect(),
+            arguments.get(1).cloned(),
+        ),
+        "rsync" => (
+            plain(arguments, "-e -f --rsh --filter --exclude --include"),
+            None,
+        ),
+        "cp" | "install" | "ln" => {
+            let values = "-t -S -m -o -g --target-directory --mode --suffix";
+            let to = value(arguments, &["-t", "--target-directory"]);
+            (plain(arguments, values), to)
+        }
+        "copy-item" => {
+            let parameters = Parameters::new(arguments);
+            let to = parameters.get("destination").map(Into::into);
+            (parameters.paths(), to)
+        }
+        // `x.gz` is `x` then.
+        "gzip" | "gunzip" | "xz" | "unxz" | "bzip2" | "bunzip2" | "zstd" | "unzstd" => {
+            let has = |option| find_option(arguments, option).is_some();
+            let is_back = name.contains("un") || has("-d") || has("--decompress");
+            if !is_back || has("-c") || has("--stdout") {
+                return None;
+            }
+            let mut from = plain(arguments, "-o -S -T");
+            from.truncate(1);
+            is_itself = true;
+            let own = from.first()?.rsplit_once('.').map(|(name, _)| name.into());
+            (from, value(arguments, &["-o"]).or(own))
+        }
+        _ => return None,
+    };
+    let to = to.or_else(|| (from.len() > 1).then(|| from.pop()).flatten())?;
+    Some(Moved {
+        from,
+        to,
+        is_link: false,
+        is_itself,
+    })
+}
+
 fn one_moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved> {
     let has = |option| find_option(arguments, option).is_some();
     let parameters = Parameters::new(arguments);

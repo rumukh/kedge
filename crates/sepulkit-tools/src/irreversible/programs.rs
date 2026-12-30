@@ -1,8 +1,10 @@
 //! What has to be known about programs to find the one that does the work: other names, and
 //! programs that only run others.
 
+use std::iter;
+
 use super::{
-    Language, code,
+    Language, base64, code,
     files::{Parameters, folders_of, moves, plain, value, values},
     rules::{is_in_local_cluster, words},
 };
@@ -135,6 +137,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("iex", "invoke-expression"),
     ("icm", "invoke-command"),
     ("saps start", "start-process"),
+    ("ii", "invoke-item"),
     ("irm", "invoke-restmethod"),
     ("iwr", "invoke-webrequest"),
     ("ni", "new-item"),
@@ -381,7 +384,12 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         "-u -g -p -C -D -h -r -t -T -U --user --group --chdir",
         0,
     ),
-    ("env cross-env", "", "-u -C --unset --chdir", 0),
+    (
+        "env cross-env cross-env-shell",
+        "",
+        "-u -C --unset --chdir",
+        0,
+    ),
     (
         "command builtin exec nohup setsid winpty busybox toybox caffeinate corepack",
         "",
@@ -429,7 +437,18 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         "-I -n -P -L -d -a -E -s --max-args --max-procs --delimiter --arg-file",
         0,
     ),
-    ("parallel", "", "-j --jobs", 0),
+    (
+        "parallel",
+        "",
+        "-a -C -d -E -I -j -J -l -L -n -N -P -s -S --arg-file --arg-file-sep --arg-sep --basefile --bf \
+         --block --block-size --colsep --compress-program --delay --delimiter --env --eof --halt \
+         --halt-on-error --header --id --jobs --joblog --limit --load --max-args --max-chars \
+         --max-lines --max-procs --max-replace-args --memfree --memsuspend --nice --profile --recend \
+         --recstart --res --results --retries --return --rpl --semaphorename --semaphoretimeout \
+         --seqreplace --slf --sshdelay --sshlogin --sshloginfile --st --tagstring --tempdir --template \
+         --termseq --tf --timeout --tmpdir --transferfile --trc --trim --wd --workdir",
+        0,
+    ),
     (
         "npx bunx pnpx uvx",
         "",
@@ -446,8 +465,8 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     (
         "uv poetry pdm hatch pipenv rye pixi pipx",
         "run",
-        "--with --python -p --package --from --group --only-group --extra --directory --project \
-         --env-file -e",
+        "--with --python -p --package --from --spec --group --only-group --extra --directory \
+         --project --env-file -e",
         0,
     ),
     ("deno", "run", "", 0),
@@ -464,8 +483,13 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     ("mise", "exec|x", "", UP_TO_DASHES),
     ("asdf", "exec", "", 0),
     ("volta fnm", "exec|run", "--using --node --npm", 0),
-    ("systemd-run", "", "-u -p --unit --property --slice", 0),
-    ("dotenv", "", "-e -f -c", 0),
+    (
+        "systemd-run",
+        "",
+        "-u -p -E --unit --property --slice --setenv",
+        0,
+    ),
+    ("dotenv", "", "-e -f -c -v", 0),
     ("direnv", "exec", "", 1),
     (
         "wsl",
@@ -501,6 +525,7 @@ const INTERPRETERS: &[(&str, &str)] = &[
         "-r --require --import --loader --experimental-loader --env-file -P --project",
     ),
     ("ruby", "-I -r -C -E"),
+    ("perl", "-I"),
     ("php", "-d"),
 ];
 
@@ -532,7 +557,7 @@ const PACKAGE_MANAGERS: &[(&str, &str)] = &[
 
 /// Whether a program puts the words together again and gives them to a shell.
 pub fn takes_script(name: &str) -> bool {
-    ["tmux", "watch"].contains(&name)
+    ["tmux", "watch", "cross-env-shell"].contains(&name)
 }
 
 /// The folder in which a program starts another one, if its own arguments say so.
@@ -573,7 +598,7 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
         _ => {}
     }
     if let Some(script) = script(name, arguments) {
-        return Some(without_dot(script.into()));
+        return Some(script);
     }
     if let Some(line) = from_project(name, arguments) {
         return Some(without_dot(line));
@@ -602,10 +627,18 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     }
     let is_it = |names: &str| names.split(' ').any(|wrapper| wrapper == name);
     let mut known = WRAPPERS.iter().filter(|(names, ..)| is_it(names));
-    let line = known.find_map(|(_, word, values, own)| behind(arguments, word, values, *own))?;
-    Some(match ["command", "builtin", "time"].contains(&name) {
-        true => line.into(),
-        false => without_dot(line.into()),
+    // `env A=B program`. For all others, it's part of what they run.
+    let takes_variables = "env cross-env cross-env-shell sudo doas time"
+        .split(' ')
+        .any(|it| it == name);
+    let line = known.find_map(|(_, word, values, own)| {
+        behind(arguments, word, values, *own, takes_variables)
+    })?;
+    Some(match name {
+        "command" | "builtin" | "time" => line.into(),
+        "deno" => as_file(line),
+        "uv" if line.first().is_some_and(|it| it.ends_with(".py")) => as_file(line),
+        _ => without_dot(line.into()),
     })
 }
 
@@ -615,6 +648,7 @@ fn behind<'a>(
     word: &str,
     values: &str,
     mut own: usize,
+    takes_variables: bool,
 ) -> Option<&'a [String]> {
     let mut rest = arguments;
     let mut word = Some(word).filter(|word| !word.is_empty());
@@ -626,8 +660,8 @@ fn behind<'a>(
             continue;
         } else if first == "--" && own == UP_TO_DASHES {
             own = 0;
-        } else if is_option(first) || first.contains('=') {
-            // `env A=B program` as well. No program has such a name.
+        } else if is_option(first) || takes_variables && first.contains('=') {
+            // It's for the program that starts the other one.
         } else if word.is_some() {
             return None;
         } else if own > 0 {
@@ -808,24 +842,49 @@ pub fn takes_next<'a>(options: &'a str, argument: &str) -> Option<&'a str> {
     })
 }
 
+/// What a shell or an interpreter gets as its script is a file, also without a folder in front of it.
+pub fn as_file(line: &[String]) -> Vec<String> {
+    let mut line = without_dot(line.to_vec());
+    if let Some(file) = line.first_mut()
+        && !file.contains(['/', '\\'])
+    {
+        file.insert_str(0, "./");
+    }
+    line
+}
+
+/// Whether an interpreter gets a file, and nothing through the pipe.
+pub fn has_file(name: &str, arguments: &[String]) -> bool {
+    let is_it = |names: &str| names.split(' ').any(|it| it == name);
+    let known = INTERPRETERS.iter().find(|(names, _)| is_it(names));
+    let values = known.map_or("", |(_, values)| *values);
+    let given = plain(arguments, values);
+    given.first().is_some_and(|file| file != "-") && arguments.iter().all(|it| it != "-")
+}
+
 /// The script that an interpreter runs, or `python -m module`, with its arguments.
-fn script<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
+fn script(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     let (_, values) = INTERPRETERS
         .iter()
         .find(|(names, _)| names.split(' ').any(|interpreter| interpreter == name))?;
     let mut rest = arguments;
     while let [first, others @ ..] = rest {
+        if name == "python"
+            && let Some(module) = code::module(first)
+        {
+            let module = Some(module.to_owned()).filter(|module| !module.is_empty());
+            return Some(module.into_iter().chain(others.iter().cloned()).collect());
+        }
         match first.as_str() {
-            "-m" if name == "python" => return Some(others),
             // The code is among the arguments, or it comes through the pipe. The last two only look
             // for mistakes in it.
             "-" | "-c" | "-e" | "-p" | "--eval" | "--print" | "--check" | "-l" => return None,
             option if takes_next(values, option).is_some() => {
                 rest = others.get(1..).unwrap_or_default();
             }
-            option if code::is_before_code(name, option) => return None,
+            option if code::behind(name, option).is_some() => return None,
             option if is_option(option) => rest = others,
-            _ => return Some(rest),
+            _ => return Some(as_file(rest)),
         }
     }
     None
@@ -910,6 +969,45 @@ pub fn sepulkit_from_cargo(arguments: &[String], folder: &str) -> Option<Vec<Str
     (is_run && names.iter().any(is_sepulkit)).then(|| [&["sepulkit".to_owned()], rest].concat())
 }
 
+/// In the old PowerShell, `curl` and `wget` are only other names of `Invoke-WebRequest`.
+pub fn is_web_request(arguments: &[String]) -> bool {
+    const OWN: [&str; 3] = ["-outfile", "-uri", "-usebasicparsing"];
+    arguments
+        .iter()
+        .any(|it| OWN.contains(&&*it.to_lowercase()))
+}
+
+/// The folders in `PATH`. On Windows, a script for bash can have both signs in it: `C:/a:C:/b;C:/c`
+pub fn folders_in(path: &str) -> impl Iterator<Item = &str> {
+    let mut rest = path;
+    iter::from_fn(move || {
+        let has_drive = |rest: &str| {
+            let after = rest.strip_prefix(|it: char| it.is_ascii_alphabetic());
+            after.is_some_and(|after| after.starts_with(":/") || after.starts_with(":\\"))
+        };
+        let start = if has_drive(rest) { 2 } else { 0 };
+        let end = rest[start..].find([':', ';']).map(|at| start + at);
+        let folder = &rest[..end.unwrap_or(rest.len())];
+        let is_over = rest.is_empty();
+        rest = end.map_or("", |end| &rest[end + 1..]);
+        (!is_over).then_some(folder)
+    })
+}
+
+/// A command of `parallel` with `{}` at each place that gets an item.
+pub fn with_items(command: &str) -> String {
+    let parts = ["{.}", "{/}", "{//}", "{/.}"].map(Into::into);
+    let numbers = (1..10).map(|number| format!("{{{number}}}"));
+    let mut command = command.to_owned();
+    for place in parts.into_iter().chain(numbers) {
+        command = command.replace(&place, "{}");
+    }
+    if !command.contains("{}") {
+        command.push_str(" {}");
+    }
+    command
+}
+
 /// Puts arguments together to a line for a shell. Those with spaces get quotes.
 pub fn joined(line: &[String], quote: char) -> String {
     let quoted = line.iter().map(|argument| {
@@ -944,7 +1042,10 @@ pub fn bash_script(arguments: &[String]) -> Script<'_> {
             break;
         }
         rest = others;
-        if first.starts_with("--") {
+        if first == "--" {
+            // `sh -s -- -c x`
+            break;
+        } else if first.starts_with("--") {
             continue;
         }
         if first == "-n" {
@@ -981,7 +1082,9 @@ pub fn powershell_script<'a>(name: &str, arguments: &'a [String]) -> Script<'a> 
         } else if is("command") {
             break;
         } else if is("encodedcommand") || option == "ec" {
-            let code = others.first().and_then(|code| from_base64(code));
+            let code = others
+                .first()
+                .map(|code| base64::decoded(code).unwrap_or(code.clone()));
             return Script::Text(code.unwrap_or_default(), &[]);
         } else if is("file") {
             return Script::File(rest);
@@ -1015,32 +1118,6 @@ pub fn powershell_script<'a>(name: &str, arguments: &'a [String]) -> Script<'a> 
         }
         _ => Script::Text(rest.join(" "), &[]),
     }
-}
-
-/// Reads the script of `-EncodedCommand`, which is UTF-16 in Base64.
-fn from_base64(code: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let mut bits = 0_u32;
-    let mut count = 0;
-    for byte in code.trim_end_matches('=').bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        bits = bits << 6 | u32::from(value);
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            bytes.push((bits >> count) as u8);
-        }
-    }
-    let (pairs, _) = bytes.as_chunks();
-    let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-    String::from_utf16(&units).ok()
 }
 
 /// Takes the arguments of `Start-Process` apart. Returns a program with its arguments, and the
@@ -1151,20 +1228,25 @@ mod tests {
             ("pnpm install", None),
             ("uv run --with x twine upload", Some("twine upload")),
             ("python -m twine upload", Some("twine upload")),
-            ("python -u x.py -m a", Some("x.py -m a")),
+            ("python -umtwine upload", Some("twine upload")),
+            ("python -mtwine upload", Some("twine upload")),
+            ("python .", Some("./program")),
+            ("perl -I a x b", Some("./x b")),
+            ("perl -ne'a' x", None),
+            ("python -u x.py -m a", Some("./x.py -m a")),
             ("python -c x", None),
             ("python -uc x", None),
-            ("python -uW a x.py b", Some("x.py b")),
+            ("python -uW a x.py b", Some("./x.py b")),
             ("node -pe x", None),
-            ("ruby -wE a x.rb b", Some("x.rb b")),
+            ("ruby -wE a x.rb b", Some("./x.rb b")),
             ("php -nr x", None),
             ("python - x", None),
             ("node --check x.js", None),
             ("sshpass -p x ssh a", Some("ssh a")),
             ("node --import tsx a/x.mts b", Some("a/x.mts b")),
             ("node -e x", None),
-            ("php artisan x", Some("artisan x")),
-            ("deno run -A x.ts", Some("x.ts")),
+            ("php artisan x", Some("./artisan x")),
+            ("deno run -A x.ts", Some("./x.ts")),
             ("yarn --cwd a vite build", Some("vite build")),
             ("yarn run -T vite build", Some("vite build")),
             ("yarn workspace a vite build", Some("yarn vite build")),
@@ -1318,6 +1400,5 @@ mod tests {
             let script = powershell_script(&words[0], &words[1..]);
             assert_eq!(show(script), expected, "{line}");
         }
-        assert_eq!(from_base64("not base64!"), None);
     }
 }

@@ -277,6 +277,10 @@ jobs:
       - name: Leave out what nobody has
         shell: bash
         run: "[ ! -f both/before/none.txt ] || rm -r both/before"
+      # Whoever gets a warning about a virus can't use it.
+      - name: Let Defender look at it
+        shell: pwsh
+        run: installer\scan.ps1 -Folder both\first
       - name: Change it while the window is on another virtual desktop
         shell: pwsh
         run: installer\test-desktops.ps1 -Folder both -Results C:\Test\results
