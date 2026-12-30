@@ -177,6 +177,8 @@ pub struct Transcript {
     /// The user is looking at an image above all of this, and then goes on at the same place. See
     /// [`Self::has_come_back`].
     comes_back: bool,
+    /// See [`Self::set_run`].
+    is_run: bool,
     /// One for each question that waits for an answer.
     guards: HashMap<Key, Guard<Key>>,
     bar: Bar,
@@ -291,6 +293,7 @@ impl Transcript {
             resting: None,
             current: None,
             comes_back: false,
+            is_run: false,
             guards: HashMap::new(),
             bar: Bar::default(),
             bounds: Bounds::default(),
@@ -785,6 +788,15 @@ impl Transcript {
     pub fn set_offers_all(&mut self, offers_all: bool, cx: &mut Context<Self>) {
         let changes = self.document.set_offers_all(offers_all);
         self.apply(&changes, cx);
+    }
+
+    /// Whether an automation has started this session. Then that button says that it's only for this run.
+    pub fn set_run(&mut self, is_run: bool) {
+        self.is_run = is_run;
+    }
+
+    pub(crate) fn is_run(&self) -> bool {
+        self.is_run
     }
 
     /// Allows what the agent asks for, as a click on the button does, and only if that would
