@@ -66,9 +66,15 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.moments.push_back((key, moment));
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // An agent can fail as soon as it works. Timers that start together end in any order, so
+                // each of them stands for whatever has happened first.
+                let Some((key, moment)) = this.moments.pop_front() else {
+                    return;
+                };
                 if moment == Moment::Over {
                     // The user still hasn't seen what was there before an automation has begun.
                     let has_result = !this.is_only_an_automation(&key, cx);
