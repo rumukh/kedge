@@ -59,7 +59,7 @@ pub fn count<'a>(hosts: impl Iterator<Item = &'a Host>) -> (usize, usize) {
 
 fn runs_in<'a>(host: &'a Host, session: &str) -> impl Iterator<Item = &'a AutomationRunSummary> {
     let all = host.automations.iter().flat_map(|it| &it.entries);
-    let runs = all.flat_map(|entry| &entry.runs);
+    let runs = all.flat_map(|entry| &entry.runs).chain(&host.last_runs);
     runs.filter(move |run| run.primary_session.as_deref() == Some(session))
 }
 
@@ -535,7 +535,7 @@ const EXAMPLES: &str =
 #[cfg(test)]
 mod tests {
     use ahp_types::{notifications::PartialSessionSummary, state::AutomationState};
-    use sepulkit_link::automations::define;
+    use sepulkit_link::automations::{AUTOMATIONS, define};
     use serde_json::{Value, json};
 
     use super::*;
@@ -960,5 +960,21 @@ mod tests {
         let changes = changes.into();
         here.take(Update::SessionChanged { session, changes });
         assert_eq!(words(&here), None);
+    }
+
+    /// The host takes it out of the list as soon as it's done, and the notification comes a moment later.
+    #[test]
+    fn a_reminder_that_is_gone_has_still_said_something() {
+        let mut here = host(&[NEW]);
+        let said = json!({ "turn": "", "said": "Call Anna." });
+        let runs = [run("completed", Some(1), &said)];
+        here.take(all(vec![entry("tomorrow at 18:00", &runs, &json!({}))]));
+        let gone = here.automations.as_ref().unwrap().entries[0].clone();
+        let gone = json!({ "type": "automation/removed", "resource": gone.resource });
+        let gone = json!({ "channel": AUTOMATIONS, "action": gone, "serverSeq": 1 });
+        here.take(Update::Changed(serde_json::from_value(gone).unwrap()));
+        assert_eq!(count([&here].into_iter()), (0, 0));
+        let run = last_run(&here, "ahp-session:/1").unwrap();
+        assert_eq!(run.said, "Call Anna.");
     }
 }

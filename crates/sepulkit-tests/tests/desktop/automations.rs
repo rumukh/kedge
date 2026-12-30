@@ -97,6 +97,15 @@ pub const ALL: &[Test] = &[
             &["Again", "--when", when, "--session", session, &quiet],
         );
         sepulkit(&rig, &["run", "Again"]);
+        // These only run once, and as soon as they're done, they're not in the list any more.
+        rig.wait_for_file("again");
+        let once = ["--when", "every minute", "--once", "--if", "echo x"];
+        let there = ["--session", session, &quiet];
+        add(&rig, &[&["Once"][..], &once, &there].concat());
+        until_none(&rig, "Once");
+        let remind = prompt("Remind me", &[say("Call Anna.")]);
+        add(&rig, &[&["Anna"][..], &once, &[&remind]].concat());
+        until_none(&rig, "Anna");
         part.finish();
     }),
     ("automations_on_other_devices_are_there_too", || {
@@ -118,6 +127,20 @@ pub const ALL: &[Test] = &[
         });
     }),
 ];
+
+/// Waits until this one isn't in the list any more.
+#[cfg(windows)]
+fn until_none(rig: &Rig, name: &str) {
+    let start = std::time::Instant::now();
+    loop {
+        let all = String::from_utf8(sepulkit(rig, &[])).unwrap();
+        if !all.contains(name) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{all}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// Dialogs move for a moment when they come and go.
 const MOVE: Duration = Duration::from_millis(400);
@@ -347,6 +370,13 @@ async fn hear_of_it(app: &mut Driver) {
     until_ran(app, "Again").await;
     app.wait(Duration::from_secs(3)).await;
     assert_eq!(app.frame_now(|frame, _| frame.alerts().to_vec()), alerts);
+    tell_the_rig("again");
+    app.until_it("a second notification", |frame, _| frame.alerts().len() > 1)
+        .await;
+    let alerts = app.frame_now(|frame, _| frame.alerts().to_vec());
+    let alerts = alerts.iter().map(|it| (&*it.title, &*it.text));
+    let expected = [("News", "Two new issues."), ("Anna", "Call Anna.")];
+    assert_eq!(alerts.collect::<Vec<_>>(), expected);
 }
 
 async fn use_it_there(app: &mut Driver) {

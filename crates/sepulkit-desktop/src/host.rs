@@ -4,7 +4,7 @@
 //! nothing in here has to be saved.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     mem, thread,
     time::{Duration, Instant},
 };
@@ -14,9 +14,10 @@ use ahp_types::{
     actions::StateAction,
     common::Uri,
     state::{
-        AutomationEntry, AutomationState, ChatInteractivity, ChatState, ChatSummary,
-        ChildCustomization, Customization, CustomizationLoadState, DirectoryCustomization,
-        ModelSelection, ResponsePart, SessionModelInfo, SessionState, ToolCallState,
+        AutomationEntry, AutomationRunSummary, AutomationState, ChatInteractivity, ChatState,
+        ChatSummary, ChildCustomization, Customization, CustomizationLoadState,
+        DirectoryCustomization, ModelSelection, ResponsePart, SessionModelInfo, SessionState,
+        ToolCallState,
     },
 };
 use jiff::Timestamp;
@@ -45,6 +46,9 @@ pub const PATIENCE: Duration = Duration::from_secs(2);
 
 /// So much can happen while a connection is broken. More notifications at once would only annoy.
 const MOST_MOMENTS: usize = 3;
+
+/// So many runs are remembered of automations that are gone.
+const MOST_LAST_RUNS: usize = 20;
 
 /// Another device with a host.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +114,9 @@ pub struct Host {
     pub automations: Option<AutomationState>,
     /// It's a version that doesn't know what an automation is.
     pub lacks_automations: bool,
+    /// The last runs of automations that aren't in the list any more. What runs a single time leaves it at
+    /// once when it's done, and only then comes the notification about that.
+    pub last_runs: VecDeque<AutomationRunSummary>,
     pub sessions: Sessions,
     /// Those that the user has seen, as long as the host doesn't know that.
     seen: HashSet<Uri>,
@@ -166,6 +173,7 @@ impl Host {
             guests: None,
             automations: None,
             lacks_automations: false,
+            last_runs: VecDeque::new(),
             seen: HashSet::new(),
             open: HashMap::new(),
             chats: HashMap::new(),
@@ -431,6 +439,15 @@ impl Host {
             return vec![News::Chat(channel.to_owned())];
         }
         if let Some(automations) = self.automations.as_mut().filter(|_| channel == AUTOMATIONS) {
+            if let StateAction::AutomationRemoved(gone) = action {
+                let mut all = automations.entries.iter_mut();
+                let gone = all.find(|entry| entry.resource == gone.resource);
+                self.last_runs
+                    .extend(gone.and_then(|it| it.runs.drain(..).next()));
+                while self.last_runs.len() > MOST_LAST_RUNS {
+                    self.last_runs.pop_front();
+                }
+            }
             apply_action_to_automation(automations, action);
             return vec![News::Automations];
         }
