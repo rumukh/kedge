@@ -34,32 +34,70 @@ async fn with_a_reminder(rig: &Rig, client: &mut Follower, steps: &[Step]) -> Ta
 }
 
 /// It fails, so there's something to see. If it goes on and has nothing to say after all, the session is back in the
-/// archive.
+/// archive. But if that's another reminder, there's still something to see.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_that_fails_brings_nothing_back_either() {
+    for goes_on in [true, false] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host_with(&[(RETRIES, "0")]);
+        let mut client = follow(&rig).await;
+        let fails = Step {
+            fail: 1,
+            error: Some(script::Failure::Rejected("No, thanks.".into())),
+            ..say(NOTHING)
+        };
+        let talk = with_a_reminder(&rig, &mut client, &[fails]).await;
+        set_clock(&rig, &at("08:59:59"));
+        let run = ran(&mut client, "anna", 1).await;
+        client
+            .until("the reason", has_stopped("daily", BROUGHT_BACK))
+            .await;
+        assert!(!is_archived(&client, &talk).await);
+
+        if goes_on {
+            let resume = json!({ "type": "chat/turnResume", "turnId": about(&run).turn });
+            act(&client, &talk.chat, resume).await;
+            client
+                .until("the archive", has_stopped("daily", ARCHIVED))
+                .await;
+            assert!(is_archived(&client, &talk).await);
+            continue;
+        }
+        let quiet = prompt("Quiet", &[say(NOTHING)]);
+        let quiet = define_in(&rig, &talk, "Quiet", "today at 10:00", &quiet);
+        add(&client, "quiet", quiet).await.unwrap();
+        set_clock(&rig, &at("09:59:59"));
+        let is_over = |it: &Follower| find(it, "quiet").is_none().then_some(());
+        client.until("the end of the other one", is_over).await;
+        later::settle(&mut client).await;
+        has_stopped("daily", BROUGHT_BACK)(&client).unwrap();
+        assert!(!is_archived(&client, &talk).await);
+    }
+}
+
+/// The user writes something while it's at work. It has nothing to say, but they go on there, so the session stays. That
+/// says nothing about what repeats.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_writes_next_to_a_reminder_keeps_the_session() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
-    rig.start_host_with(&[(RETRIES, "0")]);
+    rig.start_host();
     let mut client = follow(&rig).await;
-    let fails = Step {
-        fail: 1,
-        error: Some(script::Failure::Rejected("No, thanks.".into())),
-        ..say(NOTHING)
-    };
-    let talk = with_a_reminder(&rig, &mut client, &[fails]).await;
+    rig.hold("build");
+    let build = call("run", json!({ "id": "build" }));
+    let talk = with_a_reminder(&rig, &mut client, &[build, say(NOTHING)]).await;
     set_clock(&rig, &at("08:59:59"));
-    let run = ran(&mut client, "anna", 1).await;
+    rig.command("build").await;
+    let mine = prompt("What's that?", &[say("A reminder.")]);
+    client.prompt(&talk, "mine", &mine).await.unwrap();
+    rig.release("build");
+    assert_eq!(later::turn(&mut client, &talk, 2).await, "A reminder.");
     client
         .until("the reason", has_stopped("daily", BROUGHT_BACK))
         .await;
+    later::settle(&mut client).await;
     assert!(!is_archived(&client, &talk).await);
-
-    let resume = json!({ "type": "chat/turnResume", "turnId": about(&run).turn });
-    act(&client, &talk.chat, resume).await;
-    client
-        .until("the archive", has_stopped("daily", ARCHIVED))
-        .await;
-    assert!(is_archived(&client, &talk).await);
 }
 
 /// The host dies before it has saved what that means for the automation. So the next one finds it out from the session.

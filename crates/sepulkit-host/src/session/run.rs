@@ -459,9 +459,10 @@ impl Open {
     }
 
     /// Into the archive with this session. That would end what goes on in its background, so it waits
-    /// for that.
+    /// for that, and for whatever somebody still wants here.
     fn put_away(&mut self) {
-        let has_to_wait = !self.agent.agent().background().is_empty();
+        let agent = self.agent.agent();
+        let has_to_wait = !agent.is_done() || !agent.background().is_empty();
         self.marks.archive_later = has_to_wait;
         self.marks.archived_before_run &= has_to_wait;
         if mem::take(&mut self.marks.brought_back) {

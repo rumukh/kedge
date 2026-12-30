@@ -1116,8 +1116,9 @@ fn a_good_run_is_enough_to_let_it_go_on() {
 /// out, for example, and then it could only start for nobody.
 #[test]
 fn a_good_run_brings_nothing_back_that_has_stopped_for_another_reason() {
-    // What has happened before: nothing, it has only failed, or its session is in the archive.
-    for before in ["", "failed", "archived"] {
+    // What has happened before: nothing, it has only failed, its session is in the archive, or a reminder has
+    // brought that back.
+    for before in ["", "failed", "archived", "brought back"] {
         let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
         let lost = GrantId::new();
         let mut new = world.new_one("a", "every hour", in_session);
@@ -1125,11 +1126,15 @@ fn a_good_run_brings_nothing_back_that_has_stopped_for_another_reason() {
         world.tell(Event::Add(Box::new(new))).unwrap();
         match before {
             "failed" => world.agent.how = failure(Why::Other),
-            "archived" => world.archive(true),
+            "archived" | "brought back" => world.archive(true),
             _ => {}
         }
         world.go_on(SignedDuration::from_mins(310));
+        if before == "brought back" {
+            world.move_to(Whereabouts::BroughtBack);
+        }
         world.lose_device(lost);
+        world.archive(true);
         world.archive(false);
         let problem = Some(not_any_more(true));
         assert_eq!(world.one().problem, problem, "{before}");
@@ -1256,6 +1261,8 @@ fn a_higher_limit_brings_nothing_back_that_the_user_has_paused() {
         world.pause(id);
         world.agent.takes = SignedDuration::from_mins(70);
         world.run_by_hand(id, "1", None).unwrap();
+        world.go_on(SignedDuration::from_mins(1));
+        world.pause(id);
         world.go_on_until(world.at("2027-01-04T17:00"));
         let (runs, cost) = state(&world);
         assert_eq!(runs, before.0 + 1);

@@ -73,8 +73,8 @@ pub struct Marks {
     /// If the user hadn't read everything before the last run, and that one has said nothing new.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unseen: Option<Unseen>,
-    /// Nobody needs this session any more. But something still goes on in its background, and the archive
-    /// would end that.
+    /// Nobody needs this session any more. But something still goes on here, maybe in the background, and the
+    /// archive would end that.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archive_later: bool,
     /// The agent that has started this session, if it was one.
