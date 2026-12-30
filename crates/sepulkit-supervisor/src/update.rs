@@ -92,7 +92,7 @@ impl Updater {
 }
 
 /// The last thing that `sepulkit` says is why it has failed. Before that, it says what it does.
-fn problem_in(notes: &str) -> String {
+pub fn problem_in(notes: &str) -> String {
     let last = notes.lines().rfind(|line| !line.trim().is_empty());
     let last = last.map(|line| line.strip_prefix("sepulkit: ").unwrap_or(line));
     last.unwrap_or("Nobody knows why it has failed.").to_owned()

@@ -51,6 +51,8 @@ Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a
 | The channel `x-sepulkit-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, what the host may do by itself, which version of Sepulkit runs, and restarting the host |
 | `x-sepulkit/changeVersion` and `x-sepulkit/decideChange` | [Changing Sepulkit to another version](design.md#handover-to-a-new-version), and what to do about commands that are still running. If another version has come in since the client looked, nothing happens, and the answer says which one. How it goes on is in the state of the host, and clients connect again to the next one |
 | `x-sepulkit/lookForUpdate` and `x-sepulkit/update` | Whether there's a later release of Sepulkit for the host's computer, and changing to it. The host downloads it itself. The answer to `x-sepulkit/update` only comes when everything is over, and by then, another host is usually there. So the client asks that one again, as after every lost connection, and the ID says which update it was |
+| `x-sepulkit/searchWeb` | What [the search of the web](design.md#the-web) finds. Only the host has the sign-in for it |
+| `x-sepulkit/openPage` | A page of the web as text, the way the host's computer gets it, for example at its `localhost`. It's for other devices. On the host's computer, clients do that without the host |
 | `x-sepulkit/windowWorks` | That the desktop app shows a chat. A new version has to prove that if there was a window before |
 | The channel `x-sepulkit-devices://`, with `x-sepulkit/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do. When one of them loses rights, the answer says what it had set going, because that ends then |
 | `x-sepulkit/addressesChanged`, for other devices | Where the host can be reached from now on |
@@ -59,7 +61,7 @@ Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a
 | `rests` in `initialize` and `reconnect` | That a client may say nothing for an hour, because its device sleeps. The host says `silence` then, in seconds. Each device has only one such connection, and the last one counts |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, which images a call shows to the user, where in an answer an image belongs and how large it is, what a notification is about, and what a turn costs |
 
-`crates/sepulkit-link/src/extension.rs`, `extensions.rs`, `choices.rs`, `devices.rs` and `versions.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
+`crates/sepulkit-link/src/extension.rs`, `extensions.rs`, `choices.rs`, `devices.rs`, `versions.rs` and `web.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
 
 ### Extensions
 

@@ -14,6 +14,7 @@
 //!   [`take_back`]: what ends when one of them loses its rights.
 //! - [`handover`]: how it goes on in another version of Sepulkit. [`updates`]: how another device gets
 //!   this one to the latest release.
+//! - [`web`]: what agents and users look up.
 //!
 //! [`show`] and [`prompts`] translate between Sepulkit's agent and AHP.
 //!
@@ -56,6 +57,7 @@ mod sign_in;
 mod start;
 mod take_back;
 mod updates;
+mod web;
 mod websocket;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -69,12 +71,14 @@ pub use self::{
     program::main,
     sign_in::{Account, SignedIn, User},
     start::{main_with, main_with_check},
+    web::Search,
 };
 
 /// What a host works with. Tests use others.
 pub struct Parts {
     pub models: Arc<dyn ModelProvider>,
     pub account: Arc<dyn Account>,
+    pub search: Arc<dyn Search>,
     /// What users should know while they wait for the first list of models.
     pub first_use: &'static str,
     /// Without the one for extensions, which comes last.

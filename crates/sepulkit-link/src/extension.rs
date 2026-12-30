@@ -31,6 +31,7 @@
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Sepulkit runs |
 //! | Everything in [`versions`](crate::versions) | Changing Sepulkit itself while it runs |
+//! | Everything in [`web`](crate::web) | Looking something up on the web. Only the host has the sign-in for the search |
 
 use std::collections::{BTreeMap, HashMap};
 

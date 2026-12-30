@@ -8,6 +8,7 @@ mod logs;
 mod replies;
 mod requests;
 mod scenario;
+mod search;
 mod server;
 mod sign_in;
 

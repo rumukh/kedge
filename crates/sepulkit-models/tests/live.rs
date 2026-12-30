@@ -28,7 +28,10 @@ use sepulkit_core::{
     model::{Asked, ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
     tool::ToolSpec,
 };
-use sepulkit_models::{Provider, copilot::Copilot};
+use sepulkit_models::{
+    Provider,
+    copilot::{Copilot, Search},
+};
 use serde_json::{Value, json};
 
 /// Cheap ones for each API.
@@ -240,6 +243,26 @@ fn show(model: &str, reply: &AssistantMessage, first: Duration, all: Duration) {
         first.as_secs_f64(),
         all.as_secs_f64(),
     );
+}
+
+/// GitHub doesn't document its search, so this shows whether it's still as Sepulkit expects it. It costs
+/// nothing.
+#[tokio::test]
+#[ignore = "needs a Copilot sign-in"]
+async fn the_web_can_be_searched() {
+    let copilot = Copilot::new(env::temp_dir().join("sepulkit-live"));
+    let search = Search::new(copilot).unwrap();
+    for question in ["What does tokio::select! do?", "What is new in Rust?"] {
+        let start = Instant::now();
+        let found = search.find(question).await.unwrap();
+        println!("{question} {:.1} s", start.elapsed().as_secs_f64());
+        for page in &found.pages {
+            println!("{page:#?}");
+            assert!(!page.title.is_empty() && page.address.starts_with("https://"));
+            assert!(page.seen.is_some() && !page.text.is_empty());
+        }
+        assert!(!found.pages.is_empty() && found.other.is_none());
+    }
 }
 
 #[tokio::test]

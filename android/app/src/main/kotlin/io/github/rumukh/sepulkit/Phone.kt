@@ -60,6 +60,9 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** The last one that was looked at is at the end. */
     private val conversations = LinkedHashMap<SessionKey, Conversation>()
 
+    /** How many screens show a conversation. While one comes and another one goes, that's two. */
+    private val screens = HashMap<SessionKey, Int>()
+
     /** Those on the screen. While one comes and another one goes, that's two. */
     private val opened = HashMap<PanelKey, Panel>()
 
@@ -77,19 +80,18 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     fun open(session: SessionKey, folder: String? = null): Conversation {
         val conversation = conversations.remove(session) ?: Conversation(session, pictures, send)
         conversations[session] = conversation
-        val others = conversations.values.filter { it != conversation && !it.isOpen }
+        screens[session] = (screens[session] ?: 0) + 1
+        val others = conversations.values.filter { it.key !in screens }
         others.dropLast(KEPT).forEach { conversations.remove(it.key) }
-        conversation.isOpen = true
         send(Order.Open(session, folder))
         return conversation
     }
 
+    /** One screen doesn't show it any more. If another one does, news still have to get there. */
     fun close(session: SessionKey) {
-        conversations[session]?.let {
-            it.save()
-            it.isOpen = false
-        }
-        send(Order.Close(session))
+        conversations[session]?.save()
+        val others = (screens.remove(session) ?: 1) - 1
+        if (others > 0) screens[session] = others else send(Order.Close(session))
     }
 
     fun panel(key: PanelKey) = Panel(key, pictures, send)
@@ -130,7 +132,7 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             is Show.Panel -> opened[show.panel]?.take(show.state)
             // Whoever comes there later sees it in the conversation.
             is Show.Suggested ->
-                if (conversations[show.panel.session]?.isOpen == true) suggested = show
+                if (show.panel.session in screens) suggested = show
             is Show.Problem -> say(Word(show.text))
             is Show.NotSaved -> notSaved = show.problem
             // These are for the background, see there.
@@ -174,7 +176,6 @@ class Conversation(
     /** Where the user was the last time. The view has to go there before it shows anything. */
     var place: Place? by mutableStateOf(null)
 
-    var isOpen = false
 
     /** The next change is what the user wants to see. */
     private var staysHere = false

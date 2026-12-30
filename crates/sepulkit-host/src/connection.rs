@@ -53,6 +53,7 @@ use sepulkit_link::{
     pipe::{self, LONGEST_REQUEST, Lines, Moment, Stream, Traffic},
     remote::key::DeviceId,
     versions::{self, ChangeVersion, DecideChange, UpdateSepulkit, WindowWorks},
+    web::{OPEN_PAGE, OpenPage, SEARCH_WEB, SearchWeb},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -86,7 +87,7 @@ use crate::{
     rpc::{self, Fault, Frame, Incoming, RequestId},
     session::{Answer, Job, Part, Subscriber},
     take_back::take_back,
-    updates,
+    updates, web,
 };
 
 /// What a device can ask that may only watch.
@@ -621,6 +622,13 @@ impl Client {
         }
     }
 
+    fn asker(&self) -> web::Asker {
+        web::Asker {
+            device: self.who.device_that_acts(),
+            has_gone: self.outbox.end.clone(),
+        }
+    }
+
     fn leave(&mut self) {
         self.host.hub.disconnect(self.id);
         self.host.handover.left(self.id);
@@ -985,6 +993,24 @@ impl Client {
                 if let Some(reply) = reply.take() {
                     self.host.work.spawn(async move {
                         reply.send(updates::update(&host, &params, device).await);
+                    });
+                }
+            }
+            SEARCH_WEB => {
+                let params: SearchWeb = rpc::params(params)?;
+                let asker = self.asker();
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(web::search(&host, &params.question, asker).await);
+                    });
+                }
+            }
+            OPEN_PAGE => {
+                let params: OpenPage = rpc::params(params)?;
+                let asker = self.asker();
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(web::open(&host, &params, asker).await);
                     });
                 }
             }
