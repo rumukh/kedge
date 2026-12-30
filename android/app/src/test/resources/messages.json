@@ -206,14 +206,11 @@
       "isWatched": false
     },
     {
-      "do": "answer",
+      "do": "askAgain",
       "session": {
         "host": "3k9q-example",
         "session": "ahp-session:/example"
-      },
-      "question": 9,
-      "ticket": 2,
-      "allow": true
+      }
     },
     {
       "do": "stop",
@@ -438,6 +435,36 @@
       "do": "confirm",
       "number": 1,
       "isYes": true
+    },
+    {
+      "do": "answer",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "ticket": 2,
+      "answer": "deny"
+    },
+    {
+      "do": "answer",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "ticket": 2,
+      "answer": "allow"
+    },
+    {
+      "do": "answer",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "question": 9,
+      "ticket": 2,
+      "answer": "allowAll"
     },
     {
       "do": "inPanel",
@@ -1061,6 +1088,7 @@
         "place": "Server",
         "folder": "/home/example/code",
         "isTrusted": true,
+        "allowsAll": "here",
         "isNew": true,
         "isArchived": true,
         "model": "Example Large, high",
@@ -1160,6 +1188,39 @@
         "place": "",
         "folder": null,
         "isTrusted": null,
+        "allowsAll": "everywhere",
+        "isNew": false,
+        "isArchived": false,
+        "model": null,
+        "choice": null,
+        "price": null,
+        "turn": null,
+        "isAsking": false,
+        "isStopping": false,
+        "isThere": false,
+        "onlyWatched": null,
+        "trouble": null,
+        "isGone": false,
+        "isComing": false,
+        "since": null,
+        "notes": [],
+        "background": null,
+        "waiting": []
+      }
+    },
+    {
+      "show": "talk",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "talk": {
+        "title": "",
+        "project": null,
+        "place": "",
+        "folder": null,
+        "isTrusted": null,
+        "allowsAll": "no",
         "isNew": false,
         "isArchived": false,
         "model": null,
@@ -1995,6 +2056,7 @@
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": false,
+                "offersAll": true,
                 "known": "all",
                 "answer": true,
                 "problem": null
@@ -2007,6 +2069,7 @@
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": false,
+                "offersAll": false,
                 "known": "coming",
                 "answer": null,
                 "problem": null
@@ -2021,6 +2084,7 @@
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": false,
+                "offersAll": false,
                 "known": "failed",
                 "answer": null,
                 "problem": "Nobody answers."
@@ -2034,6 +2098,7 @@
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": true,
+                "offersAll": false,
                 "known": "hidden",
                 "answer": null,
                 "problem": null

@@ -18,6 +18,7 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.Density
+import io.github.rumukh.sepulkit.ui.AboutAllAllowed
 import io.github.rumukh.sepulkit.ui.Chosen
 import io.github.rumukh.sepulkit.ui.ConversationScreen
 import io.github.rumukh.sepulkit.ui.DevicesScreen
@@ -142,6 +143,24 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             val (session, about) = told.first() as Show.Talk
             val with = about.copy(background = background(isStopped))
             return phone(told + Show.Talk(session, with))
+        }
+
+        /** Nothing asks in this conversation. */
+        private fun phoneWithoutQuestions(allowsAll: AllowsAll, onlyWatched: String? = null): Phone {
+            val told = scene("reply")
+            val (session, about) = told.first() as Show.Talk
+            val with = about.copy(allowsAll = allowsAll, onlyWatched = onlyWatched)
+            return phone(told + Show.Talk(session, with))
+        }
+
+        /** Nor does anything in all others, so the question about the folder has other words. */
+        private fun newSessionWithoutQuestions(): Show.Talk {
+            val text =
+                "Do you trust what's in \"website\" on server? If you do, the agent follows its instructions. " +
+                    "If you don't, it doesn't. It never asks you before it does something, because you allow " +
+                    "all in all sessions."
+            val notes = listOf(Note(text, isObstacle = true, Way.Trust))
+            return newSession.copy(talk = newSession.talk.copy(allowsAll = AllowsAll.Everywhere, notes = notes))
         }
 
         /** The computers of [phone] need this. */
@@ -275,6 +294,33 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         Screen({ phoneWithBackground(isStopped = true) }) {
                             val session = (scene("reply").first() as Show.Talk).session
                             ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "all-allowed" to
+                        Screen({ phoneWithoutQuestions(AllowsAll.Here) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "all-allowed-watched" to
+                        Screen({
+                            val text = "From here, you can only watch the sessions on server."
+                            phoneWithoutQuestions(AllowsAll.Everywhere, text)
+                        }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "all-allowed-new" to
+                        Screen({ phone(listOf(newSessionWithoutQuestions())) }) {
+                            ConversationScreen(it, newSession.session, null, {}, {}, {}, {})
+                        },
+                    "about-all-allowed" to
+                        Screen({ phone() }) {
+                            val here = About(place = "server", allowsAll = AllowsAll.Here, isTrusted = false)
+                            val everywhere = here.copy(allowsAll = AllowsAll.Everywhere, isTrusted = true)
+                            Column(Modifier.background(look.background)) {
+                                AboutAllAllowed(here) {}
+                                AboutAllAllowed(everywhere) {}
+                                AboutAllAllowed(everywhere.copy(isNew = true)) {}
+                            }
                         },
                     "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },

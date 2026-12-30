@@ -44,6 +44,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.About
+import io.github.rumukh.sepulkit.AllowsAll
 import io.github.rumukh.sepulkit.Attaching
 import io.github.rumukh.sepulkit.Conversation
 import io.github.rumukh.sepulkit.Note
@@ -79,6 +80,7 @@ fun Composer(
             about.onlyWatched?.let {
                 val padding = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
                 return@Column Column(padding, Arrangement.spacedBy(12.dp)) {
+                    AllAllowed(about, askAgain = null)
                     about.background?.let { InBackground(it, conversation, canStop = false) }
                     Text(it, style = look.small)
                 }
@@ -93,6 +95,7 @@ fun Composer(
                 }
                 about.background?.let { InBackground(it, conversation, canStop = true) }
                 about.waiting.forEach { WaitingPrompt(it) { conversation.takeBack(it) } }
+                AllAllowed(about, conversation::askAgain)
                 Field(conversation, about, attaching, chooseModel)
             }
         }
@@ -119,7 +122,9 @@ fun NoteView(
                     Way.Trust -> {
                         // From then on, the agent runs commands without asking.
                         TextButton({ gate.pass { conversation.trust(true) } }) { Text("Trust this folder") }
-                        TextButton({ conversation.trust(false) }) { Text("Ask me every time") }
+                        val asks = conversation.about?.allowsAll == AllowsAll.No
+                        val no = if (asks) "Ask me every time" else "Don't trust it"
+                        TextButton({ conversation.trust(false) }) { Text(no) }
                     }
                     Way.Model -> TextButton(chooseModel) { Text("Choose a model") }
                     Way.Folder -> TextButton(chooseFolder) { Text("Choose a folder") }

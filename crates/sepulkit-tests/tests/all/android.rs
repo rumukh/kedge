@@ -20,6 +20,7 @@ use sepulkit_tests::script::{call, prompt, say};
 use serde_json::json;
 
 use crate::{
+    allow_all::risky,
     pair::{self, Line, Weather},
     phone::server_with_kit,
     rig::{Follower, Rig, Talk, hide_window},
@@ -54,6 +55,8 @@ impl Phone {
         // Somebody's own phone may be connected to this computer, too.
         assert!(name.starts_with("emulator-"), "{name} isn't an emulator");
         let phone = Self { name };
+        // The last test may have ended in the middle of something.
+        phone.shell(["cmd", "statusbar", "collapse"]);
         phone.shell(["pm", "clear", APP]);
         phone.start();
         phone
@@ -197,6 +200,17 @@ impl Phone {
 
     fn tap(&self, words: &str) {
         self.tap_at(self.find(words).middle);
+    }
+
+    /// The buttons of a question only count after somebody has had the time to read it.
+    fn tap_when_it_counts(&self, words: &str) {
+        self.until("a button that counts", |nodes| {
+            let mut nodes = nodes.iter();
+            nodes
+                .find(|node| node.text.starts_with(words) && node.is_enabled)
+                .map(drop)
+        });
+        self.tap(words);
     }
 
     fn tap_at(&self, (x, y): (i32, i32)) {
@@ -398,23 +412,33 @@ async fn somebody_pairs_and_answers_and_asks() {
     phone.pair(&there, &line, "Not at all").await;
     phone.find("Needs you");
     phone.tap("Write it down");
-    phone.until("a button that counts", |nodes| {
-        let mut nodes = nodes.iter();
-        nodes
-            .find(|node| node.text.starts_with("Allow on") && node.is_enabled)
-            .map(drop)
-    });
-    phone.tap("Allow on");
+    phone.tap_when_it_counts("Allow on");
     phone.find("It's done.");
     let written = std::fs::read_to_string(server.project().join("a.txt"));
     assert_eq!(written.unwrap(), "from the phone");
+
+    // By now, they're tired of saying yes. The second call doesn't ask any more.
+    there.prompt(&talk, "second", &risky("b")).await.unwrap();
+    phone.tap_when_it_counts("Allow all in this session");
+    phone.find("b is done.");
+    phone.tap("Allow all");
+    phone.tap("Ask me again");
+    phone.until("that it asks again", |nodes| {
+        let is_over = |node: &Node| node.text != "Allow all";
+        nodes.iter().all(is_over).then_some(())
+    });
+    let write = call("write", json!({ "path": "c.txt", "content": "x" }));
+    let text = prompt("Write once more", &[write, say("Then I won't.")]);
+    there.prompt(&talk, "third", &text).await.unwrap();
+    phone.tap_when_it_counts("Deny");
+    phone.find("Then I won't.");
 
     phone.tap("What should it do?");
     phone.write("Thanks a lot");
     phone.tap("Send");
     let turns = there.until("the prompt", |it| {
         let turns = &it.chat(&talk).turns;
-        (turns.len() == 2).then(|| turns[1].message.text.clone())
+        (turns.len() == 4).then(|| turns[3].message.text.clone())
     });
     assert_eq!(turns.await, "Thanks a lot");
 }

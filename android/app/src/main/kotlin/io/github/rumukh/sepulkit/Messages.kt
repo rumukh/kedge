@@ -134,8 +134,11 @@ sealed interface Order {
         val session: SessionKey,
         val question: Int,
         val ticket: Int,
-        val allow: Boolean,
+        val answer: io.github.rumukh.sepulkit.Answer,
     ) : Order
+
+    /** The agent should ask the user again, although everything is allowed here. */
+    @Serializable @SerialName("askAgain") data class AskAgain(val session: SessionKey) : Order
 
     @Serializable @SerialName("stop") data class Stop(val session: SessionKey) : Order
 
@@ -216,6 +219,15 @@ sealed interface Order {
     @Serializable
     @SerialName("confirm")
     data class Confirm(val number: Long, val isYes: Boolean) : Order
+}
+
+/** What the user says to a question. */
+@Serializable
+enum class Answer {
+    @SerialName("deny") Deny,
+    @SerialName("allow") Allow,
+    /** And everything else in this session from now on. */
+    @SerialName("allowAll") AllowAll,
 }
 
 /** A panel of an extension, in one session. */
@@ -616,6 +628,7 @@ data class About(
     val place: String = "",
     val folder: String? = null,
     val isTrusted: Boolean? = null,
+    val allowsAll: AllowsAll = AllowsAll.No,
     val isNew: Boolean = false,
     val isArchived: Boolean = false,
     val model: String? = null,
@@ -635,6 +648,16 @@ data class About(
     val background: Strip? = null,
     val waiting: List<Waiting> = emptyList(),
 )
+
+/** Whether nothing asks the user before it happens. */
+@Serializable
+enum class AllowsAll {
+    @SerialName("no") No,
+    /** Only in this session. */
+    @SerialName("here") Here,
+    /** In all sessions of the computer, unless the user has said something else about one of them. */
+    @SerialName("everywhere") Everywhere,
+}
 
 @Serializable data class Note(val text: String, val isObstacle: Boolean, val way: Way)
 
@@ -918,6 +941,8 @@ sealed interface Content {
     data class Choice(
         val device: String?,
         val isViewOnly: Boolean,
+        /** Besides yes and no, there's a yes to everything from now on. */
+        val offersAll: Boolean,
         val known: Known,
         val answer: Boolean?,
         val problem: String?,

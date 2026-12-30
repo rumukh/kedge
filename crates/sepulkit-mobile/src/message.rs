@@ -122,8 +122,10 @@ pub enum Order {
         session: SessionKey,
         question: u32,
         ticket: u32,
-        allow: bool,
+        answer: Answer,
     },
+    /// The agent should ask them again, although [everything is allowed](Talk::allows_all) here.
+    AskAgain { session: SessionKey },
     /// Stops the agent.
     Stop { session: SessionKey },
     /// Goes on after a failure.
@@ -266,6 +268,16 @@ pub enum Did {
         /// They have moved it. Otherwise, the rows have changed.
         is_moved: bool,
     },
+}
+
+/// What the user says to a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Answer {
+    Deny,
+    Allow,
+    /// And everything else in this session from now on.
+    AllowAll,
 }
 
 /// A row of a question that's on the screen, or a part of it.
@@ -664,6 +676,7 @@ pub struct Talk {
     /// Where it works there, the way in which people write it.
     pub folder: Option<String>,
     pub is_trusted: Option<bool>,
+    pub allows_all: AllowsAll,
     /// The device doesn't know it yet: the first prompt brings it into being.
     pub is_new: bool,
     pub is_archived: bool,
@@ -695,6 +708,18 @@ pub struct Talk {
     pub background: Option<Strip>,
     /// Prompts that the agent doesn't have yet, in the order in which it gets them.
     pub waiting: Vec<Waiting>,
+}
+
+/// Whether nothing asks the user before it happens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AllowsAll {
+    #[default]
+    No,
+    /// Only in this session.
+    Here,
+    /// In all sessions of the device, unless the user has said something else about one of them.
+    Everywhere,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
