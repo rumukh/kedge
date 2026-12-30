@@ -84,6 +84,16 @@ pub fn is_foreign(name: &[u8]) -> bool {
     matches!(name, b"svg" | b"math")
 }
 
+/// Whether what's in such a part of an image or a formula is HTML again.
+pub fn takes_html(name: &[u8]) -> bool {
+    let is_of_image = matches!(name, b"foreignobject" | b"desc" | b"title");
+    is_of_image
+        || matches!(
+            name,
+            b"mtext" | b"mi" | b"mn" | b"mo" | b"ms" | b"annotation-xml"
+        )
+}
+
 /// Whether such an element can't be in an image or a formula. If it seems to be, somebody has forgotten
 /// their end.
 pub fn breaks_out(name: &[u8]) -> bool {
@@ -109,7 +119,6 @@ pub fn ends_before(name: &[u8], next: &[u8]) -> bool {
         b"td" | b"th" => matches!(next, b"td" | b"th") || is_part_of_table(next),
         b"tr" => is_part_of_table(next),
         b"thead" | b"tbody" | b"tfoot" => next != b"tr" && is_part_of_table(next),
-        b"svg" | b"math" => breaks_out(next),
         b"a" => next == b"a",
         // This isn't in the rules. But otherwise, the whole page would be a heading if its end is missing.
         _ if is_heading(name) => {
@@ -123,10 +132,11 @@ pub fn ends_before(name: &[u8], next: &[u8]) -> bool {
 /// a list within an item has items of its own.
 pub fn keeps_open(around: &[u8], next: &[u8]) -> bool {
     match next {
+        _ if takes_html(around) => true,
         b"li" | b"dt" | b"dd" => is_list(around),
         b"td" | b"th" => matches!(around, b"tr" | b"table"),
         _ if is_part_of_table(next) => around == b"table",
-        _ => matches!(around, b"td" | b"th" | b"foreignobject"),
+        _ => matches!(around, b"td" | b"th"),
     }
 }
 
@@ -178,7 +188,8 @@ pub fn audience_of(tag: &Tag) -> Audience {
     match name {
         _ if is_one_of_several => return Audience::Everyone,
         b"script" | b"style" | b"template" | b"noscript" | b"svg" | b"canvas" | b"iframe"
-        | b"object" | b"audio" | b"video" | b"select" | b"datalist" | b"textarea" | b"button" => {
+        | b"object" | b"audio" | b"video" | b"select" | b"datalist" | b"textarea" | b"button"
+        | b"annotation-xml" | b"mphantom" => {
             return Audience::Browsers;
         }
         _ => {}
@@ -242,4 +253,43 @@ pub fn language_of(tag: &Tag) -> Option<String> {
     let is_name = |c: char| c.is_ascii_alphanumeric() || "+#-_.".contains(c);
     let says_something = !["none", "text", "plaintext", "default"].contains(&&*found);
     (says_something && found.len() < 20 && found.chars().all(is_name)).then_some(found)
+}
+
+/// So many are remembered. In real pages, it's less than a hundred.
+const MOST_OPEN: usize = 500;
+
+/// Elements that are open within another one, from the outside to the inside.
+#[derive(Default)]
+pub struct Nesting(Vec<Vec<u8>>);
+
+impl Nesting {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn has(&self, name: &[u8]) -> bool {
+        self.0.iter().any(|open| open == name)
+    }
+
+    pub fn inside_out(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.iter().rev().map(Vec::as_slice)
+    }
+
+    pub fn start(&mut self, name: &[u8]) {
+        while self.0.last().is_some_and(|last| ends_before(last, name)) {
+            self.0.pop();
+        }
+        if self.0.len() < MOST_OPEN {
+            self.0.push(name.to_owned());
+        }
+    }
+
+    /// Also ends everything within it. Returns whether it was there.
+    pub fn end(&mut self, name: &[u8]) -> bool {
+        let at = self.0.iter().rposition(|open| open == name);
+        if let Some(at) = at {
+            self.0.truncate(at);
+        }
+        at.is_some()
+    }
 }

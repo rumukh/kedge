@@ -68,6 +68,7 @@ impl Writer<'_> {
             match inside {
                 Some(inside) if is_number(inside) || inside.chars().nth(1).is_none() => {
                     self.text.remove(at);
+                    self.gap = Gap::Space;
                 }
                 Some(_) => self.push(")"),
                 // The source of the formula has taken its place.
@@ -77,20 +78,32 @@ impl Writer<'_> {
         if rest.is_empty() {
             return;
         }
-        // Only what's in front of the whole formula is apart from it.
-        if self.has_begun() {
-            self.gap = Gap::None;
+        self.keep_apart(rest);
+        // `2 3/4` isn't `23/4`.
+        let starts_group = matches!(rest, "(" | "root(");
+        if starts_group
+            && self
+                .text
+                .ends_with(|c: char| c.is_alphanumeric() || c == ')')
+        {
+            self.gap = self.gap.max(Gap::Space);
         }
         self.word(rest);
         if rest.ends_with('(') {
-            math.opened = Some(self.text.len() - 1);
+            // There may have been no room for it.
+            math.opened = self.text.len().checked_sub(1);
         }
     }
 
-    /// Whether something of the formula is there already.
-    fn has_begun(&self) -> bool {
+    /// After something without its parentheses, a name or a number has to be apart, as in `x^2 y`. Nothing
+    /// else has.
+    pub fn keep_apart(&mut self, next: &str) {
         let mut open = self.open.iter().rev();
         let formula = open.find(|open| matches!(open.does, Does::Formula));
-        formula.is_some_and(|formula| formula.at.is_some())
+        // What's in front of the whole formula is up to the page.
+        let has_begun = formula.is_some_and(|formula| formula.at.is_some());
+        if has_begun && !next.starts_with(|c: char| c.is_alphanumeric() || c.is_whitespace()) {
+            self.gap = Gap::None;
+        }
     }
 }

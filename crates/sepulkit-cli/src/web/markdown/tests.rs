@@ -99,7 +99,10 @@ fn code_is_exactly_as_it_is_there() {
         "```\none\ntwo three\n```",
     );
     // A column with numbers is only there to talk about its lines.
-    for numbers in ["<pre>1\n2</pre>", "<div>1</div><div>2</div>"] {
+    for numbers in [
+        "<pre>7\n8\n9\n10</pre>",
+        "<div>1</div><div>2</div><div>3</div>",
+    ] {
         check(
             &format!(
                 "Text<table><tr><td>{numbers}<td><pre class=language-c>int a;\n\n  a++;</pre></table>End"
@@ -107,6 +110,15 @@ fn code_is_exactly_as_it_is_there() {
             "Text\n\n```c\nint a;\n\n  a++;\n```\n\nEnd",
         );
     }
+    // But not each number is one of those.
+    check(
+        "<table><tr><td>404<td><pre>Not Found</pre><tr><td>500<td><pre>Oops</pre></table>",
+        "| 404 | `Not Found` |\n|---|---|\n| 500 | `Oops` |",
+    );
+    check(
+        "<table><tr><td>404<td><pre>a\nb</pre></table>",
+        "404\n\n`a`\n`b`",
+    );
     // In a real table, each cell has to fit into a line.
     check(
         "<table><tr><td><pre>a\nb</pre><td>A<tr><td>1<td><pre>c\nd</pre></table>",
@@ -180,8 +192,37 @@ fn a_formula_without_its_source_can_be_read_too() {
          <msub><mi>a</mi><mn>12</mn></msub><mroot><mi>x</mi><mn>3</mn></mroot><mtext> if </mtext>\
          <mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>0</mn></mtd></mtr><mtr><mtd><mn>2</mn></mtd></mtr>\
          </mtable></math>",
-        "∑_(i=1)^na_12root(x, 3) if 1, 0; 2",
+        "∑_(i=1)^n a_12 root(x, 3) if 1, 0; 2",
     );
+    // `2 3/4` isn't `23/4`.
+    let half = "<mfrac><mn>1</mn><mn>2</mn></mfrac>";
+    let squared = "<msup><mi>x</mi><mn>2</mn></msup>";
+    let sum = "<mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow>";
+    for (formula, expected) in [
+        (format!("<mn>3</mn>{half}{half}"), "3 1/2 1/2"),
+        (
+            format!("{half}<mfrac>{sum}<mi>c</mi></mfrac>"),
+            "1/2 (a+b)/c",
+        ),
+        (
+            format!("{squared}<mi>y</mi><mo>+</mo>{squared}<mo>+</mo>"),
+            "x^2 y+x^2+",
+        ),
+        (
+            format!("<msubsup><mo>∫</mo><mn>0</mn><mn>1</mn></msubsup><mn>2</mn>{squared}"),
+            "∫_0^1 2x^2",
+        ),
+        ("<mi>f</mi><mo>(</mo><mi>x</mi><mo>)</mo>".into(), "f(x)"),
+        (
+            format!("{squared}<mphantom><mi>no</mi></mphantom><annotation-xml>no</annotation-xml>"),
+            "x^2",
+        ),
+    ] {
+        check(
+            &format!("<p>So <math>{formula}</math>."),
+            &format!("So {expected}."),
+        );
+    }
     // The source takes the place of what's there already.
     check(
         "a <math><mfrac><mi>x</mi><annotation encoding=tex>\\frac{x}{2}</annotation></mfrac></math> b",
@@ -205,6 +246,11 @@ fn a_hidden_element_can_end_without_saying_so() {
          <p hidden>no<td>2<tbody hidden><tr><td>no<tbody><tr><td>3<td>4</table>",
         "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |",
     );
+    // The end of the inner table also ends its row and its cell.
+    check(
+        "<table><tr><td>A<td hidden><table><tr><td>no</table><td>B<td>C<tr><td>D<td>E</table>",
+        "| A | B | C |\n|---|---|---|\n| D | E |",
+    );
 }
 
 #[test]
@@ -215,9 +261,19 @@ fn an_image_or_a_formula_has_rules_of_its_own() {
         "# no\n\nOne\n\nTwo\n\nThree",
     );
     check("<p>One<svg><path><p>Two", "One\n\nTwo");
+    // Within a part of them, there can be HTML again.
     check(
-        "<p>One<svg><foreignObject><p>no</p></foreignObject><text>no</text></svg>Two",
+        "<p>One<svg><foreignObject><div>no<style><p></style></div></foreignObject><style/>no</svg>Two",
         "OneTwo",
+    );
+    check(
+        "<math alttext=a><mtext><span>no</span></mtext><mi>no</mi></math><p>One",
+        "$a$\n\nOne",
+    );
+    // The end of what's around them is also theirs.
+    check(
+        "<div>One<svg><g><svg><path></div><script>'</div>'; no()</script><div>Two</div>",
+        "One\nTwo",
     );
     check(
         "<math><mi>a</mi><p>One<title>So <b>",
@@ -226,6 +282,9 @@ fn an_image_or_a_formula_has_rules_of_its_own() {
     let page = "<p>One<script src='a.js'/></p><p/><p>Two</p>";
     let page = from_html(page, true, &Url::parse(ADDRESS).unwrap(), false);
     assert_eq!(page.text, "One\n\nTwo");
+    let page = "<table><tr><th/><th>A</th></tr><tr><td>1</td><td/></tr><tr><td>2</td><td>3</td></tr></table>";
+    let page = from_html(page, true, &Url::parse(ADDRESS).unwrap(), false);
+    assert_eq!(page.text, "|  | A |\n|---|---|\n| 1 |  |\n| 2 | 3 |");
 }
 
 #[test]
@@ -361,20 +420,37 @@ struct Author {
 }
 
 impl Author {
+    fn word(&mut self, is_shown: bool) -> String {
+        self.count += 1;
+        let word = format!("w{}", self.count);
+        if is_shown && self.hidden == 0 {
+            self.shown.push(word.clone());
+        }
+        word
+    }
+
     fn words(&mut self) {
         for _ in 0..=self.dice.roll(3) {
-            self.count += 1;
-            let word = format!("w{}", self.count);
-            let tag = ["", "", "", "b", "span", "code", "a href=x"][self.dice.roll(7)];
-            match tag.split(' ').next() {
-                Some(name @ ("b" | "span" | "code" | "a")) => {
-                    self.page += &format!(" <{tag}>{word}</{name}>");
+            let kind = self.dice.roll(12);
+            let word = self.word(kind > 2);
+            let words = match kind {
+                0 => format!("<svg><title/><style/><g><path d=x /><text>{word}</text></g></svg>"),
+                1 => format!("<svg><title>{word}</title><g></g></svg>"),
+                2 => format!(
+                    "<svg><foreignObject><div>{word}<p><b>x</b></div></foreignObject><title/></svg>"
+                ),
+                3 => {
+                    let other = self.word(true);
+                    format!("<math><mfrac><mi>{word}</mi><mtext>{other}</mtext></mfrac></math>")
                 }
-                _ => self.page += &format!(" {word}"),
-            }
-            if self.hidden == 0 {
-                self.shown.push(word);
-            }
+                4 => format!(" <b>{word}</b>"),
+                5 => format!(" <span>{word}</span>"),
+                6 => format!(" <code>{word}</code>"),
+                7 => format!(" <a href=x>{word}</a>"),
+                _ => format!(" {word}"),
+            };
+            self.page += &words;
+            self.page.push(' ');
         }
     }
 
@@ -446,7 +522,7 @@ fn every_word_of_a_page_comes_once_and_in_order() {
             hidden: 0,
         };
         // Without a word that everybody sees, the hidden ones would count.
-        author.words();
+        author.page = author.word(true);
         author.blocks(4);
         let text = convert(&author.page, true).text;
         let is_part = |c: char| c.is_ascii_alphanumeric();
@@ -538,6 +614,24 @@ fn no_nonsense_breaks_it() {
             assert!(read.is_ok(), "{seed}: {page}");
         }
     }
+}
+
+/// What's in several tables is written several times. That mustn't count as a long page.
+#[test]
+fn a_page_in_tables_is_whole() {
+    let tables = "<table><tr><td>".repeat(MOST_TABLES);
+    let page = convert(
+        &(tables + &"word ".repeat(400_000) + "</table>".repeat(MOST_TABLES).as_str() + "<p>End"),
+        false,
+    );
+    assert!(!page.is_cut && page.text.ends_with("word\n\nEnd"));
+    let wide = "<td colspan=50>x".repeat(20_000);
+    let page = convert(&format!("<table><tr>{wide}<tr>{wide}</table>End"), false);
+    assert!(!page.is_cut);
+    assert_eq!(
+        (page.text.matches('x').count(), page.text.contains('|')),
+        (40_000, false)
+    );
 }
 
 #[test]

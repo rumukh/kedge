@@ -150,7 +150,9 @@ async fn read_within(address: &str, all: bool, limits: Limits) -> Result<Page> {
         }
         // Strangers could make the user's own devices do something. But within the own network, one page
         // may lead to another.
-        if next.host() != url.host()
+        // Only `https` proves that it's still the same server.
+        let is_same = next.scheme() == "https" && next.host() == url.host();
+        if !is_same
             && Nearness::of(&next).await != Nearness::Far
             && Nearness::of(&url).await != Nearness::Near
         {

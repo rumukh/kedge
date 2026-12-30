@@ -14,7 +14,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     iter,
     mem::{replace, take},
     ops::Range,
@@ -41,8 +41,11 @@ const MOST_INDENTS: usize = 12;
 /// Tables within tables. Old pages use them to put things side by side.
 const MOST_TABLES: usize = 6;
 
-/// Any number can be in the page.
+/// For a single cell. Any number can be in the page.
 const MOST_COLUMNS: usize = 50;
+
+/// In columns. Nobody can read a table that's wider.
+const WIDEST: usize = 300;
 
 /// In bytes. A short page can still make a long text, for example with a list around each line of code.
 const LARGEST: usize = 10 << 20;
@@ -95,8 +98,8 @@ fn read(pieces: Pieces, mut writer: Writer) -> Page {
             Piece::End(name) => writer.end(&name),
             Piece::Text(text) => writer.text(&text),
         }
-        if writer.written > LARGEST {
-            writer.page.is_cut = true;
+        // From here on, nothing fits any more.
+        if writer.page.is_cut {
             break;
         }
     }
@@ -147,7 +150,7 @@ enum Does {
 /// Something that nobody gets. It ends with its own end, or with that of something around it.
 struct Hidden {
     name: Vec<u8>,
-    inside: HashMap<Vec<u8>, usize>,
+    inside: Nesting,
 }
 
 struct Indent {
@@ -181,6 +184,16 @@ struct Table {
     rows: Vec<Vec<Cell>>,
     /// Something in it doesn't fit into a row.
     is_layout: bool,
+    /// Code in the first row, behind something else.
+    listing: Option<Listing>,
+}
+
+/// Many pages show code in a table, with the numbers of its lines in front of it.
+struct Listing {
+    code: String,
+    language: Option<String>,
+    /// All of its cell, if there's nothing but the code in it.
+    cell: String,
 }
 
 struct Cell {
@@ -243,39 +256,44 @@ fn one_line(text: &str) -> String {
     visible(&words.join(" ")).into_owned()
 }
 
+impl Table {
+    /// The code, if this table is only there for the numbers of its lines.
+    fn only_listing(&mut self) -> Option<Listing> {
+        let listing = self.listing.take()?;
+        let [row] = &self.rows[..] else { return None };
+        let (code, others) = row.split_last()?;
+        let numbers = others.iter().flat_map(|cell| cell.text.split_whitespace());
+        let numbers = numbers.map(|number| number.trim_matches('`').parse());
+        let numbers: Vec<usize> = numbers.collect::<Result<_, _>>().ok()?;
+        let are_in_order = numbers.is_sorted_by(|one, next| one + 1 == *next);
+        let are_for_lines = numbers.len() >= listing.code.lines().count();
+        (code.text == listing.cell && are_in_order && are_for_lines).then_some(listing)
+    }
+
+    fn is_too_wide(&self) -> bool {
+        let width = |row: &Vec<Cell>| row.iter().map(|cell| cell.columns).sum::<usize>();
+        self.rows.iter().any(|row| width(row) > WIDEST)
+    }
+}
+
 impl Hidden {
     fn new(name: &[u8]) -> Self {
         Self {
             name: name.to_owned(),
-            inside: HashMap::new(),
+            inside: Nesting::default(),
         }
     }
 
-    fn start(&mut self, name: &[u8]) {
-        if let Some(count) = self.inside.get_mut(name) {
-            *count += 1;
-        } else if self.inside.len() < DEEPEST {
-            self.inside.insert(name.to_owned(), 1);
-        }
-    }
-
-    fn keeps_open(&self, next: &[u8]) -> bool {
-        let mut inside = self.inside.iter().filter(|(_, count)| **count > 0);
-        inside.any(|(name, _)| keeps_open(name, next))
+    /// Whether it ends where this one starts.
+    fn ends_before(&self, next: &[u8]) -> bool {
+        ends_before(&self.name, next) && !self.inside.inside_out().any(|it| keeps_open(it, next))
     }
 
     /// Whether it's over.
     fn end(&mut self, name: &[u8]) -> bool {
-        match self.inside.get_mut(name) {
-            Some(count) if *count > 0 => {
-                *count -= 1;
-                false
-            }
-            _ => name == self.name || holds_others(name),
-        }
+        !self.inside.end(name) && (name == self.name || holds_others(name))
     }
 }
-
 impl<'a> Writer<'a> {
     fn new(address: &'a Url, all: bool) -> Self {
         Self {
@@ -305,13 +323,18 @@ impl<'a> Writer<'a> {
     // What the page says.
 
     fn start(&mut self, tag: &Tag) {
+        self.start_element(tag);
+        if tag.is_closed && !is_void(&tag.name) {
+            self.end(&tag.name);
+        }
+    }
+
+    fn start_element(&mut self, tag: &Tag) {
         let name = tag.name.as_slice();
-        let is_single = is_void(name) || tag.is_closed;
         if let Some(hidden) = &mut self.hidden {
-            let is_over = !hidden.keeps_open(name) && ends_before(&hidden.name, name);
-            if !is_over {
-                if !is_single {
-                    hidden.start(name);
+            if !hidden.ends_before(name) {
+                if !is_void(name) {
+                    hidden.inside.start(name);
                 }
                 return;
             }
@@ -321,7 +344,7 @@ impl<'a> Writer<'a> {
         if self.is_hidden(tag) {
             self.end_before(name);
             self.begin(gap_of(name));
-            if !is_single {
+            if !is_void(name) {
                 self.hidden = Some(Hidden::new(name));
             }
             return;
@@ -335,7 +358,7 @@ impl<'a> Writer<'a> {
         // A list within an item belongs to the text before it.
         let is_nested = is_list(name) && !self.indents.is_empty();
         self.begin(if is_nested { Gap::Line } else { gap_of(name) });
-        if is_single {
+        if is_void(name) {
             return self.single(tag);
         }
         let is_too_deep = self.open.len() == DEEPEST;
@@ -404,9 +427,12 @@ impl<'a> Writer<'a> {
             }
             return;
         }
-        // Between its parts, that only makes the page easier to write.
-        if self.is_in_formula() && text.trim_ascii().is_empty() {
-            return;
+        if self.is_in_formula() {
+            // Between its parts, that only makes the page easier to write.
+            if text.trim_ascii().is_empty() {
+                return;
+            }
+            self.keep_apart(text);
         }
         let mut rest = text;
         loop {
@@ -734,6 +760,7 @@ impl<'a> Writer<'a> {
             Does::Table => return self.end_table(),
             Does::Heading if open.at.is_none() => self.heading = None,
             Does::Math(_) => return self.end_math(&mut open),
+            Does::Formula if open.at.is_some() => return self.gap = Gap::None,
             Does::Link { image, .. } if open.at.is_none() => {
                 if let Some(image) = image.take() {
                     self.word(&image);
@@ -773,8 +800,10 @@ impl<'a> Writer<'a> {
     }
 
     fn surround(&mut self, at: usize, before: &str, after: &str) {
-        self.text.insert_str(at, before);
-        self.push(after);
+        if self.has_room(before.len() + after.len()) {
+            self.text.insert_str(at, before);
+            self.text.push_str(after);
+        }
     }
 
     fn end_heading(&mut self, at: usize) {
@@ -814,9 +843,10 @@ impl<'a> Writer<'a> {
             let start = at + heading;
             let end = text[heading..].find('\n');
             let end = end.map_or(self.text.len(), |end| start + end);
-            self.written += address.len();
-            self.text.insert_str(end, &format!("]({address})"));
-            self.text.insert(start, '[');
+            if self.has_room(address.len() + "[]()".len()) {
+                self.text.insert_str(end, &format!("]({address})"));
+                self.text.insert(start, '[');
+            }
         }
         self.known.insert(address);
     }
@@ -869,13 +899,27 @@ impl<'a> Writer<'a> {
         if text.is_empty() {
             return;
         }
-        if !self.cells.is_empty() && !self.is_listing(text) {
-            for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                self.begin(Gap::Line);
-                self.word(&format!("`{}`", line.trim_end()));
-            }
-            return self.begin(Gap::Line);
+        if self.cells.is_empty() {
+            return self.write_code(text, language);
         }
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            self.begin(Gap::Line);
+            self.word(&format!("`{}`", line.trim_end()));
+        }
+        self.begin(Gap::Line);
+        if let Some(table) = self.tables.last_mut()
+            && let [row] = &table.rows[..]
+            && !row.is_empty()
+        {
+            table.listing = Some(Listing {
+                code: text.to_owned(),
+                language,
+                cell: self.text.clone(),
+            });
+        }
+    }
+
+    fn write_code(&mut self, text: &str, language: Option<String>) {
         let marks = text.split(|c| c != '`').map(str::len).max();
         let fence = "`".repeat(marks.unwrap_or(0).clamp(2, 20) + 1);
         let language = language.unwrap_or_default();
@@ -889,26 +933,6 @@ impl<'a> Writer<'a> {
             self.line(line.trim_end());
         }
         self.begin(Gap::Blank);
-    }
-
-    /// Many pages show code in a table, with the numbers of its lines in the first column. Takes those
-    /// away if this is one.
-    fn is_listing(&mut self, code: &str) -> bool {
-        let is_part = |c: char| c.is_ascii_digit() || c.is_whitespace() || c == '`';
-        let is_number = |text: &str| text.chars().all(is_part);
-        let Some(table) = self.tables.last_mut() else {
-            return false;
-        };
-        let [row] = &mut table.rows[..] else {
-            return false;
-        };
-        let has_numbers = !row.is_empty() && row.iter().all(|cell| is_number(&cell.text));
-        if !has_numbers || is_number(code) {
-            return false;
-        }
-        row.clear();
-        table.is_layout = true;
-        true
     }
 
     fn end_cell(&mut self) {
@@ -940,8 +964,11 @@ impl<'a> Writer<'a> {
         if let Some(outer) = self.tables.last_mut() {
             outer.is_layout = true;
         }
+        if let Some(Listing { code, language, .. }) = table.only_listing() {
+            return self.write_code(&code, language);
+        }
         let has_columns = table.rows.iter().filter(|row| row.len() > 1).count() > 1;
-        match has_columns && !table.is_layout {
+        match has_columns && !table.is_layout && !table.is_too_wide() {
             true => self.write_table(&table),
             false => self.write_cells(&table),
         }
@@ -1071,14 +1098,20 @@ impl<'a> Writer<'a> {
         self.push(&before);
     }
 
-    /// Everything goes through here. So whatever is in the page, there's an end to it.
     fn push(&mut self, text: &str) {
-        if self.text.len() + text.len() > LARGEST || self.written > MOST_WRITTEN {
-            self.page.is_cut = true;
-            return;
+        if self.has_room(text.len()) {
+            self.text.push_str(text);
         }
-        self.written += text.len();
-        self.text.push_str(text);
+    }
+
+    /// Whoever writes something asks this first. So whatever is in the page, there's an end to it.
+    fn has_room(&mut self, size: usize) -> bool {
+        let has_room = self.text.len() + size <= LARGEST && self.written + size <= MOST_WRITTEN;
+        match has_room {
+            true => self.written += size,
+            false => self.page.is_cut = true,
+        }
+        has_room
     }
 
     /// Takes away what comes after this.

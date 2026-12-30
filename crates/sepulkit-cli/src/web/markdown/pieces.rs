@@ -8,7 +8,7 @@ use html5gum::{
     naive_next_state,
 };
 
-use super::elements::{breaks_out, is_foreign};
+use super::elements::{Nesting, breaks_out, holds_others, is_foreign, is_void, takes_html};
 
 /// The attributes that mean something here. A page can have millions of others.
 const KNOWN: [&str; 25] = [
@@ -114,8 +114,12 @@ impl Callback<Piece, ()> for Collector {
 pub struct Pieces<'a> {
     tokens: Tokenizer<StringReader<'a>, CallbackEmitter<Collector, Piece>>,
     is_xml: bool,
-    /// So many images and formulas are open. They have rules of their own.
-    foreign: usize,
+    /// The outermost image or formula that's open, and everything in it. They have rules of their own.
+    foreign: Nesting,
+    /// These have ended, and nobody has said so.
+    ended: Vec<Vec<u8>>,
+    /// What comes after that.
+    next: Option<Piece>,
 }
 
 impl<'a> Pieces<'a> {
@@ -124,7 +128,25 @@ impl<'a> Pieces<'a> {
         Self {
             tokens: Tokenizer::new_with_emitter(page, collector),
             is_xml,
-            foreign: 0,
+            foreign: Nesting::default(),
+            ended: Vec::new(),
+            next: None,
+        }
+    }
+
+    fn is_html(&self) -> bool {
+        let mut open = self.foreign.inside_out();
+        let nearest = open.find(|name| is_foreign(name) || takes_html(name));
+        nearest.is_none_or(takes_html)
+    }
+
+    /// Whether somebody has forgotten the end of an image or a formula in front of this.
+    fn ends_foreign(&self, piece: &Piece) -> bool {
+        match piece {
+            _ if self.foreign.is_empty() => false,
+            Piece::Start(tag) => !self.is_html() && breaks_out(&tag.name),
+            Piece::End(name) => holds_others(name) && !self.foreign.has(name),
+            Piece::Text(_) => false,
         }
     }
 }
@@ -133,28 +155,45 @@ impl Iterator for Pieces<'_> {
     type Item = Piece;
 
     fn next(&mut self) -> Option<Piece> {
-        let Ok(mut piece) = self.tokens.next()?;
+        if let Some(name) = self.ended.pop() {
+            return Some(Piece::End(name));
+        }
+        let mut piece = match self.next.take() {
+            Some(piece) => piece,
+            None => {
+                let Ok(piece) = self.tokens.next()?;
+                piece
+            }
+        };
+        if self.ends_foreign(&piece) {
+            let open = take(&mut self.foreign);
+            let ended = open.inside_out().filter(|name| is_foreign(name));
+            self.ended = ended.map(<[u8]>::to_owned).collect();
+            self.ended.reverse();
+            self.next = Some(piece);
+            return self.next();
+        }
         match &mut piece {
             Piece::Start(tag) => {
-                if breaks_out(&tag.name) {
-                    self.foreign = 0;
-                }
                 let is_foreign = is_foreign(&tag.name);
-                // Everywhere else, a `/` at the end of a tag means nothing.
-                tag.is_closed &= self.is_xml || is_foreign || self.foreign > 0;
-                if tag.is_closed {
+                let is_html = self.is_html() && !is_foreign;
+                // In HTML, a `/` at the end of a tag means nothing.
+                tag.is_closed &= self.is_xml || !is_html;
+                if tag.is_closed || is_void(&tag.name) {
                     return Some(piece);
                 }
-                self.foreign += usize::from(is_foreign);
+                if is_foreign || !self.foreign.is_empty() {
+                    self.foreign.start(&tag.name);
+                }
                 // What's in a script isn't made of tags, for example.
-                if self.foreign == 0
-                    && let Some(state) = naive_next_state(&tag.name)
-                {
+                if is_html && let Some(state) = naive_next_state(&tag.name) {
                     self.tokens.set_state(state);
                 }
             }
-            Piece::End(name) if is_foreign(name) => self.foreign = self.foreign.saturating_sub(1),
-            _ => {}
+            Piece::End(name) => {
+                self.foreign.end(name);
+            }
+            Piece::Text(_) => {}
         }
         Some(piece)
     }
