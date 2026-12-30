@@ -70,6 +70,8 @@ pub struct Entry {
     pub background: Background,
     /// Something in the background is going to end, and the agent goes on then.
     will_go_on: bool,
+    /// Another agent waits for the end of this one, and the user doesn't.
+    for_agents: bool,
     /// The bits of AHP that `state` and others come from.
     status: u32,
     /// Everything that can be searched for, in lower case.
@@ -170,6 +172,7 @@ impl Entry {
             import: None,
             background: Background::Nothing,
             will_go_on: false,
+            for_agents: false,
             status: summary.status,
             words: String::new(),
         };
@@ -202,6 +205,7 @@ impl Entry {
     fn set_extra(&mut self, meta: Option<&JsonObject>) {
         let extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
         self.will_go_on = extra.will_go_on();
+        self.for_agents = extra.for_agents;
         self.damage = extra.damaged;
         self.import = extra.import;
         let has_ended = extra.background.iter().any(|it| it.ended.is_some());
@@ -236,6 +240,12 @@ impl Entry {
         let (title, project) = (&self.title, &self.project.name);
         let (folder, place) = (folder.unwrap_or_default(), place.unwrap_or_default());
         self.words = format!("{title}\n{project}\n{folder}\n{place}").to_lowercase();
+    }
+
+    /// What it means that it was in this state before.
+    fn moment_after(&self, before: State) -> Option<Moment> {
+        let moment = Moment::of(before, self.state);
+        moment.filter(|moment| *moment != Moment::Done || !self.for_agents)
     }
 
     /// Whether an agent is at work in it, also one that waits for an answer.
@@ -310,7 +320,7 @@ impl Sessions {
                 if old.changed <= entry.changed && !(entry.is_busy() && !old.is_busy()) {
                     entry.started = old.started;
                 }
-                let moment = Moment::of(old.state, entry.state).filter(|_| was_known);
+                let moment = entry.moment_after(old.state).filter(|_| was_known);
                 moments.extend(moment.map(|moment| (entry.key.session.clone(), moment)));
             }
             self.all.insert(entry.key.session.clone(), entry);
@@ -368,7 +378,7 @@ impl Sessions {
             entry.started = entry.changed;
         }
         entry.collect_words(self.about.place.as_deref());
-        Moment::of(before, entry.state)
+        entry.moment_after(before)
     }
 
     /// The user has seen it. The host gets to know that, too, but its answer takes a moment.
@@ -690,6 +700,31 @@ mod tests {
         ]);
         assert_eq!(order(&sessions), "a b");
         assert_eq!(sessions.change("ahp-session:/x", change(IDLE, 1)), None);
+    }
+
+    /// But the user should hear of it if that one asks something or couldn't go on.
+    #[test]
+    fn nobody_hears_that_an_agent_is_done_if_only_another_one_waits_for_it() {
+        let mut sessions = Sessions::new(HostId::here());
+        sessions.add(summary("a", IDLE | READ, 9, "p"));
+        let mut change = |status, meta: Value| {
+            let changes = PartialSessionSummary {
+                meta: meta.as_object().cloned(),
+                ..change(status, 9)
+            };
+            let moment = sessions.change("ahp-session:/a", changes);
+            (moment, sessions.get("ahp-session:/a").unwrap().state)
+        };
+        let for_agents = json!({ "sepulkit": { "forAgents": true } });
+        change(WORKS, for_agents);
+        assert_eq!(change(ASKS, Value::Null).0, Some(Moment::Asks));
+        change(WORKS, Value::Null);
+        // It's still new in the list.
+        assert_eq!(change(IDLE, Value::Null), (None, State::New));
+        change(WORKS, Value::Null);
+        assert_eq!(change(FAILED, Value::Null).0, Some(Moment::Failed));
+        change(WORKS, json!({}));
+        assert_eq!(change(IDLE, Value::Null).0, Some(Moment::Done));
     }
 
     #[test]
