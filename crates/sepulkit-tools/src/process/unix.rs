@@ -294,7 +294,7 @@ impl Running {
                 output(None);
                 // The program has got all of it.
                 self.message = None;
-                let (running, ran) = (self, begun.elapsed());
+                let (running, ran) = (Box::new(self), begun.elapsed());
                 return Ok(Outcome::Paused(Paused {
                     running,
                     notes,

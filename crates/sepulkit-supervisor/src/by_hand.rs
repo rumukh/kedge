@@ -109,7 +109,7 @@ pub async fn run(place: &Place, wish: &Wish) -> Result<(), String> {
     let end = wait(place, id, |progress| match progress {
         Progress::Pausing if !at_once => hint(
             "The agents finish what they're doing. If that takes too long, `sepulkit versions back \
-             --now` stops their commands.",
+             --now` doesn't wait for it.",
         ),
         Progress::Changing => hint("Changing to the other version."),
         _ => {}

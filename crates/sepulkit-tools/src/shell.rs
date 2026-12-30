@@ -37,7 +37,7 @@ use crate::{
 
 mod ongoing;
 use ongoing::Watched;
-pub use ongoing::{Held, Look, Ongoing};
+pub use ongoing::{Held, Look, Offered, Ongoing};
 mod meaning;
 mod output;
 mod own_programs;
@@ -340,6 +340,7 @@ impl Tool for Shell {
             call.command.clone(),
             call.limit,
             Output::new(file, Arc::clone(&context.live_output)),
+            self.own_programs.folders(),
         );
         let command = match command {
             Ok(command) => Arc::new(command),

@@ -25,7 +25,7 @@ If the new version doesn't work, the last one comes back by itself. So a mistake
 5. **End the step.** Don't wait for anything, and don't start other commands at the same time. Your next step already runs in the new version, and you hear there whether it has worked.
 6. **Look at what you've changed,** now that it's running. Then tell the user what's new.
 
-Commands of other agents get a minute to come to their end. If they need longer, Sepulkit asks the user about them. That can take a while, and your next step comes after it.
+Commands that are running go on in the new version, yours and those of other agents. Something else can still hold up the change, such as a call of an extension that takes longer than a minute. Then Sepulkit asks the user about it. That can take a while, and your next step comes after it.
 
 ## When it goes wrong
 

@@ -13,12 +13,12 @@ use std::{
 use ahp_types::state::Turn;
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
-    extension::{BackgroundKind, NoteExtra},
+    extension::{BackgroundEnd, BackgroundKind, NoteExtra},
     versions::Decision,
 };
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::{
-    FLAVOUR, Flavour, PATIENCE,
+    FLAVOUR, FORGET, Flavour, PATIENCE,
     script::{Step, call, prompt, say},
 };
 use serde_json::json;
@@ -264,7 +264,7 @@ async fn the_user_decides_about_commands_that_take_long() {
 }
 
 /// Neither a server nor a long job has to stop for that, and nobody is asked. The same goes for a
-/// command that the agent is still waiting for.
+/// command that the agent is still waiting for. And whoever waits for its end goes on waiting.
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_go_on_in_the_next_version() {
     const LINES: usize = 600;
@@ -287,6 +287,11 @@ async fn commands_go_on_in_the_next_version() {
     let all = prompt("Do three things", &steps);
     client.prompt(&talk, "all", &all).await.unwrap();
     rig.command("tests").await;
+    let id_of =
+        |it: &Follower, at: usize| it.extra(&talk).background.get(at).map(|it| it.id.clone());
+    let film = client.until("the film", |it| id_of(it, 1)).await;
+    let mut waits = rig.sepulkit(&["running", "--wait", &film[28..]]);
+    let mut waits = waits.stdout(Stdio::piped()).spawn().unwrap();
     // The last one goes back in a hurry.
     for name in ["second", "third", "back"] {
         let begun = Instant::now();
@@ -316,6 +321,7 @@ async fn commands_go_on_in_the_next_version() {
         for id in ["server", "film", "tests"] {
             assert_eq!(rig.ledger()[id], (1, 0), "{id} in {name}");
         }
+        assert_eq!(waits.try_wait().unwrap(), None, "the film goes on");
     }
     let turn = client.end_of(&talk, "all").await;
     assert_eq!(text(&turn), "They all run.");
@@ -341,6 +347,8 @@ async fn commands_go_on_in_the_next_version() {
     rig.release("film");
     let film = client.until("the end of the film", turn(2)).await;
     assert_eq!(text(&film), "The film is ready.");
+    let waited = waits.wait_with_output().unwrap();
+    assert!(words(&waited).starts_with("It has ended"), "{waited:?}");
     let file = film.message.text.rsplit_once("Its output: ").unwrap().1;
     let output = fs::read_to_string(file).unwrap();
     let lines = (0..LINES).map(|line| format!("line {line} of film"));
@@ -358,6 +366,41 @@ async fn commands_go_on_in_the_next_version() {
         [ledger["server"], ledger["film"], ledger["tests"]],
         [(1, 0), (1, 1), (1, 1)]
     );
+}
+
+/// The owner of a server that nobody needs may change versions every day. If each host started to count
+/// again, it would stay forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_everybody_has_forgotten_ends_in_the_next_version_too() {
+    // On macOS, nobody can say how much a command computes.
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let variables = [(FORGET, "24000")];
+    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+    let talk = client.new_session(&rig).await;
+    // Without a hold, because waiting for that takes some processor time.
+    let server = json!({ "id": "server", "background": "server", "ms": 600_000 });
+    let start_it = prompt("Start it", &[call("run", server), say("It runs.")]);
+    client.ask(&talk, &start_it).await;
+    let quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_secs(15) {
+        let _ = timeout(Duration::from_millis(100), client.next()).await;
+    }
+    client.want("second", None).await;
+    let is_there = |it: &Follower| (it.version() == "second").then_some(());
+    client.until("the next version", is_there).await;
+    let begun = Instant::now();
+    let how_it_ended = |it: &Follower| it.extra(&talk).background[0].ended;
+    let ended = client.until("its end", how_it_ended).await;
+    assert_eq!(ended, BackgroundEnd::Forgotten);
+    let left = begun.elapsed();
+    assert!(left < Duration::from_secs(18), "{left:?}");
 }
 
 /// If the new version has to go again, what it has taken over goes with it. Nothing starts again by

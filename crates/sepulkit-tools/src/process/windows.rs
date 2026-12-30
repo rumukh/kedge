@@ -321,15 +321,13 @@ impl Running {
             // can't keep us from noticing the others.
             let mut handles = vec![self.process.as_raw_handle(), stop.now.as_raw_handle()];
             handles.extend(self.notes.event());
+            // If one of these is ready, there may be nothing left to pause.
+            let pause_at = matches!(start, Start::At(_)).then_some(handles.len());
+            handles.extend(pause_at.map(|_| stop.pause.as_raw_handle()));
             handles.extend(self.output.event());
             let message_at = handles.len();
             let outgoing = message.as_ref().filter(|_| self.is_plain);
             handles.extend(outgoing.map(Outgoing::event));
-            // It comes last, because there's nothing left to pause if one of the others is ready.
-            let pause_at = handles.len();
-            if let Start::At(_) = start {
-                handles.push(stop.pause.as_raw_handle());
-            }
             match wait_for_any(&handles, wait)? {
                 None if is_over => break End::TimedOut,
                 None => {}
@@ -340,7 +338,8 @@ impl Running {
                     break End::Exited(code.cast_signed());
                 }
                 Some(1) => break End::Stopped,
-                Some(at) if at == pause_at && !is_over => {
+                Some(at) if Some(at) == pause_at && is_over => break End::TimedOut,
+                Some(at) if Some(at) == pause_at => {
                     stop.has_paused();
                     self.notes.pause(|bytes| keep(&mut notes, bytes));
                     self.output.pause(|bytes| output(Some(bytes)));
@@ -352,7 +351,7 @@ impl Running {
                         Start::Until(_) => Duration::ZERO,
                         Start::At(begun) => begun.elapsed(),
                     };
-                    let running = self;
+                    let running = Box::new(self);
                     return Ok(Outcome::Paused(Paused {
                         running,
                         notes,

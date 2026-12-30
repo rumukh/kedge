@@ -598,7 +598,8 @@ impl Actor {
                 reply.send(self.open().and_then(|open| open.add_file(&piece)));
             }
             Job::StopBackground { call, why, reply } => {
-                let done = self.open().map(|open| open.stop_background(call, why));
+                let done = self.open();
+                let done = done.and_then(|open| open.stop_background(call, why));
                 self.answer(Answer::Reply(reply), done.map_err(Trouble::from));
             }
             Job::ReadBackground(call, reply) => {
@@ -711,7 +712,8 @@ impl Actor {
                 self.coming = None;
                 if let Some(open) = &mut self.open {
                     open.report(Input::Hold);
-                    open.stop_background(None, Stopped::HostEnds);
+                    // What has moved goes on.
+                    let _ = open.stop_background(None, Stopped::HostEnds);
                     open.interrupt(Input::Interrupt);
                     self.ending = Some((Ending::Stop, Instant::now() + LONGEST_END));
                 }
@@ -906,7 +908,7 @@ impl Actor {
         if let Some(open) = &mut self.open {
             // If deleting fails, the agent mustn't go on as if nothing had happened.
             open.report(Input::Hold);
-            open.stop_background(None, Stopped::ByUser);
+            let _ = open.stop_background(None, Stopped::ByUser);
             if let Some(turn) = open.agent.agent().turn() {
                 open.interrupt(Input::Stop { turn });
             }

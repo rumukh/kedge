@@ -3,8 +3,10 @@
 //!
 //! The next host listens at a place of its own from its start until it takes over. The supervisor tells
 //! the old one where that is, and both are there at the same time. For each command, the old host lets go
-//! of it, sends everything that belongs to it, and waits for an answer. What hasn't moved by the time that
-//! this host has to end is stopped, and its agent hears that.
+//! of it and sends everything that belongs to it. The next one answers whether it can look after it. Then
+//! the old one has the last word, because somebody may have stopped the command in the meantime. So one
+//! host has it at any time, and if that one is gone, the command ends. What hasn't moved by the time that
+//! the old host has to end is stopped, and its agent hears that.
 //!
 //! The next host can be of an earlier or a later version. So it says first what it understands.
 
@@ -16,17 +18,21 @@ use std::{
     time::Duration,
 };
 
-use sepulkit_core::id::ExecutionId;
+use sepulkit_core::{agent::Input, id::ExecutionId};
 use sepulkit_link::{
     pass::{Giver, Listener, Taker},
     place::Place,
 };
-use sepulkit_supervisor::message::Heir;
+use sepulkit_supervisor::{
+    message::Heir,
+    version::{self, Versions},
+};
 use sepulkit_tools::Ongoing;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     runtime::Builder,
     sync::{mpsc::unbounded_channel, oneshot},
+    task::spawn_blocking,
     time::{Instant, sleep, timeout, timeout_at},
 };
 use uuid::Uuid;
@@ -44,6 +50,9 @@ const LONGEST: Duration = Duration::from_secs(3);
 /// command gets to end by itself.
 const LONGEST_LETTING_GO: Duration = Duration::from_secs(2);
 
+/// How often to say that somebody still needs a version.
+const KEEP_AGAIN: Duration = version::YOUNG.checked_div(3).unwrap();
+
 /// The first words of the next host.
 #[derive(Debug, Serialize, Deserialize)]
 struct Greeting {
@@ -55,9 +64,16 @@ struct Greeting {
 /// What it says about each command.
 #[derive(Debug, Serialize, Deserialize)]
 struct Answer {
-    /// `None` if it has it.
+    /// `None` if it can look after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     problem: Option<String>,
+}
+
+/// What the old host says to that, if there's no problem.
+#[derive(Debug, Serialize, Deserialize)]
+struct Decision {
+    /// From now on, the next host has it.
+    is_yours: bool,
 }
 
 /// A host that waits for its turn, and takes what the last one gives it.
@@ -126,12 +142,22 @@ async fn take(mut taker: Taker, instance: Uuid, ongoing: Ongoing) {
         let greeting = Greeting { instance, formats };
         taker.say(&serde_json::to_vec(&greeting)?).await?;
         while let Some((package, things)) = taker.take().await? {
-            let problem = ongoing.take(&package, things).err();
-            match &problem {
-                None => tracing::info!("a command goes on in this version"),
-                Some(problem) => tracing::warn!(problem, "couldn't take over a command"),
+            let (offered, problem) = match ongoing.take(&package, things) {
+                Ok(offered) => (Some(offered), None),
+                Err(problem) => (None, Some(problem)),
+            };
+            if let Some(problem) = &problem {
+                tracing::warn!(problem, "couldn't take over a command");
             }
             taker.say(&serde_json::to_vec(&Answer { problem })?).await?;
+            let Some(offered) = offered else { continue };
+            let Some((decision, _)) = taker.take().await? else {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            };
+            if read::<Decision>(&decision)?.is_yours {
+                offered.accept();
+                tracing::info!("a command goes on in this version");
+            }
         }
         Ok::<_, io::Error>(())
     };
@@ -172,28 +198,55 @@ async fn give_all(host: &Arc<Host>, heir: &Heir) -> io::Result<usize> {
     }
     let mut count = 0;
     for call in calls {
-        // It may just have ended.
-        let Some(held) = host.ongoing.hold(call).await else {
-            continue;
-        };
-        let answer = match held.pack() {
-            Ok((package, things)) => {
-                giver.give(&package, &things).await?;
-                read(&giver.hear().await?)?
-            }
-            Err(problem) => Answer {
-                problem: Some(problem),
-            },
-        };
-        match answer.problem {
-            None => {
-                held.has_moved();
-                count += 1;
-            }
-            Some(problem) => tracing::warn!(%call, problem, "a command can't move"),
-        }
+        count += usize::from(give_one(host, &mut giver, call).await?);
     }
     Ok(count)
+}
+
+/// Returns whether the next host has it now.
+async fn give_one(host: &Arc<Host>, giver: &mut Giver, call: ExecutionId) -> io::Result<bool> {
+    // It may just have ended.
+    let Some(held) = host.ongoing.hold(call).await else {
+        return Ok(false);
+    };
+    let problem = match held.pack() {
+        Ok((package, things)) => {
+            giver.give(&package, &things).await?;
+            read::<Answer>(&giver.hear().await?)?.problem
+        }
+        Err(problem) => Some(problem),
+    };
+    if let Some(problem) = problem {
+        tracing::warn!(%call, problem, "a command can't move");
+        return Ok(false);
+    }
+    let is_yours = held.goes();
+    let decision = serde_json::to_vec(&Decision { is_yours })?;
+    giver.give(&decision, &[]).await?;
+    if is_yours {
+        let session = held.session();
+        held.has_moved();
+        let moved = Job::Report(Input::BackgroundMoved { call });
+        host.sessions.tell(session, moved);
+    }
+    Ok(is_yours)
+}
+
+/// Commands of an earlier version may still look for its programs, so that version has to stay as long as
+/// they run.
+pub async fn keep_versions(ongoing: Ongoing, versions: Versions) {
+    loop {
+        let (programs, versions) = (ongoing.programs(), versions.clone());
+        let keep = move || {
+            for folder in programs {
+                if let Err(error) = versions.keep(&folder) {
+                    tracing::warn!(%error, "couldn't keep a version: {}", folder.display());
+                }
+            }
+        };
+        let _ = spawn_blocking(keep).await;
+        sleep(KEEP_AGAIN).await;
+    }
 }
 
 fn read<T: DeserializeOwned>(words: &[u8]) -> io::Result<T> {
@@ -254,6 +307,9 @@ mod tests {
         let greeting = json!({ "instance": Uuid::nil(), "formats": [1, 2], "mood": "fine" });
         let greeting: Greeting = read(greeting.to_string().as_bytes()).unwrap();
         assert!(greeting.formats.contains(&FORMAT));
+        let decision = json!({ "is_yours": true, "mood": "fine" });
+        let decision: Decision = read(decision.to_string().as_bytes()).unwrap();
+        assert!(decision.is_yours);
         for (answer, is_fine) in [(json!({}), true), (json!({ "problem": "x" }), false)] {
             let answer: Answer = read(answer.to_string().as_bytes()).unwrap();
             assert_eq!(answer.problem.is_none(), is_fine);

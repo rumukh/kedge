@@ -176,8 +176,8 @@ pub async fn decide(link: &mut Link, decision: Decision) -> Result<String> {
     link.request::<Value>(DECIDE_CHANGE, params).await?;
     let to = &change.to;
     Ok(match decision {
-        Decision::Wait => format!("The version {to} waits until all commands are done."),
-        Decision::Interrupt => format!("The commands are stopped, and the version {to} starts."),
+        Decision::Wait => format!("The version {to} waits until everything is done."),
+        Decision::Interrupt => format!("The version {to} doesn't wait any longer."),
         Decision::CallOff => "Everything stays as it is.".into(),
     })
 }

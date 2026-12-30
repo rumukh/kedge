@@ -20,6 +20,7 @@ use sepulkit_supervisor::{
     link::{self, Link},
     message::{self, CANT_RUN_HERE, Heir, INSTANCE, NEW, Order, Phase, ToHost, VERSION_FOLDER},
     run::own_folder,
+    version::Versions,
 };
 use sepulkit_tools::Ongoing;
 use tokio::{
@@ -394,6 +395,8 @@ fn run(
             async move { extensions.check_again().await }
         });
         work.spawn(sweep(host.clone()));
+        let versions = Versions::of(&place.folder);
+        work.spawn(heir::keep_versions(host.ongoing.clone(), versions));
         let watch = tokio::spawn(watch(host.clone()));
         let wanted_by_supervisor = async {
             match supervised {

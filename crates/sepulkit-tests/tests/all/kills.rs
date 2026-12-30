@@ -138,6 +138,9 @@ struct World {
     running: Mutex<HashSet<u32>>,
     /// How many commands of the other device came to an end.
     from_afar: AtomicU64,
+    /// What somebody wanted to stop in the background, by its name in the ledger. Its agent doesn't have
+    /// to hear how that has ended.
+    stopped: Mutex<HashSet<String>>,
 }
 
 /// Ends everything when it's dropped, also because of a panic.
@@ -248,6 +251,26 @@ impl World {
             let task = Task::random(&mut dice, number);
             self.finish(&mut dice, script % 2 == 1, &task);
             self.tasks.lock().unwrap().push(task);
+        }
+    }
+
+    /// One user who stops something in the background now and then. It may just be on its way to
+    /// another host.
+    fn stop_some(&self) {
+        let mut dice = self.dice(3);
+        while !self.is_over.load(Ordering::Relaxed) {
+            self.wait_for_a_moment(&mut dice);
+            let listed = self.sepulkit(&mut dice, false, &["running", "--json"]);
+            let listed: Vec<Value> = serde_json::from_str(&listed.text).unwrap_or_default();
+            let running: Vec<&Value> = listed.iter().filter(|it| it["ended"].is_null()).collect();
+            if !running.is_empty() {
+                let it = running[dice.below(running.len() as u64) as usize];
+                let name = command_in(it["command"].as_str().unwrap()).unwrap();
+                self.stopped.lock().unwrap().insert(name);
+                let id = it["id"].as_str().unwrap();
+                self.sepulkit(&mut dice, false, &["running", "--stop", id]);
+            }
+            thread::sleep(Duration::from_millis(dice.below(3_000)));
         }
     }
 
@@ -603,6 +626,7 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
         killed_clients: AtomicU64::new(0),
         running: Mutex::default(),
         from_afar: AtomicU64::new(0),
+        stopped: Mutex::default(),
     });
     for number in 0..SESSIONS {
         cli::fine(&world.rig, &["new", "--id", &format!("kills-{number}")]);
@@ -639,6 +663,8 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
         // If one of them fails, all others stop, too.
         work.push(tokio::task::spawn_blocking(move || end.0.work(script)));
     }
+    let end = End(world.clone());
+    work.push(tokio::task::spawn_blocking(move || end.0.stop_some()));
     let (end, connection) = (End(world.clone()), proxy.clone());
     work.push(tokio::task::spawn_blocking(move || {
         let world = &end.0;
@@ -751,6 +777,7 @@ fn check(world: World, seen: &[Witness]) {
         witness.check(&turns);
     }
 
+    let stopped = world.stopped.into_inner().unwrap();
     let tasks = world.tasks.into_inner().unwrap();
     let steering: HashSet<&str> = tasks
         .iter()
@@ -781,6 +808,7 @@ fn check(world: World, seen: &[Witness]) {
             match (ends.remove(&id), unheard.remove(&id)) {
                 (Some(end), false) if end.contains("with exit code 0") => assert_eq!(count, (1, 1)),
                 (Some(_), false) | (None, true) => {}
+                (None, false) if stopped.contains(&id) => {}
                 (end, _) => panic!("nobody knows how {id} has ended ({count:?}): {end:?}"),
             }
             *endings.entry("in the background".into()).or_default() += 1;
@@ -839,9 +867,10 @@ fn check(world: World, seen: &[Witness]) {
     assert!(from_afar > 0, "the other device hasn't done anything");
     let laptop = "a device has connected";
     println!(
-        "{} tasks, {} killed clients, {from_afar} commands of the other device over {} \
-         connections, {endings:?}",
+        "{} tasks, {} stopped commands, {} killed clients, {from_afar} commands of the other device \
+         over {} connections, {endings:?}",
         tasks.len(),
+        stopped.len(),
         world.killed_clients.into_inner(),
         log.matches(laptop).count()
     );

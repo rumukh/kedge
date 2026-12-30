@@ -16,6 +16,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::*;
 use crate::{
+    Thing, ThingRef,
     edit::{Edit, Write as WriteFile},
     read::Read,
     testing::{Session, link_folder, text, write_program},
@@ -725,7 +726,12 @@ async fn a_command_says_what_was_stopped_with_it() {
         format!("Start-Process {program} -NoNewWindow -RedirectStandardOutput a {more}")
     };
     let ping = start("ping", "-ArgumentList '-n 100 127.0.0.1'");
-    let cmd = start("cmd", "-ArgumentList '/c ping -n 100 127.0.0.1'");
+    let cmd = start("cmd", "-ArgumentList '/c ping -n 100 127.0.0.1' -PassThru");
+    // On a busy computer, it takes a while until it has started the other one.
+    let cmd = format!(
+        "$it = {cmd}; $child = \"Name='PING.EXE' and ParentProcessId=$($it.Id)\"; while (-not \
+         (Get-CimInstance Win32_Process -Filter $child)) {{ Start-Sleep -Milliseconds 50 }}"
+    );
     let is_told_to_end = format!("$it = {ping} -PassThru; Stop-Process $it");
     for shell in shells() {
         for (command, expected) in [
@@ -1016,11 +1022,20 @@ async fn move_over(from: &Ongoing, to: &Ongoing, call: ExecutionId) {
     assert!(from.can_move(call));
     let held = from.hold(call).await.expect("it goes on");
     let (package, things) = held.pack().unwrap();
-    // The other process gets copies of these, too.
-    let things = things.iter().map(|it| it.try_clone_to_owned().unwrap());
-    to.take(&package, things.collect()).unwrap();
+    let offered = to.take(&package, copies(&things)).unwrap();
+    assert!(held.goes());
+    offered.accept();
     held.has_moved();
-    assert!(from.has_moved(call) && !from.can_move(call));
+    assert!(
+        !from.can_move(call) && !from.stop(call),
+        "it isn't here any more"
+    );
+}
+
+/// The other process gets copies of these, too.
+fn copies(things: &[ThingRef]) -> Vec<Thing> {
+    let copies = things.iter().map(|it| it.try_clone_to_owned().unwrap());
+    copies.collect()
 }
 
 /// It says everything exactly once, whoever listens to it, and the last one hears how it ends.
@@ -1091,7 +1106,6 @@ async fn everything_that_a_command_has_started_moves_with_it() {
             tokio::time::sleep(Duration::from_secs(3)).await;
             assert_eq!(hearts.beating(), hearts.names);
             // The last one has nothing to say any more.
-            shell.ongoing().stop(call);
             shell.ongoing().forget(call);
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert_eq!(hearts.beating(), hearts.names);
@@ -1132,6 +1146,148 @@ async fn a_limit_moves_with_its_command() {
         );
         let took = begun.elapsed();
         assert!(took < Duration::from_secs(12), "{took:?}");
+    }
+}
+
+/// Nobody can say what it has printed until it ends, so a pause mustn't wait for that. And nothing of it
+/// may be missing or come twice.
+#[tokio::test]
+async fn a_flood_of_output_can_move() {
+    const LINES: usize = 300_000;
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let command = on(
+            "$b = [Text.StringBuilder]::new(); foreach ($n in 1..300000) { \
+             [void]$b.Append(\"number $n`n\"); if ($n % 2000 -eq 0) { \
+             [Console]::Out.Write($b.ToString()); [void]$b.Clear() } }",
+            "seq -f 'number %.0f' 300000",
+        );
+        let command = format!("{command}; {}", on("Start-Sleep 600", "sleep 600"));
+        let arguments = json!({ "command": command, "background": "server" });
+        shell.ongoing().look_after(Duration::ZERO);
+        let (call, _) = start(&shell, &session, arguments).await;
+        let file = shell.ongoing().look(call).unwrap().file;
+        let mut here = shell.ongoing().clone();
+        for _ in 0..5 {
+            let next = Ongoing::default();
+            move_over(&here, &next, call).await;
+            here = next;
+        }
+        let is_done = || {
+            fs::read_to_string(&file)
+                .unwrap()
+                .ends_with("number 300000\n")
+        };
+        let begun = Instant::now();
+        while !is_done() {
+            assert!(
+                begun.elapsed() < Duration::from_secs(120),
+                "it takes too long"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        here.stop(call);
+        here.end_of(call).await.unwrap();
+        let whole = fs::read_to_string(&file).unwrap();
+        let mut lines = whole.lines().enumerate();
+        assert_eq!(whole.lines().count(), LINES);
+        assert!(lines.all(|(index, line)| line == format!("number {}", index + 1)));
+    }
+}
+
+/// Somebody can stop it at the very moment when it's about to move.
+#[tokio::test]
+async fn a_stop_counts_until_the_other_host_has_it() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let hearts = Hearts::new();
+        let command = hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600");
+        let arguments = json!({ "command": command, "background": "server" });
+        let (call, _) = start(&shell, &session, arguments).await;
+        hearts.wait_until_all_beat().await;
+        let (here, next) = (shell.ongoing(), Ongoing::default());
+        for is_stopped in [false, true] {
+            let held = here.hold(call).await.expect("it goes on");
+            let (package, things) = held.pack().unwrap();
+            let offered = next.take(&package, copies(&things)).unwrap();
+            if is_stopped {
+                assert!(here.stop(call), "it's still here");
+                assert!(!held.goes());
+            } else {
+                assert!(held.goes() && !here.stop(call));
+            }
+            // It stays. Without a stop, that's because the other host is gone.
+            drop(offered);
+            drop(held);
+            assert_eq!(here.can_move(call), !is_stopped);
+            if !is_stopped {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(hearts.beating(), hearts.names);
+            }
+        }
+        let end = text(&end_of(&shell, call).await);
+        assert!(end.starts_with("This was stopped after "), "{end}");
+        hearts.assert_none_beats("somebody has stopped it");
+        assert!(next.sessions().is_empty());
+    }
+}
+
+/// The last host may be gone before it has said who has the command. Then it ends, because nobody else
+/// looks after it.
+#[tokio::test]
+async fn what_nobody_has_ends() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let hearts = Hearts::new();
+        let command = hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600");
+        let arguments = json!({ "command": command, "background": "server" });
+        let (call, _) = start(&shell, &session, arguments).await;
+        hearts.wait_until_all_beat().await;
+        let held = shell.ongoing().hold(call).await.expect("it goes on");
+        let (package, things) = held.pack().unwrap();
+        let offered = Ongoing::default().take(&package, copies(&things)).unwrap();
+        assert!(held.goes());
+        held.has_moved();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(hearts.beating(), hearts.names);
+        drop(offered);
+        hearts.assert_all_stop("nobody looks after it any more");
+    }
+}
+
+/// Showing an output can take a while, and then both are there at once.
+#[tokio::test]
+async fn a_pause_after_the_limit_comes_too_late() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let folder = tempfile::tempdir().unwrap();
+        let command = super::Command {
+            text: on(
+                "[Console]::Out.Write('a'); Start-Sleep 20",
+                "echo a; sleep 20",
+            ),
+            folder: folder.path(),
+            variables: &BTreeMap::new(),
+        };
+        let stop = Stop::new().unwrap();
+        let watch = Watch {
+            limit: &Limit::new(Some(Duration::from_millis(500))),
+            stop: &stop,
+            output: &mut |bytes| {
+                if bytes.is_some() {
+                    stop.pause();
+                    thread::sleep(Duration::from_secs(1));
+                }
+            },
+            used: &|_| {},
+        };
+        let Ok(Went::Ended(ran)) = shell.interpreter.run(&command, watch, &|| {}) else {
+            panic!("it doesn't end");
+        };
+        assert_eq!(ran.end, End::TimedOut);
     }
 }
 

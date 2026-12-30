@@ -97,7 +97,7 @@ pub struct Version {
 pub struct Request {
     pub id: Uuid,
     pub to: Version,
-    /// Stops commands that are running, instead of waiting for them.
+    /// Doesn't wait for anything that's running. What the next host can't take is stopped.
     #[serde(default)]
     pub at_once: bool,
 }

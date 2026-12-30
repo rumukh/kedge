@@ -29,7 +29,7 @@ pub struct ChangeVersion {
     /// The session whose agent wants this. It starts nothing new until the change has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Uri>,
-    /// Stops commands that are running, instead of waiting for them.
+    /// Doesn't wait for anything that's running. What can't go on in the other version is stopped.
     #[serde(default)]
     pub at_once: bool,
     /// The version that the new one was compared with, so that nothing of it gets lost. If another
@@ -68,9 +68,10 @@ pub struct DecideChange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Decision {
-    /// Until the commands have ended, however long it takes. No agent starts a new one.
+    /// Until what's [still running](Waiting::commands) has ended, however long it takes. No agent
+    /// starts anything new.
     Wait,
-    /// Stops the commands. Their agents hear that, and go on in the new version.
+    /// Stops that. Its agents hear it, and go on in the new version.
     Interrupt,
     /// The old version stays.
     CallOff,
@@ -127,7 +128,7 @@ pub struct UpdateSepulkit {
     /// code.
     #[serde(default)]
     pub anyway: bool,
-    /// Stops commands that are running, instead of waiting for them.
+    /// Doesn't wait for anything that's running. What can't go on in the other version is stopped.
     #[serde(default)]
     pub at_once: bool,
 }
@@ -215,7 +216,7 @@ pub struct VersionChange {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Waiting {
-    /// What's still running.
+    /// What's still running and can't go on in the new version.
     pub commands: Vec<RunningCommand>,
     /// It takes long, so the user should [decide](DECIDE_CHANGE) how it goes on. Without an answer,
     /// the other agents go on after a while, and Sepulkit tries again later.

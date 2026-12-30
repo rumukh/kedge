@@ -122,7 +122,7 @@ impl Outcome {
 /// A program that goes on, although nobody looks after it at the moment. What it writes waits in its
 /// pipes, and if those are full, the program waits. Dropping this ends it.
 pub struct Paused {
-    running: Running,
+    running: Box<Running>,
     /// All so far.
     notes: Vec<u8>,
     /// How long its command has been running.
@@ -171,7 +171,7 @@ impl Paused {
             things.next().ok_or_else(missing)
         };
         Ok(Self {
-            running: Running::unpack(parts, &mut next)?,
+            running: Box::new(Running::unpack(parts, &mut next)?),
             notes,
             ran,
         })

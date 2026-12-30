@@ -107,11 +107,17 @@ pub struct Parts {
     begun: SystemTime,
     #[serde(default)]
     past: Duration,
-    /// Their numbers, and whether they have a job of their own.
     #[serde(default)]
-    strays: Vec<(usize, bool)>,
+    strays: Vec<StrayParts>,
     #[serde(default)]
     relatives: Vec<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StrayParts {
+    /// Its number.
+    id: usize,
+    has_job: bool,
 }
 
 struct Stray {
@@ -344,13 +350,16 @@ impl Family {
             things.extend(stray.job.as_ref().map(|job| job.0.as_handle()));
         }
         things.extend(self.relatives.values().map(OwnedHandle::as_handle));
-        let strays = self.strays.iter();
+        let strays = self.strays.iter().map(|it| StrayParts {
+            id: it.id,
+            has_job: it.job.is_some(),
+        });
         Parts {
             main: self.main,
             mark: self.mark.clone(),
             begun: self.begun,
             past: self.past,
-            strays: strays.map(|it| (it.id, it.job.is_some())).collect(),
+            strays: strays.collect(),
             // In the same order as their handles.
             relatives: self.relatives.keys().copied().collect(),
         }
@@ -362,7 +371,7 @@ impl Family {
     ) -> io::Result<Family> {
         let job = Job(next()?);
         let mut strays = Vec::new();
-        for (id, has_job) in parts.strays {
+        for StrayParts { id, has_job } in parts.strays {
             strays.push(Stray {
                 process: next()?,
                 id,

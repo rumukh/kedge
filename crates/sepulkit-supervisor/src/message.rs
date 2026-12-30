@@ -123,7 +123,7 @@ pub enum ToSupervisor {
         /// The version before, if there's no name.
         #[serde(default)]
         to: Option<String>,
-        /// Doesn't wait for commands that are running.
+        /// See [`Request::at_once`].
         #[serde(default)]
         at_once: bool,
     },

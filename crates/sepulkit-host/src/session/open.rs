@@ -463,7 +463,7 @@ impl Open {
             let runs = calls.filter_map(|call| self.runs.get(call));
             runs.for_each(|run| run.cancel.cancel());
             let background = under_way.iter().flat_map(|it| &it.background);
-            background.for_each(|call| self.host.ongoing.stop(*call));
+            background.for_each(|call| _ = self.host.ongoing.stop(*call));
         }
         lost
     }
@@ -605,7 +605,8 @@ impl Open {
                 }
             }
             // Somebody has been waiting for its end since its call has returned.
-            Action::EndBackground { call } => self.host.ongoing.stop(call),
+            // If it has moved, the agent hears that next.
+            Action::EndBackground { call } => _ = self.host.ongoing.stop(call),
             Action::Wake { at } => self.wake = Some(Wake { at, since: now() }),
         }
     }
@@ -696,6 +697,7 @@ impl Open {
 
     /// The agent starts nothing new, and calls return whose commands can go on without them.
     pub fn let_go(&mut self) {
+        self.remember_looks();
         self.report(Input::Hold);
         self.report(Input::Detach);
     }

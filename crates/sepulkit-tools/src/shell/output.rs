@@ -105,6 +105,9 @@ impl Output {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         self.last = Instant::now();
         self.file.write(bytes);
         let start = self.unseen.len();

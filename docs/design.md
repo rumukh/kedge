@@ -160,8 +160,9 @@ A command holds up its agent until it ends, and then everything that it has star
 - **A task that never ends holds up nobody.** It may hang, or the agent has taken a server for a task. If one has written nothing for 15 minutes and used hardly any processor time, its agent hears that once, with the last lines, and finds out whether it still works. From then on, nobody waits for that one any more, but its end still wakes the agent. On macOS, only the silence counts.
 - **After a turn was stopped or failed,** nothing wakes the agent, as with waiting prompts. What it has left in the background goes on, though. Whoever stops the agent sees what that is, because it could be the very script that they wanted to stop.
 - **The rules are the same.** That a command goes on is saved before anyone hears of it, and so is its end. If the host dies, all of them end with it, nothing starts again by itself, and the agent hears "outcome unknown".
+- **A change to another version doesn't stop them.** They go on, and the [next host](#handover-to-a-new-version) looks after them.
 - **They end with their session,** at the latest: when it's deleted, or when it's archived and its agent isn't working. If a device loses its rights, what it has set going there ends, too.
-- **What everybody has forgotten is stopped,** and the agent and the user hear that. Once an hour, the host looks whether a command has written something, whether it has used an hour of processor time since the last time that it did anything, and whether something has happened in its session. After 24 looks in a row without any of that, it's forgotten. A render that computes for days without a word isn't. On macOS, nobody can say how much a command computes, so there it stays until its session ends.
+- **What everybody has forgotten is stopped,** and the agent and the user hear that. Once an hour, the host looks whether a command has written something, whether it has used an hour of processor time since the last time that it did anything, and whether something has happened in its session. After 24 looks in a row without any of that, it's forgotten. The next version goes on counting. A render that computes for days without a word isn't forgotten. On macOS, nobody can say how much a command computes, so there it stays until its session ends.
 - **A session can have ten of them.** Everything that they write goes into their files: the first 50 MB, and then the latest.
 
 ## What an agent knows first
@@ -321,7 +322,7 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
 - **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices, move a session to a folder that the user may trust more, or change [what costs something](#what-costs-something-needs-a-yes). Their commands have the variable `SEPULKIT_AGENT`, and `sepulkit` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself. If an agent that they've started has a question, they're told that only the user can answer it, so that they don't ask again and again whether somebody has.
 - **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `sepulkit` in the wrong terminal once.
-- **When the host ends,** running commands have 28 seconds to stop, also those in the background. The agents go on when it starts again, and hear what has ended.
+- **When the host ends,** running commands have 28 seconds to stop, also those in the background, unless the host of [another version](#handover-to-a-new-version) takes them over. The agents go on when it starts again, and hear what has ended.
 - **Who can connect** and what Sepulkit adds to AHP is in [ahp.md](ahp.md).
 
 ### What costs something needs a yes
@@ -444,10 +445,24 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 1. **An agent builds and tests** a new version in a folder of its own, then runs `sepulkit handover`. That builds all programs, puts them into Sepulkit's folder as a new version, tells the host, and returns. A user can do the same in a terminal.
 2. **The supervisor tries it.** Every file has to be complete, and every program has to start. Then the new host starts on standby, while the old one works on. A version that can't start is dropped here, and nobody notices anything.
-3. **Everything comes to rest.** When the agent's step has ended, the host starts nothing new and gives running commands up to 60 seconds. After that the user chooses to wait, to stop them, or to call it off. The new version can't take over what goes on [in the background](#in-the-background) yet, so that's in the question, too. If nobody answers for another minute, the other sessions carry on, and Sepulkit tries again when the commands have ended.
+3. **Everything comes to rest.** When the agent's step has ended, the host starts nothing new. Nobody waits for commands, because they go on in the new version, see below. Something else can still be running, such as a call of an extension. That gets up to 60 seconds. After that the user chooses to wait, to stop it, or to call the change off. If nobody answers for another minute, the other sessions carry on, and Sepulkit tries again when it has ended.
 4. **The new host takes over.** It opens the sessions with unfinished work, and their agents go on. The one that wanted this version hears that it's there. The window changes as well, see below.
 5. **It proves itself.** The agent that wanted it gets an answer from the model. If there was a window, the new one shows a chat. Until then, and for ten seconds at least, the version is on probation, and the last one still counts.
 6. **If it fails, the last version comes back,** and the agent hears why. That also happens later, if the host fails three times within ten minutes, or if the window doesn't work.
+
+**Commands go on.** A server, a build, or a film that takes hours to compute doesn't notice the change:
+
+1. **The new host listens in a place of its own,** from its start until it takes over. The supervisor tells the old one where that is, so both can talk directly.
+2. **Calls that wait for a command return first,** as if it had been meant for [the background](#in-the-background) from the start. Most commands end by themselves in the second that they get for that. The agent hears later how it has ended.
+3. **Then one command moves after the other.** The old host stops reading its output, and sends the new one all that it takes to look after it: on Windows its job, its process and its pipes, on Linux and macOS the pipes of its guardian, and everywhere what has come out so far. What the command writes in the meantime waits in its pipe.
+4. **Exactly one host has it at any time.** The new one says whether it can look after it, and the old one has the last word, because somebody may have stopped it in the meantime. If a host is gone in the middle of that, the system ends what nobody has. What hasn't moved after three seconds is stopped, and the new host stops what its agent doesn't know. If that happens, the agent hears it.
+
+- **What can't move** is everything that isn't a command, above all calls of extensions. And a version from before this can't take anything. Then the question is about commands, too, and the user decides whether hours of work may be lost.
+- **If the new version fails on probation,** what it has taken over ends with it. The last version only starts when it's gone, so nobody is there to give it to.
+- **Versions differ.** The new host says first which formats it understands, and in each of them, things may only be added. A test keeps what the first version has written.
+- **A command keeps its programs.** It may look for `rg` or `sepulkit` in the folder of its own version at any time. So that folder stays as long as the command runs, also after many changes.
+- **On Linux with systemd,** a command stays in the control group of the host that has started it. So that group stays until the last one in there has ended, but only if the host ends as it should. If it crashes, all of its group goes, and with it what has moved.
+- **Tests** kill hosts and supervisors and stop commands at random moments, while these go through one change after the other. Each command says everything once, and nobody gets to hear of an end twice.
 
 **Where versions are.** Windows can't replace a program that's running, so they're side by side in Sepulkit's folder:
 
@@ -480,9 +495,9 @@ versions/
 - **One damaged session file isn't a broken version.** It's set aside, and everything else opens.
 - **Storage changes only ever add,** so the old version can still read everything. New storage features stay unused until the new version has proven itself.
 
-**The way back by hand** is `sepulkit versions back`, or a button in the settings of the window. It works without a window, without a host and without a supervisor, and even if no program of the version starts, because the launcher in `bin` can do it alone. With `--now`, it doesn't wait for running commands. If the window doesn't come after a start, the launcher also offers it.
+**The way back by hand** is `sepulkit versions back`, or a button in the settings of the window. It works without a window, without a host and without a supervisor, and even if no program of the version starts, because the launcher in `bin` can do it alone. With `--now`, it doesn't wait for anything that's running. If the window doesn't come after a start, the launcher also offers it.
 
-**What agents may do.** `sepulkit handover` doesn't ask, because it can be undone, and Sepulkit undoes it by itself. It refuses code that doesn't have the commit of the version that runs, because the user would lose what's in there. It looks at that again right before the change, because another agent may have been faster. What can't be undone is stopping the commands of others. So only the user can do that (`--now`), or decide about a version that waits. A command that changes something in `versions` or `bin` leads to a question. Agents find all of this in the skill `change-sepulkit`, and only when they need it.
+**What agents may do.** `sepulkit handover` doesn't ask, because it can be undone, and Sepulkit undoes it by itself. It refuses code that doesn't have the commit of the version that runs, because the user would lose what's in there. It looks at that again right before the change, because another agent may have been faster. What can't be undone is stopping something of others that can't go on. So only the user can do that (`--now`), or decide about a version that waits. A command that changes something in `versions` or `bin` leads to a question. Agents find all of this in the skill `change-sepulkit`, and only when they need it.
 
 **The window** is a program of the version, too. When the host has changed, the app starts the one of the new version, and both work together for a moment:
 

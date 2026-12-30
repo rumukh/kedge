@@ -121,6 +121,12 @@ pub enum Input {
         call: ExecutionId,
         why: Stopped,
     },
+    /// The next host looks after this by now, so its end comes there, and nobody can stop it here any
+    /// more. If somebody wanted to do that just before, it goes on all the same. Nothing of this is
+    /// saved, because it's the same agent that goes on there.
+    BackgroundMoved {
+        call: ExecutionId,
+    },
 
     /// What came of an [`Action::Consult`](super::Action::Consult). Each note goes to the model, and
     /// a turn that was about to end goes on. The reasons are [`NoteReason::Advice`] and

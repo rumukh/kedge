@@ -18,6 +18,7 @@ use gpui_kit::{
 use jiff::Zoned;
 use sepulkit_link::client::Failure;
 use sepulkit_transcript::{link::Target, safe, want::Want};
+use tokio::sync::oneshot;
 
 use super::Pane;
 use crate::{
@@ -90,19 +91,35 @@ impl Pane {
         let commands = self.strip(cx).map(|strip| strip.commands);
         let running = commands.into_iter().flatten().filter(|it| it.is_running);
         let wanted = running.filter(|it| only.is_none_or(|only| only == it.id));
-        let wanted: Vec<_> = wanted.map(|it| (it.id, Instant::now())).collect();
-        if wanted.is_empty() {
+        let ids: Vec<String> = wanted.map(|it| it.id).collect();
+        if ids.is_empty() {
             return;
         }
         let stopping = &mut self.background.stopping;
         stopping.retain(|(_, since)| since.elapsed() < LONGEST_STOP);
-        stopping.extend(wanted);
+        stopping.extend(ids.iter().map(|id| (id.clone(), Instant::now())));
         let (link, chat) = (self.host(cx).link.clone(), self.chat.clone());
         let only = only.map(str::to_owned);
-        self.try_to(async move { link.stop_background(&chat, only).await }, cx);
+        let (failed, has_failed) = oneshot::channel();
+        let stop = async move {
+            let done = link.stop_background(&chat, only).await;
+            let _ = failed.send(done.is_err());
+            done
+        };
+        self.try_to(stop, cx);
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(LONGEST_STOP).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+            // If nobody has even tried it, it has failed, too.
+            let has_failed = has_failed.await.unwrap_or(true);
+            if !has_failed {
+                cx.background_executor().timer(LONGEST_STOP).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if has_failed {
+                    let stopping = &mut this.background.stopping;
+                    stopping.retain(|(id, _)| !ids.contains(id));
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

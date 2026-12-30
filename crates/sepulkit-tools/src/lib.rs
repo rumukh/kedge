@@ -35,7 +35,7 @@ use edit::{Edit, Write};
 use files::Permit;
 pub use process::{Thing, ThingRef};
 use read::Read;
-pub use shell::{Held, Look, Ongoing, folder as shell_folder};
+pub use shell::{Held, Look, Offered, Ongoing, folder as shell_folder};
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 
