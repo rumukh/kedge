@@ -798,7 +798,7 @@ impl Agent {
                 // Whoever starts it now also answers for it, unless it's somebody else's work.
                 let is_theirs = prompt.work.is_none_or(|work| carried.was_stopped(work));
                 let starter = fx.by.filter(|_| turn.is_none() && is_theirs);
-                let waits = turn.is_some();
+                let waits = turn.is_some() || self.live.held;
                 // At the end and saved once more, this counts like a new one that arrives after the stop. If
                 // somebody else is at work here in the meantime, it comes after that.
                 let others = carried.waiting.iter().map(|prompt| prompt.id);

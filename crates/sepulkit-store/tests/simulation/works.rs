@@ -28,8 +28,8 @@ pub struct Works {
     others: BTreeSet<PromptId>,
     /// In whose turn something was left in the background, also after its end.
     left_in: HashMap<ExecutionId, Work>,
-    /// The user has stopped this turn of their own. When another agent wanted something after that, these prompts
-    /// were still waiting.
+    /// The user has stopped this turn, or their own has failed. When another agent wanted something new after that,
+    /// these prompts were still waiting.
     set_aside: HashMap<PromptId, PromptId>,
 
     /// Of the last turn, also after its end.
@@ -42,19 +42,19 @@ pub struct Works {
     goes_on: bool,
     /// Prompts that had been waiting for longer when it began.
     older: HashSet<PromptId>,
+    /// Since the user has stopped it, other agents have asked for these.
+    since_stop: HashSet<PromptId>,
     /// Somebody has steered the last turn, and this was its work.
-    steered: Work,
+    steered: Option<Work>,
 
-    /// The user's own doesn't go on by itself.
-    is_paused: bool,
-    /// Because they've stopped this turn.
-    stopped: Option<PromptId>,
+    /// The user's own doesn't go on by itself, since the end of this turn.
+    paused_by: Option<PromptId>,
     broken_off: HashMap<PromptId, Why>,
     /// The user has gone on in their place, so everything of them is theirs, whenever it comes.
     taken_over: HashSet<PromptId>,
-    /// The last turn here has failed, and the user hasn't said anything since then.
-    has_just_failed: Work,
-    /// Whoever has said how it goes on here.
+    /// The last turn here came to an end before it was done, and the user hasn't said anything since then.
+    has_just_ended: Work,
+    /// Whoever has said how it goes on here since the last stop.
     first: Option<PromptId>,
 }
 
@@ -88,7 +88,7 @@ impl Works {
     /// Whether nothing of it starts by itself.
     pub fn is_broken_off(&self, work: Work) -> bool {
         match work {
-            None => self.is_paused,
+            None => self.paused_by.is_some(),
             Some(work) => self.broken_off.contains_key(&work),
         }
     }
@@ -100,7 +100,7 @@ impl Works {
 
     pub fn has_broken_off_others(&self, work: Work) -> bool {
         let is_other = |other: &PromptId| Some(*other) != work;
-        self.is_paused && work.is_some() || self.broken_off.keys().any(is_other)
+        self.paused_by.is_some() && work.is_some() || self.broken_off.keys().any(is_other)
     }
 
     /// Whether the running turn has to make way for something.
@@ -146,13 +146,22 @@ impl Works {
             }
 
             Record::TurnStarted { turn, work, .. } => self.started(*turn, *work),
-            Record::TurnResumed { .. } => {
+            Record::TurnResumed { turn, .. } => {
+                // What it has left may have been set aside.
+                if self.broken_off.get(turn) == Some(&Why::Stopped) {
+                    self.taken_over(*turn);
+                }
                 self.goes_on_with(self.of_turn());
-                self.has_just_failed = None;
+                self.has_just_ended = None;
+                self.since_stop.clear();
                 (self.is_running, self.is_stopping) = (true, false);
             }
             Record::StopWanted { goes_on, .. } => {
                 (self.is_stopping, self.goes_on) = (!goes_on, *goes_on);
+                if !goes_on {
+                    // Whatever somebody has said before is about something else.
+                    self.first = None;
+                }
             }
             Record::TurnEnded { end, .. } => self.ended(end),
             Record::CallEnded(ended) if ended.background.is_some() => {
@@ -169,20 +178,19 @@ impl Works {
 
     fn goes_on_with(&mut self, work: Work) {
         match work {
-            None => (self.is_paused, self.stopped) = (false, None),
+            None => self.paused_by = None,
             Some(work) => _ = self.broken_off.remove(&work),
         }
     }
 
-    /// What another agent wants starts. But whatever else is the user's stays as they've stopped it.
-    fn lets_in(&mut self, new: PromptId) {
-        let Some(turn) = self.stopped else { return };
-        self.goes_on_with(None);
-        let is_users = |works: &Self, it: &Prompt| works.of_prompt(it).is_none() && it.id != new;
-        let waiting = self.waiting.iter().filter(|it| is_users(self, it));
+    /// What other agents want now starts. But whatever else was left of this work stays as the user has stopped it.
+    fn lets_in(&mut self, new: &HashSet<PromptId>, work: Work, turn: PromptId) {
+        self.goes_on_with(work);
+        let is_left = |it: &&Prompt| self.of_prompt(it) == work && !new.contains(&it.id);
+        let waiting = self.waiting.iter().filter(is_left);
         let waiting: Vec<PromptId> = waiting.map(|it| it.id).collect();
         let tasks = self.left_in.keys().copied();
-        let tasks: Vec<ExecutionId> = tasks.filter(|it| self.of_task(*it).is_none()).collect();
+        let tasks: Vec<ExecutionId> = tasks.filter(|it| self.of_task(*it) == work).collect();
         for call in tasks {
             self.left_in.insert(call, Some(turn));
         }
@@ -204,8 +212,13 @@ impl Works {
         }
         let work = self.of_prompt(prompt);
         let why = work.and_then(|work| self.broken_off.get(&work).copied());
-        if prompt.from_agent && work.is_none() {
-            self.lets_in(prompt.id);
+        // If this is where a run has begun, only the user can go on with it after a stop.
+        if prompt.from_agent && !self.is_from_here(work) {
+            if self.is_running && self.is_stopping && work == self.of_turn() {
+                self.since_stop.insert(prompt.id);
+            } else if let Some(turn) = self.paused_by.filter(|_| work.is_none()) {
+                self.lets_in(&HashSet::from([prompt.id]), None, turn);
+            }
         }
         if prompt.delivery.is_note() {
             self.first.take_if(|first| *first == prompt.id);
@@ -222,15 +235,15 @@ impl Works {
         }
         let is_from_user = !prompt.from_agent && (work.is_none() || is_stopped);
         let mut comes_first =
-            self.is_broken_off(work) || work.is_none() && self.is_stopping && self.is_running;
+            self.is_broken_off(work) || is_from_user && self.is_stopping && self.is_running;
         self.goes_on_with(work);
         if is_from_user {
-            self.is_paused = false;
+            self.goes_on_with(None);
             let stopped = self.broken_off.iter();
             let stopped = stopped.filter(|(_, why)| **why == Why::Stopped);
-            let theirs = stopped.map(|(work, _)| *work).chain(self.has_just_failed);
+            let theirs = stopped.map(|(work, _)| *work).chain(self.has_just_ended);
             let theirs: Vec<PromptId> = theirs.chain(work).collect();
-            self.has_just_failed = None;
+            self.has_just_ended = None;
             comes_first |= !theirs.is_empty();
             theirs.into_iter().for_each(|work| self.taken_over(work));
         }
@@ -244,67 +257,78 @@ impl Works {
         self.taken_over.insert(work);
     }
 
+    fn is_from_here(&self, work: Work) -> bool {
+        work.is_some_and(|work| self.known.contains(&work))
+    }
+
     fn started(&mut self, turn: PromptId, work: Work) {
         let prompt = self.waiting.iter().find(|it| it.id == turn).unwrap();
         // Whoever does the same work doesn't take over.
         let steered = self.steered.take();
-        let has_steered = prompt.delivery == Delivery::Steer;
         let is_first = self.first.is_none_or(|first| first == turn);
-        assert!(is_first || has_steered, "somebody else comes first");
+        assert!(is_first || steered.is_some(), "somebody else comes first");
         assert_eq!(work, self.of_prompt(prompt), "it's about something else");
+        assert!(!self.is_broken_off(work), "nobody has wanted that to go on");
         let before = self.waiting.iter().map(|it| it.id);
         self.older = before.take_while(|id| *id != turn).collect();
-        if let Some(steered) = steered.filter(|it| Some(*it) != work) {
+        if let Some(steered) = steered.flatten().filter(|it| Some(*it) != work) {
             self.taken_over(steered);
         }
         self.waits_no_more(turn);
-        self.goes_on_with(work);
-        self.has_just_failed = None;
+        self.has_just_ended = None;
+        self.since_stop.clear();
         (self.turn, self.id) = (work, Some(turn));
         (self.is_running, self.is_stopping, self.goes_on) = (true, false, false);
     }
 
     fn ended(&mut self, end: &TurnEnd) {
+        let is_steered = self.is_steered();
         self.is_running = false;
-        let work = self.of_turn();
-        let has_answer = self.has_answer();
+        let (work, id) = (self.of_turn(), self.id.unwrap());
+        let is_answered = self.has_answer();
         match (end, work) {
             (TurnEnd::Completed, _) => {}
-            (TurnEnd::Steered, work) => self.steered = work,
-
-            (TurnEnd::Refused | TurnEnd::Failed(_), None) => self.is_paused = true,
-            (TurnEnd::Refused, Some(work)) => self.has_failed(work, true),
-            (TurnEnd::Failed(failure), Some(work)) => {
-                self.has_failed(work, !failure.kind.is_outage());
+            (TurnEnd::Steered, work) => {
+                assert!(is_steered, "nobody had to come right away");
+                self.steered = Some(work);
             }
 
-            (TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished, None) => {
-                if !self.goes_on && !has_answer {
-                    (self.is_paused, self.stopped) = (true, self.id);
-                    let first = self.waiting.iter().find(|it| Some(it.id) == self.first);
-                    let first = first.filter(|it| self.of_prompt(it).is_none());
-                    let first = first.map(|it| it.id);
-                    first.into_iter().for_each(|first| self.lets_in(first));
+            (TurnEnd::Refused | TurnEnd::Failed(_), _) => {
+                // Somebody had said that before, and wanted it after this.
+                let mut waiting = self.waiting.iter();
+                let first = waiting.find(|it| Some(it.id) == self.first);
+                if first.is_some_and(|it| self.of_prompt(it) == work) {
+                    self.first = None;
                 }
+                let is_outage = matches!(end, TurnEnd::Failed(it) if it.kind.is_outage());
+                match work {
+                    None => self.paused_by = Some(id),
+                    Some(work) => _ = self.broken_off.insert(work, Why::Failed),
+                }
+                self.has_just_ended = work.filter(|_| !is_outage);
             }
+
             // The user has already said what comes next.
-            (TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished, Some(work))
-                if has_answer =>
-            {
-                self.taken_over(work);
+            (_, Some(work)) if is_answered => self.taken_over(work),
+            (_, None) if is_answered || self.goes_on => {}
+            (_, Some(work)) if self.is_from_here(Some(work)) => {
+                self.broken_off.insert(work, Why::Stopped);
             }
-            (TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished, Some(work)) => {
-                match self.known.contains(&work) {
-                    true => _ = self.broken_off.insert(work, Why::Stopped),
-                    // Only somebody in another session knows how it goes on.
-                    false => self.has_failed(work, true),
+            // Only somebody in another session knows how it goes on.
+            (_, Some(_)) => {
+                if self.is_stopping {
+                    let new = std::mem::take(&mut self.since_stop);
+                    self.lets_in(&new, work, id);
+                }
+                self.has_just_ended = work;
+            }
+            (_, None) => {
+                self.paused_by = Some(id);
+                let new = std::mem::take(&mut self.since_stop);
+                if !new.is_empty() {
+                    self.lets_in(&new, None, id);
                 }
             }
         }
-    }
-
-    fn has_failed(&mut self, work: PromptId, is_over: bool) {
-        self.broken_off.insert(work, Why::Failed);
-        self.has_just_failed = is_over.then_some(work);
     }
 }

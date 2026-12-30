@@ -308,6 +308,7 @@ impl<'a> Adoption<'a> {
             work: None,
             by: Vec::new(),
             older: Vec::new(),
+            later: Vec::new(),
         });
         Stretch {
             // Clients don't show this one. The next request starts another one, which has the

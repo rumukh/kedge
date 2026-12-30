@@ -2070,6 +2070,7 @@ fn prompts_that_wait_for_the_user_still_do_after_a_device_is_lost() {
     rig.send_by(Some(LOST), say(5, "fifth", Delivery::Queue));
     rig.take_back(LOST);
     rig.ran(shell, outcome("half", true));
+    assert_eq!(rig.turn(2).head.ended.unwrap().end, TurnEnd::Stopped);
     let sent = rig.reply(vec![text("Done.")]);
     assert_eq!(sent.last().unwrap(), "User: fourth");
 }

@@ -45,9 +45,9 @@ pub struct Carried {
     /// The user's own work was [broken off](Self::is_broken_off).
     #[serde(default)]
     pub(super) paused: bool,
-    /// That was because they've stopped this turn.
+    /// With this turn: they've stopped it, or it has failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) stopped: Option<PromptId>,
+    pub(super) paused_by: Option<PromptId>,
     /// The [work](Prompt::work) of others that has come to an end here before it was done. The last one came
     /// last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -198,6 +198,10 @@ pub(super) struct RunningTurn {
     /// else, so it doesn't have to make way for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub older: Vec<PromptId>,
+    /// What other agents have asked for since the user has stopped it. That can take a moment, and these come
+    /// after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<PromptId>,
 }
 
 impl RunningTurn {
@@ -235,10 +239,12 @@ pub(super) struct Other {
 enum Why {
     /// It has failed or was refused, so it can go on.
     Failed,
-    /// The user has stopped it. Only they can go on with what it has left.
-    Stopped,
-    /// They have, so whatever still comes for it is theirs, too.
+    /// They have gone on with what it has left, so whatever still comes for it is theirs, too.
     TakenOver,
+    /// The user has stopped it. Only they can go on with what it has left.
+    // Also stands for anything a newer version may add, so it has to come last. Nothing starts by itself then.
+    #[serde(other)]
+    Stopped,
 }
 
 /// So many works of others are remembered. If one of them comes back after that, it begins as if nothing had
@@ -283,31 +289,29 @@ impl Carried {
         }
     }
 
-    fn break_off(&mut self, work: Option<PromptId>, why: Why) {
-        match work {
-            None => self.paused = true,
-            Some(work) => self.remember(work, why),
-        }
+    fn pause_with(&mut self, turn: Option<&RunningTurn>) {
+        self.paused = true;
+        self.paused_by = turn.map(|turn| turn.id);
     }
 
     fn go_on_with(&mut self, work: Option<PromptId>) {
         match work {
-            None => (self.paused, self.stopped) = (false, None),
+            None => (self.paused, self.paused_by) = (false, None),
             Some(work) => self.others.retain(|it| it.work != work),
         }
     }
 
-    /// The user has stopped `turn`, and another agent wants something new. So that starts, but nothing comes
-    /// back with it: whatever else was theirs becomes a work of its own that they have stopped.
-    fn set_aside(&mut self, turn: PromptId, new: PromptId) {
+    /// The user has stopped `turn` of this work, or their own has failed, and another agent wants something `new`.
+    /// So that starts, but nothing comes back with it: whatever else was left becomes a work of its own that the
+    /// user has stopped.
+    fn set_aside(&mut self, turn: PromptId, work: Option<PromptId>, new: &[PromptId]) {
         let tasks = self.background.iter_mut().map(|it| &mut it.work);
-        let waiting = self.waiting.iter_mut().filter(|it| it.id != new);
+        let waiting = self.waiting.iter_mut().filter(|it| !new.contains(&it.id));
         let all = tasks.chain(waiting.map(|it| &mut it.work));
-        for work in all.filter(|it| it.is_none()) {
-            *work = Some(turn);
-        }
+        all.filter(|it| **it == work)
+            .for_each(|it| *it = Some(turn));
         self.remember(turn, Why::Stopped);
-        self.go_on_with(None);
+        self.go_on_with(work);
     }
 
     /// The user goes on here in its place, so from now on, everything is theirs that it has left.
@@ -530,7 +534,7 @@ impl Carried {
             model,
             waiting: Vec::new(),
             paused: false,
-            stopped: None,
+            paused_by: None,
             others: Vec::new(),
             to_take_over: None,
             next: None,
@@ -618,6 +622,7 @@ impl State {
                     work: *work,
                     by: by.into_iter().collect(),
                     older,
+                    later: Vec::new(),
                 });
                 self.carried.failed = None;
                 self.carried.streak = Streak::default();
@@ -635,6 +640,10 @@ impl State {
             }
             Record::TurnResumed { turn, by } => self.resume(*turn, *by, at),
             Record::StopWanted { goes_on, .. } => {
+                if !goes_on {
+                    // What the user has said before that is no answer to it.
+                    self.carried.next = None;
+                }
                 if let Some(turn) = &mut self.carried.turn {
                     turn.is_taken_back |= *goes_on && turn.stop.is_none();
                     turn.stop.get_or_insert(at);
@@ -811,11 +820,24 @@ impl State {
         if let Some(silent) = background.find(|it| Some(it.call) == prompt.silent) {
             silent.is_silent = true;
         }
-        if let Some(turn) = carried.stopped
-            && prompt.from_agent
+        // Another agent wants something new. If it's a run that has begun here, only the user can go on with it
+        // after a stop.
+        let is_new = prompt.from_agent
+            && prompt
+                .work
+                .is_none_or(|work| !self.known.contains_key(&work));
+        if let Some(turn) = carried.turn.as_mut().filter(|turn| turn.is_stopped())
+            && is_new
+            && turn.work == prompt.work
+            && !turn.later.contains(&prompt.id)
+        {
+            turn.later.push(prompt.id);
+        }
+        if let Some(turn) = carried.paused_by
+            && is_new
             && prompt.work.is_none()
         {
-            carried.set_aside(turn, prompt.id);
+            carried.set_aside(turn, None, &[prompt.id]);
         }
         if is_note {
             // It may have been a prompt until now. A note doesn't start anything.
@@ -832,10 +854,11 @@ impl State {
         if is_stopped && prompt.from_agent {
             return;
         }
-        // Whoever sends a prompt while the agent has stopped, or is about to, wants to go on with this one.
+        // Whoever sends a prompt while the agent has stopped wants to go on with this one, and so does the user
+        // while it's about to.
         let is_stopping = carried.turn.as_ref().is_some_and(RunningTurn::is_stopped);
         let mut comes_first =
-            carried.is_broken_off(prompt.work) || is_stopping && prompt.work.is_none();
+            carried.is_broken_off(prompt.work) || is_stopping && prompt.is_from_user();
         carried.go_on_with(prompt.work);
         if prompt.is_from_user() {
             comes_first |= carried.take_over();
@@ -877,6 +900,10 @@ impl State {
         };
         let work = failed.as_ref().and_then(|failed| failed.work);
         let work = work.filter(|work| self.carried.why(*work) != Some(Why::TakenOver));
+        if self.carried.was_stopped(turn) {
+            // What it had left was set aside in the meantime.
+            self.carried.hand_over(turn);
+        }
         self.carried.go_on_with(work);
         self.carried.to_take_over = None;
         self.carried.streak = Streak::default();
@@ -894,14 +921,14 @@ impl State {
             work,
             by: by.into_iter().collect(),
             older: failed.map(|failed| failed.older).unwrap_or_default(),
+            later: Vec::new(),
         });
     }
 
     fn end_turn(&mut self, end: &TurnEnd) {
         let steers = self.next_steering().map(|prompt| prompt.work);
         let is_answered = self.is_answered();
-        let next = self.next().filter(|prompt| prompt.work.is_none());
-        let next = next.map(|prompt| prompt.id);
+        let work_of_next = self.next().map(|prompt| prompt.work);
         let carried = &mut self.carried;
         let turn = carried.turn.take();
         // The next one takes over in the middle, so what went wrong still matters, and nobody has
@@ -920,24 +947,31 @@ impl State {
             }
             TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished => match work {
                 Some(work) if is_answered => carried.hand_over(work),
-                // It was only here because another agent had asked for it, and that one can do so again.
-                Some(other) if !self.known.contains_key(&other) => {
-                    carried.break_off(work, Why::Failed);
+                None if is_answered || turn.as_ref().is_some_and(|turn| turn.goes_on) => {}
+                Some(work) if self.known.contains_key(&work) => {
+                    carried.remember(work, Why::Stopped);
+                }
+                // It was only here because another agent had asked for it, and that one can ask for something new.
+                Some(_) => {
+                    if let Some(turn) = turn.as_ref().filter(|turn| turn.is_stopped()) {
+                        carried.set_aside(turn.id, work, &turn.later);
+                    }
                     carried.to_take_over = work;
                 }
-                None if is_answered || turn.as_ref().is_some_and(|turn| turn.goes_on) => {}
-                Some(_) => carried.break_off(work, Why::Stopped),
                 None => {
-                    carried.paused = true;
-                    carried.stopped = turn.as_ref().map(|turn| turn.id);
-                    // Another agent has written this while it was stopping.
-                    if let (Some(turn), Some(next)) = (carried.stopped, next) {
-                        carried.set_aside(turn, next);
+                    carried.pause_with(turn.as_ref());
+                    if let Some(turn) = turn.as_ref().filter(|turn| !turn.later.is_empty()) {
+                        carried.set_aside(turn.id, None, &turn.later);
                     }
                 }
             },
             TurnEnd::Refused | TurnEnd::Failed(_) => {
-                carried.break_off(work, Why::Failed);
+                // The user has written that before, so they don't know of this.
+                carried.next.take_if(|_| work_of_next == Some(work));
+                match work {
+                    Some(work) => carried.remember(work, Why::Failed),
+                    None => carried.pause_with(turn.as_ref()),
+                }
                 carried.to_take_over = work;
             }
         }
@@ -1183,8 +1217,8 @@ impl State {
     /// Whether something of this work can start by itself when nothing is running any more.
     pub fn goes_on_with(&self, work: Option<PromptId>) -> bool {
         let turn = self.carried.turn.as_ref().filter(|turn| turn.is_stopped());
-        let ends = turn.is_some_and(|turn| turn.work == work) && !self.is_answered();
-        !ends && !self.carried.is_broken_off(work)
+        let ends = turn.is_some_and(|turn| turn.work == work && turn.later.is_empty());
+        !(ends && !self.is_answered()) && !self.carried.is_broken_off(work)
     }
 
     /// The one that goes before all others.
@@ -1347,4 +1381,17 @@ fn has_content(reply: &AssistantMessage) -> bool {
         AssistantPart::ToolCall(_) => true,
         AssistantPart::Thinking(_) => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise, nobody could open such a session any more after going back to this version.
+    #[test]
+    fn a_reason_that_only_a_newer_version_knows_starts_nothing() {
+        let other = r#"{ "work": "01a2c7e8-3656-7722-a3a3-a4a49d78e2d7", "why": "sleeps" }"#;
+        let other: Other = serde_json::from_str(other).unwrap();
+        assert_eq!(other.why, Why::Stopped);
+    }
 }

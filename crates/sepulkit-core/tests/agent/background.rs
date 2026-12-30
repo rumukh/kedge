@@ -485,8 +485,9 @@ fn whatever_the_user_wants_comes_after_the_turn_of_somebody_else() {
     }
 }
 
-/// The user wanted something right away, and then they've stopped the agent. Now they want something else first.
-/// They also may have written both in another order.
+/// The user wanted something right away, and then they've stopped the agent. Now they want something else first,
+/// also if that needs a second try. They also may have written both in another order. If they change what waits, they
+/// want that right away again.
 #[test]
 fn what_should_have_come_at_once_does_not_get_in_before_something_newer() {
     for (now, later) in [(2, 3), (3, 2)] {
@@ -506,8 +507,21 @@ fn what_should_have_come_at_once_does_not_get_in_before_something_newer() {
         rig.ran(build, outcome("Stopped.", true));
         assert!(rig.asks_nothing());
         rig.send(Input::StartPrompt(id(later))).unwrap();
-        assert_eq!(rig.hears(), "User: Pack it");
-        assert_eq!(rig.hears(), "User: Only the tests");
+        let (request, _) = rig.ask();
+        let error = error(ModelErrorKind::SignInNeeded, None);
+        rig.send(Input::ReplyFailed { request, error }).unwrap();
+        rig.send(Input::Resume { turn: id(later) }).unwrap();
+        assert_eq!(rig.agent.turn(), Some(id(later)));
+        if now == 2 {
+            assert_eq!(rig.hears(), "User: Pack it");
+            assert_eq!(rig.hears(), "User: Only the tests");
+            continue;
+        }
+        let changed = say(now, "Only the quick tests", Delivery::Steer);
+        rig.send(changed).unwrap();
+        rig.reply(vec![call("shell", "{\"n\":2}")]);
+        assert_eq!(rig.ends().last(), Some(&(id(later), TurnEnd::Steered)));
+        assert_eq!(rig.hears(), "User: Only the quick tests");
     }
 }
 
@@ -655,22 +669,135 @@ fn nobody_goes_on_with_what_the_user_has_taken_over() {
     assert_eq!(rig.hears(), "User: Leave it");
 }
 
-/// Here, another agent has asked for something, for an automation that's in another session. The user stops that,
-/// and it asks once more. That's how agents work together.
+/// Here, another agent has asked for two things, for an automation that's in another session. The user stops that,
+/// and it asks for something else, maybe even before this has really stopped. That's how agents work together. But
+/// only the user can bring back what they've stopped.
 #[test]
-fn an_agent_can_ask_again_for_what_it_had_asked_for() {
+fn an_agent_can_ask_for_something_new_after_a_stop() {
+    for is_early in [false, true] {
+        let mut rig = Rig::new();
+        let asks = |rig: &mut Rig, number, text| {
+            let asks = say_for(9, number, text, Delivery::Queue);
+            rig.send(asks).unwrap();
+        };
+        asks(&mut rig, 1, "Build it");
+        let task = rig.leave(Background::Task);
+        rig.reply(vec![call("shell", "{\"n\":2}")]);
+        let build = rig.check(false, None);
+        rig.runs();
+        asks(&mut rig, 2, "Deploy it");
+        rig.send(Input::Stop { turn: id(1) }).unwrap();
+        if is_early {
+            asks(&mut rig, 3, "Only look at it");
+        }
+        rig.ran(build, outcome("Stopped.", true));
+        if !is_early {
+            assert!(rig.asks_nothing());
+            asks(&mut rig, 3, "Only look at it");
+        }
+        assert_eq!(rig.hears(), "User: Only look at it");
+        assert_eq!(rig.works().last().unwrap().1, Some(id(9)));
+        rig.end(task, "It's built.");
+        rig.crash();
+        rig.wait(LATER);
+        assert!(rig.asks_nothing() && rig.agent.is_done());
+
+        rig.send(say(4, "How is it?", Delivery::Queue)).unwrap();
+        let heard = [(); 2].map(|()| rig.hears());
+        assert!(heard.contains(&"User: Deploy it".to_owned()), "{heard:?}");
+        let works = rig.works().into_iter().rev().map(|(_, work)| work);
+        assert!(works.take(2).all(|work| work.is_none()));
+    }
+}
+
+/// While an automation is at work, the user writes something for later. Then they think of something that comes
+/// before that, and stop it, or it fails. They said the first thing before that, so it's no answer.
+#[test]
+fn a_word_from_before_a_stop_is_no_answer_to_it() {
+    for (fails, stops_run) in [(false, false), (true, false), (false, true)] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "build", Delivery::Queue)).unwrap();
+        rig.ask();
+        rig.send(Input::Stop { turn: id(1) }).unwrap();
+        rig.send(run(2, "test")).unwrap();
+        let tests = rig.leave(Background::Task);
+        rig.reply(vec![call("shell", "{\"n\":2}")]);
+        let test = rig.check(false, None);
+        rig.runs();
+        rig.send(say(3, "Deploy it", Delivery::Queue)).unwrap();
+        if stops_run {
+            // They've stopped only the automation, so theirs goes on, but it doesn't take over from it.
+            rig.send(Input::Stop { turn: id(2) }).unwrap();
+            rig.ran(test, outcome("Stopped.", true));
+            assert_eq!(rig.hears(), "User: Deploy it");
+            rig.end(tests, "PASS");
+            rig.wait(LATER);
+            assert!(rig.asks_nothing() && rig.agent.is_broken_off(Some(id(2))));
+            continue;
+        }
+        rig.send(say(4, "Fix it first", Delivery::Steer)).unwrap();
+        rig.ran(test, outcome("ok", false));
+        let (request, _) = rig.ask();
+        match fails {
+            true => {
+                let error = error(ModelErrorKind::SignInNeeded, None);
+                rig.send(Input::ReplyFailed { request, error }).unwrap();
+            }
+            false => _ = rig.send(Input::Stop { turn: id(4) }).unwrap(),
+        }
+        assert_eq!(rig.agent.turn(), None, "nobody wanted that to go on");
+        assert!(rig.asks_nothing());
+        rig.send(say(5, "Never mind", Delivery::Queue)).unwrap();
+        let heard = [(); 2].map(|()| rig.hears());
+        assert_eq!(heard, ["User: Never mind", "User: Deploy it"]);
+    }
+}
+
+/// What the user has written waits for them after a failure, too. Only what other agents want after that starts.
+#[test]
+fn another_agent_brings_nothing_back_after_a_failure() {
     let mut rig = Rig::new();
-    let theirs = |rig: &mut Rig, number| {
-        let asks = say_for(9, number, "Look at it", Delivery::Queue);
-        rig.send(asks).unwrap();
-        rig.agent.turn() == Some(id(number))
-    };
-    assert!(theirs(&mut rig, 1));
-    rig.ask();
-    rig.send(Input::Stop { turn: id(1) }).unwrap();
-    assert!(rig.agent.is_broken_off(Some(id(9))));
-    assert!(theirs(&mut rig, 2));
-    assert_eq!(rig.hears(), "User: Look at it");
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    let task = rig.leave(Background::Task);
+    let (request, _) = rig.ask();
+    rig.send(say(2, "Deploy it", Delivery::Queue)).unwrap();
+    rig.send(agent_says(None, 3, "It's slow", Delivery::Queue))
+        .unwrap();
+    let error = error(ModelErrorKind::SignInNeeded, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    rig.send(agent_says(None, 4, "My part is done", Delivery::Queue))
+        .unwrap();
+    assert_eq!(rig.hears(), "User: My part is done");
+    rig.end(task, "It's built.");
+    rig.wait(LATER);
+    assert!(rig.asks_nothing() && rig.agent.is_done());
+}
+
+/// A stop can take a moment. Whatever other agents ask for by then comes after it, in its order, and not before what
+/// the user had written.
+#[test]
+fn what_several_agents_want_during_a_stop_all_comes_after_it() {
+    for (first, expected) in [
+        (say(1, "build", Delivery::Queue), &["One", "Two"][..]),
+        (run(1, "test"), &["Pack it", "One", "Two"][..]),
+    ] {
+        let mut rig = Rig::new();
+        rig.send(first).unwrap();
+        rig.reply(vec![call("shell", "{\"n\":1}")]);
+        let build = rig.check(false, None);
+        rig.runs();
+        rig.send(say(2, "Pack it", Delivery::Queue)).unwrap();
+        rig.send(Input::Stop { turn: id(1) }).unwrap();
+        for (number, text) in [(3, "One"), (4, "Two")] {
+            let report = agent_says(None, number, text, Delivery::Queue);
+            rig.send(report).unwrap();
+        }
+        rig.ran(build, outcome("Stopped.", true));
+        let heard: Vec<String> = expected.iter().map(|_| rig.hears()).collect();
+        let expected: Vec<String> = expected.iter().map(|it| format!("User: {it}")).collect();
+        assert_eq!(heard, expected);
+        assert!(rig.asks_nothing());
+    }
 }
 
 /// An automation can fail in the same session day after day. Only the last ones matter, and those of which
