@@ -413,6 +413,8 @@ impl Follower {
             let due = self.notebook.as_ref().and_then(Notebook::due);
             let event = tokio::select! {
                 biased;
+                // The device was forgotten, for example. With this, the connection ends.
+                () = self.updates.closed() => return,
                 list = listing.arrives() => {
                     self.take_list(list, &mut listing, &client);
                     continue;
