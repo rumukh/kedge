@@ -194,9 +194,9 @@ pub fn news(host: &HostState, own: Option<&str>, heard: &mut Heard) -> Vec<Notab
     let is_first = known.version.is_none();
     let mut has_failed = false;
     if let Some(last) = &host.last_change {
-        heard.change = Some(last.id);
+        heard.change = Some(last.news_id());
         if let Some(problem) = &last.problem
-            && known.change != Some(last.id)
+            && known.change != heard.change
             && !is_first
             // If the user has changed their mind, there's nothing to complain about.
             && !last.is_wanted
@@ -552,6 +552,12 @@ mod tests {
         assert_eq!(hear("d", Some("A clock"), undone), again);
         let again = [Notable::New("It's the version b again.".into())];
         assert_eq!(hear("b", Some("Bigger letters"), end(8, "b", None)), again);
+        // It was fine at first, and they know that already.
+        let mut late = end(8, "b", Some("It crashed."));
+        late["wasFine"] = true.into();
+        let failed = "The version b had trouble, so Sepulkit is a again. It crashed.".to_owned();
+        assert_eq!(hear("a", None, late.clone()), [Notable::Failed(failed)]);
+        assert_eq!(hear("a", None, late), []);
     }
 
     /// For example because a virus scanner wants to look at it first.

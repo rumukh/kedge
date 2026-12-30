@@ -254,6 +254,14 @@ pub struct ChangeEnd {
     pub at: u64,
 }
 
+impl ChangeEnd {
+    /// For whoever tells each thing only once. If a version is fine at first and has to go later, the
+    /// same change has ended twice, and both are news.
+    pub fn news_id(&self) -> Uuid {
+        Uuid::from_u128(self.id.as_u128() ^ u128::from(self.was_fine))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ahp_types::{errors::json_rpc_error_codes::INTERNAL_ERROR, messages::JsonRpcError};
