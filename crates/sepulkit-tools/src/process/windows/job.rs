@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
     Win32::{
-        Foundation::{FILETIME, HANDLE, NTSTATUS, STATUS_SUCCESS, WAIT_TIMEOUT},
+        Foundation::{FILETIME, HANDLE, NTSTATUS, STATUS_PENDING, STATUS_SUCCESS, WAIT_TIMEOUT},
         System::{
             Diagnostics::Debug::ReadProcessMemory,
             JobObjects::{
@@ -308,6 +308,9 @@ impl Family {
             .processes()
             .filter(is_alive)
             .filter_map(|process| Some((created(&process)?, basic_information(&process)?, process)))
+            // Whoever has another status has ended, and only has to close its files. On a busy PC,
+            // that takes longer than a moment.
+            .filter(|(_, info, _)| info.ExitStatus == STATUS_PENDING)
             .collect();
         // Parents come before their children.
         all.sort_by_key(|(created, ..)| *created);

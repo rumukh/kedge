@@ -13,11 +13,12 @@
 //! This is for accidents. A program that talks to the host itself can claim what it likes.
 
 use ahp_types::{errors::ahp_error_codes as ahp, state::MessageKind};
-use sepulkit_core::id::SessionId;
+use sepulkit_core::{id::SessionId, message::UserMessage};
 use sepulkit_link::extension::{Chain, FromAgent, Starter};
+use serde_json::Value;
 
-use super::{Actor, Job, open::Open};
-use crate::rpc::Fault;
+use super::{Actor, Job, open::Open, run::is_woken};
+use crate::{prompts, rpc::Fault};
 
 /// The user's agent can start others, and those can have their work checked. Nobody needs more.
 const MOST_LEVELS: u32 = 2;
@@ -130,6 +131,26 @@ impl Open {
     pub fn has_heard_from(&mut self, whom: &MessageKind) {
         if *whom != MessageKind::Agent {
             self.user_has_spoken();
+        }
+    }
+
+    /// A turn is about to start, and that's before the session counts as new. If another agent has asked
+    /// for it, the user only waits for its end if there's something else in here that they haven't seen,
+    /// or that still goes on.
+    pub fn note_who_waits(&mut self, prompt: &UserMessage, extra: &Value) {
+        let known = self.marks.for_agents;
+        let for_agents = match prompts::is_from_agent(extra) {
+            true => {
+                let has_seen_all = self.marks.read || self.chat.turns.is_empty();
+                let goes_on = self.agent.agent().may_wake().next().is_some();
+                known || has_seen_all && !goes_on
+            }
+            // It goes on with what was there before.
+            false => known && is_woken(prompt),
+        };
+        if known != for_agents {
+            self.marks.for_agents = for_agents;
+            self.marks_have_changed();
         }
     }
 

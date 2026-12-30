@@ -7,7 +7,7 @@
 
 use std::{cell::Cell, collections::HashMap};
 
-use super::{UNKNOWN, files::within, programs::is_option, walk::MOST};
+use super::{UNKNOWN, files::within, programs::has_file, walk::MOST};
 
 #[derive(Debug, PartialEq)]
 pub enum Does {
@@ -28,9 +28,9 @@ const LANGUAGES: &[(&str, &str, &str)] = &[
     ("python", "-c", "WXm"),
     ("node tsx ts-node bun", "-e --eval -p --print", "r"),
     ("deno", "eval", ""),
-    ("ruby", "-e", "rI"),
-    ("perl", "-e -E", "MI"),
-    ("php", "-r", "dz"),
+    ("ruby", "-e", "rICEFKTWx"),
+    ("perl", "-e -E", "mMIFCDVdx"),
+    ("php", "-r", "dzcfSt"),
 ];
 
 /// Functions by their last names. Those with a dot are only meant with the part in front of it, and
@@ -66,21 +66,34 @@ fn is_language(name: &str) -> bool {
     all.any(|it| it == name)
 }
 
-/// Whether code comes behind an argument: `-c`, and also `-uc` or `-ne`, but not `-rdate`.
-pub fn is_before_code(name: &str, argument: &str) -> bool {
+/// If code comes behind an option, returns what of it is part of the same argument: nothing for `-c` and
+/// `-uc`, and all of it for `-ne'...'`. In `-rdate`, there's none.
+pub fn behind<'a>(name: &str, argument: &'a str) -> Option<&'a str> {
     let mut languages = LANGUAGES.iter();
     let known = languages.find(|(names, ..)| names.split(' ').any(|it| it == name));
-    let Some((_, options, taking)) = known else {
-        return false;
-    };
-    let letters = argument.strip_prefix('-').unwrap_or_default();
-    let ends_with = |option: &str| {
-        let letter = option.strip_prefix('-').filter(|it| it.len() == 1);
-        letter.is_some_and(|letter| letters.ends_with(letter))
-    };
-    let is_group = letters.len() <= 4 && !letters.contains(|it| it == '-' || taking.contains(it));
-    let mut options = options.split(' ');
-    options.any(|option| option == argument || is_group && ends_with(option))
+    let (_, options, taking) = known?;
+    if options.split(' ').any(|option| option == argument) {
+        return Some("");
+    }
+    let options = || options.split(' ').filter_map(|it| it.strip_prefix('-'));
+    let letters = argument.strip_prefix('-')?;
+    let is_option = |letter: char| options().any(|it| it.len() == 1 && it.starts_with(letter));
+    let is_taking = |letter: char| taking.contains(letter) || !letter.is_ascii_alphanumeric();
+    let at = letters.find(|letter| is_option(letter) || is_taking(letter))?;
+    let code = letters[at..].strip_prefix(is_option)?;
+    // `node -pe`
+    Some(if code.chars().all(is_option) {
+        ""
+    } else {
+        code
+    })
+}
+
+/// The module in `python -mjson.tool`. For `python -m x`, it's empty.
+pub fn module(option: &str) -> Option<&str> {
+    let letters = option.strip_prefix('-')?;
+    let letters = letters.trim_start_matches(|it| "bBdEhiIOPqsSuv".contains(it));
+    letters.strip_prefix('m')
 }
 
 /// The code that a program gets, if it's an interpreter.
@@ -88,12 +101,18 @@ pub fn of(name: &str, arguments: &[String], input: &[String]) -> Option<String> 
     if !is_language(name) {
         return None;
     }
-    let is_before_code = |argument: &String| is_before_code(name, argument);
-    if let Some(at) = arguments.iter().position(is_before_code) {
-        return arguments.get(at + 1).cloned();
+    let mut codes = arguments.iter().enumerate();
+    if let Some((at, code)) = codes.find_map(|(at, it)| Some((at, behind(name, it)?))) {
+        return match code {
+            "" => arguments.get(at + 1).cloned(),
+            code => Some(code.into()),
+        };
     }
-    let file = arguments.iter().find(|argument| !is_option(argument));
-    let is_from_pipe = file.is_none_or(|file| file == "-") && !input.is_empty();
+    let has_module = || {
+        let own = arguments.iter().take_while(|it| *it != "-");
+        name == "python" && own.into_iter().any(|it| module(it).is_some())
+    };
+    let is_from_pipe = !input.is_empty() && !has_module() && !has_file(name, arguments);
     is_from_pipe.then(|| input.join("\n"))
 }
 

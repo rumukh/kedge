@@ -589,6 +589,20 @@ fn files_that_a_program_finds_or_replaces() {
 
 /// What bash would run in the project if `new` isn't there and `sub` is, for every way to put a few
 /// commands into a line.
+/// Bash refuses these, but the check has to get through.
+#[test]
+fn signs_too_many() {
+    for command in [
+        "a && b && cd c && && d",
+        "a && cd b &&&",
+        "cd a && && && b",
+        "|| cd a && ||",
+    ] {
+        ask(Language::Bash, command);
+        ask(Language::PowerShell, command);
+    }
+}
+
 #[test]
 fn lists_run_as_in_bash() {
     const COMMANDS: [&str; 5] = ["cd new", "cd sub", "ls", "exit 1", "rm -rf *"];

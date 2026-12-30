@@ -22,10 +22,12 @@ use std::{
 
 use crate::{paths, trust::OwnSettings};
 
+mod base64;
 mod bash;
 mod cmd;
 mod code;
 mod files;
+mod network;
 mod outputs;
 mod places;
 mod powershell;
@@ -401,6 +403,8 @@ enum Piece {
     List(Vec<Word>),
     /// What commands write, as in `$(...)`.
     Output(Vec<Step>),
+    /// A file with that, as in `<(...)`.
+    File(Vec<Step>),
     /// Values with names. As `@name`, PowerShell makes parameters of them.
     Table(Vec<(String, Vec<Word>)>),
     /// Only running it would tell. If it's made from something else, that's in here.
@@ -440,7 +444,8 @@ type Open = (usize, fn(Vec<Step>) -> Step);
 /// Everything that has started ends here.
 fn close(open: &mut Vec<Open>, steps: &mut Vec<Step>) {
     while let Some((start, kind)) = open.pop() {
-        let inside = steps.split_off(start);
+        // After a typo such as `a && && b`, there can be less than before.
+        let inside = steps.split_off(start.min(steps.len()));
         steps.push(kind(inside));
     }
 }
@@ -600,6 +605,7 @@ fn show_word(word: &Word) -> String {
         Piece::Member(of, name) => format!("${of}.{name}"),
         Piece::List(words) => format!("({})", inner(words)),
         Piece::Output(steps) => format!("$({})", show(steps).replace('\n', "; ")),
+        Piece::File(steps) => format!("<({})", show(steps).replace('\n', "; ")),
         Piece::Table(entries) => {
             let entries = entries.iter();
             let entries = entries.map(|(name, values)| format!("{name}={}", inner(values)));
