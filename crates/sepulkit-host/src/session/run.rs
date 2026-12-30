@@ -23,7 +23,7 @@ use sepulkit_core::{
     agent::{
         Delivery, Event, Input, Left, ModelChoice, Prompt, Status, Stopped, TurnEnd, TurnHead,
     },
-    id::{ExecutionId, GrantId, PromptId},
+    id::{ExecutionId, GrantId, PromptId, SessionId},
     message::Usage,
     tool::Background,
 };
@@ -31,7 +31,7 @@ use sepulkit_link::{
     automations::{Waits, is_nothing},
     extension::Chain,
 };
-use sepulkit_store::{Reader, StoreError};
+use sepulkit_store::{Reader, Store, StoreError};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -475,21 +475,34 @@ impl Open {
     }
 
     /// Its agent is about to go on, and nothing of a run may do so that has reached its limit. The automation
-    /// says that as well, but if the host has just started, the model would have been asked by then. And the
-    /// last host may have died before the automation knew what the last reply has cost. Blocks for a moment.
+    /// says that as well, but if the host has just started, the model would have been asked by then. Blocks
+    /// for a moment.
     pub fn look_at_limits(&mut self) {
-        let works = self.agent.agent().works();
-        if works.is_empty() {
-            return;
-        }
-        self.host.automations.shown.wait();
-        for work in works {
-            let costs = self.costs_of(work).unwrap_or_default();
-            let limit = self.host.automations.limit_with(work, &costs);
+        for work in self.agent.agent().works() {
+            let (costs, limit) = self.look_at_limit(work);
+            // The automation hears this before anything else. Otherwise, it would think that somebody has
+            // raised a limit that it doesn't know to be reached.
+            for Cost { turn, cost, .. } in costs {
+                self.tell(work, News::Cost { turn, cost });
+            }
             if let Some(limit) = limit {
                 self.halt(work, limit);
             }
         }
+    }
+
+    /// Why nobody may go on with this work today, if that's so.
+    pub fn limit_of(&self, work: PromptId) -> Option<Reached> {
+        self.look_at_limit(work).1
+    }
+
+    /// The same, with what the work has cost here. Its automation may not know all of that yet, because it
+    /// can't save it, or the last host has died before it could. Blocks for a moment.
+    fn look_at_limit(&self, work: PromptId) -> (Vec<Cost>, Option<Reached>) {
+        self.host.automations.shown.wait();
+        let costs = self.costs_of(work).unwrap_or_default();
+        let limit = self.host.automations.limit_with(work, &costs);
+        (costs, limit)
     }
 
     /// The last reply may have used up the rest of a limit. Its automation says so, too, but only after it has
@@ -503,16 +516,8 @@ impl Open {
         }
     }
 
-    /// What each turn of this work has cost here.
     fn costs_of(&self, work: PromptId) -> Result<Vec<Cost>, StoreError> {
-        let reader = self.host.store.read(self.id)?;
-        let turns = turns_of(&reader, work)?.into_iter();
-        let costs = turns.map(|head| Cost {
-            session: self.id,
-            turn: head.id,
-            cost: nanos(&head.usage),
-        });
-        Ok(costs.collect())
+        costs_of(&self.host.store, self.id, work)
     }
 
     /// This work may not cost anything more today.
@@ -546,8 +551,7 @@ impl Open {
         let Some(work) = failed.and_then(|(_, work)| work) else {
             return Ok(());
         };
-        self.host.automations.shown.wait();
-        let limit = self.host.automations.limit_of(work);
+        let limit = self.limit_of(work);
         limit.map_or(Ok(()), |limit| Err(Fault::invalid(limit.refusal())))
     }
 
@@ -676,7 +680,7 @@ impl Open {
             _ => return self.how_is(work),
         };
         // Other agents may have used up the rest while it was waiting for the network.
-        if let Some(limit) = self.host.automations.limit_of(work) {
+        if let Some(limit) = self.limit_of(work) {
             let (why, message) = (Why::Limit, limit.message.to_string());
             return vec![News::Ended {
                 how: End::Failed { why, message },
@@ -933,6 +937,21 @@ impl Open {
             self.put_away();
         }
     }
+}
+
+/// What each turn of this work has cost in this session.
+pub fn costs_of(
+    store: &Store,
+    session: SessionId,
+    work: PromptId,
+) -> Result<Vec<Cost>, StoreError> {
+    let turns = turns_of(&store.read(session)?, work)?.into_iter();
+    let costs = turns.map(|head| Cost {
+        session,
+        turn: head.id,
+        cost: nanos(&head.usage),
+    });
+    Ok(costs.collect())
 }
 
 /// The turns of the run with this prompt in the order in which they were there.

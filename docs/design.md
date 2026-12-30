@@ -429,6 +429,7 @@ For the end of a command that it has started itself, an agent doesn't need this:
 | The clock is set back | Nothing runs again that has run already. If the clock is behind for more than a day, it was wrong before, and the new time counts. But only after ten minutes, because small computers wake up in 1970 and then ask what time it is |
 | The model can't be reached | The same run goes on later: after ten minutes at first, later once an hour, and for a day at most. Until it's given up, nobody has to hear of it |
 | A session can't be read or saved, for example because the disk is full | The run waits, and the host tries again every two minutes, for a day at most. After that, the automation says why nothing has come |
+| The host dies before an automation has saved what a reply has cost | The session has saved it. So the next host first looks into all sessions that work for its runs. Nobody goes on and nothing starts before that's counted, because otherwise, a limit that's reached would look like one that was raised |
 | An agent waits for something that never comes, such as the end of a build that has died | After a week, it starts anyway, finds out why and tells the user |
 | Three runs in a row fail | It stops and says why. If the user repairs it and lets it run once by hand, a good run is enough, and it goes on |
 | Its session was deleted | What repeats stops at once and says why. If a prompt was still waiting there, the user may not have known that, so a reminder stays in the list, too. With another place, it can still come |

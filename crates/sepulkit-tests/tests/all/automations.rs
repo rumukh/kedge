@@ -5,7 +5,7 @@
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -217,6 +217,18 @@ fn saved(rig: &Rig, id: &str) -> Option<serde_json::Value> {
     let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     let mut all = saved["automations"].as_array_mut().unwrap().iter_mut();
     all.find(|it| it["id"] == id).map(|it| it.take())
+}
+
+/// As if another program had the file with the automations, until somebody calls what this returns.
+fn without_automations(rig: &Rig) -> impl FnOnce() {
+    let file = rig.place.folder.join("automations.json");
+    let away = rig.place.folder.join("automations.json.away");
+    fs::rename(&file, &away).unwrap();
+    fs::create_dir(&file).unwrap();
+    move || {
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&away, &file).unwrap();
+    }
 }
 
 fn talk_of(run: &AutomationRunSummary) -> Talk {
@@ -1371,10 +1383,7 @@ async fn whoever_asks_right_after_the_start_gets_all_of_them() {
     add(&client, "issues", definition).await.unwrap();
     rig.kill_host();
 
-    let file = rig.place.folder.join("automations.json");
-    let away = rig.place.folder.join("automations.json.away");
-    fs::rename(&file, &away).unwrap();
-    fs::create_dir(&file).unwrap();
+    let back = without_automations(&rig);
     rig.start_host();
     let mut client = rig.client().await;
     let come_back = async {
@@ -1383,8 +1392,7 @@ async fn whoever_asks_right_after_the_start_gets_all_of_them() {
             rig.log().contains(problem).then_some(())
         })
         .await;
-        fs::remove_dir(&file).unwrap();
-        fs::rename(&away, &file).unwrap();
+        back();
     };
     let asked = client.client.subscribe(AUTOMATIONS, None);
     let (asked, ()) = tokio::join!(asked, come_back);

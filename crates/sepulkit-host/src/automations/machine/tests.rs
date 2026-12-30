@@ -402,7 +402,33 @@ impl World {
         self.host = Machine::new(saved.all, saved.gone);
         // Whatever the last one hadn't heard yet.
         self.said.clear();
-        self.tell(Event::Started).unwrap();
+        self.tell(Event::Started(self.costs())).unwrap();
+    }
+
+    /// What the sessions have saved about the runs that may have gone on.
+    fn costs(&self) -> Vec<(Uuid, Cost)> {
+        let runs = self.host.all.iter().flat_map(Automation::to_catch_up);
+        let costs = runs.flat_map(|run| {
+            let cost = |event| {
+                let Event::Heard {
+                    from,
+                    news: News::Cost { turn, cost },
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                let session = from.unwrap_or(run.home());
+                let cost = Cost {
+                    session,
+                    turn,
+                    cost,
+                };
+                Some((run.id, cost))
+            };
+            self.how_is(run).into_iter().filter_map(cost)
+        });
+        costs.collect()
     }
 
     fn dies_now(&mut self, death: Death) -> bool {
@@ -1514,7 +1540,10 @@ fn an_outage_that_ends_at_the_limit_is_told() {
         assert_eq!(actions.contains(&expected), has_waited, "{actions:?}");
         assert_eq!(world.one().under_way().count(), 0);
         // The next host says it once more, because the last one may not have got to do so.
-        let actions = world.host.step(world.now, Event::Started).unwrap();
+        let actions = world
+            .host
+            .step(world.now, Event::Started(Vec::new()))
+            .unwrap();
         assert!(actions.contains(&expected));
     }
 }
@@ -2003,7 +2032,7 @@ fn a_crash_loses_neither_a_higher_limit_nor_that_it_was_given_up() {
     let expected = [Action::GiveUp("a".into(), run)];
     assert_eq!(world.host.step(now, ended).unwrap(), expected);
     let mut next = Machine::new(world.host.all.clone(), world.host.gone.clone());
-    let again = next.step(now, Event::Started).unwrap();
+    let again = next.step(now, Event::Started(Vec::new())).unwrap();
     assert_eq!(again[..1], expected);
 }
 
@@ -2498,7 +2527,7 @@ fn whoever_removes_it_while_it_starts_does_not_get_rid_of_the_limit_either() {
         .step(world.now, Event::Remove("a".into()))
         .unwrap();
     let mut next = Machine::new(world.host.all.clone(), world.host.gone.clone());
-    let actions = next.step(world.now, Event::Started).unwrap();
+    let actions = next.step(world.now, Event::Started(Vec::new())).unwrap();
     assert!(matches!(actions[..], [Action::Ask(..)]), "{actions:?}");
 }
 
@@ -3634,13 +3663,52 @@ fn what_is_left_at_the_limit_has_to_hear_of_it_again() {
     hear(&mut world, run, ended(End::Completed));
     let (all, gone) = (world.host.all.clone(), world.host.gone.clone());
     world.host = Machine::new(all, gone);
-    let asked = world.host.step(world.now, Event::Started).unwrap();
+    let asked = world
+        .host
+        .step(world.now, Event::Started(Vec::new()))
+        .unwrap();
     assert_eq!(asked, [Action::Ask("a".into(), run)]);
     assert_eq!(hear(&mut world, run, costs(5 * CREDIT)), []);
     assert_eq!(hear(&mut world, run, News::Leaves(true)), halt);
     // On another day, there's nothing to stop.
     world.now += SignedDuration::from_hours(24);
     assert_eq!(hear(&mut world, run, News::Leaves(true)), []);
+}
+
+/// The run is over, but another agent still works for it and has used up the limit. The last host has died before
+/// it could save that, and the next run is due right now. So its cost counts before anything else.
+#[test]
+fn nothing_starts_before_everything_is_counted() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add_with("a", "every hour", |extra| extra.limit = Some(5));
+    let run = due(&mut world, "2027-01-04T13:00");
+    let other = SessionId::new();
+    let works = Event::Heard {
+        run,
+        from: Some(other),
+        news: News::Leaves(true),
+    };
+    world.host.step(world.now, works).unwrap();
+    hear(&mut world, run, ended(End::Completed));
+    assert_eq!(world.one().under_way().count(), 0);
+
+    let (all, gone) = (world.host.all.clone(), world.host.gone.clone());
+    world.host = Machine::new(all, gone);
+    world.now = world.at("2027-01-04T14:00");
+    let known: Vec<_> = world.one().to_catch_up().map(|run| run.id).collect();
+    assert_eq!(known, [run]);
+    let cost = Cost {
+        session: other,
+        turn: PromptId::new(),
+        cost: 5 * CREDIT,
+    };
+    let costs = Event::Started(vec![(run, cost)]);
+    let actions = world.host.step(world.now, costs).unwrap();
+    let expected = [Action::Halt("a".into(), run), Action::Ask("a".into(), run)];
+    assert_eq!(actions, expected);
+    assert_eq!(world.host.step(world.now, Event::Tick).unwrap(), []);
+    let why = world.one().left_out.as_ref().map(|it| it.why);
+    assert_eq!(why, Some(LeaveReason::Limit));
 }
 
 /// Every client that opens the session makes it say once more that there's no connection.
@@ -3919,13 +3987,19 @@ fn a_higher_limit_gets_to_everybody_who_had_to_stop() {
     let saved = serde_json::to_string(&Saved { all, gone }).unwrap();
     let saved: Saved = serde_json::from_str(&saved).unwrap();
     world.host = Machine::new(saved.all, saved.gone);
-    let actions = world.host.step(world.now, Event::Started).unwrap();
+    let actions = world
+        .host
+        .step(world.now, Event::Started(Vec::new()))
+        .unwrap();
     assert!(actions.contains(&lift), "{actions:?}");
     assert_eq!(world.one().runs[0].halted.len(), 3);
     // Now it has said so.
     world.host.step(world.now, Event::Tick).unwrap();
     assert_eq!(world.one().runs[0].halted, []);
-    let actions = world.host.step(world.now, Event::Started).unwrap();
+    let actions = world
+        .host
+        .step(world.now, Event::Started(Vec::new()))
+        .unwrap();
     assert!(!actions.contains(&lift));
 }
 

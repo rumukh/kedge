@@ -54,7 +54,7 @@ pub use self::{
     check::Check,
     machine::{Cost, End, News, Reached, Whereabouts, Why},
     show::subscribe,
-    wish::{Agent, change, may_go_on, run_now},
+    wish::{Agent, change, run_now},
 };
 use self::{
     machine::{Action, Automation, Event, MOST_RUNS, Machine, Run},
@@ -67,7 +67,7 @@ use crate::{
     models, names,
     session::{
         Job,
-        run::{NewSession, RunJob, What},
+        run::{NewSession, RunJob, What, costs_of},
         summary::Marks,
     },
 };
@@ -77,6 +77,9 @@ const FILE: &str = "automations.json";
 
 /// How long to wait after something that can't be saved or read.
 const PAUSE_OF_TROUBLE: Duration = Duration::from_secs(5);
+
+/// The same for the first time that they can't be read at the start.
+const FIRST_PAUSE: Duration = Duration::from_millis(50);
 
 /// How long a command may look whether there's something to do.
 const LONGEST_LOOK: Duration = Duration::from_secs(120);
@@ -323,6 +326,8 @@ impl Owner {
     /// it.
     async fn start(host: Arc<Host>) -> Self {
         let path = host.store.folder().join(FILE);
+        // Often, another program only has the file for a moment. Sessions don't wait for this very long.
+        let mut pause = FIRST_PAUSE;
         let saved = loop {
             let path = path.clone();
             let saved = spawn_blocking(move || read(&path)).await;
@@ -330,7 +335,8 @@ impl Owner {
                 Ok(saved) => break saved,
                 Err(error) => tracing::error!(%error, "couldn't read the automations"),
             }
-            sleep(PAUSE_OF_TROUBLE).await;
+            sleep(pause).await;
+            pause = (pause * 2).min(PAUSE_OF_TROUBLE);
         };
         let (mut known, mut others) = (Vec::new(), Vec::new());
         for kept in saved.automations {
@@ -356,9 +362,39 @@ impl Owner {
     }
 
     async fn go_on(&mut self) {
+        let costs = self.find_costs().await;
+        self.take(Event::Started(costs)).await;
+        // Also if that can't be saved at the moment.
         self.show();
-        self.take(Event::Started).await;
         self.look_into_archive().await;
+    }
+
+    /// If the last host has died too early, the sessions know more about the costs than what's saved here. As
+    /// long as nobody can see the automations, none of them goes on.
+    async fn find_costs(&self) -> Vec<(Uuid, Cost)> {
+        let runs = self.machine.all.iter().flat_map(Automation::to_catch_up);
+        let sessions = |run: &Run| {
+            let (id, prompt) = (run.id, run.prompt);
+            let sessions = run.sessions().into_iter();
+            sessions.map(move |session| (id, prompt, session))
+        };
+        let (host, all): (_, Vec<_>) = (self.host.clone(), runs.flat_map(sessions).collect());
+        let costs = spawn_blocking(move || {
+            let costs = all.into_iter().flat_map(|(run, prompt, session)| {
+                let costs = match costs_of(&host.store, session, prompt) {
+                    Ok(costs) => costs,
+                    // It has never begun, or was deleted.
+                    Err(StoreError::NotFound) => Vec::new(),
+                    Err(error) => {
+                        tracing::warn!(%session, %error, "couldn't find out what a run has cost");
+                        Vec::new()
+                    }
+                };
+                costs.into_iter().map(move |cost| (run, cost))
+            });
+            costs.collect()
+        });
+        costs.await.unwrap_or_default()
     }
 
     /// Some have stopped because their sessions are in the archive. If one isn't there any more, its session

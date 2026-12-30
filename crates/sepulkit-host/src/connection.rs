@@ -946,7 +946,6 @@ impl Client {
             extension::GIVE_WORK => {
                 let params: GiveWork = rpc::params(params)?;
                 let session = names::session_id(session_name(&params.channel)?);
-                automations::may_go_on(&host, params.work.map(PromptId))?;
                 if let Some(reply) = reply.take() {
                     let right = self.right_of_agent.clone();
                     let answer = move |giver: Result<Giver, Fault>| {
@@ -958,6 +957,7 @@ impl Client {
                     let wish = Wish {
                         starts_agent: params.is_new,
                         counts: !params.is_new,
+                        work: params.work.map(PromptId),
                         call: params.call.map(ExecutionId),
                         from: None,
                         answer: Box::new(answer),

@@ -769,40 +769,88 @@ async fn a_lower_limit_counts_at_once() {
     assert_eq!(rig.requests().len(), 2);
 }
 
-/// Its last reply has used up the limit, but its automation couldn't save that before the host died. Its session
-/// has.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_next_host_knows_what_the_last_reply_has_cost() {
-    let rig = Rig::new();
-    set_clock(&rig, &at("08:00:00"));
+/// Its last reply is about to use up the limit of a credit, and its automation can't save that. Returns
+/// what's in the way.
+async fn uncounted_work(rig: &Rig) -> (Follower, PathBuf) {
+    set_clock(rig, &at("08:00:00"));
     rig.start_host();
-    let client = follow(&rig).await;
+    let client = follow(rig).await;
     let step = |id: &str, credits| Step {
         credits,
         ..call("run", json!({ "id": id }))
     };
     let work = prompt("Work", &[step("first", 0), step("much", 1), say("Never.")]);
-    let mut work = define(&rig, "Work", "every day at 9:00", &work);
+    let mut work = define(rig, "Work", "every day at 9:00", &work);
     extra(&mut work, |it| it.limit = Some(1));
     add(&client, "work", work).await.unwrap();
     rig.hold("first");
     rig.hold("much");
-    set_clock(&rig, &at("08:59:59"));
+    set_clock(rig, &at("08:59:59"));
     rig.command("first").await;
     eventually("the cost of its first reply", || async {
-        saved(&rig, "work")?["runs"][0]["cost"].as_u64()
+        saved(rig, "work")?["runs"][0]["cost"].as_u64()
     })
     .await;
     let in_the_way = rig.place.folder.join("automations.new");
     fs::create_dir(&in_the_way).unwrap();
     rig.release("first");
     rig.command("much").await;
-    rig.kill_host();
-    fs::remove_dir(&in_the_way).unwrap();
-    assert_eq!(saved(&rig, "work").unwrap()["runs"][0]["cost"], REPLY);
+    (client, in_the_way)
+}
+
+/// The host has died before it could save what the last reply has cost, but the session knows it. The next one may
+/// open that before it has read the automations, or after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_host_knows_what_the_last_reply_has_cost() {
+    for is_session_first in [false, true] {
+        let rig = Rig::new();
+        let (_, in_the_way) = uncounted_work(&rig).await;
+        rig.kill_host();
+        fs::remove_dir(&in_the_way).unwrap();
+        assert_eq!(saved(&rig, "work").unwrap()["runs"][0]["cost"], REPLY);
+        let count = rig.requests().len();
+        if is_session_first {
+            let back = without_automations(&rig);
+            rig.start_host();
+            eventually("the session", || async {
+                rig.log().contains("opened a session").then_some(())
+            })
+            .await;
+            back();
+        } else {
+            rig.start_host();
+        }
+        let mut client = follow(&rig).await;
+        is_at_limit(&ran(&mut client, "work", 1).await);
+        assert_eq!(rig.requests().len(), count, "{is_session_first}");
+        // Nobody has even tried, because it depends on the disk whether the model is asked then.
+        assert!(!rig.log().contains("Resume("), "{is_session_first}");
+    }
+}
+
+/// The automation still can't save what the last reply has cost. So the session has to know that the limit is
+/// reached, also if the user wants to go on there.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_resumes_a_run_whose_costs_are_not_saved_yet() {
+    let rig = Rig::new();
+    let (mut client, in_the_way) = uncounted_work(&rig).await;
+    let has_begun = |it: &Follower| {
+        let run = find(it, "work")?.runs.first()?;
+        run.primary_session.is_some().then(|| talk_of(run))
+    };
+    let talk = client.until("the session of the run", has_begun).await;
+    client.open(&talk, None).await;
+    rig.release("much");
+    let failed = |it: &Follower| Some(it.chat(&talk).turns.last()?.id.clone());
+    let turn = client.until("the end at the limit", failed).await;
     let count = rig.requests().len();
-    rig.start_host();
-    let mut client = follow(&rig).await;
+    let resume = json!({ "type": "chat/turnResume", "turnId": turn });
+    let resume: StateAction = serde_json::from_value(resume).unwrap();
+    let refused = client.client.dispatch(&talk.chat, &resume).await;
+    let why = refused.unwrap_err().to_string();
+    let expected = "\"Work\" has reached its limit of 1 credit a day. Raise that first";
+    assert!(why.contains(expected), "{why}");
+    fs::remove_dir(&in_the_way).unwrap();
     is_at_limit(&ran(&mut client, "work", 1).await);
     assert_eq!(rig.requests().len(), count);
 }

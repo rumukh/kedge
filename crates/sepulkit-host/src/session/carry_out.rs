@@ -303,6 +303,7 @@ impl Open {
             .work
             .filter(|_| prompt.from_agent && self.by.is_none())
         {
+            self.host.automations.shown.wait();
             self.by = self.host.automations.right_of(work);
             self.host.devices.check(self.by)?;
         }
