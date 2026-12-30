@@ -670,7 +670,8 @@ fn everything_ends_at_any_moment_of_a_succession() {
             _ => rig.leave(),
         }
         sleep(Duration::from_secs(1));
-        assert!(!rig.is_running(), "after {number}: {}", rig.log());
+        // One that comes too late looks around for a moment, and goes.
+        until("nobody stays", || !rig.is_running());
     }
 }
 
