@@ -236,7 +236,7 @@ impl Core {
         let folder = start.folder.clone().filter(|_| is_trusted && is_connected);
         self.start_changed(session);
         if let Some(folder) = folder {
-            self.try_to(async move { link.trust(&folder, true).await });
+            self.try_to(async move { link.trust_before_prompt(&folder).await });
         }
     }
 

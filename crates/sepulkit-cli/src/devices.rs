@@ -597,7 +597,11 @@ async fn change_device(
         name: name.map(str::to_owned),
         rights,
     };
-    link.request(CHANGE_DEVICE, params).await
+    match rights {
+        // Like "Allow all", it only counts now.
+        Some(Rights::Full) => link.request_now(CHANGE_DEVICE, params).await,
+        Some(Rights::ViewOnly) | None => link.request(CHANGE_DEVICE, params).await,
+    }
 }
 
 /// The two lists can have the same device, and then it gets the new name in both.

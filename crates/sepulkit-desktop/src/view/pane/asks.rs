@@ -19,6 +19,7 @@ use gpui_kit::{
     },
     div,
 };
+use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asks {
@@ -164,19 +165,25 @@ impl Pane {
         let changes_all = self.host(cx).allows_all_in(&extra) != allows_all;
         let on = self.own_choice(allows_all, cx);
         let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
-        self.try_to(
-            async move {
-                // Before anything can ask again, it has to be clear what for.
-                if let Some((folder, is_trusted)) = trust {
-                    link.trust(&folder, is_trusted).await?;
-                }
-                match changes_all {
-                    true => link.allow_all(&session, allows_all, on).await,
-                    false => Ok(()),
-                }
-            },
-            cx,
-        );
+        let (sender, said) = oneshot::channel();
+        if let Some((folder, is_trusted)) = trust {
+            let link = link.clone();
+            let work = async move {
+                let done = link.trust(&folder, is_trusted).await;
+                let _ = sender.send(());
+                done
+            };
+            self.try_to(work, cx);
+        }
+        if changes_all {
+            let work = async move {
+                // Before anything can ask again, it has to be clear what for. But if trust doesn't get
+                // there, that's no reason to go on without questions.
+                let _ = said.await;
+                link.allow_all(&session, allows_all, on).await
+            };
+            self.try_to(work, cx);
+        }
     }
 
     pub(super) fn trust(&mut self, is_trusted: bool, cx: &mut Context<Self>) {

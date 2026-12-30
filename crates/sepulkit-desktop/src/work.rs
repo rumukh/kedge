@@ -449,12 +449,34 @@ pub fn find_folder_here(folder: &str) -> Result<Uri, NoFolder> {
 
 /// The host itself.
 impl Link {
+    /// Whether agents may work in this folder without asking. If they may, that only counts now: hours
+    /// later, nobody expects it any more, and maybe the user has said something else by then.
     pub async fn trust(&self, folder: &Folder, trusted: bool) -> Done {
-        let params = TrustFolder {
-            channel: HOST.into(),
-            folder: folder.as_str().to_owned(),
-            trusted,
+        let params = trust(folder, trusted);
+        let done = match trusted {
+            true => {
+                self.request_now::<Value>(extension::TRUST_FOLDER, params)
+                    .await
+            }
+            false => self.request(extension::TRUST_FOLDER, params).await,
         };
+        done.map(drop)
+    }
+
+    /// Tells the host already before the first prompt of a new session that the user trusts its folder.
+    /// If it can't hear that now, that's fine, because [the prompt](Self::trust_with_prompt) brings it
+    /// along.
+    pub async fn trust_before_prompt(&self, folder: &Folder) -> Done {
+        match self.trust(folder, true).await {
+            Err(Failure::Away | Failure::Lost) => Ok(()),
+            done => done,
+        }
+    }
+
+    /// The same together with the first prompt. This waits for a connection, like the prompt. The user
+    /// sees that one waiting, and can take it back.
+    pub async fn trust_with_prompt(&self, folder: &Folder) -> Done {
+        let params = trust(folder, true);
         let done = self.request::<Value>(extension::TRUST_FOLDER, params).await;
         done.map(drop)
     }
@@ -595,7 +617,8 @@ impl Link {
     }
 
     /// What it's called, or what it may do. Without one of them, that stays as it is. Returns what
-    /// had to end because it may do less now.
+    /// had to end because it may do less now. If it may do more, that only counts now, like
+    /// [trust](Self::trust).
     pub async fn change_guest(
         &self,
         device: DeviceId,
@@ -608,7 +631,10 @@ impl Link {
             name,
             rights,
         };
-        self.request(CHANGE_DEVICE, params).await
+        match rights {
+            Some(Rights::Full) => self.request_now(CHANGE_DEVICE, params).await,
+            Some(Rights::ViewOnly) | None => self.request(CHANGE_DEVICE, params).await,
+        }
     }
 
     /// Returns what had to end because of that.
@@ -616,6 +642,14 @@ impl Link {
         let channel = DEVICES.into();
         self.request(REMOVE_DEVICE, RemoveDevice { channel, device })
             .await
+    }
+}
+
+fn trust(folder: &Folder, trusted: bool) -> TrustFolder {
+    TrustFolder {
+        channel: HOST.into(),
+        folder: folder.as_str().to_owned(),
+        trusted,
     }
 }
 

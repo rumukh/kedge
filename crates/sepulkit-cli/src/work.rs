@@ -1034,8 +1034,15 @@ pub async fn trust(link: &mut Link, folder: &str, trusted: bool) -> Result<()> {
         folder: folder.to_owned(),
         trusted,
     };
-    let done = link.request::<Value>(extension::TRUST_FOLDER, params);
-    done.await.map(drop)
+    let done = match trusted {
+        // Like "Allow all", it only counts now.
+        true => {
+            link.request_now::<Value>(extension::TRUST_FOLDER, params)
+                .await
+        }
+        false => link.request(extension::TRUST_FOLDER, params).await,
+    };
+    done.map(drop)
 }
 
 /// What the user should know before the agent works in this folder. `None` if it's trusted.
