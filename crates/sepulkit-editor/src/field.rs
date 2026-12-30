@@ -103,6 +103,8 @@ pub enum Event {
     /// The user doesn't want to change the waiting prompt with this key any more. It stays as it
     /// was.
     Kept(String),
+    /// The user has tried to send it, but there's an obstacle. They see now what that is.
+    Refused,
 }
 
 /// What was copied somewhere.
@@ -796,10 +798,15 @@ impl<S: Shaper> Field<S> {
 
     /// `None` if prompts can be sent, or else why not.
     pub fn set_obstacle(&mut self, obstacle: Option<String>) {
-        if self.notice() == self.obstacle.as_deref() {
-            self.notice = None;
-        }
+        let is_shown = self.notice.is_some() && self.notice() == self.obstacle.as_deref();
         self.obstacle = obstacle;
+        if is_shown {
+            // The user still wants to send it, so they see what's in the way now.
+            self.notice = None;
+            if let Some(obstacle) = self.obstacle.clone() {
+                self.answer_user(obstacle);
+            }
+        }
     }
 
     pub fn send(&mut self) {
@@ -814,6 +821,7 @@ impl<S: Shaper> Field<S> {
         self.suggestions.dismiss();
         if let Some(obstacle) = &self.obstacle {
             self.answer_user(obstacle.clone());
+            self.events.push(Event::Refused);
         } else if let Some(question) = self.question() {
             self.answer_user(question);
         } else if self.document().has_marks() {

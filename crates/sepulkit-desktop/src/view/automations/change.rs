@@ -334,6 +334,7 @@ impl Change {
             // Whatever the user saves gives it one of its own, also with the same number as before.
             changes.enabled = Some(true);
         }
+        let name = format!("“{}”{}", safe::title(&self.before.name), host.on());
         let (link, automation) = (host.link.clone(), self.key.automation.clone());
         let change = async move { link.change_automation(&automation, changes).await };
         let change = cx.background_spawn(change);
@@ -362,9 +363,11 @@ impl Change {
             }
             let shown = page.update(cx, |page, cx| page.has_saved(key, problem.clone(), cx));
             if let (Err(_), Some(problem)) = (shown, problem) {
-                let _ = cx.update(|window, cx| {
-                    window.push_notification(Notification::error(problem), cx);
-                });
+                // The page isn't there any more either, so nothing else says it.
+                let note = Notification::error(problem)
+                    .title(format!("The automation {name} hasn't changed"))
+                    .autohide(false);
+                let _ = cx.update(|window, cx| window.push_notification(note, cx));
             }
         });
         // A new command may look for two minutes, and somebody has to hear if it doesn't work.

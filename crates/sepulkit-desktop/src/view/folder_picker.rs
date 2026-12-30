@@ -606,7 +606,8 @@ pub fn line(name: &str, path: Option<String>, cx: &App) -> Div {
 }
 
 impl Render for FolderPicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_keys = self.search.focus_handle(cx).is_focused(window);
         let count = self.rows.len();
         let height = cx.space(ROW) * count.min(SHOWN) as f32;
         let margin = cx.space(0.4);
@@ -652,7 +653,10 @@ impl Render for FolderPicker {
             .flex_col()
             .rounded(theme.radius_lg)
             .border_1()
-            .border_color(theme.border)
+            .border_color(match has_keys {
+                true => theme.ring,
+                false => theme.border,
+            })
             .overflow_hidden()
             .child(field)
             .when(has_more, |card| {

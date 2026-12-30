@@ -111,7 +111,7 @@ pub fn init_for_tests(cx: &mut App) {
 ///             Event::Changed => self.save_soon(cx),
 ///             Event::Query(query) => self.look_for(query, cx),
 ///             Event::Send(outgoing) => self.save_and_send(editor.read(cx).draft(), outgoing, cx),
-///             Event::Kept(_) => {}
+///             Event::Kept(_) | Event::Refused => {}
 ///         }
 ///     }
 ///     # fn save_soon(&self, _: &mut Context<Self>) {}
@@ -684,16 +684,19 @@ impl Render for Editor {
                 .child(div().text_color(quiet).child(hint))
         });
         let notice = self.field.notice().map(|notice| {
-            let mark = div().flex_none().size(small * 0.5).bg(theme.warning);
+            let mark = div().size(small * 0.5).rounded(small).bg(theme.warning);
+            let line = small * 1.5;
+            let notice = SharedString::from(notice.to_owned());
             div()
                 .flex()
-                .items_center()
                 .gap_2()
                 .px(paint::MARGIN_X)
                 .pb(paint::MARGIN_Y)
                 .text_size(small)
-                .child(mark.rounded(small))
-                .child(SharedString::from(notice.to_owned()))
+                .line_height(line)
+                // It stays next to the first line.
+                .child(div().flex_none().h(line).flex().items_center().child(mark))
+                .child(div().flex_1().min_w_0().child(notice))
         });
         let text = window
             .is_a11y_active()

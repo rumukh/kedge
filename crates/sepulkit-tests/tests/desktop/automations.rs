@@ -27,6 +27,7 @@ use serde_json::json;
 use crate::{
     devices::{find as find_session, make_session, server, with_server},
     driver::{Driver, Part, Test, play as play_with},
+    extensions::until_note,
     pair::Weather,
     rig::{Rig, Talk, wait_until},
     tests::{
@@ -101,6 +102,8 @@ pub const ALL: &[Test] = &[
             rig.file("go", "");
             rig.wait_for_file("failed");
             sepulkit(&rig, &["change", "News", "--when", "every day at 8:00"]);
+            rig.wait_for_file("elsewhere");
+            rig.file("go-on", "");
             part.finish();
             let all = String::from_utf8(sepulkit(&rig, &[])).unwrap();
             assert!(all.contains("Looks first: echo news"), "{all}");
@@ -591,13 +594,17 @@ async fn want_a_new_one(app: &mut Driver) {
     open_page(app).await;
     app.click("new-automation");
     app.until_dialog(false).await;
-    // The folder comes first.
-    choose_folder(app).await;
-    app.click("trust");
     app.until_editor().await;
     assert!(app.look(says_what_to_write));
     app.picture("first");
+    // Without a folder, Enter leads there. After that, the prompt is still there.
     send(app, "Every day", &[say("It's set up.")]).await;
+    app.picture("folder");
+    choose_folder(app).await;
+    app.picture("trust");
+    app.click("trust");
+    app.until_editor().await;
+    app.press("enter");
     app.until_turns(1).await;
     assert!(!app.look(says_what_to_write), "the user has said it");
     assert!(!app.is_there(CLOCK), "it's the user's own");
@@ -689,10 +696,11 @@ async fn answer_it(app: &mut Driver) {
 
 /// The new command looks once before it's saved, and that can take two minutes.
 async fn close_it(app: &mut Driver) {
-    let slow = match cfg!(windows) {
-        true => "while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }; exit 3",
-        false => "while ! [ -e go ]; do sleep 0.05; done; exit 3",
+    let wait_for = |file: &str| match cfg!(windows) {
+        true => format!("while (!(Test-Path {file})) {{ Start-Sleep -Milliseconds 50 }}; exit 3"),
+        false => format!("while ! [ -e {file} ]; do sleep 0.05; done; exit 3"),
     };
+    let slow = &wait_for("go");
     const LOOK: &str = "Only if this command prints something new";
     app.until_there("automations").await;
     open_page(app).await;
@@ -782,6 +790,19 @@ async fn close_it(app: &mut Driver) {
     app.click(change);
     app.until_there("save-automation").await;
     app.until_field("Name", "News").await;
+
+    // Without the page, a note says it.
+    app.wait(MOVE).await;
+    write_into(app, LOOK, &wait_for("go-on"));
+    app.press("enter");
+    app.press("escape");
+    app.until_gone("save-automation").await;
+    app.wait(MOVE).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    tell_the_rig("elsewhere");
+    until_note(app).await;
+    app.picture("elsewhere");
 }
 
 async fn raise_limits(app: &mut Driver) {
