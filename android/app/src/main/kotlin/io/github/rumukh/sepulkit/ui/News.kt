@@ -74,6 +74,17 @@ fun NotSaved(problem: String) =
         color = look.danger,
     )
 
+/** A session can't be opened, but the phone has kept what was in it before. */
+@Composable
+fun NotTheLatest(problem: String) =
+    Card(
+        Icon.Warning,
+        "This is from the last time",
+        problem,
+        act = null,
+        color = look.warning,
+    )
+
 @Composable
 fun Silent(silence: Silence, chooseHow: () -> Unit, hide: () -> Unit) {
     val now = System.currentTimeMillis()

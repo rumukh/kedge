@@ -1,0 +1,14 @@
+[
+  {
+    "name": "studio",
+    "key": "jy3bnc9jjxba1nne57y92yg1swwrypwqzbq2c5jx1dkf18ca1hrg",
+    "rights": "full",
+    "addresses": [
+      "127.0.0.1:24762"
+    ],
+    "last_seen": {
+      "secs_since_epoch": 1798589551,
+      "nanos_since_epoch": 265190600
+    }
+  }
+]

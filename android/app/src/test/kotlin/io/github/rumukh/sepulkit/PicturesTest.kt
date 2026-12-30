@@ -25,12 +25,14 @@ import io.github.rumukh.sepulkit.ui.FolderScreen
 import io.github.rumukh.sepulkit.ui.HearScreen
 import io.github.rumukh.sepulkit.ui.Models
 import io.github.rumukh.sepulkit.ui.News
+import io.github.rumukh.sepulkit.ui.Offers
 import io.github.rumukh.sepulkit.ui.PairScreen
 import io.github.rumukh.sepulkit.ui.PanelScreen
 import io.github.rumukh.sepulkit.ui.Scanner
 import io.github.rumukh.sepulkit.ui.SessionActions
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.SettingsScreen
+import io.github.rumukh.sepulkit.ui.ShareScreen
 import io.github.rumukh.sepulkit.ui.Theme
 import io.github.rumukh.sepulkit.ui.ThisApp
 import io.github.rumukh.sepulkit.ui.ViewerContent
@@ -38,6 +40,7 @@ import io.github.rumukh.sepulkit.ui.look
 import java.io.File
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
 import org.junit.Rule
 import org.junit.Test
@@ -110,10 +113,28 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         private fun phoneWithoutConnection(told: List<Show>): Phone {
             val (session, about) = told.first() as Show.Talk
             val prompt = Waiting("1", "And what does this say?", 1, When.Now, isThere = false, null)
-            val phone = phone(told + Show.Talk(session, about.copy(waiting = listOf(prompt))))
             val seen = System.currentTimeMillis() - 7 * 60_000
+            val phone = phone(told + Show.Talk(session, about.copy(waiting = listOf(prompt), since = seen)))
             val hosts = phone.hosts!!.map { it.copy(connection = Connection.Away, seen = seen) }
             return phone.apply { take(Show.Hosts(hosts)) }
+        }
+
+        /** One computer has locked the phone out, and the other one wasn't there for weeks. */
+        private fun phoneWithNothingLeft(): Phone {
+            val phone = phone()
+            val (server, laptop) = phone.hosts!!
+            val locked = server.copy(connection = Connection.LockedOut, alerts = Alerts.LockedOut)
+            val seen = System.currentTimeMillis() - 20.days.inWholeMilliseconds
+            phone.take(Show.Hosts(listOf(locked, laptop.copy(seen = seen, isForgotten = true))))
+            return phone.apply { take(Show.List(Sessions())) }
+        }
+
+        /** Somebody has deleted the session at the computer while the user was writing. */
+        private fun phoneWithDeletedSession(told: List<Show>): Phone {
+            val (session, about) = told.first() as Show.Talk
+            val trouble = "This session doesn't exist any more."
+            val gone = Show.Talk(session, about.copy(trouble = trouble, isGone = true))
+            return phone(told + gone + Show.Draft(session, "And what does the index have to do with it?"))
         }
 
         private fun phoneWithBackground(isStopped: Boolean): Phone {
@@ -203,7 +224,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     val shows =
                         if (isRead) told + Show.Ready(session, choice, Ready.Now(1)) else told
                     val screen =
-                        Screen({ phone(shows) }) { ConversationScreen(it, session, null, {}, {}, {}) }
+                        Screen({ phone(shows) }) { ConversationScreen(it, session, null, {}, {}, {}, {}) }
                     arrayOf<Any>(name, screen)
                 }
             val panels =
@@ -211,7 +232,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     val told = scene(name).filterIsInstance<Show.Panel>()
                     val key = told.single().panel
                     val names = listOf(PanelName(key.extension, key.panel, "Panel", canRefresh = true))
-                    val known = Show.Panels(key.session.host, names)
+                    val known = Show.Extensions(key.session.host, names, emptyList())
                     val screen = Screen({ phone(told + known) }) { PanelScreen(it, key) {} }
                     arrayOf<Any>(name, screen)
                 }
@@ -222,31 +243,38 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
                             SessionsScreen(it, {}, {}, {}, {}, {})
                         },
+                    "nothing-left" to
+                        Screen(::phoneWithNothingLeft) { SessionsScreen(it, {}, {}, {}, {}, {}) },
                     "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
                     "folders" to Screen({ phone() }) { FolderScreen(it, recentFolders) },
                     "folder" to Screen({ phone() }) { FolderScreen(it, oneFolder) },
                     "new" to
                         Screen({ phone(listOf(newSession)) }) {
-                            ConversationScreen(it, newSession.session, null, {}, {}, {})
+                            ConversationScreen(it, newSession.session, null, {}, {}, {}, {})
                         },
                     "attached" to
                         Screen(::phoneWithPictures) {
-                            ConversationScreen(it, newSession.session, null, {}, {}, {})
+                            ConversationScreen(it, newSession.session, null, {}, {}, {}, {})
                         },
                     "away" to
                         Screen({ phoneWithoutConnection(scene("reply")) }) {
                             val session = (scene("reply").first() as Show.Talk).session
-                            ConversationScreen(it, session, null, {}, {}, {})
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "deleted" to
+                        Screen({ phoneWithDeletedSession(scene("reply")) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
                     "background" to
                         Screen({ phoneWithBackground(isStopped = false) }) {
                             val session = (scene("reply").first() as Show.Talk).session
-                            ConversationScreen(it, session, null, {}, {}, {})
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
                     "stopped" to
                         Screen({ phoneWithBackground(isStopped = true) }) {
                             val session = (scene("reply").first() as Show.Talk).session
-                            ConversationScreen(it, session, null, {}, {}, {})
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
                     "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
@@ -270,12 +298,26 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                                 SessionActions(chosen.copy(refusal = away), {}, {}) {}
                             }
                         },
+                    "share" to
+                        Screen({ phone() }) {
+                            val text = "https://example.com/why-caches-are-slow"
+                            ShareScreen(it, Shared("Why caches are slow\n$text", listOf("a", "b")), {}, {}, {})
+                        },
+                    "extensions" to
+                        Screen({ phone() }) {
+                            val panels =
+                                listOf(PanelName("todo", "todos", "Todo"), PanelName("dots", "picture", "Dots"))
+                            val commands = listOf(CommandName("todo.add", "Add a todo"), CommandName("todo.clear", "Remove what's done"))
+                            Column(Modifier.background(look.background)) {
+                                Offers(Show.Extensions("server", panels, commands), {}, {})
+                            }
+                        },
                     "sign-in" to
                         Screen({ withNeed(phone(), code) }) { SessionsScreen(it, {}, {}, {}, {}, {}) },
                     "change" to
                         Screen({ withNeed(phone(scene("work")), change()) }) {
                             val session = (scene("work").first() as Show.Talk).session
-                            ConversationScreen(it, session, null, {}, {}, {})
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
                     "hear" to
                         Screen({ phone() }) { HearScreen(Hears.AtOnce, it.hosts!!, false, {}, {}) },

@@ -19,6 +19,7 @@ use sepulkit_transcript::{
     gallery::Source,
     guard::{self, Guard, Visible},
     parts::{Picture, Sheet},
+    select,
     want::Want,
 };
 
@@ -117,7 +118,7 @@ pub struct Talk {
     pub chat: Uri,
     document: Document,
     names: Names,
-    /// Whether the host has sent the chat.
+    /// Whether the host has sent the chat, or it was here from the last time.
     is_there: bool,
     /// Kotlin has all rows, and wants to hear what changes.
     is_shown: bool,
@@ -130,6 +131,8 @@ pub struct Talk {
     place: Option<Position>,
     /// As long as this is there, the rows are older than what the host has sent.
     behind: Option<Behind>,
+    /// The host has sent the chat once more. Somebody may have waited for older turns before that.
+    asks_again: bool,
     questions: HashMap<Key, Asked>,
     /// Where the images in the rows are, by what Kotlin calls them.
     images: HashMap<String, Source>,
@@ -159,6 +162,10 @@ pub struct Talk {
     pub is_followed: bool,
     /// What the user doesn't want to read again.
     pub hidden: Vec<String>,
+    /// The phone has saved it as it is.
+    pub is_kept: bool,
+    /// All that's here is from the last time. That's when it was, in milliseconds since 1970.
+    pub since: Option<i64>,
     /// What goes on in the background that the user has just stopped.
     pub stopped: Vec<String>,
     /// What the user looks at there.
@@ -198,6 +205,7 @@ impl Talk {
             looking_for: place.clone(),
             place,
             behind: None,
+            asks_again: false,
             questions: HashMap::new(),
             images: HashMap::new(),
             pictures: HashMap::new(),
@@ -214,12 +222,14 @@ impl Talk {
             trouble: None,
             is_followed: false,
             hidden: Vec::new(),
+            is_kept: false,
+            since: None,
             stopped: Vec::new(),
             output: None,
         }
     }
 
-    /// Whether the host has sent the chat.
+    /// Whether there's something to show.
     pub fn is_there(&self) -> bool {
         self.is_there
     }
@@ -232,8 +242,13 @@ impl Talk {
     /// The host has sent the chat. If this has it already, only what's different counts.
     pub fn arrived(&mut self, document: Option<Document>, chat: &ChatState) {
         self.trouble = None;
+        self.since = None;
         if self.is_there {
             self.behind = Some(Behind::default());
+            // If older turns were on their way, they may have got lost with the connection.
+            let changes = self.document.older(Older::Waiting);
+            self.apply(&changes);
+            self.asks_again = true;
             return self.changed();
         }
         self.is_there = true;
@@ -250,6 +265,7 @@ impl Talk {
 
     /// Something has happened in the chat. While the agent writes, that's very often.
     pub fn changed(&mut self) {
+        self.is_kept = false;
         self.news.note();
     }
 
@@ -369,6 +385,12 @@ impl Talk {
         let changes = self.document.update(chat);
         self.apply(&changes);
         self.news.set_pause(ROWS_PAUSE.max(start.elapsed() * SHARE));
+        if take(&mut self.asks_again) && self.looking_for.is_none() {
+            let first = self.seen.and_then(|(key, _)| self.document.find(key));
+            if first.is_some_and(|row| row < ROWS_LEFT) {
+                self.load_older();
+            }
+        }
     }
 
     /// The rows from `at` on that take the place of so many others.
@@ -576,6 +598,16 @@ impl Talk {
         }
         let changes = self.document.try_again(key);
         self.apply(&changes);
+    }
+
+    /// What somebody wants to have from this row, see [`message::Order::Copy`]. `None` if that's nothing.
+    pub fn copy(&self, row: u32) -> Option<String> {
+        let index = self.document.find(self.names.key(row)?)?;
+        let text = match &*self.document.rows()[index].content {
+            Content::Footer(_) => select::whole_answer(&self.document, index),
+            _ => select::whole_box(&self.document, index),
+        };
+        Some(text).filter(|text| !text.is_empty())
     }
 
     /// Takes what the host has answered.

@@ -57,7 +57,7 @@ fun phone(shows: List<Show> = emptyList(), orders: MutableList<Order> = mutableL
         if (it is Order.OpenPanel) shows.filterIsInstance<Show.Panel>().forEach(phone::take)
     }, Pictures(send, Dispatchers.Unconfined))
     phone.take(Show.Hosts(listOf(server, laptop)))
-    phone.take(Show.List(Sessions(sessions(), more = 34)))
+    phone.take(Show.List(Sessions(sessions(), more = 34, archived = 12)))
     shows.forEach(phone::take)
     for (session in shows.filterIsInstance<Show.Talk>()) {
         phone.take(Show.Draft(session.session, ""))
@@ -74,6 +74,7 @@ private val server =
         connection = Connection.There,
         problem = null,
         seen = null,
+        isForgotten = false,
         version = "0.3.0",
         alerts = Alerts.TooOld,
     )
@@ -87,6 +88,7 @@ private val laptop =
         connection = Connection.Away,
         problem = "Nobody answers at 192.0.2.7:4750.",
         seen = System.currentTimeMillis() - 5 * HOUR,
+        isForgotten = false,
         version = "0.3.0",
         alerts = Alerts.Away,
     )

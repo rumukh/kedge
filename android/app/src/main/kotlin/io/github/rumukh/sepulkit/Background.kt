@@ -1,6 +1,9 @@
 package io.github.rumukh.sepulkit
 
+import android.app.ActivityManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import kotlin.time.Duration
@@ -29,10 +32,31 @@ class Background(private val context: Context, private val core: Core, private v
         Listening.set(context, isOn = wishes.hears == Hears.AtOnce)
     }
 
-    /** The app is open. */
+    private val main = Handler(Looper.getMainLooper())
+
+    /** Whether somebody looks at the app. */
+    private var isOpen = false
+
     fun open() {
+        isOpen = true
+        main.removeCallbacks(leaveRecentApps)
         beat()
         apply()
+    }
+
+    fun close() {
+        isOpen = false
+    }
+
+    /** Among the recent apps, Android shows what was on the screen the last time, also if that's gone now. */
+    private val leaveRecentApps = Runnable {
+        val tasks = context.getSystemService(ActivityManager::class.java).appTasks
+        tasks.forEach(ActivityManager.AppTask::finishAndRemoveTask)
+    }
+
+    /** Somebody may just be opening the app, and then there's a new picture of it anyway. */
+    private fun leaveRecentAppsSoon() {
+        main.post { if (!isOpen) main.postDelayed(leaveRecentApps, LONGEST_START) }
     }
 
     /** The phone has just started, and lets the app work from now on. */
@@ -85,6 +109,10 @@ class Background(private val context: Context, private val core: Core, private v
                 Listening.say(context, show.hosts)
                 return true
             }
+            is Show.Forgotten -> {
+                leaveRecentAppsSoon()
+                return true
+            }
             else -> return true
         }
         return false
@@ -93,6 +121,9 @@ class Background(private val context: Context, private val core: Core, private v
     private companion object {
         /** Some people look at their phone all the time. */
         val OFTEN = 1.minutes
+
+        /** After a tap on its icon, the app needs less than this until it's there. In milliseconds. */
+        const val LONGEST_START = 5_000L
     }
 }
 

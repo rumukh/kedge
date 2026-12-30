@@ -20,6 +20,11 @@ pub struct Desk {
     /// The pictures that belong to it.
     pub images: Vec<Image>,
     pub outbox: Outbox,
+    /// Commands on their way to an extension, as the user has written them.
+    orders: Vec<(PromptId, String)>,
+    /// The ones that were on their way when the app ended the last time. Nobody knows whether they've done
+    /// something, so the user decides whether they go out again, see [`Self::find_lost`].
+    lost: Vec<(PromptId, String)>,
     /// What the user has chosen for a new session. It's gone as soon as the host has the session.
     pub start: Option<Start>,
 }
@@ -32,24 +37,44 @@ impl Desk {
             text: String::new(),
             images: Vec::new(),
             outbox: Outbox::default(),
+            orders: Vec::new(),
+            lost: Vec::new(),
             start: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.images.is_empty() && self.outbox.is_empty()
+        self.text.trim().is_empty()
+            && self.images.is_empty()
+            && self.outbox.is_empty()
+            && self.commands().next().is_none()
     }
 
-    /// What a new session is about, in one line.
+    /// All commands that the user may still need.
+    fn commands(&self) -> impl Iterator<Item = &(PromptId, String)> {
+        self.lost.iter().chain(&self.orders)
+    }
+
+    /// What it's about, in one line.
     pub fn line(&self) -> String {
-        let first = self.outbox.iter().next();
-        first.map_or_else(|| message::line(&self.draft()), |sent| sent.line.clone())
+        if let Some(sent) = self.outbox.iter().next() {
+            return sent.line.clone();
+        }
+        let mut commands = self.commands();
+        match commands.next() {
+            Some((_, written)) => message::line(&written.as_str().into()),
+            None => message::line(&prompt(&self.text, self.images.clone())),
+        }
     }
 
     /// What was on its way when the app ended goes out again. Its images need their content.
     pub fn unpack(saved: Saved) -> Self {
         let draft = saved.draft.prompt();
         let (text, images) = (text_of(draft), draft.images().cloned().collect());
+        let lost = saved.draft.sent().iter();
+        let lost = lost.filter(|outgoing| saved.orders.contains(&outgoing.id));
+        let lost = lost.map(|outgoing| (outgoing.id, text_of(&outgoing.prompt)));
+        let lost = lost.collect();
         let mut outbox = Outbox::default();
         outbox.restore(Packed::from_draft(
             &saved.draft,
@@ -63,6 +88,8 @@ impl Desk {
             text,
             images,
             outbox,
+            orders: Vec::new(),
+            lost,
             start: saved.start,
         }
     }
@@ -75,13 +102,18 @@ impl Desk {
             replaces: (sending.what != What::New).then(|| sending.name.clone()),
             prompt: Prompt::clone(&sending.prompt),
         });
+        let orders = self.commands().map(|(id, written)| Outgoing {
+            id: *id,
+            replaces: None,
+            prompt: written.as_str().into(),
+        });
         Saved {
             session: self.session.clone(),
             chat: self.chat.clone(),
-            draft: Draft::from(self.draft()).with_sent(sent.collect()),
+            draft: Draft::from(self.draft()).with_sent(sent.chain(orders).collect()),
             later: Vec::new(),
             outbox: self.outbox.saved(),
-            orders: Vec::new(),
+            orders: self.commands().map(|(id, _)| *id).collect(),
             start: self.start.clone(),
         }
     }
@@ -98,24 +130,10 @@ impl Desk {
     /// The user sends this with all the pictures, so it isn't a draft any more.
     pub fn send(&mut self, text: &str, when: When, chat: Option<&ChatState>) {
         self.text.clear();
-        let mut parts = Vec::new();
-        let text = text.trim_end();
-        if !text.is_empty() {
-            parts.push(Part::Text(text.to_owned()));
-        }
-        // The pictures are in one line below the text, so they're shown beside each other.
-        let mut before = if text.is_empty() { "" } else { "\n" };
-        for image in std::mem::take(&mut self.images) {
-            if !before.is_empty() {
-                parts.push(Part::Text(before.to_owned()));
-            }
-            parts.push(Part::Image(image));
-            before = " ";
-        }
         let outgoing = Outgoing {
             id: PromptId::new(),
             replaces: None,
-            prompt: Prompt { parts },
+            prompt: prompt(text, std::mem::take(&mut self.images)),
         };
         let start = self.start.as_ref();
         let wish = Wish {
@@ -124,6 +142,44 @@ impl Desk {
             ..Wish::default()
         };
         self.outbox.add(outgoing, wish, chat);
+    }
+
+    /// The user gives this to an extension, so it isn't a draft any more. But it stays on the disk until
+    /// [that's over](Self::is_over), or it would be gone if Android ends the app in the meantime.
+    pub fn order(&mut self, id: PromptId, written: &str) {
+        self.text.clear();
+        self.orders.push((id, written.to_owned()));
+    }
+
+    pub fn is_over(&mut self, order: PromptId) {
+        self.orders.retain(|(id, _)| *id != order);
+    }
+
+    /// Puts the commands that nobody knows more about back into the prompt. Returns the first line of each.
+    /// Whoever calls this tells the user.
+    pub fn find_lost(&mut self) -> Vec<String> {
+        let lost = std::mem::take(&mut self.lost);
+        let lost: Vec<Prompt> = lost.iter().map(|(_, text)| text.as_str().into()).collect();
+        for command in lost.iter().rev() {
+            self.put_back(command);
+        }
+        lost.iter().map(message::line).collect()
+    }
+
+    /// Everything that the user has written here, also what was on its way. Nothing of it is left, and
+    /// nothing goes to the host any more.
+    pub fn take_all(&mut self) -> Prompt {
+        let sent = self.outbox.give_back();
+        let sent = sent.iter().filter(|sending| !sending.is_removal());
+        for sending in sent.rev() {
+            self.put_back(&sending.prompt);
+        }
+        self.lost.append(&mut self.orders);
+        self.find_lost();
+        let all = self.draft();
+        self.text.clear();
+        self.images.clear();
+        all
     }
 
     /// Puts a prompt that nobody wants before what the user is writing now. Returns its text.
@@ -138,6 +194,24 @@ impl Desk {
     }
 }
 
+/// The pictures are in one line below the text, so they're shown beside each other.
+fn prompt(text: &str, images: Vec<Image>) -> Prompt {
+    let mut parts = Vec::new();
+    let text = text.trim_end();
+    if !text.is_empty() {
+        parts.push(Part::Text(text.to_owned()));
+    }
+    let mut before = if text.is_empty() { "" } else { "\n" };
+    for image in images {
+        if !before.is_empty() {
+            parts.push(Part::Text(before.to_owned()));
+        }
+        parts.push(Part::Image(image));
+        before = " ";
+    }
+    Prompt { parts }
+}
+
 /// What the user has typed in a prompt.
 fn text_of(prompt: &Prompt) -> String {
     let parts = prompt.parts.iter().filter_map(|part| match part {
@@ -149,6 +223,7 @@ fn text_of(prompt: &Prompt) -> String {
     });
     parts.collect()
 }
+
 #[cfg(test)]
 mod tests {
     use sepulkit_core::blob::BlobId;
@@ -189,6 +264,39 @@ mod tests {
     }
 
     #[test]
+    fn a_command_comes_back_if_nobody_knows_how_it_ended() {
+        let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
+        desk.send("One", When::Now, None);
+        let (first, second) = (PromptId::new(), PromptId::new());
+        desk.text = "/todo.add Milk".into();
+        desk.order(first, "/todo.add Milk");
+        desk.order(second, "/todo.add Bread");
+        desk.is_over(first);
+        desk.text = "Two".into();
+        assert!(!desk.is_empty());
+        // Until the user has heard of it, that can happen again and again.
+        let mut desk = restart(&restart(&desk));
+        assert_eq!(desk.text, "Two");
+        let sent = desk.outbox.iter().map(|it| it.line.as_str());
+        assert_eq!(sent.collect::<Vec<_>>(), ["One"], "it isn't for the agent");
+        assert_eq!(desk.find_lost(), ["/todo.add Bread"]);
+        assert_eq!(desk.text, "/todo.add Bread\n\nTwo");
+        desk.text.clear();
+        assert_eq!(restart(&desk).find_lost(), [""; 0]);
+
+        // The same if the user takes everything to another session.
+        let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
+        desk.order(first, "/todo.add Milk\nand more");
+        assert_eq!(desk.line(), "/todo.add Milk");
+        let mut desk = restart(&desk);
+        desk.order(second, "/todo.add Bread");
+        desk.text = "Two".into();
+        let all = text_of(&desk.take_all());
+        assert_eq!(all, "/todo.add Milk\nand more\n\n/todo.add Bread\n\nTwo");
+        assert!(desk.is_empty());
+    }
+
+    #[test]
     fn pictures_go_along_with_the_text() {
         let image = |blob: &str| Image {
             blob: BlobId(blob.into()),
@@ -203,6 +311,7 @@ mod tests {
         desk.images = vec![image("aa"), image("bb")];
         let mut desk = restart(&desk);
         assert_eq!((&*desk.text, desk.images.len()), ("Look", 2));
+        assert_eq!(desk.line(), "Look");
         desk.send("Look ", When::Now, None);
         assert!(desk.text.is_empty() && desk.images.is_empty());
         desk.images = vec![image("cc")];

@@ -100,7 +100,10 @@ impl Core {
             done
         };
         self.spawn(stop, move |core, done| {
-            if let Err(problem) = done {
+            // They know why there's no connection any more, see `clear_out`.
+            if let Err(problem) = done
+                && !matches!(problem, Failure::Closed)
+            {
                 let text = problem.to_string();
                 core.tell(Show::Problem { text });
             }
