@@ -566,12 +566,14 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
         cost.map_or_else(|| "nothing".into(), sepulkit_link::extension::Cost::words)
     };
     let limit = match about.limit {
-        Some(1) => "at most 1 credit a day".into(),
-        Some(limit) => format!("at most {limit} credits a day"),
-        None => "without a limit".into(),
+        // For a single run, a day's worth says nothing.
+        Some(_) if !repeats(definition) && !extra.is_at_limit => String::new(),
+        Some(1) => ", at most 1 credit a day".into(),
+        Some(limit) => format!(", at most {limit} credits a day"),
+        None => ", without a limit".into(),
     };
     lines.push(format!(
-        "  It has cost {} today and {} in the last 30 days, {limit}",
+        "  It has cost {} today and {} in the last 30 days{limit}",
         cost(&extra.cost_of_day),
         cost(&extra.cost_of_month)
     ));

@@ -170,6 +170,10 @@ fn an_automation_says_what_its_command_has_found() {
     let changed = automation(&rig, &["change", "Build", "--when", "every 10 minutes"]);
     let expected = "Build: every 10 minutes, until it has run once\n";
     assert!(changed.starts_with(expected), "{changed}");
+    // What it may cost in a day says nothing about a single run.
+    let shown = automation(&rig, &["show", "Build"]);
+    let expected = "\n  It has cost nothing today and nothing in the last 30 days\n";
+    assert!(shown.contains(expected), "{shown}");
 }
 
 /// Its command can look for two minutes, and in the meantime, somebody removes it.

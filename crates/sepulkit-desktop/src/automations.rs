@@ -262,7 +262,7 @@ impl About {
         let looked = looked.filter(|at| !has_found(*at));
         let model = definition.session.model.as_ref();
         let model = model.map(|model| host::describe(model, host));
-        let costs = costs(&extra, about.limit);
+        let costs = costs(&extra, about.limit, repeats(definition));
         let next = next.filter(|_| state != State::Asks && !is_single(definition));
         Self {
             name: safe::title(&definition.title),
@@ -392,8 +392,9 @@ fn describe_left_out(left_out: &LeftOut) -> String {
     format!("It was due {times} {why}. That was left out.")
 }
 
-/// What it has cost, and what it may cost. The user should always see both.
-fn costs(extra: &EntryExtra, limit: Option<u32>) -> String {
+/// What it has cost, and what it may cost. If it only runs once, a day's worth says nothing about that, unless
+/// it has reached its limit.
+fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> String {
     /// Without the unit.
     fn number(cost: &Cost) -> String {
         let words = cost.words();
@@ -402,17 +403,19 @@ fn costs(extra: &EntryExtra, limit: Option<u32>) -> String {
             .map_or(words.clone(), |(it, _)| it.to_owned())
     }
     let limit = limit.map(|limit| grouped(limit as usize));
+    let matters = repeats || extra.is_at_limit;
     let of_all = match &limit {
-        Some(limit) => format!("at most {limit} a day"),
-        None => "without a limit".into(),
+        Some(_) if !matters => String::new(),
+        Some(limit) => format!(", at most {limit} a day"),
+        None => ", without a limit".into(),
     };
     match (&extra.cost_of_day, &extra.cost_of_month) {
-        (None, None) => format!("No credits so far, {of_all}"),
-        (None, Some(month)) => format!("{} in 30 days, {of_all}", month.words()),
+        (None, None) => format!("No credits so far{of_all}"),
+        (None, Some(month)) => format!("{} in 30 days{of_all}", month.words()),
         (Some(day), month) => {
-            let today = match limit {
+            let today = match limit.filter(|_| matters) {
                 Some(limit) => format!("{} of {limit} credits today", number(day)),
-                None => format!("{} today, {of_all}", day.words()),
+                None => format!("{} today{of_all}", day.words()),
             };
             match month.as_ref().filter(|month| *month != day) {
                 Some(month) => format!("{today} · {} in 30 days", number(month)),
@@ -827,7 +830,16 @@ mod tests {
         let calm = about(&entry);
         assert_eq!(calm.when, "tomorrow at 18:00");
         assert_eq!(calm.place.start, "In a new session in website");
-        assert_eq!(calm.costs, "No credits so far, at most 200 a day");
+        // A day's worth says nothing about a single run, until that has used it up.
+        assert_eq!(calm.costs, "No credits so far");
+        let used = |is_at_limit: bool| {
+            let mut own = at("2026-12-30T17:00:00Z");
+            own["isAtLimit"] = is_at_limit.into();
+            own["costOfDay"] = credits(6.0);
+            about(&self::entry("tomorrow at 18:00", &[], &own)).costs
+        };
+        assert_eq!(used(false), "6 credits today");
+        assert_eq!(used(true), "6 of 200 credits today");
 
         // Also while it's paused. AHP doesn't say then when it would come next.
         (entry.definition.enabled, entry.next_run_at) = (false, None);
