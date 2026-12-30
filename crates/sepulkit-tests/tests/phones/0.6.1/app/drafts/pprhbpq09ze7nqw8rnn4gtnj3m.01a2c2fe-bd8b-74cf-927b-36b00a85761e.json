@@ -1,0 +1,36 @@
+{
+  "session": {
+    "host": "pprhbpq09ze7nqw8rnn4gtnj3m",
+    "session": "ahp-session:/01a2c2fe-bd8b-74cf-927b-36b00a85761e"
+  },
+  "chat": "ahp-chat:/01a2c2fe-bd8b-74cf-927b-36b00a85761e",
+  "draft": {
+    "prompt": [
+      {
+        "text": "And a draft behind it"
+      }
+    ],
+    "selection": {
+      "anchor": 21,
+      "head": 21
+    },
+    "sent": [
+      {
+        "id": "01a2c44a-d0fd-73b1-9930-768dd9792941",
+        "prompt": [
+          {
+            "text": "This one waits for the computer"
+          }
+        ]
+      }
+    ]
+  },
+  "outbox": [
+    {
+      "id": "01a2c44a-d0fd-73b1-9930-768dd9792941",
+      "name": "01a2c44a-d0fd-73b1-9930-768dd9792941",
+      "what": "new",
+      "when": "now"
+    }
+  ]
+}

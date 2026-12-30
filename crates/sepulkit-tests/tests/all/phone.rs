@@ -260,6 +260,31 @@ impl App {
         self.folder = folder;
     }
 
+    /// The user installs this version, and until now, they had the one that has left `before` on
+    /// their phone. It knew the same computer, where `project` is.
+    fn update(&mut self, before: &Path, project: &Path) {
+        const HOST: &str = "pprhbpq09ze7nqw8rnn4gtnj3m";
+        let host = self.screen.hosts[0].id.name().to_owned();
+        let project = json!(project).to_string();
+        self.end();
+        let folder = self.folder.path();
+        fs::remove_dir_all(folder.join("app")).unwrap();
+        copy_with(&before.join("app"), &folder.join("app"), &|text| {
+            text.replace(HOST, &host)
+                .replace(r"C:\\Users\\ada\\website", project.trim_matches('"'))
+        });
+        let read = |folder: &Path| -> Value {
+            let text = fs::read(folder.join("remote-hosts.json")).unwrap();
+            serde_json::from_slice(&text).unwrap()
+        };
+        let (now, mut known) = (read(folder), read(before));
+        for name in ["key", "addresses"] {
+            known[0][name] = now[0][name].clone();
+        }
+        fs::write(folder.join("remote-hosts.json"), known.to_string()).unwrap();
+        self.restart();
+    }
+
     /// The user puts the phone away, and it falls asleep.
     fn put_into_the_pocket(&mut self) {
         self.order(Order::Listen { always: true });
@@ -511,6 +536,24 @@ fn copy(from: &Path, to: &Path) {
         } else {
             // The app may be about to replace it.
             let _ = fs::copy(from, to);
+        }
+    }
+}
+
+/// The same, but something else is in the names and the texts.
+fn copy_with(from: &Path, to: &Path, swap: &impl Fn(&str) -> String) {
+    fs::create_dir(to).unwrap();
+    for file in fs::read_dir(from).unwrap().flatten() {
+        let name = swap(file.file_name().to_str().unwrap());
+        let (from, to) = (file.path(), to.join(name));
+        if from.is_dir() {
+            copy_with(&from, &to, swap);
+            continue;
+        }
+        match fs::read_to_string(&from) {
+            Ok(text) => fs::write(to, swap(&text)).unwrap(),
+            // It's a picture.
+            Err(_) => drop(fs::copy(from, to).unwrap()),
         }
     }
 }
@@ -1526,6 +1569,91 @@ async fn a_prompt_without_a_connection_arrives_once() {
         "the agent has heard each of them once"
     );
     assert!(app.screen.problems.is_empty());
+}
+
+/// Somebody gets a later version of the app while their computer is away. `tests/phones` has what
+/// earlier versions have left on a phone. **Never change these files.** If this fails, the code has
+/// to change, because people have files like that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_version_finds_everything_that_an_earlier_one_has_saved() {
+    let phones = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/phones");
+    for phone in fs::read_dir(phones).unwrap().flatten() {
+        let (server, line) = server().await;
+        let mut there = server.client().await;
+        let cache = Talk::named("01a2c36c-bb94-70d8-a131-36ff452e3773");
+        let log = Talk::named("01a2c2fe-bd8b-74cf-927b-36b00a85761e");
+        for talk in [&cache, &log] {
+            there.create(talk, &server.project()).await.unwrap();
+            there.open(talk, None).await;
+        }
+        let answer = (1..=40).map(|number| format!("Paragraph {number}."));
+        let answer = say(&answer.collect::<Vec<_>>().join("\n\n"));
+        let turn = "01a2c36c-bbb0-75e3-898c-8eff21d3ffea";
+        let text = prompt("Why is the cache slow?", &[answer]);
+        there.prompt(&cache, turn, &text).await.unwrap();
+        there.end_of(&cache, turn).await;
+        let mut app = App::paired(&server, &line, Rights::Full).await;
+        line.set(Weather::Gone);
+        line.forget();
+
+        app.update(&phone.path(), &server.project());
+        let unsent = app.until("what isn't sent yet", |screen| {
+            let all = screen.list.sessions.iter();
+            let unsent = all.filter(|it| it.section == Section::Unsent);
+            let unsent: Vec<_> = unsent.map(|it| (it.title.clone(), it.state)).collect();
+            (unsent.len() == 2).then_some(unsent)
+        });
+        let expected = [
+            ("A new session that is not sent".to_owned(), State::Draft),
+            ("A new session that waits".to_owned(), State::Waits),
+        ];
+        assert_eq!(unsent, expected);
+        assert_eq!(app.screen.hosts[0].name, "studio");
+        app.order(Order::Open {
+            session: app.key(&cache),
+            folder: None,
+        });
+        let picture = app.until("the draft with its picture", |screen| {
+            let talk = screen.talks.get(&cache.session)?;
+            let is_there = talk.draft == "A draft about the cache";
+            talk.attached.first().filter(|_| is_there).cloned()
+        });
+        assert_eq!(picture.name.as_deref(), Some("made-up.png"));
+
+        line.set(Weather::Fine);
+        let place = app.until("the place", |screen| screen.talks[&cache.session].place);
+        let mut rows = app.screen.talks[&cache.session].rows.iter();
+        let row = rows.find(|row| row.id == place.row).unwrap();
+        assert_eq!(
+            (words(&row.content).as_str(), place.share),
+            ("Paragraph 6.", 0.5)
+        );
+
+        // The computer has to know them by the ID that they've always had. Then they count once.
+        let new = Talk::named("01a2c44b-3854-7789-906f-b73ace7f2e50");
+        app.until("the new session", |screen| {
+            let mut all = screen.list.sessions.iter();
+            let session = all.find(|it| it.key.session == new.session)?;
+            (session.section != Section::Unsent).then_some(())
+        });
+        there.open(&new, None).await;
+        for (talk, id) in [
+            (&log, "01a2c44a-d0fd-73b1-9930-768dd9792941"),
+            (&new, "01a2c44b-ad71-73bc-83d8-c25372e5d2bb"),
+        ] {
+            there.end_of(talk, id).await;
+        }
+        assert_eq!(server.requests().len(), 3, "each prompt was sent once");
+        app.order(Order::Open {
+            session: app.key(&log),
+            folder: None,
+        });
+        app.until("the draft behind it", |screen| {
+            let talk = screen.talks.get(&log.session)?;
+            (talk.draft == "And a draft behind it").then_some(())
+        });
+        assert_eq!(app.screen.problems, [""; 0]);
+    }
 }
 
 /// The user looks for a folder, starts a session in it, and chooses another model.

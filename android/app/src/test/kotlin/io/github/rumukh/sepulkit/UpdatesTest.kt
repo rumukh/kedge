@@ -1,10 +1,12 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Looper
 import android.provider.Settings
+import androidx.core.content.edit
 import androidx.test.core.app.ApplicationProvider
 import com.sun.net.httpserver.HttpServer
 import java.net.InetAddress
@@ -142,6 +144,18 @@ class UpdatesTest {
         }
         assertEquals(context.packageName, installer.mySessions.single().appPackageName)
         waitForAnswer()
+    }
+
+    /** This is how 0.6.1 has written it down, so nobody may change these words. */
+    @Test
+    fun `what the user has chosen in an earlier version still counts`() {
+        context.getSharedPreferences("wishes", Context.MODE_PRIVATE).edit(commit = true) {
+            putString("asks", "Always").putString("hears", "AtOnce")
+            putString("skipped", "0.7.0").putBoolean("lostKey", true)
+        }
+        val wishes = Wishes(context)
+        assertEquals(Asks.Always to Hears.AtOnce, wishes.asks to wishes.hears)
+        assertEquals("0.7.0" to true, wishes.skipped to wishes.hasLostKey)
     }
 
     @Test
