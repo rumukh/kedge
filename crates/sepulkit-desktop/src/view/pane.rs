@@ -51,6 +51,7 @@ use crate::{
     work::When,
 };
 
+mod asks;
 mod background;
 mod composer;
 mod find;
@@ -606,6 +607,7 @@ impl Pane {
                 cx.notify();
             }
             News::About => {
+                self.tell_device(cx);
                 self.look_for_obstacles(cx);
                 cx.notify();
             }
@@ -703,10 +705,11 @@ impl Pane {
         let place = host
             .place()
             .map(|place| SharedString::from(place.to_owned()));
-        let can_change = host.can_change();
+        let (can_change, can_allow_all) = (host.can_change(), host.can_allow_all());
         transcript.update(cx, |transcript, cx| {
             transcript.set_device(place, cx);
             transcript.set_view_only(!can_change, cx);
+            transcript.set_offers_all(can_allow_all, cx);
         });
     }
 
@@ -871,8 +874,9 @@ impl Pane {
             }
             want => {
                 let action = want.action();
+                let is_all = matches!(want, Want::ApproveAll { .. });
                 let refusal = self.host(cx).refusal(Instant::now());
-                if let Some(refusal) = refusal.filter(|_| action.is_some()) {
+                if let Some(refusal) = refusal.filter(|_| action.is_some() || is_all) {
                     self.stopping = None;
                     let _ = transcript.update(cx, |transcript, cx| {
                         transcript.failed(&want, refusal, cx);
@@ -883,10 +887,13 @@ impl Pane {
                     Want::LoadOlder { cursor } => Some(cursor.clone()),
                     _ => None,
                 };
+                let session = self.key.session.clone();
                 let done = cx.background_spawn(async move {
                     match (action, cursor) {
                         (Some(action), _) => link.dispatch(&chat, &action).await.map(drop),
                         (None, Some(cursor)) => link.load_older(&chat, &cursor).await,
+                        // The host answers this question and all others with yes.
+                        (None, None) if is_all => link.allow_all(&session, Some(true)).await,
                         (None, None) => link.sign_in(None).await,
                     }
                 });

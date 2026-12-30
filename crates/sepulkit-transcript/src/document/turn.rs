@@ -316,6 +316,7 @@ impl Turn {
             failure: self.failure().map(|item| item.part),
             device: around.device.as_deref(),
             is_view_only: around.is_view_only,
+            offers_all: around.offers_all,
         };
         let moved = std::mem::replace(&mut self.moved, usize::MAX);
         let old = std::mem::take(&mut self.chunks);

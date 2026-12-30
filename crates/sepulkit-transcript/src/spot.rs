@@ -15,6 +15,8 @@ pub enum Spot {
     /// The link that starts at this place in the text of the row.
     Link(usize),
     Approve,
+    /// The same, and for everything that comes after it.
+    ApproveAll,
     Deny,
     /// Loads again what a question is about.
     Load,
@@ -63,6 +65,7 @@ pub fn spots(content: &Content) -> Vec<Spot> {
             if choice.is_open() {
                 // Whoever only presses Enter hasn't allowed anything.
                 spots.extend([Spot::Deny, Spot::Approve]);
+                spots.extend(choice.offers_all.then_some(Spot::ApproveAll));
             }
         }
         Content::Failure(failure) if !failure.is_resuming => match failure.way {
@@ -170,5 +173,26 @@ mod tests {
             vec![Spot::Stop],
         ];
         assert_eq!(all, expected);
+    }
+
+    /// The keyboard gets to it last, because it's about the most.
+    #[test]
+    fn everything_can_only_be_allowed_where_an_app_offers_that() {
+        let mut chat = Chat::default();
+        chat.prompt("Go");
+        let id = chat.plan("shell");
+        chat.ask(&id, "Run x", json!({ "command": "x" }), "Why");
+        let mut document = Document::new(&chat.state);
+        document.set_shows_stop(false);
+        let all = |document: &Document| -> Vec<Spot> {
+            let rows = document.rows().iter();
+            rows.flat_map(|row| spots(&row.content)).collect()
+        };
+        assert_eq!(all(&document), [Spot::Deny, Spot::Approve]);
+        document.set_offers_all(true);
+        let expected = [Spot::Deny, Spot::Approve, Spot::ApproveAll];
+        assert_eq!(all(&document), expected);
+        document.set_view_only(true);
+        assert_eq!(all(&document), []);
     }
 }
