@@ -9,8 +9,9 @@ use crate::{
     },
 };
 use gpui_kit::{
-    AnyElement, App, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
+    Anchor, AnyElement, App, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -66,11 +67,11 @@ impl Asks {
             ),
             Self::Never if host.allows_all() => (
                 "Allow all",
-                format!("Nothing asks any more. That's on for all sessions{on}, see the settings."),
+                format!("Nothing asks any more in all sessions{on}, see the settings."),
             ),
             Self::Never => (
                 "Allow all",
-                "Nothing in this session asks any more, also before what can't be undone.".into(),
+                "Nothing asks any more, also before what can't be undone.".into(),
             ),
         }
     }
@@ -86,6 +87,7 @@ impl Pane {
                         settings.";
             let line = line(Asks::Never, cx);
             let line = line.id("allows-all").tooltip(explain(text));
+            let line = line.test_support();
             return host.allows_all().then(|| line.into_any_element());
         }
         let asks = Asks::of(host, &self.key.session)?;
@@ -96,7 +98,7 @@ impl Pane {
                     Asks::Never => "allows-all",
                     Asks::Often | Asks::Seldom => "asks",
                 };
-                line(asks, cx).id(id).into_any_element()
+                line(asks, cx).id(id).test_support().into_any_element()
             }
         })
     }
@@ -118,7 +120,8 @@ impl Pane {
             Asks::Often | Asks::Seldom => button.icon(icon.in_button()).label(label),
         };
         let this = cx.entity().downgrade();
-        button.dropdown_menu(move |menu, _, _| {
+        // If it was above the button, a double click would choose something.
+        button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
             choices.iter().fold(menu, |menu, (choice, (name, about))| {
                 let (this, choice) = (this.clone(), *choice);
                 let (name, about) = (*name, SharedString::from(about.clone()));
