@@ -17,7 +17,7 @@ use sepulkit_core::{
     message::{Author, Usage, UserMessage},
 };
 use sepulkit_link::automations::{Waits, is_nothing};
-use sepulkit_store::StoreError;
+use sepulkit_store::{Reader, StoreError};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -227,6 +227,7 @@ impl Actor {
             automation: new.automation.clone(),
             id: new.run,
         });
+        let zone = new.as_ref().map(|new| new.zone.clone());
         if let Some(new) = new {
             let created = self.create(Create {
                 title: new.title,
@@ -270,7 +271,10 @@ impl Actor {
         }
         match run {
             // The last host may have died before it could save that.
-            Some(run) if !open.marks.taken => open.marks.run = Some(run),
+            Some(run) if !open.marks.taken => {
+                open.marks.run = Some(run);
+                open.marks.zone = open.marks.zone.take().or(zone);
+            }
             Some(_) => {}
             None => open.note_taken(),
         }
@@ -380,34 +384,6 @@ impl Open {
         waits_for.any(|it| it.turn.is_some_and(|turn| run.turns.contains(&turn)))
     }
 
-    /// The turns of the run with this prompt, or of whatever is the last thing here. None if there's no
-    /// such turn.
-    fn turns_of(&self, prompt: Option<PromptId>) -> Result<Vec<TurnHead>, StoreError> {
-        let reader = self.host.store.read(self.id)?;
-        let (mut before, mut turns) = (None, Vec::new());
-        loop {
-            let page = reader.heads(before, PAGE)?;
-            let Some(oldest) = page.first() else {
-                return Ok(Vec::new());
-            };
-            before = Some(oldest.id);
-            for head in page.into_iter().rev() {
-                let follows = is_woken(&head.message);
-                let is_first = prompt.map_or(!follows, |prompt| head.id == prompt);
-                if !is_first && !follows {
-                    // Whatever comes after this is about something else.
-                    turns.clear();
-                    continue;
-                }
-                turns.push(head);
-                if is_first {
-                    turns.reverse();
-                    return Ok(turns);
-                }
-            }
-        }
-    }
-
     /// For a session that was just opened.
     pub fn find_run(&self) -> Result<Option<OpenRun>, StoreError> {
         let running = self.chat.active_turn.as_ref().map(|turn| &turn.message);
@@ -419,13 +395,14 @@ impl Open {
         if !is_possible {
             return Ok(None);
         }
-        let turns = self.turns_of(None)?;
-        let is_run = |turns: &[TurnHead]| prompts::is_from_automation(&turns[0].extra);
-        let Some((last, earlier)) = turns.split_last().filter(|_| is_run(&turns)) else {
+        let turns = turns_of(&self.host.store.read(self.id)?, None)?;
+        let first = turns.first();
+        let first = first.filter(|head| prompts::is_from_automation(&head.extra));
+        let Some((first, (last, earlier))) = first.zip(turns.split_last()) else {
             return Ok(None);
         };
         let mut run = OpenRun {
-            prompt: turns[0].id,
+            prompt: first.id,
             turns: turns.iter().map(|head| head.id).collect(),
             cost: nanos(&last.usage),
             before: earlier.iter().map(|head| nanos(&head.usage)).sum(),
@@ -484,15 +461,21 @@ impl Open {
     }
 
     fn how_it_ended(&self, prompt: PromptId) -> Result<Vec<News>, StoreError> {
-        let turns = self.turns_of(Some(prompt))?;
-        let Some(last) = turns.last() else {
+        let reader = self.host.store.read(self.id)?;
+        // If it isn't there, nobody has to look through the whole session for it.
+        let Some(mut turn) = reader.turn(prompt)? else {
             return Ok(vec![gone()]);
         };
+        let turns = turns_of(&reader, Some(prompt))?;
+        if let Some(last) = turns.last().filter(|last| last.id != prompt)
+            && let Some(last) = reader.turn(last.id)?
+        {
+            turn = last;
+        }
         let cost = turns.iter().map(|head| nanos(&head.usage)).sum();
         let mut news = vec![News::Cost(cost)];
-        let turn = self.host.store.read(self.id)?.turn(last.id)?;
-        if let Some((turn, ended)) = turn.as_ref().zip(last.ended.as_ref()) {
-            let shown = show::turn(self.id.into(), turn);
+        if let Some(ended) = &turn.head.ended {
+            let shown = show::turn(self.id.into(), &turn);
             news.push(ended_with(&ended.end, &shown));
         }
         Ok(news)
@@ -700,6 +683,33 @@ impl Open {
         }
         if is_quiet && (is_own || was_archived) {
             self.set_archived(true);
+        }
+    }
+}
+
+/// The turns of the run with this prompt, or of whatever is the last thing in this session. None if
+/// there's no such turn.
+fn turns_of(reader: &Reader, prompt: Option<PromptId>) -> Result<Vec<TurnHead>, StoreError> {
+    let (mut before, mut turns) = (None, Vec::new());
+    loop {
+        let page = reader.heads(before, PAGE)?;
+        let Some(oldest) = page.first() else {
+            return Ok(Vec::new());
+        };
+        before = Some(oldest.id);
+        for head in page.into_iter().rev() {
+            let follows = is_woken(&head.message);
+            let is_first = prompt.map_or(!follows, |prompt| head.id == prompt);
+            if !is_first && !follows {
+                // Whatever comes after this is about something else.
+                turns.clear();
+                continue;
+            }
+            turns.push(head);
+            if is_first {
+                turns.reverse();
+                return Ok(turns);
+            }
         }
     }
 }

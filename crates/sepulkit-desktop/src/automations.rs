@@ -801,6 +801,9 @@ mod tests {
         assert!(text.starts_with("It can't reach the model"), "{text}");
         let (_, text) = about("trouble", None, READ);
         assert_eq!(text, Waits::Trouble.words());
+        // Its agent is done for now, and goes on when a command has ended.
+        let (note, text) = about("command", Some(1), READ);
+        assert_eq!((note, text.as_str()), (None, Waits::Command.words()));
     }
 
     #[test]
