@@ -235,10 +235,15 @@ async fn nothing_goes_on_for_somebody_who_has_gone() {
             .sepulkit(&["devices", "revoke", laptop.as_str()]),
     );
     until_over();
-    // Nobody lets them in again, so they don't wait for that.
+    // Nobody lets them in again, so they don't wait for that. Each says why, once: either the answer comes
+    // first, or the end of the connection.
+    let reasons = [
+        "This device may not do that any more.",
+        "The other device doesn't let this one in any more.",
+    ];
     for done in clients.map(end) {
         assert_eq!(done.code, 1, "{done:?}");
-        let reason = "The other device doesn't let this one in any more.";
-        assert_eq!(done.err.matches(reason).count(), 1, "{done:?}");
+        let said = reasons.map(|reason| done.err.matches(reason).count());
+        assert_eq!(said.iter().sum::<usize>(), 1, "{done:?}");
     }
 }
