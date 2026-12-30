@@ -122,7 +122,9 @@ impl Catalogue {
         to.send(snapshot, place);
     }
 
+    /// All of them. Blocks if the host has only just started, so that nobody thinks there are none.
     pub fn all(&self) -> Vec<AutomationEntry> {
+        self.wait();
         self.lock().iter().map(|it| it.entry.clone()).collect()
     }
 
@@ -361,4 +363,30 @@ fn cost(nanos: u64) -> Option<extension::Cost> {
 
 fn time(at: Timestamp) -> String {
     format!("{at:.3}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    /// The check of an agent's commands does that. Otherwise, it would say to the user that there's no
+    /// automation with this name.
+    #[test]
+    fn whoever_needs_all_of_them_waits_until_they_have_been_read() {
+        let (shown, is_read) = (Catalogue::default(), AtomicBool::new(false));
+        let hub = Hub::new(0, CancellationToken::new());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                shown.all();
+                assert!(is_read.load(Ordering::Relaxed), "nobody knows them yet");
+            });
+            thread::sleep(Duration::from_millis(100));
+            is_read.store(true, Ordering::Relaxed);
+            shown.update(&hub, &[], Timestamp::UNIX_EPOCH);
+        });
+    }
 }

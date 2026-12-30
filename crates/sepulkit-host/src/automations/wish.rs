@@ -183,8 +183,9 @@ impl Who {
         name_session(host, &mut definition).await?;
         let plan = Plan::read(&definition).map_err(Fault::invalid)?;
         let folder = self.check(host, &plan).await?;
-        // Once more after a lost connection, there's no need to look again.
-        let is_known = host.automations.shown.find(id).is_some();
+        // Once more after a lost connection, there's no need to look again. That may have been because of a
+        // restart, and the host only answers this once it has read all of them.
+        let is_known = host.automations.find(id).await.is_some();
         let (printed, needs_trust) = match &plan.look {
             Some(look) if !is_known => {
                 let needs_trust = is_trusted(host, folder.clone()).await;

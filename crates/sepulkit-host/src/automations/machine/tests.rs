@@ -105,12 +105,8 @@ impl Helper {
 
     fn news(&self) -> Vec<News> {
         let (turn, cost) = (self.turn, self.cost);
-        let cost = News::Cost { turn, cost };
-        // What comes last here is carried out first.
-        match self.ended {
-            None => vec![News::Leaves(true), cost],
-            Some(_) => vec![cost, News::Leaves(false)],
-        }
+        let is_at_work = self.ended.is_none();
+        vec![News::Cost { turn, cost }, News::Leaves(is_at_work)]
     }
 }
 
@@ -161,6 +157,8 @@ struct World {
     disk: Machine,
     host: Machine,
     dies: Option<Death>,
+    /// What sessions and commands have said, and the host hasn't heard yet.
+    said: VecDeque<Event>,
     /// Every prompt that a session has ever taken.
     talks: HashMap<PromptId, Talk>,
     agent: Agent,
@@ -197,6 +195,7 @@ impl World {
             disk: Machine::default(),
             host: Machine::default(),
             dies: None,
+            said: VecDeque::new(),
             talks: HashMap::new(),
             agent: Agent {
                 takes: SignedDuration::from_mins(3),
@@ -294,9 +293,7 @@ impl World {
 
     fn take_up(&mut self, run: &Run) {
         self.go_on_in_session(run);
-        for event in self.how_is(run) {
-            self.tell(event).unwrap();
-        }
+        self.say(self.how_is(run));
     }
 
     /// The same for any that has failed.
@@ -333,6 +330,8 @@ impl World {
             .values_mut()
             .for_each(|talk| talk.is_halted = false);
         self.host = Machine::new(saved.all, saved.gone);
+        // Whatever the last one hadn't heard yet.
+        self.said.clear();
         self.tell(Event::Started).unwrap();
     }
 
@@ -340,9 +339,24 @@ impl World {
         self.dies.take_if(|it| *it == death).is_some()
     }
 
+    /// Also lets the host hear what comes of that.
+    fn tell(&mut self, event: Event) -> Result<(), String> {
+        let told = self.take(event);
+        self.say([]);
+        told
+    }
+
+    /// The host hears everything in the order in which it was said.
+    fn say(&mut self, events: impl IntoIterator<Item = Event>) {
+        self.said.extend(events);
+        while let Some(event) = self.said.pop_front() {
+            self.take(event).unwrap();
+        }
+    }
+
     /// Like the host: it saves first, and then does what follows. If it dies, the next one starts at
     /// once.
-    fn tell(&mut self, event: Event) -> Result<(), String> {
+    fn take(&mut self, event: Event) -> Result<(), String> {
         let mut next = self.host.clone();
         let actions = next.step(self.now, event)?;
         if next != self.host || !actions.is_empty() {
@@ -367,9 +381,7 @@ impl World {
                 self.start();
                 return Ok(());
             }
-            for event in heard {
-                self.tell(event)?;
-            }
+            self.said.extend(heard);
         }
         Ok(())
     }
@@ -486,8 +498,7 @@ impl World {
                     News::Cost { turn, cost }
                 });
                 match &talk.ended {
-                    // What comes last here is carried out first.
-                    None => [News::Given(None)].into_iter().chain(costs).collect(),
+                    None => costs.chain([News::Given(None)]).collect(),
                     Some(how) => costs
                         .chain([
                             News::Leaves(talk.wakes.is_some()),
@@ -567,9 +578,7 @@ impl World {
         for (id, prompt) in heard {
             let runs = |it: &Automation| it.runs.iter().find(|run| run.prompt == prompt).cloned();
             if let Some(run) = self.host.find(&id).and_then(runs) {
-                for event in self.how_is(&run) {
-                    self.tell(event).unwrap();
-                }
+                self.say(self.how_is(&run));
             }
         }
     }
@@ -655,9 +664,7 @@ impl World {
                 .unwrap()
                 .clone();
             self.talks.get_mut(&prompt).unwrap().ended = Some(End::Cancelled);
-            for event in self.how_is(&run) {
-                self.tell(event).unwrap();
-            }
+            self.say(self.how_is(&run));
         }
         self.talks
             .retain(|_, talk| !is_theirs(talk) || talk.ended.is_some());
@@ -669,9 +676,8 @@ impl World {
         let mut actions = Vec::new();
         self.host.all.iter().for_each(|it| it.ask(&mut actions));
         for action in actions {
-            for event in self.carry_out(action) {
-                self.tell(event).unwrap();
-            }
+            let said = self.carry_out(action);
+            self.say(said);
         }
     }
 
@@ -2201,7 +2207,11 @@ fn no_second_run_comes_from_a_look_when_the_last_one_goes_on() {
                 };
                 let change = Event::Change(Box::new(new));
                 let goes_on = world.host.step(world.now, change).unwrap();
-                assert_eq!(goes_on, [Action::Resume("a".into(), run)]);
+                let id = || "a".to_owned();
+                assert_eq!(
+                    goes_on,
+                    [Action::Lift(id(), run), Action::Resume(id(), run)]
+                );
             }
         }
         let looked = Event::Looked {
@@ -2616,6 +2626,8 @@ fn nobody_waits_for_another_agent_that_is_gone() {
     assert_eq!(theirs(&mut world, News::Leaves(true)), []);
     assert_eq!(theirs(&mut world, News::Leaves(true)), []);
     assert_eq!(world.one().runs[0].helpers, [other]);
+    // It hasn't cost anything yet, but a limit is for that one as well.
+    assert!(world.one().runs[0].sessions().contains(&other));
     hear(&mut world, run, News::Leaves(false));
     hear(&mut world, run, ended(End::Completed));
     world.host.step(world.now, Event::Tick).unwrap();
@@ -2653,6 +2665,23 @@ fn a_run_that_begins_again_has_cost_something_already() {
     let halt = hear(&mut world, run, costs(2 * CREDIT));
     assert_eq!(halt, [Action::Halt("a".into(), run)]);
     assert_eq!(world.one().cost_of_day(world.now), 5 * CREDIT);
+}
+
+/// The same, but nobody notices that the session is gone before the run should go on there.
+#[test]
+fn a_run_whose_session_is_gone_can_still_begin_again() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("today at 13:00");
+    let run = due(&mut world, "2027-01-04T13:00");
+    hear(&mut world, run, News::Given(None));
+    hear(&mut world, run, failed(Why::Other));
+    let id = || "a".to_owned();
+    assert_eq!(go_on(&mut world), [Action::Resume(id(), run)]);
+    let gone = "Its session was deleted.";
+    hear(&mut world, run, News::Gone(gone.into()));
+    world.host.step(world.now, Event::Tick).unwrap();
+    assert_eq!(world.one().problem.as_deref(), Some(gone));
+    assert_eq!(go_on(&mut world), [Action::Start(id(), run)]);
 }
 
 /// Somebody says "go on".
