@@ -44,9 +44,9 @@ use sepulkit_link::{
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, BackgroundOutput, Dispatched, FindCalls, FindFiles, FoundFiles,
-        ImportSessions, Introduction, MoveSession, ReadBackground, ReadImage, Resume, StartSignIn,
-        StopBackground, StopHost, TrustFolder, UseModel, Welcome,
+        self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, ImportSessions, Introduction,
+        MoveSession, ReadBackground, ReadImage, Resume, StartSignIn, StopBackground, StopHost,
+        TrustFolder, UseModel, Welcome,
     },
     files::STYLE,
     frugal::Frugal,
@@ -874,17 +874,9 @@ impl Client {
                 let params: ReadBackground = rpc::params(params)?;
                 let session = chat_with_agent(&params.channel)?;
                 let call = call_id(&params.id)?;
-                answer_later(&self.host, reply, move || {
-                    let ongoing = &host.ongoing;
-                    let is_there = ongoing.of(session).contains(&call);
-                    let look = is_there.then(|| ongoing.look(call)).flatten();
-                    let look =
-                        look.ok_or_else(|| Fault::invalid("This isn't running any more."))?;
-                    Ok(BackgroundOutput {
-                        text: look.output,
-                        file: sepulkit_link::files::uri(&look.file),
-                    })
-                });
+                if let Some(reply) = reply.take() {
+                    self.give(session, Job::ReadBackground(call, reply));
+                }
             }
             extension::IMPORT => {
                 let params: ImportSessions = rpc::params(params)?;

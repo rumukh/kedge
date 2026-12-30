@@ -116,6 +116,13 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             return phone.apply { take(Show.Hosts(hosts)) }
         }
 
+        private fun phoneWithBackground(isStopped: Boolean): Phone {
+            val told = scene("reply")
+            val (session, about) = told.first() as Show.Talk
+            val with = about.copy(background = background(isStopped))
+            return phone(told + Show.Talk(session, with))
+        }
+
         /** The computers of [phone] need this. */
         private fun withNeed(phone: Phone, need: Need): Phone {
             val hosts = phone.hosts!!.map { it.copy(need = need.takeIf { _ -> it.canChange }) }
@@ -228,6 +235,16 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         },
                     "away" to
                         Screen({ phoneWithoutConnection(scene("reply")) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {})
+                        },
+                    "background" to
+                        Screen({ phoneWithBackground(isStopped = false) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {})
+                        },
+                    "stopped" to
+                        Screen({ phoneWithBackground(isStopped = true) }) {
                             val session = (scene("reply").first() as Show.Talk).session
                             ConversationScreen(it, session, null, {}, {}, {})
                         },

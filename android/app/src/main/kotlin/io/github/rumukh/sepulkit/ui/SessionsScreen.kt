@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.Connection
 import io.github.rumukh.sepulkit.Host
+import io.github.rumukh.sepulkit.InBackground
 import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.Section
@@ -292,6 +293,7 @@ private fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: ()
                 val style = look.line.copy(fontWeight = weight, color = color)
                 val fill = Modifier.weight(1f)
                 Text(session.title, fill, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (session.isThere) RunsHere(session.background)
                 if (session.section != Section.Unsent) Text(age(session.changed, now), style = look.small)
             }
             // Only a search finds such a one.
@@ -311,6 +313,18 @@ private fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: ()
                 Text(more, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+    }
+}
+
+/** Something goes on next to the agent, or has ended without a reason. */
+@Composable
+private fun RunsHere(background: InBackground) {
+    val place = Modifier.padding(top = 3.dp)
+    when (background) {
+        InBackground.Nothing -> {}
+        InBackground.Runs -> Picture(Icon.Start, "Something runs in the background", place, 14.dp)
+        InBackground.HasEnded ->
+            Picture(Icon.Warning, "Something in the background has ended", place, 14.dp, look.warning)
     }
 }
 

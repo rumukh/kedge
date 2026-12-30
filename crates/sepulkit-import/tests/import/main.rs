@@ -851,6 +851,7 @@ impl Sepulkit {
             extra: Value::Null,
             by: None,
             ended: None,
+            silent: None,
         };
         let output = session.handle(NOW, Input::Prompt(prompt)).unwrap();
         let mut asks = output

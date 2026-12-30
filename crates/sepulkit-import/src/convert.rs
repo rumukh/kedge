@@ -857,6 +857,7 @@ impl<O: Output> Speaker<'_, O> {
                 extra: extra.clone(),
                 by: None,
                 ended: None,
+                silent: None,
             }),
         )?;
         self.add(

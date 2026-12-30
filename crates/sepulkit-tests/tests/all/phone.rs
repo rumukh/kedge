@@ -17,15 +17,15 @@ use sepulkit_link::{
 };
 use sepulkit_mobile::{
     message::{
-        self, Alerts, Attached, Choice, Connection, Did, Folders, List, Model, Notice, NoticeKind,
-        Order, Pairing, PanelKey, PanelName, Picture, Piece, Ready, Section, Seen, Show, State,
-        Way,
+        self, Alerts, Attached, Choice, Connection, Did, Folders, InBackground, List, Model,
+        Notice, NoticeKind, Order, Pairing, PanelKey, PanelName, Picture, Piece, Ready, Section,
+        Seen, Show, State, Way,
     },
     parts::Node,
     phone::{Phone, Start},
     rows::{Content, Row},
 };
-use sepulkit_tests::script::{Step, call, prompt, say};
+use sepulkit_tests::script::{self, Step, call, prompt, say};
 use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -1217,6 +1217,103 @@ async fn the_user_sees_what_the_agent_has_seen() {
         screen.pictures.get(&wish).cloned()
     });
     assert!(matches!(picture, Picture::There { .. }), "{picture:?}");
+}
+
+/// What's above the prompt about it: the line about all of them, and for each command what it's for
+/// or how it has ended.
+fn strip(screen: &Screen, talk: &Talk) -> Vec<String> {
+    let Some(strip) = screen.talks[&talk.session].about.background.clone() else {
+        return Vec::new();
+    };
+    let about = strip.commands.into_iter().map(|command| command.about);
+    strip.head.into_iter().chain(about).collect()
+}
+
+/// Commands that go on when their calls have returned. Stopping the agent doesn't stop them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_shows_and_stops_what_goes_on_in_the_background() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let session = app.key(&talk);
+    for id in ["server", "build", "long", "other"] {
+        server.hold(id);
+    }
+    let until_strip = |app: &mut App, expected: &[&str]| {
+        app.until(&format!("{expected:?}"), |screen| {
+            (strip(screen, &talk) == expected).then_some(())
+        });
+    };
+    let show_output = |app: &mut App, expected: &str| {
+        let strip = app.screen.talks[&talk.session].about.background.clone();
+        app.order(Order::ShowOutput {
+            session: session.clone(),
+            command: Some(strip.unwrap().commands[0].id.clone()),
+        });
+        app.until("its output", |screen| {
+            let strip = screen.talks[&talk.session].about.background.as_ref()?;
+            let output = strip.commands[0].output.as_ref()?;
+            output.starts_with(expected).then_some(())
+        });
+    };
+    let is_listed = |app: &mut App, section: Section, background: InBackground| {
+        app.until("its place in the list", |screen| {
+            let mut all = screen.list.sessions.iter();
+            let it = all.find(|it| it.key.session == talk.session)?;
+            (it.section == section && it.background == background).then_some(())
+        });
+    };
+
+    let both = script::calls([
+        (
+            "run",
+            json!({ "id": "server", "lines": 2, "background": "server" }),
+        ),
+        ("run", json!({ "id": "build", "background": "task" })),
+    ]);
+    let start = prompt("Start both", &[both, say("They run.")]);
+    app.send(&talk, &start, When::Now);
+    app.wait_for_words(&talk, "They run.");
+    let all = ["2 in the background", "server", "the agent waits for it"];
+    until_strip(&mut app, &all);
+    // It's going to work again.
+    is_listed(&mut app, Section::Working, InBackground::Runs);
+    show_output(&mut app, "line 0 of server\nline 1 of server");
+
+    let endless = prompt("Work", &[call("run", json!({ "id": "long" }))]);
+    app.send(&talk, &endless, When::Now);
+    server.command("long").await;
+    app.order(Order::Stop {
+        session: session.clone(),
+    });
+    let stopped = "The agent has stopped, but this goes on:";
+    until_strip(&mut app, &[stopped, "server", ""]);
+    app.order(Order::StopBackground {
+        session: session.clone(),
+        command: None,
+    });
+    until_strip(&mut app, &[]);
+    assert_eq!(server.ledger()["server"], (1, 0));
+    assert_eq!(server.ledger()["build"], (1, 0));
+
+    let other = call("run", json!({ "id": "other", "background": "server" }));
+    let other = prompt("Start another one", &[other, say("Here it is.")]);
+    app.send(&talk, &other, When::Now);
+    app.wait_for_words(&talk, "Here it is.");
+    server.command("other").await;
+    server.release("other");
+    until_strip(&mut app, &["has ended with exit code 0"]);
+    is_listed(&mut app, Section::Rest, InBackground::HasEnded);
+    show_output(&mut app, "other is done");
+    let ended = app.screen.talks[&talk.session].about.background.clone();
+    app.order(Order::HideEnd {
+        session: session.clone(),
+        command: ended.unwrap().commands[0].id.clone(),
+    });
+    until_strip(&mut app, &[]);
+    assert!(app.screen.problems.is_empty());
 }
 
 /// Somebody writes in the underground, and Android ends the app before there's a network again.

@@ -84,6 +84,7 @@ fn say(number: u128, text: &str, delivery: Delivery) -> Input {
         extra: json!({ "number": number }),
         by: None,
         ended: None,
+        silent: None,
     })
 }
 

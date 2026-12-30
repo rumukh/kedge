@@ -100,6 +100,7 @@ impl Player {
             extra: json!({"turn": format!("turn-{number}")}),
             by: None,
             ended: None,
+            silent: None,
         }));
     }
 
@@ -349,11 +350,13 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.send(Input::RemovePrompt(id(4)));
     player.reply(vec![says("Done.")], None);
 
-    // The next turn leaves something in the background. One server is there until the host dies.
+    // The next turn leaves something in the background. A server and a task that hangs are there until
+    // the host dies.
     let all = vec![
         calls("shell", r#"{"path":"serve"}"#),
         calls("shell", r#"{"path":"build"}"#),
         calls("shell", r#"{"path":"watch"}"#),
+        calls("shell", r#"{"path":"hang"}"#),
     ];
     player.reply(all, None);
     let server = player.check(false, None);
@@ -378,6 +381,12 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.send(Input::BackgroundEnded {
         call: watch,
         outcome: ToolOutcome::default(),
+    });
+    let hang = player.check(false, None);
+    player.leave(hang, Background::Task);
+    player.send(Input::BackgroundSilent {
+        call: hang,
+        parts: vec![text("It's silent.")],
     });
 
     // It fails and goes on.
@@ -633,7 +642,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
     drop(db);
 
     let (mut player, _, gone) = go_on(folder.path());
-    assert_eq!(gone, 1);
+    assert_eq!(gone, 2);
     player.reply(vec![says("Fine.")], None);
     let store = player.session;
     drop(store);

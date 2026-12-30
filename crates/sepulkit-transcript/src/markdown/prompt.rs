@@ -73,6 +73,29 @@ pub fn pieces(text: &str, stops: &[usize]) -> Vec<Piece> {
     pieces
 }
 
+/// The same for a text of which only the first line says something. The rest is what a program has
+/// printed.
+pub fn with_output(text: &str) -> Vec<Piece> {
+    let Some((first, output)) = text.split_once('\n') else {
+        return pieces(text, &[]);
+    };
+    let mut all = pieces(first, &[]);
+    let cuts = code::pieces(output, None);
+    let last = cuts.len() - 1;
+    let mut end = first.len();
+    all.extend(cuts.into_iter().enumerate().map(|(index, piece)| {
+        let start = end + usize::from(!piece.continues);
+        end = start + piece.text.source().len();
+        Piece {
+            text: piece.text,
+            range: start..end,
+            continues: piece.continues,
+            code: Some((index == 0, index == last)),
+        }
+    }));
+    all
+}
+
 /// A block of code, with the lines that surround it, or some lines between two of them.
 struct Part<'a> {
     /// Where it is.

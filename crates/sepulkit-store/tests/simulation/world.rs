@@ -122,6 +122,8 @@ enum Happening {
         call: ExecutionId,
         kind: Background,
     },
+    /// It has done nothing for a long time, and may never end.
+    IsSilent(ExecutionId),
     Wish(usize),
     Handover {
         life: u32,
@@ -403,6 +405,7 @@ impl<D: Disk> World<D> {
             }
             Happening::Over { call, is_partial } => self.is_over(call, is_partial),
             Happening::LetsGo { call, kind } => self.let_go(call, kind),
+            Happening::IsSilent(call) => self.is_silent(call),
             Happening::Wish(number) => self.grant(number),
             Happening::Handover { life, step } => {
                 if life == self.life && self.host.is_some() {
@@ -597,11 +600,17 @@ impl<D: Disk> World<D> {
         let now = self.wall_clock();
         let host = self.host.as_mut()?;
         let name = self.trace.is_some().then(|| brief(&input));
-        let was_done = host.session.agent().is_done();
-        let is_wish = matches!(
-            input,
-            Input::Prompt(_) | Input::StartPrompt(_) | Input::Resume { .. }
-        );
+        let agent = host.session.agent();
+        let was_done = agent.is_done();
+        let is_wish = match &input {
+            Input::Prompt(_) | Input::StartPrompt(_) | Input::Resume { .. } => true,
+            // Nobody has waited for this one any more, but it's news.
+            Input::BackgroundEnded { call, .. } => {
+                let mut all = agent.background().iter();
+                all.any(|it| it.call == *call && it.is_silent)
+            }
+            _ => false,
+        };
         let output = host.session.handle(by, now, input);
         let agent = host.session.agent();
         let still_is = agent.turn().is_none() || !was_done || is_wish;
@@ -650,6 +659,7 @@ impl<D: Disk> World<D> {
             let shown = |prompt: &Prompt| Prompt {
                 by: None,
                 ended: None,
+                silent: None,
                 ..prompt.clone()
             };
             assert!(
@@ -664,6 +674,7 @@ impl<D: Disk> World<D> {
                 "a prompt has to wait for nothing"
             );
             self.checks.makes_way();
+            self.checks.waits(agent);
         }
         output.answer
     }
@@ -912,6 +923,24 @@ impl<D: Disk> World<D> {
         command.is_in_background = true;
         let outcome = fakes::let_go(&command.work, kind);
         self.deliver(Input::Ran { call, outcome });
+        if self.rng.percent(40) {
+            let time = self.rng.below(20_000);
+            self.schedule(time, Happening::IsSilent(call));
+        }
+    }
+
+    fn is_silent(&mut self, call: ExecutionId) {
+        let command = self.commands.get(&call).filter(|it| !it.is_over);
+        if command.is_none() || self.host.is_none() {
+            return;
+        }
+        let parts = vec![Part::Text(format!("silence-of-{call}"))];
+        self.deliver(Input::BackgroundSilent { call, parts });
+        // The next host doesn't know that the agent has heard this.
+        if self.rng.percent(30) {
+            let time = self.rng.below(20_000);
+            self.schedule(time, Happening::IsSilent(call));
+        }
     }
 
     fn hand_over(&mut self, step: Handover) {
@@ -1064,6 +1093,7 @@ impl<D: Disk> World<D> {
                     extra: json!({ "number": number }),
                     by: None,
                     ended: None,
+                    silent: None,
                 })
             }
             WishKind::ChangePrompt => {
