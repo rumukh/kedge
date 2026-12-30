@@ -421,6 +421,16 @@ impl When {
             }
             return Ok(Self::again(vec![text.to_owned()], now));
         }
+        // Agents often write it like programs: `2027-01-31T18:00:00+01:00` or `2027-01-31 18:00`.
+        if let Ok(at) = text.parse::<Timestamp>() {
+            return Self::once(at, now);
+        }
+        if text.contains(':')
+            && let Ok(at) = text.parse::<DateTime>()
+            && let Ok(at) = at.to_zoned(now.time_zone().clone())
+        {
+            return Self::once(at.timestamp(), now);
+        }
         let lower = text.to_lowercase().replace(',', " and ");
         let mut words: Vec<&str> = lower.split_whitespace().collect();
         // It's as good as the other way round: `at 9:00 every day`.
@@ -443,6 +453,10 @@ impl When {
 
     /// A single time is the same everywhere. In UTC, no change to summer time can move it.
     fn once(at: Timestamp, now: &Zoned) -> Result<Self, String> {
+        // Cron has no seconds, and too early would be worse than too late.
+        let seconds = at.as_second() + i64::from(at.subsec_nanosecond() > 0);
+        let minutes = (seconds + 59).div_euclid(60);
+        let at = Timestamp::from_second(minutes * 60).unwrap_or(at);
         let now = now.timestamp();
         if at <= now {
             return Err("This time is over already.".into());
@@ -483,11 +497,7 @@ fn read_words(words: &[&str], now: &Zoned) -> Read {
                 "day" => Span::new().try_days(count),
                 _ => return None,
             };
-            // Cron has no seconds, and too early would be worse than too late.
             let at = now.checked_add(after.ok()?).ok()?.timestamp();
-            let seconds = at.as_second() + i64::from(at.subsec_nanosecond() > 0);
-            let minutes = (seconds + 59).div_euclid(60);
-            let at = Timestamp::from_second(minutes * 60).ok()?;
             Some(When::once(at, now))
         }
         ["at", time @ ..] => {
@@ -503,9 +513,12 @@ fn read_words(words: &[&str], now: &Zoned) -> Read {
         [first, ..] if is_plural(first) => read_again(words, now),
         _ => {
             let words = words.strip_prefix(&["on"]).unwrap_or(words);
-            let at = words.iter().position(|word| *word == "at")?;
-            let date = read_date(&words[..at], now)?;
-            let at = at_time(date, &words[at + 1..], now)?;
+            let (date, time) = match words.iter().position(|word| *word == "at") {
+                Some(at) => (&words[..at], &words[at + 1..]),
+                // `tomorrow 18:00`. In `tomorrow 18`, that could be anything.
+                None => words.split_at(words.iter().position(|word| word.contains(':'))?),
+            };
+            let at = at_time(read_date(date, now)?, time, now)?;
             Some(When::once(at, now))
         }
     }
@@ -1231,6 +1244,12 @@ mod tests {
             ("today at 23:59", "2026-12-29T22:59:00Z"),
             ("tomorrow at 18:00", "2026-12-30T17:00:00Z"),
             ("2027-07-01 at 9:00", "2027-07-01T07:00:00Z"),
+            ("2027-07-01 09:00", "2027-07-01T07:00:00Z"),
+            ("2027-07-01T09:00:00", "2027-07-01T07:00:00Z"),
+            ("2027-07-01T09:00:01Z", "2027-07-01T09:01:00Z"),
+            ("2027-07-01T09:00:00-05:00", "2027-07-01T14:00:00Z"),
+            ("tomorrow 18:00", "2026-12-30T17:00:00Z"),
+            ("on 31 January 9:30pm", "2027-01-31T20:30:00Z"),
             ("on 31 January at 9:00", "2027-01-31T08:00:00Z"),
             ("31 Dec 2026 at 9pm", "2026-12-31T20:00:00Z"),
         ] {
