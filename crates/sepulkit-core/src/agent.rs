@@ -62,7 +62,7 @@
 //!
 //! A work can have a [limit](Input::Halt). If a turn fails because of that, all others go on. If somebody
 //! stops or steers a turn, or writes something new after it has failed, they take over, and what it has
-//! left is theirs.
+//! left is theirs. But whoever steers or writes for the same work only goes on with it.
 //!
 //! # Trouble with the server
 //!

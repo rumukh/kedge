@@ -280,20 +280,53 @@ fn a_limit_also_counts_for_what_would_start_later() {
     }
 }
 
+/// Another agent that does the same work has something to say about it.
+fn say_for(work: u128, number: u128, text: &str, delivery: Delivery) -> Input {
+    let Input::Prompt(prompt) = say(number, text, delivery) else {
+        unreachable!("it's a prompt")
+    };
+    let work = Some(id(work));
+    Input::Prompt(Prompt { work, ..prompt })
+}
+
+/// So that work goes on, together with what it has left. Whoever else steers or writes would take over.
+#[test]
+fn a_word_for_the_same_work_is_no_takeover() {
+    for steers in [false, true] {
+        let mut rig = Rig::new();
+        rig.send(run(1, "check")).unwrap();
+        let tests = rig.leave(Background::Task);
+        let delivery = match steers {
+            true => Delivery::Steer,
+            false => {
+                let (request, _) = rig.ask();
+                let error = error(ModelErrorKind::SignInNeeded, None);
+                rig.send(Input::ReplyFailed { request, error }).unwrap();
+                Delivery::Queue
+            }
+        };
+        rig.send(say_for(1, 2, "One is red", delivery)).unwrap();
+        if steers {
+            rig.reply(vec![call("shell", "{\"n\":7}")]);
+            assert_eq!(rig.ends(), [(id(1), TurnEnd::Steered)]);
+        }
+        assert_eq!(rig.hears(), "User: One is red");
+        assert_eq!(rig.agent.left_by(id(1)), Left::Awaited);
+        rig.end(tests, "PASS");
+        assert_eq!(rig.hears(), "Sepulkit: PASS");
+        let works = rig.works().into_iter().map(|(_, work)| work);
+        assert_eq!(works.collect::<Vec<_>>(), [Some(id(1)); 3]);
+    }
+}
+
 /// Another agent has given it some work, and then a second time. By then, that one had reached its limit.
 #[test]
 fn a_limit_also_counts_for_what_waits_and_only_until_it_is_a_higher_one() {
     for is_higher in [false, true] {
         let mut rig = Rig::new();
-        let more = |number, text| {
-            let Input::Prompt(prompt) = say(number, text, Delivery::Queue) else {
-                unreachable!()
-            };
-            let work = Some(id(9));
-            Input::Prompt(Prompt { work, ..prompt })
-        };
         rig.send(say(1, "What's new?", Delivery::Queue)).unwrap();
-        rig.send(more(2, "Look at this")).unwrap();
+        let more = say_for(9, 2, "Look at this", Delivery::Queue);
+        rig.send(more).unwrap();
         let (work, message) = (id(9), "It has cost enough.".into());
         assert_eq!(rig.send(Input::Lift { work }), Ok(Taken::Already));
         rig.send(Input::Halt { work, message }).unwrap();

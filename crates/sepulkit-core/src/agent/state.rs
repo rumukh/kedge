@@ -203,8 +203,8 @@ pub(super) struct FailedTurn {
 }
 
 impl Carried {
-    /// Whether the last turn was one of this work and has failed. Then nothing of it starts by itself,
-    /// even if everything else does.
+    /// Whether the last turn was one of this work and has failed. Then the end of a task doesn't start
+    /// another one, even if everything else does.
     pub(super) fn has_failed(&self, work: Option<PromptId>) -> bool {
         let failed = self.failed.as_ref().and_then(|failed| failed.work);
         failed.is_some() && failed == work
@@ -750,6 +750,7 @@ impl State {
     }
 
     fn end_turn(&mut self, end: &TurnEnd) {
+        let steers = self.next_steering().map(|prompt| prompt.work);
         let carried = &mut self.carried;
         let turn = carried.turn.take();
         // The next one takes over in the middle, so what went wrong still matters, and nobody has
@@ -774,7 +775,9 @@ impl State {
                 work: turn.work,
             }),
             (TurnEnd::Stopped | TurnEnd::Steered, Some(turn)) => {
-                if let Some(work) = turn.work {
+                // Whoever steers for the same work doesn't take over.
+                let is_same = *end == TurnEnd::Steered && steers == Some(turn.work);
+                if let Some(work) = turn.work.filter(|_| !is_same) {
                     carried.hand_over(work);
                 }
                 None
@@ -1023,17 +1026,17 @@ impl State {
         if carried.paused {
             return None;
         }
-        let find = |delivery| {
-            let mut waiting = carried.waiting.iter();
-            waiting.find(move |it| it.delivery == delivery && !carried.has_failed(it.work))
-        };
+        let find = |delivery| carried.waiting.iter().find(move |p| p.delivery == delivery);
+        let mut waiting = carried.waiting.iter();
         carried
             .waiting
             .iter()
             .find(|prompt| Some(prompt.id) == carried.next)
             .or_else(|| find(Delivery::Steer))
             .or_else(|| find(Delivery::Queue))
-            .or_else(|| find(Delivery::Wake))
+            .or_else(|| {
+                waiting.find(|it| it.delivery == Delivery::Wake && !carried.has_failed(it.work))
+            })
     }
 
     pub fn next_steering(&self) -> Option<&Prompt> {

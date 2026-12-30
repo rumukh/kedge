@@ -1100,6 +1100,15 @@ impl<D: Disk> World<D> {
         Some(match kind {
             WishKind::Prompt(delivery) => {
                 let id = PromptId(Uuid::from_u128(0xaaaa_0000 + number as u128));
+                // Something else begins with it, or another agent has something to say about that.
+                let known = self.client.turns.iter().rev();
+                let known = known.filter_map(|turn| turn.head.work).next();
+                let work = match self.rng.below(20) {
+                    _ if delivery == Delivery::Note => None,
+                    0..7 => Some(id),
+                    7..10 => known,
+                    _ => None,
+                };
                 Input::Prompt(Prompt {
                     id,
                     message: UserMessage {
@@ -1115,7 +1124,7 @@ impl<D: Disk> World<D> {
                         false => None,
                     },
                     extra: json!({ "number": number }),
-                    work: (delivery != Delivery::Note && self.rng.percent(35)).then_some(id),
+                    work,
                     by: None,
                     ended: None,
                     silent: None,

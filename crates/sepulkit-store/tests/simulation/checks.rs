@@ -65,6 +65,8 @@ pub struct Checks {
     works: HashMap<ExecutionId, Option<PromptId>>,
     /// The last turn has failed, and this was its work. Nothing of that starts by itself.
     failed: Option<PromptId>,
+    /// Somebody has steered the last turn, and this was its work.
+    steered: Option<PromptId>,
     /// These works have used up what they may cost.
     halted: HashSet<PromptId>,
     calls: HashMap<ExecutionId, Planned>,
@@ -320,6 +322,10 @@ impl Checks {
                 let prompt = &self.accepted[turn];
                 let is_woken = prompt.delivery == Delivery::Wake;
                 assert_eq!(*work, self.work_of(prompt), "it's about something else");
+                // Whoever does the same work doesn't take over.
+                if let Some(steered) = self.steered.take().filter(|it| Some(*it) != *work) {
+                    self.hand_over(steered);
+                }
                 self.work = *work;
                 self.failed = None;
                 self.counts.apart += usize::from(is_woken && work.is_some());
@@ -361,9 +367,10 @@ impl Checks {
                 };
                 match end {
                     TurnEnd::Failed(_) => self.failed = self.work,
-                    TurnEnd::Stopped | TurnEnd::Steered => {
+                    TurnEnd::Stopped => {
                         self.work.into_iter().for_each(|work| self.hand_over(work));
                     }
+                    TurnEnd::Steered => self.steered = self.work,
                     TurnEnd::Completed | TurnEnd::Refused | TurnEnd::Unfinished => {}
                 }
             }
