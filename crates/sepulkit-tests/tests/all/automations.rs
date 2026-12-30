@@ -1673,9 +1673,10 @@ async fn a_run_goes_on_in_the_next_version() {
     assert_eq!(rig.ledger()["tests"], (1, 1));
 }
 
-/// A run without news can set up a look later. What that has found isn't deleted with the run.
+/// A run without news can set up a look later. What that has found isn't deleted with the run, and neither is
+/// what the user has written there, also if the host has died right after that.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_was_found_later_is_never_deleted() {
+async fn what_came_later_is_never_deleted_with_a_run() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
     rig.start_host();
@@ -1698,8 +1699,20 @@ async fn what_was_found_later_is_never_deleted() {
     let seen: StateAction = serde_json::from_value(seen).unwrap();
     client.client.dispatch(&session, &seen).await.unwrap();
 
-    let mut last = first.resource;
-    for run in 2..=24 {
+    set_clock(&rig, &at("08:19:59"));
+    let second = ran(&mut client, "looks", 2).await;
+    let talk = talk_of(&second);
+    client.open(&talk, None).await;
+    let mine = prompt("What have you looked at?", &[say("At all issues.")]);
+    client.prompt(&talk, "mine", &mine).await.unwrap();
+    rig.kill_host();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.open(&talk, None).await;
+    client.end_of(&talk, "mine").await;
+
+    let mut last = second.resource;
+    for run in 3..=24 {
         let minutes = 10 * run - 1;
         let time = format!("{:02}:{:02}:59", 8 + minutes / 60, minutes % 60);
         set_clock(&rig, &at(&time));
@@ -1711,12 +1724,14 @@ async fn what_was_found_later_is_never_deleted() {
     }
     // The other ones that are that old are gone.
     eventually("the old ones to be deleted", || async {
-        (client.list().await.len() == 21).then_some(())
+        (client.list().await.len() <= 22).then_some(())
     })
     .await;
     let list = client.list().await;
     let kept = list.iter().find(|it| it.resource == session);
     assert!(!is(kept.unwrap(), SessionStatus::IsArchived));
+    assert!(list.iter().any(|it| it.resource == talk.session));
+    assert_eq!(list.len(), 22);
 }
 
 /// The disk may fail just when the host starts again. The agent goes on once it works, and until then,

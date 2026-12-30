@@ -527,6 +527,11 @@ impl Open {
         } else if self.may_start_stretch(&input) {
             self.update_instructions();
         }
+        if begins_work && self.marks_due.is_some() {
+            // If the host dies right after the prompt is saved, nobody comes here again. It wouldn't know, for
+            // example, that the user has gone on here, and delete that together with an old run.
+            self.save_marks();
+        }
         let is_stop = matches!(input, Input::Stop { .. });
         let given = self.give(input);
         if is_stop && given.is_err() {
