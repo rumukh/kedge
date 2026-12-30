@@ -545,6 +545,7 @@ impl Driver {
     /// Some buttons only count after a pause.
     pub async fn until_enabled(&mut self, id: impl Into<ElementId>) {
         let (id, start) = (id.into(), Instant::now());
+        self.until_there(id.clone()).await;
         let is_disabled = |window: &mut Window, cx: &mut App| {
             window.render_frame(cx);
             window.find(id.clone()).disabled() == Some(true)

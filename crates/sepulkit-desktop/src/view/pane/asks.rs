@@ -226,7 +226,7 @@ impl Pane {
 
     /// What the user has to say about this session to have it like that. If it's like that in all of them,
     /// that's nothing, so the switch for all goes on counting here.
-    fn own_choice(&self, is_on: bool, cx: &App) -> Option<bool> {
+    pub(super) fn own_choice(&self, is_on: bool, cx: &App) -> Option<bool> {
         (is_on != self.host(cx).allows_all()).then_some(is_on)
     }
 }

@@ -32,7 +32,7 @@ pub const ALL: &[Test] = &[
     ("everything_is_allowed_in_all_sessions", || {
         let rig = Rig::with_host();
         Part::start(&rig, "allow/everywhere").finish();
-        for call in ["1", "2", "3", "4"] {
+        for call in ["1", "2", "3", "4", "5"] {
             assert_eq!(rig.ledger()[call], (1, 1), "{call}");
         }
     }),
@@ -244,6 +244,15 @@ async fn in_all_sessions(app: &mut Driver) {
     assert!(app.frame_now(allows_all));
     // Whoever takes that back wants it to be like all others.
     choose(app, 2, "menu-of-another").await;
+    until_says(app, ALLOW).await;
+    // The same goes for the button in a question.
+    choose(app, 0, "menu-once-more").await;
+    until_says(app, ASK).await;
+    send(app, "Ask me again", &[asks("5"), say("Done.")]).await;
+    until_asked(app).await;
+    app.until_enabled("allow-all").await;
+    app.click("allow-all");
+    app.until_turns(3).await;
     until_says(app, ALLOW).await;
 
     // Off means that everything asks again. It's also off where somebody has allowed all once more.
