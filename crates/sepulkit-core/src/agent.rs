@@ -77,8 +77,8 @@
 //! say something. In all other cases, it starts, and whatever was there before stays behind as a work of its own,
 //! under the ID of the turn that has ended.
 //!
-//! All of this is about what the user says after that end. What they had written before is no answer to it, so
-//! it waits as well.
+//! All of this is about what the user says after that end. What they had written before is no answer to it. So
+//! it waits as well if it's for the same work, and otherwise it keeps its place.
 //!
 //! # Trouble with the server
 //!

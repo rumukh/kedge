@@ -825,6 +825,63 @@ fn whatever_the_user_sends_during_a_stop_comes_after_it() {
     assert_eq!(rig.agent.work_of_turn(), Some(None));
 }
 
+/// The user has stopped their own work here. While an automation is at work, another agent has something to tell it, and
+/// the user has something else in mind. That comes first, although they've said it a moment later.
+#[test]
+fn nobody_steers_before_the_user() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    rig.ask();
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    rig.send(run(2, "test")).unwrap();
+    rig.reply(vec![call("shell", "{\"n\":1}")]);
+    let test = rig.check(false, None);
+    rig.runs();
+    rig.send(say_for(2, 3, "One is red", Delivery::Steer))
+        .unwrap();
+    rig.send(say(4, "Leave it", Delivery::Steer)).unwrap();
+    rig.ran(test, outcome("ok", false));
+    assert_eq!(rig.ends().last(), Some(&(id(2), TurnEnd::Steered)));
+    assert_eq!(rig.agent.turn(), Some(id(4)));
+}
+
+/// The user's turn has failed. Then nothing may start for a moment, and another agent has something to say. If the user
+/// lets theirs go on by then, it still has everything that it had left.
+#[test]
+fn whoever_lets_their_turn_go_on_gets_everything_back() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    let task = rig.leave(Background::Task);
+    let (request, _) = rig.ask();
+    let error = error(ModelErrorKind::SignInNeeded, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    rig.send(Input::Hold).unwrap();
+    rig.send(agent_says(None, 2, "My part is done", Delivery::Queue))
+        .unwrap();
+    assert_eq!(rig.waits_for(), []);
+    rig.send(Input::Resume { turn: id(1) }).unwrap();
+    assert_eq!(rig.waits_for(), [task]);
+}
+
+/// Nothing starts at the moment, and the user sends something that has waited for them. Every window has to know that it
+/// comes next.
+#[test]
+fn what_is_sent_while_nothing_starts_is_shown() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    rig.ask();
+    rig.send(say(2, "Pack it", Delivery::Steer)).unwrap();
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    rig.send(Input::Hold).unwrap();
+    rig.events.clear();
+    rig.send(Input::StartPrompt(id(2))).unwrap();
+    let shown = rig.events.iter().filter_map(|event| match event {
+        Event::PromptWaiting(prompt) => Some((prompt.id, prompt.delivery)),
+        _ => None,
+    });
+    assert_eq!(shown.collect::<Vec<_>>(), [(id(2), Delivery::Queue)]);
+}
+
 /// What the user has written waits for them after a failure, too. Only what other agents want after that starts.
 #[test]
 fn another_agent_brings_nothing_back_after_a_failure() {

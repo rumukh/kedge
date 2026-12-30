@@ -824,23 +824,18 @@ impl State {
         if let Some(silent) = background.find(|it| Some(it.call) == prompt.silent) {
             silent.is_silent = true;
         }
-        // Another agent wants something new. If it's a run that has begun here, only the user can go on with it
-        // after a stop.
-        let is_new = prompt.from_agent
-            && prompt
-                .work
-                .is_none_or(|work| !self.known.contains_key(&work));
         if let Some(turn) = carried.turn.as_mut().filter(|turn| turn.is_stopped()) {
+            let is_new = prompt.from_agent && turn.work == prompt.work;
             let since_stop = match prompt.is_from_user() && !is_note {
                 true => Some(&mut turn.answers),
-                false => (is_new && turn.work == prompt.work).then_some(&mut turn.later),
+                false => is_new.then_some(&mut turn.later),
             };
             if let Some(all) = since_stop.filter(|all| !all.contains(&prompt.id)) {
                 all.push(prompt.id);
             }
         }
         if let Some(turn) = carried.paused_by
-            && is_new
+            && prompt.from_agent
             && prompt.work.is_none()
         {
             carried.set_aside(turn, None, &[prompt.id]);
@@ -1231,8 +1226,8 @@ impl State {
     /// Whether something of this work can start by itself when nothing is running any more.
     pub fn goes_on_with(&self, work: Option<PromptId>) -> bool {
         let turn = self.carried.turn.as_ref().filter(|turn| turn.is_stopped());
-        let ends = turn.is_some_and(|turn| turn.work == work && turn.later.is_empty());
-        !(ends && !self.is_answered()) && !self.carried.is_broken_off(work)
+        let ends = turn.is_some_and(|turn| turn.work == work) && !self.is_answered();
+        !ends && !self.carried.is_broken_off(work)
     }
 
     /// The one that goes before all others.
