@@ -791,7 +791,8 @@ fn a_test_has_the_limits_that_count_live() {
             for (let part = 0; part < 6; part += 1) { work(100); await sepulkit.sleep(0); }
             return "Done.";
           } },
-          greedy: { description: "A.", run() { work(3_000); return "Done."; } },
+          // The limit ends it long before that, unless the computer has no time for it at all.
+          greedy: { description: "A.", run() { work(30_000); return "Done."; } },
         },
         tests: {
           "each call has its own time": async ({ call }) => {
