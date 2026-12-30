@@ -3,6 +3,7 @@
 //! Each open session has one. It owns the agent and does one [`Job`] after the other, so nothing
 //! in here needs a lock, and a slow disk only holds up the one session that writes to it.
 
+mod background;
 mod carry_out;
 mod coming;
 mod open;
@@ -29,7 +30,7 @@ use ahp_types::{
     state::{ModelSelection, SessionActiveClient, Snapshot, SnapshotState},
 };
 use sepulkit_core::{
-    agent::{Input, NoteReason, Prompt},
+    agent::{Input, NoteReason, Prompt, Stopped},
     id::{ExecutionId, GrantId, RequestId, SessionId},
     message::UserMessage,
 };
@@ -109,6 +110,12 @@ pub enum Job {
     MoveTo(PathBuf, Reply),
     /// A file for the agent.
     AddFile(AddFile, Reply),
+    /// This goes on in the background, and shouldn't any more. `None` means everything there.
+    StopBackground {
+        call: Option<ExecutionId>,
+        why: Stopped,
+        reply: Reply,
+    },
     /// Something that needs all of the session on the disk. It mustn't block.
     Then(Box<dyn FnOnce() + Send>),
     /// The same for something that has to know where the session works.
@@ -184,6 +191,7 @@ impl Job {
             | Self::UseModel(..)
             | Self::MoveTo(..)
             | Self::AddFile(..)
+            | Self::StopBackground { .. }
             | Self::Then(_)
             | Self::Where(_)
             | Self::Prompt { .. } => true,
@@ -579,6 +587,10 @@ impl Actor {
             Job::AddFile(piece, reply) => {
                 reply.send(self.open().and_then(|open| open.add_file(&piece)));
             }
+            Job::StopBackground { call, why, reply } => {
+                let done = self.open().map(|open| open.stop_background(call, why));
+                self.answer(Answer::Reply(reply), done.map_err(Trouble::from));
+            }
             Job::Then(work) => work(),
             Job::Where(work) => {
                 let open = self.open();
@@ -674,6 +686,7 @@ impl Actor {
                 self.coming = None;
                 if let Some(open) = &mut self.open {
                     open.report(Input::Hold);
+                    open.stop_background(None, Stopped::HostEnds);
                     open.interrupt(Input::Interrupt);
                     self.ending = Some((Ending::Stop, Instant::now() + LONGEST_END));
                 }
@@ -744,11 +757,15 @@ impl Actor {
         }
         let host = &self.host;
         let blank = host.setup(None);
-        let (agent, output) = host.store.session(self.id, blank, now())?;
+        let alive = host.ongoing.of(self.id);
+        let (agent, output) = host
+            .store
+            .session_with(self.id, blank, now(), alive.clone())?;
         tracing::debug!(session = %self.id, lost = output.events.len(), "opened a session");
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
         // What clients see comes from the disk, so it already has the events.
         open.act(output.actions);
+        open.follow(&alive);
         self.taken_back.extend(open.take_back());
         open.look_at_change();
         self.host.sessions.remember(self.id, open.summary.clone());
@@ -851,6 +868,7 @@ impl Actor {
         if let Some(open) = &mut self.open {
             // If deleting fails, the agent mustn't go on as if nothing had happened.
             open.report(Input::Hold);
+            open.stop_background(None, Stopped::ByUser);
             if let Some(turn) = open.agent.agent().turn() {
                 open.interrupt(Input::Stop { turn });
             }

@@ -254,6 +254,7 @@ impl Session<'_> {
             scratch: self.world.folder.path().join("scratch"),
             blobs: Arc::new(NoBlobs),
             cancel,
+            detach: CancellationToken::new(),
             live_output: Arc::new(|_| {}),
         }
     }

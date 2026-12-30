@@ -149,6 +149,7 @@ fn ended_in(talk: &Talk, title: &str, turn: bool, prompts: u32, approvals: u32) 
             "turn": turn,
             "prompts": prompts,
             "approvals": approvals,
+            "background": 0,
         }],
         "signIn": false,
         "update": false,
@@ -253,6 +254,62 @@ async fn a_host_that_dies_during_the_lockout_doesnt_forget_what_to_end() {
         assert_eq!(scene.ran(["a", "b"]), before, "in round {round}");
         let chat = scene.owner.chat(&scene.talk);
         assert_eq!(chat.queued_messages.iter().flatten().count(), 0);
+    }
+}
+
+/// What the owner has left there goes on. And the end of the others isn't worth a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_lost_device_has_left_in_the_background_ends() {
+    for (loss, dies) in [
+        (Loss::LockedOut, false),
+        (Loss::OnlyWatches, false),
+        (Loss::LockedOut, true),
+    ] {
+        println!("{loss:?}, and the host dies right after that: {dies}");
+        let mut scene = Scene::new().await;
+        let talk = scene.talk.clone();
+        let start = |id: &str, kind: &str| {
+            scene.pair.server.hold(id);
+            ("run", json!({ "id": id, "background": kind }))
+        };
+        let mine = prompt("Mine", &[calls([start("mine", "server")]), say("It runs.")]);
+        let theirs = calls([start("server", "server"), start("task", "task")]);
+        let theirs = prompt("Theirs", &[theirs, say("They run."), say("Never.")]);
+        scene.owner.ask(&talk, &mine).await;
+        scene.from_laptop.ask(&talk, &theirs).await;
+        for id in ["mine", "server", "task"] {
+            scene.pair.server.command(id).await;
+        }
+
+        let ended = scene.lose(loss);
+        let mut expected = ended_in(&talk, "Mine", false, 0, 0);
+        expected["sessions"][0]["background"] = json!(2);
+        assert_eq!(ended, expected);
+        if dies {
+            scene.restart();
+        }
+        for id in ["mine", "server", "task"] {
+            scene.pair.server.release(id);
+        }
+        let is_over = |it: &Follower| {
+            let running = it.extra(&talk).background;
+            (it.is_connected && running.iter().all(|it| it.ended.is_some())).then_some(())
+        };
+        scene.owner.until("the end of all of them", is_over).await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            scene.owner.chat(&talk).turns.len(),
+            2,
+            "nobody has asked for more"
+        );
+        let own = (1, u32::from(!dies));
+        assert_eq!(scene.ran(["mine", "server", "task"]), [own, (1, 0), (1, 0)]);
+        let next = json!(scene.owner.ask(&talk, "Next").await).to_string();
+        let said = match dies {
+            false => "because the device that had wanted it isn't allowed to do that any more",
+            true => "because Sepulkit stopped",
+        };
+        assert!(next.contains(said), "{next}");
     }
 }
 

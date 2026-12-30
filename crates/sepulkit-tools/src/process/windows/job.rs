@@ -90,6 +90,8 @@ pub struct Family {
     /// Those that don't belong to it: their number and when they were created. Finding that out once
     /// is enough.
     strangers: HashSet<(usize, u64)>,
+    /// How much processor time strays had used that have ended.
+    past: Duration,
     /// What [`Self::end`] has returned.
     ended: Option<bool>,
     /// Those that were still there when it began. See [`settle`](super::settle).
@@ -113,6 +115,10 @@ impl Stray {
     /// Whether it's still there, or anything that it has started.
     fn is_alive(&self) -> bool {
         is_alive(&self.process) || self.job.as_ref().is_some_and(|job| job.alive() > 0)
+    }
+
+    fn used(&self) -> Duration {
+        self.job.as_ref().map_or(Duration::ZERO, Job::used)
     }
 
     fn end(&self) {
@@ -149,6 +155,7 @@ impl Family {
             strays: Vec::new(),
             relatives: HashMap::new(),
             strangers: HashSet::new(),
+            past: Duration::ZERO,
             ended: None,
             leaving: Vec::new(),
         })
@@ -171,11 +178,15 @@ impl Family {
     /// busy with the others, and starting them would fail if they were in one of our jobs.
     pub fn look_for_strays(&mut self, only_running: bool) -> usize {
         // A long build can have thousands of them.
-        self.strays.retain(Stray::is_alive);
+        for gone in self.strays.extract_if(.., |stray| !stray.is_alive()) {
+            self.past += gone.used();
+        }
         let before = self.strays.len();
         // The clock may have been set back a little in the meantime.
         let begun = file_time(self.begun - Duration::from_secs(2));
         let mut new = Vec::new();
+        // Only those that are still there, or there'd be more and more of them next to a server.
+        let known = std::mem::take(&mut self.strangers);
         let processes = Processes::new();
         let newest_first = processes.newest_first;
         for process in processes {
@@ -192,8 +203,9 @@ impl Family {
                 continue;
             };
             let id = info.UniqueProcessId;
-            let is_known = self.strays.iter().any(|stray| stray.has(id, &process));
-            if !is_known && !self.strangers.contains(&(id, created)) {
+            if known.contains(&(id, created)) {
+                self.strangers.insert((id, created));
+            } else if !self.strays.iter().any(|stray| stray.has(id, &process)) {
                 new.push((created, id, info, process));
             }
         }
@@ -301,6 +313,12 @@ impl Family {
             .into_iter()
             .chain(strays)
             .flat_map(Job::processes)
+    }
+
+    /// How much processor time all of it has used, also what has ended by now.
+    pub fn used(&self) -> Duration {
+        let strays = self.strays.iter().map(Stray::used);
+        self.job.used() + self.past + strays.sum::<Duration>()
     }
 
     /// Ends everything and waits for it. Returns whether that worked. If it didn't, there's no
@@ -413,6 +431,20 @@ impl Job {
     }
 
     fn alive(&self) -> u32 {
+        self.accounts().map_or(1, |info| info.ActiveProcesses)
+    }
+
+    /// Of all processes that have ever been in it.
+    fn used(&self) -> Duration {
+        let Some(info) = self.accounts() else {
+            return Duration::ZERO;
+        };
+        // In units of 100 ns.
+        let time = info.TotalUserTime + info.TotalKernelTime;
+        Duration::from_micros(time.unsigned_abs() / 10)
+    }
+
+    fn accounts(&self) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         // SAFETY: A plain C struct of numbers.
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
         // SAFETY: Pointer and size describe `info`, which outlives the call. The last argument
@@ -426,7 +458,7 @@ impl Job {
                 null_mut(),
             )
         };
-        if known == 0 { 1 } else { info.ActiveProcesses }
+        (known != 0).then_some(info)
     }
 }
 

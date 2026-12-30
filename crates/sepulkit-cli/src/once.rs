@@ -30,6 +30,7 @@ use crate::{
     extensions::{self, asked_by},
     images,
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
+    running,
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, gap, question, show_turn},
     versions::{describe_end, describe_running},
@@ -243,6 +244,36 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 let turn = Some(turn.as_str());
                 work::wait(link, &talk, turn, false, &mut progress, &mut nothing).await?;
             }
+            let (program, session) = (link.program(), calls::in_command(&talk));
+            let how = format!("`{program} running {session} --stop all`");
+            let rest = running::describe_rest(&running::of(link, &talk), &how);
+            rest.iter().for_each(|it| Script.note(it));
+        }
+        Command::Running {
+            session,
+            stop,
+            wait,
+        } => {
+            let own = work::own_session().filter(|_| link.there().is_none());
+            let own = own.map(|own| Talk::new(&own));
+            let only = match &session {
+                Some(session) => Some(work::find_session(link, session).await?),
+                None => own.clone(),
+            };
+            let all = running::list(link, only.as_ref()).await?;
+            if let Some(name) = stop {
+                let lines = running::stop(link, &all, &name, own.as_ref()).await?;
+                lines.iter().for_each(|it| line(it));
+            } else if let Some(name) = wait {
+                line(&running::wait(link, &all, &name).await?);
+            } else if json {
+                print_json(&running::as_json(link, &all));
+            } else if all.is_empty() {
+                Script.note(running::NOTHING);
+            } else {
+                let lines = running::describe(link, &all, only.is_none());
+                lines.iter().for_each(|it| line(it));
+            }
         }
         Command::Resume { session } => {
             let talk = open(link, &session).await?;
@@ -373,6 +404,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::Uninstall(_)
         | Command::Update(_)
         | Command::Versions { .. }
+        | Command::Web { .. }
         | Command::StopHost => {}
     }
     Ok(DONE)

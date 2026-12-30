@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ahp_types::state::{ResponsePart, ToolCallState, Turn, TurnState};
+use ahp_types::state::{MessageKind, ResponsePart, ToolCallState, Turn, TurnState};
 use sepulkit_link::{
     client::{HostProgram, Options, Target},
     devices::Rights,
@@ -77,6 +77,11 @@ impl Task {
                 });
                 if dice.percent(10) {
                     arguments["killed_after"] = dice.below(120).into();
+                } else if dice.percent(20) {
+                    arguments["background"] = "task".into();
+                } else if dice.percent(20) {
+                    // It only goes there if somebody has something new to say in the meantime.
+                    arguments["shell"] = true.into();
                 }
                 wanted.push(("run", arguments));
                 commands.push(id);
@@ -465,6 +470,29 @@ fn id_of(call: &ToolCallState) -> &str {
     }
 }
 
+/// What an agent has heard about the end of a command in the background, by its name in the ledger.
+fn ends_in(turn: &Turn) -> impl Iterator<Item = (String, String)> {
+    let is_note = turn.message.origin.kind == MessageKind::SystemNotification;
+    let first = is_note.then_some(&*turn.message.text);
+    let others = turn.response_parts.iter().filter_map(|part| match part {
+        ResponsePart::SystemNotification(note) => Some(note.content.as_text()),
+        _ => None,
+    });
+    let texts = first.into_iter().chain(others);
+    texts.filter_map(|text| Some((command_in(text)?, text.to_owned())))
+}
+
+fn command_in(text: &str) -> Option<String> {
+    let mut words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    let is_command = |word: &&str| {
+        let mut parts = word.split('-').zip(["t", "s", "c"]);
+        let is_number = |text: &str| text.parse::<u64>().is_ok();
+        let is_part = |(part, start): (&str, &str)| part.strip_prefix(start).is_some_and(is_number);
+        word.split('-').count() == 3 && parts.all(is_part)
+    };
+    words.find(is_command).map(str::to_owned)
+}
+
 /// Which command it was, and how often it may have started and ended according to its result.
 fn claims(call: &ToolCallState) -> (String, [(u32, u32); 3]) {
     let call: Value = serde_json::to_value(call).unwrap();
@@ -479,6 +507,8 @@ fn claims(call: &ToolCallState) -> (String, [(u32, u32); 3]) {
         panic!("{input} couldn't run: {call}");
     }
     let possible = match (call["status"].as_str().unwrap(), extra.end) {
+        // The rest is in what the agent hears at its end.
+        ("completed", None) if goes_on(&call) => [never, half, once],
         ("completed", None) if call["success"] == true => [once; 3],
         ("completed", None) if input["killed_after"].is_null() => panic!("{call} has failed"),
         // Somebody has killed it, or it's not known what became of it.
@@ -487,6 +517,11 @@ fn claims(call: &ToolCallState) -> (String, [(u32, u32); 3]) {
         (other, _) => panic!("a call is still {other}"),
     };
     (input["id"].as_str().unwrap().to_owned(), possible)
+}
+
+fn goes_on(call: &Value) -> bool {
+    let content = call["content"].to_string();
+    content.contains("It goes on in the background.")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -685,6 +720,22 @@ fn check(world: World, seen: &[Witness]) {
         assert_eq!(shown["activeTurn"], Value::Null);
         sessions.push(serde_json::from_value(shown["turns"].take()).unwrap());
     }
+    // After a turn that was stopped or has failed, the agent hears of an end with its next prompt.
+    let running = world.rig.sepulkit(&["running", "--json"]).output().unwrap();
+    let running: Vec<Value> = serde_json::from_slice(&running.stdout).unwrap();
+    let mut unheard: HashSet<String> = HashSet::new();
+    for it in &running {
+        assert_ne!(it["ended"], Value::Null, "this still runs: {it}");
+        unheard.insert(command_in(it["command"].as_str().unwrap()).unwrap());
+    }
+    let mut ends: HashMap<String, String> = HashMap::new();
+    for (id, end) in sessions.iter().flatten().flat_map(ends_in) {
+        let before = ends.insert(id.clone(), end);
+        assert!(
+            before.is_none(),
+            "the end of {id} was said twice: {before:?}"
+        );
+    }
     let mut turns: HashMap<&str, &Turn> = HashMap::new();
     for turn in sessions.iter().flatten() {
         assert!(
@@ -717,6 +768,20 @@ fn check(world: World, seen: &[Witness]) {
         assert_eq!(turn.message.text, task.text);
         let has_failed = turn.state == TurnState::Error;
         assert!(task.may_fail || !has_failed, "{turn:?} has failed");
+        for call in calls_of(&turn.response_parts) {
+            let call = json!(call);
+            if !goes_on(&call) {
+                continue;
+            }
+            let id = command_in(call["toolInput"].as_str().unwrap()).unwrap();
+            let count = ledger.get(&id).copied().unwrap_or_default();
+            match (ends.remove(&id), unheard.remove(&id)) {
+                (Some(end), false) if end.contains("Exit code: 0") => assert_eq!(count, (1, 1)),
+                (Some(_), false) | (None, true) => {}
+                (end, _) => panic!("nobody knows how {id} has ended ({count:?}): {end:?}"),
+            }
+            *endings.entry("in the background".into()).or_default() += 1;
+        }
         let claims: Vec<_> = calls_of(&turn.response_parts).map(claims).collect();
         let commands: Vec<&String> = claims.iter().map(|(id, _)| id).collect();
         let is_whole = turn.state == TurnState::Complete && !steered.contains(&*turn.id);
@@ -741,6 +806,7 @@ fn check(world: World, seen: &[Witness]) {
         *endings.entry(format!("{:?}", turn.state)).or_default() += 1;
     }
     assert!(ledger.is_empty(), "nobody has asked for these: {ledger:?}");
+    assert!(ends.is_empty(), "these weren't in the background: {ends:?}");
     let log = world.rig.log();
     let crashes: Vec<&str> = log
         .lines()

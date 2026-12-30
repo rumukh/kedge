@@ -252,6 +252,7 @@ impl Handover {
             delivery: Delivery::Note,
             model: None,
             by: None,
+            ended: None,
             extra: Value::Null,
         });
         notes.collect()

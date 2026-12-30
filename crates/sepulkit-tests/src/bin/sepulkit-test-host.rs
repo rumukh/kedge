@@ -13,8 +13,8 @@ use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
-    COPILOT, FakeAccount, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS, allocated, hosts,
-    leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
+    COPILOT, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS,
+    allocated, hosts, leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
 };
 use sepulkit_tools::Tools;
 
@@ -65,7 +65,11 @@ fn main() -> ExitCode {
         let crash = place.folder.join("crash");
         let leak = Leak::from_env(&probe);
         let real = Tools::new(Vec::new())?;
-        let mut tools = tools::all(place.folder.join("ledger.txt"), probe);
+        let ongoing = real.ongoing().clone();
+        ongoing.look_after(Duration::from_millis(300));
+        let shell = real.all().iter().find(|it| it.spec().name == "shell");
+        let shell = shell.cloned().expect("there's always one");
+        let mut tools = tools::all(place.folder.join("ledger.txt"), probe, shell);
         let has_real_tools = std::env::var_os(REAL_TOOLS).is_some();
         if has_real_tools {
             // Two of them have the same names.
@@ -85,8 +89,12 @@ fn main() -> ExitCode {
             access: real.access(),
             models: Arc::new(models),
             account: Arc::new(FakeAccount::default()),
+            search: Arc::new(FakeSearch {
+                waiting: place.folder.join("searching"),
+            }),
             first_use: "Making up some models.",
             tools,
+            ongoing,
             shell: "none",
             // Not the ones of whoever runs the tests.
             user_folders: UserFolders {
@@ -109,6 +117,7 @@ fn main() -> ExitCode {
             }),
             linger: duration(LINGER).unwrap_or(sepulkit_host::LINGER),
             patience: duration(PATIENCE).unwrap_or(sepulkit_host::PATIENCE),
+            forget: duration(FORGET).unwrap_or(sepulkit_host::FORGET),
             keep_content: duration(KEEP_CONTENT).unwrap_or(sepulkit_host::KEEP_CONTENT),
         })
     })

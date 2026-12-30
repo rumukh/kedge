@@ -619,6 +619,7 @@ fn no_result(call: &Call, at: Timestamp, end: CallEnd, text: &str) -> Entry {
             pictures: Vec::new(),
             state: None,
             by: None,
+            background: None,
             left_out: LeftOut::default(),
         }),
     }
@@ -855,6 +856,7 @@ impl<O: Output> Speaker<'_, O> {
                 model: None,
                 extra: extra.clone(),
                 by: None,
+                ended: None,
             }),
         )?;
         self.add(
@@ -1204,6 +1206,7 @@ impl<O: Output> Speaker<'_, O> {
                 pictures,
                 state: None,
                 by: None,
+                background: None,
                 left_out: LeftOut::default(),
             }),
         )

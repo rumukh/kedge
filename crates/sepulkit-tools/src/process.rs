@@ -7,7 +7,8 @@
 use std::{
     ffi::{OsStr, OsString},
     path::Path,
-    time::Duration,
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 mod variables;
@@ -45,6 +46,50 @@ pub struct Channels {
     pub message: usize,
     /// What the program writes here comes back in [`Finished::notes`].
     pub notes: usize,
+}
+
+/// What somebody wants to know while a program runs, and what they can do about it.
+pub struct Watch<'a> {
+    pub limit: &'a Limit,
+    pub stop: &'a Stop,
+    /// Gets the output as it comes, and `None` when there's nothing new for a moment.
+    pub output: &'a mut dyn FnMut(Option<&[u8]>),
+    /// Hears now and then how much processor time all of it has used until then. Not on macOS, because
+    /// nobody knows there what belongs to a program.
+    pub used: &'a dyn Fn(Duration),
+}
+
+/// How long a program may run. That can change in the meantime.
+pub struct Limit(Mutex<Option<Duration>>);
+
+impl Limit {
+    pub fn new(limit: Option<Duration>) -> Self {
+        Self(Mutex::new(limit))
+    }
+
+    pub fn get(&self) -> Option<Duration> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn lift(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// When a program that has begun then has to end. Without a limit, it's worth looking again at that
+    /// time.
+    fn end(&self, begun: Instant) -> Instant {
+        let end = self.get().and_then(|limit| begun.checked_add(limit));
+        end.unwrap_or_else(|| Instant::now() + Duration::from_secs(24 * 60 * 60))
+    }
+}
+
+/// When to measure a program's processor time next: for the first time soon after its start, and later
+/// once a minute.
+#[cfg(any(windows, target_os = "linux"))]
+fn next_measure(begun: Instant, now: Instant) -> Instant {
+    const FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+    const LATER: Duration = Duration::from_secs(60);
+    now + (now - begun).clamp(FIRST, LATER)
 }
 
 pub struct Finished {
