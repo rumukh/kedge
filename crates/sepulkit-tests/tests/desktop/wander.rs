@@ -746,6 +746,8 @@ impl Driver {
 pub async fn walk(app: &mut Driver) {
     // Whoever does anything also closes the window at times.
     app.may_end.set(true);
+    #[cfg(windows)]
+    crate::windows::close_menus();
     let mut dice = Dice(number(SEED).unwrap());
     let longest = longest_walk();
     let seconds = longest / 8 + dice.number() % (longest * 7 / 8);
