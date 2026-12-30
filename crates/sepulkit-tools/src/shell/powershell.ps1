@@ -135,8 +135,10 @@ $null = Register-EngineEvent PowerShell.Exiting -SupportEvent -Action { & $__sep
     $Error.Clear()
     $global:LASTEXITCODE = 0
     $__sepulkit.worked = $null
-    # PowerShell itself changes variables when it starts, so this is what to compare with later.
-    & $__sepulkit.report $__sepulkit.out
+    # PowerShell itself changes variables when it starts, so this is what to compare with later. There's
+    # no exit code yet. In its place is the number of this process, by which others find what it has
+    # started.
+    & $__sepulkit.report $__sepulkit.out $PID
     # Otherwise .NET would do this just when the command arrives.
     if (-not $knock.IsCompleted) { [GC]::Collect() }
     $null = $knock.Result

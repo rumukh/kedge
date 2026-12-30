@@ -29,6 +29,7 @@ fn result(call: &str, parts: Vec<Part>, is_error: bool) -> Arc<Message> {
         call_id: call.into(),
         parts,
         is_error,
+        execution: None,
     }))
 }
 

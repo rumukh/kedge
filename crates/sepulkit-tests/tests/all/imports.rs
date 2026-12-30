@@ -320,6 +320,37 @@ async fn the_user_goes_on_with_a_session_of_copilot() {
     client.assert_up_to_date(&rig, &talk).await;
 }
 
+/// They come in several answers, and each one can be found, also in a session that nobody has opened
+/// before.
+#[test]
+fn all_calls_of_a_long_session_are_in_its_list() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = new_log(&copilot, &rig, 1);
+    let count = 450;
+    for number in 0..count {
+        if number % 90 == 0 {
+            log.prompt("Read more");
+        }
+        let id = number.to_string();
+        log.call(&id, "view", json!({ "path": format!("{number}.txt") }));
+        log.result(&id, &format!("This is {number}."));
+    }
+    let list = cli::fine(&rig, &["output", "Session 1", "--list"]);
+    let calls = list
+        .lines()
+        .map(|line| line.split("  ").collect::<Vec<_>>());
+    let calls: Vec<_> = calls.collect();
+    let titles: Vec<_> = calls.iter().map(|call| call[2].to_owned()).collect();
+    let expected = (0..count).rev().map(|number| format!("Read {number}.txt"));
+    assert_eq!(titles, expected.collect::<Vec<_>>());
+    for number in [0, count - 1] {
+        let id = calls[count - 1 - number][0];
+        let output = cli::fine(&rig, &["output", "Session 1", id]);
+        assert_eq!(output, format!("Read {number}.txt\n\nThis is {number}.\n"));
+    }
+}
+
 /// The reference to the output of the first call.
 fn large_output(turn: &Turn) -> String {
     let call = calls(&turn.response_parts).next().unwrap();

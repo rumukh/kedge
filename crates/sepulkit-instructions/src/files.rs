@@ -28,6 +28,9 @@ const MOST_LINKS: usize = 40;
 /// A file with this many bytes or more isn't a link.
 const LONGEST_LINK: usize = 1_000;
 
+/// The instructions of a project for Claude Code.
+pub const CLAUDE: &str = "CLAUDE.md";
+
 /// The start of a file, or `None` if there's no such file. The error is a sentence for the user.
 pub type Start = Result<Option<Vec<u8>>, String>;
 
@@ -144,7 +147,7 @@ impl Reader {
         // The user's files can be anywhere, and it takes as long to find that out as to read them.
         if owner == Owner::User {
             let content = self.start(path, most)?;
-            if content.as_ref().is_none_or(|it| link(it).is_none()) {
+            if content.as_ref().is_none_or(|it| link(path, it).is_none()) {
                 let files = Vec::new();
                 return Ok(content.map(|content| Found { content, files }));
             }
@@ -229,7 +232,7 @@ impl Reader {
             return None;
         }
         let content = self.start(path, LONGEST_LINK).ok()??;
-        let target = link(&content)?;
+        let target = link(path, &content)?;
         (!path.parent()?.join(target).is_dir()).then(|| target.to_owned())
     }
 
@@ -281,18 +284,28 @@ impl Reader {
 impl Found {
     /// Where the last file leads if it's a link.
     fn target(&self) -> Option<PathBuf> {
-        let folder = self.files.last()?.parent()?;
-        Some(folder.join(link(&self.content)?))
+        let file = self.files.last()?;
+        Some(file.parent()?.join(link(file, &self.content)?))
     }
 }
 
 /// The path in a file that Git has written in place of a link. It's a relative one, and there's
 /// nothing else in the file.
-fn link(content: &[u8]) -> Option<&Path> {
+///
+/// In a [`CLAUDE`], an `@` in front of a path stands for the content of that file. So if there's
+/// nothing else in it, it's a link, too.
+fn link<'a>(file: &Path, content: &'a [u8]) -> Option<&'a Path> {
     if content.len() >= LONGEST_LINK {
         return None;
     }
     let text = str::from_utf8(content).ok()?.trim();
+    let is_claude = file
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(CLAUDE));
+    let text = match text.strip_prefix('@') {
+        Some(path) if is_claude => path,
+        _ => text,
+    };
     let path = Path::new(text);
     // With `..` in the middle it's a sentence, such as `See ../README.md`. Windows would find that
     // file.

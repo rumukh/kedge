@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::{
     disk::text_of,
-    fakes::{HALF_A_SUMMARY, flag, is_summary, words_of},
+    fakes::{HALF_A_SUMMARY, flag, is_summary, trust, words_of},
     world::Time,
 };
 
@@ -45,6 +45,8 @@ pub struct Checks {
     pub promises: HashMap<String, Time>,
     /// The user's choice.
     pub model: String,
+    /// The same for the folder.
+    pub is_trusted: bool,
 
     accepted: HashMap<PromptId, Prompt>,
     removed: HashSet<PromptId>,
@@ -109,6 +111,8 @@ pub struct Counts {
     /// had happened.
     pub told: usize,
     pub stretches: usize,
+    /// Outputs in requests that say where the whole one is.
+    pub found_again: usize,
     /// Conversations that got smaller because of a long break.
     pub breaks: usize,
     /// Requests that only kept a conversation in the cache.
@@ -131,6 +135,8 @@ pub struct Counts {
     pub advised: usize,
     pub reminded: usize,
     pub taken_back: usize,
+    /// How often the user has changed their mind about the folder, and the next request knew it.
+    pub new_trust: usize,
 }
 
 #[derive(Clone)]
@@ -148,6 +154,8 @@ type Whom = (String, Option<String>);
 
 struct Planned {
     tool: String,
+    /// No two calls have the same ones.
+    arguments: String,
     asked: bool,
     approved: bool,
     approved_by: Option<GrantId>,
@@ -165,6 +173,7 @@ impl Counts {
         self.summaries += more.summaries;
         self.told += more.told;
         self.stretches += more.stretches;
+        self.found_again += more.found_again;
         self.breaks += more.breaks;
         self.kept += more.kept;
         self.changed += more.changed;
@@ -182,6 +191,7 @@ impl Counts {
         self.advised += more.advised;
         self.reminded += more.reminded;
         self.taken_back += more.taken_back;
+        self.new_trust += more.new_trust;
     }
 }
 
@@ -278,6 +288,7 @@ impl Checks {
                     assert!(is_real, "there was no long break");
                     self.counts.breaks += 1;
                 }
+                self.counts.new_trust += usize::from(stretch.why == StretchReason::NewTrust);
                 self.stretches += 1;
                 self.began = now;
                 self.whom.clear();
@@ -314,6 +325,7 @@ impl Checks {
                 for (call, id) in planned.zip(calls) {
                     let planned = Planned {
                         tool: call.name.clone(),
+                        arguments: call.arguments.clone(),
                         asked: false,
                         approved: false,
                         approved_by: None,
@@ -506,6 +518,11 @@ impl Checks {
             }
             return;
         }
+        assert!(
+            request.system.ends_with(trust(self.is_trusted)),
+            "it follows the wrong rules"
+        );
+        self.leads_to_outputs(request);
         self.tells_whom(request);
         assert!(request.asked.starts_with(&self.last_asked));
         self.last_asked.clone_from(&request.asked);
@@ -540,6 +557,42 @@ impl Checks {
             );
         }
         self.last_request = Some((self.stretches, lines));
+    }
+
+    /// Where something was cleared or left out, a command gets all of it. That has to be the output of the
+    /// same call.
+    fn leads_to_outputs(&mut self, request: &ModelRequest) {
+        let mut calls = Vec::new();
+        for message in &request.history {
+            let result = match &**message {
+                Message::Assistant(reply) => {
+                    let parts = reply.parts.iter().rev();
+                    calls = parts
+                        .filter(|it| matches!(it, AssistantPart::ToolCall(_)))
+                        .collect();
+                    continue;
+                }
+                Message::ToolResult(result) => result,
+                Message::User(_) => continue,
+            };
+            let Some(AssistantPart::ToolCall(call)) = calls.pop() else {
+                panic!("a result without a call");
+            };
+            for part in &result.parts {
+                let Part::Text(text) = part else { continue };
+                let Some((_, end)) = text.split_once("To see it: sepulkit output ") else {
+                    continue;
+                };
+                let end = end.split([' ', ']']).next().unwrap();
+                let mut found = self.calls.iter();
+                let is_same = |(id, planned): (&ExecutionId, &Planned)| {
+                    id.to_string().ends_with(end)
+                        && (&planned.tool, &planned.arguments) == (&call.name, &call.arguments)
+                };
+                assert!(found.any(is_same), "{end} is another call: {call:?}");
+                self.counts.found_again += 1;
+            }
+        }
     }
 
     /// A provider finds out from this what the server has in its cache, and with which effort.

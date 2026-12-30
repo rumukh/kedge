@@ -200,6 +200,7 @@ impl Task {
                         call_id: call.id,
                         is_error: result.is_err(),
                         parts: vec![Part::Text(result.unwrap_or_else(|reason| reason))],
+                        execution: None,
                     })));
                 }
                 (AssistantPart::Text(piece), Some(text)) => text.push_str(&piece),
@@ -340,6 +341,7 @@ async fn another_model_in_between_keeps_the_cache() {
                 call_id: id,
                 parts: vec![Part::Text("Nothing new.".into())],
                 is_error: false,
+                execution: None,
             })));
         }
 
@@ -416,6 +418,7 @@ async fn every_model_understands_pictures_and_notes() {
                 picture(BLUE),
             ],
             is_error: true,
+            execution: None,
         })),
         user(
             Author::Sepulkit,

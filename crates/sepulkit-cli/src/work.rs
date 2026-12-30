@@ -11,9 +11,8 @@ use ahp_types::{
     common::ROOT_RESOURCE_URI,
     state::{
         ChatState, ChatSummary, Customization, CustomizationLoadState, DirectoryCustomization,
-        MessageKind, ModelSelection, PendingMessage, PendingMessageKind, ResponsePart,
-        SessionModelInfo, SessionState, SessionStatus, SessionSummary, ToolCallState,
-        ToolResultContent, Turn, TurnState,
+        MessageKind, ModelSelection, PendingMessage, PendingMessageKind, SessionModelInfo,
+        SessionState, SessionStatus, SessionSummary, Turn, TurnState,
     },
 };
 use sepulkit_link::{
@@ -33,20 +32,24 @@ use uuid::Uuid;
 
 use crate::{
     args::Origin,
-    images,
     link::{LOOKING, Link, Result, Sessions, Talk},
     screen::Silent,
-    transcript::{self, Input, Progress, Question, Screen, call_id, question, title, was_steered},
+    transcript::{self, Input, Progress, Question, Screen, question, was_steered},
 };
 
 /// The shortest part of an ID that counts.
-const SHORTEST_PART: usize = 4;
+pub const SHORTEST_PART: usize = 4;
+
+/// Whether an agent has started this program.
+pub fn is_agent() -> bool {
+    env::var_os(AGENT_MARK).is_some()
+}
 
 /// Agents can use this program, too. But they can't decide what they're allowed to do.
 pub fn only_for_users() -> Result<()> {
-    match env::var_os(AGENT_MARK) {
-        Some(_) => Err("An agent can't do this. The user has to.".into()),
-        None => Ok(()),
+    match is_agent() {
+        true => Err("An agent can't do this. The user has to.".into()),
+        false => Ok(()),
     }
 }
 
@@ -168,10 +171,17 @@ fn fitting<'a>(list: &'a [SessionSummary], name: &str) -> Vec<&'a SessionSummary
     part.collect()
 }
 
-/// The start of an ID is the time, so the end tells sessions apart.
+/// How much of an ID is shown. That's nearly always enough.
+pub const SHORT_ID: usize = 8;
+
+/// The start of an ID is the time, so the end tells two of them apart.
+pub fn end_of_id(id: &str, length: usize) -> &str {
+    let start = id.char_indices().rev().take(length).last();
+    &id[start.map_or(id.len(), |(start, _)| start)..]
+}
+
 pub fn short_id(id: &str) -> &str {
-    let start = id.char_indices().rev().nth(7);
-    &id[start.map_or(0, |(start, _)| start)..]
+    end_of_id(id, SHORT_ID)
 }
 
 pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
@@ -839,65 +849,6 @@ pub fn current_model(link: &Link, talk: Option<&Talk>) -> Option<ModelSelection>
     };
     let meta = link.session(talk).ok()?.meta.as_ref();
     extension::from_meta::<SessionExtra>(meta)?.model
-}
-
-// Content.
-
-/// Everything a call has returned. Without a name, it's the last call.
-pub async fn output(link: &mut Link, talk: &Talk, name: Option<&str>) -> Result<String> {
-    let name = name.unwrap_or_default();
-    let call = loop {
-        let chat = link.chat(talk)?;
-        let active = chat.active_turn.iter().map(|turn| &turn.response_parts);
-        let ended = chat.turns.iter().rev().map(|turn| &turn.response_parts);
-        let parts = active.chain(ended).flat_map(|parts| parts.iter().rev());
-        let mut calls = parts.filter_map(|part| match part {
-            ResponsePart::ToolCall(part) => Some(&part.tool_call),
-            _ => None,
-        });
-        let has_output = |call: &&ToolCallState| {
-            matches!(
-                call,
-                ToolCallState::Completed(_) | ToolCallState::Running(_)
-            )
-        };
-        if let Some(call) = calls.find(|it| call_id(it).ends_with(name) && has_output(it)) {
-            break call.clone();
-        }
-        if !link.load_more(talk).await? {
-            return Err("There's no such call.".into());
-        }
-    };
-    let content = match &call {
-        ToolCallState::Completed(call) => call.content.as_deref(),
-        ToolCallState::Running(call) => call.content.as_deref(),
-        _ => None,
-    };
-    let mut text = format!("{}\n\n", title(&call));
-    for part in content.unwrap_or_default() {
-        match part {
-            ToolResultContent::Text(part) => text.push_str(&part.text),
-            ToolResultContent::Resource(part) => {
-                let is_image = part
-                    .content_type
-                    .as_ref()
-                    .is_some_and(|it| it.starts_with("image"));
-                if is_image {
-                    let id = images::short_id(&part.uri).unwrap_or("that's gone");
-                    text.push_str(&format!("[image {id}]"));
-                    continue;
-                }
-                let params = json!({ "channel": ROOT_RESOURCE_URI, "uri": part.uri });
-                let read: Value = link.request("resourceRead", params).await?;
-                text.push_str(read["data"].as_str().unwrap_or_default());
-            }
-            _ => {}
-        }
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-    }
-    Ok(text)
 }
 
 // The host.
