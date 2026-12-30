@@ -1,16 +1,18 @@
 package io.github.rumukh.sepulkit
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Rect
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.util.Size
 import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
 import java.io.ByteArrayOutputStream
@@ -35,16 +37,25 @@ class Attaching(private val context: Context, private val phone: Phone) {
 
     /** The user has chosen or pasted this one. */
     fun add(conversation: Conversation, picture: Uri) =
-        add(conversation) { read(picture) to nameOf(picture) }
+        add(conversation) { file ->
+            copy(picture, file)
+            nameOf(picture)
+        }
 
     /** The camera has put it into this file, and nobody else needs that. */
     fun add(conversation: Conversation, photo: File) =
-        add(conversation) { photo.readBytes().also { photo.delete() } to null }
+        add(conversation) { file ->
+            if (!photo.renameTo(file)) throw IOException("it's gone")
+            null
+        }
 
     /** Another app has this for the agent. */
     fun add(conversation: Conversation, shared: Shared) {
         add(conversation, shared.text)
-        shared.pictures.forEach { add(conversation, it.toUri()) }
+        shared.pictures.take(MOST_PICTURES).forEach { add(conversation, it.toUri()) }
+        if (shared.pictures.size > MOST_PICTURES) {
+            fails("That's too much for one prompt, so only the first $MOST_PICTURES pictures are here.")
+        }
         for (address in shared.texts) {
             scope.launch {
                 val text =
@@ -53,7 +64,7 @@ class Attaching(private val context: Context, private val phone: Phone) {
                             readShared(context, address)
                         } catch (_: IOException) {
                             null
-                        } catch (_: SecurityException) {
+                        } catch (_: RuntimeException) {
                             null
                         }
                     }
@@ -71,55 +82,68 @@ class Attaching(private val context: Context, private val phone: Phone) {
         phone.say(Word(problem))
     }
 
-    private fun add(conversation: Conversation, read: () -> Pair<ByteArray, String?>) {
+    /** [fetch] puts the picture into a file, and says what it's called. */
+    private fun add(conversation: Conversation, fetch: (File) -> String?) {
         val file = newFile(context)
         conversation.isComing(file.path)
         scope.launch {
             val orders =
-                withContext(Dispatchers.IO) {
-                    try {
-                        val (content, name) = read()
-                        val pieces = pieces(content)
-                        pieces.mapIndexed { index, piece ->
-                            val part = if (index == 0) file else newFile(context)
-                            val (type, width, height) = prepare(piece, part)
-                            val number = "${name ?: "Picture"}, part ${index + 1} of ${pieces.size}"
-                            val title = if (pieces.size == 1) name else number
-                            Order.Attach(conversation.key, part.path, title, type, width, height)
-                        }
-                    } catch (_: IOException) {
-                        null
-                    } catch (_: SecurityException) {
-                        // Whoever it's from has taken it back.
-                        null
-                    }
+                try {
+                    val name = withContext(Dispatchers.IO) { fetch(file) }
+                    withContext(oneByOne) { orders(conversation, file, name) }
+                } catch (_: IOException) {
+                    null
+                } catch (_: RuntimeException) {
+                    // Whoever it's from can throw anything, for example because they've taken it back.
+                    null
+                } catch (_: OutOfMemoryError) {
+                    null
                 }
-            if (orders != null) {
+            if (file.path !in conversation.coming) {
+                // The user didn't want to wait for it any longer.
+                val files = orders.orEmpty().map { File(it.file) } + file
+                withContext(Dispatchers.IO) { files.forEach(File::delete) }
+            } else if (orders != null) {
                 orders.drop(1).forEach { conversation.isComing(it.file) }
                 orders.forEach(phone::order)
                 if (orders.size > 1) {
                     phone.say(Word("It's in ${orders.size} parts, because models can't read such a long picture."))
                 }
             } else {
+                withContext(Dispatchers.IO) { file.delete() }
                 conversation.isNotComing(file.path)
                 fails("This picture can't be read.")
             }
         }
     }
 
-    private fun read(picture: Uri): ByteArray {
-        val content = ByteArrayOutputStream()
+    /** Makes everything in this [file] ready for a model. A long picture becomes several. Blocks. */
+    private fun orders(conversation: Conversation, file: File, name: String?): List<Order.Attach> {
+        val pieces = pieces(file.readBytes())
+        return pieces.mapIndexed { index, piece ->
+            val part = if (index == 0) file else newFile(context)
+            val (type, width, height) = prepare(piece(), part)
+            val number = "${name ?: "Picture"}, part ${index + 1} of ${pieces.size}"
+            val title = if (pieces.size == 1) name else number
+            Order.Attach(conversation.key, part.path, title, type, width, height)
+        }
+    }
+
+    private fun copy(picture: Uri, file: File) {
         val part = ByteArray(1 shl 16)
+        var size = 0L
         val stream = context.contentResolver.openInputStream(picture) ?: throw IOException()
-        stream.use {
-            while (true) {
-                val length = it.read(part)
-                if (length < 0) break
-                content.write(part, 0, length)
-                if (content.size() > MOST_BYTES) throw IOException("it's too large")
+        stream.use { from ->
+            file.outputStream().use { to ->
+                while (true) {
+                    val length = from.read(part)
+                    if (length < 0) break
+                    to.write(part, 0, length)
+                    size += length
+                    if (size > MOST_BYTES) throw IOException("it's too large")
+                }
             }
         }
-        return content.toByteArray()
     }
 
     /** The gallery only has numbers for its pictures, and they say nothing to anybody. */
@@ -134,6 +158,12 @@ class Attaching(private val context: Context, private val phone: Phone) {
 
     companion object {
         private const val MOST_BYTES = 100 shl 20
+
+        /**
+         * A photo needs a lot of memory until it's small. If somebody chooses ten of them, the app
+         * couldn't have all of them in there at once.
+         */
+        private val oneByOne = Dispatchers.IO.limitedParallelism(1)
 
         /** For a picture that's only on its way. If Android ends the app, nobody needs it any more. */
         fun newFile(context: Context): File =
@@ -160,31 +190,43 @@ private const val MOST_PIECES = 12
 /**
  * Before a model looks at a picture, it gets smaller until its longer side fits. After that, nobody could
  * read a long screenshot of a whole page. So it's cut into pieces. They overlap a bit, and so each line is
- * whole in one of them. Blocks.
+ * whole in one of them. Each is only made when somebody asks for it, because all of them together can need
+ * a lot of memory. Blocks.
  */
-fun pieces(content: ByteArray): List<ByteArray> {
+fun pieces(content: ByteArray): List<() -> ByteArray> {
+    val all = listOf({ content })
     val header = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(content, 0, content.size, header)
-    val sides = listOf(header.outWidth, header.outHeight)
-    if (sides.max() <= sides.min() * LONGEST_SHAPE) return listOf(content)
-    // Only this one knows whether it has to be turned.
-    var size = Size(0, 0)
-    decode(content) { decoder, whole ->
-        size = whole
-        decoder.setTargetSampleSize(16)
-    }
-    val (width, height) = size.width to size.height
-    if (height <= width * LONGEST_SHAPE) return listOf(content)
+    val (width, height) = header.outWidth to header.outHeight
+    if (width <= 0 || height <= width * LONGEST_SHAPE || isTurned(content)) return all
+    val whole =
+        try {
+            @Suppress("DEPRECATION") BitmapRegionDecoder.newInstance(content, 0, content.size, false)
+        } catch (_: IOException) {
+            // It's of a kind that Android can't cut.
+            return all
+        }
     val overlap = width / 8
     val length = max(width * 2, height / MOST_PIECES + overlap + 1)
     val last = height - length
     val tops = (0 until last step length - overlap).toList() + last
     val isPhoto = header.outMimeType == "image/jpeg"
     val format = if (isPhoto) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
+    val colors = BitmapFactory.Options()
+    colors.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
     return tops.map { top ->
-        val piece = decode(content) { decoder, _ -> decoder.crop = Rect(0, top, width, top + length) }
-        compress(piece, format, 95)
+        {
+            val piece = whole.decodeRegion(Rect(0, top, width, top + length), colors)
+            compress(piece ?: throw IOException("it's damaged"), format, 95)
+        }
     }
+}
+
+/** Whether it was taken with a camera that was on its side. There's nothing to read in a photo. */
+@SuppressLint("ExifInterface") // The other one is for an Android that's too old for this app.
+private fun isTurned(content: ByteArray): Boolean {
+    val turn = ExifInterface(content.inputStream()).getAttributeInt(ExifInterface.TAG_ORIENTATION, 0)
+    return turn > ExifInterface.ORIENTATION_NORMAL
 }
 
 /**
@@ -224,19 +266,14 @@ fun prepare(content: ByteArray, file: File): Prepared {
     return Prepared("image/jpeg", photo.width, photo.height)
 }
 
+/** The right way round, and with colours that everybody knows. */
 private fun decode(content: ByteArray, longest: Int): Bitmap =
-    decode(content) { decoder, whole ->
-        val factor = longest.toFloat() / max(whole.width, whole.height)
+    ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(content))) { decoder, info, _ ->
+        val factor = longest.toFloat() / max(info.size.width, info.size.height)
         if (factor < 1) {
             val pixels = { side: Int -> (side * factor).roundToInt().coerceAtLeast(1) }
-            decoder.setTargetSize(pixels(whole.width), pixels(whole.height))
+            decoder.setTargetSize(pixels(info.size.width), pixels(info.size.height))
         }
-    }
-
-/** The right way round, and with colours that everybody knows. [change] gets its whole size. */
-private fun decode(content: ByteArray, change: (ImageDecoder, Size) -> Unit): Bitmap =
-    ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(content))) { decoder, info, _ ->
-        change(decoder, info.size)
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
     }

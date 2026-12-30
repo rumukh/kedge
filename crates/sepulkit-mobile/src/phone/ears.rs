@@ -25,7 +25,7 @@ use sepulkit_link::{
     save,
 };
 use sepulkit_transcript::{safe, want::Want};
-use tokio::time::sleep;
+use tokio::{sync::oneshot, time::sleep};
 
 use super::{Core, Event, NAME, blocking};
 use crate::{
@@ -63,6 +63,8 @@ pub(super) struct Ear {
     work: usize,
     /// The connection for the screen rests.
     rests: bool,
+    /// That one ends when this is gone.
+    _line: oneshot::Sender<()>,
 }
 
 /// A [`Watcher`], and what it has said last.
@@ -78,8 +80,8 @@ struct Watch {
 }
 
 impl Ear {
-    /// `rests` says whether the connection for the screen does.
-    pub fn new(host: HostId, path: PathBuf, rests: bool) -> Self {
+    /// `rests` says whether the connection for the screen does. That one ends with the `line`.
+    pub fn new(host: HostId, path: PathBuf, rests: bool, line: oneshot::Sender<()>) -> Self {
         Self {
             heard: read(&path).unwrap_or_default(),
             host,
@@ -90,6 +92,7 @@ impl Ear {
             answers: HashMap::new(),
             work: 0,
             rests,
+            _line: line,
         }
     }
 

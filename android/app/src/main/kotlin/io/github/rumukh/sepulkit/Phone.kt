@@ -57,18 +57,20 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** The user wants to paste this somewhere else. */
     var copied: String? by mutableStateOf(null)
 
-    /** What an extension has said that's too long for a [Word]. */
-    var said: Show.Said? by mutableStateOf(null)
+    /** What extensions have said that's too long for a [Word], one after the other. */
+    val said = mutableStateListOf<Show.Said>()
 
-    /** What an extension wants to know before it does something. */
-    var asks: Show.Asks? by mutableStateOf(null)
-        private set
+    /** What extensions want to know before they do something, one after the other. */
+    val asks = mutableStateListOf<Show.Asks>()
 
     /** What an agent has made for the user to look at. Whoever says so takes it away. */
     var suggested: Show.Suggested? by mutableStateOf(null)
 
     /** The last one that was looked at is at the end. */
     private val conversations = LinkedHashMap<SessionKey, Conversation>()
+
+    /** How many screens show a conversation. While one comes and another one goes, that's two. */
+    private val screens = HashMap<SessionKey, Int>()
 
     /** Those on the screen. While one comes and another one goes, that's two. */
     private val opened = HashMap<PanelKey, Panel>()
@@ -79,10 +81,9 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
         if (words.none { it.text == word.text }) words += word
     }
 
-    /** The user has read what an extension [asks]. */
-    fun answer(isYes: Boolean) {
-        asks?.let { send(Order.Confirm(it.number, isYes)) }
-        asks = null
+    /** The user has read this question. By now, there can be others. */
+    fun answer(question: Show.Asks, isYes: Boolean) {
+        if (asks.remove(question)) send(Order.Confirm(question.number, isYes))
     }
 
     private fun isShort(text: String) = text.length <= 160 && text.count { it == '\n' } < 3
@@ -95,19 +96,18 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     fun open(session: SessionKey, folder: String? = null): Conversation {
         val conversation = conversations.remove(session) ?: Conversation(session, pictures, send)
         conversations[session] = conversation
-        val others = conversations.values.filter { it != conversation && !it.isOpen }
+        screens[session] = (screens[session] ?: 0) + 1
+        val others = conversations.values.filter { it.key !in screens }
         others.dropLast(KEPT).forEach { conversations.remove(it.key) }
-        conversation.isOpen = true
         send(Order.Open(session, folder))
         return conversation
     }
 
+    /** One screen doesn't show it any more. If another one does, news still have to get there. */
     fun close(session: SessionKey) {
-        conversations[session]?.let {
-            it.save()
-            it.isOpen = false
-        }
-        send(Order.Close(session))
+        conversations[session]?.save()
+        val others = (screens.remove(session) ?: 1) - 1
+        if (others > 0) screens[session] = others else send(Order.Close(session))
     }
 
     /** What the user has written for a session that doesn't exist any more goes to another one. */
@@ -151,12 +151,14 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             is Show.Image -> pictures.take(show)
             is Show.Returned -> conversations[show.session]?.takeBack(show.text)
             is Show.Extensions -> extensions[show.host] = show
-            is Show.Said -> if (isShort(show.text)) say(Word(show.text)) else said = show
-            is Show.Asks -> asks = show
+            // Nobody should take it for something that Sepulkit says.
+            is Show.Said ->
+                if (isShort(show.text)) say(Word("${show.extension}: ${show.text}")) else said += show
+            is Show.Asks -> asks += show
             is Show.Panel -> opened[show.panel]?.take(show.state)
             // Whoever comes there later sees it in the conversation.
             is Show.Suggested ->
-                if (conversations[show.panel.session]?.isOpen == true) suggested = show
+                if (show.panel.session in screens) suggested = show
             is Show.Copied -> copied = show.text
             is Show.Problem -> say(Word(show.text))
             is Show.NotSaved -> notSaved = show.problem
@@ -201,7 +203,6 @@ class Conversation(
     /** Where the user was the last time. The view has to go there before it shows anything. */
     var place: Place? by mutableStateOf(null)
 
-    var isOpen = false
 
     /** The next change is what the user wants to see. */
     private var staysHere = false
@@ -247,12 +248,14 @@ class Conversation(
         }
         val old = draft.text.trimEnd()
         draft.setTextAndPlaceCursorAtEnd(if (old.isEmpty()) text else "$old\n\n$text")
+        save()
     }
 
     /** The host didn't want this, so the user has it again. */
     fun takeBack(text: String) {
         if (hasDraft) {
             draft.edit { insert(0, if (length == 0) text else "$text\n\n") }
+            save()
         }
     }
 

@@ -11,11 +11,18 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
+import androidx.navigation3.runtime.NavKey
 import io.github.rumukh.sepulkit.ui.ConversationScreen
+import io.github.rumukh.sepulkit.ui.FolderScreen
+import io.github.rumukh.sepulkit.ui.From
+import io.github.rumukh.sepulkit.ui.Places
+import io.github.rumukh.sepulkit.ui.Screen
 import io.github.rumukh.sepulkit.ui.Theme
 import io.github.rumukh.sepulkit.ui.Words
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -63,5 +70,75 @@ class ConversationTest {
         val message = compose.onNodeWithText("This picture can't be read.").getBoundsInRoot()
         val prompt = compose.onNodeWithText("What should it do?").getBoundsInRoot()
         assertTrue("$message $prompt", message.bottom < prompt.top)
+    }
+
+    /** Two quick taps on an arrow have ended the app: the screen was still there for the second one. */
+    @Test
+    fun `a screen only leads somewhere while it's on top`() {
+        val all = mutableListOf<NavKey>(Screen.Sessions)
+        val places = Places(all)
+        val (list, settings) = From(places, Screen.Sessions) to From(places, Screen.Settings)
+        list.back()
+        repeat(2) { list.to(Screen.Settings) }
+        assertEquals(listOf(Screen.Sessions, Screen.Settings), all)
+        repeat(2) { settings.back() }
+        settings.to(Screen.Licences)
+        settings.done(Screen.Licences)
+        assertEquals(listOf<NavKey>(Screen.Sessions), all)
+    }
+
+    @Test
+    fun `whatever was shared waits until a session gets it`() {
+        val all = mutableListOf<NavKey>(Screen.Sessions, Screen.Devices)
+        val places = Places(all)
+        val (link, picture) = Screen.Share(Shared("a link")) to Screen.Share(Shared("a picture"))
+        places.jump(link)
+        From(places, link).done(Screen.Folder(null, link.shared))
+        val folder = Screen.Folder(null, link.shared)
+        assertEquals(listOf(Screen.Sessions, folder), all)
+        // Before they choose a folder, something else needs them, and then they share one more thing.
+        val (one, other) = SessionKey("server", "ahp-session:/1") to SessionKey("server", "ahp-session:/2")
+        places.jump(one)
+        repeat(2) { places.jump(picture) }
+        assertEquals(listOf(Screen.Sessions, folder, picture), all)
+        From(places, picture).done(Screen.Conversation(other))
+        assertEquals(listOf(Screen.Sessions, folder, Screen.Conversation(other)), all)
+        places.back()
+        From(places, folder).done(Screen.Conversation(one, "/srv/website"))
+        // Its notification leads to where they are already.
+        places.jump(one)
+        assertEquals(listOf(Screen.Sessions, Screen.Conversation(one, "/srv/website")), all)
+    }
+
+    /** Nobody sees that the first tap has counted, because the computer has to answer first. */
+    @Test
+    fun `a new session begins once, and not because of an old answer`() {
+        val orders = mutableListOf<Order>()
+        val phone = phone(orders = orders)
+        val old = Show.Begun(SessionKey("server", "ahp-session:/old"), "/srv/old")
+        val new = Show.Begun(SessionKey("server", "ahp-session:/new"), "/srv/new")
+        val begun = mutableListOf<SessionKey>()
+        phone.take(old)
+        compose.setContent { Theme { FolderScreen(phone, null, {}) { session, _ -> begun += session } } }
+        compose.runOnIdle { phone.take(recentFolders) }
+        repeat(2) { compose.onNodeWithText("website").performClick() }
+        compose.runOnIdle { phone.take(new) }
+        compose.waitForIdle()
+        assertEquals(1, orders.count { it is Order.WorkIn })
+        assertEquals(listOf(new.session), begun)
+    }
+
+    /** One screen comes, and the other one fades out for a moment. It's the last to say something. */
+    @Test
+    fun `a conversation is open for as long as any screen shows it`() {
+        val session = (scene("reply").first() as Show.Talk).session
+        val orders = mutableListOf<Order>()
+        val phone = Phone(orders::add)
+        phone.open(session, "/srv/website")
+        phone.open(session)
+        phone.close(session)
+        assertEquals(emptyList<Order>(), orders.filterIsInstance<Order.Close>())
+        phone.close(session)
+        assertEquals(listOf(Order.Close(session)), orders.filterIsInstance<Order.Close>())
     }
 }

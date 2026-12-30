@@ -119,7 +119,9 @@ fun PanelScreen(phone: Phone, key: PanelKey, back: () -> Unit) {
     }
     state.question?.let { question ->
         ExtensionAsks(key.extension, question) { isYes ->
-            if (isYes) stage.does(Did.Answer(isYes = true)) else panel.does(Did.Answer(isYes = false))
+            // While the phone asks who's there, the extension can ask something else.
+            val answer = { if (panel.state?.question == question) panel.does(Did.Answer(isYes)) }
+            if (isYes) gate.pass(panel, answer) else answer()
         }
     }
     panel.viewed?.let { Viewer(it, phone.pictures) { panel.viewed = null } }
@@ -141,13 +143,13 @@ private fun ExtensionAsks(extension: String, question: String, answer: (Boolean)
 @Composable
 fun CommandDialogs(phone: Phone) {
     val gate = LocalGate.current
-    phone.asks?.let { asks ->
+    phone.asks.firstOrNull()?.let { asks ->
         ExtensionAsks(asks.extension, asks.question) { isYes ->
-            if (isYes) gate.pass { phone.answer(isYes = true) } else phone.answer(isYes = false)
+            if (isYes) gate.pass { phone.answer(asks, isYes = true) } else phone.answer(asks, isYes = false)
         }
     }
-    phone.said?.let { said ->
-        val close = { phone.said = null }
+    phone.said.firstOrNull()?.let { said ->
+        val close: () -> Unit = { phone.said.remove(said) }
         AlertDialog(
             close,
             title = { Text("From the extension ${said.extension}") },

@@ -72,33 +72,45 @@ data class Shared(
 )
 
 /** Nobody wants more pictures than this for one prompt. */
-private const val MOST_PICTURES = 20
+const val MOST_PICTURES = 20
 
-/** In characters. A longer text would be a file, and an agent can read those itself. */
-const val LONGEST_TEXT = 200_000
+/**
+ * In characters. A longer text would be a file, and an agent can read those itself. Android also has to
+ * remember it while the user chooses who gets it, and that's all that it takes.
+ */
+const val LONGEST_TEXT = 100_000
 
 /** What's in there for an agent, if it's from another app at all. */
-fun sharedIn(intent: Intent): Shared? {
+fun sharedIn(intent: Intent): Shared? =
+    try {
+        find(intent)
+    } catch (_: RuntimeException) {
+        // Every app can send something, and there may be things in it that this one doesn't know.
+        null
+    }
+
+private fun find(intent: Intent): Shared? {
     val address = Intent.EXTRA_STREAM
     val addresses =
         when (intent.action) {
             Intent.ACTION_SEND ->
                 listOfNotNull(IntentCompat.getParcelableExtra(intent, address, Uri::class.java))
             Intent.ACTION_SEND_MULTIPLE ->
-                IntentCompat.getParcelableArrayListExtra(intent, address, Uri::class.java).orEmpty()
+                IntentCompat.getParcelableArrayListExtra<Uri?>(intent, address, Uri::class.java).orEmpty()
             else -> return null
         }
     // Anything else could be a file of this app.
-    val given = addresses.filter { it.scheme == ContentResolver.SCHEME_CONTENT }.map(Uri::toString)
+    val given = addresses.filterNotNull().filter { it.scheme == ContentResolver.SCHEME_CONTENT }.map(Uri::toString)
     val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty().trim()
     // A browser says there what the page is called. With a file, it's only the name of that.
     val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
     val isNews = given.isEmpty() && !text.contains(subject)
-    val words = if (isNews) "$subject\n$text".trim() else text
+    // With one character more, everybody can see that it's too long.
+    val words = (if (isNews) "$subject\n$text".trim() else text).take(LONGEST_TEXT + 1)
     val isText = intent.type?.startsWith("text/") == true
     val shared =
         if (isText) Shared(words, texts = given.take(1))
-        else Shared(words, pictures = given.take(MOST_PICTURES))
+        else Shared(words, pictures = given.take(MOST_PICTURES + 1))
     return shared.takeIf { it != Shared() }
 }
 
@@ -115,6 +127,7 @@ fun readShared(context: Context, address: String): String {
             length += more
         }
     }
-    // Whoever gets this can see that it's too long.
-    return String(text, 0, length).trim()
+    val all = String(text, 0, length)
+    // Whoever gets this has to see that it's too long, so all of it counts then.
+    return if (length > LONGEST_TEXT) all else all.trim()
 }

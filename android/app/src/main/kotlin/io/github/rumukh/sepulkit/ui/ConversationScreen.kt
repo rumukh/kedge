@@ -140,7 +140,8 @@ fun ConversationScreen(
 private fun Gone(conversation: Conversation, about: About, giveAway: (Shared) -> Unit) {
     val written = about.waiting.map { it.line } + conversation.draft.text.trim().toString()
     val text = written.filter(String::isNotEmpty).joinToString("\n")
-    val rest = Shared(text, conversation.attached.map { it.file }, from = conversation.key)
+    // The other half of the app has all of it. This only says what it is.
+    val rest = Shared(text.take(500), conversation.attached.map { it.file }, from = conversation.key)
     val hasRest = text.isNotEmpty() || rest.pictures.isNotEmpty()
     // If nothing is there, the middle of the screen says why.
     val trouble = about.trouble.takeIf { conversation.rows.isNotEmpty() }

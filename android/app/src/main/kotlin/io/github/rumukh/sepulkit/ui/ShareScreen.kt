@@ -23,6 +23,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.rumukh.sepulkit.LONGEST_TEXT
+import io.github.rumukh.sepulkit.MOST_PICTURES
 import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
@@ -45,13 +47,17 @@ fun ShareScreen(phone: Phone, shared: Shared, back: () -> Unit, choose: (Session
         if (hosts.isEmpty()) {
             return@Column Hint("First pair this phone with a computer, with full control.")
         }
+        if (shared.text.length > LONGEST_TEXT) {
+            return@Column Hint("This text is too long to share it. You can copy it, and paste it into a prompt.")
+        }
         SearchField(search, "Find a session")
         LazyColumn(Modifier.fillMaxSize()) {
             if (search.text.isBlank()) item("new") { New { choose(null) } }
             val all = phone.sessions?.sessions.orEmpty()
             val possible = all.filter { it.key.host in hosts && it.damage == null }
             val now = System.currentTimeMillis()
-            items(possible.sortedByDescending { it.changed }, { "${it.key.host} ${it.key.session}" }) {
+            // Those where an agent works change all the time, and nothing should move under a finger.
+            items(possible.sortedByDescending { it.started }, { "${it.key.host} ${it.key.session}" }) {
                 SessionRow(it, now, { choose(it.key) }, choose = null)
             }
         }
@@ -80,7 +86,8 @@ fun described(shared: Shared): String {
         when (val count = shared.pictures.size) {
             0 -> null
             1 -> "A picture"
-            else -> "$count pictures"
+            in 2..MOST_PICTURES -> "$count pictures"
+            else -> "More than $MOST_PICTURES pictures"
         }
     val file = if (shared.texts.isEmpty()) null else "A text"
     val text = shared.text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()

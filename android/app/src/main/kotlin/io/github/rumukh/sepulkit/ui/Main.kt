@@ -18,62 +18,24 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.Saver
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
 import io.github.rumukh.sepulkit.Attaching
 import io.github.rumukh.sepulkit.Background
 import io.github.rumukh.sepulkit.Hears
-import io.github.rumukh.sepulkit.PanelKey
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.Shared
 import io.github.rumukh.sepulkit.Updates
 import io.github.rumukh.sepulkit.Wishes
 import io.github.rumukh.sepulkit.Word
-import io.github.rumukh.sepulkit.json
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
-
-/** Where somebody can be in the app. Android remembers it, also if it ends the app. */
-@Serializable
-sealed interface Screen : NavKey {
-    @Serializable data object Sessions : Screen
-
-    /** If it's new and there's nothing in it, only [folder] says what it is. */
-    @Serializable
-    data class Conversation(val session: SessionKey, val folder: String? = null) : Screen
-
-    /** Another app has this for an agent. */
-    @Serializable data class Share(val shared: Shared) : Screen
-
-    @Serializable data class Panel(val panel: PanelKey) : Screen
-
-    /** Where a new session should work, or this one from now on. */
-    @Serializable data class Folder(val session: SessionKey?) : Screen
-
-    @Serializable data object Devices : Screen
-
-    @Serializable data object Pair : Screen
-
-    @Serializable data object Hear : Screen
-
-    @Serializable data object Settings : Screen
-
-    @Serializable data object Licences : Screen
-}
 
 /**
  * [wanted] is what the user wants to see now, wherever they are, or what they've [shared] from another
@@ -92,32 +54,28 @@ fun Main(
     hasShown: () -> Unit,
 ) {
     val first = remember { listOfNotNull(Screen.Sessions, wanted?.let { Screen.Conversation(it) }) }
-    val places = rememberNavBackStack(*first.toTypedArray())
-    val back: () -> Unit = { places.removeLastOrNull() }
-    val chooseHow: () -> Unit = { places.add(Screen.Hear) }
-    val showSettings: () -> Unit = { places.add(Screen.Settings) }
-    val showDevices: () -> Unit = { places.add(Screen.Devices) }
+    val stack = rememberNavBackStack(*first.toTypedArray())
+    val places = remember(stack) { Places(stack) }
+    val from = @Composable { place: Screen -> remember(place) { From(places, place) } }
     val hasStopped = { background.pulse.silence != null }
     val hear = { hears: Hears ->
         wishes.hear(hears)
         background.apply()
     }
     LaunchedEffect(wanted) {
-        val place = Screen.Conversation(wanted ?: return@LaunchedEffect)
-        if (places.lastOrNull() != place) {
-            // From there, it goes back to the list.
-            while (places.size > 1) places.removeAt(places.lastIndex)
-            places += place
-        }
+        if (wanted == null) return@LaunchedEffect
+        places.jump(wanted)
         hasShown()
     }
-    // It's for the conversation that's opened next, and maybe the user still has to say where that is.
-    var carried by rememberSaveable(stateSaver = Carried) { mutableStateOf<Shared?>(null) }
     LaunchedEffect(shared) {
         if (shared == null) return@LaunchedEffect
-        while (places.size > 1) places.removeAt(places.lastIndex)
-        places += Screen.Share(shared)
+        places.jump(Screen.Share(shared))
         hasShown()
+    }
+    val context = LocalContext.current.applicationContext
+    val give = { shared: Shared, session: SessionKey ->
+        if (shared.from != null) phone.moveDraft(shared.from, session)
+        else Attaching(context, phone).add(phone.conversation(session), shared)
     }
     // If somebody holds the phone sideways, its buttons and the hole for its camera are at the sides.
     val sides = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
@@ -127,73 +85,86 @@ fun Main(
             Hint("The app can't start. $problem", "Try again", tryAgain)
         } else {
             NavDisplay(
-                places,
-                onBack = back,
+                stack,
+                onBack = places::back,
                 entryProvider =
                     entryProvider {
-                        entry<Screen.Sessions> {
-                            // Whoever has gone back here doesn't want it any more.
-                            LaunchedEffect(Unit) { carried = null }
+                        entry<Screen.Sessions> { place ->
+                            val from = from(place)
+                            val showDevices = { from.to(Screen.Devices) }
+                            val showSettings = { from.to(Screen.Settings) }
                             SessionsScreen(
                                 phone,
-                                open = { places.add(Screen.Conversation(it)) },
+                                open = { from.to(Screen.Conversation(it)) },
                                 showDevices = showDevices,
-                                pair = { places.add(Screen.Pair) },
+                                pair = { from.to(Screen.Pair) },
                                 showSettings = showSettings,
-                                start = { places.add(Screen.Folder(null)) },
+                                start = { from.to(Screen.Folder(null)) },
                             ) {
+                                val chooseHow = { from.to(Screen.Hear) }
                                 News(phone, wishes, background.pulse, chooseHow, showDevices, showSettings)
                             }
                         }
                         entry<Screen.Conversation> { place ->
+                            val from = from(place)
                             ConversationScreen(
                                 phone,
                                 place.session,
                                 place.folder,
-                                back,
-                                chooseFolder = { places.add(Screen.Folder(place.session)) },
-                                showPanel = { places.add(Screen.Panel(it)) },
-                                giveAway = { places.add(Screen.Share(it)) },
+                                from::back,
+                                chooseFolder = { from.to(Screen.Folder(place.session)) },
+                                showPanel = { from.to(Screen.Panel(it)) },
+                                giveAway = { from.to(Screen.Share(it)) },
                             )
-                            val context = LocalContext.current.applicationContext
-                            LaunchedEffect(carried) {
-                                val new = carried ?: return@LaunchedEffect
-                                carried = null
-                                if (new.from != null) phone.moveDraft(new.from, place.session)
-                                else Attaching(context, phone).add(phone.conversation(place.session), new)
+                        }
+                        // What's shared can be long, and Android doesn't save much of it.
+                        entry<Screen.Share>({ "share ${it.hashCode()}" }) { place ->
+                            val from = from(place)
+                            ShareScreen(phone, place.shared, from::back) { session ->
+                                if (!from.isLast) return@ShareScreen
+                                if (session != null) give(place.shared, session)
+                                val folder = Screen.Folder(null, place.shared)
+                                from.done(session?.let { Screen.Conversation(it) } ?: folder)
                             }
                         }
-                        entry<Screen.Share> { place ->
-                            ShareScreen(phone, place.shared, back) { session ->
-                                carried = place.shared
-                                while (places.size > 1) places.removeAt(places.lastIndex)
-                                places += session?.let { Screen.Conversation(it) } ?: Screen.Folder(null)
+                        entry<Screen.Panel> { place ->
+                            PanelScreen(phone, place.panel, from(place)::back)
+                        }
+                        entry<Screen.Folder>({ "folder ${it.hashCode()}" }) { place ->
+                            val from = from(place)
+                            FolderScreen(phone, place.session, from::back) { session, folder ->
+                                val next = Screen.Conversation(session, folder)
+                                // If it's for another folder of this session, the user is back there already.
+                                val isBack = (places.last as? Screen.Conversation)?.session == session
+                                if (from.isLast) {
+                                    place.shared?.let { give(it, session) }
+                                    from.done(next)
+                                } else if (isBack) {
+                                    places.jump(next)
+                                }
                             }
                         }
-                        entry<Screen.Panel> { place -> PanelScreen(phone, place.panel, back) }
-                        entry<Screen.Folder> { place ->
-                            FolderScreen(phone, place.session, back) { session, folder ->
-                                while (places.size > 1) places.removeAt(places.lastIndex)
-                                places += Screen.Conversation(session, folder)
-                            }
+                        entry<Screen.Devices> { place ->
+                            val from = from(place)
+                            DevicesScreen(phone, from::back) { from.to(Screen.Pair) }
                         }
-                        entry<Screen.Devices> {
-                            DevicesScreen(phone, back) { places.add(Screen.Pair) }
+                        entry<Screen.Pair> { place ->
+                            val from = from(place)
+                            PairScreen(phone, from::back, from::back)
                         }
-                        entry<Screen.Pair> {
-                            PairScreen(phone, back, back)
-                        }
-                        entry<Screen.Hear> {
-                            HearScreen(wishes.hears, phone.hosts.orEmpty(), hasStopped(), hear, back)
-                        }
-                        entry<Screen.Settings> {
+                        entry<Screen.Hear> { place ->
                             val hosts = phone.hosts.orEmpty()
-                            val showLicences: () -> Unit = { places.add(Screen.Licences) }
+                            HearScreen(wishes.hears, hosts, hasStopped(), hear, from(place)::back)
+                        }
+                        entry<Screen.Settings> { place ->
+                            val from = from(place)
+                            val hosts = phone.hosts.orEmpty()
+                            val showLicences = { from.to(Screen.Licences) }
                             SettingsScreen(
-                                wishes, updates, hosts, hasStopped(), hasLock(), hear, showLicences, back,
+                                wishes, updates, hosts, hasStopped(), hasLock(), hear, showLicences, from::back,
                             )
                         }
-                        entry<Screen.Licences> { LicencesScreen(back) }
+                        entry<Screen.Licences> { place -> LicencesScreen(from(place)::back) }
                     },
             )
         }
@@ -202,10 +173,6 @@ fun Main(
     CommandDialogs(phone)
     Copying(phone)
 }
-
-/** Android can end the app while the user chooses. */
-private val Carried =
-    Saver<Shared?, String>({ it?.let { json.encodeToString(it) } }, { json.decodeFromString(it) })
 
 /** In characters. Android can't pass on much more at once. */
 private const val LONGEST_COPY = 300_000

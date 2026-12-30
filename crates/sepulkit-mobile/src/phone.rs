@@ -51,7 +51,10 @@ use sepulkit_link::{
 use sepulkit_transcript::want::Want;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot,
+    },
     task::spawn_blocking,
     time::{sleep, sleep_until, timeout},
 };
@@ -694,7 +697,11 @@ impl Core {
 
     /// The user doesn't want anything from this device any more, so nothing of it stays here.
     fn has_forgotten(&mut self, id: &HostId) {
+        // If the two are paired again, everything has to come over the new connection.
+        self.talks
+            .retain(|talk| talk.key.host != *id || talk.is_open);
         for talk in self.talks.iter_mut().filter(|talk| talk.key.host == *id) {
+            talk.is_followed = false;
             talk.trouble = Some(Trouble::Gone);
             talk.about.note();
         }
@@ -733,12 +740,18 @@ impl Core {
         // Android may only have started the app to find out whether somebody is needed.
         let rests = !self.is_here(Instant::now());
         link.pause(rests);
-        let ear = Ear::new(id.clone(), self.memory(&id, "heard"), rests);
+        let (line, mut end) = oneshot::channel();
+        let ear = Ear::new(id.clone(), self.memory(&id, "heard"), rests, line);
         self.ears.push(ear);
         self.hosts.push(Host::there(id.clone(), link, device));
         let events = self.events.clone();
         self.connector.spawn(async move {
-            while let Some(update) = updates.recv().await {
+            loop {
+                let update = tokio::select! {
+                    update = updates.recv() => update,
+                    _ = &mut end => return,
+                };
+                let Some(update) = update else { return };
                 if events.send(Event::Host(id.clone(), update.into())).is_err() {
                     return;
                 }

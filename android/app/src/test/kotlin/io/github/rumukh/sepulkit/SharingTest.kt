@@ -47,6 +47,11 @@ class SharingTest {
         assertNull(sharedIn(send("image/png", files = arrayOf(own))))
         assertNull(sharedIn(send("text/plain")))
         assertNull(sharedIn(Intent(Intent.ACTION_MAIN)))
+        // Every app can send something, and also nonsense.
+        val nothing = Intent(Intent.ACTION_SEND_MULTIPLE).setType("image/*")
+        nothing.putExtra(Intent.EXTRA_STREAM, arrayListOf<Uri?>(null, "content://photos/1".toUri()))
+        assertEquals(Shared(pictures = listOf("content://photos/1")), sharedIn(nothing))
+        assertNull(sharedIn(send("image/png").putExtra(Intent.EXTRA_STREAM, "content://photos/1")))
     }
 
     @Test
@@ -58,9 +63,12 @@ class SharingTest {
         register("content://files/short", "Ruck\nzuck\n")
         assertEquals("Ruck\nzuck", readShared(getApplication(), "content://files/short"))
         // Nobody reads a whole film only to say that it's too long.
-        register("content://files/long", "x".repeat(LONGEST_TEXT * 2))
+        // It also counts as too long if there's only space where it's cut off.
+        register("content://files/long", "x" + " ".repeat(LONGEST_TEXT * 2))
         val long = readShared(getApplication(), "content://files/long")
         assertEquals(LONGEST_TEXT + 1, long.length)
+        val message = send("text/plain", "x".repeat(LONGEST_TEXT * 2))
+        assertEquals(LONGEST_TEXT + 1, sharedIn(message)?.text?.length)
 
         val phone = phone(listOf(newSession))
         val talk = phone.conversation(newSession.session)
