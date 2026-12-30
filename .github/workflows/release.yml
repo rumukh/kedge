@@ -380,7 +380,7 @@ jobs:
             echo "- **Linux, without a screen:** \`sepulkit-linux-x86_64.tar.gz\`, see [Sepulkit on a server](https://github.com/$GH_REPO/blob/v$NUMBER/docs/server.md)."
             echo "- **You have Sepulkit already?** \`sepulkit update\`"
             echo
-            echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has the hashes of all files."
+            echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has the hashes of those for Windows and Linux."
           } > notes.md
           kind=(); [[ "$NUMBER" != *-* ]] || kind=(--prerelease)
           # It only becomes visible when all files are there.
