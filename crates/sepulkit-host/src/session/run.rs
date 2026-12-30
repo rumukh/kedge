@@ -94,6 +94,8 @@ pub struct NewSession {
     pub zone: String,
     /// See [`Marks::chain`](super::summary::Marks::chain).
     pub chain: Option<Chain>,
+    /// The session of the agent that has set up the automation, if it was one.
+    pub set_up_in: Option<Uri>,
 }
 
 /// The last run in a session, as long as nobody has written anything else there.
@@ -234,6 +236,8 @@ impl Actor {
         });
         let zone = new.as_ref().map(|new| new.zone.clone());
         let chain = new.as_ref().and_then(|new| new.chain);
+        let set_up_in = new.as_ref().and_then(|new| new.set_up_in.as_deref());
+        let allow_all = self.host.allowed_like_in(set_up_in, by);
         if let Some(new) = new {
             let created = self.create(Create {
                 title: new.title,
@@ -241,6 +245,7 @@ impl Actor {
                 run: run.clone(),
                 zone: Some(new.zone),
                 chain,
+                allow_all,
                 ..Create::new(new.name, new.folder)
             });
             match created {
@@ -282,6 +287,8 @@ impl Actor {
                 open.marks.run = Some(run);
                 open.marks.zone = open.marks.zone.take().or(zone);
                 open.marks.chain = open.marks.chain.or(chain);
+                open.marks.allow_all = open.marks.allow_all.or(allow_all);
+                open.look_at_allow_all();
             }
             Some(_) => {}
             None => open.note_taken(),

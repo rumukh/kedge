@@ -16,6 +16,7 @@
 //! | [`FIND_CALLS`] | A chat only has the calls of the turns that a client has loaded. This finds each one in a session, also by the end of its ID |
 //! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
+//! | [`ALLOW_ALL`] | AHP only knows an answer to each single question, not that a session needn't ask any |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
 //! | [`GIVE_WORK`], and [`NewSession`] in the parameters of `createSession` | An agent can start another one or send it a prompt, and that one can do the same. Nothing says where that ends |
@@ -427,7 +428,8 @@ pub struct GiveWork {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSession {
-    /// The agent that creates it. Missing if it's the user.
+    /// The agent that creates it. What the user has said about [`ALLOW_ALL`] in its session counts in the
+    /// new one, too. Missing if it's the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<FromAgent>,
 }

@@ -554,6 +554,7 @@ impl Owner {
                 automation: it.id.clone(),
                 zone: when::name_of(&plan.zone).to_owned(),
                 chain: run.chain,
+                set_up_in: it.from.clone(),
             })),
             _ => None,
         };

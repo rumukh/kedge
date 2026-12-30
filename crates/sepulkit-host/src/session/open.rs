@@ -147,6 +147,9 @@ pub struct Open {
     runs: HashMap<ExecutionId, Running>,
     /// Calls that may run without a question, but only because the user trusts the folder.
     trusted_calls: HashSet<ExecutionId>,
+    /// With which right the user has allowed everything here, as the agent knows it. The outer `None`
+    /// means that they're asked.
+    pub allowed: Option<Option<GrantId>>,
     scratch: Option<PathBuf>,
     wake: Option<Wake>,
     /// Over what goes on in the background.
@@ -304,6 +307,7 @@ impl Open {
             sign_in: 0,
             runs: HashMap::new(),
             trusted_calls: HashSet::new(),
+            allowed: None,
             scratch: None,
             wake: None,
             watch: Watch::default(),
@@ -579,7 +583,7 @@ impl Open {
                 let was_trusted = self.trusted_calls.remove(&call);
                 let scratch = match self.scratch() {
                     // It was about to run when the user took the trust back.
-                    Ok(_) if was_trusted && !place.trusted => Err(
+                    Ok(_) if was_trusted && !place.trusted && self.allowed.is_none() => Err(
                         "It didn't run, because the user doesn't trust this folder any more. If \
                          you still need it, make the same call again, so that they can approve it."
                             .into(),
@@ -1481,7 +1485,7 @@ impl Open {
             import,
             started_by: self.marks.started_by.clone(),
             for_agents: self.marks.for_agents,
-            allows_all: None,
+            allows_all: self.marks.allow_all.map(|said| said.on),
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),

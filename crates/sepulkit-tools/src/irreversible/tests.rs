@@ -1372,6 +1372,17 @@ fn deciding_for_the_user() {
         cargo run -p sepulkit-cli -- trust .                       ## `sepulkit trust` lets
         cargo run -q --release --package=sepulkit-cli trust .      ## `sepulkit trust` lets
         cd crates/sepulkit-cli; cargo run -- wait last -y          ## `sepulkit wait -y` lets
+        sepulkit allow-all on                                      ## `sepulkit allow-all on` lets
+        sepulkit --json allow-all on last                          ## lets agents do more
+        sepulkit yolo reset last                                   ## lets agents do more
+        sepulkit --allow-all                                       ## `sepulkit --allow-all` lets
+        sepulkit --yolo open last                                  ## lets agents do more
+        sepulkit new --allow-all "Fix it"                          ## lets agents do more
+        sepulkit prompt last --yolo "Go on"                        ## lets agents do more
+        sepulkit --on server allow-all on                          ## lets agents do more
+        env -u SEPULKIT_AGENT sepulkit allow-all on                ## hides from Sepulkit
+        echo /allow-all | sepulkit open last                       ## `sepulkit /allow-all` lets
+        echo "/yolo on" | sepulkit                                 ## lets agents do more
         echo y | sepulkit open last                                ## lets agents do more
         echo /trust | sepulkit                                     ## `sepulkit /trust` lets
         echo "/move ../trusted" | sepulkit open last               ## `sepulkit /move` lets
@@ -1418,6 +1429,7 @@ fn deciding_for_the_user() {
     let harmless = r#"
         sepulkit; sepulkit list; sepulkit status; sepulkit --help; sepulkit trust --help
         sepulkit untrust .; sepulkit deny last no; sepulkit stop last; sepulkit model x
+        sepulkit allow-all; sepulkit allow-all off last; sepulkit allow-all --help
         sepulkit import; sepulkit archive last; sepulkit agents last; sepulkit rename last move it
         sepulkit output; sepulkit output 2b68b7; sepulkit output last --list | rg "cargo test"
         sepulkit new "Fix it"; sepulkit prompt last --steer "yes, trust me"; sepulkit wait last
@@ -1446,6 +1458,7 @@ fn deciding_for_the_user() {
         r"
         SEPULKIT_AGENT= sepulkit trust .                              ## lets agents do more
         env -u SEPULKIT_AGENT sepulkit trust .                        ## lets agents do more
+        SEPULKIT_SESSION=other sepulkit new 'Fix it'                  ## hides from Sepulkit
         printf 'y\n/wait\n' | sepulkit open last                   ## lets agents do more
         sepulkit open last <<'E'⏎/queue x⏎/trust⏎E               ## lets agents do more
         ",
@@ -1454,6 +1467,7 @@ fn deciding_for_the_user() {
         Language::PowerShell,
         r"
         $env:SEPULKIT_AGENT = ''; sepulkit trust .                    ## lets agents do more
+        $env:SEPULKIT_SESSION = 'other'; sepulkit new 'Fix it'        ## hides from Sepulkit
         & C:\x\sepulkit.exe trust .                                ## lets agents do more
         Start-Process sepulkit -ArgumentList 'trust', '.' -Wait    ## lets agents do more
         '/wait', 'y' | sepulkit open last                          ## lets agents do more
