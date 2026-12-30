@@ -652,16 +652,6 @@ pub struct AllowAll {
     pub on: Option<bool>,
 }
 
-/// Under [`META`] in the parameters of `createSession`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewSession {
-    /// The session whose agent creates this one. If that one [allows all](ALLOW_ALL), the new one does,
-    /// too. Missing if it's the user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by_agent_of: Option<Uri>,
-}
-
 /// A request to [`HOST`] with [`ImportSessions`]. The host looks at once whether other programs have
 /// recorded anything new. It answers with an [`ImportReport`] when everything of it is imported,
 /// which can take minutes the first time. In the meantime, [`HostState::importing`] says how it goes.
