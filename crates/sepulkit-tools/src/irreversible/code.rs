@@ -7,7 +7,7 @@
 
 use std::{cell::Cell, collections::HashMap};
 
-use super::{UNKNOWN, files::within, programs::is_option, walk::MOST};
+use super::{UNKNOWN, files::within, programs::has_file, walk::MOST};
 
 #[derive(Debug, PartialEq)]
 pub enum Does {
@@ -29,7 +29,7 @@ const LANGUAGES: &[(&str, &str, &str)] = &[
     ("node tsx ts-node bun", "-e --eval -p --print", "r"),
     ("deno", "eval", ""),
     ("ruby", "-e", "rICEFKTWx"),
-    ("perl", "-e -E", "MIFCDVdx"),
+    ("perl", "-e -E", "mMIFCDVdx"),
     ("php", "-r", "dzcfSt"),
 ];
 
@@ -108,9 +108,11 @@ pub fn of(name: &str, arguments: &[String], input: &[String]) -> Option<String> 
             code => Some(code.into()),
         };
     }
-    let has_module = name == "python" && arguments.iter().any(|it| module(it).is_some());
-    let file = arguments.iter().find(|argument| !is_option(argument));
-    let is_from_pipe = file.is_none_or(|file| file == "-") && !input.is_empty() && !has_module;
+    let has_module = || {
+        let own = arguments.iter().take_while(|it| *it != "-");
+        name == "python" && own.into_iter().any(|it| module(it).is_some())
+    };
+    let is_from_pipe = !input.is_empty() && !has_module() && !has_file(name, arguments);
     is_from_pipe.then(|| input.join("\n"))
 }
 

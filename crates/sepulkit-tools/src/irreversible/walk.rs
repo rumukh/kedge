@@ -115,6 +115,8 @@ struct Files {
     loaded: Vec<String>,
     /// Folders with more of them. If the second half is empty, something was built in there since.
     unpacked: Vec<(String, String)>,
+    /// What it has deleted.
+    gone: Vec<String>,
 }
 
 /// Nobody knows which way a script goes. So it's followed several times.
@@ -697,7 +699,10 @@ impl<'a> Walker<'a> {
         }
         let outputs = self.arguments(&command.outputs)?;
         for path in &outputs {
-            self.judge(Harm::Replaces, ">", path)?;
+            // What the file has then matters as well.
+            if let Err(reason) = self.judge(Harm::Replaces, ">", path) {
+                self.note(reason);
+            }
         }
         let additions = self.arguments(&command.additions)?;
         for path in &additions {
@@ -1456,6 +1461,7 @@ impl<'a> Walker<'a> {
             return self.function(&function, given, blocks, input);
         }
 
+        self.find_shares(&program, &line);
         if let Some(reason) = self.is_unseen(&program) {
             return Err(reason);
         }
@@ -1548,6 +1554,11 @@ impl<'a> Walker<'a> {
             }
             for (harm, path) in harms(&name, &line, input) {
                 self.judge(harm, shown, &path)?;
+                if harm == Harm::Deletes && !self.state.is_contained {
+                    // `x/*`
+                    let path = path.trim_end_matches(['/', '*', UNKNOWN]);
+                    self.files.gone.push(self.place(path));
+                }
             }
             if let Some(written) = written_file(&name, &line, input) {
                 self.remember(&written.file, &written.text, written.is_added);
@@ -1602,15 +1613,45 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Takes note of what's made in such a folder.
+    /// Takes note of other computers from which a command uses files, as in `\\a.example\x\y.exe`.
+    fn find_shares(&mut self, program: &str, arguments: &[String]) {
+        let is_windows = cfg!(windows) || self.state.language == Language::PowerShell;
+        let is_share = |it: &&str| it.starts_with("//") || it.starts_with("\\\\");
+        let all = iter::once(program).chain(arguments.iter().map(String::as_str));
+        for path in all.filter(|it| is_windows && is_share(it)) {
+            let path = self.place(path);
+            let Some(computer) = network::shared_from(&path) else {
+                continue;
+            };
+            // `//a.example@SSL/x`
+            let end = path[2..].find('/').map_or(path.len(), |at| at + 2);
+            let folder = path[..end].to_owned();
+            if self.unpacked_with(&folder).is_none() && !self.state.is_contained {
+                let mark = self.mark_for(computer.into());
+                self.files.unpacked.push((folder, mark));
+            }
+        }
+    }
+
+    /// Takes note of what's made in a folder from the network.
     fn build(&mut self, name: &str, arguments: &[String]) {
+        const RESULTS: [&str; 5] = ["dist", "build", "target", "out", "node_modules"];
         if self.files.unpacked.is_empty() {
             return;
         }
-        let folder = network::built(name, arguments).map(|folder| self.place(&folder));
-        if let Some(folder) = folder.filter(|folder| self.unpacked_with(folder).is_some()) {
-            self.files.unpacked.push((folder, String::new()));
-        }
+        let Some(folder) = network::built(name, arguments).map(|folder| self.place(&folder)) else {
+            return;
+        };
+        let Some((whole, _)) = self.unpacked_with(&folder) else {
+            return;
+        };
+        // With other files next to them, it was about these.
+        let folders = match folder == self.place(".") && self.has_others(whole) {
+            true => RESULTS.map(|name| within(&folder, name)).into(),
+            false => vec![folder],
+        };
+        let built = folders.into_iter().map(|folder| (folder, String::new()));
+        self.files.unpacked.extend(built);
     }
 
     /// The folder from the network that a path is in, and its mark.
@@ -1620,6 +1661,22 @@ impl<'a> Walker<'a> {
         found.filter(|(_, text)| !text.is_empty())
     }
 
+    /// Whether a folder from the network also has files that were there before.
+    fn has_others(&self, folder: &str) -> bool {
+        let session = with_slashes(self.situation.session);
+        !self.state.is_remote
+            && (is_in(folder, &session)
+                || is_in(&session, folder) && self.is_still(folder) == Kind::Folder)
+    }
+
+    /// What's at a place, if the script hasn't deleted that.
+    fn is_still(&self, place: &str) -> Kind {
+        match self.files.gone.iter().any(|gone| is_in(gone, place)) {
+            true => Kind::Nothing,
+            false => self.places.look(Path::new(place)).kind,
+        }
+    }
+
     /// What's in the file with this [`Self::place`], if the script has made it.
     fn text_of(&self, path: &str) -> Option<&String> {
         if let Some(text) = self.files.texts.get(path) {
@@ -1627,11 +1684,8 @@ impl<'a> Walker<'a> {
         }
         let (folder, text) = self.unpacked_with(path)?;
         // Among the user's own files, only those can be from there that haven't been there before.
-        let look = |path: &str| self.places.look(Path::new(path)).kind;
-        let session = with_slashes(self.situation.session);
-        let has_others = !self.state.is_remote
-            && (is_in(folder, &session) || is_in(&session, folder) && look(folder) == Kind::Folder);
-        (!has_others || look(path) == Kind::Nothing).then_some(text)
+        let is_new = !self.has_others(folder) || self.is_still(path) == Kind::Nothing;
+        is_new.then_some(text)
     }
 
     /// Takes note of what comes from the network. Returns what the program writes.
@@ -1751,10 +1805,18 @@ impl<'a> Walker<'a> {
         programs::folders_in(&path).any(is_it)
     }
 
-    /// Whether only something is shown if that's started: a document, or an address from the network.
+    /// Whether only something is shown if that's started: a document, a folder, or an address from the
+    /// network.
     fn is_only_shown(&self, file: &str) -> bool {
+        let place = self.place(file);
         let is_address = network::number_of(file).is_some();
-        network::is_document(file) || is_address && self.text_of(&self.place(file)).is_none()
+        network::is_document(file)
+            || is_address && self.text_of(&place).is_none()
+            || self
+                .files
+                .unpacked
+                .iter()
+                .any(|(folder, _)| *folder == place)
     }
 
     /// Judges what code does, as far as it says that itself.

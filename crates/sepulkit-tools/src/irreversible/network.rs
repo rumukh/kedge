@@ -91,7 +91,7 @@ pub fn loaded(name: &str, arguments: &[String]) -> Option<Loaded> {
         },
         _ => addresses(name, arguments)?,
     };
-    let computers: Vec<&str> = addresses.iter().map(|address| computer(address)).collect();
+    let computers: Vec<_> = addresses.iter().map(|it| computer_in(it)).collect();
     let is_unclear = || arguments.iter().any(|argument| argument.contains(UNKNOWN));
     let computer = match &*computers {
         [] if !is_unclear() => return None,
@@ -197,27 +197,48 @@ pub fn unpacked(name: &str, arguments: &[String]) -> Option<String> {
     }
 }
 
-/// `gh release download`. What `gh run download` gets, the user's own repository has built.
+/// `gh release download`. What `gh run download` gets, the user's own repository has built, unless it's
+/// told another one.
 fn downloads(arguments: &[String]) -> bool {
-    words("gh", arguments).starts_with(&["release", "download"])
+    match *words("gh", arguments) {
+        ["release", "download", ..] => true,
+        ["run", "download", ..] => ["-R", "--repo"]
+            .iter()
+            .any(|it| find_option(arguments, it).is_some()),
+        _ => false,
+    }
 }
 
 /// After this, nothing in the folder comes straight from the network any more: a program has made it, or
-/// a package manager or a build tool has been in there. These run what's in there anyway.
+/// one was in there that runs what's in there without being told any file. One that only gets packages
+/// doesn't.
 pub fn built(name: &str, arguments: &[String]) -> Option<String> {
-    const BUILDING: &str = "cmake ninja meson mvn gradle composer bundle msbuild swift zig mix rake \
-         task tox nox";
     let words = words(name, arguments);
-    let builds = || {
-        let is_known = programs::builds(name) || BUILDING.split_whitespace().any(|it| it == name);
-        is_known && !programs::makes_nothing(name, arguments)
+    let verb = words.first().copied().unwrap_or_default();
+    let is = |verbs: &str| verbs.split(' ').any(|it| it == verb);
+    let has = |option| find_option(arguments, option).is_some();
+    // `pip install -e .`
+    let is_about_folder = || arguments.iter().any(|it| it.starts_with('.'));
+    let runs = match name {
+        "venv" | "virtualenv" => {
+            return plain(arguments, "-p --python --prompt").into_iter().next();
+        }
+        "uv" if verb == "venv" => return Some((*words.get(1).unwrap_or(&".venv")).into()),
+        "pip" | "pip3" => is("install") && is_about_folder(),
+        "uv" => is("pip") && is_about_folder(),
+        // With a name behind it, they only get that package.
+        "npm" | "pnpm" | "yarn" | "bun" if words.len() < 2 && !has("-g") && !has("--global") => {
+            is("install i ci run test start build") || name == "yarn" && words.is_empty()
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => is("run"),
+        "go" => is("build run test generate"),
+        "cargo" | "dotnet" | "swift" | "zig" => is("build b run r test t bench publish"),
+        "composer" | "bundle" => is("install update exec run-script"),
+        "make" | "just" | "task" | "rake" | "cmake" | "ninja" | "meson" | "mvn" | "gradle"
+        | "msbuild" | "mix" | "tox" | "nox" => !programs::makes_nothing(name, arguments),
+        _ => false,
     };
-    match name {
-        "docker" | "podman" | "gh" => None,
-        "venv" | "virtualenv" => plain(arguments, "-p --python --prompt").into_iter().next(),
-        "uv" if words.first() == Some(&"venv") => Some((*words.get(1).unwrap_or(&".venv")).into()),
-        _ => builds().then(|| ".".into()),
-    }
+    runs.then(|| ".".into())
 }
 
 /// The repository that a program gets, and the folder for it if it's named.
@@ -247,7 +268,7 @@ pub fn cloned_from(name: &str, arguments: &[String]) -> Option<String> {
     let computer = match address.split_once("://") {
         _ if name == "gh" => "github.com",
         Some(("file", _)) => return None,
-        Some(_) => computer(&address),
+        Some(_) => &computer_in(&address),
         // `git@a.example:me/x`, but not `C:/x`
         None => {
             let (start, _) = address.split_once(':')?;
@@ -259,14 +280,42 @@ pub fn cloned_from(name: &str, arguments: &[String]) -> Option<String> {
     is_far.then(|| computer.into())
 }
 
+/// The computer in an address. Most programs also take it with one slash or with backslashes.
+fn computer_in(address: &str) -> String {
+    let address = address.replace('\\', "/");
+    let (kind, rest) = address.split_once(":/").unwrap_or_default();
+    let is_web = |it: &&str| it.eq_ignore_ascii_case(kind);
+    match ["http", "https", "ftp"].iter().any(is_web) {
+        true => computer(&format!(
+            "{kind}://{}",
+            rest.strip_prefix('/').unwrap_or(rest)
+        ))
+        .into(),
+        false => computer(&address).into(),
+    }
+}
+
+/// The computer with a folder that everybody can use, as in `//a.example/x` or `//a.example@SSL/x`.
+pub fn shared_from(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("//")?.split(['/', '@']).next()?;
+    // Code can begin with a comment: `// Only shows x.`
+    let is_name = name.starts_with(char::is_alphanumeric)
+        && name.contains('.')
+        && name
+            .chars()
+            .all(|it| it.is_alphanumeric() || "-_.".contains(it));
+    (is_name && !is_own(name)).then_some(name)
+}
+
 /// Whether a computer belongs to the user, as far as its name says that. Only in the own network, one
-/// has a name without a dot. Tailscale has its own names and addresses.
+/// has a name without a dot, but `1249763844` is an address. Tailscale has its own addresses. Its names
+/// say nothing, because it can show a computer to everybody.
 fn is_own(computer: &str) -> bool {
     let is_shared = |it: Ipv4Addr| it.octets()[0] == 100 && it.octets()[1] & 0xc0 == 64;
-    let has_dot = computer.contains(['.', ':', UNKNOWN]) || computer.is_empty();
+    let is_plain = |it: char| it.is_ascii_alphanumeric() || "-_".contains(it);
+    let is_name = computer.starts_with(|it: char| it.is_ascii_alphabetic());
     is_private(computer)
-        || !has_dot
-        || computer.ends_with(".ts.net")
+        || is_name && computer.chars().all(is_plain)
         || computer.parse().is_ok_and(is_shared)
 }
 
@@ -310,7 +359,7 @@ fn installs_rpm(arguments: &[String]) -> bool {
 
 /// The computer from which a program gets what it runs, if that's among its arguments.
 pub fn started_from(name: &str, arguments: &[String]) -> Option<String> {
-    let is_address = |it: &&String| it.contains("http://") || it.contains("https://");
+    let is_address = |it: &&String| it.contains("http:/") || it.contains("https:/");
     let address = arguments.iter().find(is_address)?;
     let is_it = match name {
         "deno" | "uv" | "pipx" => words(name, arguments).starts_with(&["run", address]),
@@ -321,8 +370,7 @@ pub fn started_from(name: &str, arguments: &[String]) -> Option<String> {
     };
     // `/i:https://a.example/x`
     let at = address.find("http").filter(|_| is_it)?;
-    let computer = computer(&address[at..]);
-    (!is_own(computer)).then(|| computer.into())
+    Some(computer_in(&address[at..])).filter(|computer| !is_own(computer))
 }
 
 /// Whether a program shows a file with this name, and doesn't run it.

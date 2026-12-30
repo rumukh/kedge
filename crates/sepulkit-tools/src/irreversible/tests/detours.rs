@@ -285,6 +285,9 @@ fn commands_in_other_places() {
         parallel A={} rm -rf ~/other ::: 1 2                    ## outside the project
         ls | parallel -j4 "rm -rf ~/other/{}"                   ## outside the project
         parallel ::: 'rm -rf ~/other' 'ls'                      ## outside the project
+        parallel --halt now,fail=1 -P 4 rm -rf ::: ~/other      ## outside the project
+        ssh me@host LOCAL=1 ./deploy.sh                         ## puts something online
+        ssh me@host 'ENV=local ./deploy.sh'                     ## puts something online
         cross-env-shell A=1 'rm -rf ~/other'                    ## outside the project
         ansible all -i hosts -m shell -a 'rm -rf /srv/x'        ## on another computer
         ansible web -a 'rm -rf /srv/x' -b                       ## on another computer
@@ -316,6 +319,7 @@ fn commands_in_other_places() {
         docker run -d --name db -v pg:/var/lib/postgresql postgres
         heroku run bash; gcloud compute ssh x; fly ssh console
         ssh me@host 'A=1 ./x.sh; docker run -d -e A=x a; ls /srv'; ssh -o A=b me@host
+        ssh me@host DRY_RUN=1 ./deploy.sh
         ansible all -m ping; ansible all -a 'uptime'
         ssh me@host 'rm -rf /tmp/x'
         "#,
@@ -421,6 +425,7 @@ fn code_in_a_command() {
         python3 -uc "import shutil; shutil.rmtree('$HOME/other')" ## outside the project
         python3 -c"import shutil; shutil.rmtree('$HOME/other')" ## outside the project
         perl -e"unlink('$HOME/other/a.txt')"                    ## outside the project
+        perl -mTime::HiRes -e"unlink('$HOME/other/a.txt')"      ## outside the project
         python3 -mtwine upload dist/x.whl                       ## publishes
         echo cm0gLXJmIH4vb3RoZXI= | base64 -d | bash            ## outside the project
         base64 --decode <<< cm0gLXJmIH4vb3RoZXI= | sh           ## outside the project

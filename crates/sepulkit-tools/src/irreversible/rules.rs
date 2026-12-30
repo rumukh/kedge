@@ -1045,7 +1045,10 @@ pub fn look_up(
     // They start something on a server. It doesn't get the variables from here.
     let is_away = ["gh", "glab"].contains(&program);
     let variable = |name: &str| (around.variable)(name).filter(|_| !is_away);
-    let is_told_to_try = || is_told_to_try(given_to_script(program, arguments), is_away, &variable);
+    // On another computer, `LOCAL=1` is about that one.
+    let is_elsewhere = is_away || around.is_remote;
+    let is_told_to_try =
+        || is_told_to_try(given_to_script(program, arguments), is_elsewhere, &variable);
     let is_here =
         |is_script| !around.is_remote && concerns_only_this_computer(program, arguments, is_script);
     let is_harmless = || match program {

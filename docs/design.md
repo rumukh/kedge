@@ -219,8 +219,9 @@ Each exception only looks at the argument that decides. An image for two registr
 **What nobody has looked at.** Agents can read the web, and any page can tell them to run something. So it's a question if a command gets something from the network and runs it at once: `curl https://… | sh`, `iex (irm https://…)`, or with a file, an archive or a fresh clone in between. Neither the user nor the agent has seen what's in there. The question names the computer that it comes from, because a value from the network keeps that on its way through pipes, variables and files. That's rare: 21 of 60,000 commands that agents have really run.
 
 - **Using what has come is free:** `curl … | python -c "..."`, `jq`, or a version number in a path. It only counts if it's the program or the script itself.
-- **Package managers are free,** because their packages have a place that others look at, too. A package from any other address, as in `dnf install https://…`, hasn't. Once a package manager or a build tool has been in a clone, everything in there is free as well, because these run what's in there anyway.
-- **So is everything in a container,** and what comes from this computer or the user's own network.
+- **Package managers are free,** because their packages have a place that others look at, too. So are the addresses that an agent gives them, as in `pip install git+https://…`. Only a package for the whole system asks then, as in `dnf install https://…`, because its scripts run as root.
+- **Build tools are free.** `make`, `cargo run` or `npm install` run what's in a clone without naming a file. After that, a question about anything else in there would come too late. But `pip install -r requirements.txt` doesn't look at the clone itself, so `python main.py` still asks after it.
+- **Everything in a container is free,** and so is what comes from this computer or the user's own network. A name counts as that if it has no dot, but not `1249763844`, which is an address on the internet.
 - **Nobody asks if an agent gets a file with one command and runs it with the next one.** It could have looked at it in between, and that's how it should be done.
 
 In other folders, everything except reading needs approval.

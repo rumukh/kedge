@@ -439,7 +439,13 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     (
         "parallel",
         "",
-        "-j -N -n -L -I -S --jobs --colsep --joblog --results --timeout --delay --retries --sshlogin",
+        "-a -C -d -E -I -j -J -l -L -n -N -P -s -S --arg-file --arg-file-sep --arg-sep --basefile --bf \
+         --block --block-size --colsep --compress-program --delay --delimiter --env --eof --halt \
+         --halt-on-error --header --id --jobs --joblog --limit --load --max-args --max-chars \
+         --max-lines --max-procs --max-replace-args --memfree --memsuspend --nice --profile --recend \
+         --recstart --res --results --retries --return --rpl --semaphorename --semaphoretimeout \
+         --seqreplace --slf --sshdelay --sshlogin --sshloginfile --st --tagstring --tempdir --template \
+         --termseq --tf --timeout --tmpdir --transferfile --trc --trim --wd --workdir",
         0,
     ),
     (
@@ -630,6 +636,7 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     Some(match name {
         "command" | "builtin" | "time" => line.into(),
         "deno" => as_file(line),
+        "uv" if line.first().is_some_and(|it| it.ends_with(".py")) => as_file(line),
         _ => without_dot(line.into()),
     })
 }
@@ -845,6 +852,15 @@ pub fn as_file(line: &[String]) -> Vec<String> {
     line
 }
 
+/// Whether an interpreter gets a file, and nothing through the pipe.
+pub fn has_file(name: &str, arguments: &[String]) -> bool {
+    let is_it = |names: &str| names.split(' ').any(|it| it == name);
+    let known = INTERPRETERS.iter().find(|(names, _)| is_it(names));
+    let values = known.map_or("", |(_, values)| *values);
+    let given = plain(arguments, values);
+    given.first().is_some_and(|file| file != "-") && arguments.iter().all(|it| it != "-")
+}
+
 /// The script that an interpreter runs, or `python -m module`, with its arguments.
 fn script(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     let (_, values) = INTERPRETERS
@@ -1025,7 +1041,10 @@ pub fn bash_script(arguments: &[String]) -> Script<'_> {
             break;
         }
         rest = others;
-        if first.starts_with("--") {
+        if first == "--" {
+            // `sh -s -- -c x`
+            break;
+        } else if first.starts_with("--") {
             continue;
         }
         if first == "-n" {
