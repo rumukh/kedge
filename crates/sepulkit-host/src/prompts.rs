@@ -67,6 +67,14 @@ impl Extra {
 
 const AUTOMATION: &str = "automation";
 
+/// Whether another agent has sent the prompt with this [`Prompt::extra`].
+pub fn is_from_agent(extra: &Value) -> bool {
+    let message = Extra::read(extra).message;
+    message
+        .get("origin")
+        .is_some_and(|origin| origin["kind"] == "agent")
+}
+
 /// Whether its session comes back from the archive for this. A reminder has to come in any case. What
 /// repeats stops there, because whoever has archived the session is done with it.
 pub fn brings_back(extra: &Value) -> bool {

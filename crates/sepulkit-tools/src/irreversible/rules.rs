@@ -1075,7 +1075,10 @@ pub fn look_up(
     // They start something on a server. It doesn't get the variables from here.
     let is_away = ["gh", "glab"].contains(&program);
     let variable = |name: &str| (around.variable)(name).filter(|_| !is_away);
-    let is_told_to_try = || is_told_to_try(given_to_script(program, arguments), is_away, &variable);
+    // On another computer, `LOCAL=1` is about that one.
+    let is_elsewhere = is_away || around.is_remote;
+    let is_told_to_try =
+        || is_told_to_try(given_to_script(program, arguments), is_elsewhere, &variable);
     let is_here =
         |is_script| !around.is_remote && concerns_only_this_computer(program, arguments, is_script);
     let is_harmless = || match program {
@@ -1447,7 +1450,7 @@ fn stays_private(program: &str, words: &[&str], arguments: &[String], around: &A
 }
 
 /// Whether only this computer or the user's own network has it, or everybody knows that it's for tests.
-fn is_private(host: &str) -> bool {
+pub fn is_private(host: &str) -> bool {
     const ENDS: [&str; 4] = [".local", ".lan", ".internal", ".home.arpa"];
     let address = host.parse::<Ipv4Addr>();
     is_this_computer(host)
@@ -1459,7 +1462,7 @@ fn is_private(host: &str) -> bool {
 }
 
 /// The computer in `https://host:80/x`, `host:80/x` or `host`.
-fn computer(address: &str) -> &str {
+pub fn computer(address: &str) -> &str {
     let start = address.split('/').next().unwrap_or_default();
     host(address).unwrap_or_else(|| start.split(':').next().unwrap_or_default())
 }
@@ -1632,7 +1635,7 @@ fn is_for_real(arguments: &[String]) -> bool {
 }
 
 /// The addresses that a client for the web gets, or `None` if it's another program.
-fn addresses<'a>(program: &str, arguments: &'a [String]) -> Option<Vec<&'a str>> {
+pub fn addresses<'a>(program: &str, arguments: &'a [String]) -> Option<Vec<&'a str>> {
     let mut words = words(program, arguments);
     match program {
         "curl" => words.extend(arguments.windows(2).filter_map(|pair| {

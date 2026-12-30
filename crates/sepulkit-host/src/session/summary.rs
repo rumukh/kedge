@@ -79,6 +79,9 @@ pub struct Marks {
     pub chain: Option<Chain>,
     #[serde(skip_serializing_if = "is_zero")]
     pub given: u32,
+    /// See [`SessionExtra::for_agents`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub for_agents: bool,
     /// The time zone of whoever has written the last prompt, if that's known. If they talk about
     /// 9:00, it's theirs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,6 +257,7 @@ pub fn summary(
     let extra = SessionExtra {
         import: source.map(|source| import(info, source)),
         started_by: marks.started_by.clone(),
+        for_agents: marks.for_agents,
         ..SessionExtra::default()
     };
     SessionSummary {

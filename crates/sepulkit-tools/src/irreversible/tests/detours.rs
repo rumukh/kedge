@@ -268,6 +268,28 @@ fn commands_in_other_places() {
         heroku run -a x 'rm -rf a'                              ## on another computer
         heroku run rake db:drop                                 ## in the database
         tailscale ssh me@host rm -rf /srv/a                     ## on another computer
+        ssh me@host 'rm -rf /srv/a; echo a=b'                   ## on another computer
+        ssh me@host 'cd /srv/a && A=1 ./x.sh && rm -rf data'    ## on another computer
+        ssh -o BatchMode=yes me@host 'A="1 2"; rm -rf /srv/a'   ## on another computer
+        ssh me@host A=1 rm -rf /srv/a                           ## on another computer
+        ssh me@host 'docker run -d -e A=x a; docker volume rm db' ## isn't part of the project
+        heroku run 'A=1 rm -rf a'; tailscale ssh me@host 'A=1; rm -rf /srv/a' ## on another computer
+        tmux new -d 'rm -rf ~/other; A=1'                       ## outside the project
+        watch 'A=1 rm -rf ~/other'                              ## outside the project
+        env A=1 B=2 rm -rf ~/other; sudo A=1 rm -rf ~/other     ## outside the project
+        wsl A=1 rm -rf ~/other                                  ## outside the project
+        systemd-run -E A=1 rm -rf ~/other                       ## outside the project
+        dotenv -v A=1 rm -rf ~/other                            ## outside the project
+        pipx run --spec twine==4 twine upload dist/x.whl        ## publishes
+        ssh me@host "echo 'rm -rf /srv/a' > x.sh; sh x.sh"      ## on another computer
+        parallel 'rm -rf {}' ::: ~/other                        ## outside the project
+        parallel A={} rm -rf ~/other ::: 1 2                    ## outside the project
+        ls | parallel -j4 "rm -rf ~/other/{}"                   ## outside the project
+        parallel ::: 'rm -rf ~/other' 'ls'                      ## outside the project
+        parallel --halt now,fail=1 -P 4 rm -rf ::: ~/other      ## outside the project
+        ssh me@host LOCAL=1 ./deploy.sh                         ## puts something online
+        ssh me@host 'ENV=local ./deploy.sh'                     ## puts something online
+        cross-env-shell A=1 'rm -rf ~/other'                    ## outside the project
         ansible all -i hosts -m shell -a 'rm -rf /srv/x'        ## on another computer
         ansible web -a 'rm -rf /srv/x' -b                       ## on another computer
         docker run --rm -v ~/other:/w alpine rm -rf /w/x        ## other/x`, which is outside
@@ -297,6 +319,8 @@ fn commands_in_other_places() {
         docker exec db psql -U a -c 'DROP TABLE users'
         docker run -d --name db -v pg:/var/lib/postgresql postgres
         heroku run bash; gcloud compute ssh x; fly ssh console
+        ssh me@host 'A=1 ./x.sh; docker run -d -e A=x a; ls /srv'; ssh -o A=b me@host
+        ssh me@host DRY_RUN=1 ./deploy.sh
         ansible all -m ping; ansible all -a 'uptime'
         ssh me@host 'rm -rf /tmp/x'
         "#,
@@ -308,6 +332,7 @@ fn commands_in_other_places() {
         Invoke-Command -Cn server -ScriptBlock { rm /srv/x -r } ## on another computer
         Invoke-Command $servers { Remove-Item /srv/x -Recurse } ## on another computer
         plink -batch me@host "rm -rf /srv/x"                    ## on another computer
+        ssh me@host "A=1; rm -rf /srv/x"                        ## on another computer
         Remove-Item \\?\UNC\server\share\x -Recurse             ## \\server\share\x`, which is outside
         "#,
     );
@@ -399,6 +424,13 @@ fn code_in_a_command() {
         uv run python -c "import shutil; shutil.rmtree('$HOME/other')" ## outside the project
         python3 -c "import requests; requests.delete('https://api.example.com/x/1')" ## on a server
         python3 -uc "import shutil; shutil.rmtree('$HOME/other')" ## outside the project
+        python3 -c"import shutil; shutil.rmtree('$HOME/other')" ## outside the project
+        perl -e"unlink('$HOME/other/a.txt')"                    ## outside the project
+        perl -mTime::HiRes -e"unlink('$HOME/other/a.txt')"      ## outside the project
+        python3 -mtwine upload dist/x.whl                       ## publishes
+        echo cm0gLXJmIH4vb3RoZXI= | base64 -d | bash            ## outside the project
+        base64 --decode <<< cm0gLXJmIH4vb3RoZXI= | sh           ## outside the project
+        X=$(base64 -w0 <<< 'rm -rf /srv/a'); ssh me@host "echo $X | base64 -d | bash" ## on another computer
         node -pe "require('fs').rmSync('$HOME/other', { recursive: true })" ## outside the project
         "#,
     );
@@ -406,6 +438,9 @@ fn code_in_a_command() {
         Language::PowerShell,
         r#"
         python -c "import shutil; shutil.rmtree(r'$HOME\other')" ## outside the project
+        $b = [Text.Encoding]::Unicode.GetBytes('rm ~\other -r'); pwsh -EncodedCommand ([Convert]::ToBase64String($b)) ## outside the project
+        $e = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('rm -rf /srv/a')); ssh me@host "echo $e | base64 -d | bash" ## on another computer
+        iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('cm0gflxvdGhlciAtcg=='))) ## outside the project
         node -e "fs.rmSync('$HOME/other', { recursive: true })" ## outside the project
         "#,
     );
@@ -413,6 +448,8 @@ fn code_in_a_command() {
         Language::Bash,
         r#"
         python3 -c "import shutil; shutil.rmtree('build')"
+        python3 -mpytest -x; python3 -mvenv .venv; perl -ne'print if /a/' x.txt; ruby -ne'puts $_' x.txt
+        echo aGVsbG8= | base64 -d; echo "$X" | base64 -d > x.bin; base64 -w0 x.png | wc -c
         python3 -c "print(open('$HOME/a.txt').read())"
         python3 -c "import shutil; print('$HOME/other'); shutil.rmtree('build')"
         node -e "console.log('remove', process.argv)" ~/other
@@ -431,6 +468,9 @@ fn a_script_that_was_just_written() {
         cat > x.sh <<'EOF'⏎rm -rf ~/other⏎EOF⏎bash x.sh         ## outside the project
         cat <<'EOF' > /tmp/x.sh⏎git push -f⏎EOF⏎chmod +x /tmp/x.sh && /tmp/x.sh ## can remove commits
         echo 'rm -rf ~/other' > x.sh; sh ./x.sh                 ## outside the project
+        echo 'rm -rf ~/other' > x.sh; cd sub; bash ../x.sh      ## outside the project
+        echo 'rm -rf ~/other' > x; bash x                       ## outside the project
+        mv ~/other new; cd sub; rm -rf ../new                   ## other`, which is outside
         echo 'rm -rf "$1"' > x.sh; ./x.sh ~/other               ## outside the project
         tee x.sh <<'EOF' >/dev/null⏎rm -rf ~/other⏎EOF⏎. ./x.sh ## outside the project
         cat > x.py <<'EOF'⏎import shutil⏎shutil.rmtree('/opt/x')⏎EOF⏎python3 x.py ## outside the project

@@ -362,16 +362,16 @@ impl Agent {
     }
 
     /// What this [work](Prompt::work) has left in the background that starts another turn of it. This
-    /// also counts while nothing starts by itself.
-    pub fn left_by(&self, work: PromptId) -> Left {
+    /// also counts while nothing starts by itself. `None` stands for the user's own, as always.
+    pub fn left_by(&self, work: Option<PromptId>) -> Left {
         let carried = &self.state.carried;
         let mut waiting = carried.waiting.iter();
-        let is_news = |it: &Prompt| it.delivery == Delivery::Wake && it.work == Some(work);
+        let is_news = |it: &Prompt| it.delivery == Delivery::Wake && it.work == work;
         if waiting.any(is_news) {
             return Left::Awaited;
         }
         let tasks = carried.background.iter();
-        let tasks = tasks.filter(|it| it.kind == Background::Task && it.work == Some(work));
+        let tasks = tasks.filter(|it| it.kind == Background::Task && it.work == work);
         match tasks.map(|it| it.is_silent).min() {
             None => Left::Nothing,
             Some(true) => Left::Silent,

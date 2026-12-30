@@ -391,7 +391,7 @@ impl Open {
                 false => Waits::Turn,
             });
         }
-        match agent.left_by(work) {
+        match agent.left_by(Some(work)) {
             Left::Awaited if self.failed_run() != Some(work) => {
                 let mut waiting = agent.waiting().iter();
                 let has_news = waiting.any(|note| note.work == Some(work));

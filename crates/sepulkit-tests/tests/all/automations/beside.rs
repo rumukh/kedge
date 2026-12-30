@@ -53,7 +53,7 @@ async fn running_turn(client: &mut Follower, talk: &Talk) -> String {
 }
 
 /// What the phone has something about, once it's quiet.
-async fn needs(phone: &mut Follower) -> Vec<String> {
+pub async fn needs(phone: &mut Follower) -> Vec<String> {
     settle(phone).await;
     let last = said(phone).pop().unwrap().needs.into_iter();
     last.map(|need| need.text).collect()

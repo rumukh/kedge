@@ -913,7 +913,7 @@ impl Checks {
                 true => Left::Silent,
                 false => Left::Nothing,
             };
-            assert_eq!(agent.left_by(*work), left, "it leaves something else");
+            assert_eq!(agent.left_by(Some(*work)), left, "it leaves something else");
         }
         if agent.turn().is_some() {
             // It takes along what's about its own work.

@@ -199,8 +199,9 @@ pub fn need(
     }
     let kind = kind?;
     let extra = extension::from_meta::<SessionExtra>(summary.meta.as_ref());
-    if kind == NeedKind::Done && extra.is_some_and(|it| it.will_go_on()) {
-        // Something still runs in the background, and the agent will say how that has ended.
+    // Either something still runs in the background, and the agent will say how that has ended. Or it's
+    // another agent that waits for this one.
+    if kind == NeedKind::Done && extra.is_some_and(|it| it.will_go_on() || it.for_agents) {
         return None;
     }
     let (id, at, text) = match kind {

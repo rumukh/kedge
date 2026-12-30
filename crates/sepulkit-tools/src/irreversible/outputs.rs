@@ -6,8 +6,9 @@
 use std::path::Path;
 
 use super::{
-    Kind, Language, SOME, UNKNOWN,
+    Kind, Language, SOME, UNKNOWN, base64,
     files::{Parameters, found, new_items, one_of, plain, value, within},
+    network,
     programs::find_option,
     rules::words,
     walk::{MOST_VALUES, Walker},
@@ -19,9 +20,21 @@ impl Walker<'_> {
     pub fn written(&self, name: &str, arguments: &[String], input: &[String]) -> Vec<String> {
         let arguments = &arguments[..arguments.len().min(MOST_VALUES)];
         let unknown = || vec![UNKNOWN.to_string()];
+        // Whatever is made from something of the network is still from there. The arguments of a
+        // method count, too, because its object is among them.
+        let derived = || {
+            let is_method = name.starts_with(['.', '[']);
+            let given = arguments.iter().filter(|_| is_method);
+            let from = input
+                .iter()
+                .chain(given)
+                .find_map(|text| network::part_of(text));
+            let from = from.or_else(|| self.loaded_text(arguments));
+            from.map_or_else(unknown, |it| vec![it])
+        };
         let passes_on = || {
             if input.is_empty() {
-                unknown()
+                derived()
             } else {
                 input.to_vec()
             }
@@ -124,6 +137,32 @@ impl Walker<'_> {
                 folder.map_or_else(unknown, |folder| vec![folder])
             }
             ".trim" | ".trimend" | ".tostring" => first(),
+            // It's still the same text, whatever it's written in.
+            ".getbytes" | ".getstring" if arguments.len() == 2 => arguments[1..].to_vec(),
+            "[convert]::tobase64string" => {
+                let encoded = |text: &String| match text.contains(UNKNOWN) {
+                    true => text.clone(),
+                    false => base64::encoded_for_powershell(text),
+                };
+                arguments.iter().take(1).map(encoded).collect()
+            }
+            "[convert]::frombase64string" => {
+                let decoded = arguments.first().and_then(|text| base64::decoded(text));
+                decoded.map_or_else(derived, |text| vec![text])
+            }
+            "base64" => {
+                let given = self.texts(&plain(arguments, "-w -b -i -o"));
+                let text = given.unwrap_or_else(|| input.to_vec()).join("\n");
+                let options = ["-d", "-D", "--decode"];
+                let is_back = options
+                    .iter()
+                    .any(|it| find_option(arguments, it).is_some());
+                match is_back {
+                    true => base64::decoded(&text).map_or_else(derived, |text| vec![text]),
+                    false if text.is_empty() || text.contains(UNKNOWN) => derived(),
+                    false => vec![base64::encoded(text.as_bytes())],
+                }
+            }
             ".getenumerator" => arguments.to_vec(),
             // An object for a file or a folder stands for its path.
             "[io.fileinfo]::new" | "[io.directoryinfo]::new" => absolute(first()),
@@ -189,6 +228,15 @@ impl Walker<'_> {
             }
             "git" => self.written_by_git(arguments),
 
+            "cat" if let Some(texts) = self.texts(&plain(arguments, "")) => texts,
+            "get-content" if let Some(texts) = self.texts(&paths()) => {
+                let is_whole = Parameters::new(arguments).has("raw");
+                let lines = || texts.iter().flat_map(|text| text.lines());
+                match is_whole || lines().count() > MOST_VALUES {
+                    true => texts,
+                    false => lines().map(Into::into).collect(),
+                }
+            }
             "cat" | "get-content" | "tee" | "tee-object" | "sort-object" | "get-unique"
             | "out-string" | "sort" | "uniq" | "tac" | "column" | "shuf" => passes_on(),
             // The names of files that have something in them, or of all.
@@ -231,7 +279,7 @@ impl Walker<'_> {
             }
             "where-object" | "select-object" | "grep" | "egrep" | "fgrep" | "rg" | "head"
             | "tail" | "sed" | "awk" | "tr" | "cut" => passes_some_on(),
-            _ => unknown(),
+            _ => derived(),
         }
     }
 

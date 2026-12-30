@@ -1052,6 +1052,7 @@ impl Open {
             match &event {
                 Event::TurnStarted {
                     turn,
+                    message,
                     model,
                     extra,
                     work,
@@ -1061,6 +1062,7 @@ impl Open {
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
                     self.turn_starts(*turn, extra, *work);
+                    self.note_who_waits(message, extra, *work);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),
@@ -1471,6 +1473,7 @@ impl Open {
             folder_missing: self.is_folder_missing,
             import,
             started_by: self.marks.started_by.clone(),
+            for_agents: self.marks.for_agents,
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),

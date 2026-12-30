@@ -22,7 +22,7 @@
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
 //! | [`CHOOSE`](crate::choices::CHOOSE) | Whether the host does something by itself that costs disk space or credits |
-//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, which agent has started one, and what's wrong with one |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, which agent has started one, whether only other agents have asked for what's new, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
@@ -717,6 +717,10 @@ pub struct SessionExtra {
     /// Missing if the user has started it, or if nobody knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<Starter>,
+    /// Only other agents have asked for what's new here, and they wait for it themselves. So no device
+    /// rings when it's done, only if something has failed or if the agent asks something.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub for_agents: bool,
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,

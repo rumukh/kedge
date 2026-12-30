@@ -6,6 +6,7 @@ use ahp_types::state::{ResponsePart, Turn};
 use sepulkit_link::{AGENT_MARK, SESSION_MARK, WORK_MARK};
 
 use super::{
+    beside::needs,
     later::{is_result, settle, turn},
     *,
 };
@@ -84,10 +85,15 @@ async fn what_another_agent_does_for_a_run_counts() {
     rig.release("tests");
     let run = ran(&mut client, "check", 1).await;
     is_result(&run, "All is well.", 3 + 3);
+    let mut phone = phone(&rig).await;
+    assert_eq!(needs(&mut phone).await, ["All is well.", "Yes."]);
 
-    // It writes to the agent of the run, and that one has something to say about it. So that's the result.
-    let own = talk_of(&run).session;
-    let own = own.rsplit('/').next().unwrap();
+    // It writes to the agent of the run, and that one has something to say about it. So that's the result, and
+    // the user should hear of it.
+    let own = talk_of(&run);
+    let seen = json!({ "type": "session/isReadChanged", "isRead": true });
+    act(&client, &own.session, seen).await;
+    let own = own.session.rsplit('/').next().unwrap();
     let answer = prompt("I've found something", &[say("One thing is missing.")]);
     let answer = ["prompt", own, &answer];
     fine(&end(start(&mut agent(&rig, "check", Some(OTHER), &answer))));
@@ -97,6 +103,8 @@ async fn what_another_agent_does_for_a_run_counts() {
     };
     let run = client.until("another result", changed).await;
     is_result(&run, "One thing is missing.", 3 + 3 + 1);
+    let needs = needs(&mut phone).await;
+    assert_eq!(needs, ["One thing is missing.", "Yes."]);
 }
 
 /// With a higher one, all of them go on, and nobody has to do anything about that.

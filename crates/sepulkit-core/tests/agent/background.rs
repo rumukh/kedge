@@ -239,14 +239,14 @@ fn a_limit_also_counts_for_what_would_start_later() {
                 rig.is_silent(*call);
             }
             assert_eq!(
-                rig.agent.left_by(id(1)),
+                rig.agent.left_by(Some(id(1))),
                 Left::Awaited,
                 "it has to hear that"
             );
             rig.hears();
         }
         let left = [Left::Awaited, Left::Silent][usize::from(silent)];
-        assert_eq!(rig.agent.left_by(id(1)), left);
+        assert_eq!(rig.agent.left_by(Some(id(1))), left);
         rig.send(halt(1)).unwrap();
         rig.events.clear();
         rig.end(calls[0], "It's built.");
@@ -311,7 +311,7 @@ fn a_word_for_the_same_work_is_no_takeover() {
             assert_eq!(rig.ends(), [(id(1), TurnEnd::Steered)]);
         }
         assert_eq!(rig.hears(), "User: One is red");
-        assert_eq!(rig.agent.left_by(id(1)), Left::Awaited);
+        assert_eq!(rig.agent.left_by(Some(id(1))), Left::Awaited);
         rig.end(tests, "PASS");
         assert_eq!(rig.hears(), "Sepulkit: PASS");
         let works = rig.works().into_iter().map(|(_, work)| work);
@@ -392,11 +392,11 @@ fn a_failure_of_the_user_is_none_of_others() {
     rig.send(Input::ReplyFailed { request, error }).unwrap();
     assert!(rig.agent.is_done() && rig.agent.is_paused());
     assert_eq!(rig.agent.failed(), Some((id(3), None)));
-    assert_eq!(rig.agent.left_by(id(2)), Left::Awaited);
+    assert_eq!(rig.agent.left_by(Some(id(2))), Left::Awaited);
     rig.end(own[0], "PASS");
     rig.wait(LATER);
     assert!(rig.asks_nothing());
-    assert_eq!(rig.agent.left_by(id(2)), Left::Awaited);
+    assert_eq!(rig.agent.left_by(Some(id(2))), Left::Awaited);
 
     // It comes after whatever the user wants now, and not together with that.
     rig.send(Input::Resume { turn: id(3) }).unwrap();
@@ -409,7 +409,7 @@ fn a_failure_of_the_user_is_none_of_others() {
         rig.works()[3..],
         [("PASS".into(), work), ("FAIL".into(), work)]
     );
-    assert_eq!(rig.agent.left_by(id(2)), Left::Nothing);
+    assert_eq!(rig.agent.left_by(Some(id(2))), Left::Nothing);
 }
 
 /// Somebody clicks on "Send it now" for a prompt of an automation. If they lose their right later, it isn't
@@ -457,11 +457,15 @@ fn whoever_takes_over_gets_what_is_left() {
             _ => {
                 let error = error(ModelErrorKind::SignInNeeded, None);
                 rig.send(Input::ReplyFailed { request, error }).unwrap();
-                assert_eq!(rig.agent.left_by(id(1)), Left::Awaited, "it can go on");
+                assert_eq!(
+                    rig.agent.left_by(Some(id(1))),
+                    Left::Awaited,
+                    "it can go on"
+                );
                 rig.send(say(2, "Leave it", Delivery::Queue)).unwrap();
             }
         }
-        assert_eq!(rig.agent.left_by(id(1)), Left::Nothing, "{how}");
+        assert_eq!(rig.agent.left_by(Some(id(1))), Left::Nothing, "{how}");
         if how == "stop" {
             rig.send(say(2, "Leave it", Delivery::Queue)).unwrap();
         }
