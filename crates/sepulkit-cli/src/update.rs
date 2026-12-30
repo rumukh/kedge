@@ -16,7 +16,7 @@ use std::{
 use flate2::read::GzDecoder;
 use reqwest::{Client, Response, StatusCode};
 use sepulkit_link::{
-    client::{Event, NOT_WELCOME},
+    client::Event,
     extension::HOST,
     place::Place,
     versions::{LOOK_FOR_UPDATE, LatestRelease, UPDATE, UpdateSepulkit, Updated, no_update},
@@ -214,8 +214,6 @@ async fn ask_for(device: &str, wish: Update, json: bool) -> Result<()> {
                 let Some(event) = event? else { continue };
                 let about = link.describe_connection(&event);
                 match (event, step) {
-                    // Then nothing comes of it.
-                    (Event::NoHost(problem), _) if problem == NOT_WELCOME => return Err(problem),
                     // That's what a change looks like from here.
                     (Event::Lost { .. }, Some(_)) => note("Changing..."),
                     (Event::Connected { .. }, Some(_)) => {}
