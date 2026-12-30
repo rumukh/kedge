@@ -532,13 +532,8 @@ async fn a_name_cant_lead_into_the_own_network_later() {
         ),
         // If there are others, those count.
         (is_near, "/start", vec![vec![far], vec![near, far]], hello()),
-        // Within the own network, one page may lead to another.
-        (
-            |_| true,
-            "/start",
-            vec![vec![far], vec![near, far]],
-            hello(),
-        ),
+        // Here, all of it is near. Within the own network, one page may lead to another.
+        (|_| true, "/start", vec![vec![far], vec![far]], hello()),
         (
             is_near,
             "/open",
