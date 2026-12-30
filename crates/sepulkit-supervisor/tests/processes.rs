@@ -17,7 +17,7 @@ use std::{
 use sepulkit_link::{client::start_host, place::Place};
 use sepulkit_supervisor::{
     client,
-    message::{Phase, ToClient, ToSupervisor},
+    message::{Heir, Phase, ToClient, ToSupervisor},
     platform, start,
     state::{self, Outcome, Process, Request, State, StateFile, Version},
     version::{Manifest, Source, Versions, program},
@@ -167,6 +167,12 @@ impl Rig {
             })
         });
         lines.collect()
+    }
+
+    fn words(&self, host: Process) -> Vec<String> {
+        let events = self.events().into_iter();
+        let events = events.filter(|event| event.process == host.number);
+        events.map(|event| event.words).collect()
     }
 
     /// What the hosts have heard about this request.
@@ -327,19 +333,17 @@ fn a_new_version_takes_over_with_its_supervisor() {
     assert_ne!(old, new);
     let state = rig.state();
     assert_eq!(state.before, std::slice::from_ref(&rig.first));
-    let words = |host: Process| -> Vec<String> {
-        let events = rig.events().into_iter();
-        let events = events.filter(|event| event.process == host.number);
-        events.map(|event| event.words).collect()
-    };
     // The old host has paused before it had to end.
-    assert_eq!(words(old), ["works", "hears Pause", "hears End", "ends"]);
+    let words = rig.words(old);
+    assert_eq!(words, ["works", "hears Pause", "hears End", "ends"]);
     // The new one is only trusted after the probation.
     let trusted = "is trusted".to_owned();
-    until("the new host is trusted", || words(new).contains(&trusted));
+    until("the new host is trusted", || {
+        rig.words(new).contains(&trusted)
+    });
     let outcome = serde_json::to_string(&outcome).unwrap();
     let told = [format!("hears about {outcome}"), trusted];
-    let words = words(new);
+    let words = rig.words(new);
     assert_eq!(words[..2], ["is new", "works"]);
     assert_eq!(words[2..4], told);
     // The next supervisor doesn't know what the last one has said, so it says it again.
@@ -717,6 +721,30 @@ fn a_change_waits_until_nothing_runs() {
     let id = rig.want_with(&third, true);
     assert_eq!(rig.outcome(id).problem, None);
     rig.settle(&third);
+}
+
+#[test]
+fn a_change_doesnt_wait_for_commands_that_can_go_on() {
+    let rig = Rig::new();
+    let _supervisor = rig.start();
+    let old = rig.settle(&rig.first);
+    fs::write(rig.place.folder.join("busy"), "").unwrap();
+    let version = rig.version("second", "takes commands");
+    assert_eq!(rig.outcome(rig.want(&version)).problem, None);
+    rig.settle(&version);
+
+    // The old host has heard who comes next, and where that one takes them over.
+    let next = rig.state().active.unwrap();
+    let mut pipe = rig.place.pipe.clone().into_os_string();
+    pipe.push("-next");
+    let heir = Heir {
+        instance: next.instance,
+        process: next.process.unwrap(),
+        pipe: pipe.into(),
+    };
+    let heir = serde_json::to_string(&heir).unwrap();
+    let [pause, end] = ["Pause", "End"].map(|order| format!("hears {order} {heir}"));
+    assert_eq!(rig.words(old), ["works", &pause, &end, "ends"]);
 }
 
 #[test]
