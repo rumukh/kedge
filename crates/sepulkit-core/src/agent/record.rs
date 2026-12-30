@@ -378,6 +378,10 @@ pub enum NoteReason {
     News,
     /// Why there's no more of a turn that's [unfinished](TurnEnd::Unfinished).
     Unfinished,
+    /// The user has [allowed everything](super::Input::AllowAll), so nobody is asked about calls.
+    AllowsAll,
+    /// They're asked again.
+    AsksAgain,
     /// It came as a [note](super::Delivery::Note).
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]

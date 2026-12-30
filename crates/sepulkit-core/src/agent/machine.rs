@@ -481,12 +481,12 @@ impl Agent {
             () if is(message, words::USER_IS_ASKED) => Some(false),
             () => None,
         });
-        let text = match self.live.allows_all {
-            Some(_) if heard != Some(true) => words::NOBODY_IS_ASKED,
-            None if heard == Some(true) => words::USER_IS_ASKED,
+        let (text, why) = match self.live.allows_all {
+            Some(_) if heard != Some(true) => (words::NOBODY_IS_ASKED, NoteReason::AllowsAll),
+            None if heard == Some(true) => (words::USER_IS_ASKED, NoteReason::AsksAgain),
             _ => return,
         };
-        self.note(fx, turn, text, NoteReason::News);
+        self.note(fx, turn, text, why);
     }
 
     fn use_model(&mut self, fx: &mut Effects, model: ModelChoice) -> Taken {

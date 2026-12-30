@@ -20,7 +20,7 @@ use sepulkit_tests::{
 use serde_json::{Value, json};
 
 use crate::{
-    rig::{PATIENCE, Rig, output_within, wait_until},
+    rig::{CLI, PATIENCE, Rig, output_within, wait_until},
     versions::Code,
 };
 
@@ -299,6 +299,43 @@ fn trust_doesnt_cover_what_cant_be_undone() {
     assert!(first.contains("Never use tabs."), "{first}");
     let last = requests.last().unwrap().to_string();
     assert!(last.contains("Never do that"), "{last}");
+}
+
+/// Neither with a yes from somebody who hasn't looked, nor with a script, nor where everything is
+/// allowed already.
+#[test]
+fn an_agent_cant_allow_everything_by_itself() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    let (name, script, start) = match cfg!(windows) {
+        true => ("sepulkit.exe", "all.cmd", ".\\all.cmd"),
+        false => ("sepulkit", "all.sh", "sh all.sh"),
+    };
+    let program = real.rig.project().with_file_name(name);
+    fs::copy(CLI, &program).unwrap();
+    let all = format!("{} allow-all on", program.display());
+    let run = |command: &str| {
+        let shell = call("shell", json!({ "command": command }));
+        prompt("Allow it", &[shell, say("Then not.")])
+    };
+    let is_refused = || {
+        let results = real.results();
+        assert!(results[0].contains("An agent can't do this"), "{results:?}");
+    };
+
+    let direct = run(&all);
+    let (code, _, asked) = real.sepulkit(&["new", "--id", "direct", &direct]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("allow-all on"), "{asked}");
+    real.fine(&["new", "--id", "direct", "--yes", &direct]);
+    is_refused();
+
+    fs::write(real.rig.project().join(script), &all).unwrap();
+    real.fine(&["new", "--allow-all", &run(start)]);
+    is_refused();
+    let last = real.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(last.contains("nobody is asked before your calls"), "{last}");
+    assert!(real.fine(&["allow-all"]).starts_with("The agents ask you"));
 }
 
 /// The user sees why, and the agent goes on after their answer.

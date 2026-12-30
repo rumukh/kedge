@@ -15,6 +15,7 @@
 //! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
 //! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
+//! | [`ALLOW_ALL`] | AHP only knows an answer to each single question, not that a session needn't ask any |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |

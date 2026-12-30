@@ -209,6 +209,17 @@ fn part(item: &Item) -> Option<ResponsePart> {
             why: NoteReason::Stopped,
             ..
         } => return None,
+        Item::Note {
+            why: NoteReason::AllowsAll,
+            ..
+        } => notification("Nothing asks you before a call any more.", NoteExtra::Other),
+        Item::Note {
+            why: NoteReason::AsksAgain,
+            ..
+        } => notification(
+            "The agent asks you again before some calls.",
+            NoteExtra::Other,
+        ),
         Item::Note { message, why } => {
             let about = match why {
                 NoteReason::Repeating => NoteExtra::Repeating,
@@ -216,7 +227,10 @@ fn part(item: &Item) -> Option<ResponsePart> {
                 NoteReason::Advice => NoteExtra::Extension,
                 NoteReason::News => NoteExtra::News,
                 NoteReason::Unfinished => NoteExtra::Unfinished,
-                NoteReason::Stopped | NoteReason::Prompt => NoteExtra::Other,
+                NoteReason::Stopped
+                | NoteReason::Prompt
+                | NoteReason::AllowsAll
+                | NoteReason::AsksAgain => NoteExtra::Other,
             };
             notification(texts(&message.parts), about)
         }

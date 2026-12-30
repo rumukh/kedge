@@ -1199,9 +1199,11 @@ pub fn look_up(
 
 /// Finds what only the user should decide in the lines that a conversation with an agent gets.
 fn decision(said: &[String]) -> Option<(String, &'static str)> {
-    const DECISIONS: [(&str, &str); 8] = [
+    const DECISIONS: [(&str, &str); 10] = [
         ("y", RIGHTS),
         ("yes", RIGHTS),
+        ("/allow-all", RIGHTS),
+        ("/yolo", RIGHTS),
         ("/trust", RIGHTS),
         ("/move", RIGHTS),
         ("/sign-in", ACCOUNT),
