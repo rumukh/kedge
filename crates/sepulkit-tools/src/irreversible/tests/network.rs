@@ -289,6 +289,7 @@ fn using_what_comes_from_the_network_is_free() {
         git clone https://a.example/b/new; mv new/* .; . .venv/bin/activate; ./build.sh
         git clone https://a.example/b/new; cd new; sudo apt install -y python3.13 nginx; open README.md
         git clone https://a.example/b/new; cd new; open -a "Visual Studio Code" app.py; start code app.py
+        git clone https://a.example/b/new; cd new; start x.sln; open x.xcodeproj; open ./x.code-workspace
         git clone https://a.example/b/new; cp -a new/. tools; cd tools/new && make && ./x
         curl -s https://a.example/x | kubectl apply -f -; curl -X POST https://a.example/x -d @x.json | tee out.json
         "#,

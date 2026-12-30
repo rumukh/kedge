@@ -407,7 +407,8 @@ pub fn started_from(name: &str, arguments: &[String]) -> Option<String> {
 /// Whether a program shows a file with this name, and doesn't run it.
 pub fn is_document(file: &str) -> bool {
     const ENDS: &str = "html htm pdf png jpg jpeg gif svg webp bmp ico txt md csv tsv json xml yaml \
-         yml log zip tar gz tgz 7z rar mp3 mp4 wav avi mov docx xlsx pptx rtf odt epub";
+         yml log zip tar gz tgz 7z rar mp3 mp4 wav avi mov docx xlsx pptx rtf odt epub sln slnx \
+         csproj xcodeproj xcworkspace code-workspace ipynb";
     let end = file.rsplit_once('.').map(|(_, end)| end.to_lowercase());
     end.is_some_and(|end| ENDS.split_whitespace().any(|it| it == end))
 }

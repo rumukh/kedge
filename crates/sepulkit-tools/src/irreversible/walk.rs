@@ -1859,6 +1859,9 @@ impl<'a> Walker<'a> {
     /// Whether a shell finds a program without its folder.
     fn is_installed(&self, program: &str) -> bool {
         let path = self.environment("PATH").unwrap_or_default();
+        if !self.spend(path.len() * ORIGIN) {
+            return false;
+        }
         let is_there = |folder: &str| {
             let file = within(&self.place(folder), program);
             self.places.look(Path::new(&file)).kind == Kind::File
