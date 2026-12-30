@@ -337,18 +337,22 @@ impl Preferences {
             .map(|host| {
                 let about = host.about.as_ref();
                 let folders = about.map_or_else(Vec::new, |about| about.trusted_folders.clone());
-                (host.id.clone(), host.on(), folders)
+                (host.id.clone(), host.on(), host.allows_all(), folders)
             })
-            .filter(|(id, _, folders)| id.is_here() || !folders.is_empty())
+            .filter(|(id, _, _, folders)| id.is_here() || !folders.is_empty())
             .collect();
         let mut indices = 0..;
-        let lists = hosts.into_iter().map(|(id, on, mut folders)| {
+        let lists = hosts.into_iter().map(|(id, on, allows_all, mut folders)| {
             folders.sort_by_key(|folder| folder.to_lowercase());
             let text = match (id.is_here(), folders.is_empty()) {
                 (false, _) => None,
                 (_, true) => {
                     Some("None yet. Sepulkit asks when you start a session in a new folder.")
                 }
+                (_, false) if allows_all => Some(
+                    "Agents follow the instructions and skills in these, and in everything below \
+                     them. They don't ask in any folder, because you allow all in all sessions.",
+                ),
                 (_, false) => Some(
                     "Agents work in these, and in everything below them, without asking. They only \
                      ask before they do something that can't be undone.",

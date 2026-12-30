@@ -564,6 +564,18 @@ impl Driver {
         })
     }
 
+    pub async fn until_label(&mut self, id: impl Into<ElementId>, label: &str) {
+        let (id, start) = (id.into(), Instant::now());
+        self.until_there(id.clone()).await;
+        while self.label(id.clone()) != label {
+            assert!(
+                start.elapsed() < self.patience,
+                "{id} doesn't say {label:?}"
+            );
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
     pub fn is_there(&mut self, id: impl Into<ElementId>) -> bool {
         self.window(|window, cx| {
             window.render_frame(cx);

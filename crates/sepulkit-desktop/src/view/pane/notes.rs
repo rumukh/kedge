@@ -106,7 +106,14 @@ impl Pane {
         let button = |id: &'static str, label: &'static str| {
             Button::new((id, index)).small().outline().label(label)
         };
-        let text = note.text(self.host(cx).place());
+        let host = self.host(cx);
+        let (text, no) = match host.allows_all_in(&self.extra(cx)) {
+            true => (
+                note.text_without_questions(host.place(), host.allows_all()),
+                "Don't trust it",
+            ),
+            false => (note.text(host.place()), "Ask me every time"),
+        };
         let buttons = match &note {
             Note::Old(_) | Note::NotImported(_) => vec![
                 button("again", "Try again")
@@ -125,7 +132,7 @@ impl Pane {
                 vec![
                     button("trust-it", "Trust this folder")
                         .on_click(cx.listener(|this, _, _, cx| this.trust(true, cx))),
-                    button("ask-me", "Ask me every time")
+                    button("ask-me", no)
                         .on_click(cx.listener(move |this, _, _, cx| this.hide(&hidden, cx))),
                 ]
             }
