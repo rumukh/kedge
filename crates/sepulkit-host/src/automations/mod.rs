@@ -786,8 +786,8 @@ fn is_archived(info: &SessionInfo, marks: &Marks) -> bool {
 }
 
 pub const ARCHIVED: &str = "Its session is archived. Once it's out of the archive, this goes on.";
-pub const BROUGHT_BACK: &str = "You had archived its session. A reminder has brought that back, but this only \
-                                goes on if you say so.";
+pub const BROUGHT_BACK: &str = "You had archived its session. That's back in the list now, but this only goes on \
+                                if you say so.";
 pub const DELETED: &str = "Its session was deleted.";
 
 #[cfg(test)]

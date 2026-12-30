@@ -151,7 +151,9 @@ pub enum Job {
     /// An automation wants to know this, or this call of the agent that sets one up.
     About(Option<ExecutionId>, oneshot::Sender<Result<About, Fault>>),
     /// An automation goes on in this session from now on.
-    Keep,
+    Keep {
+        repeats: bool,
+    },
     /// The next run of the automation has begun that had made this session.
     TidyUp,
     /// The automation doesn't know anything of this session any more, and there was nothing to report.
@@ -720,9 +722,12 @@ impl Actor {
                 let about = self.open().map(|open| open.about(call));
                 let _ = answer.send(about);
             }
-            Job::Keep => {
+            Job::Keep { repeats } => {
                 if let Ok(open) = self.open() {
                     open.note_taken();
+                    if repeats {
+                        open.stay_in_list();
+                    }
                 }
             }
             Job::TidyUp => self.tidy_up(),

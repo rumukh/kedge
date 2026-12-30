@@ -68,8 +68,8 @@
 //!
 //! Only the user can take over what somebody else does here. They do so if they steer its turn, or say
 //! something after they've stopped it, or right after it has failed. That comes before everything else, and
-//! from then on, everything is theirs that it has left, or that still comes for it. What's only waiting until
-//! the model can be reached again isn't over, so nobody takes that over.
+//! whatever else they say has its usual place. From then on, everything is theirs that it has left, or that still
+//! comes for it. What's only waiting until the model can be reached again isn't over, so nobody takes that over.
 //!
 //! Another [agent](Prompt::from_agent) can't do any of this. What it writes waits for the end of the turn,
 //! unless it's about the same work, and brings nothing back that waits for the user after a stop, or after a

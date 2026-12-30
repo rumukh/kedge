@@ -308,7 +308,7 @@ impl Who {
                 }
             }
             let chain = self.give_work(host, &definition).await?;
-            if is_elsewhere {
+            if is_elsewhere || starts {
                 keep_session(host, &plan);
             }
             let event = Event::Change(Box::new(New {
@@ -400,11 +400,15 @@ impl Who {
     }
 }
 
-/// If the session in which it goes on is from a run, it isn't only for that one any more. Otherwise, it
-/// would be archived after the next one, and that stops what goes on in there.
+/// If the session in which it goes on is from a run, it isn't only for that one any more. And what repeats needs
+/// it in the list, also if it's only there for a reminder. Otherwise, it would be archived after that, and that
+/// stops what goes on in there.
 fn keep_session(host: &Arc<Host>, plan: &Plan) {
     if let Place::Session(name) = &plan.place {
-        host.sessions.send(host, names::session_id(name), Job::Keep);
+        let keep = Job::Keep {
+            repeats: !plan.once,
+        };
+        host.sessions.send(host, names::session_id(name), keep);
     }
 }
 

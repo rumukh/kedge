@@ -882,6 +882,37 @@ fn what_is_sent_while_nothing_starts_is_shown() {
     assert_eq!(shown.collect::<Vec<_>>(), [(id(2), Delivery::Queue)]);
 }
 
+/// Until the agent has stopped, the user writes two things. They come in this order. If they take the first one back,
+/// the other one still comes before what they had written before the stop, unless they send that now.
+#[test]
+fn what_the_user_says_during_a_stop_comes_in_its_order() {
+    for (change, expected) in [
+        ("nothing", ["Fix it first", "Deploy it", "Then pack it"]),
+        ("takes back", ["Then pack it", "Deploy it", ""]),
+        ("sends", ["Deploy it", "Fix it first", "Then pack it"]),
+    ] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "build", Delivery::Queue)).unwrap();
+        rig.reply(vec![call("shell", "{\"n\":1}")]);
+        let build = rig.check(false, None);
+        rig.runs();
+        rig.send(say(2, "Deploy it", Delivery::Queue)).unwrap();
+        rig.send(Input::Stop { turn: id(1) }).unwrap();
+        rig.send(say(3, "Fix it first", Delivery::Queue)).unwrap();
+        rig.send(say(4, "Then pack it", Delivery::Queue)).unwrap();
+        match change {
+            "takes back" => _ = rig.send(Input::RemovePrompt(id(3))).unwrap(),
+            "sends" => _ = rig.send(Input::StartPrompt(id(2))).unwrap(),
+            _ => {}
+        }
+        rig.ran(build, outcome("Stopped.", true));
+        for text in expected.iter().filter(|text| !text.is_empty()) {
+            assert_eq!(rig.hears(), format!("User: {text}"), "{change}");
+        }
+        assert!(rig.asks_nothing());
+    }
+}
+
 /// What the user has written waits for them after a failure, too. Only what other agents want after that starts.
 #[test]
 fn another_agent_brings_nothing_back_after_a_failure() {

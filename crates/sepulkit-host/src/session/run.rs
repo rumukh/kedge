@@ -492,6 +492,17 @@ impl Open {
         }
     }
 
+    /// The last reply may have used up the rest of a limit. Its automation says so, too, but only after it has
+    /// saved that, and by then, the model may have been asked once more.
+    pub fn look_at_new_cost(&mut self) {
+        if let Some((work, cost)) = self.new_cost.take()
+            && !self.halts.contains_key(&work)
+            && let Some(limit) = self.host.automations.limit_with(work, &[cost])
+        {
+            self.halt(work, limit);
+        }
+    }
+
     /// What each turn of this work has cost here.
     fn costs_of(&self, work: PromptId) -> Result<Vec<Cost>, StoreError> {
         let reader = self.host.store.read(self.id)?;
@@ -805,6 +816,13 @@ impl Open {
             Event::UsageChanged { turn, usage } => {
                 let (turn, cost) = (*turn, nanos(usage));
                 self.tell(work, News::Cost { turn, cost });
+                let session = self.id;
+                let cost = Cost {
+                    session,
+                    turn,
+                    cost,
+                };
+                self.new_cost = Some((work, cost));
             }
             // Somebody has taken it up again after a failure.
             Event::TurnResumed { .. } => self.goes_on(work),

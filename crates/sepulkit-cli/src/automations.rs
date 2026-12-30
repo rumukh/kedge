@@ -213,7 +213,7 @@ async fn change(
     set_place(link, how, &mut new, how.here, false).await?;
     if new == *old {
         let goes_on = format!("`{} automation resume` lets it go on", link.program());
-        let is_paused = standing(entry) == Standing::Paused;
+        let is_paused = is_paused(entry);
         let shares_limit = EntryExtra::of(entry).paid_by.is_some();
         return match says_limit && shares_limit {
             // From now on, it has a limit of its own, also with the same number.
@@ -227,7 +227,7 @@ async fn change(
                     Standing::Stopped(_) => {
                         format!("It's for {when} already, but it has stopped. {goes_on}.")
                     }
-                    Standing::Paused => {
+                    _ if is_paused => {
                         format!("It's for {when} already, but it's paused. {goes_on}.")
                     }
                     _ => format!("It already runs {when}."),
@@ -242,6 +242,12 @@ async fn change(
     // Whoever repairs it wants it to go on.
     new.enabled |= EntryExtra::of(entry).problem.is_some();
     update(link, entry, automations::difference(old, new)).await
+}
+
+/// Whether somebody has paused it, maybe while it was at work. What only runs once is switched off by its run.
+fn is_paused(entry: &AutomationEntry) -> bool {
+    let is_off = !entry.definition.enabled && EntryExtra::of(entry).problem.is_none();
+    is_off && (repeats(&entry.definition) || standing(entry) == Standing::Paused)
 }
 
 async fn set_enabled(

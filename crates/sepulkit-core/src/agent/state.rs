@@ -816,7 +816,9 @@ impl State {
             turn.older.retain(|older| *older != prompt.id);
         }
         let mut waiting = carried.waiting.iter_mut();
-        match waiting.find(|waiting| waiting.id == prompt.id) {
+        let known = waiting.find(|waiting| waiting.id == prompt.id);
+        let was_waiting = known.is_some();
+        match known {
             Some(waiting) => *waiting = prompt.clone(),
             None => carried.waiting.push(prompt.clone()),
         }
@@ -842,7 +844,8 @@ impl State {
         }
         if is_note {
             // It may have been a prompt until now. A note doesn't start anything.
-            carried.next.take_if(|next| *next == prompt.id);
+            self.comes_no_more(prompt.id);
+            let carried = &mut self.carried;
             // The end of a task says nothing about that. But whatever else wakes the agent is there to
             // let this work go on. The user's own only does so if somebody says something.
             let is_about_task = prompt.ended.is_some() || prompt.silent.is_some();
@@ -863,28 +866,38 @@ impl State {
         if prompt.is_from_user() {
             comes_first |= carried.take_over();
         }
-        // But what the user has said about that comes before all others.
+        // But what the user has said about that comes before all others. If they say more, that comes in its
+        // order. Only what had waited already gets before it, if they send or change that now.
         let is_users = self.next().is_some_and(Prompt::is_from_user);
-        if comes_first && (prompt.is_from_user() || !is_users) {
+        if comes_first && (!is_users || was_waiting && prompt.is_from_user()) {
             self.carried.next = Some(prompt.id);
         }
     }
 
     /// Whether the user has said how it goes on since they've stopped the turn.
     pub fn is_answered(&self) -> bool {
-        let Some(turn) = &self.carried.turn else {
-            return false;
+        self.first_answer().is_some()
+    }
+
+    /// The first thing that they've said about that, unless they've taken it back.
+    fn first_answer(&self) -> Option<PromptId> {
+        let mut answers = self.carried.turn.as_ref()?.answers.iter();
+        let is_there = |id: &&PromptId| {
+            let mut waiting = self.carried.waiting.iter();
+            waiting.any(|it| it.id == **id && it.is_from_user() && !it.delivery.is_note())
         };
-        let is_answer = |it: &Prompt| {
-            it.is_from_user() && !it.delivery.is_note() && turn.answers.contains(&it.id)
-        };
-        self.carried.waiting.iter().any(is_answer)
+        answers.find(is_there).copied()
     }
 
     fn stop_waiting(&mut self, id: PromptId) {
         self.carried.waiting.retain(|prompt| prompt.id != id);
+        self.comes_no_more(id);
+    }
+
+    /// If this would have come first, whatever else the user has said since the stop does so instead.
+    fn comes_no_more(&mut self, id: PromptId) {
         if self.carried.next == Some(id) {
-            self.carried.next = None;
+            self.carried.next = self.first_answer();
         }
     }
 

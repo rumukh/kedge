@@ -160,6 +160,8 @@ pub struct Open {
     pub work: Option<PromptId>,
     /// Those that have reached their limit.
     pub halts: BTreeMap<PromptId, automations::Reached>,
+    /// What the last reply has cost, all in all, if that was for a run.
+    pub new_cost: Option<(PromptId, automations::Cost)>,
     pub reports: Inbox,
 }
 
@@ -318,6 +320,7 @@ impl Open {
             open_runs: Vec::new(),
             work: None,
             halts: BTreeMap::new(),
+            new_cost: None,
             reports,
             host,
             agent,
@@ -1109,7 +1112,11 @@ impl Open {
                 self.set_read(false);
             }
             if starts {
-                self.want_back();
+                let is_users = match &event {
+                    Event::TurnStarted { extra, .. } => !prompts::is_from_agent(extra),
+                    _ => true,
+                };
+                self.want_back(is_users);
             }
             let title = match &event {
                 Event::TurnStarted { message, .. } if self.agent.info().title.is_empty() => {
@@ -1150,6 +1157,7 @@ impl Open {
             }
         }
         self.look_at_runs();
+        self.look_at_new_cost();
     }
 
     /// If nothing is running, a prompt starts at once. But a client that has added it to the
@@ -1539,11 +1547,16 @@ impl Open {
     }
 
     /// Somebody goes on with a session that was archived in the program that it comes from. So it
-    /// isn't archived any more, and everyone gets to know that.
-    fn want_back(&mut self) {
+    /// isn't archived any more, and everyone gets to know that. What repeats there only goes on if that's the
+    /// user.
+    fn want_back(&mut self, is_users: bool) {
         if self.is_archived() && self.marks.archived.is_none() {
+            self.marks.brought_back = !is_users;
             self.set_archived(false);
-            self.tell_automations(automations::Whereabouts::InList);
+            self.tell_automations(match is_users {
+                true => automations::Whereabouts::InList,
+                false => automations::Whereabouts::BroughtBack,
+            });
         }
     }
 }

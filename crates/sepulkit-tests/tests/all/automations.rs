@@ -1074,7 +1074,7 @@ async fn what_repeats_does_not_come_back_with_a_reminder() {
             stopped(ARCHIVED)(&client).unwrap();
             continue;
         }
-        let brought_back = stopped("You had archived its session. A reminder has brought");
+        let brought_back = stopped("You had archived its session.");
         client.until("what the user can do", brought_back).await;
         let goes_on = AutomationDefinitionPatch {
             enabled: Some(true),
