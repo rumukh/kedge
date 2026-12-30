@@ -12,7 +12,6 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    relative,
 };
 use jiff::Zoned;
 use sepulkit_link::client::Failure;
@@ -381,9 +380,8 @@ impl Pane {
             )
             .child(
                 div()
-                    .flex_none()
-                    // In a narrow window, the command is worth more.
-                    .max_w(relative(0.34))
+                    .min_w_0()
+                    .flex_shrink_1()
                     .truncate()
                     .text_size(cx.smaller())
                     .text_color(cx.quiet())
