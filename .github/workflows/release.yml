@@ -403,7 +403,7 @@ jobs:
             echo "- **Android 10 and later:** \`sepulkit-android.apk\`, see [Sepulkit on a phone](https://github.com/$GH_REPO/blob/v$NUMBER/docs/android.md)."
             echo "- **You have Sepulkit already?** \`sepulkit update\`"
             echo
-            echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has the hashes of those for Windows and Linux."
+            echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has their hashes."
           } > notes.md
           kind=(); [[ "$NUMBER" != *-* ]] || kind=(--prerelease)
           # It only becomes visible when all files are there. If one of them can't be uploaded, nothing stays
