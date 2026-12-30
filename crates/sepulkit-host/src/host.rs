@@ -197,6 +197,7 @@ impl Host {
                 running: handover.about(),
                 change: None,
                 choices: Some(choices.show(&memory, None)),
+                allows_all: Some(false),
                 last_change: None,
             }),
             notices: Notices::new(),

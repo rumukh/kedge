@@ -540,12 +540,21 @@ pub struct HostState {
     /// before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Choices>,
+    /// Whether [`ALLOW_ALL`] is on in all sessions where the user hasn't said anything else. Missing if
+    /// the host is from before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_all: Option<bool>,
     /// How the last change has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<ChangeEnd>,
 }
 
 impl HostState {
+    /// Whether nothing asks the user in this session.
+    pub fn allows_all_in(&self, session: &SessionExtra) -> bool {
+        session.allows_all.or(self.allows_all).unwrap_or_default()
+    }
+
     /// What a device gets that may only watch. With the code, it could sign the host in to an
     /// account of its choice.
     pub fn for_viewers(&self) -> Self {
@@ -624,6 +633,33 @@ pub struct TrustFolder {
     pub channel: Uri,
     pub folder: String,
     pub trusted: bool,
+}
+
+/// A request with [`AllowAll`]. There's an answer when it's saved.
+///
+/// While it's on, nothing in a session asks the user before a call, also in a folder that they don't
+/// trust, and the question that's open is answered with yes. Only the user can switch it on, never an
+/// agent. If a device has done that and loses its rights, it's off again.
+pub const ALLOW_ALL: &str = "x-sepulkit/allowAll";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowAll {
+    /// A session, or [`HOST`] for all of them.
+    pub channel: Uri,
+    /// `None` is only for a session, and means that it goes by [`HostState::allows_all`] again.
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+/// Under [`META`] in the parameters of `createSession`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSession {
+    /// The session whose agent creates this one. If that one [allows all](ALLOW_ALL), the new one does,
+    /// too. Missing if it's the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_agent_of: Option<Uri>,
 }
 
 /// A request to [`HOST`] with [`ImportSessions`]. The host looks at once whether other programs have
@@ -718,6 +754,10 @@ pub struct SessionExtra {
     /// rings when it's done, only if something has failed or if the agent asks something.
     #[serde(default, skip_serializing_if = "is_false")]
     pub for_agents: bool,
+    /// What the user has said about [`ALLOW_ALL`] in this session. Missing if it goes by
+    /// [`HostState::allows_all`], see [`HostState::allows_all_in`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_all: Option<bool>,
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,
@@ -1163,6 +1203,7 @@ mod tests {
             running: None,
             change: None,
             choices: None,
+            allows_all: Some(true),
             last_change: None,
         };
 

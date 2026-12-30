@@ -1481,6 +1481,7 @@ impl Open {
             import,
             started_by: self.marks.started_by.clone(),
             for_agents: self.marks.for_agents,
+            allows_all: None,
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
