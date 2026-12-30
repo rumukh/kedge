@@ -13,15 +13,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +61,7 @@ import io.github.rumukh.sepulkit.Sign
 import io.github.rumukh.sepulkit.Status
 import io.github.rumukh.sepulkit.TableColumn
 import io.github.rumukh.sepulkit.Tool
+import kotlinx.coroutines.delay
 
 /** The space above a row, as a part of the size of the text. */
 internal val GAPS = floatArrayOf(0f, 0.1f, 0.4f, 0.8f, 1.3f, 2.2f)
@@ -161,7 +168,7 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
             BlockView(content, gap, item.isAsked) {
                 WithImages(content.images, content.rows.flatten(), item.id, conversation, it)
             }
-        is Content.Code,
+        is Content.Code -> BlockView(content, gap, copy = { conversation.copy(item.id) })
         is Content.Rule -> BlockView(content, gap)
         is Content.Line -> Line(content) { conversation.toggle(item.id) }
         is Content.Caption -> RichText(content.text, look.small)
@@ -202,17 +209,21 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
         is Content.Question -> Question(content)
         is Content.Choice -> Choice(content, item.id, conversation)
         is Content.Failure -> Failure(content, conversation)
-        is Content.Footer -> Footer(content)
+        is Content.Footer -> Footer(content) { conversation.copy(item.id) }
         is Content.Working -> Working(content)
     }
 }
 
-/** A part of a text in Markdown. [around] adds something to it, in the same lists and quotes. */
+/**
+ * A part of a text in Markdown. With [copy], there's a button that copies all of some code. [around] adds
+ * something to the text, in the same lists and quotes.
+ */
 @Composable
 fun BlockView(
     content: Content,
     gap: Dp,
     isAsked: Boolean = false,
+    copy: (() -> Unit)? = null,
     around: @Composable (@Composable () -> Unit) -> Unit = { it() },
 ) {
     when (content) {
@@ -227,11 +238,8 @@ fun BlockView(
         }
         is Content.Code ->
             Nest(content.nest, gap) {
-                CodeBox(content.isFirst, content.isLast) {
-                    if (content.isFirst && content.info.isNotEmpty()) {
-                        val padding = Modifier.padding(horizontal = space(INSIDE))
-                        Text(content.info, padding.padding(bottom = 3.dp), style = look.small)
-                    }
+                CodeBox(content.isFirst, content.isLast, hasHead = copy != null) {
+                    if (content.isFirst) CodeHead(content.info, copy)
                     CodeText(content.text, space(INSIDE))
                 }
             }
@@ -239,6 +247,41 @@ fun BlockView(
         is Content.Rule ->
             Nest(content.nest, gap) { HorizontalDivider(Modifier.padding(vertical = space(0.4f))) }
         else -> {}
+    }
+}
+
+/** Says what language code is in, and lets the user [copy] it. */
+@Composable
+private fun CodeHead(info: String, copy: (() -> Unit)?) {
+    val padding = Modifier.padding(start = space(INSIDE))
+    if (copy != null) {
+        Row(padding.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            val fill = Modifier.weight(1f)
+            Text(info, fill, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            CopyButton("Copy this code", copy)
+        }
+    } else if (info.isNotEmpty()) {
+        Text(info, padding.padding(end = space(INSIDE), bottom = 3.dp), style = look.small)
+    }
+}
+
+/** For a moment, it shows that it has worked. Before Android 13, nothing else says that. */
+@Composable
+private fun CopyButton(label: String, copy: () -> Unit) {
+    var isCopied by remember { mutableStateOf(false) }
+    LaunchedEffect(isCopied) {
+        if (isCopied) {
+            delay(2_000)
+            isCopied = false
+        }
+    }
+    val act = {
+        isCopied = true
+        copy()
+    }
+    IconButton(act, Modifier.size(36.dp)) {
+        if (isCopied) Picture(Icon.Check, "Copied", size = 17.dp, color = look.accent)
+        else Picture(Icon.Copy, label, size = 17.dp)
     }
 }
 
@@ -407,19 +450,24 @@ private fun Marker(marker: String) {
     }
 }
 
-/** The box around code. Long code is in several rows, each with a part of the box. */
+/**
+ * The box around code. Long code is in several rows, each with a part of the box. If it [has a
+ * head][hasHead], that has enough space above it.
+ */
 @Composable
 fun CodeBox(
     isFirst: Boolean,
     isLast: Boolean,
     color: Color = look.surface,
+    hasHead: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val space = space(0.5f)
+    val above = if (isFirst && !hasHead) space else 0.dp
     Column(
         Modifier.fillMaxWidth()
             .boxed(isFirst, isLast, color, look.border)
-            .padding(top = if (isFirst) space else 0.dp, bottom = if (isLast) space else 0.dp),
+            .padding(top = above, bottom = if (isLast) space else 0.dp),
         content = content,
     )
 }
@@ -633,7 +681,7 @@ private fun Failure(failure: Content.Failure, conversation: Conversation) {
 }
 
 @Composable
-private fun Footer(footer: Content.Footer) {
+private fun Footer(footer: Content.Footer, copy: () -> Unit) {
     val end =
         when (footer.end) {
             End.Done,
@@ -642,7 +690,11 @@ private fun Footer(footer: Content.Footer) {
             End.Failed -> "Failed"
             End.Steered -> "Goes on with the next message"
         }
-    Text((listOfNotNull(end) + footer.parts).joinToString(" · "), style = look.small)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val text = (listOfNotNull(end) + footer.parts).joinToString(" · ")
+        Text(text, Modifier.weight(1f, fill = false), style = look.small)
+        CopyButton("Copy this answer", copy)
+    }
 }
 
 @Composable

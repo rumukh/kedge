@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -127,12 +128,14 @@ fun AttachedPictures(conversation: Conversation) {
                 conversation.viewed = Viewed(shown, index)
             }
         }
-        conversation.coming.forEach { _ ->
+        for (file in conversation.coming) {
             Box(
                 Modifier.size(SIZE).background(look.background, RoundedCornerShape(8.dp)),
                 Alignment.Center,
             ) {
                 CircularProgressIndicator(Modifier.size(20.dp), look.quiet, 2.dp)
+                // It can be somewhere on the internet, and nobody can send the prompt without it.
+                TakeAway("Don't wait for this picture") { conversation.isNotComing(file) }
             }
         }
     }
@@ -149,17 +152,22 @@ private fun AttachedPicture(
     val wish = Pictures.Wish(Pictures.Source.Here(picture.file), IntSize(side, side), fills = true)
     Box(Modifier.size(SIZE)) {
         ImageView(wish, name, conversation.pictures, Modifier.fillMaxSize(), view = view)
-        // The part that a finger can hit is larger than what's visible.
-        Box(
-            Modifier.align(Alignment.TopEnd)
-                .size(36.dp)
-                .clickable(role = Role.Button) { conversation.detach(picture) }
-                .padding(start = 9.dp, end = 5.dp, top = 5.dp, bottom = 9.dp)
-                .clip(CircleShape)
-                .background(look.background.copy(alpha = 0.85f)),
-            Alignment.Center,
-        ) {
-            Picture(Icon.Cross, "Don't send $name", size = 14.dp, color = look.text)
-        }
+        TakeAway("Don't send $name") { conversation.detach(picture) }
+    }
+}
+
+/** The part that a finger can hit is larger than what's visible. */
+@Composable
+private fun BoxScope.TakeAway(label: String, takeAway: () -> Unit) {
+    Box(
+        Modifier.align(Alignment.TopEnd)
+            .size(36.dp)
+            .clickable(role = Role.Button, onClick = takeAway)
+            .padding(start = 9.dp, end = 5.dp, top = 5.dp, bottom = 9.dp)
+            .clip(CircleShape)
+            .background(look.background.copy(alpha = 0.85f)),
+        Alignment.Center,
+    ) {
+        Picture(Icon.Cross, label, size = 14.dp, color = look.text)
     }
 }

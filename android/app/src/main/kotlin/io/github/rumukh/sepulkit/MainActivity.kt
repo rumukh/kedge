@@ -20,6 +20,9 @@ class MainActivity : ComponentActivity() {
     /** The user has tapped on a notification, so they want to see this. */
     private var wanted: SessionKey? by mutableStateOf(null)
 
+    /** They've shared this from another app. */
+    private var shared: Shared? by mutableStateOf(null)
+
     private lateinit var lock: Lock
 
     /** When somebody has touched the screen for the last time, as far as Rust knows. */
@@ -30,7 +33,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         // Android gives an app its first intent again whenever it comes back from the past.
         val isOld = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
-        if (savedInstanceState == null && !isOld) wanted = sessionOf(intent)
+        if (savedInstanceState == null && !isOld) take(intent)
         // Older versions of Android only say whether there's something, see `Lock`.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) window.setHideOverlayWindows(true)
         val app = application as App
@@ -46,8 +49,10 @@ class MainActivity : ComponentActivity() {
                         lock::hasLock,
                         app.core::tryAgain,
                         wanted,
+                        shared,
                     ) {
                         wanted = null
+                        shared = null
                     }
                 }
             }
@@ -56,7 +61,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        take(intent)
+    }
+
+    private fun take(intent: Intent) {
         wanted = sessionOf(intent)
+        shared = sharedIn(intent)
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {

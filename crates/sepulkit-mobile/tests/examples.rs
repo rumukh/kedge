@@ -14,10 +14,10 @@ use sepulkit_desktop::{
 use sepulkit_link::{remote::invitation::Invitation, versions::Decision};
 use sepulkit_mobile::{
     message::{
-        Alerts, Attached, Change, Choice, Command, Connection, Context, Did, Field, Folder,
-        Folders, Host, InBackground, List, Model, Need, Note, Notice, NoticeKind, Order, Page,
-        Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place, Ready, Section, Seen, Session,
-        Show, State, Strip, Talk, Waiting, Way, WayOut,
+        Alerts, Attached, Change, Choice, Command, CommandName, Connection, Context, Did, Field,
+        Folder, Folders, Host, InBackground, List, Model, Need, Note, Notice, NoticeKind, Order,
+        Page, Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place, Question, Ready, Section,
+        Seen, Session, Show, State, Strip, Talk, Waiting, Way, WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -114,11 +114,13 @@ fn orders() -> Vec<Order> {
             is_read: false,
         },
         Order::Delete {
+            is_unsent: true,
             session: session.clone(),
         },
         Order::List {
             search: "two words".into(),
             most: 50,
+            is_archive: true,
         },
         Order::LookInto {
             host: host(),
@@ -162,6 +164,10 @@ fn orders() -> Vec<Order> {
             row: 4,
         },
         Order::TryAgain {
+            session: session.clone(),
+            row: 4,
+        },
+        Order::Copy {
             session: session.clone(),
             row: 4,
         },
@@ -275,6 +281,10 @@ fn orders() -> Vec<Order> {
             session: session.clone(),
             text: "Half a thou".into(),
         },
+        Order::MoveDraft {
+            from: session.clone(),
+            to: session.clone(),
+        },
         Order::Send {
             session: session.clone(),
             text: "Hello 🎉".into(),
@@ -291,6 +301,10 @@ fn orders() -> Vec<Order> {
         },
         Order::OpenPanel { panel: panel() },
         Order::ClosePanel { panel: panel() },
+        Order::Confirm {
+            number: 1,
+            is_yes: true,
+        },
     ];
     orders.extend(dids().map(|what| Order::InPanel {
         panel: panel(),
@@ -333,7 +347,10 @@ fn dids() -> [Did; 12] {
             number: 2,
         },
         Did::Refresh,
-        Did::Answer { is_yes: true },
+        Did::Answer {
+            number: 3,
+            is_yes: true,
+        },
         Did::HideProblem,
         Did::See {
             first: 0,
@@ -403,6 +420,9 @@ fn kind_of_order(order: &Order) -> usize {
         Order::StopBackground { .. } => 51,
         Order::ShowOutput { .. } => 52,
         Order::HideEnd { .. } => 53,
+        Order::Confirm { .. } => 54,
+        Order::MoveDraft { .. } => 55,
+        Order::Copy { .. } => 56,
     }
 }
 
@@ -468,6 +488,7 @@ fn shows() -> Vec<Show> {
         connection,
         problem: (connection == Connection::Away).then(|| "Nobody answers.".into()),
         seen: Some(1_798_500_000_000),
+        is_forgotten: alerts == Alerts::Off,
         version: some("0.3.0"),
         alerts,
         need: needs.next(),
@@ -535,6 +556,7 @@ fn shows() -> Vec<Show> {
         trouble: some("The session can't be shown."),
         is_gone: false,
         is_coming: true,
+        since: Some(1_781_092_800_000),
         notes: ways.map(note).into(),
         background: Some(Strip {
             head: some("2 in the background"),
@@ -614,10 +636,12 @@ fn shows() -> Vec<Show> {
             hosts: hosts.into(),
         },
         Show::Hosts { hosts: Vec::new() },
+        Show::Forgotten { host: host() },
         Show::List {
             list: List {
                 sessions: sessions.into(),
                 more: 12,
+                archived: 3,
                 is_coming: true,
             },
         },
@@ -729,7 +753,7 @@ fn shows() -> Vec<Show> {
             },
         },
         Show::NoticeOver { session },
-        Show::Panels {
+        Show::Extensions {
             host: host(),
             panels: vec![PanelName {
                 extension: "charts".into(),
@@ -737,6 +761,21 @@ fn shows() -> Vec<Show> {
                 title: "Charts".into(),
                 can_refresh: true,
             }],
+            commands: vec![CommandName {
+                name: "charts.clear".into(),
+                title: "Remove all charts".into(),
+            }],
+        },
+        Show::Said {
+            host: host(),
+            extension: "charts".into(),
+            text: "All are gone.".into(),
+        },
+        Show::Asks {
+            host: host(),
+            number: 1,
+            extension: "charts".into(),
+            question: "\"Remove all?\"".into(),
         },
         Show::Panel {
             panel: panel(),
@@ -752,6 +791,9 @@ fn shows() -> Vec<Show> {
         },
         Show::Awake { is_needed: true },
         Show::Checked,
+        Show::Copied {
+            text: "cargo test".into(),
+        },
         Show::Problem {
             text: "That didn't work.".into(),
         },
@@ -789,9 +831,13 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Begun { .. } => 16,
         Show::Attached { .. } => 17,
         Show::Image { .. } => 18,
-        Show::Panels { .. } => 20,
+        Show::Extensions { .. } => 20,
         Show::Panel { .. } => 21,
         Show::Suggested { .. } => 22,
+        Show::Said { .. } => 23,
+        Show::Asks { .. } => 24,
+        Show::Copied { .. } => 25,
+        Show::Forgotten { .. } => 26,
     }
 }
 
@@ -824,7 +870,10 @@ fn drawn_panel() -> Panel {
         problem: some("The extension has crashed."),
         is_old: true,
         failed: some("There's no such file."),
-        question: some("\"Delete all?\""),
+        question: Some(Question {
+            number: 3,
+            text: "\"Delete all?\"".into(),
+        }),
         is_refreshing: true,
         hears_keys: true,
         fields: [
@@ -1364,8 +1413,8 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 53));
-    assert!(has_all(shows.iter().map(kind_of_show), 22));
+    assert!(has_all(orders.iter().map(kind_of_order), 56));
+    assert!(has_all(shows.iter().map(kind_of_show), 26));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.
     let nodes = nodes().iter().map(kind_of_node).collect::<Vec<_>>();

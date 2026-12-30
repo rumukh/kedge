@@ -1,5 +1,6 @@
 package io.github.rumukh.sepulkit.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -80,11 +82,18 @@ fun SessionsScreen(
     val search = rememberTextFieldState()
     var most by rememberSaveable { mutableIntStateOf(STEP) }
     var chosen by remember { mutableStateOf<Session?>(null) }
+    var isArchive by rememberSaveable { mutableStateOf(false) }
+    val leaveArchive = { isArchive = false }
+    BackHandler(isArchive, leaveArchive)
     LaunchedEffect(phone) {
-        snapshotFlow { Order.List(search.text.toString().trim(), most) }.collect(phone::order)
+        snapshotFlow { Order.List(search.text.toString().trim(), most, isArchive) }.collect(phone::order)
     }
+    // Each of them stays where it was.
+    val (usual, archive) = rememberLazyListState() to rememberLazyListState()
     Column(Modifier.fillMaxSize().background(look.background)) {
-        Bar("Sessions", hosts?.takeIf { it.isNotEmpty() }?.let(::whoIsThere).orEmpty(), back = null) {
+        val connected = hosts?.takeIf { it.isNotEmpty() }?.let(::whoIsThere).orEmpty()
+        Bar(if (isArchive) "Archive" else "Sessions", connected, leaveArchive.takeIf { isArchive }) {
+            if (isArchive) return@Bar
             IconButton(showDevices) {
                 Picture(Icon.Device, "Devices", size = 24.dp, color = look.text)
             }
@@ -96,11 +105,14 @@ fun SessionsScreen(
         if (hosts.isEmpty()) return@Column Welcome(pair)
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         Box(Modifier.fillMaxSize()) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom + 96.dp)) {
+            val space = PaddingValues(bottom = bottom + 96.dp)
+            LazyColumn(Modifier.fillMaxSize(), if (isArchive) archive else usual, space) {
                 item("search") { SearchField(search, "Find a session") }
-                item("news") { news() }
-                items(hosts.filter { it.need != null }, { "need ${it.id}" }) {
-                    NeedView(it, it.need!!, phone)
+                if (!isArchive) {
+                    item("news") { news() }
+                    items(hosts.filter { it.need != null }, { "need ${it.id}" }) {
+                        NeedView(it, it.need!!, phone)
+                    }
                 }
                 val missing = setOf(Connection.Away, Connection.LockedOut)
                 items(hosts.filter { it.connection in missing }, { "host ${it.id}" }) {
@@ -110,7 +122,7 @@ fun SessionsScreen(
                 val now = System.currentTimeMillis()
                 for ((section, all) in sessions.sessions.groupBy { it.section }) {
                     // If somebody looks for something, how it fits matters more than what it does.
-                    if (!isSearching) item("head $section") { Head(section) }
+                    if (!isSearching && !isArchive) item("head $section") { Head(section) }
                     items(all, { "${it.key.host} ${it.key.session}" }) {
                         SessionRow(it, now, { open(it.key) }) { chosen = it }
                     }
@@ -120,6 +132,7 @@ fun SessionsScreen(
                         when {
                             sessions.isComing -> "Loading…"
                             isSearching -> "Nothing found."
+                            isArchive -> "There's nothing in the archive."
                             else -> "Your sessions will be here."
                         }
                     item("empty") { Text(text, Modifier.padding(16.dp), style = look.small) }
@@ -131,15 +144,25 @@ fun SessionsScreen(
                         }
                     }
                 }
+                // A search finds those anyway.
+                if (sessions.archived > 0 && !isArchive && !isSearching) {
+                    item("archive") {
+                        TextButton({ isArchive = true }, Modifier.padding(horizontal = 4.dp)) {
+                            Text("Archive (${sessions.archived})")
+                        }
+                    }
+                }
             }
-            if (hosts.any { it.canChange }) {
-                FloatingActionButton(
-                    start,
-                    Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = bottom + 16.dp),
-                    containerColor = look.accent,
-                    contentColor = look.onAccent,
-                ) {
-                    Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+            if (!isArchive && hosts.any { it.canChange }) {
+                OnFloor(Modifier.align(Alignment.BottomEnd).padding(bottom = bottom)) {
+                    FloatingActionButton(
+                        start,
+                        Modifier.padding(end = 16.dp, bottom = 16.dp),
+                        containerColor = look.accent,
+                        contentColor = look.onAccent,
+                    ) {
+                        Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                    }
                 }
             }
         }
@@ -239,8 +262,10 @@ fun absence(host: Host): String? =
 @Composable
 private fun Missing(host: Host, showDevices: () -> Unit) {
     val seen = host.seen?.takeIf { host.connection == Connection.Away }
-    val last = seen?.let { "Last seen: ${time(it, System.currentTimeMillis())}" }
-    val text = listOfNotNull(absence(host), last).joinToString(" ")
+    val last = seen?.let { "Last seen: ${time(it, System.currentTimeMillis())}." }
+    // It can be that the phone is lost, and that it can't hear that.
+    val rest = "After such a long time, this phone doesn't keep its sessions. They come back with it."
+    val text = listOfNotNull(absence(host), last, rest.takeIf { last != null && host.isForgotten }).joinToString(" ")
     Row(
         Modifier.fillMaxWidth()
             .clickable(onClick = showDevices)
@@ -268,8 +293,9 @@ private fun Head(section: Section) {
     Text(name, padding.semantics { heading() }, style = style)
 }
 
+/** If somebody holds it, or taps on one that can't be opened, they [choose] what to do with it. */
 @Composable
-private fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: () -> Unit) {
+fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: (() -> Unit)?) {
     val look = look
     val isNews = session.isThere && (session.state == State.New || session.section == Section.NeedsYou)
     val isQuiet = !session.isThere || session.state == State.Damaged
@@ -279,7 +305,7 @@ private fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: ()
                 onLongClick = choose,
                 onLongClickLabel = "More",
                 // Nobody can read this one, but it can still be deleted.
-                onClick = if (session.damage == null) open else choose,
+                onClick = if (session.damage == null || choose == null) open else choose,
             )
             .heightIn(min = 60.dp)
             .padding(horizontal = 16.dp, vertical = 9.dp),

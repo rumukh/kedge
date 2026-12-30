@@ -52,14 +52,20 @@ pub enum Order {
     },
     /// Whether the user has seen what's new in a session.
     MarkRead { session: SessionKey, is_read: bool },
-    /// The session is gone for good after this, with everything that the user has written for it.
-    Delete { session: SessionKey },
+    /// The session is gone for good after this, with everything that the user has written for it. If they've
+    /// only heard that this `is_unsent`, nothing else goes.
+    Delete {
+        session: SessionKey,
+        is_unsent: bool,
+    },
     /// What the list of sessions should show.
     List {
         /// All of these words have to be in there. Without any, it's the usual list.
         search: String,
         /// How many of those that don't need the user.
         most: usize,
+        /// What the user has put away, instead of everything else.
+        is_archive: bool,
     },
     /// The user looks for a folder on this device. Without one, it's about those where somebody has
     /// worked before. [`Show::Folders`] has the answer.
@@ -97,6 +103,9 @@ pub enum Order {
     Toggle { session: SessionKey, row: u32 },
     /// Loads once more what a row is about.
     TryAgain { session: SessionKey, row: u32 },
+    /// The user wants to have all of the code that starts with this row. If the row is the last one of a
+    /// turn, it's what the agent has said there. [`Show::Copied`] follows.
+    Copy { session: SessionKey, row: u32 },
     /// What can be seen of a question at the moment.
     Watch {
         session: SessionKey,
@@ -166,6 +175,8 @@ pub enum Order {
     Detach { session: SessionKey, image: String },
     /// The user is writing this.
     Write { session: SessionKey, text: String },
+    /// They've written something for a session that doesn't exist any more, and it goes to this one.
+    MoveDraft { from: SessionKey, to: SessionKey },
     /// The user has sent it, so it isn't a draft any more.
     Send {
         session: SessionKey,
@@ -181,6 +192,8 @@ pub enum Order {
     ClosePanel { panel: PanelKey },
     /// They do something in it.
     InPanel { panel: PanelKey, what: Did },
+    /// Whether they say yes to [`Show::Asks`].
+    Confirm { number: u64, is_yes: bool },
 }
 
 /// A panel of an extension, in one session.
@@ -239,8 +252,9 @@ pub enum Did {
     },
     /// They want to see what's new.
     Refresh,
-    /// Whether they say yes to [`Panel::question`].
+    /// Whether they say yes to [`Panel::question`]. The number says to which one.
     Answer {
+        number: u64,
         is_yes: bool,
     },
     /// They have read [`Panel::failed`].
@@ -277,6 +291,9 @@ pub struct Seen {
 pub enum Show {
     /// All devices that are paired with this phone.
     Hosts { hosts: Vec<Host> },
+    /// Nothing that's from this device stays on the phone, also not on the screen. The user has forgotten
+    /// it, or the phone may be lost.
+    Forgotten { host: HostId },
     /// How pairing with another device goes.
     Pairing { state: Pairing },
     /// The whole list of sessions.
@@ -337,13 +354,29 @@ pub enum Show {
     Awake { is_needed: bool },
     /// The phone has done what an [`Order::Check`] was for.
     Checked,
-    /// The panels that extensions of this device have for each of its sessions.
-    Panels {
+    /// What extensions of this device have for each of its sessions.
+    Extensions {
         host: HostId,
         panels: Vec<PanelName>,
+        commands: Vec<CommandName>,
+    },
+    /// An extension says this after a command of the user.
+    Said {
+        host: HostId,
+        extension: String,
+        text: String,
+    },
+    /// It wants to know something before it does what the user wants.
+    Asks {
+        host: HostId,
+        number: u64,
+        extension: String,
+        question: String,
     },
     /// Everything about a panel that's open.
     Panel { panel: PanelKey, state: Box<Panel> },
+    /// This is for the clipboard.
+    Copied { text: String },
     /// An agent has something for the user to look at.
     Suggested { panel: PanelKey, title: String },
     /// Something didn't work. It's a sentence for the user.
@@ -364,6 +397,15 @@ pub struct PanelName {
     pub can_refresh: bool,
 }
 
+/// The user writes these into a prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandName {
+    /// Such as `todo.add`.
+    pub name: String,
+    pub title: String,
+}
+
 /// What the user sees of a panel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -380,12 +422,21 @@ pub struct Panel {
     /// Why the last thing that the user wanted didn't work.
     pub failed: Option<String>,
     /// The extension wants to know something before it does what the user wants.
-    pub question: Option<String>,
+    pub question: Option<Question>,
     pub is_refreshing: bool,
     /// The extension wants to know which keys the user presses.
     pub hears_keys: bool,
     /// What's in the fields, by their IDs.
     pub fields: BTreeMap<String, Field>,
+}
+
+/// What an extension asks in a panel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Question {
+    /// Another one for each question.
+    pub number: u64,
+    pub text: String,
 }
 
 /// Some rows of a panel. Those of long lists only come when somebody is about to see them.
@@ -442,6 +493,8 @@ pub struct Host {
     pub problem: Option<String>,
     /// When it was there for the last time, in milliseconds since 1970.
     pub seen: Option<i64>,
+    /// That's so long ago that nothing from there is kept here any more.
+    pub is_forgotten: bool,
     /// Its version of Sepulkit.
     pub version: Option<String>,
     pub alerts: Alerts,
@@ -523,6 +576,8 @@ pub struct List {
     pub sessions: Vec<Session>,
     /// How many more there are that aren't in here.
     pub more: usize,
+    /// How many the user has put away.
+    pub archived: usize,
     /// Some devices haven't said yet which sessions they have.
     pub is_coming: bool,
 }
@@ -632,6 +687,8 @@ pub struct Talk {
     pub is_gone: bool,
     /// The host is still sending it.
     pub is_coming: bool,
+    /// What's here is from then, in milliseconds since 1970, because the device isn't there.
+    pub since: Option<i64>,
     /// What the user should know before going on with it.
     pub notes: Vec<Note>,
     /// What goes on next to the agent.

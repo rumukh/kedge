@@ -41,7 +41,7 @@ use tokio::{
     runtime::{self, Handle, Runtime},
     sync::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
+        oneshot, watch,
     },
     task::JoinSet,
     time::{sleep, sleep_until, timeout},
@@ -206,12 +206,25 @@ impl Connector {
             extensions: reader::Reader::default(),
             notebook,
         };
-        self.spawn(connection);
-        self.spawn(follower.follow(client.clone(), events, answers));
+        let end = watch::Sender::new(false);
+        let (mut connected, following) = (end.subscribe(), end.subscribe());
+        self.spawn(async move {
+            let is_over = async { connected.wait_for(|is_over| *is_over).await.is_ok() };
+            tokio::select! {
+                () = connection => {}
+                true = is_over => {}
+            }
+        });
+        let follow = follower.follow(client.clone(), events, answers);
+        self.spawn(async move {
+            follow.await;
+            drop(following);
+        });
         let link = Link(Some(There {
             client,
             tokio: self.runtime.clone(),
             answered,
+            end: end.into(),
         }));
         (link, received)
     }
@@ -230,6 +243,8 @@ struct There {
     client: Client,
     tokio: Handle,
     answered: UnboundedSender<oneshot::Sender<()>>,
+    /// Whether it's [over](Link::end). Whatever still runs for it listens to this.
+    end: Arc<watch::Sender<bool>>,
 }
 
 impl Link {
@@ -305,6 +320,21 @@ impl Link {
     pub fn pause(&self, is_paused: bool) {
         if let Some(there) = &self.0 {
             there.client.pause(is_paused);
+        }
+    }
+
+    /// Ends the connection although others may still have this link, because nobody wants anything from
+    /// this host any more. Whatever waits for an answer gets [`Failure::Closed`]. Once the result is
+    /// ready, nothing comes from there any more, and the [`Notebook`] writes nothing.
+    pub fn end(&self) -> impl Future<Output = ()> + Send + use<> {
+        let end = self.0.as_ref().map(|there| there.end.clone());
+        if let Some(end) = &end {
+            end.send_replace(true);
+        }
+        async move {
+            if let Some(end) = end {
+                end.closed().await;
+            }
         }
     }
 
@@ -413,8 +443,6 @@ impl Follower {
             let due = self.notebook.as_ref().and_then(Notebook::due);
             let event = tokio::select! {
                 biased;
-                // The device was forgotten, for example. With this, the connection ends.
-                () = self.updates.closed() => return,
                 list = listing.arrives() => {
                     self.take_list(list, &mut listing, &client);
                     continue;
@@ -601,19 +629,46 @@ mod tests {
         can_go::<Link>();
     }
 
-    #[test]
-    fn the_threads_of_the_window_can_wait_too() {
-        let engine = Engine::start().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let options = Options {
+    /// There's no host in this folder.
+    fn alone(folder: &Path) -> Options {
+        Options {
             to: Target::Here {
-                place: Place::new(folder.path()).unwrap(),
+                place: Place::new(folder).unwrap(),
                 host: None,
             },
             name: "a test".into(),
             version: "1".into(),
             patience: Patience::HERE,
+        }
+    }
+
+    /// Otherwise, a phone would go on looking for a device that the user has forgotten.
+    #[test]
+    fn a_link_can_end_while_somebody_waits_for_an_answer() {
+        let engine = Engine::start().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let options = alone(folder.path());
+        let (link, mut updates) = engine.connector().connect(options, None);
+        let waiting = link.clone();
+        let request = async move { waiting.request::<Value>("ping", json!({})).await };
+        let request = engine.handle().spawn(request);
+        let end = async {
+            sleep(Duration::from_millis(50)).await;
+            assert!(!request.is_finished());
+            link.end().await;
+            while updates.recv().await.is_some() {}
+            request.await.unwrap()
         };
+        let answer = async { timeout(RETRY_LIST, end).await };
+        let answer = engine.runtime.block_on(answer);
+        assert!(matches!(answer, Ok(Err(Failure::Closed))));
+    }
+
+    #[test]
+    fn the_threads_of_the_window_can_wait_too() {
+        let engine = Engine::start().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let options = alone(folder.path());
         let (link, _updates) = engine.connector().connect(options, None);
         // Without Tokio, this would panic.
         let wait = link.with_tokio(async { sleep(RETRY_LIST).await });

@@ -31,6 +31,7 @@ class Networks(private val onChange: () -> Unit) : ConnectivityManager.NetworkCa
         val now = network to WAYS.filter(capabilities::hasTransport)
         if (now != last) {
             last = now
+            Log.i("phone", "the network is another one now")
             onChange()
         }
     }

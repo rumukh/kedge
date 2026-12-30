@@ -65,7 +65,8 @@ class Updates(
         /** Android wants to know from the user whether that's all right. */
         data class Asks(val release: Release, val question: Intent) : State
 
-        data class Failed(val problem: String) : State
+        /** [page] helps with it. */
+        data class Failed(val problem: String, val page: String? = null) : State
     }
 
     var state: State by mutableStateOf(State.Unknown)
@@ -154,7 +155,7 @@ class Updates(
             } catch (_: SerializationException) {
                 throw IOException("GitHub has said something that this app doesn't understand.")
             }
-        // The app comes a few minutes after everything else, and maybe not with every release.
+        // Maybe there's no app in it.
         val file = latest.files.find { it.name == NAME }
         return Release(
             version = if (file == null) "" else latest.tag.removePrefix("v"),
@@ -231,6 +232,11 @@ class Updates(
     private fun hear(answer: Intent) {
         val release = release ?: return
         val failed = PackageInstaller.STATUS_FAILURE
+        val unverified = answer.getIntExtra(WHY_UNVERIFIED, -1)
+        if (unverified >= 0) {
+            state = State.Failed(isUnverified(unverified))
+            return
+        }
         when (answer.getIntExtra(PackageInstaller.EXTRA_STATUS, failed)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 val question =
@@ -243,6 +249,7 @@ class Updates(
             PackageInstaller.STATUS_SUCCESS -> {}
             // The user doesn't want it now.
             PackageInstaller.STATUS_FAILURE_ABORTED -> state = State.Later(release)
+            PackageInstaller.STATUS_FAILURE_CONFLICT -> state = hasOtherKey(release)
             else -> {
                 val why = answer.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                 state = State.Failed("Android doesn't install it: ${why ?: "it doesn't say why"}")
@@ -250,8 +257,35 @@ class Updates(
         }
     }
 
+    /** Google wants to know every developer. In 2027, that begins to count for an app like this one. */
+    private fun isUnverified(why: Int) =
+        if (why == PackageInstaller.DEVELOPER_VERIFICATION_FAILED_REASON_NETWORK_UNAVAILABLE) {
+            "Android wants to ask Google about this app, and there's no connection for that."
+        } else {
+            "Android only installs apps whose developer is registered with Google. To allow others, go to " +
+                "Android's settings, System, Developer options, \"Allow apps from unverified developers\". " +
+                "That takes a day."
+        }
+
+    private fun hasOtherKey(release: Release) =
+        if ("-ci." in current) {
+            State.Failed(
+                "This version was only for tests, so the real one can't replace it. Open its page, remove " +
+                    "this app, and install the one from there. Then pair this phone again.",
+                release.about,
+            )
+        } else {
+            State.Failed(
+                "Somebody else has signed version ${release.version}, so Android doesn't install it. " +
+                    "Please don't do it by hand either, and tell us on GitHub."
+            )
+        }
+
     companion object {
         private const val ANSWER = "installed"
+
+        /** Only an Android that asks Google says this. */
+        private const val WHY_UNVERIFIED = "android.content.pm.extra.DEVELOPER_VERIFICATION_FAILURE_REASON"
 
         /** What the app is called among the files of a release. */
         private const val NAME = "sepulkit-android.apk"

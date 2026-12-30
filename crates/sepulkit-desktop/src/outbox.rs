@@ -340,6 +340,12 @@ impl Outbox {
         std::mem::take(&mut self.prompts)
     }
 
+    /// The link to the host [has ended](Link::end). So what was on its way there goes out again over the
+    /// next one. The host counts it once.
+    pub fn begin_again(&mut self) {
+        self.before.extend(self.going.take().map(|going| going.end));
+    }
+
     /// Ends everything. What was on its way has come to an end when the result is ready.
     pub fn close(&mut self) -> impl Future<Output = ()> + Send + use<> {
         self.give_back();

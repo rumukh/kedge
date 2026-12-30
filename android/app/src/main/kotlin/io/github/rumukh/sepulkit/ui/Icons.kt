@@ -27,6 +27,7 @@ enum class Icon(private val lines: String, private val isFilled: Boolean = false
     Closed("M6 4l4 4-4 4"),
     Open("M4 6l4 4 4-4"),
     Cross("M4.5 4.5l7 7M11.5 4.5l-7 7"),
+    Check("M3.5 8.4l3 3 6-6.8"),
     Warning("M8 2.8l5.8 10.4H2.2zM8 6.5v3M8 11.2v.4"),
     Info("M2.5 8a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0M8 7.4v3.4M8 5.1v.4"),
     Down("M8 3v10M4 9l4 4 4-4"),
