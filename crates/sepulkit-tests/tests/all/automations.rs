@@ -840,6 +840,16 @@ async fn whoever_takes_up_a_run_in_its_session_does_not_get_around_its_limit() {
     assert!(cost > before, "{cost}");
     assert!((1_000_000_000..1_200_000_000).contains(&cost), "{cost}");
     assert_eq!(of_day.nanos, cost);
+
+    // Once more would only cost another step, so they hear what to do instead.
+    let count = rig.requests().len();
+    let resume = json!({ "type": "chat/turnResume", "turnId": about(&run).turn });
+    let resume: StateAction = serde_json::from_value(resume).unwrap();
+    let refused = client.client.dispatch(&talk.chat, &resume).await;
+    let refused = refused.unwrap_err().to_string();
+    let expected = "limit of 1 credit a day. Raise that first, or wait until tomorrow.";
+    assert!(refused.contains(expected), "{refused}");
+    assert_eq!(rig.requests().len(), count);
 }
 
 /// The session of a run usually goes into the archive when the next one comes. But something else may go
@@ -1761,6 +1771,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
         let wish = GiveWork {
             channel: talk.session.clone(),
             is_new: false,
+            work: None,
         };
         let given = client.client.request::<FromAgent>(GIVE_WORK, wish);
         given.await.unwrap();

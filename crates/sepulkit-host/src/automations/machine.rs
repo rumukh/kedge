@@ -16,7 +16,10 @@
 //!   the new time. But not at once, because small computers wake up in 1970 and only then ask what
 //!   time it is.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
 use ahp_types::state::AutomationDefinition;
 use jiff::{SignedDuration, Timestamp, civil::Date};
@@ -695,6 +698,12 @@ impl Automation {
     pub fn is_at_limit(&self, now: Timestamp) -> bool {
         let limit = self.plan.as_ref().and_then(|plan| plan.limit);
         limit.is_some_and(|limit| self.cost_of_day(now) >= limit)
+    }
+
+    /// If it has, until when that counts, and what the user reads about it.
+    pub fn reached_limit(&self, now: Timestamp) -> Option<(Timestamp, Arc<str>)> {
+        let plan = self.plan.as_ref().filter(|_| self.is_at_limit(now))?;
+        Some((plan.end_of_day(now), at_limit(plan).into()))
     }
 
     /// From now on, nothing starts by itself any more. What's running goes on.
@@ -1647,11 +1656,11 @@ fn stopped(at: Timestamp) -> Ended {
     }
 }
 
+/// What to do about it, for whoever wants it to go on now.
+pub const RAISE_FIRST: &str = "Raise that first, or wait until tomorrow.";
+
 fn raise_first(plan: &Plan) -> String {
-    format!(
-        "{} Raise that first, or wait until tomorrow.",
-        at_limit(plan)
-    )
+    format!("{} {RAISE_FIRST}", at_limit(plan))
 }
 
 /// Why it doesn't go on today.

@@ -51,7 +51,7 @@ use uuid::Uuid;
 
 pub use self::{
     check::Check,
-    machine::{End, News, Why},
+    machine::{End, News, RAISE_FIRST, Why},
     show::subscribe,
     wish::{change, run_now},
 };
@@ -107,10 +107,11 @@ pub struct Automations {
     looks: Semaphore,
 }
 
-#[derive(Clone, Copy)]
 struct Known {
     run: Uuid,
     is_over: bool,
+    /// If its automation has reached its limit: until when that counts, and what the user reads about it.
+    limit: Option<(Timestamp, Arc<str>)>,
 }
 
 enum Message {
@@ -186,6 +187,15 @@ impl Automations {
         let run = self.runs().get(&prompt)?.run;
         let to = self.to_owner.clone();
         Some(Reporter { run, from, to })
+    }
+
+    /// Why the run with this prompt may not cost anything more today, if that's so. See
+    /// [`Catalogue::wait`] for whoever needs to be sure.
+    pub fn limit_of(&self, prompt: PromptId) -> Option<String> {
+        let now = self.now();
+        let runs = self.runs();
+        let (until, why) = runs.get(&prompt)?.limit.as_ref()?;
+        (now < *until).then(|| why.to_string())
     }
 
     /// Whether this prompt is from a run that isn't over.
@@ -459,17 +469,19 @@ impl Owner {
     }
 
     fn show(&self) {
-        let runs = self.machine.all.iter().flat_map(|it| &it.runs);
-        let known = runs.map(|run| {
-            let is_over = run.ended.is_some();
-            let known = Known {
-                run: run.id,
-                is_over,
-            };
-            (run.prompt, known)
+        let (hub, now) = (&self.host.hub, self.host.automations.now());
+        let known = self.machine.all.iter().flat_map(|it| {
+            let limit = it.reached_limit(now);
+            it.runs.iter().map(move |run| {
+                let known = Known {
+                    run: run.id,
+                    is_over: run.ended.is_some(),
+                    limit: limit.clone(),
+                };
+                (run.prompt, known)
+            })
         });
         *self.host.automations.runs() = known.collect();
-        let (hub, now) = (&self.host.hub, self.host.automations.now());
         self.host
             .automations
             .shown

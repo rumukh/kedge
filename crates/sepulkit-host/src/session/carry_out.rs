@@ -210,6 +210,7 @@ impl Open {
                 }
                 self.need_model()?;
                 let turn = names::prompt_id(&resume.turn_id);
+                self.may_resume(turn)?;
                 return self.pass_on(Input::Resume { turn });
             }
             StateAction::ChatDraftChanged(change) => {

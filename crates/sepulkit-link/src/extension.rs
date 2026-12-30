@@ -421,6 +421,9 @@ pub struct GiveWork {
     /// one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_new: bool,
+    /// See [`MessageExtra::work`]. If that one has reached its limit, the answer says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Uuid>,
 }
 
 /// Under [`META`] in the parameters of `createSession`.

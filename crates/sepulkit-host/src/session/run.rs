@@ -40,7 +40,7 @@ use super::{
     summary::{self, RunOf, Unseen},
 };
 use crate::{
-    automations::{ARCHIVED, DELETED, End, News, Reporter, Why, end_of, first_line},
+    automations::{ARCHIVED, DELETED, End, News, RAISE_FIRST, Reporter, Why, end_of, first_line},
     notices, prompts,
     rpc::Fault,
     show,
@@ -442,6 +442,32 @@ impl Open {
         }
         self.marks.archive_later = true;
         self.marks_have_changed();
+    }
+
+    /// Its agent is about to go on, and nothing of a run may do so that has reached its limit. The automation
+    /// says that as well, but if the host has just started, the model would have been asked by then. Blocks
+    /// for that moment.
+    pub fn look_at_limits(&mut self) {
+        let works = self.agent.agent().works();
+        if works.is_empty() {
+            return;
+        }
+        self.host.automations.shown.wait();
+        for work in works {
+            if let Some(message) = self.host.automations.limit_of(work) {
+                self.report(Input::Halt { work, message });
+            }
+        }
+    }
+
+    /// Why this turn can't be resumed now, if it's one of a run and that has reached its limit.
+    pub fn may_resume(&self, turn: PromptId) -> Result<(), Fault> {
+        let failed = self.agent.agent().failed();
+        let work = failed.filter(|(failed, _)| *failed == turn);
+        let limit = work.and_then(|(_, work)| self.host.automations.limit_of(work?));
+        limit.map_or(Ok(()), |limit| {
+            Err(Fault::invalid(format!("{limit} {RAISE_FIRST}")))
+        })
     }
 
     /// For a session that was just opened.

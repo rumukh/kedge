@@ -107,6 +107,16 @@ async fn the_limit_stops_everybody_who_works_for_a_run() {
     let stopped = end(start(&mut asks(&rig, "check", &steps)));
     stops_at_limit(&stopped, "Check");
     assert_eq!(rig.requests().len(), 3);
+    // Nobody else even begins, neither here nor there.
+    let sessions = client.list().await.len();
+    let more = prompt("Look again", &[say("Never.")]);
+    for more in [vec!["new", &more], vec!["prompt", OTHER, &more]] {
+        stops_at_limit(&end(start(&mut agent(&rig, "check", None, &more))), "Check");
+    }
+    assert_eq!(
+        (client.list().await.len(), rig.requests().len()),
+        (sessions, 3)
+    );
 
     extra(&mut check, |it| it.limit = Some(5));
     let higher = AutomationDefinitionPatch {

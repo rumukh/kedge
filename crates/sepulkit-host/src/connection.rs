@@ -41,7 +41,7 @@ use futures_util::{
 };
 use sepulkit_core::{
     agent::Stopped,
-    id::{ExecutionId, GrantId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, SessionId},
 };
 use sepulkit_link::{
     automations::{CHANGE_AUTOMATION, ChangeAutomation},
@@ -937,6 +937,10 @@ impl Client {
             extension::GIVE_WORK => {
                 let params: GiveWork = rpc::params(params)?;
                 let session = names::session_id(session_name(&params.channel)?);
+                let limit = |work| host.automations.limit_of(PromptId(work));
+                if let Some(limit) = params.work.and_then(limit) {
+                    return Err(Fault::invalid(limit));
+                }
                 if let Some(reply) = reply.take() {
                     let wish = Wish {
                         starts_agent: params.is_new,

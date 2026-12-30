@@ -686,7 +686,10 @@ impl Open {
         let is_held = self.agent.agent().is_on_hold();
         match handover.holds(&memory, self.id) {
             true if !is_held => self.report(Input::Hold),
-            false if is_held => self.report(Input::Release),
+            false if is_held => {
+                self.look_at_limits();
+                self.report(Input::Release);
+            }
             _ => {}
         }
         if self.agent.agent().status() == Status::Failed

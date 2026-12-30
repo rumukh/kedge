@@ -1,6 +1,10 @@
 //! Automations the way clients see them: AHP's `ahp-automations://` and `ahp-automation-run:`.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
 
 use ahp_types::{
     actions::{
@@ -55,6 +59,10 @@ pub struct Catalogue {
     is_there: watch::Sender<bool>,
 }
 
+/// If the host can't read them, something is wrong with the disk. Agents don't stand still for longer than
+/// this because of that.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
 /// Gives a client the list of all automations, or the state of this run. Right after the start of the host,
 /// this waits until it has read them, so that nobody thinks there are none.
 pub fn subscribe(host: &Arc<Host>, connection: ConnectionId, run: Option<Uuid>, to: Subscriber) {
@@ -74,6 +82,14 @@ pub fn subscribe(host: &Arc<Host>, connection: ConnectionId, run: Option<Uuid>, 
 impl Catalogue {
     fn lock(&self) -> MutexGuard<'_, Vec<Shown>> {
         self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Blocks until the host has read them, if it has only just started.
+    pub fn wait(&self) {
+        let start = Instant::now();
+        while !*self.is_there.borrow() && start.elapsed() < LONGEST_WAIT {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId, run: Option<Uuid>, to: Subscriber) {

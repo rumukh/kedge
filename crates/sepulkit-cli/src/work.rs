@@ -65,12 +65,9 @@ pub fn own_session() -> Option<String> {
     Some(Talk::new(&format!("ahp-session:/{id}")).session)
 }
 
-/// The run of an automation that this program was started for, if it was. Another device doesn't know it.
-fn own_work(link: &Link) -> Option<Uuid> {
-    let work = env::var(WORK_MARK)
-        .ok()
-        .filter(|_| link.there().is_none())?;
-    work.parse().ok()
+/// The run of an automation that this program was started for, if it was.
+fn own_work() -> Option<Uuid> {
+    env::var(WORK_MARK).ok()?.parse().ok()
 }
 
 /// Before an agent gives work to another one, its host has to agree, because this has to end somewhere.
@@ -79,7 +76,11 @@ pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
     let Some(channel) = own_session() else {
         return Ok(None);
     };
-    let wish = GiveWork { channel, is_new };
+    let wish = GiveWork {
+        channel,
+        is_new,
+        work: own_work(),
+    };
     if link.there().is_none() {
         return link.request(GIVE_WORK, wish).await.map(Some);
     }
@@ -487,7 +488,9 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
     }
     // This counts, so it comes last.
     if let Some(from) = giver(link, false).await? {
-        let (sender, work) = (from.starter.title, own_work(link));
+        // Another device doesn't know any runs from here.
+        let work = own_work().filter(|_| link.there().is_none());
+        let sender = from.starter.title;
         message["_meta"] = json!(extension::to_meta(&MessageExtra { sender, work }));
     }
     let action = match prompt.steers {

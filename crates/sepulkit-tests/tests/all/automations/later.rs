@@ -678,3 +678,51 @@ async fn a_reminder_that_waits_comes_back_from_the_archive_at_once() {
         }
     }
 }
+
+/// It's over and has reached its limit, but its tests hang, and their end would still wake the agent. Then
+/// the host dies, and they with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_has_just_started_knows_who_is_at_the_limit() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(SILENCE, "500")]);
+    let mut client = follow(&rig).await;
+    rig.hold("tests");
+    let hangs = Step {
+        credits: 1,
+        ..say("They hang.")
+    };
+    let steps = [say("I'm testing."), hangs, say("They're green.")];
+    let mut tests = define(&rig, "Tests", "every day at 9:00", &leaves("tests", steps));
+    extra(&mut tests, |it| it.limit = Some(1));
+    add(&client, "tests", tests).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "tests", 1).await;
+    assert_eq!(about(&run).said, "They hang.");
+    let count = rig.requests().len();
+    for _ in 0..5 {
+        rig.kill_host();
+        rig.start_host();
+        let mut client = follow(&rig).await;
+        let is_at_limit = |it: &Follower| {
+            let run = find(it, "tests")?.runs[0].clone();
+            matches!(run.lifecycle, AutomationRunLifecycle::Failed(_)).then_some(())
+        };
+        client.until("the failure at the limit", is_at_limit).await;
+        assert_eq!(rig.requests().len(), count);
+    }
+    // On the next day, somebody lets it go on.
+    set_clock(&rig, &on(5, "00:10:00"));
+    let mut client = follow(&rig).await;
+    let talk = talk_of(&run);
+    client.open(&talk, None).await;
+    let failed = client.chat(&talk).turns.last().unwrap().id.clone();
+    let resume = json!({ "type": "chat/turnResume", "turnId": failed });
+    act(&client, &talk.chat, resume).await;
+    assert_eq!(turn(&mut client, &talk, 3).await, "They're green.");
+    is_result(
+        &ran(&mut client, "tests", 1).await,
+        "They're green.",
+        3 + 50,
+    );
+}
