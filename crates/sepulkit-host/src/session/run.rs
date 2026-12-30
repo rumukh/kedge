@@ -252,7 +252,8 @@ impl Actor {
         if is_archived && !prompts::brings_back(&prompt.extra) {
             return vec![News::Gone(ARCHIVED.into())];
         }
-        let waits = match (open.waits_for_user(), open.waits_for_run()) {
+        let is_at_limit = open.host.automations.limit_of(prompt.id).is_some();
+        let waits = match (open.waits_for_user(), open.waits_for_run() || is_at_limit) {
             (true, _) => Some(Waits::User),
             (_, true) => Some(Waits::Trouble),
             _ => None,
@@ -591,6 +592,15 @@ impl Open {
             // It's still at work or waits for something, or it has come to another end since then.
             _ => return self.how_is(work),
         };
+        // Other agents may have used up the rest while it was waiting for the network.
+        if let Some(message) = self.host.automations.limit_of(work) {
+            let why = Why::Limit;
+            return vec![News::Ended {
+                how: End::Failed { why, message },
+                said: String::new(),
+                is_quiet: false,
+            }];
+        }
         let input = match failed {
             Some((turn, _)) => Input::Resume { turn },
             // Others have gone on here in the meantime. So it needs a turn of its own.

@@ -317,3 +317,48 @@ async fn nobody_goes_on_where_the_user_has_taken_over() {
     assert_eq!(rig.requests().len(), count);
     waits_for(&mut client, "check", Some(Waits::Command)).await;
 }
+
+/// The run waits until the network is there again, and the other agent, which had no trouble with it, uses up
+/// the rest in the meantime. So nobody asks the model once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_waits_for_the_network_can_come_to_its_limit() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(RETRIES, "0")]);
+    let mut client = follow(&rig).await;
+    rig.hold("ask");
+    rig.hold("look");
+    let fails = Step {
+        fail: 1,
+        error: Some(script::Failure::Connection),
+        ..say("It's fine.")
+    };
+    let ask = prompt("Ask", &[runs("ask"), fails]);
+    let mut ask = define(&rig, "Ask", "every day at 9:00", &ask);
+    extra(&mut ask, |it| it.limit = Some(1));
+    add(&client, "ask", ask.clone()).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("ask").await;
+    let asked = start(&mut asks(&rig, "ask", &[runs("look"), much()]));
+    rig.command("look").await;
+    rig.release("ask");
+    waits_for(&mut client, "ask", Some(Waits::Trouble)).await;
+    rig.release("look");
+    stops_at_limit(&end(asked), "Ask");
+    let count = rig.requests().len();
+    set_clock(&rig, &at("09:30:00"));
+    let run = ran(&mut client, "ask", 1).await;
+    let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
+        panic!("{run:?}");
+    };
+    assert_eq!(failed.error.error_type, "limit");
+    assert_eq!(rig.requests().len(), count);
+
+    extra(&mut ask, |it| it.limit = None);
+    let higher = AutomationDefinitionPatch {
+        meta: ask.meta,
+        ..Default::default()
+    };
+    update(&client, "ask", higher).await.unwrap();
+    assert_eq!(about(&ran(&mut client, "ask", 1).await).said, "It's fine.");
+}

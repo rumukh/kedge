@@ -697,6 +697,7 @@ impl Open {
         }
         if self.agent.agent().status() == Status::Failed
             && let Some(turn) = handover.turn_to_resume(&host, self.id)
+            && self.may_resume(turn).is_ok()
         {
             self.report(Input::Resume { turn });
         }
