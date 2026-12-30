@@ -569,6 +569,8 @@ async fn nothing_is_lost_while_sepulkit_changes_all_the_time() {
 struct Changes {
     wanted: AtomicU64,
     done: AtomicU64,
+    /// How often the user has wanted to go back.
+    back: AtomicU64,
     killed_supervisors: AtomicU64,
 }
 
@@ -593,6 +595,14 @@ impl Changes {
                 Talk::named(&format!("kills-{number}"))
             });
             let id = client.want(&name, talk.as_ref()).await;
+            if dice.percent(25) {
+                // The user doesn't want it after all, maybe while it's still on probation. It doesn't
+                // matter whether there's a version to go back to.
+                tokio::time::sleep(Duration::from_millis(dice.below(3_000))).await;
+                let back = &["versions", "back"];
+                tokio::task::block_in_place(|| world.sepulkit(&mut dice, false, back));
+                self.back.fetch_add(1, Ordering::Relaxed);
+            }
             let end = client.end_or(id, || world.is_over.load(Ordering::Relaxed));
             if end.await.is_some_and(|end| end.problem.is_none()) {
                 self.done.fetch_add(1, Ordering::Relaxed);
@@ -849,8 +859,10 @@ fn check(world: World, seen: &[Witness]) {
             let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
             let done = count(&changes.done);
             println!(
-                "{done} of {} versions counted in the end, and {} supervisors were killed",
+                "{done} of {} versions counted in the end, the user went back {} times, and {} \
+                 supervisors were killed",
                 count(&changes.wanted),
+                count(&changes.back),
                 count(&changes.killed_supervisors)
             );
             assert!(done > 0, "Sepulkit has never changed");
