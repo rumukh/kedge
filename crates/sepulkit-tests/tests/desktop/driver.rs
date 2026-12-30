@@ -386,7 +386,6 @@ impl Driver {
     }
 
     /// Fails if somebody would have to scroll to see it.
-    #[cfg(not(target_os = "macos"))]
     pub fn assert_visible(&mut self, id: impl Into<ElementId>) {
         let id = id.into();
         self.window(|window, cx| {
