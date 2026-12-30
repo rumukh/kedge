@@ -1382,6 +1382,7 @@ impl Open {
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
             import,
+            allows_all: None,
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
