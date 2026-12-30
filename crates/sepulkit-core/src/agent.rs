@@ -43,6 +43,10 @@
 //! [task](crate::tool::Background::Task) starts one, a [moment](Limits::gather) later, so that others
 //! can come along. The end of a [server](crate::tool::Background::Server) waits for the next prompt.
 //!
+//! Some tasks never end, because they hang, or because the model has taken a server for one. So the
+//! agent hears once that a task is [silent](Input::BackgroundSilent). From then on, it doesn't wait for
+//! that one any more.
+//!
 //! After a turn that was stopped or has failed, no end starts another one. Stopping a turn doesn't stop
 //! what goes on in the background, only [somebody](Stopped) who doesn't want that any more does. After a
 //! crash, all of it is gone, and nothing is started again, but the agent hears that, too. Only what one

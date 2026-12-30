@@ -629,7 +629,8 @@ const NO_FOLDER: &str =
     "The command didn't run, because its folder doesn't exist or can't be entered";
 
 /// What the agent has to know about the end of a command whose call has returned before. It gets this
-/// much later, and next to other things, so it has to say what it's about.
+/// much later, and next to other things, so it has to say what it's about. Users only see the first line
+/// at first, so that one says how it has ended.
 fn end_of(
     command: &Watched,
     ran: Result<Ran, Trouble>,
@@ -649,18 +650,24 @@ fn end_of(
         }
     };
     let meaning = ran.meaning(command.text(), &rest.text);
-    let (ended, how) = match ran.end {
-        // The agent hears why from somebody who knows that.
-        End::Stopped if !ran.survivors => ("was stopped", String::new()),
-        _ => {
-            let how = ran.how_it_ended(meaning, command.limit.get());
-            ("has ended", format!("{how}\n"))
+    let after = in_words(took);
+    let how = match ran.end {
+        End::Exited(code) => {
+            let code = exit_code(code, meaning);
+            format!("has ended after {after} with exit code {code}")
         }
+        End::TimedOut => {
+            let limit = command.limit.get().unwrap_or(took);
+            format!("was stopped after its limit of {} s", limit.as_secs_f64())
+        }
+        // The agent hears why from somebody who knows that.
+        End::Stopped => format!("was stopped after {after}"),
     };
+    let more = ran.what_else().map(|more| format!("{more}\n"));
     let text = format!(
-        "This {ended} after {}: {name}\n{}{how}{}",
-        in_words(took),
+        "This {how}: {name}\n{}{}{}",
         with_line_end(rest.text),
+        more.unwrap_or_default(),
         command.output().place(),
     );
     ToolOutcome {
@@ -669,6 +676,25 @@ fn end_of(
         details: ran.details(meaning, took, rest.file.as_deref()),
         ..ToolOutcome::default()
     }
+}
+
+/// The same for a task that has done hardly anything for a long time. It may hang. Or it's a server that
+/// the agent has taken for a task, and then everybody would wait for its end.
+fn silence_of(command: &Watched, id: &str) -> String {
+    let output = command.output();
+    let does_little = match command.used() {
+        Some(_) => ", but uses hardly any processor time",
+        None => "",
+    };
+    format!(
+        "This has printed nothing for {}: {}\n{}It's still running{does_little}. Find out if it still \
+         works. If it hangs, stop it: sepulkit running --stop {id}\nIf it's fine, for example because \
+         it's a server, there's nothing to do. You're told when it has ended.\n{}",
+        in_words(output.silence()),
+        in_short(command.text()),
+        with_line_end(output.latest(output::LAST)),
+        output.place(),
+    )
 }
 
 /// One line, to tell it from other commands.
@@ -719,25 +745,28 @@ impl Ran {
     /// The last lines of a result.
     fn how_it_ended(&self, meaning: Option<&str>, limit: Option<Duration>) -> String {
         let how = match self.end {
-            End::Exited(code) if code < -0xffff => {
-                format!("Exit code: {code} (0x{:08X})", code.cast_unsigned())
-            }
-            End::Exited(code) => match meaning {
-                Some(meaning) => format!("Exit code: {code} ({meaning})"),
-                None => format!("Exit code: {code}"),
-            },
+            End::Exited(code) => format!("Exit code: {}", exit_code(code, meaning)),
             End::TimedOut => {
                 let limit = limit.unwrap_or_default().as_secs_f64();
                 format!("The command was stopped after its limit of {limit} s.")
             }
             End::Stopped => "The command was interrupted.".into(),
         };
-        how + &match self.end {
-            _ if self.survivors => {
-                "\nSomething that the command had started didn't stop when it was told to.".into()
-            }
+        match (self.what_else(), self.end) {
+            (Some(more), _) => format!("{how}\n{more}"),
+            (None, End::Exited(_)) => how,
+            (None, _) => format!("{how} Everything it had started was stopped, too."),
+        }
+    }
+
+    /// A line about what else it had started, if there's something to say.
+    fn what_else(&self) -> Option<String> {
+        match self.end {
+            _ if self.survivors => Some(
+                "Something that the command had started didn't stop when it was told to.".into(),
+            ),
             End::Exited(_) => stopped_with_it(&self.left_running),
-            End::TimedOut | End::Stopped => " Everything it had started was stopped, too.".into(),
+            End::TimedOut | End::Stopped => None,
         }
     }
 
@@ -761,13 +790,22 @@ impl Ran {
     }
 }
 
+/// With what it means, if there's more to know.
+fn exit_code(code: i32, meaning: Option<&str>) -> String {
+    match meaning {
+        _ if code < -0xffff => format!("{code} (0x{:08X})", code.cast_unsigned()),
+        Some(meaning) => format!("{code} ({meaning})"),
+        None => code.to_string(),
+    }
+}
+
 /// Without this, an agent believes that its build goes on in the background, and promises to say when
 /// it's done.
-fn stopped_with_it(left_running: &[String]) -> String {
+fn stopped_with_it(left_running: &[String]) -> Option<String> {
     const MOST: usize = 5;
     const LONGEST: usize = 100;
     if left_running.is_empty() {
-        return String::new();
+        return None;
     }
     let mut names = Vec::new();
     for name in left_running.iter().take(MOST) {
@@ -779,11 +817,11 @@ fn stopped_with_it(left_running: &[String]) -> String {
     if left_running.len() > MOST {
         names.push("…".into());
     }
-    format!(
-        "\nStopped, because this command has ended: {}. If something has to go on, run it in a call of \
+    Some(format!(
+        "Stopped, because this command has ended: {}. If something has to go on, run it in a call of \
          its own, with `background`.",
         names.join(", ")
-    )
+    ))
 }
 
 fn changes(before: &Variables, after: Snapshot) -> Changes {

@@ -216,7 +216,7 @@ impl Supervised {
                 message => drop(to.send(message)),
             }
         };
-        let link = Link::start(place, instance, listener)?;
+        let link = Link::start(place, instance, None, listener)?;
         let _ = own_link.set(link.clone());
         Ok(Self {
             link,
@@ -234,8 +234,11 @@ impl Supervised {
             match self.messages.blocking_recv()? {
                 ToHost::Do {
                     order: Order::TakeOver,
+                    ..
                 } => break,
-                ToHost::Do { order: Order::End } => return None,
+                ToHost::Do {
+                    order: Order::End, ..
+                } => return None,
                 other => others.push(other),
             }
         }
@@ -250,7 +253,10 @@ async fn follow(host: Arc<Host>, before: Vec<ToHost>, mut messages: UnboundedRec
         handover::hear(&host, message).await;
     }
     while let Some(message) = messages.recv().await {
-        if let ToHost::Do { order: Order::End } = message {
+        if let ToHost::Do {
+            order: Order::End, ..
+        } = message
+        {
             return;
         }
         handover::hear(&host, message).await;

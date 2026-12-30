@@ -299,6 +299,7 @@ fn go_on_with(
         message: user("Go on."),
         delivery: Delivery::Queue,
         ended: None,
+        silent: None,
         model,
         extra: Value::Null,
         by: None,

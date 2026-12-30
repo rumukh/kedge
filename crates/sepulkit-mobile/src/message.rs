@@ -128,6 +128,21 @@ pub enum Order {
     UseModel { session: SessionKey, choice: Choice },
     /// The user has read this note.
     HideNote { session: SessionKey, text: String },
+    /// Stops this [`Command`] in the background, or all of them.
+    StopBackground {
+        session: SessionKey,
+        command: Option<String>,
+    },
+    /// The user looks at what this one prints. Without one, they don't any more.
+    ShowOutput {
+        session: SessionKey,
+        command: Option<String>,
+    },
+    /// The user has read that this one has ended.
+    HideEnd {
+        session: SessionKey,
+        command: String,
+    },
     /// Asks the host once more for a conversation that it couldn't show.
     Again { session: SessionKey },
     /// An image of this conversation is about to be seen. `most` is how many pixels its longer side
@@ -531,6 +546,8 @@ pub struct Session {
     /// Whether the user has seen everything in it.
     pub is_read: bool,
     pub is_archived: bool,
+    #[serde(default)]
+    pub background: InBackground,
     /// When something has happened in it, and when the last turn has started. In milliseconds since
     /// 1970.
     pub changed: i64,
@@ -569,6 +586,18 @@ pub enum State {
     Damaged,
 }
 
+/// The same as [`sepulkit_desktop::sessions::Background`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InBackground {
+    #[default]
+    Nothing,
+    /// Something goes on next to the agent.
+    Runs,
+    /// Something has ended that should have stayed.
+    HasEnded,
+}
+
 /// Everything about a conversation, except for its rows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -605,6 +634,8 @@ pub struct Talk {
     pub is_coming: bool,
     /// What the user should know before going on with it.
     pub notes: Vec<Note>,
+    /// What goes on next to the agent.
+    pub background: Option<Strip>,
     /// Prompts that the agent doesn't have yet, in the order in which it gets them.
     pub waiting: Vec<Waiting>,
 }
@@ -634,6 +665,34 @@ pub enum Way {
     Again,
     /// [Hide it](Order::HideNote).
     Hide,
+}
+
+/// The same as [`sepulkit_desktop::background::Strip`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Strip {
+    /// What there's to say about all of them.
+    pub head: Option<String>,
+    /// As long as the user doesn't want to see more, the head stands for those that are running.
+    pub can_fold: bool,
+    pub can_stop_all: bool,
+    pub commands: Vec<Command>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Command {
+    pub id: String,
+    pub line: String,
+    /// What it's for, or how it has ended. It can be empty.
+    pub about: String,
+    /// In milliseconds since 1970.
+    pub since: Option<i64>,
+    pub is_running: bool,
+    /// The user wants it to stop.
+    pub is_stopping: bool,
+    /// What it has printed lately, while the user [looks at it](Order::ShowOutput).
+    pub output: Option<String>,
 }
 
 /// A model, and what the user can choose about it.

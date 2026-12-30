@@ -304,6 +304,49 @@ fn a_prompt_says_who_has_written_it() {
     }
 }
 
+/// Users see how it was, and only the output if they want to.
+#[test]
+fn an_end_in_the_background_is_one_line() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Build it");
+    chat.command_in_background("cargo build", "task");
+    chat.say("I wait.");
+    let end = "This has ended after 18 s with exit code 1: `cargo build`\nerror in __init__\n  \
+               line 2\nIts output: /tmp/1.txt";
+    chat.note(end, json!({ "kind": "background" }));
+    chat.note("Outcome unknown.", json!({ "kind": "background" }));
+    chat.end(20_000);
+    chat.start(json!({ "text": end, "origin": { "kind": "systemNotification" } }));
+    follower.check(&chat);
+    let expected = [
+        "=> Build it",
+        "#> Done: Run cargo build (In the background) 3000 ms",
+        ":text I wait.",
+        ":> Done: This has ended after 18 s with exit code 1: cargo build",
+        ":Quiet Outcome unknown.",
+        ":Done claude-opus-5.6, 20 s",
+        "=> This has ended after 18 s with exit code 1: `cargo build` (Sepulkit) (Show all 4 lines)",
+        "#working",
+    ];
+    assert_eq!(show(&follower.document), expected);
+    for row in [6, 3] {
+        let key = follower.document.rows()[row].key;
+        let changes = follower.document.toggle(key);
+        follower.apply(changes);
+    }
+    let output = "error in __init__\n  line 2\nIts output: /tmp/1.txt";
+    let shown = show(&follower.document);
+    assert_eq!(shown[4], format!(",  detail {output}"));
+    assert_eq!(
+        shown[7..9],
+        [
+            "=> This has ended after 18 s with exit code 1: `cargo build` (Sepulkit)".to_owned(),
+            format!("> {output} (Sepulkit) (Show less)"),
+        ]
+    );
+}
+
 #[test]
 fn many_steps_become_a_group() {
     let mut chat = Chat::default();

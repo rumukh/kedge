@@ -877,17 +877,25 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
         assert_eq!(text(&outcome), expected);
         assert_eq!(fs::read_to_string(&file).unwrap().trim(), "first");
         assert_eq!(shell.ongoing().look(call).unwrap().output, "first\n");
+        let silence = shell.ongoing().silence_of(call).unwrap();
+        let [Part::Text(silence)] = &silence[..] else {
+            panic!("{silence:?}");
+        };
+        let start = format!("s: `{command}`\nfirst\nIt's still running");
+        assert!(silence.starts_with("This has printed nothing for "));
+        assert!(silence.contains(&start), "{silence}");
+        assert!(silence.contains(&format!("--stop {}\n", &id[id.len() - 6..])));
+        assert!(silence.ends_with(&*file.to_string_lossy()), "{silence}");
         assert_eq!(outcome.details["command"], command);
         assert_eq!(shell.ongoing().of(session.place(&shell).session), [call]);
 
         let end = end_of(&shell, call).await;
         let (said, details) = (text(&end), &end.details);
         let start = said.split_once(": ").unwrap().0;
-        assert!(start.starts_with("This has ended after ") && start.ends_with(" s"));
-        let expected = format!(
-            ": `{command}`\nsecond\nExit code: 3\nIts output: {}",
-            file.display()
+        assert!(
+            start.starts_with("This has ended after ") && start.ends_with(" s with exit code 3")
         );
+        let expected = format!(": `{command}`\nsecond\nIts output: {}", file.display());
         assert_eq!(said.strip_prefix(start), Some(&*expected));
         assert!(end.is_error && end.state.is_none());
         assert_eq!(
@@ -984,8 +992,14 @@ async fn a_call_can_be_told_to_let_go() {
             assert_eq!(outcome.background, Some(Background::Task));
             let end = text(&end_of(&shell, call).await);
             match limit {
-                None => assert!(end.contains("\nb\nExit code: 0\n"), "{end}"),
-                Some(_) => assert!(end.contains("after its limit of 4 s."), "{end}"),
+                None => assert!(
+                    end.contains("exit code 0: `echo a; ") && end.contains("\nb\n"),
+                    "{end}"
+                ),
+                Some(_) => assert!(
+                    end.starts_with("This was stopped after its limit of 4 s: "),
+                    "{end}"
+                ),
             }
         }
         // Most commands end by themselves in the last second that they get.

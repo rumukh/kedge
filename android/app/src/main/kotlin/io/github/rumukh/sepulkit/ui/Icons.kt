@@ -52,6 +52,7 @@ enum class Icon(private val lines: String, private val isFilled: Boolean = false
     Search("M3 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0M10 10l3.2 3.2"),
     Device("M2.5 3.5h11v7h-11zM6 13h4M8 10.5V13"),
     Stop("M5 4.4h6a.6.6 0 0 1 .6.6v6a.6.6 0 0 1-.6.6H5a.6.6 0 0 1-.6-.6V5a.6.6 0 0 1 .6-.6z", isFilled = true),
+    Start("M5.4 3.6v8.8L12.2 8z"),
     Clock("M2.6 8a5.4 5.4 0 1 0 10.8 0a5.4 5.4 0 1 0-10.8 0M8 5v3.2l2.1 1.3"),
     Folder("M2.5 12.5v-9h4L8 5.2h5.5v7.3z"),
     Share("M8 10V2.8M5 5.6l3-3 3 3M4.6 7.5H3.2v5.8h9.6V7.5h-1.4"),

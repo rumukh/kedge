@@ -91,6 +91,15 @@ pub enum Kind {
         is_in_text: bool,
     },
     Note(Note, About),
+    /// Something that went on in the background has ended.
+    Ended {
+        /// What it was, and how it has ended.
+        title: String,
+        /// The rest of the title, from this place on, is code.
+        code: Option<usize>,
+        /// The end of its output.
+        output: String,
+    },
     Failure {
         text: Rich,
         needs_sign_in: bool,
@@ -444,7 +453,7 @@ impl Item {
             Kind::Thought(thought) => thought.is_invisible(),
             Kind::Note(_, about) => matches!(about, About::Steering | About::News),
             Kind::Image { is_in_text, .. } => *is_in_text,
-            Kind::Call(_) | Kind::Failure { .. } => false,
+            Kind::Call(_) | Kind::Ended { .. } | Kind::Failure { .. } => false,
         }
     }
 
@@ -619,6 +628,33 @@ impl Item {
                     Content::Note(note.clone()),
                 )]
             }
+            Kind::Ended {
+                title,
+                code,
+                output,
+            } => {
+                let content = Content::Line(Line {
+                    what: What::Call(call::Status::Done),
+                    tool: Tool::Command,
+                    title: Rich::title(title),
+                    code: *code,
+                    note: String::new(),
+                    time: None,
+                    is_open: Some(is_open),
+                });
+                let mut rows = vec![row(Place::Line, Gap::Small, 0, content)];
+                if is_open {
+                    let is_open = |section| {
+                        let key = self.key(context.turn, Place::Detail(section, 0));
+                        context.open.contains(&key)
+                    };
+                    let details = call::output(output, is_open);
+                    rows.extend(detail_rows(details, |place, gap, detail| {
+                        row(place, gap, 1, Content::Detail(detail))
+                    }));
+                }
+                rows
+            }
             Kind::Failure {
                 text,
                 needs_sign_in,
@@ -775,6 +811,11 @@ impl Kind {
                     // It's normal that older parts of a long conversation are cleared or summarised.
                     _ => Tone::Quiet,
                 };
+                if extra == NoteExtra::Background
+                    && let Some(ended) = Self::ended(part.content.as_text())
+                {
+                    return ended;
+                }
                 let about = match extra {
                     NoteExtra::Steered => About::Steering,
                     NoteExtra::Unfinished => About::Unfinished,
@@ -827,10 +868,36 @@ impl Kind {
 }
 
 impl Kind {
+    /// `None` if there's nothing but one line. Then a note has more room for it.
+    fn ended(text: &str) -> Option<Self> {
+        let (first, output) = text.trim_end().split_once('\n')?;
+        let (title, code) = match first.strip_suffix('`').and_then(|it| it.split_once('`')) {
+            Some((before, command)) => {
+                let before = safe::title(before);
+                let title = format!("{before} {}", safe::title(command));
+                (title, Some(before.len() + 1))
+            }
+            None => (safe::title(first), None),
+        };
+        Some(Self::Ended {
+            title,
+            code,
+            output: output.to_owned(),
+        })
+    }
+
     /// For those that don't change on their own.
     fn says_the_same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Note(note, about), Self::Note(other, same)) => note == other && about == same,
+            (
+                Self::Ended { title, output, .. },
+                Self::Ended {
+                    title: other,
+                    output: same,
+                    ..
+                },
+            ) => title == other && output == same,
             (
                 Self::Failure {
                     text,

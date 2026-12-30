@@ -14,10 +14,10 @@ use sepulkit_desktop::{
 use sepulkit_link::{remote::invitation::Invitation, versions::Decision};
 use sepulkit_mobile::{
     message::{
-        Alerts, Attached, Change, Choice, Connection, Context, Did, Field, Folder, Folders, Host,
-        List, Model, Need, Note, Notice, NoticeKind, Order, Page, Pairing, Panel, PanelKey,
-        PanelName, Picture, Piece, Place, Ready, Section, Seen, Session, Show, State, Talk,
-        Waiting, Way, WayOut,
+        Alerts, Attached, Change, Choice, Command, Connection, Context, Did, Field, Folder,
+        Folders, Host, InBackground, List, Model, Need, Note, Notice, NoticeKind, Order, Page,
+        Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place, Ready, Section, Seen, Session,
+        Show, State, Strip, Talk, Waiting, Way, WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -218,6 +218,26 @@ fn orders() -> Vec<Order> {
             session: session.clone(),
             text: "An image is missing.".into(),
         },
+        Order::StopBackground {
+            session: session.clone(),
+            command: some("command-1"),
+        },
+        Order::StopBackground {
+            session: session.clone(),
+            command: None,
+        },
+        Order::ShowOutput {
+            session: session.clone(),
+            command: some("command-1"),
+        },
+        Order::ShowOutput {
+            session: session.clone(),
+            command: None,
+        },
+        Order::HideEnd {
+            session: session.clone(),
+            command: "command-1".into(),
+        },
         Order::Again {
             session: session.clone(),
         },
@@ -380,6 +400,9 @@ fn kind_of_order(order: &Order) -> usize {
             Did::See { .. } => 49,
             Did::Key { .. } => 50,
         },
+        Order::StopBackground { .. } => 51,
+        Order::ShowOutput { .. } => 52,
+        Order::HideEnd { .. } => 53,
     }
 }
 
@@ -471,6 +494,11 @@ fn shows() -> Vec<Show> {
         unsent: 1,
         is_read: state != State::New,
         is_archived: state == State::Quiet,
+        background: match state {
+            State::Works => InBackground::Runs,
+            State::Quiet => InBackground::HasEnded,
+            _ => InBackground::Nothing,
+        },
         changed: 1_798_500_000_000,
         started: 1_798_400_000_000,
         damage: (state == State::Damaged).then(|| "The file is damaged.".into()),
@@ -508,6 +536,31 @@ fn shows() -> Vec<Show> {
         is_gone: false,
         is_coming: true,
         notes: ways.map(note).into(),
+        background: Some(Strip {
+            head: some("2 in the background"),
+            can_fold: true,
+            can_stop_all: true,
+            commands: vec![
+                Command {
+                    id: "command-1".into(),
+                    line: "npm run dev".into(),
+                    about: "server".into(),
+                    since: Some(1_798_500_000_000),
+                    is_running: true,
+                    is_stopping: true,
+                    output: some("ready on port 5173"),
+                },
+                Command {
+                    id: "command-2".into(),
+                    line: "cargo test".into(),
+                    about: "has ended with exit code 1".into(),
+                    since: None,
+                    is_running: false,
+                    is_stopping: false,
+                    output: None,
+                },
+            ],
+        }),
         waiting: vec![Waiting {
             pictures: 2,
             id: "prompt-1".into(),
@@ -1311,7 +1364,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 50));
+    assert!(has_all(orders.iter().map(kind_of_order), 53));
     assert!(has_all(shows.iter().map(kind_of_show), 22));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.

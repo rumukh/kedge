@@ -253,6 +253,7 @@ impl Handover {
             model: None,
             by: None,
             ended: None,
+            silent: None,
             extra: Value::Null,
         });
         notes.collect()
@@ -671,6 +672,7 @@ pub async fn hear(host: &Arc<Host>, message: ToHost) {
     match message {
         ToHost::Do {
             order: Order::Pause,
+            ..
         } => {
             let has_task = {
                 let mut inner = handover.lock();
@@ -681,7 +683,9 @@ pub async fn hear(host: &Arc<Host>, message: ToHost) {
                 tokio::spawn(pause(host.clone()));
             }
         }
-        ToHost::Do { order: Order::GoOn } => {
+        ToHost::Do {
+            order: Order::GoOn, ..
+        } => {
             let has_task = {
                 let mut inner = handover.lock();
                 inner.is_pausing = false;

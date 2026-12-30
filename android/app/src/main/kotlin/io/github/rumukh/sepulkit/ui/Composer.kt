@@ -77,7 +77,10 @@ fun Composer(
         HorizontalDivider(color = look.border)
         about.onlyWatched?.let {
             val padding = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-            return@Column Text(it, padding, style = look.small)
+            return@Column Column(padding, Arrangement.spacedBy(12.dp)) {
+                about.background?.let { InBackground(it, conversation, canStop = false) }
+                Text(it, style = look.small)
+            }
         }
         Column(
             Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -87,6 +90,7 @@ fun Composer(
             if (!about.isNew) {
                 about.notes.forEach { NoteView(it, conversation, chooseModel, chooseFolder) }
             }
+            about.background?.let { InBackground(it, conversation, canStop = true) }
             about.waiting.forEach { WaitingPrompt(it) { conversation.takeBack(it) } }
             Field(conversation, about, attaching, chooseModel)
         }

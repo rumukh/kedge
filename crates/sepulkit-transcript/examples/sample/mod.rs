@@ -321,6 +321,16 @@ impl Chat {
         id
     }
 
+    /// A command that goes on after its call has returned.
+    pub fn command_in_background(&mut self, command: &str, kind: &str) -> String {
+        let id = self.plan("shell");
+        let arguments = json!({ "command": command, "background": kind });
+        self.run(&id, &format!("Run {command}"), arguments);
+        let output = "It goes on in the background.";
+        self.finish(&id, output, json!({ "ended": "goes_on" }), 3_000);
+        id
+    }
+
     /// A search that finds nothing. It says so with its exit code, and that's no failure.
     pub fn search_in_vain(&mut self, command: &str) -> String {
         let id = self.plan("shell");

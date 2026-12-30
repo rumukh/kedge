@@ -776,7 +776,7 @@ fn check(world: World, seen: &[Witness]) {
             let id = command_in(call["toolInput"].as_str().unwrap()).unwrap();
             let count = ledger.get(&id).copied().unwrap_or_default();
             match (ends.remove(&id), unheard.remove(&id)) {
-                (Some(end), false) if end.contains("Exit code: 0") => assert_eq!(count, (1, 1)),
+                (Some(end), false) if end.contains("with exit code 0") => assert_eq!(count, (1, 1)),
                 (Some(_), false) | (None, true) => {}
                 (end, _) => panic!("nobody knows how {id} has ended ({count:?}): {end:?}"),
             }

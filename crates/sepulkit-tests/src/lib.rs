@@ -46,6 +46,9 @@ pub const PATIENCE: &str = "SEPULKIT_TEST_PATIENCE";
 /// How many milliseconds something in the background can do nothing until it's stopped.
 pub const FORGET: &str = "SEPULKIT_TEST_FORGET";
 
+/// The same for something that the agent waits for, until the agent has to look at it.
+pub const SILENCE: &str = "SEPULKIT_TEST_SILENCE";
+
 /// How many milliseconds the app's process stays after its end, as if Windows was too busy to clean
 /// up after it.
 pub const STAYS: &str = "SEPULKIT_TEST_STAYS";

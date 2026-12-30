@@ -46,14 +46,15 @@ pub fn pipe(pipe: &Path) -> PathBuf {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
-    /// Waits for [`Order::TakeOver`].
+    /// Waits for [`Order::TakeOver`]. If it can take over commands, it does so from now on.
     Ready,
     TakingOver,
     /// Clients can connect, and agents work.
     Serving,
     /// Nothing new starts, but something is still running.
     Pausing,
-    /// Nothing runs any more, and everything is saved.
+    /// Everything is saved, and nothing runs any more that has to end with this host. What its
+    /// [`Heir`] can take may go on.
     Paused,
     /// It can't do its work, for this reason.
     Failed(String),
@@ -83,6 +84,11 @@ pub enum ToSupervisor {
         /// See [`Self::Proven`].
         #[serde(default)]
         is_proven: bool,
+        /// Where this host takes over the commands of another one, from [`Phase::Ready`] on. `None`
+        /// if it can't do that. If this is the same for all hosts, only a [new](NEW) one may use it:
+        /// an old host that crashes starts again while the next one is already waiting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        takes_commands: Option<PathBuf>,
     },
     Now {
         #[serde(deserialize_with = "or_default")]
@@ -146,12 +152,23 @@ pub enum Order {
     /// Opens the sessions and lets clients in. The version is on probation, unless the host is
     /// [trusted](ToHost::Trusted).
     TakeOver,
-    /// Starts nothing new, and says when nothing runs any more.
+    /// Starts nothing new, and says when nothing runs any more that its [`Heir`] can't take.
     Pause,
     /// There's no change after all.
     GoOn,
-    /// Stops what's running, closes everything and ends.
+    /// Gives what's running to its [`Heir`] or stops it, closes everything and ends.
     End,
+}
+
+/// The host that comes next. Commands can go on there, so nobody has to wait for them or to stop
+/// them. How they get there is up to the two hosts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Heir {
+    pub instance: Uuid,
+    pub process: Process,
+    /// Where it takes them over, see [`ToSupervisor::Hello`].
+    pub pipe: PathBuf,
 }
 
 /// To a host.
@@ -170,6 +187,14 @@ pub enum ToHost {
     /// All of these can come twice, because a supervisor that was started again says them again.
     Do {
         order: Order,
+        /// Comes with [`Order::Pause`] and [`Order::End`] if there's one. Whatever a newer version
+        /// makes of this, the order has to arrive.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "or_default"
+        )]
+        heir: Option<Heir>,
     },
     Ping {
         number: u64,
@@ -240,9 +265,16 @@ mod tests {
         let text = serde_json::to_string(&failed).unwrap();
         assert_eq!(text, r#"{"type":"now","phase":{"failed":"No disk."}}"#);
         assert_eq!(read(&text), failed);
-        assert_eq!(
-            serde_json::from_str::<ToHost>(r#"{"type":"sing"}"#).unwrap(),
-            ToHost::Unknown
-        );
+        let read = |text: &str| serde_json::from_str::<ToHost>(text).unwrap();
+        assert_eq!(read(r#"{"type":"sing"}"#), ToHost::Unknown);
+        let end = ToHost::Do {
+            order: Order::End,
+            heir: None,
+        };
+        let text = r#"{"type":"do","order":"end","heir":{"name":"Eve"}}"#;
+        assert_eq!(read(text), end);
+        // Without one, it's what older hosts know.
+        let text = serde_json::to_string(&end).unwrap();
+        assert_eq!(text, r#"{"type":"do","order":"end"}"#);
     }
 }

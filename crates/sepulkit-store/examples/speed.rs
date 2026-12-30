@@ -64,6 +64,7 @@ fn prompt() -> Input {
         extra: Value::Null,
         by: None,
         ended: None,
+        silent: None,
     })
 }
 
