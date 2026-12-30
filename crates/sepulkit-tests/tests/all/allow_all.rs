@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{Done, end, fine, json, new_session, sepulkit, start, talk},
+    extensions::{self, HOOKS, publish},
     pair::Pair,
     remote,
     rig::{Follower, Rig, Talk, calls, is_complete, text},
@@ -126,6 +127,24 @@ async fn nothing_asks_in_a_session_where_everything_is_allowed() {
     let ran = rig.ledger();
     let ran = ["a", "b", "c", "d"].map(|id| ran.get(id).copied().unwrap_or_default().0);
     assert_eq!(ran, [1, 1, 0, 0]);
+}
+
+/// Neither for a new privilege nor because one wants the user to look at something. But what it forbids
+/// is no question.
+#[tokio::test(flavor = "multi_thread")]
+async fn extensions_dont_ask_either() {
+    let (rig, mut client, talk) = extensions::start().await;
+    allow(&client, &talk.session, Some(true)).await.unwrap();
+    rig.file("hooks.ts", HOOKS);
+    client
+        .ask(&talk, &prompt("Watch me", &[publish("hooks.ts")]))
+        .await;
+    let run = |id: &str| call("run", json!({ "id": id }));
+    let steps = [run("maybe"), run("no"), say("Done."), say("Really done.")];
+    let turn = client.ask(&talk, &prompt("Do it", &steps)).await;
+    assert!(is_complete(&turn), "{turn:?}");
+    assert_eq!(rig.ledger().keys().collect::<Vec<_>>(), ["maybe"]);
+    assert_eq!(count_questions(&client), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

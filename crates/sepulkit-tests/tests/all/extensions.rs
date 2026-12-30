@@ -594,7 +594,7 @@ async fn an_extension_knows_what_keeping_the_cache_has_cost() {
     assert_eq!((all.len(), &all[0]["credits"]), (1, &json!(0.02)));
 }
 
-const HOOKS: &str = r#"
+pub const HOOKS: &str = r#"
 import { extension, sleep } from "sepulkit";
 export default extension({
   name: "hooks",
