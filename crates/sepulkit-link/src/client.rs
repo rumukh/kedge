@@ -71,6 +71,7 @@ use crate::{
     devices::{CHANGE_DEVICE, Rights},
     extension::{
         self, AddressesChanged, Dispatched, Identity, Introduction, LISTENING, Resume, Welcome,
+        ZONE_CHANGED, ZoneChanged,
     },
     extensions::ONLY_ONCE,
     pipe::{self, LONGEST_REQUEST, Lines, Stream, Traffic},
@@ -366,6 +367,8 @@ impl Client {
             told: None,
             rescue: None,
             brake: brake::Brake::new(),
+            own_zone,
+            zone: None,
         };
         let client = Self {
             orders,
@@ -509,6 +512,10 @@ struct Driver {
     /// Looks for another device, also while there's a connection that may be dead.
     rescue: Option<Rescue>,
     brake: brake::Brake,
+    /// Finds out in which time zone the user is now.
+    own_zone: fn() -> Option<String>,
+    /// The one that the host knows.
+    zone: Option<String>,
 }
 
 #[derive(Default)]
@@ -563,6 +570,12 @@ impl Connection {
 
     fn say_listening(&self) {
         let message = json!({ "jsonrpc": "2.0", "method": LISTENING, "params": {} });
+        self.outgoing.send(message.to_string());
+    }
+
+    fn say_zone(&self, time_zone: String) {
+        let params = ZoneChanged { time_zone };
+        let message = json!({ "jsonrpc": "2.0", "method": ZONE_CHANGED, "params": params });
         self.outgoing.send(message.to_string());
     }
 }
@@ -1075,6 +1088,12 @@ impl Driver {
                 if method == extension::DISPATCH {
                     self.last_dispatch += 1;
                     params["clientSeq"] = self.last_dispatch.into();
+                    // Whatever the user writes now goes by the clock that they see.
+                    let zone = (self.own_zone)().filter(|zone| self.zone.as_ref() != Some(zone));
+                    if let Some(zone) = zone {
+                        connection.say_zone(zone.clone());
+                        self.zone = Some(zone);
+                    }
                 }
 
                 Open {
@@ -1360,8 +1379,9 @@ impl Driver {
             connection,
             hello,
             channels,
+            zone,
         } = found;
-        (self.rescue, self.has_answers) = (None, false);
+        (self.rescue, self.has_answers, self.zone) = (None, false, zone);
         // Somebody may have lost interest since the greeting.
         let is_over = |channel: &&Uri| !self.channels.contains_key(*channel);
         let over = channels.iter().filter(is_over);
@@ -1379,21 +1399,23 @@ impl Driver {
 
     fn greeting(&self) -> Greeting {
         let channels: Vec<Uri> = self.channels.keys().cloned().collect();
-        let (method, params) = self.hello(channels.clone());
+        let zone = (self.own_zone)();
+        let (method, params) = self.hello(channels.clone(), zone.clone());
         let message = json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": params });
         Greeting {
             message: message.to_string(),
             channels,
+            zone,
         }
     }
 
-    fn hello(&self, subscriptions: Vec<Uri>) -> (&'static str, Value) {
+    fn hello(&self, subscriptions: Vec<Uri>, zone: Option<String>) -> (&'static str, Value) {
         let channel = ROOT_RESOURCE_URI.to_owned();
         if self.host.is_none() {
             let params = InitializeParams {
                 channel,
                 meta: extension::to_meta(&Introduction {
-                    time_zone: own_zone(),
+                    time_zone: zone,
                     rests: false,
                 }),
                 protocol_versions: VERSIONS.map(str::to_owned).into(),
@@ -1416,7 +1438,7 @@ impl Driver {
             meta: extension::to_meta(&Resume {
                 turns: turns.collect(),
                 host: self.host.as_ref().map(|host| host.identity.instance),
-                time_zone: own_zone(),
+                time_zone: zone,
             }),
             client_id: self.id.clone(),
             last_seen_server_seq: i64::try_from(self.seen).unwrap_or(i64::MAX),
@@ -1538,14 +1560,17 @@ struct Greeting {
     message: String,
     /// What the client wants to follow from then on.
     channels: Vec<Uri>,
+    /// The time zone that it says.
+    zone: Option<String>,
 }
 
 /// A connection over which the host has said hello.
 struct Found {
     connection: Connection,
     hello: Hello,
-    /// The same as in the [`Greeting`].
+    /// These are the same as in the [`Greeting`].
     channels: Vec<Uri>,
+    zone: Option<String>,
 }
 
 /// Says hello, and waits for the answer. `patience` is for silence: if a long state is on its way,
@@ -1581,6 +1606,7 @@ async fn greet(
         connection,
         hello,
         channels: greeting.channels,
+        zone: greeting.zone,
     })
 }
 
@@ -1736,6 +1762,8 @@ impl From<io::Error> for Problem {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use tokio::net::TcpListener;
 
     use super::*;
@@ -1795,7 +1823,11 @@ mod tests {
         }
 
         fn client_with(&self, silence: Duration) -> (Client, UnboundedReceiver<Event>) {
-            Client::start(Options {
+            Client::start(self.options(silence))
+        }
+
+        fn options(&self, silence: Duration) -> Options {
+            Options {
                 to: Target::There(self.laptop.clone()),
                 name: "a test".into(),
                 version: "1".into(),
@@ -1803,7 +1835,7 @@ mod tests {
                     silence,
                     answer: MOMENT,
                 },
-            })
+            }
         }
 
         async fn accept(&self) -> Line {
@@ -1907,6 +1939,52 @@ mod tests {
         assert_eq!(third.answer_until(asked).await.unwrap(), json!({}));
         assert!(matches!(second.0.next().await, Ok(Some(_))), "its greeting");
         assert!(!matches!(second.0.next().await, Ok(Some(_))), "it's over");
+    }
+
+    /// A laptop sleeps on a flight, and its connection goes on after that. What the user calls 9:00 then
+    /// is another one than before.
+    #[tokio::test]
+    async fn the_host_hears_when_the_user_has_travelled() {
+        static HAS_LANDED: AtomicBool = AtomicBool::new(false);
+        let far = Far::new().await;
+        let (client, _events, mut driver) = Client::new(far.options(MOMENT));
+        driver.own_zone = || match HAS_LANDED.load(Ordering::Relaxed) {
+            false => Some("Europe/Berlin".into()),
+            true => Some("America/New_York".into()),
+        };
+        tokio::spawn(driver.run(None));
+        let mut line = far.accept().await;
+        let hello = line.hear().await;
+        let about: Introduction =
+            extension::from_meta(hello["params"]["_meta"].as_object()).unwrap();
+        assert_eq!(about.time_zone.as_deref(), Some("Europe/Berlin"));
+        let answer = json!({ "jsonrpc": "2.0", "id": hello["id"], "result": {} });
+        line.say(&format!("{answer}\n")).await;
+
+        let mut said = Vec::new();
+        for has_landed in [false, true, true] {
+            HAS_LANDED.store(has_landed, Ordering::Relaxed);
+            let sent = client.request::<Value>(extension::DISPATCH, json!({}));
+            let mut sent = Box::pin(sent);
+            loop {
+                let message = tokio::select! {
+                    message = line.hear() => message,
+                    _ = &mut sent => break,
+                };
+                let method = message["method"].as_str().unwrap().to_owned();
+                if let Some(id) = message.get("id") {
+                    let answer = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                    line.say(&format!("{answer}\n")).await;
+                }
+                if method == ZONE_CHANGED {
+                    said.push(message["params"]["timeZone"].as_str().unwrap().to_owned());
+                } else if method == extension::DISPATCH {
+                    said.push("a prompt".into());
+                }
+            }
+        }
+        let expected = ["a prompt", "America/New_York", "a prompt", "a prompt"];
+        assert_eq!(said, expected);
     }
 
     /// Something goes wrong each time, right after the host has said hello. The two mustn't be busy

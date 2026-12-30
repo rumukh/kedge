@@ -4,7 +4,7 @@ use std::{fs, path::PathBuf, time::Duration};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, Focusable as _, Keystroke,
-    QuitMode, Window, WindowOptions, px, size,
+    QuitMode, WeakEntity, Window, WindowOptions, px, size,
 };
 use image::RgbaImage;
 use sepulkit_desktop::{
@@ -138,6 +138,13 @@ fn answer_with_images() -> Vec<Update> {
 fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     let key = SessionKey::new(&HostId::here(), world::SESSION);
     frame.open(key, window, cx);
+}
+
+/// Where the user changes an automation, without the page that's usually below it.
+fn open_change(automation: &str, frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    open(frame, window, cx);
+    let key = Key::new(&HostId::here(), automation);
+    Change::open(frame.hosts(), &WeakEntity::new_invalid(), &key, window, cx);
 }
 
 /// Two versions for the page with the settings. The folder goes with the result.
@@ -500,9 +507,7 @@ const SCENES: &[Scene] = &[
         updates: || with(finished(), world::automations()),
         there: nothing,
         then: |frame, window, cx| {
-            open(frame, window, cx);
-            let key = Key::new(&HostId::here(), "ahp-automation:/new-issues");
-            Change::open(frame.hosts(), &key, window, cx);
+            open_change("ahp-automation:/new-issues", frame, window, cx);
         },
         typed: "",
         keys: &[],
@@ -512,9 +517,7 @@ const SCENES: &[Scene] = &[
         updates: || with(finished(), world::automations()),
         there: nothing,
         then: |frame, window, cx| {
-            open(frame, window, cx);
-            let key = Key::new(&HostId::here(), "ahp-automation:/the-release-build");
-            Change::open(frame.hosts(), &key, window, cx);
+            open_change("ahp-automation:/the-release-build", frame, window, cx);
         },
         typed: "",
         keys: &[],

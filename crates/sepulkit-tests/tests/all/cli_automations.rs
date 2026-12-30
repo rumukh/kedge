@@ -3,14 +3,14 @@
 
 use ahp_types::state::AutomationEntry;
 use sepulkit_link::automations::{DefinitionExtra, EntryExtra};
-use sepulkit_tests::script::{prompt, say};
+use sepulkit_tests::script::{call, prompt, say};
 use serde_json::json;
 
 use crate::{
     cli::{self, end, fine, new_session, sepulkit, start},
     pair::Pair,
     raw::Raw,
-    rig::{Rig, turn_started},
+    rig::{Follower, Rig, Talk, text, turn_started},
 };
 
 const NEWS: &str = if cfg!(windows) {
@@ -115,6 +115,12 @@ fn the_user_can_do_everything_with_automations() {
 
     let paused = automation(&rig, &["pause", "News"]);
     assert!(paused.contains("\n  Paused.\n"), "{paused}");
+    // Another name doesn't switch it on again.
+    for (old, new) in [("News", "The news"), ("The news", "News")] {
+        let renamed = automation(&rig, &["change", old, "--name", new]);
+        assert!(renamed.starts_with(new), "{renamed}");
+        assert!(renamed.contains("\n  Paused.\n"), "{renamed}");
+    }
     let resumed = automation(&rig, &["resume", "News"]);
     assert!(resumed.contains("\n  Next: "), "{resumed}");
     assert_eq!(automation(&rig, &["remove", "news"]), "Removed: News\n");
@@ -157,6 +163,36 @@ fn an_automation_says_what_its_command_has_found() {
     assert!(broken.contains("nothing has changed"), "{broken}");
     let changed = automation(&rig, &["change", "Known", "--if", ""]);
     assert!(!changed.contains("Looks first"), "{changed}");
+
+    // Whoever only says how often it should look still waits for the same.
+    rig.file("news.txt", "");
+    add("Build", &["--once"]);
+    let changed = automation(&rig, &["change", "Build", "--when", "every 10 minutes"]);
+    let expected = "Build: every 10 minutes, until it has run once\n";
+    assert!(changed.starts_with(expected), "{changed}");
+}
+
+/// Its command can look for two minutes, and in the meantime, somebody removes it.
+#[test]
+fn nobody_waits_for_a_run_that_is_gone() {
+    let rig = Rig::with_host();
+    rig.file("go", "");
+    let look = match cfg!(windows) {
+        true => "while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }",
+        false => "while ! [ -e go ]; do sleep 0.05; done",
+    };
+    automation(
+        &rig,
+        &["add", "Slow", "--when", "every hour", "--if", look, "Look"],
+    );
+    std::fs::remove_file(rig.project().join("go")).unwrap();
+    let running = start(&mut rig.sepulkit(&["automation", "run", "Slow"]));
+    crate::rig::wait_until("the run", || !all(&rig)[0].runs.is_empty());
+    automation(&rig, &["remove", "Slow"]);
+    let done = end(running);
+    assert_eq!(done.code, 1, "{done:?}");
+    assert!(done.err.contains("isn't there any more"), "{done:?}");
+    rig.file("go", "");
 }
 
 /// It can go on in a session that knows everything about it. An agent means its own, unless it says
@@ -238,6 +274,44 @@ fn an_automation_can_go_on_in_a_session() {
     assert!(shown.contains(", with scripted-large\n"), "{shown}");
 }
 
+/// An agent tries out what it has set up for later. That goes on in its own session, and there, its own
+/// turn has to end first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_does_not_wait_for_itself() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    rig.hold("build");
+    let build = call("run", json!({ "id": "build" }));
+    let build = prompt("Build", &[build, say("Built.")]);
+    client.prompt(&talk, "build", &build).await.unwrap();
+    rig.command("build").await;
+    let agent = |arguments: &[&str]| {
+        let mut agent = rig.sepulkit(&[&["automation"], arguments].concat());
+        agent
+            .env("SEPULKIT_AGENT", "1")
+            .env("SEPULKIT_SESSION", talk.name());
+        let done = end(start(&mut agent));
+        assert_eq!(done.code, 0, "{done:?}");
+        done.out
+    };
+    let merge = prompt("Merge it", &[say("Merged.")]);
+    agent(&["add", "Merge", "--when", "tomorrow at 18:00", &merge]);
+    let said = agent(&["run", "Merge"]);
+    assert!(said.contains("If that's you, end your turn."), "{said}");
+    let shown = automation(&rig, &[]);
+    let expected =
+        "\n  It comes next in its session, after what the agent is doing there now. sepulkit show ";
+    assert!(shown.contains(expected), "{shown}");
+    rig.release("build");
+    client.end_of(&talk, "build").await;
+    let merged = |it: &Follower| {
+        let turn = it.chat(&talk).turns.get(1)?;
+        Some(text(turn)).filter(|text| !text.is_empty())
+    };
+    assert_eq!(client.until("the run", merged).await, "Merged.");
+}
+
 /// The agent is on a server that goes by another clock than its user.
 #[tokio::test(flavor = "multi_thread")]
 async fn nine_o_clock_is_the_one_of_the_user() {
@@ -268,14 +342,32 @@ async fn nine_o_clock_is_the_one_of_the_user() {
         "every day at 9:00",
         "Look",
     ];
-    let mut agent = rig.sepulkit(&add);
-    agent
-        .env("SEPULKIT_AGENT", "1")
-        .env("SEPULKIT_SESSION", talk.name());
-    assert!(agent.output().unwrap().status.success());
+    let agent = |arguments: &[&str]| {
+        let mut agent = rig.sepulkit(arguments);
+        agent
+            .env("SEPULKIT_AGENT", "1")
+            .env("SEPULKIT_SESSION", talk.name())
+            .env("SEPULKIT_TIME_ZONE", "Asia/Tokyo");
+        let done = end(start(&mut agent));
+        assert_eq!(done.code, 0, "{done:?}");
+        done.out
+    };
+    // It says the same time as the user, and whose time that is.
+    for said in [agent(&add), agent(&["automation"])] {
+        assert!(said.starts_with("Issues: every day at 9:00\n"), "{said}");
+        assert!(said.contains(" at 9:00 (Asia/Tokyo).\n"), "{said}");
+    }
     let trigger = serde_json::to_value(&all(&rig)[0].definition.triggers[0]).unwrap();
     assert_eq!(trigger["schedule"]["expression"], "0 9 * * *");
     assert_eq!(trigger["schedule"]["timeZone"], "Asia/Tokyo");
+
+    // A session that it starts works for the same user.
+    let said = agent(&["new", "--no-wait", "--json", "Look at the issues"]);
+    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+    let started = Talk::named(said["session"].as_str().unwrap());
+    client.open(&started, None).await;
+    let zone = client.extra(&started).time_zone;
+    assert_eq!(zone.as_deref(), Some("Asia/Tokyo"));
 }
 
 /// A server never sleeps, so that's where they belong.

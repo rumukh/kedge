@@ -42,6 +42,8 @@ struct Talk {
     is_repair: bool,
     started: Timestamp,
     cost: u64,
+    /// What it had cost when the user took it up again.
+    before: u64,
     ended: Option<End>,
 }
 
@@ -61,6 +63,12 @@ struct World {
     /// Sessions that were cleared up.
     tidied: Vec<Action>,
     starts: u32,
+    /// Why no session takes a prompt.
+    refuses: Option<String>,
+    /// The user has taken up an old run while another one is at work.
+    can_be_two: bool,
+    /// How often the clock was in 1970. That's another day, with a limit of its own.
+    other_days: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +97,9 @@ impl World {
             looks: 0,
             tidied: Vec::new(),
             starts: 0,
+            refuses: None,
+            can_be_two: false,
+            other_days: 0,
         }
     }
 
@@ -130,6 +141,14 @@ impl World {
 
     /// Changes what one has, as a client would.
     fn change(&mut self, id: &str, change: impl FnOnce(&mut AutomationDefinition)) {
+        self.try_change(id, change).unwrap();
+    }
+
+    fn try_change(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut AutomationDefinition),
+    ) -> Result<(), String> {
         let mut definition = self.host.find(id).unwrap().definition.clone();
         let look = DefinitionExtra::of(&definition).look;
         change(&mut definition);
@@ -144,7 +163,44 @@ impl World {
             needs_trust: false,
             printed: is_new.then(|| self.prints.clone().unwrap()),
         };
-        self.tell(Event::Change(Box::new(new))).unwrap();
+        self.tell(Event::Change(Box::new(new)))
+    }
+
+    /// The user goes on with a failed run in its session, and the host doesn't hear of it.
+    fn go_on_in_session(&mut self, run: &Run) {
+        let talk = self.talks.get_mut(&run.prompt).unwrap();
+        assert!(talk.ended.take().is_some());
+        (talk.started, talk.before) = (self.now, talk.cost);
+    }
+
+    fn take_up(&mut self, run: &Run) {
+        self.go_on_in_session(run);
+        for event in self.how_is(run) {
+            self.tell(event).unwrap();
+        }
+    }
+
+    /// The same for any that has failed.
+    fn take_up_one(&mut self, id: &str) {
+        let runs = self.host.find(id).into_iter().flat_map(|it| &it.runs);
+        // If the host has just died, it may already go on.
+        let has_ended = |run: &&Run| self.talks[&run.prompt].ended.is_some();
+        let mut failed = runs.filter(|run| run.has_failed()).filter(has_ended);
+        if let Some(run) = failed.next().cloned() {
+            self.can_be_two = true;
+            self.take_up(&run);
+        }
+    }
+
+    /// The clock has no battery, so it begins in 1970. After this time, somebody sets it.
+    fn begin_in_1970(&mut self, time: SignedDuration) {
+        let before = self.now;
+        self.now = Timestamp::UNIX_EPOCH;
+        self.other_days += 1;
+        self.start();
+        self.go_on(time);
+        self.now = before + time;
+        self.tick();
     }
 
     fn start(&mut self) {
@@ -207,11 +263,16 @@ impl World {
                 let Some(run) = run_of(&id, run) else {
                     return Vec::new();
                 };
+                if let Some(problem) = self.refuses.clone() {
+                    let news = News::Refused(problem);
+                    return vec![Event::Heard { run: run.id, news }];
+                }
                 self.talks.entry(run.prompt).or_insert(Talk {
                     automation: id,
                     is_repair: matches!(run.printed, Some(Err(_))),
                     started: self.now,
                     cost: 0,
+                    before: 0,
                     ended: None,
                 });
                 self.check();
@@ -228,7 +289,7 @@ impl World {
                 let talk = self.talks.get_mut(&run.prompt).unwrap();
                 talk.ended = None;
                 talk.started = self.now;
-                Vec::new()
+                self.how_is(&run)
             }
             Action::Halt(id, run) => {
                 let Some(run) = run_of(&id, run) else {
@@ -250,14 +311,18 @@ impl World {
     /// What the session of a run says about it.
     fn how_is(&self, run: &Run) -> Vec<Event> {
         let talk = &self.talks[&run.prompt];
-        let mut news = vec![News::Given, News::Cost(talk.cost)];
-        if let Some(how) = &talk.ended {
-            news.push(News::Ended {
-                how: how.clone(),
-                said: "That's it.".into(),
-                is_quiet: self.agent.is_quiet,
-            });
-        }
+        let cost = News::Cost(talk.cost);
+        let news = match &talk.ended {
+            None => [News::Given(None), cost],
+            Some(how) => [
+                cost,
+                News::Ended {
+                    how: how.clone(),
+                    said: "That's it.".into(),
+                    is_quiet: self.agent.is_quiet,
+                },
+            ],
+        };
         let heard = news
             .into_iter()
             .map(|news| Event::Heard { run: run.id, news });
@@ -276,7 +341,7 @@ impl World {
             let worked = worked.max(SignedDuration::ZERO);
             let is_done = worked >= self.agent.takes;
             let replies = worked.min(self.agent.takes).as_mins() as u64 + u64::from(is_done);
-            let more = replies * self.agent.cost;
+            let more = talk.before + replies * self.agent.cost;
             if more <= talk.cost && !is_done {
                 continue;
             }
@@ -338,7 +403,8 @@ impl World {
         for it in &self.host.all {
             let open = self.talks.values().filter(|talk| talk.automation == it.id);
             let open = open.filter(|talk| talk.ended.is_none()).count();
-            assert!(open <= 1, "{} runs {open} times at once", it.id);
+            let most = if self.can_be_two { 2 } else { 1 };
+            assert!(open <= most, "{} runs {open} times at once", it.id);
         }
     }
 
@@ -408,12 +474,7 @@ fn nothing_runs_twice_if_the_clock_is_wrong_for_a_moment() {
     world.add("every hour");
     world.go_on(SignedDuration::from_mins(130));
     assert_eq!(world.times("a").len(), 2);
-    let now = world.now;
-    world.now = Timestamp::UNIX_EPOCH;
-    world.start();
-    world.go_on(SignedDuration::from_mins(5));
-    world.now = now + SignedDuration::from_mins(5);
-    world.tick();
+    world.begin_in_1970(SignedDuration::from_mins(5));
     assert_eq!(world.times("a").len(), 2);
     world.go_on(SignedDuration::from_mins(60));
     assert_eq!(world.times("a").len(), 3);
@@ -541,7 +602,13 @@ fn a_single_time_waits_for_a_run_that_somebody_wanted() {
     world.go_on(SignedDuration::from_mins(59));
     let wish = |world: &mut World| {
         let (id, wish) = ("a".into(), "1".into());
-        world.tell(Event::Run { id, wish, by: None })
+        let (by, links) = (None, 0);
+        world.tell(Event::Run {
+            id,
+            wish,
+            by,
+            links,
+        })
     };
     wish(&mut world).unwrap();
     // Asked once more, it's still the same run.
@@ -598,7 +665,7 @@ fn after_an_outage_the_same_run_goes_on() {
     };
     world.add("tomorrow at 9:00");
     world.go_on_until(world.at("2027-01-05T12:00"));
-    let run = world.one().active().unwrap();
+    let run = world.one().under_way().next().unwrap();
     assert!(run.started.is_some());
     world.agent.how = End::Completed;
     // By now, it only tries once an hour.
@@ -756,7 +823,7 @@ fn in_its_only_run_it_can_get_another_one() {
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
     world.add("today at 13:00");
     world.go_on(SignedDuration::from_mins(61));
-    assert!(world.one().active().is_some());
+    assert!(world.one().under_way().next().is_some());
     let tomorrow = When::read("tomorrow at 13:00", &world.now.to_zoned(world.zone.clone()));
     let tomorrow = tomorrow.unwrap();
     world.change("a", |definition| {
@@ -775,7 +842,7 @@ fn in_its_only_run_it_can_get_another_one() {
         extra.once = true;
     });
     world.go_on_until(world.at("2027-01-12T16:01"));
-    assert!(world.host.find("b").unwrap().active().is_some());
+    assert!(world.host.find("b").unwrap().under_way().next().is_some());
     world.change("b", |definition| definition.enabled = true);
     world.go_on_until(world.at("2027-01-19T15:59"));
     assert_eq!(world.talks.len(), 3);
@@ -874,6 +941,7 @@ fn it_never_costs_more_than_it_may() {
         id: "a".into(),
         wish,
         by: None,
+        links: 0,
     };
     let problem = world.tell(by_hand).unwrap_err();
     assert!(problem.contains("its limit of 12 credits"), "{problem}");
@@ -889,9 +957,9 @@ fn it_never_costs_more_than_it_may() {
         }
     };
     world.change("a", set_limit(Some(11)));
-    assert_eq!(world.one().active(), None);
+    assert_eq!(world.one().under_way().next(), None);
     world.change("a", set_limit(Some(20)));
-    assert!(world.one().active().is_some());
+    assert!(world.one().under_way().next().is_some());
     world.go_on(SignedDuration::from_hours(1));
     assert_eq!(world.one().cost_of_day(world.now), 20 * CREDIT);
 
@@ -951,11 +1019,11 @@ fn only_a_higher_limit_continues_the_run_of_yesterday() {
         world.agent.takes = SignedDuration::from_mins(8);
         world.add_with("a", "every day at 13:00", |extra| extra.limit = Some(2));
         world.go_on(SignedDuration::from_hours(20));
-        assert_eq!(world.one().active(), None);
+        assert_eq!(world.one().under_way().next(), None);
         world.change("a", change);
         let limit = world.one().plan.as_ref().unwrap().limit;
         let is_higher = limit == Some(3 * CREDIT);
-        assert_eq!(world.one().active().is_some(), is_higher);
+        assert_eq!(world.one().under_way().next().is_some(), is_higher);
     }
 }
 
@@ -1005,7 +1073,10 @@ fn what_was_new_before_the_limit_is_known_after_it() {
     });
     world.prints = Ok("#5".into());
     world.go_on(SignedDuration::from_mins(30));
-    assert_eq!((world.talks.len(), world.one().active()), (1, None));
+    assert_eq!(
+        (world.talks.len(), world.one().under_way().next()),
+        (1, None)
+    );
     world.change("a", set_limit(Some(50)));
     world.go_on(SignedDuration::from_hours(2));
     assert_eq!(world.talks.len(), 1);
@@ -1021,7 +1092,7 @@ fn a_new_command_is_not_mistaken_for_the_old_one() {
     });
     world.prints = Ok("#5".into());
     world.go_on(SignedDuration::from_mins(12));
-    assert!(world.one().active().is_some());
+    assert!(world.one().under_way().next().is_some());
     world.prints = Ok("Issue 5".into());
     world.change("a", |definition| {
         let extra = DefinitionExtra {
@@ -1046,6 +1117,7 @@ fn whoever_removes_it_does_not_get_rid_of_the_limit() {
         id: "a".into(),
         wish: "1".into(),
         by: None,
+        links: 0,
     };
     assert!(world.tell(wish).is_err(), "nobody finds it any more");
     // The next host knows of it, too.
@@ -1087,7 +1159,7 @@ fn a_crash_loses_neither_a_higher_limit_nor_that_it_was_given_up() {
     };
     world.add("today at 13:00");
     world.go_on(SignedDuration::from_mins(90));
-    let run = world.one().active().unwrap().id;
+    let run = world.one().under_way().next().unwrap().id;
     let news = News::Ended {
         how: world.agent.how.clone(),
         said: String::new(),
@@ -1097,7 +1169,8 @@ fn a_crash_loses_neither_a_higher_limit_nor_that_it_was_given_up() {
     let expected = [Action::GiveUp("a".into(), run)];
     assert_eq!(world.host.step(now, ended).unwrap(), expected);
     let mut next = Machine::new(world.host.all.clone(), world.host.gone.clone());
-    assert_eq!(next.step(now, Event::Started).unwrap(), expected);
+    let again = next.step(now, Event::Started).unwrap();
+    assert_eq!(again[..1], expected);
 }
 
 #[test]
@@ -1105,7 +1178,7 @@ fn a_run_that_cannot_begin_is_a_failure() {
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
     world.add("every hour");
     for (index, news) in [
-        News::Busy,
+        News::Busy(Waits::User),
         News::Refused("There's no such folder.".into()),
         News::Gone("Its session was deleted.".into()),
     ]
@@ -1126,7 +1199,7 @@ fn a_run_that_cannot_begin_is_a_failure() {
         match index {
             // It waits for the session, and then tries again.
             0 => {
-                assert!(it.active().is_some());
+                assert!(it.under_way().next().is_some());
                 world.now = now + SHORTEST_PAUSE;
                 let again = world.host.step(world.now, Event::Tick).unwrap();
                 assert_eq!(again, [Action::Start("a".into(), run)]);
@@ -1135,7 +1208,7 @@ fn a_run_that_cannot_begin_is_a_failure() {
                     said: String::new(),
                     is_quiet: false,
                 };
-                heard(&mut world, News::Given);
+                heard(&mut world, News::Given(None));
                 heard(&mut world, end);
                 world.now = now;
             }
@@ -1245,6 +1318,455 @@ fn the_page_can_show_what_others_have_defined() {
     assert!(!world.one().definition.enabled);
 }
 
+/// A repair of the user is worth nothing if the reminder comes in a year.
+#[test]
+fn a_single_time_never_comes_back_a_year_later() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("tomorrow at 18:00");
+    world.change("a", |definition| definition.enabled = false);
+    world.go_on(SignedDuration::from_hours(48));
+    let go_on = |definition: &mut AutomationDefinition| definition.enabled = true;
+    let before = world.host.clone();
+    let problem = world.try_change("a", go_on).unwrap_err();
+    assert!(
+        problem.contains("it was due yesterday at 18:00"),
+        "{problem}"
+    );
+    assert_eq!(world.host, before);
+    // With another one, it can go on.
+    world.change("a", |definition| {
+        let now = "2027-01-06T12:00:00+01:00[Europe/Berlin]".parse().unwrap();
+        let when = When::read("today at 13:00", &now).unwrap();
+        shared::set_when(definition, &when, false);
+    });
+    world.go_on(SignedDuration::from_mins(30));
+    assert_eq!(world.talks.len(), 0, "it's still paused");
+    world.change("a", go_on);
+    world.go_on(SignedDuration::from_hours(1));
+    assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+}
+
+/// Its folder was missing, for example. Whoever has repaired that wants it now.
+#[test]
+fn what_could_not_begin_begins_when_the_user_wants_it() {
+    for (when, look) in [
+        ("today at 13:00", None),
+        ("every 10 minutes", Some("is-it-through".to_owned())),
+    ] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.add_with("a", when, |extra| {
+            (extra.look, extra.once) = (look, true);
+        });
+        world.prints = Ok("It's through.".into());
+        world.refuses = Some("There's no such folder.".into());
+        world.go_on(SignedDuration::from_mins(70));
+        assert_eq!(world.talks.len(), 0);
+        let problem = world.one().problem.clone();
+        assert_eq!(problem.as_deref(), Some("There's no such folder."));
+        world.refuses = None;
+        world.change("a", |definition| definition.enabled = true);
+        assert_eq!(world.talks.len(), 1);
+        world.go_on(SignedDuration::from_hours(2));
+        assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+    }
+}
+
+#[test]
+fn at_its_limit_go_on_does_not_mean_next_year() {
+    let start = || {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.agent.takes = SignedDuration::from_mins(8);
+        world.agent.cost = 3 * CREDIT;
+        world.add_with("a", "today at 13:00", |extra| extra.limit = Some(5));
+        world.go_on(SignedDuration::from_hours(3));
+        world
+    };
+    let mut world = start();
+    // By now, it has cost 6, so with a limit of 6 there's nothing left either.
+    for limit in [5, 6] {
+        let go_on = |definition: &mut AutomationDefinition| {
+            set_limit(Some(limit))(definition);
+            definition.enabled = true;
+        };
+        let problem = world.try_change("a", go_on).unwrap_err();
+        let expected = format!("its limit of {limit} credits a day. Raise that first");
+        assert!(problem.contains(&expected), "{problem}");
+        assert!(world.one().problem.is_some());
+    }
+    world.change("a", |definition| {
+        set_limit(Some(100))(definition);
+        definition.enabled = true;
+    });
+    world.go_on(SignedDuration::from_hours(1));
+    assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+
+    // On the next day, somebody wants it at another time. So the old run is over.
+    let mut world = start();
+    world.go_on(SignedDuration::from_hours(20));
+    let now = world.now.to_zoned(world.zone.clone());
+    let evening = When::read("today at 18:00", &now).unwrap();
+    world.change("a", |definition| {
+        shared::set_when(definition, &evening, false);
+        definition.enabled = true;
+    });
+    world.go_on(SignedDuration::from_hours(6));
+    assert_eq!(world.talks.len(), 1);
+    assert_eq!(world.one().problem, None);
+    world.agent.takes = SignedDuration::from_mins(2);
+    world.go_on(SignedDuration::from_hours(6));
+    assert_eq!((world.talks.len(), world.host.find("a")), (2, None));
+}
+
+/// "Look again every hour from now on", says the agent of a reminder.
+#[test]
+fn a_single_one_can_become_one_that_repeats() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("today at 13:00");
+    world.go_on(SignedDuration::from_mins(61));
+    assert!(world.one().under_way().next().is_some());
+    // The client sends what it knows: its only run has switched it off.
+    let now = world.now.to_zoned(world.zone.clone());
+    let hourly = When::read("every hour", &now).unwrap();
+    world.change("a", |definition| {
+        assert!(!definition.enabled);
+        shared::set_when(definition, &hourly, false);
+    });
+    world.go_on(SignedDuration::from_hours(3));
+    assert_eq!(world.talks.len(), 4);
+    assert!(world.one().definition.enabled);
+}
+
+/// The window may show a button for that, or an agent wants to be sure.
+#[test]
+fn whoever_lets_it_go_on_while_it_is_at_work_gets_no_second_run() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.agent.takes = SignedDuration::from_mins(30);
+    world.prints = Ok("It's through.".into());
+    world.add_with("a", "every 2 minutes", |extra| {
+        (extra.look, extra.once) = (Some("is-it-through".into()), true);
+    });
+    world.go_on(SignedDuration::from_mins(5));
+    world.change("a", |definition| definition.enabled = true);
+    assert!(!world.one().definition.enabled);
+    world.go_on(SignedDuration::from_hours(3));
+    assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+}
+
+/// Somebody has answered on Monday what an agent wanted to know on Friday, and then the network is gone for
+/// a moment.
+#[test]
+fn an_outage_begins_when_it_begins() {
+    let mut world = World::new("2027-01-01T12:00:00+01:00[Europe/Berlin]");
+    world.agent.takes = SignedDuration::from_hours(70);
+    world.agent.cost = 0;
+    world.add("today at 13:00");
+    world.go_on(SignedDuration::from_hours(70));
+    let outage = End::Failed {
+        why: Why::Outage,
+        message: "There's no connection.".into(),
+    };
+    world.agent.how = outage;
+    world.go_on(SignedDuration::from_mins(61));
+    let run = world.one().under_way().next().unwrap();
+    assert_eq!(run.waits, Some(Waits::Trouble));
+    assert_eq!(run.again, Some(world.at("2027-01-04T11:10")));
+    world.agent.how = End::Completed;
+    world.agent.takes = SignedDuration::from_mins(2);
+    world.go_on(SignedDuration::from_mins(15));
+    assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+    assert_eq!(world.tidied, [], "nobody had to hear of it");
+}
+
+/// The session shows the failure with a button. Whoever clicks on that shouldn't get around the limit
+/// without knowing it.
+#[test]
+fn a_run_that_is_taken_up_in_its_session_still_counts() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    let broken = End::Failed {
+        why: Why::Other,
+        message: "It's broken.".into(),
+    };
+    world.agent.how = broken.clone();
+    world.agent.takes = SignedDuration::from_mins(5);
+    world.add_with("a", "every hour", |extra| extra.limit = Some(60));
+    world.go_on_until(world.at("2027-01-04T13:10"));
+    let first = world.one().runs[0].clone();
+    assert!(first.has_failed());
+    assert_eq!(world.one().cost_of_day(world.now), 6 * CREDIT);
+
+    // Until it's over, the next one doesn't begin.
+    world.agent.how = End::Completed;
+    world.agent.takes = SignedDuration::from_mins(90);
+    world.take_up(&first);
+    world.go_on_until(world.at("2027-01-04T14:01"));
+    let it = world.one();
+    assert_eq!((it.runs.len(), it.under_way().count()), (1, 1));
+    let left_out = it.left_out.clone().unwrap();
+    assert_eq!(left_out.why, LeaveReason::Running);
+    assert_eq!(it.cost_of_day(world.now), 57 * CREDIT);
+    world.go_on_until(world.at("2027-01-04T14:30"));
+    let it = world.one();
+    assert_eq!((it.runs.len(), it.under_way().count()), (1, 0));
+    assert_eq!(it.cost_of_day(world.now), 60 * CREDIT);
+
+    // Also if there's a newer one by then. What comes of the old one says nothing about the automation.
+    world.agent.takes = SignedDuration::from_mins(2);
+    world.go_on_until(world.at("2027-01-05T00:30"));
+    let newest = world.one().runs[0].id;
+    assert_ne!(newest, first.id);
+    world.agent.how = broken;
+    world.agent.takes = SignedDuration::from_mins(20);
+    world.take_up(&first);
+    world.go_on_until(world.at("2027-01-05T00:55"));
+    let it = world.one();
+    assert_eq!((it.runs[0].id, it.failures), (newest, 0));
+    assert_eq!(it.cost_of_day(world.now), (3 + 21) * CREDIT);
+
+    // Whoever does that while a new one is at work wants both.
+    world.agent.how = End::Completed;
+    world.agent.takes = SignedDuration::from_mins(10);
+    world.go_on_until(world.at("2027-01-05T01:05"));
+    world.can_be_two = true;
+    world.take_up(&first);
+    assert_eq!(world.one().under_way().count(), 2);
+    world.go_on_until(world.at("2027-01-05T01:30"));
+    let it = world.one();
+    assert_eq!(it.under_way().count(), 0);
+    assert_eq!(it.cost_of_day(world.now), (3 + 21 + 2 * 11) * CREDIT);
+}
+
+/// If the host dies right after the session has gone on, the next one finds that out.
+#[test]
+fn the_next_host_knows_what_was_taken_up() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.agent.how = End::Failed {
+        why: Why::Outage,
+        message: "There's no connection.".into(),
+    };
+    world.agent.takes = SignedDuration::from_mins(5);
+    world.add_with("a", "every day at 13:00", |extra| extra.limit = Some(10));
+    world.go_on_until(world.at("2027-01-06T11:00"));
+    let run = world.one().runs[0].clone();
+    assert!(run.has_failed(), "it was given up");
+    world.agent.takes = SignedDuration::from_mins(50);
+    world.go_on_in_session(&run);
+    world.start();
+    world.go_on(SignedDuration::from_mins(40));
+    assert_eq!(world.one().cost_of_day(world.now), 10 * CREDIT);
+
+    // It only asks about the newest one. But if an old one costs something, it goes on.
+    world.agent.how = End::Completed;
+    world.agent.takes = SignedDuration::from_mins(5);
+    world.go_on_until(world.at("2027-01-07T14:00"));
+    assert_ne!(world.one().runs[0].id, run.id);
+    world.go_on_in_session(&run);
+    world.start();
+    world.go_on(SignedDuration::from_mins(2));
+    let old = world.one().run(run.id).unwrap();
+    assert!(old.ended.is_none(), "{old:?}");
+    assert_eq!(world.one().cost_of_day(world.now), (6 + 2) * CREDIT);
+}
+
+/// A look can take two minutes. By then, somebody else may have taken over the automation.
+#[test]
+fn only_what_it_is_about_ends_with_a_look() {
+    let lost = GrantId::new();
+    for (by, stops) in [(None, false), (Some(lost), true)] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        let mut new = world.new_one("a", "every hour", |extra| {
+            extra.look = Some("list-issues".into());
+        });
+        new.by = by;
+        world.tell(Event::Add(Box::new(new))).unwrap();
+        // The device wants to see something now, and then it's locked out.
+        let run = Event::Run {
+            id: "a".into(),
+            wish: "1".into(),
+            by: Some(lost),
+            links: 0,
+        };
+        let actions = world.host.step(world.now, run).unwrap();
+        let [Action::Look(_, look)] = actions[..] else {
+            panic!("{actions:?}");
+        };
+        let refuse = |world: &mut World, look| {
+            let why = NotLooked::NoRight("It may not do that.".into());
+            let refused = Event::NotLooked { look, why };
+            world.host.step(world.now, refused).unwrap();
+        };
+        // Nobody waits for this one any more.
+        refuse(&mut world, Uuid::now_v7());
+        assert!(world.one().look.is_some());
+        refuse(&mut world, look);
+        let it = world.one();
+        assert_eq!((it.look.is_some(), it.under_way().count()), (false, 0));
+        assert_eq!(it.definition.enabled, !stops);
+        assert_eq!(it.problem.is_some(), stops);
+    }
+}
+/// A small computer without a battery for its clock may wait for the right time for longer than ten
+/// minutes.
+#[test]
+fn nothing_is_used_up_if_the_clock_is_wrong_for_long() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("tomorrow at 18:00");
+    world.add_with("b", "every day at 9:00", |_| {});
+    world.go_on(SignedDuration::from_hours(24));
+    assert_eq!(world.times("b"), ["01-05 09:00"]);
+    world.begin_in_1970(SignedDuration::from_mins(20));
+    assert_eq!(world.times("a"), [""; 0]);
+    assert_eq!(world.times("b"), ["01-05 09:00"]);
+    world.go_on(SignedDuration::from_hours(24));
+    assert_eq!(world.host.find("a"), None);
+    assert_eq!(world.times("b"), ["01-05 09:00", "01-06 09:00"]);
+    assert_eq!(world.talks.len(), 3);
+}
+
+/// The session may already be taking the prompt at this moment.
+#[test]
+fn whoever_removes_it_while_it_starts_does_not_get_rid_of_the_limit_either() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add_with("a", "every hour", |extra| extra.limit = Some(5));
+    world.now = world.at("2027-01-04T13:00");
+    let start = world.host.step(world.now, Event::Tick).unwrap();
+    let [Action::Start(_, run)] = start[..] else {
+        panic!("{start:?}");
+    };
+    let now = world.now;
+    let mut step = |event| world.host.step(now, event).unwrap();
+    step(Event::Remove("a".into()));
+    let heard = |news| Event::Heard { run, news };
+    step(heard(News::Given(None)));
+    let halt = step(heard(News::Cost(5 * CREDIT)));
+    assert_eq!(halt, [Action::Halt("a".into(), run)]);
+
+    // If the host dies in between, the next one only wants to know whether it runs.
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("every hour");
+    world.now = world.at("2027-01-04T13:00");
+    world.host.step(world.now, Event::Tick).unwrap();
+    world
+        .host
+        .step(world.now, Event::Remove("a".into()))
+        .unwrap();
+    let mut next = Machine::new(world.host.all.clone(), world.host.gone.clone());
+    let actions = next.step(world.now, Event::Started).unwrap();
+    assert!(matches!(actions[..], [Action::Ask(..)]), "{actions:?}");
+}
+
+/// The user presses "Run now" and then changes where it runs, while its command still looks.
+#[test]
+fn a_run_goes_where_the_automation_goes_now() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add_with("a", "every hour", |extra| {
+        extra.look = Some("list-issues".into());
+    });
+    let run = Event::Run {
+        id: "a".into(),
+        wish: "1".into(),
+        by: None,
+        links: 0,
+    };
+    let actions = world.host.step(world.now, run).unwrap();
+    let mut new = world.new_one("a", "every hour", |extra| {
+        extra.look = Some("list-issues".into());
+        extra.session = Some("ahp-session:/one".into());
+    });
+    new.printed = Some(String::new());
+    let again = world.host.step(world.now, Event::Change(Box::new(new)));
+    let again = again.unwrap();
+    let ([Action::Look(_, old)], [Action::Look(_, look)]) = (&actions[..], &again[..]) else {
+        panic!("{actions:?} {again:?}");
+    };
+    assert_ne!(old, look);
+    let (look, printed) = (*look, Ok(String::new()));
+    let looked = Event::Looked { look, printed };
+    let started = world.host.step(world.now, looked).unwrap();
+    assert!(matches!(started[..], [Action::Start(..)]), "{started:?}");
+    let run = &world.one().runs[0];
+    assert_eq!((run.session.as_str(), run.is_own), ("one", false));
+}
+
+/// While it waits for the network, no agent works that could be stopped.
+#[test]
+fn a_lost_device_ends_what_waits_for_the_network() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    let lost = GrantId::new();
+    let mut new = world.new_one("a", "today at 13:00", |_| {});
+    new.by = Some(lost);
+    world.tell(Event::Add(Box::new(new))).unwrap();
+    world.agent.how = End::Failed {
+        why: Why::Outage,
+        message: "There's no connection.".into(),
+    };
+    world.go_on(SignedDuration::from_mins(65));
+    assert!(world.one().is_on(), "the user has to hear of it");
+    world.tell(Event::TakeBack(lost)).unwrap();
+    assert_eq!(world.one().problem.as_deref(), Some(NOT_ANY_MORE));
+    world.agent.how = End::Completed;
+    world.go_on(SignedDuration::from_hours(3));
+    assert!(world.one().runs[0].ended.is_some());
+    // Somebody else can take it over, and answers for it from then on.
+    world.change("a", |definition| definition.enabled = true);
+    assert_eq!(world.one().runs[0].by, None);
+    world.go_on(SignedDuration::from_mins(10));
+    assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+}
+
+/// The disk is full, for example.
+#[test]
+fn a_run_has_patience_with_trouble_but_not_for_ever() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("today at 13:00");
+    world.now = world.at("2027-01-04T13:00");
+    world.host.step(world.now, Event::Tick).unwrap();
+    let run = world.one().runs[0].id;
+    let trouble = |world: &mut World| {
+        let news = News::Trouble("The disk is full.".into());
+        let heard = Event::Heard { run, news };
+        assert_eq!(world.host.step(world.now, heard).unwrap(), []);
+    };
+    trouble(&mut world);
+    world.now += SignedDuration::from_hours(23);
+    trouble(&mut world);
+    let it = world.one();
+    let expected = (None, Some(Waits::Trouble));
+    assert_eq!((it.problem.clone(), it.runs[0].waits), expected);
+    // Until then, somebody asks again every now and then.
+    let mut asked = Vec::new();
+    it.ask(&mut asked);
+    assert_eq!(asked, [Action::Start("a".into(), run)]);
+    world.now += SignedDuration::from_hours(1);
+    trouble(&mut world);
+    assert_eq!(world.one().problem.as_deref(), Some("The disk is full."));
+    world.host.step(world.now, Event::Tick).unwrap();
+    world.change("a", |definition| definition.enabled = true);
+    world.go_on(SignedDuration::from_mins(10));
+    assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+}
+
+/// Other clients can say until when it goes on.
+#[test]
+fn what_was_missed_before_its_end_still_comes() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("every hour");
+    world.change("a", |definition| {
+        let end = serde_json::json!([{ "kind": "afterDate", "date": "2027-01-04T14:30:00Z" }]);
+        definition.disable_conditions = serde_json::from_value(end).unwrap();
+    });
+    world.sleep_until(world.at("2027-01-04T20:10"));
+    assert_eq!(world.times("a"), ["01-04 15:00 late"]);
+    world.go_on(SignedDuration::from_hours(5));
+    assert_eq!(world.times("a").len(), 1);
+    assert_eq!(
+        (world.one().definition.enabled, world.one().due),
+        (false, None)
+    );
+    let go_on = |definition: &mut AutomationDefinition| definition.enabled = true;
+    let problem = world.try_change("a", go_on).unwrap_err();
+    assert!(problem.starts_with("Its time is over."), "{problem}");
+}
+
 /// A small generator, so that a failure can be repeated.
 struct Dice(u64);
 
@@ -1284,22 +1806,28 @@ fn a_single_one_never_ends_in_silence() {
                 });
             }
             world.agent.takes = SignedDuration::from_mins(dice.roll(40) as i64);
-            world.agent.how = match dice.roll(4) {
-                0 => End::Failed {
-                    why: Why::Outage,
-                    message: "There's no connection.".into(),
-                },
+            let failed = |why, message: &str| End::Failed {
+                why,
+                message: message.into(),
+            };
+            world.agent.how = match dice.roll(6) {
+                0 | 1 => failed(Why::Outage, "There's no connection."),
+                2 => failed(Why::Other, "It's broken."),
                 _ => End::Completed,
             };
+            world.refuses = (dice.roll(6) == 0).then(|| "There's no such folder.".into());
             let id = ["a", "b"][dice.roll(2) as usize];
             let is_there = world.host.find(id).is_some_and(|it| !it.is_over);
             let now = world.now.to_zoned(world.zone.clone());
-            match dice.roll(9) {
+            match dice.roll(11) {
                 0 if is_there => {
                     let limit = Some(5 + dice.roll(40) as u32);
                     world.change(id, set_limit(limit));
                 }
-                1 if is_there => world.change(id, |definition| definition.enabled = true),
+                // It may be at its limit, or its time may be over.
+                1 if is_there => {
+                    let _ = world.try_change(id, |definition| definition.enabled = true);
+                }
                 2 if is_there => {
                     let when = match id {
                         "a" => "every 20 minutes, until it has run once",
@@ -1323,6 +1851,8 @@ fn a_single_one_never_ends_in_silence() {
                     let asleep = SignedDuration::from_mins(dice.roll(900) as i64);
                     world.sleep_until(world.now + asleep);
                 }
+                6 => world.take_up_one(id),
+                7 => world.begin_in_1970(SignedDuration::from_mins(dice.roll(30) as i64)),
                 _ => world.go_on(SignedDuration::from_mins(dice.roll(60) as i64)),
             }
             for id in ["a", "b"] {
@@ -1332,7 +1862,8 @@ fn a_single_one_never_ends_in_silence() {
                 match world.host.find(id) {
                     None => assert!(has_run, "{about}: it's gone, and it has never run"),
                     Some(it) => {
-                        let goes_on = it.definition.enabled || it.active().is_some() || it.is_over;
+                        let is_waiting = it.definition.enabled && it.due.is_some();
+                        let goes_on = is_waiting || it.is_busy() || it.is_over;
                         assert!(goes_on || it.problem.is_some(), "{about}: {it:?}");
                     }
                 }
@@ -1371,7 +1902,7 @@ fn whatever_happens_no_run_is_lost_and_none_comes_twice() {
             }
             world.agent.takes = SignedDuration::from_mins(dice.roll(30) as i64);
             let id = ["a", "b", "c"][dice.roll(3) as usize];
-            match dice.roll(11) {
+            match dice.roll(13) {
                 0 => {
                     let asleep = SignedDuration::from_mins(dice.roll(3000) as i64);
                     world.sleep_until(world.now + asleep);
@@ -1393,6 +1924,11 @@ fn whatever_happens_no_run_is_lost_and_none_comes_twice() {
                     };
                     extra.put_into(definition);
                 }),
+                6 => world.take_up_one(id),
+                // If it was just set back as well, things may come again, too.
+                7 if world.host.all.iter().all(|it| it.settled <= world.now) => {
+                    world.begin_in_1970(SignedDuration::from_mins(dice.roll(30) as i64));
+                }
                 _ => world.go_on(SignedDuration::from_mins(dice.roll(200) as i64)),
             }
             for it in &world.host.all {
@@ -1401,7 +1937,8 @@ fn whatever_happens_no_run_is_lost_and_none_comes_twice() {
                     .runs
                     .iter()
                     .filter_map(|run| match run.cause {
-                        Cause::Time { at, .. } => Some(at),
+                        // In 1970, the same times come each time.
+                        Cause::Time { at, .. } => Some(at).filter(|at| at.as_second() > 1 << 30),
                         Cause::Hand(_) => None,
                     })
                     .collect();
@@ -1411,9 +1948,11 @@ fn whatever_happens_no_run_is_lost_and_none_comes_twice() {
                 assert_eq!(times.len(), count, "{about}: the same time twice");
                 let most = u64::from(limit) * CREDIT;
                 for (day, cost) in &it.costs {
-                    // Its last reply may be a bit too much.
+                    // The last reply of each run may be a bit too much.
                     let over = cost.saturating_sub(most);
-                    assert!(over <= 32 * CREDIT, "{about}: {day} has cost {cost}");
+                    let runs = 1 + u64::from(world.can_be_two) + world.other_days;
+                    let is_fine = over <= runs * 32 * CREDIT;
+                    assert!(is_fine, "{about}: {day} has cost {cost}");
                 }
             }
         }
@@ -1423,7 +1962,12 @@ fn whatever_happens_no_run_is_lost_and_none_comes_twice() {
         world.agent.cost = 0;
         let latest = world.host.all.iter().map(|it| it.settled).max().unwrap();
         world.go_on_until(latest.max(world.now) + SignedDuration::from_hours(30));
-        while world.host.all.iter().any(|it| it.active().is_some()) {
+        while world
+            .host
+            .all
+            .iter()
+            .any(|it| it.under_way().next().is_some())
+        {
             world.go_on(SignedDuration::from_mins(1));
         }
         for it in &world.host.all {

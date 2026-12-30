@@ -285,6 +285,7 @@ impl Access {
                         folder,
                         is_remote,
                         arguments,
+                        before: &[],
                     };
                     // The host runs that one in the shell.
                     self.automations.why_ask(&call, |command, folder| {

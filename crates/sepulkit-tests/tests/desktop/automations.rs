@@ -45,6 +45,28 @@ pub const ALL: &[Test] = &[
         Part::start(&rig, "automations/asks").finish();
         assert_eq!(rig.ledger()["asks"], (1, 1));
     }),
+    (
+        "whoever_does_not_wait_for_a_change_still_hears_what_came_of_it",
+        || {
+            let rig = Rig::with_host();
+            let look = ["--if", "echo news"];
+            let add_it = [
+                "News",
+                "--when",
+                "every weekday at 9:00",
+                look[0],
+                look[1],
+                "News",
+            ];
+            add(&rig, &add_it);
+            let part = Part::start(&rig, "automations/closed");
+            rig.wait_for_file("closed");
+            rig.file("go", "");
+            part.finish();
+            let all = String::from_utf8(sepulkit(&rig, &[])).unwrap();
+            assert!(all.contains("Looks first: echo news"), "{all}");
+        },
+    ),
     // Elsewhere, nobody can go to another window without a person.
     #[cfg(windows)]
     ("only_a_run_with_a_result_disturbs_anybody", || {
@@ -92,6 +114,7 @@ pub fn play(part: &str) {
     match part {
         "automations/page" => play_with(use_the_page),
         "automations/asks" => play_with(answer_it),
+        "automations/closed" => play_with(close_it),
         #[cfg(windows)]
         "automations/away" => play_with(hear_of_it),
         "automations/there" => play_with(use_it_there),
@@ -263,6 +286,35 @@ async fn answer_it(app: &mut Driver) {
     app.until_dialog(false).await;
     app.answer(true).await;
     until_ran(app, "Careful").await;
+}
+
+/// The new command looks once before it's saved, and that can take two minutes.
+async fn close_it(app: &mut Driver) {
+    let slow = match cfg!(windows) {
+        true => "while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }; exit 3",
+        false => "while ! [ -e go ]; do sleep 0.05; done; exit 3",
+    };
+    app.until_there("automations").await;
+    app.press("ctrl-shift-r");
+    until_page(app).await;
+    app.click(button(app, "change", "News"));
+    app.until_there("save-automation").await;
+    app.wait(MOVE).await;
+    write_into(app, "Only if this command prints something new", slow);
+    app.press("ctrl-enter");
+    app.picture("saves");
+    app.press("escape");
+    app.until_gone("save-automation").await;
+    let problem = button(app, "problem", "News");
+    assert!(!app.is_there(problem.clone()));
+    app.wait(MOVE).await;
+    app.picture("closed");
+    tell_the_rig("closed");
+    app.until_there(problem.clone()).await;
+    let problem = app.label(problem);
+    assert!(problem.contains("exit code 3"), "{problem}");
+    app.until_enabled(button(app, "change", "News")).await;
+    app.picture("problem");
 }
 
 #[cfg(windows)]

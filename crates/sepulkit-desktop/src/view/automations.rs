@@ -5,13 +5,15 @@
 mod change;
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
 use gpui_kit::{
     Action as _, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FontWeight,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
@@ -57,8 +59,9 @@ pub struct AutomationsPage {
     /// They keep their places for as long as the user looks at them. Otherwise, a click could hit
     /// another one than the user means.
     order: Vec<Key>,
-    /// Their hosts are just doing something with these.
-    busy: HashSet<Key>,
+    /// Their hosts are just doing something with these. If that can take a while, this is what the user
+    /// sees.
+    busy: HashMap<Key, Option<&'static str>>,
     /// What didn't work the last time.
     problem: Option<(Key, SharedString)>,
     autostart: Entity<StartWithWindows>,
@@ -100,7 +103,7 @@ impl AutomationsPage {
         let mut page = Self {
             hosts,
             order: Vec::new(),
-            busy: HashSet::new(),
+            busy: HashMap::new(),
             problem: None,
             autostart,
             _clock: clock,
@@ -132,9 +135,10 @@ impl AutomationsPage {
     where
         F: Future<Output = Result<(), Failure>> + Send + 'static,
     {
-        if !self.busy.insert(key.clone()) {
+        if self.busy.contains_key(&key) {
             return;
         }
+        self.busy.insert(key.clone(), None);
         self.problem = None;
         let work = work(self.hosts.read(cx).get(&key.host).link.clone());
         let work = cx.background_spawn(work);
@@ -150,6 +154,18 @@ impl AutomationsPage {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// The user has closed the page where they've changed this one, but its host is still busy with that.
+    pub fn is_saving(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.busy.insert(key, Some("Saving the change…"));
+        cx.notify();
+    }
+
+    pub fn has_saved(&mut self, key: Key, problem: Option<SharedString>, cx: &mut Context<Self>) {
+        self.busy.remove(&key);
+        self.problem = problem.map(|problem| (key, problem));
         cx.notify();
     }
 
@@ -243,7 +259,7 @@ impl AutomationsPage {
             What::Run => self.run(key.clone(), cx),
             What::Pause => self.turn(key.clone(), false, cx),
             What::Resume => self.turn(key.clone(), true, cx),
-            What::Change => Change::open(&self.hosts, key, window, cx),
+            What::Change => Change::open(&self.hosts, &cx.weak_entity(), key, window, cx),
             What::Remove => self.ask_to_remove(key, window, cx),
         }
     }
@@ -268,6 +284,15 @@ fn quiet(text: impl Into<SharedString>, cx: &App) -> Div {
 /// Something that needs the user, or something that doesn't work.
 fn urgent(text: impl Into<SharedString>, state: State, cx: &App) -> Div {
     quiet(text, cx).text_color(color(state, cx))
+}
+
+/// Why something hasn't worked that the user has just wanted. A screen reader says it at once.
+fn failure(id: ElementId, problem: &SharedString, cx: &App) -> AnyElement {
+    let line = urgent(problem.clone(), State::Failed, cx)
+        .id(id)
+        .test_support();
+    let line = line.role(Role::Alert).aria_label(problem.clone());
+    line.into_any_element()
 }
 
 /// How it looks.
@@ -311,8 +336,10 @@ impl AutomationsPage {
         let mut lines = vec![self.head(key, &about, refusal.is_none(), cx)];
         lines.extend(Self::lines(key, &about, cx));
         lines.extend(refusal.map(|refusal| quiet(refusal, cx).into_any_element()));
+        let doing = self.busy.get(key).copied().flatten();
+        lines.extend(doing.map(|doing| quiet(doing, cx).into_any_element()));
         if let Some((_, problem)) = self.problem.as_ref().filter(|(it, _)| it == key) {
-            lines.push(urgent(problem.clone(), State::Failed, cx).into_any_element());
+            lines.push(failure(name("problem", key), problem, cx));
         }
         let lines = div().flex_1().min_w_0().flex().flex_col().children(lines);
         let row = div()
@@ -374,16 +401,16 @@ impl AutomationsPage {
             None => What::Run,
         };
         let turn = match about.is_on {
-            true => What::Pause,
-            false => What::Resume,
+            true => Some(What::Pause),
+            false => about.can_go_on.then_some(What::Resume),
         };
         // Whoever comes here because it has stopped wants it to go on.
-        let main = match about.note {
-            Some("stopped") => turn,
-            _ => first,
-        };
-        let all = [first, turn, What::Change, What::Remove];
+        let main = turn.filter(|_| about.note == Some("stopped"));
+        let main = main.unwrap_or(first);
+        let all = [Some(first), turn, Some(What::Change), Some(What::Remove)];
+        let all = all.into_iter().flatten();
         let all = all.map(|what| self.button(key, about, what, what == main, cx));
+        let all: Vec<_> = all.collect();
         let buttons = div()
             .flex_none()
             .flex()
@@ -410,7 +437,7 @@ impl AutomationsPage {
             .xsmall()
             .label(label)
             .accessibility_label(format!("{label}: {}", about.name))
-            .disabled(self.busy.contains(key))
+            .disabled(self.busy.contains_key(key))
             .on_click(pressed);
         let button = match is_main {
             true => button.outline(),
@@ -497,18 +524,24 @@ impl AutomationsPage {
         line.into_any_element()
     }
 
-    /// Whoever has just updated this computer may wonder where the ones of another device are.
+    /// Whoever has just updated this computer may wonder where the ones of another device are. The same
+    /// goes for a device that hasn't been there since this window was opened.
     fn without(&self, cx: &App) -> Vec<AnyElement> {
-        let hosts = self.hosts.read(cx).iter();
-        let hosts = hosts.filter(|host| host.lacks_automations && host.is_there(Instant::now()));
-        let lines = hosts.map(|host| {
-            let text = format!(
-                "Sepulkit{} is a version without automations. “Other devices” in the settings leads to \
-                 the latest one.",
-                host.on()
-            );
+        let (hosts, now) = (self.hosts.read(cx).iter(), Instant::now());
+        let lines = hosts.filter_map(|host| {
+            let text = match (host.is_there(now), host.refusal(now)) {
+                (true, _) if host.lacks_automations => format!(
+                    "Sepulkit{} is a version without automations. “Other devices” in the settings leads \
+                     to the latest one.",
+                    host.on()
+                ),
+                (false, Some(refusal)) if host.automations.is_none() => {
+                    format!("{refusal} So its automations are missing here.")
+                }
+                _ => return None,
+            };
             let line = quiet(text, cx).pt(cx.space(0.6));
-            line.into_any_element()
+            Some(line.into_any_element())
         });
         lines.collect()
     }

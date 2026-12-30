@@ -4,6 +4,7 @@
 //! variables: a command reports them when it ends, and the next one starts with them.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     env,
     fmt::Write,
@@ -26,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    AutomationCall, KnownAutomations, SESSION_MARK, arguments, call_check, failure,
+    AutomationCall, KnownAutomations, SESSION_MARK, ZONE_MARK, arguments, call_check, failure,
     irreversible::{Found, Situation, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
@@ -228,6 +229,7 @@ impl Shell {
     }
 
     fn check_at(&self, command: &str, at: &At) -> Option<String> {
+        let calls = RefCell::new(Vec::new());
         why_ask(
             command,
             &Situation {
@@ -239,12 +241,15 @@ impl Shell {
                 own_settings: &self.own_settings.get(),
                 look: at.look,
                 automation: &|folder, is_remote, arguments| {
+                    let before: Vec<_> = calls.borrow().clone();
+                    calls.borrow_mut().push(arguments.to_vec());
                     let call = AutomationCall {
                         session: Some(at.session),
                         project: at.project,
                         folder,
                         is_remote,
                         arguments,
+                        before: &before,
                     };
                     // The host will run it, so it doesn't have the variables of the agent.
                     let asks = self.automations.why_ask(&call, |command, folder| {
@@ -268,11 +273,13 @@ impl Shell {
 
     /// Why `sepulkit automation` may do something else than what was checked.
     fn why_unclear(&self, command: &str, arguments: &[String]) -> Option<String> {
-        if command.to_uppercase().contains(SESSION_MARK) {
-            // For another session, the command that looks first would run in another folder.
+        // For another session, the command that looks first would run in another folder.
+        let named = command.to_uppercase();
+        let mut marks = [SESSION_MARK, ZONE_MARK].into_iter();
+        if let Some(mark) = marks.find(|mark| named.contains(mark)) {
             return Some(format!(
-                "This is about automations and about `{SESSION_MARK}`, so Sepulkit can't tell for which \
-                 session they'd be."
+                "This is about automations and about `{mark}`, so Sepulkit can't tell in which session \
+                 or when they'd start an agent."
             ));
         }
         let is_changed = |argument: &String| argument.is_empty() || argument.contains('"');
@@ -407,6 +414,7 @@ struct Call {
     limit: Duration,
     session: SessionId,
     session_folder: PathBuf,
+    time_zone: Option<String>,
     state: State,
 }
 
@@ -431,6 +439,7 @@ impl Call {
             limit: limit.min(Duration::from_secs(24 * 60 * 60)),
             session: place.session,
             session_folder: place.folder.clone(),
+            time_zone: place.time_zone.clone(),
             state: state.and_then(Result::ok).unwrap_or_default(),
         })
     }
@@ -452,6 +461,7 @@ impl Call {
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
         variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
+        variables.insert(ZONE_MARK.into(), self.time_zone.clone());
         let begun = Instant::now();
         let ran = interpreter.run(
             &Command {

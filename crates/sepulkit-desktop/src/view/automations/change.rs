@@ -4,13 +4,14 @@ use std::time::Instant;
 
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{
             IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
         },
+        notification::Notification,
     },
     div,
 };
@@ -18,7 +19,7 @@ use jiff::Zoned;
 use sepulkit_link::automations::{EntryExtra, difference};
 use sepulkit_transcript::safe;
 
-use super::quiet;
+use super::{AutomationsPage, failure, quiet};
 use crate::{
     automations::{Key, Texts},
     devices::plain,
@@ -31,6 +32,8 @@ const LINES_OF_LOOK: (usize, usize) = (1, 5);
 
 pub struct Change {
     hosts: Entity<Hosts>,
+    /// The page below this one.
+    page: WeakEntity<AutomationsPage>,
     key: Key,
     /// What was in the fields at first.
     before: Texts,
@@ -42,7 +45,7 @@ pub struct Change {
     limit: Entity<InputState>,
     /// It has stopped by itself, so whoever changes something wants it to go on.
     has_stopped: bool,
-    saving: Option<Task<()>>,
+    is_saving: bool,
     problem: Option<SharedString>,
     /// The user has closed it.
     is_closed: bool,
@@ -50,7 +53,13 @@ pub struct Change {
 }
 
 impl Change {
-    pub fn open(hosts: &Entity<Hosts>, key: &Key, window: &mut Window, cx: &mut App) {
+    pub fn open(
+        hosts: &Entity<Hosts>,
+        page: &WeakEntity<AutomationsPage>,
+        key: &Key,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let host = hosts.read(cx).get(&key.host);
         let Some(entry) = host.automation(&key.automation) else {
             return;
@@ -59,8 +68,8 @@ impl Change {
         let before = Texts::of(entry, &Zoned::now());
         let has_stopped = EntryExtra::of(entry).problem.is_some();
         let title = format!("Change “{}”{on}", safe::title(&before.name));
-        let page =
-            cx.new(|cx| Self::new(hosts.clone(), key.clone(), before, has_stopped, window, cx));
+        let below = (hosts.clone(), page.clone());
+        let page = cx.new(|cx| Self::new(below, key.clone(), before, has_stopped, window, cx));
         window.open_dialog(cx, move |dialog, _, cx| {
             let width = cx.space(40.0);
             let (save, close) = (page.clone(), page.clone());
@@ -74,13 +83,13 @@ impl Change {
                     // It closes once it's saved.
                     false
                 })
-                .on_close(move |_, _, cx| close.update(cx, |page, _| page.is_closed = true))
+                .on_close(move |_, _, cx| close.update(cx, |page, cx| page.close(cx)))
                 .child(page.clone())
         });
     }
 
     fn new(
-        hosts: Entity<Hosts>,
+        (hosts, page): (Entity<Hosts>, WeakEntity<AutomationsPage>),
         key: Key,
         before: Texts,
         has_stopped: bool,
@@ -119,6 +128,7 @@ impl Change {
         subscriptions.extend(look_too.map(|look| cx.subscribe_in(look, window, Self::hear)));
         Self {
             hosts,
+            page,
             key,
             before,
             name,
@@ -127,7 +137,7 @@ impl Change {
             look,
             limit,
             has_stopped,
-            saving: None,
+            is_saving: false,
             problem: None,
             is_closed: false,
             _subscriptions: subscriptions,
@@ -165,8 +175,16 @@ impl Change {
         }
     }
 
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.is_closed = true;
+        if self.is_saving {
+            let key = self.key.clone();
+            let _ = self.page.update(cx, |page, cx| page.is_saving(key, cx));
+        }
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving.is_some() {
+        if self.is_saving {
             return;
         }
         self.problem = None;
@@ -194,21 +212,36 @@ impl Change {
         let (link, automation) = (host.link.clone(), self.key.automation.clone());
         let change = async move { link.change_automation(&automation, changes).await };
         let change = cx.background_spawn(change);
-        self.saving = Some(cx.spawn_in(window, async move |this, cx| {
-            let done = change.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.saving = None;
-                match done {
-                    // Otherwise, that would be the page below.
-                    Ok(()) if this.is_closed => {}
-                    Ok(()) => window.close_dialog(cx),
-                    Err(problem) => {
-                        this.problem = Some(plain(&problem.to_string()).into());
-                    }
+        self.is_saving = true;
+        let (page, key) = (self.page.clone(), self.key.clone());
+        let saving = cx.spawn_in(window, async move |this, cx| {
+            let problem = change.await.err();
+            let problem = problem.map(|it| SharedString::from(plain(&it.to_string())));
+            let is_open = this.update_in(cx, |this, window, cx| {
+                this.is_saving = false;
+                if this.is_closed {
+                    return false;
+                }
+                this.problem = problem.clone();
+                if problem.is_none() {
+                    window.close_dialog(cx);
                 }
                 cx.notify();
+                true
             });
-        }));
+            if is_open.unwrap_or(false) {
+                return;
+            }
+            // The user hasn't waited for it. So the page below says what has come of it.
+            let shown = page.update(cx, |page, cx| page.has_saved(key, problem.clone(), cx));
+            if let (Err(_), Some(problem)) = (shown, problem) {
+                let _ = cx.update(|window, cx| {
+                    window.push_notification(Notification::error(problem), cx);
+                });
+            }
+        });
+        // A new command may look for two minutes, and somebody has to hear if it doesn't work.
+        saving.detach();
     }
 }
 
@@ -279,24 +312,24 @@ impl Render for Change {
                     .child(Input::new(&self.limit).small().aria_label(LIMIT)),
             )
             .child(quiet("credits a day. If it's empty, there's no limit.", cx));
-        let is_saving = self.saving.is_some();
         let save = Button::new("save-automation")
             .small()
             .primary()
-            .label(match (is_saving, self.has_stopped) {
+            .label(match (self.is_saving, self.has_stopped) {
                 (true, _) => "Saving…",
                 (false, true) => "Save and go on",
                 (false, false) => "Save",
             })
-            .disabled(is_saving)
+            .disabled(self.is_saving)
             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
         let cancel = Button::new("cancel-automation")
             .small()
             .ghost()
-            .label("Cancel")
+            // The host is at it already.
+            .label(if self.is_saving { "Close" } else { "Cancel" })
             .on_click(|_, window, cx| window.close_dialog(cx));
-        let problem = self.problem.clone();
-        let problem = problem.map(|it| quiet(it, cx).text_color(cx.theme().danger));
+        let problem = self.problem.as_ref();
+        let problem = problem.map(|it| failure("why-not-saved".into(), it, cx));
         div()
             .w_full()
             .flex()

@@ -320,9 +320,11 @@ fn a_command_that_looks_first_is_checked_like_all_others() {
                 "sepulkit automation change News 'git push --force'",
                 "The command that looks first: `git push --force` can remove commits from the server.",
             ),
+            ("sepulkit automation change News 'sepulkit list'", ""),
             (
-                "sepulkit automation add News 'sepulkit automation add More; echo a'",
-                "It goes on for ever. The command that looks first: It goes on for ever.",
+                "sepulkit automation change News 'sepulkit.exe --on server new \"Go on\"'",
+                "The command that looks first: It runs again and again and uses Sepulkit itself. So it \
+                 could start agents each time, and nobody would count that.",
             ),
         ] {
             assert_eq!(ask(command, &place), expected, "{command}");
@@ -344,6 +346,13 @@ fn a_command_that_looks_first_is_checked_like_all_others() {
                 on(
                     "$env:Sepulkit_Session = 'x'; sepulkit automation change News 'echo a'",
                     "SEPULKIT_SESSION=x sepulkit automation change News 'echo a'",
+                ),
+                true,
+            ),
+            (
+                on(
+                    "$env:SEPULKIT_TIME_ZONE = 'UTC'; sepulkit automation change News 'echo a'",
+                    "SEPULKIT_TIME_ZONE=UTC sepulkit automation change News 'echo a'",
                 ),
                 true,
             ),
@@ -625,18 +634,23 @@ async fn folder_and_variables_carry_over() {
 }
 
 #[tokio::test]
-async fn a_command_knows_its_session_and_nothing_can_change_that() {
+async fn a_command_knows_its_session_and_its_user_and_nothing_can_change_that() {
     let _turn = turn().await;
     for shell in shells() {
         let mut session = Session::new();
         let id = session.place(&shell).session.to_string();
-        for _ in 0..2 {
+        for zone in ["", "", "Asia/Tokyo", "Asia/Tokyo"] {
+            if !zone.is_empty() {
+                session.set_time_zone(zone);
+            }
             let command = on(
-                "$env:SEPULKIT_SESSION; $env:SEPULKIT_SESSION = 'x'",
-                "echo $SEPULKIT_SESSION; export SEPULKIT_SESSION=x",
+                "\"$env:SEPULKIT_SESSION, $env:SEPULKIT_TIME_ZONE\"; \
+                 $env:SEPULKIT_SESSION = $env:SEPULKIT_TIME_ZONE = 'x'",
+                "echo \"$SEPULKIT_SESSION, $SEPULKIT_TIME_ZONE\"; \
+                 export SEPULKIT_SESSION=x SEPULKIT_TIME_ZONE=x",
             );
             let outcome = run(&mut session, &shell, command).await;
-            assert_eq!(text(&outcome), format!("{id}\nExit code: 0"));
+            assert_eq!(text(&outcome), format!("{id}, {zone}\nExit code: 0"));
         }
     }
 }

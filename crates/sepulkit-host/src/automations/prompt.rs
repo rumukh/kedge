@@ -27,8 +27,8 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
             match is_late {
                 false => format!("It was due on {at}."),
                 true => format!(
-                    "It was due on {at}, but this computer or Sepulkit wasn't running then, so it's \
-                     late. If it was due several times, this one stands for all of them."
+                    "It was due on {at}, so it's late. If it was due several times by now, this one \
+                     stands for all of them."
                 ),
             }
         }

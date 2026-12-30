@@ -52,5 +52,9 @@ pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
 /// The ID of the session whose agent runs this command. The same in `sepulkit-tools`.
 pub const SESSION_MARK: &str = "SEPULKIT_SESSION";
 
+/// The time zone of whoever that agent works for, if somebody knows it. This computer may be in another
+/// one. The same in `sepulkit-tools`.
+pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
+
 /// Set for `sepulkit update` if the host runs it for another device, see [`versions::Asked`].
 pub const UPDATE_MARK: &str = "SEPULKIT_UPDATE";

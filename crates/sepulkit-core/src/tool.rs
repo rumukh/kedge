@@ -48,6 +48,9 @@ pub struct Workplace {
     pub scratch: PathBuf,
     /// Whether the user trusts this folder. If not, everything but reading needs approval.
     pub trusted: bool,
+    /// What time it is for whoever the agent works for, such as `Europe/Berlin`. They may be somewhere
+    /// else than this computer. `None` if nobody knows it.
+    pub time_zone: Option<String>,
     /// What this tool returned as [`ToolOutcome::state`] last time in this session.
     pub state: Option<Value>,
     /// Where the next command starts, if the shell has ever left `folder`. A model that writes a

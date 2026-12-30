@@ -15,7 +15,7 @@ use sepulkit_core::{
     agent::{Delivery, Event, Input, ModelChoice, Prompt, TurnEnd},
     id::{GrantId, PromptId},
 };
-use sepulkit_link::automations::is_nothing;
+use sepulkit_link::automations::{Waits, is_nothing};
 use sepulkit_store::StoreError;
 use uuid::Uuid;
 
@@ -38,7 +38,7 @@ impl RunJob {
     /// Whoever wanted this run may not do that any more, or the session couldn't be imported.
     pub fn refuse(self, fault: &Fault) {
         if self.what.begins_work() {
-            self.reporter.send(News::Refused(fault.message.clone()));
+            self.reporter.send(refused(fault));
         }
     }
 }
@@ -57,7 +57,10 @@ pub enum What {
     },
     HowIsIt,
     /// Goes on after a failure.
-    Resume,
+    Resume {
+        /// As above.
+        brings_back: bool,
+    },
     /// Ends the turn after its step, with this message.
     Halt(String),
     /// It won't go on by itself any more.
@@ -67,7 +70,7 @@ pub enum What {
 impl What {
     /// Whether an agent works because of this. All others may ask or stop a run.
     pub fn begins_work(&self) -> bool {
-        matches!(self, Self::Start { .. } | Self::Resume)
+        matches!(self, Self::Start { .. } | Self::Resume { .. })
     }
 }
 
@@ -78,6 +81,8 @@ pub struct NewSession {
     pub model: Option<ModelChoice>,
     pub automation: String,
     pub run: Uuid,
+    /// Nobody has written anything there yet, so it goes by the clock of the automation.
+    pub zone: String,
 }
 
 /// What an automation has to know about a session, or about the agent that sets it up.
@@ -115,7 +120,7 @@ impl Actor {
             what => match self.open_for_run() {
                 Ok(open) => match what {
                     What::Start { .. } | What::HowIsIt => open.how_is(prompt),
-                    What::Resume => open.resume_run(prompt, by),
+                    What::Resume { brings_back } => open.resume_run(prompt, by, brings_back),
                     What::Halt(message) => {
                         open.report(Input::Halt {
                             turn: prompt,
@@ -134,16 +139,18 @@ impl Actor {
         news.into_iter().for_each(|news| reporter.send(news));
     }
 
-    /// The error is what the automation has to hear. If the disk is full, that's nothing: the agent may
-    /// still be at work, and the automation asks again in a while.
+    /// The error is what the automation has to hear.
     fn open_for_run(&mut self) -> Result<&mut Open, Vec<News>> {
         if self.ending.is_none()
-            && let Err(StoreError::Disk(problem)) = self.open_it()
+            && let Err(error @ (StoreError::Disk(_) | StoreError::AlreadyOpen)) = self.open_it()
         {
-            tracing::warn!(session = %self.id, problem, "a run can't get at its session now");
-            return Err(Vec::new());
+            tracing::warn!(session = %self.id, %error, "a run can't get at its session now");
+            return Err(vec![News::Trouble(error.to_string())]);
         }
-        self.open().map_err(|fault| vec![no_session(fault)])
+        self.open().map_err(|fault| match fault.code {
+            ahp::SESSION_NOT_FOUND => vec![News::Gone(DELETED.into())],
+            _ => vec![News::Refused(fault.message)],
+        })
     }
 
     fn start_run(
@@ -153,27 +160,23 @@ impl Actor {
         links: u32,
         brings_back: bool,
     ) -> Vec<News> {
-        let (by, is_own) = (self.by, new.is_some());
+        let by = self.by;
+        let run = new.as_ref().map(|new| RunOf {
+            automation: new.automation.clone(),
+            id: new.run,
+        });
         if let Some(new) = new {
             let created = self.create(Create {
                 title: new.title,
                 model: new.model,
-                run: Some(RunOf {
-                    automation: new.automation,
-                    id: new.run,
-                }),
+                run: run.clone(),
+                zone: Some(new.zone),
                 ..Create::new(new.name, new.folder)
             });
             match created {
                 Ok(()) => {}
                 Err(fault) if fault.code == ahp::SESSION_ALREADY_EXISTS => {}
-                // As above.
-                Err(fault) if fault.code == rpc::INTERNAL_ERROR => {
-                    let problem = fault.message;
-                    tracing::warn!(session = %self.id, problem, "a run can't get a session now");
-                    return Vec::new();
-                }
-                Err(fault) => return vec![News::Refused(fault.message)],
+                Err(fault) => return vec![refused(&fault)],
             }
         }
         let open = match self.open_for_run() {
@@ -187,30 +190,38 @@ impl Actor {
         if is_archived && !brings_back {
             return vec![News::Gone(ARCHIVED.into())];
         }
-        if open.waits_for_user() || open.waits_for_run() {
+        let waits = match (open.waits_for_user(), open.waits_for_run()) {
+            (true, _) => Some(Waits::User),
+            (_, true) => Some(Waits::Trouble),
+            _ => None,
+        };
+        if let Some(waits) = waits {
             // The user has to see what it waits for.
             if is_archived {
                 open.set_archived(false);
             }
-            return vec![News::Busy];
+            return vec![News::Busy(waits)];
         }
         if is_archived {
             open.marks.archived_before_run = true;
             open.set_archived(false);
         }
-        if !is_own {
-            open.note_taken();
+        match run {
+            // The last host may have died before it could save that.
+            Some(run) if !open.marks.taken => open.marks.run = Some(run),
+            Some(_) => {}
+            None => open.note_taken(),
+        }
+        open.marks.links = links;
+        // If the host dies after the prompt is saved, nobody comes here again.
+        if !open.save_marks() {
+            return vec![not_taken(Trouble::NotSaved)];
         }
         let id = prompt.id;
         match open.take_prompt(prompt, by) {
-            Ok(_) => {}
-            // It counts as soon as it's saved, and then it's known.
-            Err(Trouble::NotSaved) => return vec![News::Busy],
-            Err(Trouble::Refused(fault)) => return vec![News::Refused(fault.message)],
+            Ok(_) => open.how_is(id),
+            Err(trouble) => vec![not_taken(trouble)],
         }
-        open.marks.links = links;
-        open.marks_have_changed();
-        open.how_is(id)
     }
 
     /// The next run has begun. If the user has seen what was here, and has done nothing with it, it
@@ -232,10 +243,19 @@ impl Actor {
     }
 }
 
-fn no_session(fault: Fault) -> News {
+/// If the disk is full, for example, that's no reason to give up a run.
+fn refused(fault: &Fault) -> News {
     match fault.code {
-        ahp::SESSION_NOT_FOUND => News::Gone(DELETED.into()),
-        _ => News::Refused(fault.message),
+        rpc::INTERNAL_ERROR => News::Trouble(fault.message.clone()),
+        _ => News::Refused(fault.message.clone()),
+    }
+}
+
+fn not_taken(trouble: Trouble) -> News {
+    match trouble {
+        Trouble::Refused(fault) => refused(&fault),
+        // It counts as soon as it is, and then the session knows it.
+        Trouble::NotSaved => News::Trouble("Its session can't be saved at the moment.".into()),
     }
 }
 
@@ -290,29 +310,48 @@ impl Open {
         let failed = last.filter(|turn| turn.state == TurnState::Error);
         failed.is_some_and(|turn| {
             let prompt = names::prompt_id(&turn.id);
-            self.agent.agent().turn().is_none() && self.host.automations.reporter(prompt).is_some()
+            self.agent.agent().turn().is_none() && self.host.automations.is_under_way(prompt)
         })
+    }
+
+    /// A turn has ended. If the next one doesn't start by itself, the runs that wait for that should say
+    /// so.
+    pub fn tell_waiting_runs(&self) {
+        if !self.waits_for_user() {
+            return;
+        }
+        for prompt in self.agent.agent().waiting() {
+            if let Some(reporter) = self.host.automations.reporter(prompt.id) {
+                reporter.send(News::Given(Some(Waits::User)));
+            }
+        }
     }
 
     /// What came of this prompt until now.
     pub fn how_is(&self, prompt: PromptId) -> Vec<News> {
         let agent = self.agent.agent();
         // It tells by itself what it costs.
-        if agent.turn() == Some(prompt) || agent.waiting().iter().any(|it| it.id == prompt) {
-            return vec![News::Given];
+        if agent.turn() == Some(prompt) {
+            return vec![News::Given(None)];
+        }
+        if agent.waiting().iter().any(|it| it.id == prompt) {
+            let waits = match self.waits_for_user() {
+                true => Waits::User,
+                false => Waits::Turn,
+            };
+            return vec![News::Given(Some(waits))];
         }
         let turn = self.host.store.read(self.id);
         let turn = match turn.and_then(|reader| reader.turn(prompt)) {
             Ok(Some(turn)) => turn,
             Ok(None) => return vec![gone()],
             Err(error) => {
-                // Somebody asks again.
                 tracing::warn!(session = %self.id, %error, "couldn't find out how a run is");
-                return Vec::new();
+                return vec![News::Trouble(error.to_string())];
             }
         };
         let cost = turn.head.usage.cost.map_or(0, |cost| cost.nanos);
-        let mut news = vec![News::Given, News::Cost(cost)];
+        let mut news = vec![News::Cost(cost)];
         if let Some(ended) = &turn.head.ended {
             let shown = show::turn(self.id.into(), &turn);
             news.push(ended_with(&ended.end, &shown));
@@ -321,24 +360,33 @@ impl Open {
     }
 
     /// `by` is the right that the run has. Whoever loses it ends what goes on with it.
-    fn resume_run(&mut self, prompt: PromptId, by: Option<GrantId>) -> Vec<News> {
-        let agent = self.agent.agent();
-        if agent.turn() == Some(prompt) {
-            return Vec::new();
+    fn resume_run(
+        &mut self,
+        prompt: PromptId,
+        by: Option<GrantId>,
+        brings_back: bool,
+    ) -> Vec<News> {
+        if self.agent.agent().turn() == Some(prompt) {
+            return vec![News::Given(None)];
+        }
+        if self.is_archived() {
+            // Whoever has archived it is done with it.
+            match self.marks.run.is_some() {
+                _ if brings_back => self.set_archived(false),
+                true => return vec![gone()],
+                false => return vec![News::Gone(ARCHIVED.into())],
+            }
         }
         self.by = by;
-        self.report(Input::Resume { turn: prompt });
+        let taken = self.pass_on(Input::Resume { turn: prompt });
         self.by = None;
-        if self.agent.agent().turn() == Some(prompt) {
-            return Vec::new();
-        }
-        // The user has gone on in another way.
-        let how = End::Cancelled;
-        let (said, is_quiet) = (String::new(), false);
-        vec![News::Ended {
-            how,
-            said,
-            is_quiet,
+        vec![match taken {
+            Ok(_) => News::Given(None),
+            Err(Trouble::Refused(fault)) if fault.code != rpc::INTERNAL_ERROR => {
+                // The user has gone on in another way.
+                gone()
+            }
+            Err(trouble) => not_taken(trouble),
         }]
     }
 
@@ -376,6 +424,10 @@ impl Open {
             Event::UsageChanged { turn, usage } => {
                 let cost = usage.cost.map_or(0, |cost| cost.nanos);
                 (turn, News::Cost(cost))
+            }
+            // Maybe it has waited, or somebody has taken it up again after a failure.
+            Event::TurnStarted { turn, .. } | Event::TurnResumed { turn } => {
+                (turn, News::Given(None))
             }
             // The user has taken it back.
             Event::PromptRemoved { id, .. } => (id, gone()),

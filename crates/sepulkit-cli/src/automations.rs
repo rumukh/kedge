@@ -15,10 +15,10 @@ use jiff::{Timestamp, Zoned, tz::TimeZone};
 use sepulkit_link::{
     automations::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
-        DefinitionExtra, Details, EntryExtra, LeaveReason, RunExtra, RunWish, Standing,
-        describe_when, in_order, repeats, standing,
+        DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, RunExtra, RunWish, Standing,
+        Waits, describe_when, in_order, is_over, only_time, repeats, standing,
     },
-    extension::{SessionExtra, from_meta, to_meta},
+    extension::to_meta,
     mirror::Mirror,
     when,
 };
@@ -31,13 +31,13 @@ use crate::{
     once::{DONE, follow as follow_turn, line, print_json, read_prompt},
     screen::Script,
     transcript::Progress,
-    work::{self, ago, own_session, short_id},
+    work::{self, ago, is_agent, own_session, short_id},
 };
 
 pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -> Result<u8> {
     match what.unwrap_or(AutomationCommand::List) {
         AutomationCommand::List => {
-            let now = Zoned::now();
+            let now = now_of_user();
             let program = link.program();
             let all = follow(link).await?;
             match json {
@@ -58,7 +58,7 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
             let entry = find(link, &automation).await?;
             match json {
                 true => print_json(&entry),
-                false => show(&describe_one(link, &entry, &Zoned::now())),
+                false => show(&describe_one(link, &entry, &now_of_user())),
             }
         }
         AutomationCommand::Change {
@@ -159,7 +159,7 @@ async fn add(
         ));
     }
     let mut definition = automations::define(name, &read_task(prompt).await?);
-    let now = now_of_user(link, how.zone.as_deref()).await?;
+    let now = now_there(how)?;
     let details = details(how, Some(when));
     details.apply(&mut definition, &now)?;
     let is_agent = own_session().is_some() && link.there().is_none();
@@ -189,8 +189,7 @@ async fn change(
     if !prompt.is_empty() {
         new.message = automations::message(&read_task(prompt).await?);
     }
-    let now = now_of_user(link, how.zone.as_deref()).await?;
-    details(how, when).apply(&mut new, &now)?;
+    details(how, when).apply(&mut new, &now_there(how)?)?;
     set_place(link, how, &mut new, how.here, false).await?;
     if new == *old {
         return Err("Say what should be different, for example with `--when`.".into());
@@ -226,6 +225,7 @@ fn details(how: &AutomationHow, when: Option<String>) -> Details {
     Details {
         when,
         once: how.once,
+        keeps_once: true,
         look: how.look.clone(),
         here: how.here,
         session: how.session.clone(),
@@ -250,23 +250,19 @@ async fn read_task(words: &[String]) -> Result<String> {
 
 /// What the user calls 9:00 is 9:00 where they are. An agent may be on a server far away from them, but
 /// its session knows from where the last prompt came.
-async fn now_of_user(link: &mut Link, zone: Option<&str>) -> Result<Zoned> {
-    let zone = match (zone, own_session()) {
-        (Some(zone), _) => Some(when::zone(zone)?),
-        (None, Some(session)) if link.there().is_none() => {
-            link.follow(&session).await?;
-            // An agent only knows the ID of its session, which can have another name. But nobody has
-            // asked for any other one here.
-            let session = link.mirror().sessions.values().next();
-            let extra = session.and_then(|it| from_meta::<SessionExtra>(it.meta.as_ref()));
-            let zone = extra.and_then(|extra| extra.time_zone);
-            zone.and_then(|zone| when::zone(&zone).ok())
-        }
-        _ => None,
-    };
-    Ok(Timestamp::now().to_zoned(zone.unwrap_or_else(TimeZone::system)))
+fn now_of_user() -> Zoned {
+    let zone = when::own_zone().and_then(|zone| when::zone(&zone).ok());
+    Timestamp::now().to_zoned(zone.unwrap_or_else(TimeZone::system))
 }
 
+/// The same in the time zone that somebody wants.
+fn now_there(how: &AutomationHow) -> Result<Zoned> {
+    let zone = how.zone.as_deref().map(when::zone).transpose()?;
+    Ok(match zone {
+        Some(zone) => now_of_user().with_time_zone(zone),
+        None => now_of_user(),
+    })
+}
 /// Which session the runs go to, and with which model.
 async fn set_place(
     link: &mut Link,
@@ -323,25 +319,41 @@ async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Resu
     let begun: RunAutomationResult = link.request("runAutomation", params).await?;
     // Before the session has the prompt, a command may look first.
     let has_begun = |mirror: &Mirror| {
-        let mut entries = mirror.automations.as_ref()?.entries.iter();
-        let runs = &entries.find(|it| it.resource == entry.resource)?.runs;
-        let run = runs.iter().find(|run| run.resource == begun.resource)?;
-        let is_over = matches!(run.lifecycle, AutomationRunLifecycle::Failed(_));
-        (run.primary_session.is_some() || is_over).then(|| run.clone())
+        let entries = &mirror.automations.as_ref()?.entries;
+        let runs = entries.iter().filter(|it| it.resource == entry.resource);
+        let mut runs = runs.flat_map(|it| &it.runs);
+        let Some(run) = runs.find(|run| run.resource == begun.resource) else {
+            return Some(Err("This automation isn't there any more."));
+        };
+        let is_over = ended_at(run).is_some();
+        let has_begun = run.primary_session.is_some() || RunExtra::of(run).waits.is_some();
+        (has_begun || is_over).then(|| Ok(run.clone()))
     };
-    let run = link.until(has_begun).await?;
-    let extra: RunExtra = from_meta(run.meta.as_ref()).unwrap_or_default();
-    let Some(session) = &run.primary_session else {
-        return Err(match &run.lifecycle {
-            AutomationRunLifecycle::Failed(failed) => failed.error.message.clone(),
-            _ => "The run is over already.".into(),
-        });
-    };
-    let talk = Talk::new(session);
-    if no_wait {
-        match json {
-            true => print_json(&run),
-            false => line(talk.id()),
+    let run = link.until(has_begun).await??;
+    let extra = RunExtra::of(&run);
+    if let AutomationRunLifecycle::Failed(failed) = &run.lifecycle
+        && run.primary_session.is_none()
+    {
+        return Err(failed.error.message.clone());
+    }
+    let place = DefinitionExtra::of(&entry.definition).session;
+    let session = run.primary_session.clone().or(place);
+    let talk = Talk::new(&session.ok_or("The run is over already.")?);
+    // An agent would wait for the end of its own turn, and that never comes.
+    let waits = extra.waits.filter(|it| is_agent() || *it != Waits::Turn);
+    if no_wait || waits.is_some() {
+        match (waits, json) {
+            (_, true) => print_json(&run),
+            (None, false) => line(talk.id()),
+            (Some(Waits::Turn), false) => line(&format!(
+                "It comes after what the agent of the session {} is doing now. If that's you, end your \
+                 turn.",
+                short_id(talk.id())
+            )),
+            (Some(waits), false) => {
+                let show = format!("{} show {}", link.program(), short_id(talk.id()));
+                line(&format!("{} {show}", waits.words()));
+            }
         }
         return Ok(DONE);
     }
@@ -357,8 +369,12 @@ fn say(link: &Link, changed: &ChangedAutomation, is_here: Option<bool>, json: bo
         (_, true) => print_json(changed),
         (Some(entry), false) => {
             let printed = changed.printed.as_deref();
-            let now = Zoned::now();
-            show(&describe_change(entry, printed, &now, &link.program()));
+            show(&describe_change(
+                entry,
+                printed,
+                &now_of_user(),
+                &link.program(),
+            ));
             match is_here {
                 Some(true) => line("  Goes on in this session"),
                 Some(false) => line(&describe_place(link, &entry.definition)),
@@ -419,26 +435,37 @@ fn next_run(entry: &AutomationEntry) -> Option<Timestamp> {
 
 /// The name, when it runs, and how it's doing.
 fn describe_short(entry: &AutomationEntry, now: &Zoned, program: &str) -> Vec<String> {
-    let next = next_run(entry);
-    let when = describe_when(&entry.definition, next, now);
+    let when = describe_when(&entry.definition, only_time(entry), now);
     let mut lines = vec![format!("{}: {when}", entry.definition.title)];
-    if let Some(look) = DefinitionExtra::of(&entry.definition).look {
-        lines.push(format!("  Looks first: {}", in_one_line(&look)));
+    let about = DefinitionExtra::of(&entry.definition);
+    if let Some(look) = &about.look {
+        lines.push(format!("  Looks first: {}", in_one_line(look)));
     }
-    let next = next.map(|next| format!("Next: {}.", when::moment(next, now)));
+    // An agent doesn't know which clock its user looks at.
+    let zone = match is_agent() {
+        true => format!(" ({})", when::name_of(now.time_zone())),
+        false => String::new(),
+    };
+    let next = next_run(entry);
+    let next = next.map(|next| format!("Next: {}{zone}.", when::moment(next, now)));
     lines.push(match standing(entry) {
         Standing::Stopped(problem) => format!("  ! It has stopped. {problem}"),
-        Standing::Works(run) => match &run.primary_session {
-            Some(session) => {
-                let session = Talk::new(session);
-                format!("  It's at work: {program} show {}", short_id(session.id()))
+        Standing::Works(run) => {
+            let waits = RunExtra::of(run).waits.map(Waits::words);
+            let session = run.primary_session.as_ref();
+            let session = session.or(about.session.as_ref().filter(|_| waits.is_some()));
+            let show = session.map(|it| format!("{program} show {}", short_name(it)));
+            match (waits, show) {
+                (Some(waits), show) => format!("  {waits} {}", show.unwrap_or_default()),
+                (None, Some(show)) => format!("  It's at work: {show}"),
+                (None, None) => "  It's about to start.".into(),
             }
-            None => "  It's about to start.".into(),
-        },
+        }
         Standing::AtLimit => format!(
             "  ! It has used up what it may use today. {}",
             next.unwrap_or_default()
         ),
+        Standing::Paused if is_over(entry, now.timestamp()) => format!("  Paused. {IS_OVER}"),
         Standing::Paused => "  Paused.".into(),
         Standing::Waits => format!("  {}", next.unwrap_or_default()),
     });
@@ -464,7 +491,7 @@ fn ended_at(run: &AutomationRunSummary) -> Option<&str> {
 
 /// `3 h ago, "Two new issues", 1.3 credits`
 fn describe_run(run: &AutomationRunSummary) -> String {
-    let extra: RunExtra = from_meta(run.meta.as_ref()).unwrap_or_default();
+    let extra = RunExtra::of(run);
     let what = match &run.lifecycle {
         AutomationRunLifecycle::Completed(_) if extra.is_quiet => "nothing to report".into(),
         AutomationRunLifecycle::Completed(_) if extra.said.is_empty() => "done".into(),

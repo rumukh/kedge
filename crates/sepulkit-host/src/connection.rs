@@ -47,6 +47,7 @@ use sepulkit_link::{
     extension::{
         self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, ImportSessions, Introduction,
         MoveSession, ReadImage, Resume, StartSignIn, StopHost, TrustFolder, UseModel, Welcome,
+        ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -1062,6 +1063,11 @@ impl Client {
             "unsubscribe" => {
                 if let Ok(params) = rpc::params::<UnsubscribeParams>(params) {
                     self.unsubscribe(&params.channel).await;
+                }
+            }
+            extension::ZONE_CHANGED => {
+                if let Ok(ZoneChanged { time_zone }) = rpc::params(params) {
+                    self.note_zone(Some(time_zone));
                 }
             }
             "dispatchAction" => {

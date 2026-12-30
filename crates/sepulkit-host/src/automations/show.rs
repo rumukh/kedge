@@ -169,7 +169,10 @@ fn entry(it: &Automation, now: Timestamp) -> AutomationEntry {
         None => it.settled,
     };
     let next = plan.filter(|_| it.definition.enabled);
-    let next = next.and_then(|plan| plan.next(after.max(it.settled)));
+    let next = next.and_then(|plan| match it.only_time {
+        Some(only) => Some(only).filter(|only| *only > it.settled),
+        None => plan.next(after.max(it.settled)),
+    });
     let has_limit = |it: &ahp_types::state::AutomationDisableCondition| {
         matches!(
             it,
@@ -210,6 +213,7 @@ fn entry(it: &Automation, now: Timestamp) -> AutomationEntry {
             cost_of_day: cost(it.cost_of_day(now)),
             cost_of_month: cost(of_month),
             is_at_limit,
+            only_time: it.only_time.map(time),
         }),
     }
 }
@@ -264,6 +268,7 @@ fn summary(it: &Automation, run: &Run) -> AutomationRunSummary {
             cost: cost(run.cost),
             said: ended.map(|it| it.said.clone()).unwrap_or_default(),
             is_quiet: ended.is_some_and(|it| it.is_quiet),
+            waits: run.waits,
         }),
     }
 }

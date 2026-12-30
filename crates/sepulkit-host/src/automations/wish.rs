@@ -24,7 +24,7 @@ use tokio::{sync::oneshot, task::spawn_blocking};
 
 use super::{
     LONGEST_LOOK, Refused, folder_of,
-    machine::{Automation, Event, New},
+    machine::{Automation, Event, New, NotLooked},
     plan::{Place, Plan},
 };
 use crate::{
@@ -80,17 +80,22 @@ pub async fn run_now(
 ) -> Result<RunAutomationResult, Fault> {
     let id = automation_id(&params.automation)?;
     let RunWish { session } = from_meta(params.meta.as_ref()).unwrap_or_default();
-    // Whoever has started the agent answers for it.
-    let by = match (by, &session) {
-        (None, Some(session)) => ask_about(host, session).await?.by,
-        (by, _) => by,
+    let about = match &session {
+        Some(session) => Some(ask_about(host, session).await?),
+        None => None,
     };
+    // Whoever has started the agent answers for it.
+    let by = by.or(about.as_ref().and_then(|it| it.by));
     host.devices.check(by)?;
     let wish = params.request_id;
     let event = Event::Run {
         id: id.to_owned(),
         wish: wish.clone(),
         by,
+        links: match &about {
+            Some(about) => count_links(about)? + 1,
+            None => 0,
+        },
     };
     host.automations.ask(event, None).await.map_err(fault)?;
     let known = host.automations.find(id).await.ok_or_else(gone)?;
@@ -100,14 +105,15 @@ pub async fn run_now(
     })
 }
 
-/// Runs the command of an automation. The inner error is about the command, and the outer one says why
-/// the automation can't go on at all.
+/// Runs the command of an automation. The inner error is about the command, or about something else that
+/// may work the next time.
 pub async fn look_again(
     host: &Arc<Host>,
     it: &Automation,
-) -> Result<Result<String, String>, String> {
+) -> Result<Result<String, String>, NotLooked> {
     let by = it.look.as_ref().and_then(|look| look.by);
-    host.devices.check(by).map_err(|fault| fault.message)?;
+    let right = host.devices.check(by);
+    right.map_err(|fault| NotLooked::NoRight(fault.message))?;
     let Some((plan, look)) = it
         .plan
         .as_ref()
@@ -118,15 +124,22 @@ pub async fn look_again(
     let (here, place, once) = (host.clone(), plan.place.clone(), plan.once);
     let folder = spawn_blocking(move || match place {
         Place::Session(name) => folder_of(&here, &name, once),
-        Place::New(folder) => Ok(folder.or_else(env::home_dir).unwrap_or_default()),
+        Place::New(folder) => Ok(Ok(folder.or_else(env::home_dir).unwrap_or_default())),
     });
-    let folder = folder.await.map_err(|error| error.to_string())??;
+    let folder = match folder.await {
+        Ok(folder) => folder.map_err(NotLooked::Never)?,
+        Err(crash) => Err(crash.to_string()),
+    };
+    let folder = match folder {
+        Ok(folder) => folder,
+        Err(problem) => return Ok(Err(problem)),
+    };
     if it.needs_trust && !is_trusted(host, folder.clone()).await {
-        return Err(format!(
+        return Err(NotLooked::Never(format!(
             "You don't trust the folder {} any more, and the command would run there without a \
              question. If that's fine, let the automation go on.",
             folder.display()
-        ));
+        )));
     }
     Ok(look_in(host, look.clone(), folder).await)
 }
@@ -182,6 +195,7 @@ impl Who {
             }
             _ => (None, false),
         };
+        keep_session(host, &plan);
         let event = Event::Add(Box::new(New {
             id: id.to_owned(),
             links: self.count_links(&definition)?,
@@ -250,6 +264,9 @@ impl Who {
                     }
                 }
             }
+            if is_elsewhere {
+                keep_session(host, &plan);
+            }
             let event = Event::Change(Box::new(New {
                 id: id.to_owned(),
                 links: self.count_links(&definition)?,
@@ -277,16 +294,9 @@ impl Who {
     /// their consent. In its only run, an agent can give an automation another time instead of setting up
     /// the next one, so that counts as well.
     fn count_links(&self, definition: &AutomationDefinition) -> Result<u32, Fault> {
-        let links = match (&self.about, repeats(definition)) {
-            (Some(about), false) => about.links,
-            _ => 0,
-        };
-        match links >= MOST_LINKS {
-            false => Ok(links),
-            true => Err(Fault::invalid(format!(
-                "{links} automations have led to each other by now, and the user has said nothing in \
-                 between. So ask them whether this should go on."
-            ))),
+        match (&self.about, repeats(definition)) {
+            (Some(about), false) => count_links(about),
+            _ => Ok(0),
         }
     }
 
@@ -326,6 +336,24 @@ impl Who {
                 Err(Fault::invalid(format!("There's no folder {folder}.")))
             }
         }
+    }
+}
+
+fn count_links(about: &About) -> Result<u32, Fault> {
+    match about.links {
+        links if links < MOST_LINKS => Ok(links),
+        links => Err(Fault::invalid(format!(
+            "{links} automations have led to each other by now, and the user has said nothing in \
+             between. So ask them whether this should go on."
+        ))),
+    }
+}
+
+/// If the session in which it goes on is from a run, it isn't only for that one any more. Otherwise, it
+/// would be archived after the next one, and that stops what goes on in there.
+fn keep_session(host: &Arc<Host>, plan: &Plan) {
+    if let Place::Session(name) = &plan.place {
+        host.sessions.send(host, names::session_id(name), Job::Keep);
     }
 }
 

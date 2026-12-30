@@ -158,6 +158,13 @@ impl World<'_> {
                 let name = quote(&name);
                 ask(format!("This removes the automation {name}. {NOT_THERE}"))
             }
+            (Wish::Change(name, _), None) if self.is_changed_before(&name, call) => {
+                let name = quote(&name);
+                ask(format!(
+                    "This changes the automation {name} more than once, so Sepulkit can't tell what it \
+                     does in the end."
+                ))
+            }
             (Wish::Change(name, details), None) => self.of_known(&name, |it| {
                 let start = format!(
                     "This changes the automation {}. From then on, it starts an agent by itself",
@@ -193,6 +200,22 @@ impl World<'_> {
 
     fn find(&self, name: &str) -> Option<&AutomationEntry> {
         automations::find(&self.known, name).ok()
+    }
+
+    /// Whether one of these changes it, too. Then it isn't the one that's known here any more.
+    fn is_changed_before(&self, name: &str, call: &AutomationCall) -> bool {
+        let resource = |name: &str| self.find(name).map(|it| &it.resource);
+        // Doing the same twice changes nothing.
+        let others = call.before.iter().filter(|it| *it != call.arguments);
+        let mut changed = others.filter_map(|arguments| {
+            let wish = Arguments::read(arguments).ok()?.wish;
+            match wish {
+                Wish::Change(name, _) => resource(&name),
+                _ => None,
+            }
+        });
+        let this = resource(name);
+        changed.any(|it| Some(it) == this)
     }
 
     fn of_known(
@@ -337,9 +360,13 @@ mod tests {
         "/project"
     };
 
-    /// What the user would be asked, and `|` with the folder and the command that's checked as well.
+    /// What the user would be asked, and `|` with the folder and the command that's checked as well. If
+    /// there are several commands, that's about the last one.
     fn effect(session: SessionId, known: &[AutomationEntry], line: &str) -> String {
-        let arguments: Vec<String> = line.split('|').map(str::to_owned).collect();
+        let commands = line.split("; ");
+        let commands = commands.map(|it| it.split('|').map(str::to_owned).collect());
+        let mut before: Vec<Vec<String>> = commands.collect();
+        let arguments = before.pop().unwrap();
         let world = World {
             known: known.to_vec(),
             now: "2026-12-29T18:53:36+01:00[Europe/Berlin]".parse().unwrap(),
@@ -351,6 +378,7 @@ mod tests {
             folder: &format!("{PROJECT}/sub"),
             is_remote: false,
             arguments: &arguments,
+            before: &before,
         });
         let look = look.map(|(command, folder)| {
             let folder = folder.to_string_lossy().replace('\\', "/");
@@ -567,6 +595,31 @@ mod tests {
         ] {
             let asked = ask(line);
             assert!(asked.contains("you don't trust that folder"), "{asked}");
+        }
+    }
+
+    /// What the first one changes isn't known yet when the second one is checked.
+    #[test]
+    fn two_changes_in_one_line_are_no_way_around_the_question() {
+        let session = SessionId::new();
+        let once = "every minute, until it has run once";
+        let here = |entry: &mut AutomationEntry| {
+            let folder = format!("file:///{}", PROJECT.trim_start_matches('/'));
+            entry.definition.session.working_directories = Some(vec![folder]);
+        };
+        let known = ["CI", "News"].map(|title| entry(title, once, here));
+        let effect = |line: &str| effect(session, &known, line);
+        let elsewhere = "automation|change|CI|--folder|/downloaded";
+        let look = "automation|change|ci|--if|./check.sh";
+        let asked = effect(&format!("{elsewhere}; {look}"));
+        assert!(asked.contains("more than once"), "{asked}");
+        assert_eq!(effect(look), "|: ./check.sh");
+        for harmless in [
+            format!("{look}; {look}"),
+            format!("automation|change|News|--folder|/downloaded; {look}"),
+            format!("automation|run|CI; automation; {look}"),
+        ] {
+            assert_eq!(effect(&harmless), "|: ./check.sh", "{harmless}");
         }
     }
 

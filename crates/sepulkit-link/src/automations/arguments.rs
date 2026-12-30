@@ -7,7 +7,7 @@
 use ahp_types::state::AutomationDefinition;
 use jiff::Zoned;
 
-use super::{DefinitionExtra, LIMIT, repeats, set_once, set_when};
+use super::{DefinitionExtra, LIMIT, is_single, repeats, set_once, set_when};
 use crate::when::{self, When};
 
 /// Stands for a part of an argument that only running the command would tell.
@@ -40,6 +40,9 @@ pub enum Wish {
 pub struct Details {
     pub when: Option<String>,
     pub once: bool,
+    /// Whether `when` only says how often. Then what has waited for something goes on waiting for it, and
+    /// doesn't suddenly go on for ever. In the window, the user sees and changes both in one text.
+    pub keeps_once: bool,
     /// The command that looks first. An empty one means that there's none any more.
     pub look: Option<String>,
     /// Each run is a prompt for the session of the agent that says this.
@@ -55,7 +58,11 @@ pub struct Details {
 impl Arguments {
     /// Reads everything that comes after `sepulkit`. The error is for the user.
     pub fn read(arguments: &[String]) -> Result<Self, String> {
-        let (mut words, mut details) = (Vec::new(), Details::default());
+        let mut words = Vec::new();
+        let mut details = Details {
+            keeps_once: true,
+            ..Details::default()
+        };
         let (mut on, mut is_text) = (None, false);
         let mut arguments = arguments.iter().map(String::as_str);
         while let Some(argument) = arguments.next() {
@@ -139,8 +146,11 @@ impl Details {
             extra.zone = Some(when::name_of(now.time_zone()).to_owned());
         }
         extra.put_into(definition);
+        let is_new = definition.triggers.is_empty();
+        let waits_for_once = !is_new && !repeats(definition) && !is_single(definition);
+        let once = self.once || self.keeps_once && waits_for_once;
         match &self.when {
-            Some(when) => set_when(definition, &When::read(when, now)?, self.once),
+            Some(when) => set_when(definition, &When::read(when, now)?, once),
             None if self.once => set_once(definition, true),
             None => {}
         }
@@ -201,6 +211,7 @@ mod tests {
             look: Some("gh x".into()),
             folder: Some("a/b".into()),
             model: Some("gpt".into()),
+            keeps_once: true,
             ..Details::default()
         };
         assert_eq!(news, expected);
@@ -294,13 +305,23 @@ mod tests {
         assert_eq!((words.as_str(), repeats), (expected, false));
         assert_eq!((extra.look, extra.limit), (None, None));
 
-        // With other times, it goes on for ever again.
-        let (_, repeats, _) = change(Details {
+        // Whoever only says how often it should look still waits for the same.
+        let every_hour = |keeps_once| Details {
             when: some("every hour"),
+            keeps_once,
             ..Details::default()
-        })
-        .unwrap();
-        assert!(repeats);
+        };
+        assert!(!change(every_hour(true)).unwrap().1);
+        // The window shows the end as well. If the user has removed it, it goes on for ever.
+        assert!(change(every_hour(false)).unwrap().1);
+        let tomorrow = Details {
+            when: some("tomorrow at 9:00"),
+            keeps_once: true,
+            ..Details::default()
+        };
+        assert!(!change(tomorrow).unwrap().1);
+        // At a single time, nobody has waited for anything.
+        assert!(change(every_hour(true)).unwrap().1);
         for (when, limit) in [(some("now and then"), None), (None, some("0"))] {
             let details = Details {
                 when,

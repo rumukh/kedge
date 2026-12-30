@@ -161,6 +161,17 @@ pub struct AddressesChanged {
 /// for so long that it would take the connection for dead.
 pub const LISTENING: &str = "x-sepulkit/listening";
 
+/// A notification from a client with [`ZoneChanged`]. Its user has come to another time zone since it has
+/// said hello, and a connection can last for weeks. It counts for everything that they write after this.
+pub const ZONE_CHANGED: &str = "x-sepulkit/timeZoneChanged";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoneChanged {
+    /// See [`Introduction::time_zone`].
+    pub time_zone: String,
+}
+
 /// What the host should know about a client that comes back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

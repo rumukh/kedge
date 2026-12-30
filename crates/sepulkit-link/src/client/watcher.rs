@@ -240,6 +240,7 @@ impl Task {
         Greeting {
             message: message.to_string(),
             channels,
+            zone: None,
         }
     }
 

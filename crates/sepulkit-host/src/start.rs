@@ -10,7 +10,7 @@ use std::{
 };
 
 use sepulkit_link::{
-    AGENT_MARK,
+    AGENT_MARK, ZONE_MARK,
     client::{IN_USE, START_PROBLEM},
     pipe::{self, Listener},
     place::Place,
@@ -554,6 +554,8 @@ fn mark_children() {
     // SAFETY: Nobody reads the environment at the same time, because there's no other thread yet.
     unsafe {
         std::env::set_var(AGENT_MARK, "1");
+        // An agent may have started this one.
+        std::env::remove_var(ZONE_MARK);
         std::env::remove_var(INSTANCE);
         std::env::remove_var(VERSION_FOLDER);
     }

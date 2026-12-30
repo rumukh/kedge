@@ -126,6 +126,9 @@ impl Tools {
 /// The ID of the session whose agent runs this command. The same in `sepulkit-link`.
 pub const SESSION_MARK: &str = "SEPULKIT_SESSION";
 
+/// The time zone of whoever that agent works for. The same as in `sepulkit-link`.
+pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
+
 /// What a call would do, and why the user has to approve it. Each of them is one line.
 fn call_check(title: &str, read_only: bool, needs_approval: Option<&str>) -> CallCheck {
     CallCheck {
@@ -243,6 +246,7 @@ mod tests {
             folder: folder.into(),
             scratch: folder.join("scratch"),
             trusted: true,
+            time_zone: None,
             state: None,
             shell_folder: None,
         };

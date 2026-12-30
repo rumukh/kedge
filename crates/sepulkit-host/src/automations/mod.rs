@@ -3,7 +3,8 @@
 //! One task owns all automations. Whatever happens gets to it as a [`Message`], in order, and
 //! [`Machine`] says what follows. The new state is saved in `automations.json` before anybody hears of
 //! it or anything of it is done. If it can't be saved, what has happened stays in the queue. So neither
-//! a crash nor a full disk makes a run start twice, and none gets lost.
+//! a crash nor a full disk makes a run start twice, and none gets lost. Only the limit doesn't wait for
+//! the disk, see [`Owner::halt`].
 //!
 //! - [`plan`]: what the definition of a client means. [`wish`]: what clients want.
 //! - [`machine`]: what happens next. [`show`]: how that looks in AHP.
@@ -32,7 +33,7 @@ use sepulkit_core::{
     agent::{FailureKind, TurnEnd},
     id::{GrantId, PromptId},
 };
-use sepulkit_link::save;
+use sepulkit_link::{save, when};
 use sepulkit_store::StoreError;
 use sepulkit_tools::Commands;
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,10 @@ const LONGEST_LOOK: Duration = Duration::from_secs(120);
 /// So many of them run at the same time.
 const MOST_LOOKS: usize = 4;
 
+/// If nobody has heard anything of a run, somebody asks after so many looks at the clock. That's every
+/// two minutes.
+const LOOKS_PER_QUESTION: u32 = 24;
+
 /// In characters.
 const LONGEST_SAID: usize = 200;
 
@@ -96,9 +101,16 @@ pub struct Automations {
     messages: tokio::sync::Mutex<UnboundedReceiver<Message>>,
     /// What clients see.
     pub shown: Catalogue,
-    /// The runs that aren't over. Every session asks this about each of its turns.
-    active: Mutex<HashMap<PromptId, Uuid>>,
+    /// The runs that aren't over, and those that can go on because they've failed. Every session asks
+    /// this about each of its turns.
+    active: Mutex<HashMap<PromptId, Active>>,
     looks: Semaphore,
+}
+
+#[derive(Clone, Copy)]
+struct Active {
+    run: Uuid,
+    is_over: bool,
 }
 
 enum Message {
@@ -162,15 +174,21 @@ impl Automations {
         self.commands.tell_check(Arc::new(check));
     }
 
-    fn active(&self) -> MutexGuard<'_, HashMap<PromptId, Uuid>> {
+    fn active(&self) -> MutexGuard<'_, HashMap<PromptId, Active>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whoever wants to tell something about this prompt, if it's from a run that isn't over.
+    /// Whoever wants to tell something about this prompt, if it's from a run that isn't over, or that
+    /// has failed and may go on.
     pub fn reporter(&self, prompt: PromptId) -> Option<Reporter> {
-        let run = *self.active().get(&prompt)?;
+        let run = self.active().get(&prompt)?.run;
         let to = self.to_owner.clone();
         Some(Reporter { run, to })
+    }
+
+    /// Whether this prompt is from a run that isn't over.
+    pub fn is_under_way(&self, prompt: PromptId) -> bool {
+        self.active().get(&prompt).is_some_and(|run| !run.is_over)
     }
 
     /// Nobody has this right any more. Returns the names of what stops because of that.
@@ -308,7 +326,8 @@ impl Owner {
         }
         let now = self.host.automations.now();
         let every = self.host.automations.every;
-        let is_running = self.machine.all.iter().any(|it| it.active().is_some());
+        let mut runs = self.machine.all.iter().flat_map(Automation::under_way);
+        let is_running = runs.next().is_some();
         let next = self.machine.next(now);
         let wait = next.map(|next| next.duration_since(now).try_into().unwrap_or_default());
         // What has to wait although it's due mustn't keep this busy.
@@ -319,22 +338,33 @@ impl Owner {
     async fn tick(&mut self) {
         while let Some(event) = self.waiting.pop_front() {
             if !self.try_to_take(event).await {
+                self.halt();
                 return;
             }
         }
         self.take(Event::Tick).await;
         // A session that has crashed may have forgotten to say something.
-        if self.asked.elapsed() > LONGEST_LOOK {
+        let is_long_ago = self.asked.elapsed() > self.host.automations.every * LOOKS_PER_QUESTION;
+        if is_long_ago {
             self.asked = std::time::Instant::now();
-            for it in &self.machine.all {
-                let is_waiting = |run: &&Run| run.again.is_none() && it.look.is_none();
-                if let Some(run) = it.active().filter(is_waiting) {
-                    self.act(&match run.started {
-                        Some(_) => Action::Ask(it.id.clone(), run.id),
-                        None => Action::Start(it.id.clone(), run.id),
-                    });
-                }
-            }
+            let mut actions = Vec::new();
+            self.machine.all.iter().for_each(|it| it.ask(&mut actions));
+            actions.iter().for_each(|action| self.act(action));
+        }
+    }
+
+    /// As long as nothing can be saved, a session may still be able to, and goes on. So nobody would
+    /// look at what that costs.
+    fn halt(&self) {
+        let (mut machine, now) = (self.machine.clone(), self.host.automations.now());
+        for event in &self.waiting {
+            let before = machine.clone();
+            let Ok(actions) = machine.step(now, event.clone()) else {
+                machine = before;
+                continue;
+            };
+            let halts = actions.iter().filter(|it| matches!(it, Action::Halt(..)));
+            halts.for_each(|action| self.act(action));
         }
     }
 
@@ -428,8 +458,16 @@ impl Owner {
     }
 
     fn show(&self) {
-        let runs = self.machine.all.iter().filter_map(Automation::active);
-        *self.host.automations.active() = runs.map(|run| (run.prompt, run.id)).collect();
+        let runs = self.machine.all.iter().flat_map(|it| &it.runs);
+        let active = runs.filter_map(|run| {
+            let is_over = run.ended.is_some();
+            let active = Active {
+                run: run.id,
+                is_over,
+            };
+            (!is_over || run.has_failed()).then_some((run.prompt, active))
+        });
+        *self.host.automations.active() = active.collect();
         let (hub, now) = (&self.host.hub, self.host.automations.now());
         self.host
             .automations
@@ -449,11 +487,15 @@ impl Owner {
                     let (host, it, look) = (self.host.clone(), it.clone(), *look);
                     self.host.work.spawn(async move {
                         let printed = wish::look_again(&host, &it).await;
+                        if let Ok(Err(problem)) = &printed {
+                            let name = &it.definition.title;
+                            tracing::warn!(name, problem, "an automation couldn't look");
+                        }
                         // The next host looks once more.
                         if !host.stop.is_cancelled() {
                             let event = match printed {
                                 Ok(printed) => Event::Looked { look, printed },
-                                Err(problem) => Event::Stop { id: it.id, problem },
+                                Err(why) => Event::NotLooked { look, why },
                             };
                             let _ = host.automations.to_owner.send(Message::Tell(event));
                         }
@@ -466,7 +508,12 @@ impl Owner {
                 }
             }
             Action::Ask(id, run) => self.tell_session(find(id, *run), What::HowIsIt),
-            Action::Resume(id, run) => self.tell_session(find(id, *run), What::Resume),
+            Action::Resume(id, run) => {
+                let found = find(id, *run);
+                let plan = found.and_then(|(it, _)| it.plan.as_ref());
+                let brings_back = plan.is_some_and(|plan| plan.once);
+                self.tell_session(found, What::Resume { brings_back });
+            }
             Action::GiveUp(id, run) => self.tell_session(find(id, *run), What::GiveUp),
             Action::Halt(id, run) => {
                 let found = find(id, *run);
@@ -506,18 +553,14 @@ impl Owner {
                 model,
                 run: run.id,
                 automation: it.id.clone(),
+                zone: when::name_of(&plan.zone).to_owned(),
             })),
             _ => None,
-        };
-        let links = match plan.once {
-            true => it.links + 1,
-            // The user knows of this one.
-            false => 1,
         };
         let what = What::Start {
             prompt: Box::new(prompt),
             new,
-            links,
+            links: run.links,
             brings_back: plan.once,
         };
         self.give(run, what, reporter);
@@ -598,15 +641,16 @@ pub fn first_line(answer: &str) -> String {
     }
 }
 
-/// Where a session works that an automation wakes, or why that isn't possible any more. If it does so
-/// only once, it may be archived, see [`What::Start`]. Blocks.
-fn folder_of(host: &Host, session: &str, once: bool) -> Result<PathBuf, String> {
+/// Where a session works that an automation wakes. If it does so only once, it may be archived, see
+/// [`What::Start`]. The outer error says why that isn't possible any more, and the inner one why it isn't
+/// at the moment. Blocks.
+fn folder_of(host: &Host, session: &str, once: bool) -> Result<Result<PathBuf, String>, String> {
     let reader = host.store.read(names::session_id(session));
     match reader.and_then(|reader| reader.info()) {
         Ok(info) if !once && Marks::of(&info).archived == Some(true) => Err(ARCHIVED.into()),
-        Ok(info) => Ok(info.folder),
+        Ok(info) => Ok(Ok(info.folder)),
         Err(StoreError::NotFound) => Err(DELETED.into()),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Ok(Err(error.to_string())),
     }
 }
 

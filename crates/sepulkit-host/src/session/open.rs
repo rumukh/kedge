@@ -591,6 +591,7 @@ impl Open {
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
+            time_zone: self.marks.zone.clone(),
             state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
         }
@@ -972,7 +973,8 @@ impl Open {
         self.marks_due.get_or_insert_with(Instant::now);
     }
 
-    fn save_marks(&mut self) {
+    /// Returns whether it has worked. If not, it's done later.
+    pub fn save_marks(&mut self) -> bool {
         let marks = self.marks.to_json();
         self.marks_due = match self.agent.set_extra(Marks::KEY, Some(marks)) {
             Ok(()) => None,
@@ -981,6 +983,7 @@ impl Open {
                 Some(Instant::now() + LONGEST_SAVE_PAUSE)
             }
         };
+        self.marks_due.is_none()
     }
 
     // What clients see.
@@ -1048,6 +1051,7 @@ impl Open {
             }
             if let Some((turn, end)) = ended {
                 self.run_has_ended(turn, &end);
+                self.tell_waiting_runs();
             }
             if let Some(title) = title
                 && let Err(error) = self.agent.set_title(title)

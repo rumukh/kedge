@@ -22,7 +22,7 @@ use sepulkit_link::{
     attention::NeedKind,
     automations::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
-        DefinitionExtra, EntryExtra, LeaveReason, NOTHING, RunExtra,
+        DefinitionExtra, EntryExtra, LeaveReason, NOTHING, RunExtra, Waits,
     },
     client::Failure,
     devices::Rights,
@@ -43,7 +43,7 @@ use crate::{
     pair::{self, Pair},
     raw::Raw,
     remote::as_json,
-    rig::{Follower, Rig, Talk, eventually, text},
+    rig::{Follower, Rig, Talk, eventually, text, turn_started},
     versions::start_with_a_long_command,
 };
 
@@ -78,6 +78,16 @@ fn define(rig: &Rig, name: &str, when: &str, prompt: &str) -> AutomationDefiniti
     automations::set_when(&mut definition, &when, false);
     definition.session.working_directories = Some(vec![files::uri(&rig.project())]);
     extra(&mut definition, |it| it.zone = Some("Europe/Berlin".into()));
+    definition
+}
+
+/// The same, but it goes on in this session.
+fn define_in(rig: &Rig, talk: &Talk, name: &str, when: &str, prompt: &str) -> AutomationDefinition {
+    let mut definition = define(rig, name, when, prompt);
+    definition.session = Default::default();
+    extra(&mut definition, |it| {
+        it.session = Some(talk.session.clone())
+    });
     definition
 }
 
@@ -164,6 +174,32 @@ fn about(run: &AutomationRunSummary) -> RunExtra {
     from_meta(run.meta.as_ref()).unwrap()
 }
 
+/// Waits until its newest run waits for this.
+async fn waits_for(client: &mut Follower, id: &str, what: Option<Waits>) {
+    let waits = |it: &Follower| {
+        let run = find(it, id)?.runs.first()?;
+        (about(run).waits == what).then_some(())
+    };
+    client.until(&format!("{what:?} of {id}"), waits).await;
+}
+
+/// Changes something about a session or its chat, as the window does.
+async fn act(client: &Follower, channel: &str, action: serde_json::Value) {
+    let action: StateAction = serde_json::from_value(action).unwrap();
+    client.client.dispatch(channel, &action).await.unwrap();
+}
+
+async fn archive(client: &Follower, talk: &Talk) {
+    let archive = json!({ "type": "session/isArchivedChanged", "isArchived": true });
+    act(client, &talk.session, archive).await;
+}
+
+async fn summary_of(client: &Follower, talk: &Talk) -> SessionSummary {
+    let list = client.list().await;
+    let found = list.into_iter().find(|it| it.resource == talk.session);
+    found.unwrap()
+}
+
 fn talk_of(run: &AutomationRunSummary) -> Talk {
     let session = run.primary_session.as_ref().unwrap();
     Talk::named(session.strip_prefix("ahp-session:/").unwrap())
@@ -237,6 +273,9 @@ async fn an_automation_starts_an_agent_by_itself() {
     assert_eq!(turn.message.origin.kind, MessageKind::Automation);
     let sender: MessageExtra = from_meta(turn.message.meta.as_ref()).unwrap();
     assert_eq!(sender.sender, "New issues");
+    // What the agent calls 9:00 is the 9:00 of its user.
+    let zone = client.extra(&talk).time_zone;
+    assert_eq!(zone.as_deref(), Some("Europe/Berlin"));
 }
 
 /// It's killed a little later each time, around the moment when four automations are due.
@@ -311,7 +350,7 @@ async fn a_host_that_was_away_for_long_makes_up_for_one_run() {
     let talk = talk_of(&run);
     client.open(&talk, None).await;
     let said = text(&client.chat(&talk).turns[0]);
-    let expected = "It was due on Monday, 4 January 2027 at 19:00 (Europe/Berlin), but";
+    let expected = "It was due on Monday, 4 January 2027 at 19:00 (Europe/Berlin), so it's late.";
     assert!(said.contains(expected), "{said}");
 }
 
@@ -561,6 +600,7 @@ async fn it_wakes_a_session_once_the_agent_has_time() {
         (waiting[0].message.origin.kind == MessageKind::Automation).then_some(())
     };
     client.until("the prompt of the automation", waits).await;
+    waits_for(&mut client, "later", Some(Waits::Turn)).await;
     rig.release("build");
     client.end_of(&talk, "build").await;
     let is_second = |it: &Follower| it.chat(&talk).turns.get(1).cloned();
@@ -569,6 +609,243 @@ async fn it_wakes_a_session_once_the_agent_has_time() {
     // It was only for this once.
     let is_gone = |it: &Follower| find(it, "later").is_none().then_some(());
     client.until("the end of the automation", is_gone).await;
+}
+
+/// The user stops the agent, and then the prompt of an automation is still waiting. It only goes on when
+/// the user wants that, so they have to know it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_says_if_it_waits_for_the_user() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let later = define_in(
+        &rig,
+        &talk,
+        "Later",
+        "at 9:00",
+        &prompt("Go on", &[say("Fine.")]),
+    );
+    add(&client, "later", later).await.unwrap();
+    rig.hold("build");
+    let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
+    client.prompt(&talk, "build", &build).await.unwrap();
+    rig.command("build").await;
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "later", Some(Waits::Turn)).await;
+    client.stop(&talk, "build").await.unwrap();
+    waits_for(&mut client, "later", Some(Waits::User)).await;
+    // The next host says the same.
+    rig.kill_host();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.open(&talk, None).await;
+    waits_for(&mut client, "later", Some(Waits::User)).await;
+
+    // Another one can't even give its prompt to this session.
+    let other = define_in(&rig, &talk, "Other", "at 9:10", "Go on");
+    add(&client, "other", other).await.unwrap();
+    set_clock(&rig, &at("09:09:59"));
+    waits_for(&mut client, "other", Some(Waits::User)).await;
+
+    let waiting = client.chat(&talk).queued_messages.clone().unwrap();
+    let mut start = serde_json::to_value(turn_started(&waiting[0].id, "Go on")).unwrap();
+    start["queuedMessageId"] = waiting[0].id.as_str().into();
+    act(&client, &talk.chat, start).await;
+    let is_gone = |it: &Follower| find(it, "later").is_none().then_some(());
+    client.until("the end of the first one", is_gone).await;
+    assert_eq!(text(client.chat(&talk).turns.last().unwrap()), "Fine.");
+}
+
+/// Somebody else has its file for a moment, for example a backup. A reminder has no other time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_cannot_be_saved_for_a_moment_loses_no_run() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    client.ask(&talk, "Hi").await;
+    let milk = prompt("Say it", &[say("Buy milk.")]);
+    let milk = define_in(&rig, &talk, "Milk", "at 9:00", &milk);
+    add(&client, "milk", milk).await.unwrap();
+    let file = rig.lock_file_of(&talk);
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "milk", Some(Waits::Trouble)).await;
+    drop(file);
+    let is_gone = |it: &Follower| find(it, "milk").is_none().then_some(());
+    client.until("the end of the reminder", is_gone).await;
+    let turns = &client.chat(&talk).turns;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(text(&turns[1]), "Buy milk.");
+}
+
+/// Its command looks in the folder of a session. As long as nobody can read that one, nobody knows
+/// whether it's still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_cannot_be_read_for_a_moment_stops_nothing() {
+    let rig = Rig::new();
+    rig.file("news.txt", "");
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let when = "every minute, until it has run once";
+    let build = prompt("Go on", &[say("The build is through.")]);
+    let mut build = define_in(&rig, &talk, "Build", when, &build);
+    extra(&mut build, |it| it.look = Some(LOOK.into()));
+    add(&client, "build", build).await.unwrap();
+    rig.kill_host();
+
+    let file = rig.file_of(&talk).display().to_string();
+    let parts = ["", "-wal", "-shm"].map(|end| format!("{file}{end}"));
+    let parts: Vec<&String> = parts.iter().filter(|it| Path::new(it).exists()).collect();
+    for part in &parts {
+        fs::rename(part, format!("{part}.away")).unwrap();
+    }
+    fs::create_dir(&file).unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    set_clock(&rig, &at("08:00:59"));
+    eventually("a look that doesn't work", || async {
+        let problem = "an automation couldn't look";
+        rig.log().contains(problem).then_some(())
+    })
+    .await;
+    let build = find(&client, "build").unwrap();
+    assert_eq!(EntryExtra::of(build).problem, None);
+    assert!(build.definition.enabled);
+
+    fs::remove_dir(&file).unwrap();
+    for part in &parts {
+        fs::rename(format!("{part}.away"), part).unwrap();
+    }
+    rig.file("news.txt", "passed\n");
+    set_clock(&rig, &at("08:09:59"));
+    let is_gone = |it: &Follower| find(it, "build").is_none().then_some(());
+    client.until("the end of the build", is_gone).await;
+    client.open(&talk, None).await;
+    assert_eq!(text(&client.chat(&talk).turns[0]), "The build is through.");
+}
+
+/// The session shows a failure, and it's marked as read. So the user may archive it before the network is
+/// back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_that_has_waited_for_the_network_is_not_lost_in_the_archive() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(RETRIES, "0")]);
+    let mut client = follow(&rig).await;
+    let broken = Step {
+        fail: 1,
+        error: Some(script::Failure::Connection),
+        ..say("Buy milk.")
+    };
+    let (once, again) = (
+        client.new_session(&rig).await,
+        client.new_session(&rig).await,
+    );
+    for (id, when, talk) in [("once", "at 9:00", &once), ("again", "every hour", &again)] {
+        let broken = prompt(id, std::slice::from_ref(&broken));
+        let definition = define_in(&rig, talk, id, when, &broken);
+        add(&client, id, definition).await.unwrap();
+    }
+    set_clock(&rig, &at("08:59:59"));
+    for (id, talk) in [("once", &once), ("again", &again)] {
+        waits_for(&mut client, id, Some(Waits::Trouble)).await;
+        archive(&client, talk).await;
+    }
+    set_clock(&rig, &at("09:15:00"));
+    let are_over = |it: &Follower| {
+        let problem = EntryExtra::of(find(it, "again")?).problem?;
+        find(it, "once").is_none().then_some(problem)
+    };
+    let problem = client.until("the end of both", are_over).await;
+    assert_eq!(problem, "Its session is archived.");
+    let shown = summary_of(&client, &once).await;
+    assert!(!is(&shown, SessionStatus::IsArchived));
+    assert!(!is(&shown, SessionStatus::IsRead));
+    let gone = summary_of(&client, &again).await;
+    assert!(is(&gone, SessionStatus::IsArchived));
+}
+
+/// The session shows a failure with a button. Whoever clicks on it wants the run to go on, but not without
+/// a limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_takes_up_a_run_in_its_session_does_not_get_around_its_limit() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    // Each reply costs 0.02 credits.
+    let step = |index: usize| {
+        let id = format!("step-{index}");
+        call("run", json!({ "id": id, "read_only": true }))
+    };
+    let mut steps: Vec<Step> = (0..80).map(step).collect();
+    steps[10].error = Some(script::Failure::Rejected("No, thanks.".into()));
+    steps[10].fail = 1;
+    let mut definition = define(
+        &rig,
+        "Much",
+        "every day at 9:00",
+        &prompt("Do much", &steps),
+    );
+    extra(&mut definition, |it| it.limit = Some(1));
+    add(&client, "much", definition).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "much", 1).await;
+    let error = |run: &AutomationRunSummary| match &run.lifecycle {
+        AutomationRunLifecycle::Failed(failed) => failed.error.error_type.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(error(&run), "other");
+    let before = about(&run).cost.unwrap().nanos;
+
+    let talk = talk_of(&run);
+    let resume = json!({ "type": "chat/turnResume", "turnId": about(&run).turn });
+    act(&client, &talk.chat, resume).await;
+    let is_at_limit = |it: &Follower| {
+        let entry = find(it, "much")?;
+        let run = &entry.runs[0];
+        let is_there = EntryExtra::of(entry).is_at_limit && is_over(run);
+        is_there.then(|| (run.clone(), EntryExtra::of(entry).cost_of_day.unwrap()))
+    };
+    let (run, of_day) = client.until("the limit", is_at_limit).await;
+    assert_eq!(error(&run), "limit");
+    let cost = about(&run).cost.unwrap().nanos;
+    assert!(cost > before, "{cost}");
+    assert!((1_000_000_000..1_200_000_000).contains(&cost), "{cost}");
+    assert_eq!(of_day.nanos, cost);
+}
+
+/// The session of a run usually goes into the archive when the next one comes. But something else may go
+/// on there by now.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_goes_on_in_the_session_of_a_run_is_not_archived_with_it() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let definition = define(&rig, "Hourly", "every hour", "Work");
+    add(&client, "hourly", definition).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let talk = talk_of(&ran(&mut client, "hourly", 1).await);
+    let daily = define_in(&rig, &talk, "Daily", "every day at 9:00", "Look again");
+    add(&client, "daily", daily).await.unwrap();
+    let seen = json!({ "type": "session/isReadChanged", "isRead": true });
+    act(&client, &talk.session, seen).await;
+    for (hour, count) in [("09:59:59", 2), ("10:59:59", 3)] {
+        set_clock(&rig, &at(hour));
+        ran(&mut client, "hourly", count).await;
+    }
+    set_clock(&rig, &on(5, "08:59:59"));
+    ran(&mut client, "daily", 1).await;
+    let daily = find(&client, "daily").unwrap();
+    assert_eq!(EntryExtra::of(daily).problem, None);
+    let shown = summary_of(&client, &talk).await;
+    assert!(!is(&shown, SessionStatus::IsArchived));
 }
 
 /// The user has asked for it, and may have archived the session where they did so. What repeats there
@@ -1242,6 +1519,21 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
         .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
     let refused = changed.await.unwrap_err().to_string();
     assert!(refused.contains("led to each other"), "{refused}");
+    // Two that start each other aren't either.
+    let run = |session: Option<&String>| {
+        let run = json!({
+            "channel": AUTOMATIONS,
+            "automation": format!("{AUTOMATION}old"),
+            "requestId": format!("by {session:?}"),
+            "_meta": { "sepulkit": { "session": session } },
+        });
+        client
+            .client
+            .request::<serde_json::Value>("runAutomation", run)
+    };
+    let refused = run(Some(&session)).await.unwrap_err().to_string();
+    assert!(refused.contains("led to each other"), "{refused}");
+    run(None).await.unwrap();
     // One word of the user is enough.
     let talk = Talk::named(session.strip_prefix("ahp-session:/").unwrap());
     client.open(&talk, None).await;
@@ -1361,11 +1653,22 @@ async fn the_host_knows_in_which_time_zone_its_user_is() {
     let prompt = json!({
         "channel": talk.chat,
         "clientSeq": 1,
-        "action": crate::rig::turn_started("a", "Look at the issues every day at 9:00"),
+        "action": turn_started("a", "Look at the issues every day at 9:00"),
     });
     tokyo.notify("dispatchAction", prompt).await;
     client.end_of(&talk, "a").await;
     assert_eq!(zone(&client).as_deref(), Some("Asia/Tokyo"));
+    // They travel, and the connection goes on. A prompt of an agent says nothing about that.
+    let moved = json!({ "timeZone": "Asia/Seoul" });
+    tokyo.notify("x-sepulkit/timeZoneChanged", moved).await;
+    let prompt = json!({
+        "channel": talk.chat,
+        "clientSeq": 2,
+        "action": turn_started("b", "And now?"),
+    });
+    tokyo.notify("dispatchAction", prompt).await;
+    client.end_of(&talk, "b").await;
+    assert_eq!(zone(&client).as_deref(), Some("Asia/Seoul"));
 
     // The agent sets it up from the computer of the host.
     let mut definition = automations::define("Issues", "Look at the new ones");
@@ -1388,7 +1691,7 @@ async fn the_host_knows_in_which_time_zone_its_user_is() {
         .unwrap();
     let definition = added.automation.unwrap().definition;
     let zone = DefinitionExtra::of(&definition).zone;
-    assert_eq!(zone.as_deref(), Some("Asia/Tokyo"));
+    assert_eq!(zone.as_deref(), Some("Asia/Seoul"));
 }
 
 /// What can't be saved doesn't happen, and nothing is forgotten because of that.

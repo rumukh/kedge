@@ -24,6 +24,9 @@ pub struct AutomationCall<'a> {
     pub is_remote: bool,
     /// Everything after `sepulkit`.
     pub arguments: &'a [String],
+    /// The same for those that run before this one in the same script. Whoever knows the automations
+    /// doesn't know yet what comes of these.
+    pub before: &'a [Vec<String>],
 }
 
 /// What the user has to know before such a command runs.
@@ -45,6 +48,18 @@ impl AutomationEffect {
             look: more.look.or(self.look),
         }
     }
+}
+
+const STARTS_AGENTS: &str = "It runs again and again and uses Sepulkit itself. So it could start agents each time, \
+                             and nobody would count that.";
+
+/// Whether a command that looks first uses `sepulkit` for more than to look. An agent that runs it once
+/// could do that, too, but then somebody knows what comes of it.
+fn may_start_agents(command: &str) -> bool {
+    const WORDS: [&str; 5] = ["new", "prompt", "resume", "automation", "automations"];
+    let command = command.to_lowercase();
+    let mut words = command.split(|letter: char| !letter.is_alphanumeric());
+    command.contains("sepulkit") && words.any(|word| WORDS.contains(&word))
 }
 
 pub trait Automations: Send + Sync {
@@ -74,7 +89,10 @@ impl KnownAutomations {
         };
         let mut effect = automations.look_at(call);
         let look = effect.look.take();
-        let reason = look.and_then(|(command, folder)| check(&command, &folder));
+        let reason = look.and_then(|(command, folder)| match may_start_agents(&command) {
+            true => Some(STARTS_AGENTS.into()),
+            false => check(&command, &folder),
+        });
         let about_look = AutomationEffect {
             why_ask: reason.map(|reason| format!("The command that looks first: {reason}")),
             look: None,

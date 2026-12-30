@@ -12,6 +12,8 @@ use sepulkit_link::{
     when::{self, Cron},
 };
 
+use uuid::Uuid;
+
 use crate::{models::PROVIDER, names::Channel};
 
 /// In characters.
@@ -73,6 +75,16 @@ pub enum Place {
     New(Option<PathBuf>),
     /// The session with this name.
     Session(String),
+}
+
+impl Place {
+    /// The name of the session for a run, and whether it's only for that one.
+    pub fn session(&self) -> (String, bool) {
+        match self {
+            Self::Session(name) => (name.clone(), false),
+            Self::New(_) => (Uuid::now_v7().to_string(), true),
+        }
+    }
 }
 
 impl Plan {
@@ -205,6 +217,7 @@ impl Plan {
 
     /// The last time that it was due after `since` and up to now, and how many there were.
     pub fn last(&self, since: Timestamp, now: Timestamp) -> Option<(&Times, Timestamp, u32)> {
+        let now = self.end.map_or(now, |end| now.min(end));
         let last = |times: &Times| times.cron.last(since, now, &times.zone);
         let all = self.times.iter();
         let (times, at) = all
@@ -221,7 +234,13 @@ impl Plan {
 
     pub fn next(&self, after: Timestamp) -> Option<Timestamp> {
         let times = self.times.iter();
-        times.filter_map(|it| it.cron.next(after, &it.zone)).min()
+        let next = times.filter_map(|it| it.cron.next(after, &it.zone)).min();
+        next.filter(|next| self.end.is_none_or(|end| *next <= end))
+    }
+
+    /// When it's due from now on, if that's a [single](Self::is_single) time.
+    pub fn only_time(&self, now: Timestamp) -> Option<Timestamp> {
+        self.next(now).filter(|_| self.is_single())
     }
 
     /// Whether there's only a single time, such as `tomorrow at 18:00`.

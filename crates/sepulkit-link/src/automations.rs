@@ -124,11 +124,21 @@ pub struct EntryExtra {
     /// It has used up what it may use in a day. So it doesn't run any more today.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_at_limit: bool,
+    /// When it's due, if that's a single time. AHP's `nextRunAt` doesn't say so while it's paused, and
+    /// not after that either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_time: Option<String>,
 }
 
 impl EntryExtra {
     pub fn of(entry: &AutomationEntry) -> Self {
         from_meta(entry.meta.as_ref()).unwrap_or_default()
+    }
+}
+
+impl RunExtra {
+    pub fn of(run: &AutomationRunSummary) -> Self {
+        from_meta(run.meta.as_ref()).unwrap_or_default()
     }
 }
 
@@ -170,6 +180,41 @@ pub struct RunExtra {
     /// The agent had [nothing](NOTHING) to report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_quiet: bool,
+    /// Why nobody is at work on it, although it isn't over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<Waits>,
+}
+
+/// What a run waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Waits {
+    /// The agent of its session is still busy with something else. The run comes after that.
+    Turn,
+    /// Somebody has stopped the agent of its session, or it has failed, and prompts are waiting there. They
+    /// only go on when the user wants that.
+    User,
+    /// Something is out of order, such as the connection to the model. It tries again by itself.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Trouble,
+}
+
+impl Waits {
+    /// The same for the user.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Turn => "It comes next in its session, after what the agent is doing there now.",
+            Self::User => {
+                "It waits for you: in its session, the agent was stopped or has failed, and prompts are \
+                 waiting there."
+            }
+            Self::Trouble => {
+                "Something is out of order, such as the connection to the model. It tries again by \
+                 itself."
+            }
+        }
+    }
 }
 
 /// A request to [`AUTOMATIONS`] with [`ChangeAutomation`], answered with [`ChangedAutomation`] once
@@ -261,14 +306,23 @@ pub fn set_when(definition: &mut AutomationDefinition, when: &When, once: bool) 
     set_once(definition, once || when.once);
 }
 
-/// Whether it's gone once it has run.
+/// Whether it's gone once it has run. If another client has set an end of its own, that one stays.
 pub fn set_once(definition: &mut AutomationDefinition, once: bool) {
-    // Other clients understand this one.
-    let only_once = AutomationDisableCondition::AfterRuns(AutomationAfterRunsCondition {
-        max: 1,
-        extra: Map::new(),
+    let mut conditions = definition.disable_conditions.take().unwrap_or_default();
+    // There can only be one of this kind.
+    conditions.retain(|it| match it {
+        AutomationDisableCondition::AfterRuns(it) => !once && it.max > 1,
+        _ => true,
     });
-    definition.disable_conditions = once.then(|| vec![only_once]);
+    if once {
+        // Other clients understand this one.
+        let only_once = AutomationAfterRunsCondition {
+            max: 1,
+            extra: Map::new(),
+        };
+        conditions.push(AutomationDisableCondition::AfterRuns(only_once));
+    }
+    definition.disable_conditions = Some(conditions).filter(|it| !it.is_empty());
     let extra = DefinitionExtra {
         once,
         ..DefinitionExtra::of(definition)
@@ -288,8 +342,7 @@ pub fn difference(
         title: (new.title != old.title).then_some(new.title),
         message: (new.message != old.message).then_some(new.message),
         session: (new.session != old.session).then_some(new.session),
-        // If it's on already, that's fine, too.
-        enabled: Some(new.enabled),
+        enabled: (new.enabled != old.enabled).then_some(new.enabled),
         triggers: (new.triggers != old.triggers).then_some(new.triggers),
         disable_conditions: has_other_conditions.then_some(conditions),
         meta: (new.meta != old.meta).then_some(new.meta).flatten(),
@@ -356,7 +409,7 @@ pub fn standing(entry: &AutomationEntry) -> Standing<'_> {
     if let Some(problem) = extra.problem {
         return Standing::Stopped(problem);
     }
-    match entry.runs.first().filter(is_running) {
+    match entry.runs.iter().find(is_running) {
         Some(run) => Standing::Works(run),
         None if !entry.definition.enabled => Standing::Paused,
         None if extra.is_at_limit => Standing::AtLimit,
@@ -394,17 +447,30 @@ pub fn repeats(definition: &AutomationDefinition) -> bool {
     !definition.triggers.is_empty() && !conditions.any(is_single)
 }
 
+/// When it's due, if that's a single time. It can be over, for example because it was paused then.
+pub fn only_time(entry: &AutomationEntry) -> Option<Timestamp> {
+    let time = EntryExtra::of(entry).only_time;
+    time?.parse().ok()
+}
+
+/// What it says about one that's paused and doesn't go on by itself because its only time is over.
+pub const IS_OVER: &str = "Its time is over. Give it another one, or run it now.";
+
+pub fn is_over(entry: &AutomationEntry, now: Timestamp) -> bool {
+    only_time(entry).is_some_and(|only| only <= now)
+}
+
 /// When it's due, in words: `every weekday at 9:00`, `every 2 minutes, until it has run once` or
-/// `tomorrow at 18:00`. `next` is its next time. `now` is for whoever reads this. If that's another
-/// time zone, it says which one it means.
+/// `tomorrow at 18:00`. `only` is its [only time](only_time). `now` is for whoever reads this. If
+/// that's another time zone, it says which one it means.
 pub fn describe_when(
     definition: &AutomationDefinition,
-    next: Option<Timestamp>,
+    only: Option<Timestamp>,
     now: &Zoned,
 ) -> String {
     if is_single(definition) {
         // It's saved in UTC, but nobody has said it like that.
-        return next.map_or_else(|| "once".into(), |next| when::moment(next, now));
+        return only.map_or_else(|| "once".into(), |only| when::moment(only, now));
     }
     describe_times(definition, Some(when::name_of(now.time_zone())))
 }
@@ -412,13 +478,13 @@ pub fn describe_when(
 /// The same for somebody who may want to change it, so [`When::read`] understands it.
 pub fn describe_to_change(
     definition: &AutomationDefinition,
-    next: Option<Timestamp>,
+    only: Option<Timestamp>,
     now: &Zoned,
 ) -> String {
     match is_single(definition) {
-        true => next.map_or(String::new(), |next| when::date(next, now)),
+        true => only.map_or(String::new(), |only| when::date(only, now)),
         false if definition.triggers.is_empty() => String::new(),
-        false => describe_when(definition, next, now),
+        false => describe_when(definition, only, now),
     }
 }
 
@@ -521,6 +587,44 @@ mod tests {
         let expected = "only when somebody runs it";
         assert_eq!(describe_when(&by_hand, None, &now()), expected);
         assert!(!repeats(&by_hand));
+    }
+
+    /// Another client may have set an end that Sepulkit doesn't show. It isn't gone just because the user
+    /// changes the time.
+    #[test]
+    fn an_end_from_somebody_else_stays() {
+        let mut definition = define("CI", "Look at it");
+        let date = json!({ "kind": "afterDate", "date": "2027-03-01T00:00:00Z" });
+        let runs = |max: i64| json!({ "kind": "afterRuns", "max": max });
+        let mut change = |before: serde_json::Value, once: bool| {
+            definition.disable_conditions = serde_json::from_value(before).unwrap();
+            let when = When::read("every hour", &now()).unwrap();
+            set_when(&mut definition, &when, once);
+            serde_json::to_value(&definition.disable_conditions).unwrap()
+        };
+        assert_eq!(
+            change(json!([date, runs(5)]), false),
+            json!([date, runs(5)])
+        );
+        assert_eq!(change(json!([date, runs(5)]), true), json!([date, runs(1)]));
+        assert_eq!(change(json!([date, runs(1)]), false), json!([date]));
+        assert_eq!(change(json!([runs(1)]), false), json!(null));
+    }
+
+    /// Somebody else may have paused it in the meantime, or its only run may have begun.
+    #[test]
+    fn a_change_only_has_what_is_different() {
+        let old = define("CI", "Look at it");
+        let mut new = old.clone();
+        new.title = "Build".into();
+        let changes = difference(&old, new.clone());
+        let expected = AutomationDefinitionPatch {
+            title: Some("Build".into()),
+            ..AutomationDefinitionPatch::default()
+        };
+        assert_eq!(changes, expected);
+        new.enabled = false;
+        assert_eq!(difference(&old, new).enabled, Some(false));
     }
 
     #[test]

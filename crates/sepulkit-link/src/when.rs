@@ -354,13 +354,14 @@ pub fn zone(name: &str) -> Result<TimeZone, String> {
     TimeZone::get(name).map_err(|_| format!("This computer doesn't know the time zone \"{name}\"."))
 }
 
-/// The time zone of whoever uses this program. `None` if that's an agent, or if the system doesn't know
-/// it.
+/// The time zone of whoever uses this program. If that's an agent, it's the one of whoever it works for.
+/// `None` if nobody knows it.
 pub fn own_zone() -> Option<String> {
-    let is_agent = std::env::var_os(crate::AGENT_MARK).is_some();
-    let zone = TimeZone::system();
-    let name = zone.iana_name().filter(|_| !is_agent);
-    name.map(str::to_owned)
+    let zone = match std::env::var_os(crate::AGENT_MARK) {
+        Some(_) => zone(&std::env::var(crate::ZONE_MARK).ok()?).ok()?,
+        None => TimeZone::system(),
+    };
+    zone.iana_name().map(str::to_owned)
 }
 
 /// The name of a time zone. A few old systems don't say what theirs is called.
@@ -410,16 +411,24 @@ impl When {
     }
 
     fn read_times(text: &str, now: &Zoned) -> Result<Self, String> {
-        let is_cron = text.starts_with(|it: char| it == '*' || it.is_ascii_digit())
-            && text.split_whitespace().count() == 5
-            // Such as `31 January 2027 at 9:00`.
-            && !text.contains(" at ");
-        if is_cron {
-            let cron: Cron = text.parse()?;
-            if cron.next(now.timestamp(), now.time_zone()).is_none() {
-                return Err(format!("`{text}` never comes."));
+        // Sepulkit writes several like this: `0 9 13 * 5 and 30 8 * * *`.
+        let expressions: Vec<&str> = text.split(" and ").map(str::trim).collect();
+        let is_cron = |text: &&str| {
+            text.starts_with(|it: char| it == '*' || it.is_ascii_digit())
+                && text.split_whitespace().count() == 5
+                // Such as `31 January 2027 at 9`.
+                && !text.contains(':')
+                && !text.contains(" at ")
+        };
+        if expressions.iter().all(is_cron) {
+            for text in &expressions {
+                let cron: Cron = text.parse()?;
+                if cron.next(now.timestamp(), now.time_zone()).is_none() {
+                    return Err(format!("`{text}` never comes."));
+                }
             }
-            return Ok(Self::again(vec![text.to_owned()], now));
+            let expressions = expressions.into_iter().map(str::to_owned);
+            return Self::again(expressions.collect(), now);
         }
         // Agents often write it like programs: `2027-01-31T18:00:00+01:00` or `2027-01-31 18:00`.
         if let Ok(at) = text.parse::<Timestamp>() {
@@ -433,8 +442,13 @@ impl When {
         }
         let lower = text.to_lowercase().replace(',', " and ");
         let mut words: Vec<&str> = lower.split_whitespace().collect();
-        // It's as good as the other way round: `at 9:00 every day`.
-        if let Some(every) = words.iter().position(|word| *word == "every") {
+        let of_month = |it: &[&str]| matches!(it, ["of", "every" | "each", "month"]);
+        if let Some(of) = words.windows(3).position(of_month) {
+            // `on the 1st of every month at 9:00`
+            words.remove(of);
+            words[..of + 2].rotate_left(of);
+        } else if let Some(every) = words.iter().position(|word| *word == "every") {
+            // It's as good as the other way round: `at 9:00 every day`.
             words.rotate_left(every);
         }
         read_words(&words, now).unwrap_or_else(|| {
@@ -443,12 +457,22 @@ impl When {
         })
     }
 
-    fn again(expressions: Vec<String>, now: &Zoned) -> Self {
-        Self {
-            expressions,
-            zone: name_of(now.time_zone()).to_owned(),
-            once: false,
+    fn again(expressions: Vec<String>, now: &Zoned) -> Result<Self, String> {
+        let zone = now.time_zone();
+        let texts: Vec<&str> = expressions.iter().map(String::as_str).collect();
+        // It would be 9:00 in another zone, and nobody would notice.
+        if zone.iana_name().is_none() && has_times(&texts) {
+            return Err(
+                "This computer doesn't know what its time zone is called. So say it, too, \
+                        such as `every weekday at 9:00 (Europe/Berlin)`."
+                    .into(),
+            );
         }
+        Ok(Self {
+            expressions,
+            zone: name_of(zone).to_owned(),
+            once: false,
+        })
     }
 
     /// A single time is the same everywhere. In UTC, no change to summer time can move it.
@@ -487,7 +511,12 @@ type Read = Option<Result<When, String>>;
 
 /// `None` if these words mean nothing. An error says more about what's wrong with them.
 fn read_words(words: &[&str], now: &Zoned) -> Read {
-    let is_plural = |word: &str| word.ends_with('s') && read_days(&[word]).is_some();
+    // `Thurs` is only short for one of them.
+    let is_plural = |word: &str| {
+        let one = word.strip_suffix('s').unwrap_or_default();
+        let is_name = DAYS.iter().any(|name| name.eq_ignore_ascii_case(one));
+        is_name || matches!(one, "day" | "weekday" | "workday" | "weekend")
+    };
     match words {
         ["in", count, unit] => {
             let count: i64 = count.parse().ok()?;
@@ -513,15 +542,21 @@ fn read_words(words: &[&str], now: &Zoned) -> Read {
         [first, ..] if is_plural(first) => read_again(words, now),
         _ => {
             let words = words.strip_prefix(&["on"]).unwrap_or(words);
-            let (date, time) = match words.iter().position(|word| *word == "at") {
-                Some(at) => (&words[..at], &words[at + 1..]),
-                // `tomorrow 18:00`. In `tomorrow 18`, that could be anything.
-                None => words.split_at(words.iter().position(|word| word.contains(':'))?),
-            };
+            let (date, time) = split_at_time(words)?;
             let at = at_time(read_date(date, now)?, time, now)?;
             Some(When::once(at, now))
         }
     }
+}
+
+/// What says the day, and what says the time: `tomorrow at 18:00` or `tomorrow 18:00`. In `tomorrow 18`,
+/// that could be anything.
+fn split_at_time<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], &'a [&'a str])> {
+    if let Some(at) = words.iter().position(|word| *word == "at") {
+        return Some((&words[..at], &words[at + 1..]));
+    }
+    let time = words.iter().position(|word| word.contains(':'))?;
+    Some(words.split_at(time))
 }
 
 fn at_time(date: Date, time: &[&str], now: &Zoned) -> Option<Timestamp> {
@@ -612,7 +647,7 @@ fn read_days(words: &[&str]) -> Option<BTreeSet<u32>> {
 fn read_again(words: &[&str], now: &Zoned) -> Read {
     let again = |times: &BTreeSet<u32>, days: &str| {
         let expressions = expressions(times, days);
-        (!expressions.is_empty()).then(|| Ok(When::again(expressions, now)))
+        (!expressions.is_empty()).then(|| When::again(expressions, now))
     };
     let count = words.first().and_then(|count| count.parse::<u32>().ok());
     let (count, rest) = count.map_or((1, words), |count| (count, &words[1..]));
@@ -622,19 +657,24 @@ fn read_again(words: &[&str], now: &Zoned) -> Read {
         "hour" | "h" => (count.saturating_mul(60), 60),
         _ if count != 1 => return None,
         "month" => {
-            let at = rest.iter().position(|word| *word == "at")?;
-            let days = read_dates(&rest[1..at])?;
-            let times = read_times(&rest[at + 1..])?;
-            return again(&times, &format!("{} * *", field(&days, 32)));
+            let (days, times) = split_at_time(&rest[1..])?;
+            let days = format!("{} * *", field(&read_dates(days)?, 32));
+            return match read_times(times)? {
+                Ok(times) => again(&times, &days),
+                Err(problem) => Some(Err(problem)),
+            };
         }
         _ => {
-            let at = rest.iter().position(|word| *word == "at")?;
-            let days = read_days(&rest[..at])?;
-            let times = read_times(&rest[at + 1..])?;
-            return again(&times, &weekdays(&days));
+            let (days, times) = split_at_time(rest)?;
+            let days = weekdays(&read_days(days)?);
+            return match read_times(times)? {
+                Ok(times) => again(&times, &days),
+                Err(problem) => Some(Err(problem)),
+            };
         }
     };
-    if step == 0 || !DAY.is_multiple_of(step) {
+    let has_span = rest.get(1) == Some(&"from");
+    if step == 0 || !has_span && !DAY.is_multiple_of(step) {
         let fits = |step: &u32| DAY.is_multiple_of(*step) && step.is_multiple_of(one);
         let (shorter, longer) = ((1..step.clamp(1, DAY)).rev(), step.max(1)..=DAY);
         let near = shorter.clone().find(fits).into_iter();
@@ -669,19 +709,30 @@ fn read_again(words: &[&str], now: &Zoned) -> Read {
 }
 
 /// `9:00 and 17:00`.
-fn read_times(words: &[&str]) -> Option<BTreeSet<u32>> {
+fn read_times(words: &[&str]) -> Option<Result<BTreeSet<u32>, String>> {
     let words = words.join(" ").replace(" am", "am").replace(" pm", "pm");
-    let times = words.split(" and ").map(str::trim);
-    let times = times.filter(|it| !it.is_empty() && *it != "and");
-    let times: Option<BTreeSet<u32>> = times.map(read_time).collect();
-    times.filter(|times| !times.is_empty())
+    let words = words.split(" and ").map(str::trim);
+    let words: Vec<&str> = words.filter(|it| !it.is_empty() && *it != "and").collect();
+    let times: BTreeSet<u32> = words
+        .iter()
+        .map(|it| read_time(it))
+        .collect::<Option<_>>()?;
+    let has_half = |word: &&str| word.ends_with('m');
+    let mut others = words.iter().filter(|word| !has_half(word));
+    let is_open = |word: &&str| read_time(word).is_some_and(|it| (60..13 * 60).contains(&it));
+    if words.iter().any(has_half) && others.any(is_open) {
+        // `at 9 and 10 pm`
+        let problem = "Is that in the morning or in the evening? Say am or pm for each time, or \
+                       write it like 21:00.";
+        return Some(Err(problem.into()));
+    }
+    (!times.is_empty()).then_some(Ok(times))
 }
 
 /// `on the 1st and 15th`.
 fn read_dates(words: &[&str]) -> Option<BTreeSet<u32>> {
-    let ["on", "the", days @ ..] = words else {
-        return None;
-    };
+    let days = words.strip_prefix(&["on"]).unwrap_or(words);
+    let days = days.strip_prefix(&["the"]).unwrap_or(days);
     let days = days.iter().filter(|word| **word != "and");
     let days: Option<BTreeSet<u32>> = days
         .map(|day| {
@@ -1202,6 +1253,36 @@ mod tests {
                 "every month on the 1st and 22nd at 6:00",
             ),
             (
+                "on the 1st of every month at 7:00",
+                &["0 7 1 * *"],
+                "every month on the 1st at 7:00",
+            ),
+            (
+                "1st and 15th of each month 7:00",
+                &["0 7 1,15 * *"],
+                "every month on the 1st and 15th at 7:00",
+            ),
+            (
+                "every Friday 9:00 pm and 0:30",
+                &["30 0 * * 5", "0 21 * * 5"],
+                "every Friday at 0:30 and 21:00",
+            ),
+            (
+                "every weekday at 8:00, 10:30, 13:00, 15:30 and 18:00",
+                &["0 8,13,18 * * 1-5", "30 10,15 * * 1-5"],
+                "every 150 minutes from 8:00 to 18:00 on weekdays",
+            ),
+            (
+                "0 */5 * * *",
+                &["0 */5 * * *"],
+                "every 5 hours from 0:00 to 20:00",
+            ),
+            (
+                "every day at 7:00, 8:30, 10:00, 12:00, 14:00, 16:00 and 18:00",
+                &["0 7,10,12,14,16,18 * * *", "30 8 * * *"],
+                "0 7,10,12,14,16,18 * * * and 30 8 * * *",
+            ),
+            (
                 "0 9 * * MON-FRI",
                 &["0 9 * * MON-FRI"],
                 "every weekday at 9:00",
@@ -1230,6 +1311,66 @@ mod tests {
                 assert_eq!(again.next(at(from)), when.next(at(from)), "{words}");
             }
         }
+    }
+
+    /// The user changes it in a single field, so nothing may be in there that Sepulkit refuses.
+    #[test]
+    fn whatever_it_says_can_be_read_again() {
+        const MINUTES: [&str; 7] = ["0", "0", "30", "*/7", "*/10", "0,45", "1,2,59"];
+        const HOURS: [&str; 8] = ["*", "*/2", "*/5", "8-18", "9,17", "0", "1-20/3", "7,8,11"];
+        const DAYS: [&str; 6] = ["* * *", "* * *", "* * 1-5", "* * 0,6", "1,15 * *", "13 * 5"];
+        let mut seed: u64 = 7;
+        let mut below = |end: usize| {
+            let next = seed.wrapping_mul(6_364_136_223_846_793_005);
+            seed = next.wrapping_add(1);
+            (seed >> 33) as usize % end
+        };
+        let (mut simple, mut others) = (0, 0);
+        for _ in 0..400 {
+            // Mostly, several belong together because one alone can't say it.
+            let mut days = DAYS[below(DAYS.len())];
+            let mut expressions = Vec::new();
+            for _ in 0..=below(3) {
+                let (minute, hour) = (MINUTES[below(MINUTES.len())], HOURS[below(HOURS.len())]);
+                expressions.push(format!("{minute} {hour} {days}"));
+                if below(4) == 0 {
+                    days = DAYS[below(DAYS.len())];
+                }
+            }
+            let texts: Vec<&str> = expressions.iter().map(String::as_str).collect();
+            let words = super::words(&texts);
+            let again = When::read(&words, &now());
+            let again = again.unwrap_or_else(|problem| panic!("{expressions:?}: {problem}"));
+            let before = When {
+                expressions,
+                ..again.clone()
+            };
+            let mut from = at("2026-12-29T18:00:00Z");
+            for _ in 0..8 {
+                let next = before.next(from);
+                assert_eq!(again.next(from), next, "{before:?}: {words}");
+                from = next.unwrap();
+            }
+            match words.starts_with("every ") {
+                true => simple += 1,
+                false => others += 1,
+            }
+        }
+        assert!(simple > 50 && others > 50, "{simple} {others}");
+    }
+    /// `/etc/localtime` can be a copy without a name.
+    #[test]
+    fn a_time_zone_without_a_name_is_no_reason_to_guess() {
+        let now = now().with_time_zone(TimeZone::fixed(jiff::tz::offset(1)));
+        let error = When::read("every weekday at 9:00", &now).unwrap_err();
+        assert!(error.contains("(Europe/Berlin)"), "{error}");
+        let named = When::read("every weekday at 9:00 (Europe/Berlin)", &now).unwrap();
+        assert_eq!(named.zone, BERLIN);
+        // For these, it doesn't matter.
+        assert_eq!(When::read("every 10 minutes", &now).unwrap().zone, "UTC");
+        let tomorrow = When::read("tomorrow at 9:00", &now).unwrap();
+        let expected = Some(at("2026-12-30T08:00:00Z"));
+        assert_eq!(tomorrow.next(now.timestamp()), expected);
     }
 
     #[test]
@@ -1322,6 +1463,12 @@ mod tests {
             ("every day at 9:5", "every weekday at 9:00"),
             ("every 2 days at 9:00", "every weekday at 9:00"),
             ("Monday at 9:00", "every weekday at 9:00"),
+            ("Thurs at 9:00", "every weekday at 9:00"),
+            ("Tues 9:00", "every weekday at 9:00"),
+            ("every day at 9 and 10 pm", "am or pm"),
+            ("every 0 hours from 8:00 to 9:00", "doesn't fit"),
+            ("0 9 * * 1 and 3", "every weekday at 9:00"),
+            ("0 9 * * 1 and 0 9 31 2 *", "`0 9 31 2 *` never comes"),
             (
                 "every 7 minutes",
                 "Take `every 6 minutes` or `every 8 minutes`",

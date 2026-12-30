@@ -63,7 +63,8 @@ gpui = "=0.3.0"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre", "x11"] }
 if-addrs = "0.16"
 ignore = "0.4.35"
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
+# On Android, all time zones are in a single file, and that takes `tzdb-concatenated`.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-concatenated", "tzdb-zoneinfo"] }
 memchr = "2"
 portable-pty = "0.9"
 pulldown-cmark = { version = "0.13", default-features = false }

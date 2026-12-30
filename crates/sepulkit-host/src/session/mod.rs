@@ -126,6 +126,8 @@ pub enum Job {
     Run(Box<RunJob>),
     /// An automation wants to know this.
     About(oneshot::Sender<Result<About, Fault>>),
+    /// An automation goes on in this session from now on.
+    Keep,
     /// The next run of the automation has begun that had made this session.
     TidyUp,
     /// The automation doesn't know anything of this session any more, and there was nothing to report.
@@ -303,6 +305,8 @@ struct Create {
     /// `None` means the one that was chosen last.
     model: Option<ModelChoice>,
     run: Option<RunOf>,
+    /// See [`Marks::zone`].
+    zone: Option<String>,
 }
 
 impl Create {
@@ -314,6 +318,7 @@ impl Create {
             title: String::new(),
             model: None,
             run: None,
+            zone: None,
         }
     }
 }
@@ -647,6 +652,11 @@ impl Actor {
                 let about = self.open().map(|open| open.about());
                 let _ = answer.send(about);
             }
+            Job::Keep => {
+                if let Ok(open) = self.open() {
+                    open.note_taken();
+                }
+            }
             Job::TidyUp => self.tidy_up(),
             Job::Forget(name) => {
                 if self.is_forgettable() {
@@ -826,6 +836,7 @@ impl Actor {
             title,
             model,
             run,
+            zone,
         } = new;
         let host = self.host.clone();
         if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
@@ -855,6 +866,7 @@ impl Actor {
             name: Some(name).filter(|name| names::is_special(name)),
             project: Some(summary::project_of(&folder)),
             run,
+            zone,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;

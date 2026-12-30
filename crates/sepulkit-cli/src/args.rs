@@ -671,11 +671,9 @@ Examples:
     sepulkit automation add \"New issues\" --when \"every weekday at 9:00\" \"Look at the new issues.\"
   The same as soon as there's a new one. The command costs nothing, and the agent only starts if it
   prints something new:
-    sepulkit automation add \"New issues\" --when \"every 10 minutes\" \\
-        --if \"gh issue list --json number --jq '.[].number'\" \"Look at the new issue.\"
+    sepulkit automation add \"New issues\" --when \"every 10 minutes\" --if \"gh issue list --json number --jq '.[].number'\" \"Look at the new issue.\"
   Go on in this session as soon as a build on a server is through:
-    sepulkit automation add \"Build 12\" --when \"every 2 minutes\" --once --here \\
-        --if \"gh run view 12 --json conclusion --jq .conclusion\" \"The build is through. Go on.\"
+    sepulkit automation add \"Build 12\" --when \"every 2 minutes\" --once --here --if \"gh run view 12 --json conclusion --jq .conclusion\" \"The build is through. Go on.\"
   Go on in this session tomorrow:
     sepulkit automation add \"Merge\" --when \"tomorrow at 18:00\" --here \"Merge it if nobody objects.\"
 
@@ -725,7 +723,8 @@ pub enum AutomationCommand {
         /// Give it another name.
         #[arg(long)]
         name: Option<String>,
-        /// When it runs from now on. `sepulkit automation add --help` says what you can write.
+        /// When it runs from now on. `sepulkit automation add --help` says what you can write. If it waits
+        /// for something with `--once`, this only says how often it looks.
         #[arg(long)]
         when: Option<String>,
         #[command(flatten)]
@@ -734,6 +733,9 @@ pub enum AutomationCommand {
         prompt: Vec<String>,
     },
     /// Let one run now, and print the answer.
+    ///
+    /// If it goes on in a session that's busy, it comes after that. An agent doesn't wait for this, because
+    /// that session could be its own.
     Run {
         #[arg(help = AUTOMATION_HELP)]
         automation: String,
@@ -747,6 +749,9 @@ pub enum AutomationCommand {
         automation: String,
     },
     /// Let one go on that was paused or has stopped.
+    ///
+    /// If it's only for once and its run couldn't begin or has reached the limit, that run goes on now. If
+    /// its only time is over, it needs another one.
     Resume {
         #[arg(help = AUTOMATION_HELP)]
         automation: String,
@@ -790,7 +795,7 @@ pub struct AutomationHow {
     /// How many credits it may use in a day: a number, or `none`. 200 if nobody says anything else.
     #[arg(long, value_name = "CREDITS")]
     pub limit: Option<String>,
-    /// The time zone of `--when`, such as `Europe/Berlin`. Otherwise it's yours.
+    /// The time zone of `--when`, such as `Europe/Berlin`. Otherwise it's the one of the user.
     #[arg(long, requires = "when")]
     pub zone: Option<String>,
 }
