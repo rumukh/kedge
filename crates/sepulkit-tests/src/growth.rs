@@ -9,6 +9,9 @@
 //! - A straight line fits better than a single step, because something can happen just once.
 //!
 //! Something that has stopped growing can still be too much, see [`Limit::Most`].
+//!
+//! Each value has to be about its own round only. An average of all rounds so far remembers the ones
+//! before, so what's only luck would look like a trend.
 
 use std::fmt::Write;
 

@@ -56,6 +56,9 @@ pub enum Kind {
     Change,
     /// Tools return more than the model can take, so the conversation has to get shorter.
     Long,
+    /// It only talks. But by the server's count, the conversation is full after that, so the next prompt
+    /// begins with a fresh stretch.
+    Fill,
     /// Commands print a lot.
     Big,
 }
@@ -82,6 +85,8 @@ pub struct Record {
     pub title: String,
     /// What was attached to its prompts.
     pub pictures: Files,
+    /// How often its conversation was made shorter.
+    pub fresh_stretches: usize,
     asked: Vec<Asked>,
 }
 
@@ -157,34 +162,40 @@ pub struct Agent {
     client: Follower,
     pub record: Record,
     dice: Dice,
+    /// Decides how much its tools return.
+    amounts: Dice,
 }
 
 impl Agent {
     /// Starts a session. The title is the one of its first prompt.
-    pub async fn new(site: &Site<'_>, title: String, dice: Dice) -> Self {
+    pub async fn new(site: &Site<'_>, title: String, mut dice: Dice) -> Self {
         let mut client = site.client().await;
         let talk = client.new_session(site.rig).await;
         let record = Record {
             talk,
             title,
             pictures: Files::default(),
+            fresh_stretches: 0,
             asked: Vec::new(),
         };
+        let amounts = Dice(dice.number());
         Self {
             client,
             record,
             dice,
+            amounts,
         }
     }
 
-    /// Goes on with a session.
-    pub async fn go_on(site: &Site<'_>, record: Record, dice: Dice) -> Self {
+    /// Goes on with a session. With the same `amounts`, the same work adds as much as the last time.
+    pub async fn go_on(site: &Site<'_>, record: Record, dice: Dice, amounts: Dice) -> Self {
         let mut client = site.client().await;
         client.open(&record.talk, Some(3)).await;
         Self {
             client,
             record,
             dice,
+            amounts,
         }
     }
 
@@ -203,8 +214,9 @@ impl Agent {
         match kind {
             Kind::Queue => self.ask_more_meanwhile(task).await,
             Kind::Long => {
-                let turn = json!(self.ask(task).await.response_parts);
-                assert!(turn.to_string().contains("freshStretch"), "{turn}");
+                let before = self.record.fresh_stretches;
+                let turn = self.ask(task).await;
+                assert!(self.record.fresh_stretches > before, "{turn:?}");
             }
             _ => drop(self.ask(task).await),
         }
@@ -231,7 +243,7 @@ impl Agent {
             arguments["id"] = id.into();
             call("run", arguments)
         };
-        let dice = &mut self.dice;
+        let (dice, amounts) = (&mut self.dice, &mut self.amounts);
         let file = format!("{}.md", title.replace(' ', "-"));
         let (mut pictures, mut answers) = (Vec::new(), Vec::new());
         let (mut stop_after, mut end) = (None, TurnState::Complete);
@@ -239,6 +251,11 @@ impl Agent {
         let steps = match kind {
             Kind::Talk | Kind::Change => vec![Step {
                 think: words(dice, 1),
+                ..last
+            }],
+            Kind::Fill => vec![Step {
+                think: words(dice, 1),
+                tokens: FULL,
                 ..last
             }],
             Kind::Work => vec![
@@ -250,13 +267,13 @@ impl Agent {
                 calls_at_once([
                     ("read", json!({ "path": file })),
                     ("read", json!({ "path": "guide.md" })),
-                    ("print", json!({ "bytes": 5_000 + dice.roll(20_000) })),
+                    ("print", json!({ "bytes": 5_000 + amounts.roll(20_000) })),
                 ]),
                 run(
-                    json!({ "ms": dice.roll(400), "lines": dice.roll(300) }),
+                    json!({ "ms": dice.roll(400), "lines": amounts.roll(300) }),
                     Fate::Once,
                 ),
-                shell(&print_lines(200 + dice.roll(800))),
+                shell(&print_lines(200 + amounts.roll(800))),
                 Step {
                     say: "Now the change itself.".into(),
                     ..call(
@@ -387,6 +404,8 @@ impl Agent {
             let problem = first_failure(&found);
             assert!(problem.is_none(), "in {title}: {problem:?}");
         }
+        let notes = json!(found.response_parts).to_string();
+        self.record.fresh_stretches += notes.matches(FRESH_STRETCH).count();
         self.record.asked.push(Asked {
             turn,
             end,
@@ -457,6 +476,12 @@ fn with_pictures(
     action["message"]["attachments"] = attachments.collect();
     serde_json::from_value(action).unwrap()
 }
+
+/// A little more than a conversation may have before the host makes it shorter.
+const FULL: u64 = 92_000;
+
+/// How the host calls that in a turn.
+const FRESH_STRETCH: &str = r#""kind":"freshStretch""#;
 
 /// How each file of [`words`] starts.
 const START: &str = "# Notes";
