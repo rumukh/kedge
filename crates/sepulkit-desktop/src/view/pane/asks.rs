@@ -67,7 +67,7 @@ impl Asks {
             ),
             Self::Never if host.allows_all() => (
                 "Allow all",
-                format!("Nothing asks any more in all sessions{on}, see the settings."),
+                format!("That's on for all sessions{on}, see the settings."),
             ),
             Self::Never => (
                 "Allow all",
@@ -216,15 +216,18 @@ impl Pane {
             self.problem = Some(text.into());
             return cx.notify();
         }
+        if host.allows_all_in(&self.extra(cx)) == is_on {
+            return;
+        }
         let (link, session) = (host.link.clone(), self.key.session.clone());
         let on = self.own_choice(is_on, cx);
         self.try_to(async move { link.allow_all(&session, on).await }, cx);
     }
 
-    /// What the user has to say about this session to have it like that. If it's off for all sessions
-    /// anyway, that's nothing. So the switch for all of them counts here, too, if it's on later.
+    /// What the user has to say about this session to have it like that. If it's like that in all of them,
+    /// that's nothing, so the switch for all goes on counting here.
     fn own_choice(&self, is_on: bool, cx: &App) -> Option<bool> {
-        (is_on || self.host(cx).allows_all()).then_some(is_on)
+        (is_on != self.host(cx).allows_all()).then_some(is_on)
     }
 }
 
