@@ -595,7 +595,8 @@ impl Changes {
                 Talk::named(&format!("kills-{number}"))
             });
             let id = client.want(&name, talk.as_ref()).await;
-            if dice.percent(25) {
+            let goes_back = dice.percent(25);
+            if goes_back {
                 // The user doesn't want it after all, maybe while it's still on probation. It doesn't
                 // matter whether there's a version to go back to.
                 tokio::time::sleep(Duration::from_millis(dice.below(3_000))).await;
@@ -603,7 +604,13 @@ impl Changes {
                 tokio::task::block_in_place(|| world.sepulkit(&mut dice, false, back));
                 self.back.fetch_add(1, Ordering::Relaxed);
             }
-            let end = client.end_or(id, || world.is_over.load(Ordering::Relaxed));
+            // Going back is a change, too. If it's the last one that the host tells of, nobody hears any
+            // more how this one has ended.
+            let start = Instant::now();
+            let end = client.end_or(id, || {
+                let is_enough = goes_back && start.elapsed() > Duration::from_secs(5);
+                is_enough || world.is_over.load(Ordering::Relaxed)
+            });
             if end.await.is_some_and(|end| end.problem.is_none()) {
                 self.done.fetch_add(1, Ordering::Relaxed);
             }
@@ -725,6 +732,16 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
     let mut failed = Vec::new();
     for work in work {
         failed.extend(work.await.err());
+    }
+    if world.changes.is_some() {
+        // Whatever has happened, Sepulkit can still change.
+        cli::fine(&world.rig, &["list"]);
+        world.rig.add_version("last", Flavour::Good);
+        let mut client = world.rig.client().await;
+        client.until("the host", |it| it.mirror.host.clone()).await;
+        let id = client.want("last", None).await;
+        assert_eq!(client.end(id).await.problem, None);
+        assert_eq!(client.version(), "last");
     }
     witnesses_are_done.store(true, Ordering::Relaxed);
     let mut seen = Vec::new();
@@ -857,15 +874,14 @@ fn check(world: World, seen: &[Witness]) {
         // Some versions have a flaw.
         Some(changes) => {
             let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
-            let done = count(&changes.done);
             println!(
-                "{done} of {} versions counted in the end, the user went back {} times, and {} \
+                "{} of {} versions counted in the end, the user went back {} times, and {} \
                  supervisors were killed",
+                count(&changes.done),
                 count(&changes.wanted),
                 count(&changes.back),
                 count(&changes.killed_supervisors)
             );
-            assert!(done > 0, "Sepulkit has never changed");
             let moved = log.lines().filter_map(|line| {
                 let (_, count) =
                     line.split_once("these commands go on in the next version count=")?;
