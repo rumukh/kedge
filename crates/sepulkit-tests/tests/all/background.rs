@@ -493,12 +493,19 @@ async fn what_everybody_has_forgotten_is_stopped() {
     assert!(next.contains("hardly anything for a day"), "{next}");
 }
 
+/// For this one, a few seconds are as long as a quarter of an hour. If `sepulkit` came too early, it
+/// would start another one that knows nothing of that.
+fn start_impatient_host(rig: &Rig) {
+    rig.start_host_with(&[(SILENCE, "2400")]);
+    wait_until("the host", || rig.place.had_host());
+}
+
 /// The agent has taken a server for a task. It looks once whether that still works, and then the user
 /// hears that the agent is done.
 #[test]
 fn nobody_waits_forever_for_a_task_that_does_nothing() {
     let rig = Rig::new();
-    rig.start_host_with(&[(SILENCE, "2400")]);
+    start_impatient_host(&rig);
     let session = new_session(&rig);
     rig.hold_aloud("server");
     let steps = [
@@ -557,7 +564,7 @@ fn nobody_waits_forever_for_a_task_that_does_nothing() {
 #[test]
 fn an_agent_hears_that_its_task_hangs() {
     let rig = Rig::new();
-    rig.start_host_with(&[(SILENCE, "2400")]);
+    start_impatient_host(&rig);
     let session = new_session(&rig);
     rig.hold_aloud("tests");
     rig.hold("waiting");

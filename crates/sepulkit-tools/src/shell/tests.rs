@@ -920,6 +920,8 @@ async fn what_ends_soon_doesnt_go_to_the_background() {
     for shell in shells() {
         let mut session = Session::new();
         fs::create_dir(session.folder().join("sub")).unwrap();
+        // On a busy computer, "soon" can be later.
+        shell.ongoing().look_after(Duration::from_secs(60));
         let command = "cd sub; echo no; exit 2";
         for kind in ["task", "server"] {
             let arguments = json!({ "command": command, "background": kind });

@@ -2842,8 +2842,14 @@ async fn a_panel_works_on_the_phone() {
     // A second tap still means the last one.
     let second = app.screen.panel.question.clone().unwrap();
     app.does(&kit, answer(first.number, true));
-    app.does(&kit, tap("tap"));
-    app.wait_for_panel_words("Last: a tap.");
+    let elsewhere = Did::Cell {
+        board: "field".into(),
+        row: 1,
+        column: 1,
+        is_long: false,
+    };
+    app.does(&kit, elsewhere);
+    app.wait_for_panel_words("Last: a tap on 1/1.");
     assert_eq!(app.screen.panel.question.as_ref(), Some(&second));
     app.does(&kit, answer(second.number, true));
     app.wait_for_panel_words("Last: nothing at all.");
