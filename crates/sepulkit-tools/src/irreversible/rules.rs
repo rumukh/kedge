@@ -1574,13 +1574,14 @@ fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: b
 /// `CLUSTER=prod`.
 fn is_for_real(arguments: &[String]) -> bool {
     const REAL: [&str; 4] = ["prod", "production", "live", "staging"];
-    /// These only say how something gets built.
-    const BUILDING: [&str; 6] = [
+    /// With `production`, these only say how something gets built.
+    const BUILDING: [&str; 7] = [
         "node-env",
         "mode",
-        "build",
         "build-mode",
         "build-type",
+        "build-env",
+        "build-target",
         "configuration",
     ];
     let before = [""].into_iter();
@@ -1588,8 +1589,8 @@ fn is_for_real(arguments: &[String]) -> bool {
     before.zip(arguments).any(|(before, argument)| {
         let (name, given) = named(before, argument);
         let given = given.trim_start_matches('-');
-        REAL.iter().any(|it| it.eq_ignore_ascii_case(given))
-            && !BUILDING.contains(&&*plain_name(name))
+        let is_built = given == "production" && BUILDING.contains(&&*plain_name(name));
+        !is_built && REAL.iter().any(|it| it.eq_ignore_ascii_case(given))
     })
 }
 

@@ -578,11 +578,6 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     if let Some(line) = from_project(name, arguments) {
         return Some(without_dot(line));
     }
-    let is_there = |word: &str| arguments.iter().any(|argument| argument == word);
-    let (_, word, values, own) = WRAPPERS.iter().find(|(names, word, ..)| {
-        names.split(' ').any(|wrapper| wrapper == name)
-            && (word.is_empty() || word.split('|').any(is_there))
-    })?;
     let first = arguments.first().map(String::as_str).unwrap_or_default();
     let is_about_itself = match name {
         // `command -v git` only says where it is.
@@ -605,9 +600,24 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     if is_about_itself {
         return None;
     }
+    let is_it = |names: &str| names.split(' ').any(|wrapper| wrapper == name);
+    let mut known = WRAPPERS.iter().filter(|(names, ..)| is_it(names));
+    let line = known.find_map(|(_, word, values, own)| behind(arguments, word, values, *own))?;
+    Some(match ["command", "builtin", "time"].contains(&name) {
+        true => line.into(),
+        false => without_dot(line.into()),
+    })
+}
+
+/// What a program from [`WRAPPERS`] runs, or `None` if its word isn't there.
+fn behind<'a>(
+    arguments: &'a [String],
+    word: &str,
+    values: &str,
+    mut own: usize,
+) -> Option<&'a [String]> {
     let mut rest = arguments;
-    let mut word = Some(*word).filter(|word| !word.is_empty());
-    let mut own = *own;
+    let mut word = Some(word).filter(|word| !word.is_empty());
     while let [first, others @ ..] = rest {
         if word.is_some_and(|word| word.split('|').any(|word| word == first)) {
             word = None;
@@ -627,11 +637,7 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
         }
         rest = others;
     }
-    word.is_none()
-        .then(|| match ["command", "builtin", "time"].contains(&name) {
-            true => rest.into(),
-            false => without_dot(rest.into()),
-        })
+    word.is_none().then_some(rest)
 }
 
 /// Whether only a shell itself can do that. Other programs don't find it, or it changes nothing for the
@@ -1185,6 +1191,7 @@ mod tests {
             ("tmux new -ds y \"a b\"", Some("a b")),
             ("tmux splitw -hf \"a b\"", Some("a b")),
             ("tmux send -t x -l \"a b\"", Some("a b")),
+            ("tmux send -t new \"a b\"", Some("a b")),
             ("tmux ls", None),
             ("watch -de \"a b\"", Some("a b")),
             ("strace -fi -o x a b", Some("a b")),

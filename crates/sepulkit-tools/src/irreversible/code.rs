@@ -28,7 +28,8 @@ const LANGUAGES: &[(&str, &str, &str)] = &[
     ("python", "-c", "WXm"),
     ("node tsx ts-node bun", "-e --eval -p --print", "r"),
     ("deno", "eval", ""),
-    ("ruby perl", "-e -E", "rMI"),
+    ("ruby", "-e", "rI"),
+    ("perl", "-e -E", "MI"),
     ("php", "-r", "dz"),
 ];
 
@@ -642,6 +643,7 @@ mod tests {
             ("python -uc a", "", "a"),
             ("python -Ic a", "", "a"),
             ("node -pe a", "", "a"),
+            ("ruby -wE a -e b", "", "b"),
             ("python - x", "a", "a"),
             ("python", "a", "a"),
             ("python x.py", "a", ""),

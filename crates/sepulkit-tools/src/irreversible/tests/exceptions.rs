@@ -197,6 +197,8 @@ fn a_private_address_can_be_about_something_else() {
         LOCAL=1 ./deploy.sh prod                     ## sounds like it puts something online
         LOCAL=1 make deploy CLUSTER=prod             ## sounds like it puts something online
         ./deploy.sh --local prod                     ## sounds like it puts something online
+        LOCAL=1 ./deploy.sh --build prod             ## sounds like it puts something online
+        make deploy MODE=live HOST=localhost         ## sounds like it puts something online
         ./deploy.sh --force prod --registry localhost:5000 ## sounds like it puts something online
         make deploy CLUSTER=prod REGISTRY=localhost:5000 ## sounds like it puts something online
         gh workflow run deploy.yml -f local=true     ## sounds like it puts something online
