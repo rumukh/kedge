@@ -669,8 +669,9 @@ impl<D: Disk> World<D> {
             let agent = host.session.agent();
             let waiting = agent.waiting().iter();
             let waiting = waiting.filter(|prompt| !prompt.delivery.is_note());
-            // Clients don't see who has sent it.
+            // Clients don't see who has sent it, or whose work it is.
             let shown = |prompt: &Prompt| Prompt {
+                work: None,
                 by: None,
                 ended: None,
                 silent: None,
@@ -692,9 +693,10 @@ impl<D: Disk> World<D> {
                 seen,
                 "clients see something else"
             );
-            let is_free = agent.turn().is_none() && !agent.is_on_hold() && !self.checks.is_paused;
+            let is_free = agent.turn().is_none() && !agent.is_on_hold();
+            let mut waiting = self.client.waiting.iter();
             assert!(
-                !is_free || self.client.waiting.is_empty(),
+                !is_free || waiting.all(|prompt| self.checks.is_broken_off(prompt)),
                 "a prompt has to wait for nothing"
             );
             self.checks.makes_way();
@@ -1105,8 +1107,10 @@ impl<D: Disk> World<D> {
                 let known = known.filter_map(|turn| turn.head.work).next();
                 let work = match self.rng.below(20) {
                     _ if delivery == Delivery::Note => None,
-                    0..7 => Some(id),
-                    7..10 => known,
+                    0..9 => Some(id),
+                    9..11 => known,
+                    // An automation goes on with what has failed.
+                    11..14 => self.checks.newest_broken_off(),
                     _ => None,
                 };
                 Input::Prompt(Prompt {

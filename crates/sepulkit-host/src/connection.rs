@@ -939,7 +939,7 @@ impl Client {
                 let session = names::session_id(session_name(&params.channel)?);
                 let limit = |work| host.automations.limit_of(PromptId(work));
                 if let Some(limit) = params.work.and_then(limit) {
-                    return Err(Fault::invalid(limit));
+                    return Err(Fault::invalid(&*limit.message));
                 }
                 if let Some(reply) = reply.take() {
                     let wish = Wish {

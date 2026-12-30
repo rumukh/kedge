@@ -362,3 +362,56 @@ async fn a_run_that_waits_for_the_network_can_come_to_its_limit() {
     update(&client, "ask", higher).await.unwrap();
     assert_eq!(about(&ran(&mut client, "ask", 1).await).said, "It's fine.");
 }
+
+/// The other agent is through while the one of the run is still busy, so what it says waits there. Then the model
+/// can't be reached. That's an outage like any other: the same run goes on later, and hears it then.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_another_agent_has_said_outlasts_an_outage() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(RETRIES, "0")]);
+    let mut client = follow(&rig).await;
+    rig.hold("ask");
+    let fails = Step {
+        fail: 1,
+        error: Some(script::Failure::Connection),
+        ..say("It's at work.")
+    };
+    let ask = prompt("Ask", &[runs("ask"), fails]);
+    let ask = define(&rig, "Ask", "every day at 9:00", &ask);
+    add(&client, "ask", ask).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("ask").await;
+    fine(&end(start(&mut asks(&rig, "ask", &[say("I'll look.")]))));
+    let run = saved(&rig, "ask").unwrap()["runs"][0].take();
+    let own = run["session"].as_str().unwrap();
+    let report = prompt("Report", &[say("One thing is missing.")]);
+    let report = ["prompt", own, "--no-wait", &report];
+    fine(&end(start(&mut agent(&rig, "ask", Some(OTHER), &report))));
+    rig.release("ask");
+    waits_for(&mut client, "ask", Some(Waits::Trouble)).await;
+    let talk = Talk::named(own);
+    client.open(&talk, None).await;
+    let waiting = client.chat(&talk).queued_messages.iter().flatten().count();
+    assert_eq!((waiting, client.chat(&talk).turns.len()), (1, 1));
+    set_clock(&rig, &at("09:15:00"));
+    let run = ran(&mut client, "ask", 1).await;
+    is_result(&run, "One thing is missing.", 4);
+}
+
+/// A limit is only for one day. Somebody looks at the session of the other agent, so that one stays open.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_the_next_day_everybody_goes_on() {
+    let rig = Rig::new();
+    let (mut client, _) = waiting_run(&rig, 1).await;
+    let stopped = end(start(&mut asks(&rig, "check", &[much(), say("Never.")])));
+    stops_at_limit(&stopped, "Check");
+    client.open(&Talk::named(OTHER), None).await;
+    set_clock(&rig, &on(5, "00:10:00"));
+    let again = prompt("Once more", &[say("It's fine.")]);
+    let again = ["prompt", OTHER, &again];
+    fine(&end(start(&mut agent(&rig, "check", None, &again))));
+    rig.release("tests");
+    let run = ran(&mut client, "check", 1).await;
+    is_result(&run, "All is well.", 3 + 50 + 1);
+}

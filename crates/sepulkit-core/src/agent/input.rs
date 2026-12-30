@@ -216,7 +216,7 @@ pub enum Delivery {
     Note,
     /// Together with the next request of the same [work](Prompt::work). If no turn is running, it starts
     /// one, a [moment](super::Limits::gather) later, so that others can come along. It doesn't do that
-    /// after a turn that was stopped or has failed.
+    /// if this work was [broken off](super::Agent::is_broken_off).
     // An earlier version takes it for the one below, and then it starts a turn, too.
     Wake,
     /// When the agent has finished what it's doing.

@@ -372,44 +372,139 @@ fn a_limit_is_nothing_to_others() {
         rig.end(users[0], "It's built.");
         assert_eq!(rig.waits_for()[0], users[0]);
         assert_eq!(rig.hears(), "Sepulkit: It's built.");
-        // It isn't the last one any more. So the next turn of the same work says that it's over.
+        // It isn't the last one any more, but it's still over.
         rig.end(own, "PASS");
-        rig.wait(A_MOMENT);
-        assert!(rig.asks_nothing());
-        assert_eq!(rig.agent.status(), Status::Failed);
-        assert_eq!(rig.works().pop().unwrap(), ("PASS".into(), Some(id(2))));
+        rig.wait(LATER);
+        assert!(rig.asks_nothing() && rig.agent.is_done());
+        assert_eq!(rig.agent.status(), Status::Idle);
+        assert!(rig.agent.is_broken_off(Some(work)));
+        // Whoever goes on with it later gets that, too.
+        rig.send(Input::Lift { work }).unwrap();
+        rig.send(say_for(2, 4, "Go on", Delivery::Queue)).unwrap();
+        let sent = rig.reply(vec![text("ok")]);
+        assert_eq!(sent[sent.len() - 2..], ["User: Go on", "Sepulkit: PASS"]);
     }
 }
 
-/// After a failure of the user's own turn, nothing starts by itself. But it isn't over because of that.
+/// The user has stopped their agent, or it has failed. Then an automation begins, and neither of the two
+/// notices anything of the other one.
 #[test]
-fn a_failure_of_the_user_is_none_of_others() {
-    let (mut rig, _) = Rig::with_background(&[Background::Server]);
-    let own = rig.leaves(run(2, "test"), &[Background::Task; 2]);
-    rig.send(say(3, "And now?", Delivery::Queue)).unwrap();
-    let (request, _) = rig.ask();
-    let error = error(ModelErrorKind::SignInNeeded, None);
-    rig.send(Input::ReplyFailed { request, error }).unwrap();
-    assert!(rig.agent.is_done() && rig.agent.is_paused());
-    assert_eq!(rig.agent.failed(), Some((id(3), None)));
-    assert_eq!(rig.agent.left_by(Some(id(2))), Left::Awaited);
-    rig.end(own[0], "PASS");
-    rig.wait(LATER);
-    assert!(rig.asks_nothing());
-    assert_eq!(rig.agent.left_by(Some(id(2))), Left::Awaited);
+fn what_the_user_has_stopped_does_not_come_back_with_somebody_else() {
+    for stops in [false, true] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "build", Delivery::Queue)).unwrap();
+        let users = [rig.leave(Background::Task), rig.leave(Background::Task)];
+        let early = run(2, "test");
+        rig.send(early).unwrap();
+        rig.send(say(3, "And then pack it", Delivery::Queue))
+            .unwrap();
+        let (request, _) = rig.ask();
+        if stops {
+            rig.send(Input::Stop { turn: id(1) }).unwrap();
+        } else {
+            let error = error(ModelErrorKind::SignInNeeded, None);
+            rig.send(Input::ReplyFailed { request, error }).unwrap();
+        }
+        // The automation has waited for the end of that turn, and nothing else.
+        assert_eq!(rig.agent.turn(), Some(id(2)));
+        assert!(rig.agent.is_broken_off(None) && !rig.agent.is_broken_off(Some(id(2))));
+        rig.end(users[0], "It's built.");
+        let own = rig.leave(Background::Task);
+        rig.reply(vec![text("It's running.")]);
+        rig.wait(LATER);
+        assert!(rig.asks_nothing());
+        assert_eq!(rig.waits_for(), [own]);
+        assert_eq!(rig.agent.left_by(None), Left::Nothing);
 
-    // It comes after whatever the user wants now, and not together with that.
-    rig.send(Input::Resume { turn: id(3) }).unwrap();
-    assert_eq!(rig.hears(), "User: And now?");
-    assert_eq!(rig.hears(), "Sepulkit: PASS");
-    rig.end(own[1], "FAIL");
-    assert_eq!(rig.hears(), "Sepulkit: FAIL");
-    let work = Some(id(2));
-    assert_eq!(
-        rig.works()[3..],
-        [("PASS".into(), work), ("FAIL".into(), work)]
-    );
-    assert_eq!(rig.agent.left_by(Some(id(2))), Left::Nothing);
+        // What it waits for still wakes it. What the user has waited for doesn't, also if it only ends now.
+        rig.end(users[1], "It's signed.");
+        rig.end(own, "PASS");
+        assert_eq!(rig.hears(), "Sepulkit: PASS");
+        rig.send(run(4, "lint")).unwrap();
+        assert_eq!(rig.hears(), "User: lint");
+        let works = |rig: &Rig| {
+            let works = rig.works().into_iter().map(|(_, work)| work);
+            works.collect::<Vec<_>>()
+        };
+        let own = Some(id(2));
+        assert_eq!(works(&rig), [None, own, own, Some(id(4))]);
+        rig.crash();
+        rig.wait(LATER);
+        assert!(rig.asks_nothing() && rig.agent.is_done());
+        assert_eq!(rig.agent.waiting().len(), 3);
+
+        // With the next word of the user, all of it goes on.
+        rig.send(say(5, "Go on", Delivery::Queue)).unwrap();
+        let sent = rig.reply(vec![text("ok")]);
+        assert_eq!(
+            sent[sent.len() - 3..],
+            [
+                "User: Go on",
+                "Sepulkit: It's built.",
+                "Sepulkit: It's signed."
+            ]
+        );
+        assert_eq!(rig.hears(), "User: And then pack it");
+        assert_eq!(works(&rig), [None, None]);
+        assert!(rig.agent.waiting().is_empty());
+    }
+}
+
+/// After a stop, the user wants to go on with what they had written, but by then, an automation is at work.
+#[test]
+fn whatever_the_user_wants_comes_after_the_turn_of_somebody_else() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    rig.ask();
+    rig.send(say(2, "Pack it", Delivery::Queue)).unwrap();
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    rig.send(run(3, "test")).unwrap();
+    let start = || Input::StartPrompt(id(2));
+    assert_eq!(rig.send(start()), Ok(Taken::Done));
+    assert_eq!(rig.send(start()), Err(Refusal::Busy), "it comes next");
+    assert_eq!(rig.agent.turn(), Some(id(3)));
+    assert_eq!(rig.hears(), "User: test");
+    assert_eq!(rig.hears(), "User: Pack it");
+}
+
+/// An automation can't reach the model, or that doesn't want to help. The user has written something in the
+/// meantime, and another agent has something to say about the automation.
+#[test]
+fn a_failure_of_an_automation_holds_up_only_its_own() {
+    for refuses in [false, true] {
+        let mut rig = Rig::new();
+        rig.send(run(1, "test")).unwrap();
+        let own = rig.leave(Background::Task);
+        rig.send(say_for(1, 2, "One is red", Delivery::Queue))
+            .unwrap();
+        rig.send(say(3, "Tidy up", Delivery::Queue)).unwrap();
+        let (request, _) = rig.ask();
+        if refuses {
+            rig.answer(request, vec![text("No.")], StopReason::Refusal);
+        } else {
+            let error = error(ModelErrorKind::SignInNeeded, None);
+            rig.send(Input::ReplyFailed { request, error }).unwrap();
+        }
+        assert_eq!(rig.hears(), "User: Tidy up");
+        rig.end(own, "FAIL");
+        rig.wait(LATER);
+        assert!(rig.asks_nothing() && rig.agent.is_done() && !rig.agent.is_unfinished());
+        assert_eq!(rig.agent.left_by(Some(id(1))), Left::Nothing);
+        // The user has written that before the failure, so it's still about both.
+        rig.send(say(4, "Thanks", Delivery::Queue)).unwrap();
+        assert_eq!(rig.hears(), "User: Thanks");
+        assert!(rig.agent.is_broken_off(Some(id(1))));
+
+        // The outage is over, or somebody wants to try again.
+        rig.send(say_for(1, 5, "Go on", Delivery::Queue)).unwrap();
+        let sent = rig.reply(vec![text("ok")]);
+        let last = &sent[sent.len() - 2..];
+        assert_eq!(last, ["User: Go on", "Sepulkit: FAIL"]);
+        assert_eq!(rig.hears(), "User: One is red");
+        let works = rig.works().into_iter().map(|(_, work)| work);
+        let own = Some(id(1));
+        assert_eq!(works.collect::<Vec<_>>(), [own, None, None, own, own]);
+    }
 }
 
 /// Somebody clicks on "Send it now" for a prompt of an automation. If they lose their right later, it isn't
@@ -439,11 +534,14 @@ fn whoever_only_wants_it_now_does_not_answer_for_it() {
 /// They've decided how it goes on, and then it's theirs.
 #[test]
 fn whoever_takes_over_gets_what_is_left() {
-    for how in ["stop", "steer", "write"] {
+    for how in ["stop", "steer", "write", "write about a refusal"] {
         let mut rig = Rig::new();
         rig.send(run(1, "test")).unwrap();
         let tests = [rig.leave(Background::Task), rig.leave(Background::Task)];
         rig.end(tests[0], "PASS");
+        // Another agent is through with its part.
+        let report = say_for(1, 9, "One is red", Delivery::Queue);
+        rig.send(report).unwrap();
         let (request, _) = rig.ask();
         match how {
             "stop" => {
@@ -454,25 +552,34 @@ fn whoever_takes_over_gets_what_is_left() {
                 rig.answer(request, vec![call("shell", "{}")], StopReason::ToolCalls);
                 assert_eq!(rig.ends(), [(id(1), TurnEnd::Steered)]);
             }
-            _ => {
+            "write" => {
                 let error = error(ModelErrorKind::SignInNeeded, None);
                 rig.send(Input::ReplyFailed { request, error }).unwrap();
-                assert_eq!(
-                    rig.agent.left_by(Some(id(1))),
-                    Left::Awaited,
-                    "it can go on"
-                );
+                assert!(rig.agent.is_broken_off(Some(id(1))), "it can go on");
+                assert_eq!(rig.agent.works(), [id(1)]);
+                rig.send(say(2, "Leave it", Delivery::Queue)).unwrap();
+            }
+            _ => {
+                rig.answer(request, vec![text("No.")], StopReason::Refusal);
+                assert!(rig.agent.is_broken_off(Some(id(1))));
+                assert_eq!(rig.agent.works(), [id(1)]);
                 rig.send(say(2, "Leave it", Delivery::Queue)).unwrap();
             }
         }
-        assert_eq!(rig.agent.left_by(Some(id(1))), Left::Nothing, "{how}");
+        assert!(!rig.agent.is_broken_off(Some(id(1))), "{how}");
+        assert_eq!(rig.agent.works(), [], "{how}");
         if how == "stop" {
+            rig.wait(LATER);
+            assert!(rig.asks_nothing());
             rig.send(say(2, "Leave it", Delivery::Queue)).unwrap();
         }
         rig.reply(vec![text("ok")]);
+        assert_eq!(rig.hears(), "User: One is red", "{how}");
         rig.end(tests[1], "FAIL");
         assert_eq!(rig.hears(), "Sepulkit: FAIL", "{how}");
-        assert_eq!(rig.works().pop().unwrap(), ("FAIL".into(), None), "{how}");
+        let works = rig.works().into_iter().map(|(_, work)| work);
+        let works: Vec<_> = works.collect();
+        assert_eq!(works, [Some(id(1)), None, None, None], "{how}");
     }
 }
 

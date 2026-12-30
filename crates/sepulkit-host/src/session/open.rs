@@ -4,7 +4,7 @@
 //! gets, so that all copies stay the same.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -155,6 +155,8 @@ pub struct Open {
     pub open_runs: Vec<OpenRun>,
     /// Which one of them the last turn is for.
     pub work: Option<PromptId>,
+    /// Those that have reached their limit.
+    pub halts: BTreeMap<PromptId, automations::Reached>,
     pub reports: Inbox,
 }
 
@@ -311,6 +313,7 @@ impl Open {
             watch: Watch::default(),
             open_runs: Vec::new(),
             work: None,
+            halts: BTreeMap::new(),
             reports,
             host,
             agent,
@@ -354,6 +357,7 @@ impl Open {
 
     /// The same for something that nobody waits for.
     pub fn report(&mut self, input: Input) {
+        self.lift_old_limits();
         let mut ended = None;
         match &input {
             Input::Refreshed { request, .. } => {
@@ -484,6 +488,7 @@ impl Open {
 
     /// Passes on what a client wants, and shows what follows from it.
     pub fn pass_on(&mut self, input: Input) -> Result<Accepted, Trouble> {
+        self.lift_old_limits();
         if !self.save_again() {
             // The agent's answer would get lost, so this has to be clear before.
             let running = self.agent.agent().turn();
@@ -505,16 +510,6 @@ impl Open {
         } else if self.may_start_stretch(&input) {
             self.update_instructions();
         }
-        // Whoever has something new to say after a failure doesn't let that go on.
-        let is_new = match &input {
-            Input::Prompt(prompt) => prompt.work.is_none() && !prompt.delivery.is_note(),
-            Input::StartPrompt(id) => {
-                let mut waiting = self.agent.agent().waiting().iter();
-                waiting.any(|it| it.id == *id && it.work.is_none())
-            }
-            _ => false,
-        };
-        let failed = self.failed_run().filter(|_| is_new);
         let is_stop = matches!(input, Input::Stop { .. });
         let given = self.give(input);
         if is_stop && given.is_err() {
@@ -522,11 +517,7 @@ impl Open {
         }
         let (answer, events) = given?;
         self.show(events);
-        let taken = answer?;
-        if let Some(work) = failed {
-            self.tell(work, automations::News::TakenOver);
-        }
-        Ok(taken.into())
+        Ok(answer?.into())
     }
 
     fn start(
@@ -1474,6 +1465,7 @@ impl Open {
             folder_missing: self.is_folder_missing,
             import,
             started_by: self.marks.started_by.clone(),
+            is_paused: self.is_paused(),
             for_agents: self.marks.for_agents,
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
@@ -1482,6 +1474,14 @@ impl Open {
             time_zone: self.marks.zone.clone(),
             background: self.in_background(),
         })
+    }
+
+    /// Whether something waits here that only goes on if the user wants that.
+    fn is_paused(&self) -> bool {
+        let agent = self.agent.agent();
+        let mut waiting = agent.waiting().iter();
+        let is_theirs = |prompt: &Prompt| prompt.work.is_none() && !prompt.delivery.is_note();
+        agent.is_broken_off(None) && waiting.any(is_theirs)
     }
 
     /// Whether the user has to choose another one first.

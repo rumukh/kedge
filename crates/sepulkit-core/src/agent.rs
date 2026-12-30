@@ -32,7 +32,7 @@
 //! A turn that completes is followed by the next waiting prompt. After any other end the waiting
 //! prompts stay where they are: the user may want to change them first. A prompt that arrives
 //! then, or a waiting one that's changed or [started](Input::StartPrompt), starts at once, and
-//! the others follow.
+//! the others follow. All of this is only about prompts of the same [work](#what-others-do-in-a-session).
 //!
 //! # In the background
 //!
@@ -47,10 +47,10 @@
 //! agent hears once that a task is [silent](Input::BackgroundSilent). From then on, it doesn't wait for
 //! that one any more.
 //!
-//! After a turn that was stopped or has failed, no end starts another one. Stopping a turn doesn't stop
-//! what goes on in the background, only [somebody](Stopped) who doesn't want that any more does. After a
-//! crash, all of it is gone, and nothing is started again, but the agent hears that, too. Only what one
-//! host has handed over to the next [goes on](Saved::alive).
+//! After a turn that was stopped or has failed, no end of the same work starts another one. Stopping a
+//! turn doesn't stop what goes on in the background, only [somebody](Stopped) who doesn't want that any
+//! more does. After a crash, all of it is gone, and nothing is started again, but the agent hears that,
+//! too. Only what one host has handed over to the next [goes on](Saved::alive).
 //!
 //! # What others do in a session
 //!
@@ -60,9 +60,13 @@
 //! all of them, but no turn does the work of two: if something ends that isn't of the running turn's
 //! work, it waits and gets a turn of its own.
 //!
-//! A work can have a [limit](Input::Halt). If a turn fails because of that, all others go on. If somebody
-//! stops or steers a turn, or writes something new after it has failed, they take over, and what it has
-//! left is theirs. But whoever steers or writes for the same work only goes on with it.
+//! Each of them also has its own end. If a turn fails, or the model refuses to go on, then this work is
+//! [broken off](Agent::is_broken_off): nothing of it starts by itself until somebody goes on with it. For
+//! all others, nothing has happened. A work can also have a [limit](Input::Halt), and then its turns fail.
+//!
+//! If somebody stops or steers a turn, or writes something else right after it was broken off, they take
+//! over, and what it has left is theirs. But whoever steers or writes for the same work only goes on with
+//! it.
 //!
 //! # Trouble with the server
 //!

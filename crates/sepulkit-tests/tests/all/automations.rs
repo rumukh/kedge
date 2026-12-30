@@ -634,51 +634,67 @@ async fn it_wakes_a_session_once_the_agent_has_time() {
     client.until("the end of the automation", is_gone).await;
 }
 
-/// The user stops the agent, and then the prompt of an automation is still waiting. It only goes on when
-/// the user wants that, so they have to know it.
+/// The user stops the agent, and then the prompt of an automation is still waiting there. That has nothing to
+/// do with what they've stopped, so it comes next. What they had written themselves waits until they want it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_run_says_if_it_waits_for_the_user() {
+async fn a_run_does_not_wait_for_what_the_user_has_stopped() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
     rig.start_host();
     let mut client = follow(&rig).await;
     let talk = client.new_session(&rig).await;
-    let later = define_in(
-        &rig,
-        &talk,
-        "Later",
-        "at 9:00",
-        &prompt("Go on", &[say("Fine.")]),
-    );
+    let command = |id: &str| call("run", json!({ "id": id }));
+    let later = prompt("Go on", &[command("later"), say("Fine.")]);
+    let later = define_in(&rig, &talk, "Later", "at 9:00", &later);
     add(&client, "later", later).await.unwrap();
     rig.hold("build");
-    let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
+    rig.hold("later");
+    let build = prompt("Build it", &[command("build")]);
     client.prompt(&talk, "build", &build).await.unwrap();
     rig.command("build").await;
+    let pack = prompt("Pack it", &[say("Packed.")]);
+    client.prompt(&talk, "pack", &pack).await.unwrap();
     set_clock(&rig, &at("08:59:59"));
     waits_for(&mut client, "later", Some(Waits::Turn)).await;
+    assert!(!client.extra(&talk).is_paused);
     client.stop(&talk, "build").await.unwrap();
-    waits_for(&mut client, "later", Some(Waits::User)).await;
-    // The next host says the same.
+    rig.command("later").await;
+    let is_paused = |it: &Follower| it.extra(&talk).is_paused.then_some(());
+    client
+        .until("a prompt that waits for the user", is_paused)
+        .await;
+    // The next host knows the difference, too.
     rig.kill_host();
     rig.start_host();
     let mut client = follow(&rig).await;
     client.open(&talk, None).await;
-    waits_for(&mut client, "later", Some(Waits::User)).await;
-
-    // Another one can't even give its prompt to this session.
-    let other = define_in(&rig, &talk, "Other", "at 9:10", "Go on");
-    add(&client, "other", other).await.unwrap();
-    set_clock(&rig, &at("09:09:59"));
-    waits_for(&mut client, "other", Some(Waits::User)).await;
-
-    let waiting = client.chat(&talk).queued_messages.clone().unwrap();
-    let mut start = serde_json::to_value(turn_started(&waiting[0].id, "Go on")).unwrap();
-    start["queuedMessageId"] = waiting[0].id.as_str().into();
-    act(&client, &talk.chat, start).await;
     let is_gone = |it: &Follower| find(it, "later").is_none().then_some(());
     client.until("the end of the first one", is_gone).await;
-    assert_eq!(text(client.chat(&talk).turns.last().unwrap()), "Fine.");
+
+    // Another one comes, and the user still hasn't said anything.
+    let other = prompt("And you?", &[say("Me, too.")]);
+    let other = define_in(&rig, &talk, "Other", "at 9:10", &other);
+    add(&client, "other", other).await.unwrap();
+    set_clock(&rig, &at("09:09:59"));
+    let is_gone = |it: &Follower| find(it, "other").is_none().then_some(());
+    client.until("the end of the second one", is_gone).await;
+    sleep(Duration::from_secs(2)).await;
+    client.until("anything", |_| Some(())).await;
+    let chat = client.chat(&talk);
+    let said: Vec<String> = chat.turns[1..].iter().map(crate::rig::text).collect();
+    assert_eq!(said, ["Fine.", "Me, too."]);
+    let waiting = chat.queued_messages.iter().flatten();
+    assert_eq!(waiting.map(|it| &*it.id).collect::<Vec<_>>(), ["pack"]);
+    assert!(client.extra(&talk).is_paused);
+
+    let mut start = serde_json::to_value(turn_started("pack", &pack)).unwrap();
+    start["queuedMessageId"] = "pack".into();
+    act(&client, &talk.chat, start).await;
+    client.end_of(&talk, "pack").await;
+    let last = client.chat(&talk).turns.last().unwrap();
+    assert_eq!(crate::rig::text(last), "Packed.");
+    let goes_on = |it: &Follower| (!it.extra(&talk).is_paused).then_some(());
+    client.until("nothing that waits", goes_on).await;
 }
 
 /// Somebody else has its file for a moment, for example a backup. A reminder has no other time.

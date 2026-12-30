@@ -1,8 +1,6 @@
 //! What happens in the session of a run besides its first turn: something in the background ends, other
 //! work goes on next to it, the user puts something away or changes what waits, or the session is gone.
 
-use sepulkit_tests::LINGER;
-
 use super::*;
 
 /// What the model gets for a reply, unless a step says something else.
@@ -498,7 +496,7 @@ async fn a_phone_does_not_ring_for_nothing() {
 async fn a_run_that_was_given_up_still_has_its_prompt() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
-    rig.start_host_with(&[(LINGER, "300")]);
+    rig.start_host();
     let mut client = follow(&rig).await;
     let talk = client.new_session(&rig).await;
     let milk = define_in(
@@ -510,57 +508,44 @@ async fn a_run_that_was_given_up_still_has_its_prompt() {
     );
     add(&client, "milk", milk).await.unwrap();
     rig.hold("build");
-    let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
+    let build = call("run", json!({ "id": "build" }));
+    let build = prompt("Build it", &[build, say("It's lost.")]);
     client.prompt(&talk, "build", &build).await.unwrap();
     rig.command("build").await;
     set_clock(&rig, &at("08:59:59"));
     waits_for(&mut client, "milk", Some(Waits::Turn)).await;
-    client.stop(&talk, "build").await.unwrap();
-    waits_for(&mut client, "milk", Some(Waits::User)).await;
-    client.client.unsubscribe(&talk.session);
-    client.client.unsubscribe(&talk.chat);
+    rig.kill_host();
 
     let file = rig.file_of(&talk).display().to_string();
-    let away = |part: &str| format!("{file}{part}.away");
-    eventually("the session to be closed", || async {
-        fs::rename(&file, away("")).ok()
-    })
-    .await;
-    let others = ["-wal", "-shm"].map(|part| (format!("{file}{part}"), away(part)));
-    let others: Vec<_> = others
-        .into_iter()
-        .filter(|(from, to)| fs::rename(from, to).is_ok())
-        .collect();
+    let parts = ["", "-wal", "-shm"].map(|part| format!("{file}{part}"));
+    let parts: Vec<&String> = parts.iter().filter(|it| Path::new(it).exists()).collect();
+    for part in &parts {
+        fs::rename(part, format!("{part}.away")).unwrap();
+    }
     fs::create_dir(&file).unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
     waits_for(&mut client, "milk", Some(Waits::Trouble)).await;
     set_clock(&rig, &on(5, "10:00:00"));
     let problem = |it: &Follower| EntryExtra::of(find(it, "milk")?).problem;
     client.until("the problem", problem).await;
     fs::remove_dir(&file).unwrap();
-    for (from, to) in others {
-        fs::rename(to, from).unwrap();
+    for part in &parts {
+        fs::rename(format!("{part}.away"), part).unwrap();
     }
-    fs::rename(away(""), &file).unwrap();
 
     let goes_on = AutomationDefinitionPatch {
         enabled: Some(true),
         ..Default::default()
     };
     update(&client, "milk", goes_on).await.unwrap();
-    waits_for(&mut client, "milk", Some(Waits::User)).await;
-    client.open(&talk, None).await;
-    let waiting = client.chat(&talk).queued_messages.as_ref().unwrap()[0].clone();
-    let start = json!({
-        "type": "chat/turnStarted",
-        "turnId": waiting.id,
-        "queuedMessageId": waiting.id,
-        "startedAt": Timestamp::now().to_string(),
-        "message": waiting.message,
-    });
-    act(&client, &talk.chat, start).await;
     let is_gone = |it: &Follower| find(it, "milk").is_none().then_some(());
     client.until("the end of the reminder", is_gone).await;
+    client.open(&talk, None).await;
+    assert_eq!(turn(&mut client, &talk, 1).await, "It's lost.");
     assert_eq!(turn(&mut client, &talk, 2).await, "Buy milk.");
+    settle(&mut client).await;
+    assert_eq!(client.chat(&talk).turns.len(), 2);
 }
 
 /// It goes on by itself in its second turn, too, also if another host does that.
@@ -622,61 +607,170 @@ async fn a_run_that_waits_ends_with_the_rights_of_its_device() {
     assert_eq!(owner.chat(&talk).turns.len(), 1);
 }
 
-/// It waits behind a turn that the user stops, and then they put the session away.
+/// Both wait behind a turn of the user, and then they put the session away and stop that turn. A reminder comes
+/// all the same. What repeats has nowhere to go any more, and says so. And nothing of the user starts with it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reminder_that_waits_comes_back_from_the_archive_at_once() {
-    for has_more in [false, true] {
+async fn whoever_puts_a_session_away_still_gets_their_reminders() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let remind = prompt("Remind", &[say("Call Anna.")]);
+    let remind = define_in(&rig, &talk, "Anna", "at 9:00", &remind);
+    add(&client, "anna", remind).await.unwrap();
+    let news = prompt("News", &[say("Nothing new.")]);
+    let news = define_in(&rig, &talk, "News", "every day at 9:00", &news);
+    add(&client, "news", news).await.unwrap();
+    rig.hold("build");
+    let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
+    client.prompt(&talk, "build", &build).await.unwrap();
+    rig.command("build").await;
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "anna", Some(Waits::Turn)).await;
+    waits_for(&mut client, "news", Some(Waits::Turn)).await;
+    let next = prompt("And then", &[say("Never.")]);
+    client.prompt(&talk, "next", &next).await.unwrap();
+    archive(&client, &talk).await;
+    let news = |it: &Follower| {
+        let entry = find(it, "news")?;
+        let problem = EntryExtra::of(entry).problem;
+        problem.filter(|_| !entry.definition.enabled)
+    };
+    let why = client.until("the end of the news", news).await;
+    assert_eq!(why, "Its session is archived.");
+    let is_archived = async |client: &Follower| {
+        let shown = summary_of(client, &talk).await;
+        is(&shown, SessionStatus::IsArchived)
+    };
+    assert!(is_archived(&client).await);
+
+    client.stop(&talk, "build").await.unwrap();
+    assert_eq!(turn(&mut client, &talk, 2).await, "Call Anna.");
+    settle(&mut client).await;
+    assert!(!is_archived(&client).await);
+    let chat = client.chat(&talk);
+    assert_eq!(chat.turns.len(), 2);
+    let waiting = chat.queued_messages.iter().flatten();
+    assert_eq!(waiting.map(|it| &*it.id).collect::<Vec<_>>(), ["next"]);
+}
+
+/// It has reached its limit, and its build still goes on. After that, nothing of it comes by itself, so nobody has
+/// to remember it for that. With a higher limit, it goes on, also if the user has stopped the build by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_at_its_limit_waits_for_nothing() {
+    for stops in [false, true] {
         let rig = Rig::new();
         set_clock(&rig, &at("08:00:00"));
         rig.start_host();
         let mut client = follow(&rig).await;
-        let talk = client.new_session(&rig).await;
-        let remind = prompt("Remind", &[say("Call Anna.")]);
-        let remind = define_in(&rig, &talk, "Anna", "at 9:00", &remind);
-        add(&client, "anna", remind).await.unwrap();
-        let news = prompt("News", &[say("Nothing new.")]);
-        let news = define_in(&rig, &talk, "News", "every day at 9:00", &news);
-        add(&client, "news", news).await.unwrap();
         rig.hold("build");
-        let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
-        client.prompt(&talk, "build", &build).await.unwrap();
-        rig.command("build").await;
-        set_clock(&rig, &at("08:59:59"));
-        waits_for(&mut client, "anna", Some(Waits::Turn)).await;
-        waits_for(&mut client, "news", Some(Waits::Turn)).await;
-        if has_more {
-            let next = prompt("And then", &[say("Never.")]);
-            client.prompt(&talk, "next", &next).await.unwrap();
-        }
-        client.stop(&talk, "build").await.unwrap();
-        waits_for(&mut client, "anna", Some(Waits::User)).await;
-        archive(&client, &talk).await;
-
-        // What repeats has nowhere to go any more, and says so.
-        let news = |it: &Follower| {
-            let state = EntryExtra::of(find(it, "news")?);
-            state
-                .problem
-                .filter(|_| !find(it, "news").unwrap().definition.enabled)
+        let much = Step {
+            credits: 1,
+            ..left("build", "task")
         };
-        let why = client.until("the end of the news", news).await;
-        assert_eq!(why, "Its session is archived.");
-        settle(&mut client).await;
-        assert!(!is(
-            &summary_of(&client, &talk).await,
-            SessionStatus::IsArchived
-        ));
-        let waiting = client.chat(&talk).queued_messages.iter().flatten().count();
-        if has_more {
-            // Nothing of the user starts without them.
-            assert_eq!(client.chat(&talk).turns.len(), 1);
-            assert_eq!(waiting, 2);
-            waits_for(&mut client, "anna", Some(Waits::User)).await;
+        let build = prompt("Build", &[much, say("It's fine.")]);
+        let mut build = define(&rig, "Build", "every day at 9:00", &build);
+        extra(&mut build, |it| it.limit = Some(1));
+        add(&client, "build", build.clone()).await.unwrap();
+        set_clock(&rig, &at("08:59:59"));
+        let run = ran(&mut client, "build", 1).await;
+        let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
+            panic!("{run:?}");
+        };
+        assert_eq!(failed.error.error_type, "limit");
+        let talk = talk_of(&run);
+        client.open(&talk, None).await;
+        if stops {
+            let stop = json!({ "channel": talk.chat });
+            let stopped = client
+                .client
+                .request::<serde_json::Value>(STOP_BACKGROUND, stop);
+            stopped.await.unwrap();
         } else {
-            assert_eq!(turn(&mut client, &talk, 2).await, "Call Anna.");
-            assert_eq!(waiting, 0);
+            rig.release("build");
         }
+        settle(&mut client).await;
+        assert_eq!(running(&client, &talk), 0);
+        assert_eq!(
+            (rig.requests().len(), client.chat(&talk).turns.len()),
+            (1, 1)
+        );
+        let saved = saved(&rig, "build").unwrap()["runs"][0].take();
+        assert_eq!(saved.get("leaves"), None, "{saved}");
+
+        extra(&mut build, |it| it.limit = None);
+        let higher = AutomationDefinitionPatch {
+            meta: build.meta,
+            ..Default::default()
+        };
+        update(&client, "build", higher).await.unwrap();
+        let run = ran(&mut client, "build", 1).await;
+        is_result(&run, "It's fine.", 50 + 1);
     }
+}
+
+/// The answer to a prompt gets lost, so the phone sends it once more. By then, a reminder has come, and that
+/// one waits for the network. It has nothing to do with the prompt, so it still comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_that_comes_twice_takes_nothing_over() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(RETRIES, "0")]);
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let hi = prompt("Hi", &[say("Hello.")]);
+    client.prompt(&talk, "hi", &hi).await.unwrap();
+    client.end_of(&talk, "hi").await;
+    let fails = Step {
+        fail: 1,
+        error: Some(script::Failure::Connection),
+        ..say("Call Anna.")
+    };
+    let remind = prompt("Remind", &[fails]);
+    let remind = define_in(&rig, &talk, "Anna", "at 9:00", &remind);
+    add(&client, "anna", remind).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "anna", Some(Waits::Trouble)).await;
+    client.prompt(&talk, "hi", &hi).await.unwrap();
+    settle(&mut client).await;
+    waits_for(&mut client, "anna", Some(Waits::Trouble)).await;
+    set_clock(&rig, &at("09:15:00"));
+    assert_eq!(turn(&mut client, &talk, 2).await, "Call Anna.");
+}
+
+/// After a failure, the user writes something else, and the host dies before the automation has heard of that.
+/// But the session knows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_outlasts_a_host_that_dies_too_early() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let much = Step {
+        credits: 1,
+        ..call("run", json!({ "id": "much" }))
+    };
+    let once = prompt("Look", &[much, say("Never.")]);
+    let mut once = define_in(&rig, &talk, "Once", "at 9:00", &once);
+    extra(&mut once, |it| it.limit = Some(1));
+    add(&client, "once", once).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let problem = |it: &Follower| EntryExtra::of(find(it, "once")?).problem;
+    client.until("the end at the limit", problem).await;
+    let file = rig.place.folder.join("automations.json");
+    let before = fs::read(&file).unwrap();
+    client
+        .ask(&talk, &prompt("Leave it", &[say("Fine.")]))
+        .await;
+    let is_gone = |it: &Follower| find(it, "once").is_none().then_some(());
+    client.until("the end of the automation", is_gone).await;
+    rig.kill_host();
+    fs::write(&file, before).unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.until("the end of the automation", is_gone).await;
 }
 
 /// It's over and has reached its limit, but its tests hang, and their end would still wake the agent. Then

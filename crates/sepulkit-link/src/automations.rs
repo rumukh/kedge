@@ -191,9 +191,6 @@ pub struct RunExtra {
 pub enum Waits {
     /// The agent of its session is still busy with something else. The run comes after that.
     Turn,
-    /// Somebody has stopped the agent of its session, or it has failed, and prompts are waiting there. They
-    /// only go on when the user wants that.
-    User,
     /// Its agent has left something in the background, and goes on when that has ended.
     Command,
     /// Something is out of order, such as the connection to the model. It tries again by itself.
@@ -207,10 +204,6 @@ impl Waits {
     pub fn words(self) -> &'static str {
         match self {
             Self::Turn => "It comes next in its session, after what the agent is doing there now.",
-            Self::User => {
-                "It waits for you: in its session, the agent was stopped or has failed, and prompts are \
-                 waiting there."
-            }
             Self::Command => {
                 "Its agent waits for a command in the background, and goes on by itself when that has \
                  ended."

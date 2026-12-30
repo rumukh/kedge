@@ -59,19 +59,21 @@ pub async fn needs(phone: &mut Follower) -> Vec<String> {
     last.map(|need| need.text).collect()
 }
 
-/// The user's own turn can't reach the model, or they stop it. After that, nothing starts by itself. But the
-/// run isn't over, and it goes on as soon as they do.
+/// The user's own turn can't reach the model, or they stop it. That's nothing to the run, and it goes on as soon
+/// as its tests are through.
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_ends_the_users_own_turn_does_not_end_a_run() {
     for stops in [false, true] {
         let rig = Rig::new();
         set_clock(&rig, &at("08:00:00"));
         rig.start_host_with(&[(RETRIES, "0")]);
+        let green = say("All are green.");
+        // The next one who asks gets the reply that couldn't be reached.
         let next = match stops {
-            false => fails(say("Yours is through.")),
+            false => fails(green.clone()),
             true => runs("slow"),
         };
-        let steps = [say("I'm testing."), next, say("All are green.")];
+        let steps = [say("I'm testing."), next, green];
         let (mut client, talk) = both_wait(&rig, None, &steps).await;
         rig.hold("slow");
         rig.release("mine");
@@ -80,23 +82,49 @@ async fn whatever_ends_the_users_own_turn_does_not_end_a_run() {
             let running = running_turn(&mut client, &talk).await;
             client.stop(&talk, &running).await.unwrap();
         }
-        let ended = end_of(&mut client, &talk, 3).await;
-        waits_for(&mut client, "run", Some(Waits::User)).await;
-        rig.release("tests");
+        end_of(&mut client, &talk, 3).await;
         settle(&mut client).await;
-        assert_eq!(client.chat(&talk).turns.len(), 3, "it starts by itself");
-        waits_for(&mut client, "run", Some(Waits::User)).await;
-
-        if stops {
-            let next = prompt("Go on", &[say("Fine."), say("All are green.")]);
-            client.ask(&talk, &next).await;
-        } else {
-            let again = json!({ "type": "chat/turnResume", "turnId": ended.id });
-            act(&client, &talk.chat, again).await;
-            assert_eq!(turn(&mut client, &talk, 3).await, "Yours is through.");
-        }
+        waits_for(&mut client, "run", Some(Waits::Command)).await;
+        rig.release("tests");
         is_result(&ran(&mut client, "run", 1).await, "All are green.", 3);
     }
+}
+
+/// The user stops their agent, and two of their tasks still go on. Then a run comes into the same session.
+/// Neither of the two comes back with it, whether it has ended before or after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_has_stopped_does_not_come_back_with_a_run() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    for id in ["first", "second", "slow"] {
+        rig.hold(id);
+    }
+    let steps = [left("first", "task"), left("second", "task"), runs("slow")];
+    let build = prompt("Build", &steps);
+    client.prompt(&talk, "build", &build).await.unwrap();
+    rig.command("slow").await;
+    client.stop(&talk, "build").await.unwrap();
+    end_of(&mut client, &talk, 1).await;
+    rig.release("first");
+    settle(&mut client).await;
+
+    let look = prompt("Look", &[say("Nothing new.")]);
+    let look = define_in(&rig, &talk, "Look", "every day at 9:00", &look);
+    add(&client, "look", look).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    is_result(&ran(&mut client, "look", 1).await, "Nothing new.", 1);
+    rig.release("second");
+    settle(&mut client).await;
+    assert_eq!(client.chat(&talk).turns.len(), 2, "it starts by itself");
+
+    let next = prompt("Go on", &[say("Both are built.")]);
+    client.ask(&talk, &next).await;
+    settle(&mut client).await;
+    assert_eq!(client.chat(&talk).turns.len(), 3);
+    assert_eq!(client.extra(&talk).background, [], "it has heard of both");
 }
 
 /// Its tests end while the agent is busy with something of the user. So it goes on after that, and not

@@ -218,7 +218,6 @@ impl About {
                     (Some(Waits::Turn), Some(State::Asks)) => needs_you(
                         "It comes next in its session, but there, the agent waits for your answer.",
                     ),
-                    (Some(Waits::User), _) => needs_you(Waits::User.words()),
                     (Some(Waits::Trouble), Some(State::Failed)) => works(
                         State::Asks,
                         "It can't reach the model at the moment. It tries again by itself.",
@@ -807,11 +806,6 @@ mod tests {
         let (note, text) = about("turn", Some(1), ASKS);
         assert_eq!(note, needs_you);
         assert!(text.ends_with("the agent waits for your answer."), "{text}");
-        // It couldn't even get its prompt.
-        for session in [None, Some(1)] {
-            let (note, text) = about("user", session, FAILED);
-            assert_eq!((note, text.as_str()), (needs_you, Waits::User.words()));
-        }
         let (note, text) = about("trouble", Some(1), FAILED);
         assert_eq!(note, None);
         assert!(text.starts_with("It can't reach the model"), "{text}");

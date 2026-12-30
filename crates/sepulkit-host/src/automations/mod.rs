@@ -51,7 +51,7 @@ use uuid::Uuid;
 
 pub use self::{
     check::Check,
-    machine::{End, News, RAISE_FIRST, Why},
+    machine::{End, News, RAISE_FIRST, Reached, Why},
     show::subscribe,
     wish::{change, run_now},
 };
@@ -110,8 +110,7 @@ pub struct Automations {
 struct Known {
     run: Uuid,
     is_over: bool,
-    /// If its automation has reached its limit: until when that counts, and what the user reads about it.
-    limit: Option<(Timestamp, Arc<str>)>,
+    limit: Option<Reached>,
 }
 
 enum Message {
@@ -189,13 +188,12 @@ impl Automations {
         Some(Reporter { run, from, to })
     }
 
-    /// Why the run with this prompt may not cost anything more today, if that's so. See
-    /// [`Catalogue::wait`] for whoever needs to be sure.
-    pub fn limit_of(&self, prompt: PromptId) -> Option<String> {
+    /// Whether the run with this prompt may not cost anything more today. See [`Catalogue::wait`] for
+    /// whoever needs to be sure.
+    pub fn limit_of(&self, prompt: PromptId) -> Option<Reached> {
         let now = self.now();
-        let runs = self.runs();
-        let (until, why) = runs.get(&prompt)?.limit.as_ref()?;
-        (now < *until).then(|| why.to_string())
+        let limit = self.runs().get(&prompt)?.limit.clone();
+        limit.filter(|limit| now < limit.until)
     }
 
     /// Whether this prompt is from a run that isn't over.
@@ -544,9 +542,9 @@ impl Owner {
                 if let Some((it, run)) = find(id, *run)
                     && let Some(plan) = &it.plan
                 {
-                    let message = machine::at_limit(plan);
+                    let limit = Reached::new(plan, self.host.automations.now());
                     for session in run.sessions() {
-                        self.give(session, run, What::Halt(message.clone()));
+                        self.give(session, run, What::Halt(limit.clone()));
                     }
                 }
             }

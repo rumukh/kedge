@@ -1469,7 +1469,7 @@ fn a_run_that_cannot_begin_is_a_failure() {
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
     world.add("every hour");
     for (index, news) in [
-        News::Busy(Waits::User),
+        News::Busy,
         News::Refused("There's no such folder.".into()),
         News::Gone("Its session was deleted.".into()),
     ]
@@ -2131,7 +2131,7 @@ fn whoever_removes_a_run_that_waits_does_not_get_it_later() {
         if is_removed_before {
             remove(&mut world);
         }
-        hear(&mut world, run, News::Busy(Waits::Turn));
+        hear(&mut world, run, News::Busy);
         if !is_removed_before {
             assert!(world.one().runs[0].again.is_some());
             remove(&mut world);
@@ -2753,9 +2753,8 @@ fn nobody_goes_on_with_what_the_user_has_taken_over() {
     hear(&mut world, next, News::TakenOver);
     let new = world.changed("a", set_limit(Some(100)));
     let changed = Event::Change(Box::new(new));
-    // Only what others were doing for it goes on.
-    let lift = [Action::Lift("a".into(), next)];
-    assert_eq!(world.host.step(world.now, changed).unwrap(), lift);
+    // The other agents that had to stop with it don't go on either.
+    assert_eq!(world.host.step(world.now, changed).unwrap(), []);
     world.now += SignedDuration::from_hours(1);
     world.host.step(world.now, Event::Tick).unwrap();
     assert_ne!(world.one().runs[0].id, next);
@@ -2868,18 +2867,7 @@ fn a_single_one_that_has_lost_its_session_says_so() {
             gone(),
             true,
         ),
-        (
-            "it waits for the user",
-            vec![given(Some(Waits::User))],
-            gone(),
-            true,
-        ),
-        (
-            "it was never given",
-            vec![News::Busy(Waits::User)],
-            gone(),
-            true,
-        ),
+        ("it was never given", vec![News::Busy], gone(), true),
         (
             "an outage",
             vec![given(None), failed(Why::Outage)],
@@ -2931,7 +2919,7 @@ fn a_single_one_that_has_lost_its_session_says_so() {
 #[test]
 fn two_short_troubles_are_not_a_long_one() {
     let trouble = || News::Trouble("Somebody else has the file.".into());
-    for between in [News::Given(Some(Waits::User)), News::Busy(Waits::User)] {
+    for between in [News::Given(Some(Waits::Turn)), News::Busy] {
         let mut world = World::new("2027-01-08T12:00:00+01:00[Europe/Berlin]");
         world.add("today at 13:00");
         let run = due(&mut world, "2027-01-08T13:00");
@@ -3059,7 +3047,7 @@ fn a_prompt_that_was_saved_very_late_is_still_a_run() {
     assert_eq!(halt, [Action::Halt("a".into(), run)]);
 }
 
-/// The prompt can't be given to that session, because the user has to look at something there first.
+/// The prompt can't be given to that session, because another run there waits for the network.
 #[test]
 fn a_run_that_waits_moves_with_its_automation() {
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
@@ -3067,7 +3055,7 @@ fn a_run_that_waits_moves_with_its_automation() {
         extra.session = Some("ahp-session:/one".into());
     });
     let run = due(&mut world, "2027-01-04T13:00");
-    hear(&mut world, run, News::Busy(Waits::User));
+    hear(&mut world, run, News::Busy);
     world.now += SignedDuration::from_mins(5);
     world.change("a", |definition| {
         let extra = DefinitionExtra {

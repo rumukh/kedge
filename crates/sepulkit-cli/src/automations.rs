@@ -356,7 +356,7 @@ async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Resu
         Waits::Turn => is_agent(),
         // It has begun, and there's something to see already.
         Waits::Command => false,
-        Waits::User | Waits::Trouble => true,
+        Waits::Trouble => true,
     });
     if no_wait || waits.is_some() {
         match (waits, json) {

@@ -304,6 +304,24 @@ pub enum Why {
     Other,
 }
 
+/// An automation has reached its limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// It's only for a day.
+    pub until: Timestamp,
+    /// For the user.
+    pub message: Arc<str>,
+}
+
+impl Reached {
+    pub fn new(plan: &Plan, now: Timestamp) -> Self {
+        Self {
+            until: plan.end_of_day(now),
+            message: at_limit(plan).into(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Event {
     /// The host has just started with this state.
@@ -380,8 +398,8 @@ pub struct New {
 pub enum News {
     /// The session has the prompt, and either the agent is at work on it, or this is what it waits for.
     Given(Option<Waits>),
-    /// The session can't take it yet, for this reason.
-    Busy(Waits),
+    /// The session can't take it yet: what's in there waits for the model as well.
+    Busy,
     /// Something is out of order, for example the disk is full, and that's no fault of the run. So
     /// somebody asks again in a while. The text is for the user, if that lasts too long.
     Trouble(String),
@@ -703,10 +721,9 @@ impl Automation {
         limit.is_some_and(|limit| self.cost_of_day(now) >= limit)
     }
 
-    /// If it has, until when that counts, and what the user reads about it.
-    pub fn reached_limit(&self, now: Timestamp) -> Option<(Timestamp, Arc<str>)> {
+    pub fn reached_limit(&self, now: Timestamp) -> Option<Reached> {
         let plan = self.plan.as_ref().filter(|_| self.is_at_limit(now))?;
-        Some((plan.end_of_day(now), at_limit(plan).into()))
+        Some(Reached::new(plan, now))
     }
 
     /// From now on, nothing starts by itself any more. What's running goes on.
@@ -1153,9 +1170,9 @@ impl Automation {
                 run.waits = waits;
                 run.again = None;
             }
-            News::Busy(_) if self.is_removed => run.end(stopped(now)),
-            News::Busy(waits) => {
-                run.waits = Some(waits);
+            News::Busy if self.is_removed => run.end(stopped(now)),
+            News::Busy => {
+                run.waits = Some(Waits::Trouble);
                 run.again = Some(now + pause(run.created));
             }
             News::Trouble(problem) => {
@@ -1481,10 +1498,12 @@ impl Automation {
     }
 
     /// It may cost more now. So wherever something goes on, the limit from before doesn't count any more.
-    /// It has also stopped the other agents that were at work for the last run.
+    /// It has also stopped the other agents that were at work for the last run. If the user has taken over
+    /// that one, nobody needs them any more.
     fn lift(&mut self, actions: &mut Vec<Action>) {
         for (number, run) in self.runs.iter_mut().enumerate() {
-            let matters = number == 0 || run.ended.is_none() || run.goes_on_without();
+            let is_last = number == 0 && !run.is_taken_over;
+            let matters = is_last || run.ended.is_none() || run.goes_on_without();
             if matters && std::mem::take(&mut run.is_halted) {
                 actions.push(Action::Lift(self.id.clone(), run.id));
             }
@@ -1585,7 +1604,7 @@ impl Run {
 
     /// Whether its session has the prompt, but hasn't begun with it.
     fn waits_in_line(&self) -> bool {
-        let waits = matches!(self.waits, Some(Waits::Turn | Waits::User));
+        let waits = self.waits == Some(Waits::Turn);
         self.ended.is_none() && self.again.is_none() && waits && self.costs.is_empty()
     }
 
@@ -1671,7 +1690,7 @@ fn raise_first(plan: &Plan) -> String {
 }
 
 /// Why it doesn't go on today.
-pub fn at_limit(plan: &Plan) -> String {
+fn at_limit(plan: &Plan) -> String {
     let credits = match plan.limit.unwrap_or_default() / 1_000_000_000 {
         1 => "1 credit".into(),
         credits => format!("{credits} credits"),
