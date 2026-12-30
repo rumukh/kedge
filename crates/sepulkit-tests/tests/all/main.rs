@@ -2,6 +2,7 @@
 
 mod android;
 mod autostart;
+mod background;
 mod beyond;
 mod boards;
 mod changes;

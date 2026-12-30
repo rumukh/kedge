@@ -63,7 +63,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use sepulkit_core::{model::ModelProvider, tool::Tool};
 pub use sepulkit_extensions::Programs;
 use sepulkit_instructions::UserFolders;
-use sepulkit_tools::Access;
+use sepulkit_tools::{Access, Ongoing};
 
 pub use self::{
     program::main,
@@ -79,6 +79,8 @@ pub struct Parts {
     pub first_use: &'static str,
     /// Without the one for extensions, which comes last.
     pub tools: Vec<Arc<dyn Tool>>,
+    /// What the tools have left in the background.
+    pub ongoing: Ongoing,
     /// What runs commands, in words for a model.
     pub shell: &'static str,
     /// Sepulkit's own programs that build and run extensions.
@@ -100,6 +102,9 @@ pub struct Parts {
     /// Before Sepulkit changes to another version, commands that are running get this long. After
     /// that, the user is asked about them.
     pub patience: Duration,
+    /// A command in the background is stopped if it has done hardly anything for this long, and
+    /// nothing has happened in its session either.
+    pub forget: Duration,
     /// How long images and the like stay on the disk after the last session that had them.
     pub keep_content: Duration,
 }
@@ -107,6 +112,7 @@ pub struct Parts {
 /// What users get.
 pub const LINGER: Duration = Duration::from_secs(60);
 pub const PATIENCE: Duration = Duration::from_secs(60);
+pub const FORGET: Duration = Duration::from_secs(24 * 3600);
 pub const KEEP_CONTENT: Duration = Duration::from_secs(24 * 3600);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;

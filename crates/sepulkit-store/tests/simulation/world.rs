@@ -597,7 +597,15 @@ impl<D: Disk> World<D> {
         let now = self.wall_clock();
         let host = self.host.as_mut()?;
         let name = self.trace.is_some().then(|| brief(&input));
+        let was_done = host.session.agent().is_done();
+        let is_wish = matches!(
+            input,
+            Input::Prompt(_) | Input::StartPrompt(_) | Input::Resume { .. }
+        );
         let output = host.session.handle(by, now, input);
+        let agent = host.session.agent();
+        let still_is = agent.turn().is_none() || !was_done || is_wish;
+        assert!(still_is, "it wasn't done");
         if let Some(name) = name {
             let answer = &output.answer;
             let actions: Vec<_> = output.actions.iter().map(brief_action).collect();

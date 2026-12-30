@@ -273,7 +273,8 @@ impl Checks {
                 let known = self.accepted.get(&prompt.id);
                 if known.is_none() {
                     let ended = self.untold.take().map(|(call, _)| call);
-                    assert_eq!(ended, prompt.ended, "nothing has ended");
+                    let about = prompt.ended.as_ref().map(|it| it.what.call);
+                    assert_eq!(ended, about, "nothing has ended");
                     if prompt.delivery == Delivery::Wake {
                         self.wakes.insert(prompt.id, entry.at);
                     }

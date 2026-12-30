@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::record::NoteReason;
+use super::{
+    record::{CallEnd, NoteReason},
+    state::InBackground,
+};
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{Picture, Usage, UserMessage},
@@ -151,10 +154,22 @@ pub struct Prompt {
     /// [`Agent::handle_for`](super::Agent::handle_for).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<GrantId>,
-    /// Only in notes of the agent itself: what this call has left in the background has ended, and the
-    /// note says how.
+    /// Only in notes of the agent itself: this has ended in the background, and the note says how.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended: Option<ExecutionId>,
+    pub ended: Option<Box<BackgroundEnd>>,
+}
+
+/// For whoever shows to the user what an agent hasn't heard yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundEnd {
+    pub what: InBackground,
+    pub how: CallEnd,
+    /// If somebody has stopped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<Stopped>,
+    /// See [`Record::BackgroundEnded`](super::Record::BackgroundEnded).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub details: Value,
 }
 
 /// When a prompt gets to the model.
@@ -187,9 +202,9 @@ impl Delivery {
 }
 
 /// Why something in the background had to end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stopped {
-    ByUser,
     /// It knows that already, so it gets no note.
     ByAgent,
     /// For a long time, it has done nothing, and nobody has done anything in the session.
@@ -200,6 +215,9 @@ pub enum Stopped {
     NoRight,
     /// Sepulkit ends, and nobody can take it over.
     HostEnds,
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    ByUser,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

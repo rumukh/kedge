@@ -53,8 +53,8 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, MEASURE, PATIENCE, PAUSE,
-    PIPE_SIZE, Variables, Watch, keep,
+    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, PIPE_SIZE,
+    Variables, Watch, keep, next_measure,
 };
 
 mod job;
@@ -245,8 +245,9 @@ impl Running {
         let start_until = Instant::now() + longest_start;
         // When its command has begun.
         let mut begun = None;
-        let mut next_look = Instant::now() + LOOK_INTERVAL;
-        let mut next_measure = Instant::now() + MEASURE;
+        let started = Instant::now();
+        let mut next_look = started + LOOK_INTERVAL;
+        let mut measure_at = next_measure(started, started);
         self.family.begin();
         let mut notes = Vec::new();
         let mut message = match self.message.take() {
@@ -269,9 +270,9 @@ impl Running {
                 // that, only those that were found end with it.
                 self.family.look_for_strays(true);
                 next_look = Instant::now() + LOOK_INTERVAL;
-                if next_measure <= now {
+                if measure_at <= now {
                     used(self.family.used());
-                    next_measure = now + MEASURE;
+                    measure_at = next_measure(started, now);
                 }
             }
             if is_due(next_output) {

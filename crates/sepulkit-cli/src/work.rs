@@ -20,7 +20,7 @@ use sepulkit_link::{
     client::Event,
     extension::{
         self, CONTEXT_TIER, DEFAULT_CONTEXT, HOST, ImportClient, ImportExtra, ImportReport,
-        ImportSessions, LONG_CONTEXT, MoveSession, SessionExtra, SignIn, StartSignIn,
+        ImportSessions, InBackground, LONG_CONTEXT, MoveSession, SessionExtra, SignIn, StartSignIn,
         THINKING_LEVEL, TrustFolder, UseModel, select_model, with_context,
     },
     files,
@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::{
     args::Origin,
     link::{LOOKING, Link, Result, Sessions, Talk},
+    running,
     screen::Silent,
     transcript::{self, Input, Progress, Question, Screen, question, was_steered},
 };
@@ -192,6 +193,8 @@ pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
         "works"
     } else if status.contains(SessionStatus::Error) {
         "failed"
+    } else if extra.will_go_on() {
+        "waits"
     } else {
         ""
     };
@@ -199,7 +202,13 @@ pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
     let folder = folder.map(|uri| link.path(uri));
     let origin = extra.import.as_ref().map(|it| describe_origin(it).into());
     let archived = is_archived(summary).then(|| "archived".into());
-    let about: Vec<String> = [folder, origin, archived].into_iter().flatten().collect();
+    let running = extra.background.iter().filter(|it| it.ended.is_none());
+    let running = match running.count() {
+        0 => None,
+        count => Some(format!("{count} in the background")),
+    };
+    let about = [folder, origin, archived, running].into_iter();
+    let about: Vec<String> = about.flatten().collect();
     format!(
         "{short}  {:<11}  {doing:<8}  {}  ({})",
         ago(&summary.modified_at),
@@ -643,8 +652,58 @@ async fn next_turn(link: &mut Link, talk: &Talk, turn: &str) -> Result<Option<St
     }
 }
 
+/// The work of a turn can go on in others. These are the ones that belong to it.
+struct Work {
+    turns: Vec<String>,
+    /// Those that only follow from the first one. The others were started by somebody else.
+    own: Vec<String>,
+    /// What they have left in the background, and what the agent waits for there.
+    jobs: Vec<String>,
+}
+
+impl Work {
+    fn new(turn: Option<&str>) -> Self {
+        let turns: Vec<String> = turn.map(str::to_owned).into_iter().collect();
+        Self {
+            own: turns.clone(),
+            turns,
+            jobs: Vec::new(),
+        }
+    }
+
+    /// Looks at what's in the background. Returns whether something of it has just gone from there,
+    /// so that the agent knows how it has ended.
+    fn look(&mut self, background: &[InBackground]) -> bool {
+        let is_there = |id: &String| background.iter().any(|it| it.id == *id);
+        let has_gone = !self.jobs.iter().all(is_there);
+        let is_ours = |it: &&InBackground| {
+            let turn = it.turn.as_ref();
+            it.wakes && turn.is_some_and(|turn| self.turns.contains(turn))
+        };
+        let jobs = background.iter().filter(is_ours);
+        self.jobs = jobs.map(|it| it.id.clone()).collect();
+        has_gone
+    }
+}
+
+fn ended<'a>(chat: &'a ChatState, turn: Option<&str>) -> Option<&'a Turn> {
+    let turn = turn?;
+    chat.turns.iter().rev().find(|it| it.id == turn)
+}
+
+/// The turn that runs, or the last one. `None` if that's still this one. And whether nobody has asked
+/// for it.
+fn latest_turn(chat: &ChatState, known: &str) -> Option<(String, bool)> {
+    let active = chat.active_turn.as_ref().map(|it| (&it.id, &it.message));
+    let last = || chat.turns.last().map(|it| (&it.id, &it.message));
+    let (id, prompt) = active.or_else(last).filter(|(id, _)| *id != known)?;
+    let is_from_sepulkit = prompt.origin.kind == MessageKind::SystemNotification;
+    Some((id.clone(), is_from_sepulkit))
+}
+
 /// Shows what the agent does until this turn has ended, or until there's nothing more to do. If
-/// the user steers the agent, the work of the turn goes on in the next one.
+/// the user steers the agent, the work of the turn goes on in the next one. And if the turn has left
+/// something in the background that the agent waits for, it goes on when that has ended.
 pub async fn wait(
     link: &mut Link,
     talk: &Talk,
@@ -653,31 +712,46 @@ pub async fn wait(
     progress: &mut Progress,
     screen: &mut dyn Screen,
 ) -> Result<End> {
-    let prompted = turn;
+    let mut work = Work::new(turn);
     let mut followed = turn.map(str::to_owned);
+    // What the user knows of that the agent waits for.
+    let mut told = Vec::new();
     // Since when nothing goes on. That's only certain if the host has just said so. What we know
     // may be from one that has died in the middle of a sentence, and the next one needs a while.
     let mut calm_since: Option<Instant> = None;
     loop {
         link.load_question(talk);
         let turn = followed.as_deref();
+        let background = running::of(link, talk);
+        let has_news = work.look(&background);
         let chat = link.chat(talk)?;
         progress.follow(chat, screen);
-        let ended = turn.and_then(|id| chat.turns.iter().rev().find(|it| it.id == id));
-        if let Some(ended) = ended {
-            let ended = Box::new(ended.clone());
-            if was_steered(&ended)
-                && let Some(next) = next_turn(link, talk, &ended.id).await?
-            {
-                progress.go_on_with(&next);
-                followed = Some(next);
-                continue;
+        let next = match ended(chat, turn) {
+            Some(ended) if was_steered(ended) => {
+                let id = ended.id.clone();
+                let next = next_turn(link, talk, &id).await?;
+                next.map(|next| (next, false))
             }
-            return Ok(End::Turn(ended));
+            Some(ended) if has_news => latest_turn(chat, &ended.id),
+            _ => None,
+        };
+        if let Some((next, is_own)) = next {
+            progress.go_on_with(&next);
+            work.turns.push(next.clone());
+            work.own.extend(is_own.then(|| next.clone()));
+            followed = Some(next);
+            continue;
+        }
+        let chat = link.chat(talk)?;
+        let ended = ended(chat, turn);
+        let has_ended = ended.is_some();
+        if let Some(ended) = ended.filter(|_| work.jobs.is_empty()) {
+            return Ok(End::Turn(Box::new(ended.clone())));
         }
         if let Some(question) = question(chat).filter(|it| it.input != Input::Coming) {
             // The user has only allowed what this prompt leads to.
-            let is_allowed = approve_all && prompted.is_none_or(|turn| *turn == question.turn);
+            let is_own = work.own.is_empty() || work.own.contains(&question.turn);
+            let is_allowed = approve_all && is_own;
             if !is_allowed {
                 return Ok(End::Question(question));
             }
@@ -687,7 +761,18 @@ pub async fn wait(
 
         let active = chat.active_turn.as_ref().map(|turn| turn.id.as_str());
         let is_waiting = turn.is_some_and(|id| waiting(chat).iter().any(|it| it.id == id));
-        let goes_on = active.is_some() && (turn.is_none() || active == turn || is_waiting);
+        // It's only over when the agent waits for nothing in the background any more.
+        let will_go_on = has_ended || turn.is_none() && background.iter().any(|it| it.wakes);
+        let goes_on =
+            will_go_on || active.is_some() && (turn.is_none() || active == turn || is_waiting);
+        if will_go_on && active.is_none() {
+            let commands = running::waits_for(&background);
+            if !commands.is_empty() && commands != told {
+                let all = commands.join(", ");
+                screen.note(&format!("The agent goes on when this has ended: {all}"));
+                told = commands;
+            }
+        }
         let news = if goes_on {
             calm_since = None;
             Some(link.next().await?)

@@ -12,11 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::state::{ChatState, SessionStatus, Turn};
+use ahp_types::state::{ChatState, SessionStatus, Turn, TurnState};
 use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use sepulkit_link::{
     client::Event,
     devices::Rights,
+    extension::InBackground,
     extensions::{Confirmation, Event as InPanel, ExtensionChange, ExtensionsState},
     place::Place,
     versions::Decision,
@@ -38,6 +39,7 @@ use crate::{
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
     },
+    running,
     screen::{self, Above, Console},
     terminal,
     transcript::{self, Progress, Screen, question, show_turn},
@@ -52,6 +54,7 @@ Write a prompt and press Enter. If the agent is working, it starts nothing else 
   y, n WHY        answer when the agent asks for your approval
   /question       show everything about the call that it asks for
   /stop           stop the agent
+  /running        list what goes on in the background. /running stop ID stops it, or all of it
   /resume         go on after a failure
   /waiting        list the waiting prompts
   /start N        start one of them now
@@ -140,6 +143,10 @@ struct Chatting {
     extensions: ExtensionsState,
     /// The same for versions of Sepulkit.
     versions: versions::Heard,
+    /// What went on in the background a moment ago.
+    background: Vec<InBackground>,
+    /// The last turn that was stopped, if the user has heard what still goes on.
+    stopped: Option<String>,
     seen: Seen,
     /// What the user has to say yes to first.
     unsure: Option<(Unsure, Confirmation)>,
@@ -249,6 +256,8 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         missing: None,
         others: HashMap::new(),
         extensions: ExtensionsState::default(),
+        background: Vec::new(),
+        stopped: None,
         seen: Seen::default(),
         unsure: None,
         has_failed: false,
@@ -375,10 +384,13 @@ impl Chatting {
             .iter()
             .for_each(|turn| show_turn(turn, &mut self.console));
         self.oldest = first_turn(chat);
+        self.stopped = stopped_turn(chat);
         self.progress = Progress::default();
         if chat.active_turn.is_none() {
             self.progress.skip(chat);
         }
+        self.background = running::of(&self.link, &self.talk);
+        self.describe_background();
         if self.missing == Some(None) {
             self.console.note(IMPORTING);
         }
@@ -394,6 +406,29 @@ impl Chatting {
         let problems = work::describe_problems(link, talk);
         let lines = missing.iter().chain(&warning).chain(&problems);
         lines.for_each(|line| self.console.note(line));
+    }
+
+    fn describe_background(&mut self) {
+        let rest = running::describe_rest(&self.background, "/running stop all");
+        for line in rest.iter().flat_map(|rest| rest.lines()) {
+            self.console.note(line);
+        }
+    }
+
+    /// Says what the user has to know about the background: that something goes on there after they
+    /// have stopped the agent, and that something has ended which should have stayed.
+    fn show_background(&mut self) {
+        let now = running::of(&self.link, &self.talk);
+        if self.background != now {
+            let news = running::news(&self.background, &now);
+            self.background = now;
+            news.iter().for_each(|line| self.note(line));
+        }
+        let stopped = self.link.chat(&self.talk).ok().and_then(stopped_turn);
+        if stopped.is_some() && self.stopped != stopped {
+            self.stopped = stopped;
+            self.describe_background();
+        }
     }
 
     /// The import of this session is over, or it has just begun once more.
@@ -441,6 +476,7 @@ impl Chatting {
             let shown = question.filter(|it| it.input != transcript::Input::Coming);
             self.asked = shown.map(|question| (question.call, Instant::now()));
         }
+        self.show_background();
     }
 
     /// Whoever is new here says what Sepulkit may do by itself. Before their first prompt, there's time
@@ -612,6 +648,18 @@ impl Chatting {
                 self.note_all(lines.iter().map(String::as_str));
             }
             "stop" => work::stop(link, talk).await?,
+            "running" => {
+                let all = running::list(link, Some(talk)).await?;
+                let lines = match rest.split_once(char::is_whitespace) {
+                    Some(("stop", name)) => running::stop(link, &all, name.trim(), None).await?,
+                    _ if !rest.is_empty() => {
+                        return Err("Say what to stop: /running stop ID, or all.".into());
+                    }
+                    _ if all.is_empty() => vec![running::NOTHING.into()],
+                    _ => running::describe(link, &all, false),
+                };
+                self.note_all(lines.iter().map(String::as_str));
+            }
             "version" | "versions" => {
                 let decision = match rest {
                     "wait" => Decision::Wait,
@@ -939,6 +987,13 @@ impl Chatting {
             End::Turn(_) | End::Idle => u8::from(self.has_failed),
         })
     }
+}
+
+/// The last turn, if nothing has come after it and somebody has stopped it.
+fn stopped_turn(chat: &ChatState) -> Option<String> {
+    let last = chat.turns.last().filter(|_| chat.active_turn.is_none());
+    let last = last.filter(|turn| turn.state == TurnState::Cancelled);
+    last.map(|turn| turn.id.clone())
 }
 
 fn first_turn(chat: &ChatState) -> Option<String> {

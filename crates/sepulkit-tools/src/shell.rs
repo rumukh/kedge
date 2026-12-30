@@ -3,7 +3,7 @@
 //! Every call is a new process. What carries over is the current folder and the environment
 //! variables: a command reports them when it ends, and the next one starts with them.
 //!
-//! A call can also return before its command has ended, see [`commands`]. Then nothing carries over.
+//! A call can also return before its command has ended, see [`ongoing`]. Then nothing carries over.
 
 use std::{
     collections::BTreeMap,
@@ -35,9 +35,9 @@ use crate::{
     trust::{CurrentSettings, UNTRUSTED},
 };
 
-mod commands;
-use commands::Watched;
-pub use commands::{Commands, Look};
+mod ongoing;
+use ongoing::Watched;
+pub use ongoing::{Look, Ongoing};
 mod meaning;
 mod output;
 mod own_programs;
@@ -68,7 +68,7 @@ pub struct Shell {
     own_programs: OwnPrograms,
     own_settings: Arc<CurrentSettings>,
     /// Those that go on without their calls.
-    commands: Commands,
+    ongoing: Ongoing,
 }
 
 #[derive(Deserialize)]
@@ -210,12 +210,12 @@ impl Shell {
             interpreter: Arc::new(interpreter),
             own_programs,
             own_settings,
-            commands: Commands::default(),
+            ongoing: Ongoing::default(),
         }
     }
 
-    pub fn commands(&self) -> &Commands {
-        &self.commands
+    pub fn ongoing(&self) -> &Ongoing {
+        &self.ongoing
     }
 
     pub fn name(&self) -> &'static str {
@@ -320,7 +320,7 @@ impl Tool for Shell {
         };
         let wanted = call.background;
         if wanted.is_some()
-            && let Some(problem) = self.commands.are_too_many(call.session)
+            && let Some(problem) = self.ongoing.are_too_many(call.session)
         {
             return failure(problem);
         }
@@ -376,12 +376,16 @@ impl Tool for Shell {
                     ),
                 }
             }
-            kind = command.time_to_let_go(wanted, &context.detach) => match command.let_go() {
+            kind = command.time_to_let_go(
+                wanted,
+                self.ongoing.first_look(),
+                &context.detach,
+            ) => match command.let_go() {
                 Some(so_far) => {
                     if !has_own_limit {
                         command.limit.lift();
                     }
-                    self.commands.add(Arc::clone(&command));
+                    self.ongoing.add(Arc::clone(&command));
                     return self.goes_on(&command, so_far, kind, &folder);
                 }
                 None => result.await,
@@ -401,7 +405,7 @@ impl Shell {
         folder: &Path,
     ) -> ToolOutcome {
         let call = command.call;
-        let id = self.commands.name_of(call).unwrap_or(call.to_string());
+        let id = self.ongoing.name_of(call).unwrap_or(call.to_string());
         let about = match kind {
             Background::Task => format!(
                 "It goes on in the background. You're told when it has ended, even if your turn is \
@@ -421,6 +425,7 @@ impl Shell {
             parts: vec![Part::Text(text)],
             details: json!({
                 "ended": "goes_on",
+                "command": command.text(),
                 "folder": folder.to_string_lossy(),
                 "full_output": so_far.file.as_ref().map(|file| file.to_string_lossy()),
             }),

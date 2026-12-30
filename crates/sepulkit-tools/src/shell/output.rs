@@ -27,6 +27,9 @@ const LONGEST_MESSAGE: usize = 2_000;
 /// latest, in two files of this size that take turns.
 const LARGEST_FILE: u64 = 50 << 20;
 
+/// How much of the latest output is there for somebody who takes a look.
+const RECENT: usize = 8_000;
+
 /// How often the user gets new output. More often only costs time.
 const LIVE_INTERVAL: Duration = Duration::from_millis(50);
 /// If more than this comes in between, the user only gets the end of it.
@@ -39,6 +42,7 @@ pub struct Output {
     show: Arc<dyn Fn(&str) + Send + Sync>,
     unseen: String,
     shown: Option<Instant>,
+    recent: String,
     /// When the command has last written something.
     last: Instant,
 }
@@ -58,6 +62,7 @@ impl Output {
             show,
             unseen: String::new(),
             shown: None,
+            recent: String::new(),
             last: Instant::now(),
         }
     }
@@ -68,6 +73,10 @@ impl Output {
         let start = self.unseen.len();
         self.cleaner.push(bytes, &mut self.unseen);
         self.excerpt.push(&self.unseen[start..]);
+        self.recent.push_str(&self.unseen[start..]);
+        if self.recent.len() > 2 * RECENT {
+            keep_end(&mut self.recent, RECENT);
+        }
         if self
             .shown
             .is_none_or(|shown| shown.elapsed() >= LIVE_INTERVAL)
@@ -96,6 +105,14 @@ impl Output {
         self.last.elapsed()
     }
 
+    /// The latest of it, for the user. A progress bar that starts its line again gets a new line
+    /// instead.
+    pub fn recent(&self) -> String {
+        let mut recent = self.recent.clone();
+        keep_end(&mut recent, RECENT);
+        recent.replace('\r', "\n")
+    }
+
     /// Where all of it is, in words, if it's [kept](Self::so_far).
     pub fn place(&self) -> String {
         self.file.place()
@@ -106,10 +123,13 @@ impl Output {
     }
 
     /// What there is until now. The command goes on, and [`Self::finish`] returns the end of what comes
-    /// later. From now on, everything stays in the file.
+    /// later. From now on, everything stays in the file, and only whoever [looks](Self::recent) sees
+    /// what's new.
     pub fn so_far(&mut self) -> Collected {
         self.file.keep();
-        self.collect(Excerpt::new(0, LAST))
+        let so_far = self.collect(Excerpt::new(0, LAST));
+        self.show = Arc::new(|_| {});
+        so_far
     }
 
     pub fn finish(&mut self) -> Collected {
@@ -143,6 +163,15 @@ impl Output {
         let file = self.file.path();
         text += &tail;
         Collected { text, file }
+    }
+}
+
+/// Cuts a text off at the front. Better a whole line, if one starts nearby.
+fn keep_end(text: &mut String, most: usize) {
+    if text.len() > most {
+        let start = text.ceil_char_boundary(text.len() - most);
+        let line = text[start..].find('\n').filter(|end| *end < most / 10);
+        text.drain(..line.map_or(start, |end| start + end + 1));
     }
 }
 
@@ -662,6 +691,7 @@ mod tests {
         let later = output.finish();
         assert_eq!(later.text, "later\n");
         assert_eq!(later.file.as_deref(), Some(path.as_path()));
+        assert_eq!(output.recent(), "later\n");
 
         // Of the rest, the end is enough.
         let mut output = new();
@@ -672,6 +702,9 @@ mod tests {
         let later = output.finish().text;
         assert!(later.starts_with("[... ") && later.len() < LAST + 100);
         assert!(later.ends_with("later\nthe end\n") && !later.contains("early"));
+        let recent = output.recent();
+        assert!(recent.len() <= RECENT && recent.starts_with("later\n"));
+        assert!(recent.ends_with("later\nthe end\n"));
         let everything = fs::read_to_string(&path).unwrap();
         assert_eq!(everything.lines().count(), 20_001);
     }

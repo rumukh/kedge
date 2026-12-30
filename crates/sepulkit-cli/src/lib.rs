@@ -18,6 +18,7 @@ mod images;
 mod install;
 mod link;
 mod once;
+mod running;
 mod screen;
 mod service;
 mod takeover;

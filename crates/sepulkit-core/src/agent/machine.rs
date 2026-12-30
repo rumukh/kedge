@@ -12,7 +12,9 @@ use super::{
     ContextUse, Setup, Status, Trust,
     context::{self, Plan},
     ids::{Ids, time_of},
-    input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken},
+    input::{
+        BackgroundEnd, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken,
+    },
     keep,
     output::{Action, Event, Matter, Moment, Output, Step, Work},
     record::{
@@ -317,16 +319,28 @@ impl Agent {
     /// Whether everything that somebody wanted is done: no turn runs or would start by itself, and the
     /// agent waits for nothing in the background. A server that stays doesn't count.
     pub fn is_done(&self) -> bool {
-        let carried = &self.state.carried;
-        let mut background = carried.background.iter();
-        carried.turn.is_none()
-            && !background.any(|it| it.kind == Background::Task)
+        self.state.carried.turn.is_none()
+            && self.waits_for().next().is_none()
             && self.state.next_prompt().is_none()
     }
 
     /// What goes on in the background. The one that was started first comes first.
     pub fn background(&self) -> &[InBackground] {
         &self.state.carried.background
+    }
+
+    /// The tasks in the background whose end lets the agent go on by itself. One that has just ended is
+    /// still in here, until the agent has heard of it. There are none after a turn that was stopped or
+    /// has failed, because then nothing starts by itself.
+    pub fn waits_for(&self) -> impl Iterator<Item = &InBackground> {
+        let carried = &self.state.carried;
+        let goes_on = self.state.goes_on();
+        let tasks = carried.background.iter();
+        let tasks = tasks.filter(|it| it.kind == Background::Task);
+        let notes = carried.waiting.iter();
+        let notes = notes.filter(|note| note.delivery == Delivery::Wake);
+        let ended = notes.filter_map(|note| Some(&note.ended.as_ref()?.what));
+        ended.chain(tasks).filter(move |_| goes_on)
     }
 
     /// Whether nothing is running: no request, no call. On hold, this means that the session can
@@ -1166,7 +1180,7 @@ impl Agent {
             None => CallEnd::Finished,
         };
         let note = delivery.map(|delivery| (delivery, parts));
-        self.settle_background(fx, ended, end, outcome.details, note);
+        self.settle_background(fx, ended, (end, why), outcome.details, note);
         Taken::Done
     }
 
@@ -1175,12 +1189,17 @@ impl Agent {
         &mut self,
         fx: &mut Effects,
         ended: InBackground,
-        end: CallEnd,
+        (end, why): (CallEnd, Option<Stopped>),
         details: Value,
         note: Option<(Delivery, Vec<Part>)>,
     ) {
-        let InBackground { call, by, .. } = ended;
-        self.save(fx, Record::BackgroundEnded { call, end, details });
+        let (call, by) = (ended.call, ended.by.first().copied());
+        let record = Record::BackgroundEnded {
+            call,
+            end,
+            details: details.clone(),
+        };
+        self.save(fx, record);
         if let Some((delivery, parts)) = note {
             let author = Author::Sepulkit;
             let wakes = delivery == Delivery::Wake;
@@ -1191,8 +1210,16 @@ impl Agent {
                 model: None,
                 extra: Value::Null,
                 // The turn that it starts is still about the same work.
-                by: by.first().copied().filter(|_| wakes),
-                ended: Some(call),
+                by: by.filter(|_| wakes),
+                ended: Some(Box::new(BackgroundEnd {
+                    what: InBackground {
+                        by: Vec::new(),
+                        ..ended
+                    },
+                    how: end,
+                    why,
+                    details,
+                })),
             };
             self.save(fx, Record::PromptAccepted(note));
         }
@@ -1612,7 +1639,7 @@ impl Agent {
         let waiting = self.state.carried.waiting.iter();
         let notes = waiting.filter(|prompt| prompt.delivery.is_note());
         for note in notes.cloned().collect::<Vec<_>>() {
-            let why = match note.ended {
+            let why = match &note.ended {
                 Some(_) => NoteReason::Background,
                 None => NoteReason::Prompt,
             };
@@ -1745,7 +1772,7 @@ impl Agent {
             };
             let text = words::lost_in_background(&lost.title, lost.kind);
             let note = Some((delivery, vec![Part::Text(text)]));
-            self.settle_background(fx, lost, CallEnd::Unknown, Value::Null, note);
+            self.settle_background(fx, lost, (CallEnd::Unknown, None), Value::Null, note);
         }
     }
 

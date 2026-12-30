@@ -19,7 +19,9 @@ use sepulkit_store::Store;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tools::Tools;
 
-use crate::{Account, KEEP_CONTENT, LINGER, PATIENCE, Parts, Programs, SignedIn, User, start};
+use crate::{
+    Account, FORGET, KEEP_CONTENT, LINGER, PATIENCE, Parts, Programs, SignedIn, User, start,
+};
 
 pub fn main() -> ExitCode {
     start::main_with_check(check, parts)
@@ -48,6 +50,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         account: Arc::new(CopilotAccount(copilot)),
         first_use: FIRST_USE,
         tools: tools.all().to_vec(),
+        ongoing: tools.ongoing().clone(),
         shell: tools.shell(),
         copilot: sepulkit_import::home(),
         user_folders,
@@ -58,6 +61,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         warm_up: Box::new(move || tools.warm_up()),
         linger: LINGER,
         patience: PATIENCE,
+        forget: FORGET,
         keep_content: KEEP_CONTENT,
     })
 }

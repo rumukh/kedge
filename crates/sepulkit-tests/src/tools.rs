@@ -39,6 +39,11 @@ pub struct RunArguments {
     pub fail: bool,
     /// See [`look`].
     pub look: Option<PathBuf>,
+    /// It goes through the real shell. So it can go on in the background when nobody has time to wait
+    /// for it.
+    pub shell: bool,
+    /// The same, and it goes there by itself: a `task` or a `server`.
+    pub background: Option<String>,
 }
 
 /// Something can happen while a tool looks at a call. It takes as long as this file exists, and
@@ -50,7 +55,8 @@ fn look(file: &Path) {
     }
 }
 
-pub fn all(ledger: PathBuf, probe: PathBuf) -> Vec<Arc<dyn Tool>> {
+/// `shell` is the real one.
+pub fn all(ledger: PathBuf, probe: PathBuf, shell: Arc<dyn Tool>) -> Vec<Arc<dyn Tool>> {
     let spec = |name: &str| ToolSpec {
         name: name.into(),
         description: "A tool for tests.".into(),
@@ -61,6 +67,7 @@ pub fn all(ledger: PathBuf, probe: PathBuf) -> Vec<Arc<dyn Tool>> {
             spec: spec("run"),
             ledger,
             probe,
+            shell,
         }),
         Arc::new(Files {
             spec: spec("read"),
@@ -81,6 +88,25 @@ struct Run {
     spec: ToolSpec,
     ledger: PathBuf,
     probe: PathBuf,
+    shell: Arc<dyn Tool>,
+}
+
+impl Run {
+    fn as_command(&self, arguments: &RunArguments) -> Value {
+        let RunArguments {
+            id,
+            ms,
+            lines,
+            background,
+            ..
+        } = arguments;
+        let call = if cfg!(windows) { "& " } else { "" };
+        let (probe, ledger) = (self.probe.display(), self.ledger.display());
+        json!({
+            "command": format!("{call}'{probe}' '{ledger}' '{id}' {ms} {lines}"),
+            "background": background,
+        })
+    }
 }
 
 #[async_trait]
@@ -92,8 +118,13 @@ impl Tool for Run {
     fn check(&self, arguments: &Value, _: &Workplace) -> Result<CallCheck, String> {
         let arguments = RunArguments::deserialize(arguments).map_err(|error| error.to_string())?;
         arguments.look.iter().for_each(|file| look(file));
+        let doing = if arguments.background.is_some() {
+            "Start"
+        } else {
+            "Run"
+        };
         Ok(CallCheck {
-            title: format!("Run {}", arguments.id),
+            title: format!("{doing} {}", arguments.id),
             read_only: arguments.read_only,
             needs_approval: arguments.ask.then(|| "The test wants it.".into()),
             details: Value::Null,
@@ -105,6 +136,9 @@ impl Tool for Run {
             Ok(arguments) => arguments,
             Err(error) => return failed(error.to_string()),
         };
+        if arguments.shell || arguments.background.is_some() {
+            return self.shell.run(self.as_command(&arguments), context).await;
+        }
         let mut command = Command::new(&self.probe);
         command
             .arg(&self.ledger)

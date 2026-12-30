@@ -83,9 +83,14 @@ impl Limit {
     }
 }
 
-/// How often a program's processor time is measured.
+/// When to measure a program's processor time next: for the first time soon after its start, and later
+/// once a minute.
 #[cfg(any(windows, target_os = "linux"))]
-const MEASURE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+fn next_measure(begun: Instant, now: Instant) -> Instant {
+    const FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+    const LATER: Duration = Duration::from_secs(60);
+    now + (now - begun).clamp(FIRST, LATER)
+}
 
 pub struct Finished {
     pub end: End,

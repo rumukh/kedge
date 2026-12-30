@@ -142,7 +142,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub use self::{
     adopt::Adoption,
-    input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken},
+    input::{
+        BackgroundEnd, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken,
+    },
     machine::{Agent, MOST_REMINDERS, NoBeginning, Saved, UnderWay},
     output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
     record::{

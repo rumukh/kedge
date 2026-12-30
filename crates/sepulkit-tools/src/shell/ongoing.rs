@@ -35,16 +35,29 @@ const FIRST_LOOK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 })
 /// themselves in that time.
 const LAST_CHANCE: Duration = Duration::from_secs(1);
 
-/// All of them, for all sessions of a host. What has ended stays in here until somebody asks for it.
+/// All of them, for all sessions of a host. What has ended stays in here until its session knows that.
 #[derive(Clone, Default)]
-pub struct Commands(Arc<All>);
+pub struct Ongoing(Arc<All>);
 
-#[derive(Default)]
-struct All(Mutex<BTreeMap<ExecutionId, Arc<Watched>>>);
+struct All {
+    commands: Mutex<BTreeMap<ExecutionId, Arc<Watched>>>,
+    /// See [`FIRST_LOOK`]. In milliseconds.
+    first_look: AtomicU64,
+}
+
+impl Default for All {
+    fn default() -> Self {
+        Self {
+            commands: Mutex::default(),
+            first_look: AtomicU64::new(FIRST_LOOK.as_millis() as u64),
+        }
+    }
+}
 
 impl Drop for All {
     fn drop(&mut self) {
-        let all = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let all = &mut self.commands;
+        let all = all.get_mut().unwrap_or_else(PoisonError::into_inner);
         all.values().for_each(|command| command.stop.fire());
     }
 }
@@ -56,6 +69,8 @@ pub struct Look {
     pub command: String,
     /// Gets everything that it writes.
     pub file: PathBuf,
+    /// The latest of that.
+    pub output: String,
     /// How long it hasn't written anything.
     pub silence: Duration,
     /// How much processor time it has used, together with everything that it has started. `None` if
@@ -63,9 +78,21 @@ pub struct Look {
     pub used: Option<Duration>,
 }
 
-impl Commands {
+impl Ongoing {
     fn all(&self) -> MutexGuard<'_, BTreeMap<ExecutionId, Arc<Watched>>> {
-        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+        let all = self.0.commands.lock();
+        all.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For tests that have no time for the real one: calls return this long after their commands have
+    /// begun, if those should go on in the background.
+    pub fn look_after(&self, time: Duration) {
+        let time = time.as_millis() as u64;
+        self.0.first_look.store(time, Ordering::Relaxed);
+    }
+
+    pub(super) fn first_look(&self) -> Duration {
+        Duration::from_millis(self.0.first_look.load(Ordering::Relaxed))
     }
 
     pub(super) fn add(&self, command: Arc<Watched>) {
@@ -76,21 +103,24 @@ impl Commands {
         self.all().get(&call).cloned()
     }
 
-    /// Those of a session, also if one has just ended and nobody has asked for that yet.
+    /// Those of a session, also if one has just ended.
     pub fn of(&self, session: SessionId) -> Vec<ExecutionId> {
         let all = self.all();
         let of_session = all.values().filter(|command| command.session == session);
         of_session.map(|command| command.call).collect()
     }
 
-    /// Waits for its end, and returns what the agent has to know about that. From then on, nobody
-    /// knows the command any more. `None` if that's already so.
+    /// Waits for its end, and returns what the agent has to know about that. `None` if it isn't in
+    /// here.
     pub async fn end_of(&self, call: ExecutionId) -> Option<ToolOutcome> {
         let command = self.get(call)?;
         let mut end = command.end.subscribe();
-        let outcome = end.wait_for(Option::is_some).await.ok()?.clone();
+        end.wait_for(Option::is_some).await.ok()?.clone()
+    }
+
+    /// Its end has arrived.
+    pub fn forget(&self, call: ExecutionId) {
         self.all().remove(&call);
-        outcome
     }
 
     /// Ends it, together with everything that it has started. That takes a moment.
@@ -107,6 +137,7 @@ impl Commands {
         Some(Look {
             command: command.text.clone(),
             file: output.file().to_owned(),
+            output: output.recent(),
             silence: output.silence(),
             used: (used != UNKNOWN).then(|| Duration::from_millis(used)),
         })
@@ -114,7 +145,9 @@ impl Commands {
 
     /// Why this session can't have another one.
     pub(super) fn are_too_many(&self, session: SessionId) -> Option<String> {
-        let calls = self.of(session);
+        let has_ended = |call| self.get(call).is_none_or(|it| it.end.borrow().is_some());
+        let mut calls = self.of(session);
+        calls.retain(|call| !has_ended(*call));
         if calls.len() < MOST {
             return None;
         }
@@ -216,6 +249,7 @@ impl Watched {
     pub async fn time_to_let_go(
         &self,
         wanted: Option<Background>,
+        first_look: Duration,
         detach: &CancellationToken,
     ) -> Background {
         let after_a_look = async {
@@ -224,7 +258,7 @@ impl Watched {
             };
             let mut begun = self.has_begun.subscribe();
             let _ = begun.wait_for(|has_begun| *has_begun).await;
-            sleep(FIRST_LOOK).await;
+            sleep(first_look).await;
             kind
         };
         let when_told = async {

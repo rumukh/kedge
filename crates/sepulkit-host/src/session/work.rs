@@ -21,6 +21,7 @@ use sepulkit_core::{
     tool::{ToolContext, ToolOutcome, Workplace},
 };
 use sepulkit_extensions as extensions;
+use sepulkit_tools::Ongoing;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -285,6 +286,7 @@ pub fn run(
         },
     };
     let tool = host.tools.get(&work.tool);
+    let ongoing = host.ongoing.clone();
     host.work.spawn(async move {
         tracing::debug!(%call, tool = work.tool, "a call starts");
         let start = Instant::now();
@@ -306,8 +308,12 @@ pub fn run(
         if outcome.is_error {
             be_silent_if_ending();
         }
-        tracing::debug!(%call, took = ?start.elapsed(), "a call has ended");
+        let goes_on = outcome.background.is_some();
+        tracing::debug!(%call, took = ?start.elapsed(), goes_on, "a call has ended");
         reports.send(Job::Report(Input::Ran { call, outcome }));
+        if goes_on {
+            report_end(ongoing, call, reports).await;
+        }
     });
     Running {
         cancel,
@@ -316,6 +322,18 @@ pub fn run(
         shown: None,
         show_at: None,
     }
+}
+
+/// Waits for the end of what this call has left in the background.
+pub fn follow(host: &Host, call: ExecutionId, reports: Inbox) {
+    host.work
+        .spawn(report_end(host.ongoing.clone(), call, reports));
+}
+
+async fn report_end(ongoing: Ongoing, call: ExecutionId, reports: Inbox) {
+    let outcome = ongoing.end_of(call).await.unwrap_or_default();
+    tracing::debug!(%call, "what a call had left in the background has ended");
+    reports.send(Job::Report(Input::BackgroundEnded { call, outcome }));
 }
 
 pub fn failed(problem: String) -> ToolOutcome {

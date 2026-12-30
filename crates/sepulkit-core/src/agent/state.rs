@@ -97,6 +97,12 @@ pub struct InBackground {
     pub title: String,
     /// When the call has started.
     pub since: Timestamp,
+    /// In which turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<PromptId>,
+    /// What the tool has said about it when its call returned, for the user interface.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub details: Value,
     /// The rights with which it was set going, see [`Prompt::by`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by: Vec<GrantId>,
@@ -844,8 +850,9 @@ impl State {
                 about, since, by, ..
             }) = call.map(|call| &call.phase)
         {
-            let turn = self.carried.turn.iter().flat_map(|turn| &turn.by);
-            let mut all: Vec<GrantId> = turn.chain(by).copied().collect();
+            let turn = self.carried.turn.as_ref();
+            let of_turn = turn.iter().flat_map(|turn| &turn.by);
+            let mut all: Vec<GrantId> = of_turn.chain(by).copied().collect();
             all.sort();
             all.dedup();
             self.carried.background.push(InBackground {
@@ -853,6 +860,8 @@ impl State {
                 kind,
                 title: about.title.clone(),
                 since: *since,
+                turn: turn.map(|turn| turn.id),
+                details: ended.details.clone(),
                 by: all,
             });
         }

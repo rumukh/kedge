@@ -39,6 +39,9 @@ pub const LINGER: &str = "SEPULKIT_TEST_LINGER";
 /// How many milliseconds commands get before Sepulkit changes to another version.
 pub const PATIENCE: &str = "SEPULKIT_TEST_PATIENCE";
 
+/// How many milliseconds something in the background can do nothing until it's stopped.
+pub const FORGET: &str = "SEPULKIT_TEST_FORGET";
+
 /// How many milliseconds the app's process stays after its end, as if Windows was too busy to clean
 /// up after it.
 pub const STAYS: &str = "SEPULKIT_TEST_STAYS";

@@ -1,7 +1,7 @@
 //! What goes on in the background after its call has returned.
 
 use sepulkit_core::{
-    agent::{InBackground, Stopped},
+    agent::{CallEnd, InBackground, Stopped},
     tool::Background,
 };
 
@@ -10,6 +10,7 @@ use super::*;
 /// What a call says that has let go of its command.
 fn goes_on(kind: Background) -> ToolOutcome {
     ToolOutcome {
+        details: json!({ "folder": "/" }),
         background: Some(kind),
         ..outcome("It goes on.", false)
     }
@@ -74,13 +75,14 @@ fn the_end_of_a_task_wakes_the_agent() {
     };
     let title = "shell {\"n\":0}".to_owned();
     let (call, kind, since) = (calls[0], Background::Task, task.since);
-    let by = Vec::new();
     let expected = InBackground {
         call,
         kind,
         title,
         since,
-        by,
+        turn: Some(id(1)),
+        details: json!({ "folder": "/" }),
+        by: Vec::new(),
     };
     assert_eq!(*task, expected);
     assert!(rig.agent.is_at_rest() && rig.agent.is_unfinished() && !rig.agent.is_done());
@@ -90,6 +92,8 @@ fn the_end_of_a_task_wakes_the_agent() {
     assert_eq!(rig.end(call, "It's built."), Taken::Done);
     assert_eq!(rig.end(call, "It's built."), Taken::TooLate);
     assert!(rig.asks_nothing() && !rig.agent.is_done());
+    let waits_for: Vec<_> = rig.agent.waits_for().map(|it| it.call).collect();
+    assert_eq!((waits_for, rig.agent.background()), (vec![call], &[][..]));
     rig.wait(A_MOMENT);
     let sent = rig.reply(vec![text("It's ready.")]);
     assert_eq!(
@@ -164,7 +168,8 @@ fn a_server_wakes_nobody() {
     rig.end(calls[0], "Exit code: 1");
     rig.wait(LATER);
     assert!(rig.asks_nothing() && !rig.agent.is_unfinished());
-    assert_eq!(rig.agent.waiting()[0].ended, Some(calls[0]));
+    let ended = rig.agent.waiting()[0].ended.as_ref().unwrap();
+    assert_eq!((ended.what.call, ended.how), (calls[0], CallEnd::Finished));
     rig.send(say(2, "Is it up?", Delivery::Queue)).unwrap();
     let sent = rig.reply(vec![text("no")]);
     assert_eq!(sent.last().unwrap(), "Sepulkit: Exit code: 1");
@@ -183,8 +188,9 @@ fn nothing_wakes_an_agent_that_was_stopped_or_has_failed() {
             rig.send(Input::Stop { turn: id(2) }).unwrap();
         }
         rig.actions.clear();
-        // Stopping the agent doesn't stop this.
+        // Stopping the agent doesn't stop this, but nobody has to wait for it any more.
         assert_eq!(rig.agent.background().len(), 1);
+        assert!(rig.agent.is_done());
         rig.end(calls[0], "It's built.");
         rig.wait(LATER);
         assert!(rig.asks_nothing());

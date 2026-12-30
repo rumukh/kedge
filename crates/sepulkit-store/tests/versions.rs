@@ -21,8 +21,8 @@ use rusqlite::{Connection, types::ValueRef};
 use sepulkit_core::{
     agent::{
         Action, CallEnd, CallState, Decision, Delivery, Event, FailureKind, Input, Item, Limits,
-        ModelChoice, NoteReason, Output, Prompt, Record, Setup, Stretch, StretchReason, TurnEnd,
-        Work,
+        ModelChoice, NoteReason, Output, Prompt, Record, Setup, Stopped, Stretch, StretchReason,
+        TurnEnd, Work,
     },
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
@@ -229,6 +229,7 @@ impl Player {
     fn leave(&mut self, call: ExecutionId, kind: Background) {
         let outcome = ToolOutcome {
             parts: vec![text("It goes on.")],
+            details: json!({"command": "make"}),
             background: Some(kind),
             ..ToolOutcome::default()
         };
@@ -348,12 +349,13 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.send(Input::RemovePrompt(id(4)));
     player.reply(vec![says("Done.")], None);
 
-    // The next turn leaves something in the background. The server is there until the host dies.
-    let both = vec![
+    // The next turn leaves something in the background. One server is there until the host dies.
+    let all = vec![
         calls("shell", r#"{"path":"serve"}"#),
         calls("shell", r#"{"path":"build"}"#),
+        calls("shell", r#"{"path":"watch"}"#),
     ];
-    player.reply(both, None);
+    player.reply(all, None);
     let server = player.check(false, None);
     player.leave(server, Background::Server);
     let build = player.check(false, None);
@@ -366,6 +368,16 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.send(Input::BackgroundEnded {
         call: build,
         outcome,
+    });
+    let watch = player.check(false, None);
+    player.leave(watch, Background::Server);
+    player.send(Input::StopBackground {
+        call: watch,
+        why: Stopped::Forgotten,
+    });
+    player.send(Input::BackgroundEnded {
+        call: watch,
+        outcome: ToolOutcome::default(),
     });
 
     // It fails and goes on.

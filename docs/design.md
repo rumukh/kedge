@@ -141,13 +141,27 @@ Models come from the live catalogue, never from a hard-coded list. Providers and
 
 - **Turns.** Every prompt starts a turn. A turn consists of steps: a reply of the model and the calls in it.
 - **While a turn runs,** a new prompt either waits for its end or steers. The user can change, reorder and remove waiting prompts.
-- **A prompt that steers comes before everything that hasn't begun.** It may say that the next call would be wrong. So once it's saved, no call begins any more, not even one from a reply that the model is still writing. What's running comes to its end, and the other calls get a result that says why they didn't run. The turn ends there, and the new one takes over. If the agent was waiting for an approval, the prompt takes the place of the answer. What's still right after it, the agent decides itself. Nothing is repeated without it. If it wasn't done, a note before the prompt says so. With the prompt alone, a small model forgot the rest of its work in 3 of 9 tries.
+- **A prompt that steers comes before everything that hasn't begun.** It may say that the next call would be wrong. So once it's saved, no call begins any more, not even one from a reply that the model is still writing. A command that's running goes on [in the background](#in-the-background), and whatever can't do that comes to its end. The other calls get a result that says why they didn't run. The turn ends there, and the new one takes over. If the agent was waiting for an approval, the prompt takes the place of the answer. What's still right after it, the agent decides itself. Nothing is repeated without it. If it wasn't done, a note before the prompt says so. With the prompt alone, a small model forgot the rest of its work in 3 of 9 tries.
 - **Steering is for what can't wait.** Whoever steers more often than the agent needs for a reply keeps it from ever running a call. So agents that only report something to each other send prompts without `--steer`, which wait for the end of the turn.
 - **After a turn was stopped or failed,** waiting prompts stay where they are until the user starts one or sends something new. They were written for a situation that no longer exists.
 - **Calls** run in the order in which the model wrote them. Neighbours that only read run side by side, up to eight. Broken arguments, unknown tools and a call that the output limit cut off go back to the model as errors.
 - **Failed requests** are sent again up to eight times. The wait grows from 1 second to 2 minutes and is never shorter than the server asks for. It survives a restart. After the last attempt the turn fails, and the user can resume it.
 - **Replies that end too early.** The output limit cut them off, the model announced a call but made none, or they're empty. Sepulkit then asks the model to go on. After four in a row the turn fails. An empty reply is only questioned once, because the model may have nothing more to say.
 - **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends.
+
+### In the background
+
+A command holds up its agent until it ends, and then everything that it has started is stopped. For a server, or for a test that takes an hour, that's wrong. So a call of `shell` can return early, while its command goes on. The user sees all of these, and can stop each of them.
+
+- **There are two kinds.** The agent waits for the end of a `task`, such as a build. A `server` stays until somebody stops it. In all other cases, the agent should just wait: that costs nothing, and it can't forget to look at the result. The description of the tool says so.
+- **The call returns after 5 seconds,** with what the command has written by then and the file that gets the rest. A server that can't start has mostly said so in that time, and then it's an ordinary error.
+- **The end of a task wakes the agent.** It gets the exit code, the last lines and the file. If its turn is over, that starts a new one. What ends within two seconds is one turn, because each one costs a request. The end of a server isn't worth a turn, so the agent hears of it together with the next prompt.
+- **So a turn isn't always the end of the work.** As long as the agent waits for a task, it isn't done: `sepulkit prompt` waits for that, too, the list says `waits`, and no phone rings.
+- **After a turn was stopped or failed,** nothing wakes the agent, as with waiting prompts. What it has left in the background goes on, though. Whoever stops the agent sees what that is, because it could be the very script that they wanted to stop.
+- **The rules are the same.** That a command goes on is saved before anyone hears of it, and so is its end. If the host dies, all of them end with it, nothing starts again by itself, and the agent hears "outcome unknown".
+- **They end with their session,** at the latest: when it's deleted, or when it's archived and its agent isn't working. If a device loses its rights, what it has set going there ends, too.
+- **What everybody has forgotten is stopped,** and the agent and the user hear that. Once an hour, the host looks whether a command has written something, whether it has used an hour of processor time since the last time that it did anything, and whether something has happened in its session. After 24 looks in a row without any of that, it's forgotten. A render that computes for days without a word isn't. On macOS, nobody can say how much a command computes, so there it stays until its session ends.
+- **A session can have ten of them.** Everything that they write goes into their files: the first 50 MB, and then the latest.
 
 ## What an agent knows first
 
@@ -285,7 +299,7 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
 - **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices, move a session to a folder that the user may trust more, or change [what costs something](#what-costs-something-needs-a-yes). Their commands have the variable `SEPULKIT_AGENT`, and `sepulkit` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
 - **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `sepulkit` in the wrong terminal once.
-- **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
+- **When the host ends,** running commands have 28 seconds to stop, also those in the background. The agents go on when it starts again, and hear what has ended.
 - **Who can connect** and what Sepulkit adds to AHP is in [ahp.md](ahp.md).
 
 ### What costs something needs a yes
@@ -408,7 +422,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 1. **An agent builds and tests** a new version in a folder of its own, then runs `sepulkit handover`. That builds all programs, puts them into Sepulkit's folder as a new version, tells the host, and returns. A user can do the same in a terminal.
 2. **The supervisor tries it.** Every file has to be complete, and every program has to start. Then the new host starts on standby, while the old one works on. A version that can't start is dropped here, and nobody notices anything.
-3. **Everything comes to rest.** When the agent's step has ended, the host starts nothing new and gives running commands up to 60 seconds. After that the user chooses to wait, to stop them, or to call it off. If nobody answers for another minute, the other sessions carry on, and Sepulkit tries again when the commands have ended.
+3. **Everything comes to rest.** When the agent's step has ended, the host starts nothing new and gives running commands up to 60 seconds. After that the user chooses to wait, to stop them, or to call it off. The new version can't take over what goes on [in the background](#in-the-background) yet, so that's in the question, too. If nobody answers for another minute, the other sessions carry on, and Sepulkit tries again when the commands have ended.
 4. **The new host takes over.** It opens the sessions with unfinished work, and their agents go on. The one that wanted this version hears that it's there. The window changes as well, see below.
 5. **It proves itself.** The agent that wanted it gets an answer from the model. If there was a window, the new one shows a chat. Until then, and for ten seconds at least, the version is on probation, and the last one still counts.
 6. **If it fails, the last version comes back,** and the agent hears why. That also happens later, if the host fails three times within ten minutes, or if the window doesn't work.

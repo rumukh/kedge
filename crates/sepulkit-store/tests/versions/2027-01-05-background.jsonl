@@ -12,10 +12,12 @@
 {"tool_result":{"call_id":"toolu_1","parts":[{"text":"Not run: the user didn't allow it. They say: Look at it first."}],"is_error":true}}
 {"assistant":{"model":"claude-haiku-5.5","parts":[{"text":"Done."}],"native":null,"stop":{"other":"pause"},"usage":{"input":1000,"cache_read":900,"cache_write":50,"output":70,"cost":{"nanos":5,"unit":"copilot_ai_credit"}}}}
 {"user":{"author":"user","parts":[{"text":"Prompt 3"}]}}
-{"assistant":{"model":"claude-haiku-5.5","parts":[{"tool_call":{"id":"toolu_1","name":"shell","arguments":"{\"path\":\"serve\"}"}},{"tool_call":{"id":"toolu_1","name":"shell","arguments":"{\"path\":\"build\"}"}}],"native":null,"stop":{"other":"pause"},"usage":{"input":1000,"cache_read":900,"cache_write":50,"output":70,"cost":{"nanos":5,"unit":"copilot_ai_credit"}}}}
+{"assistant":{"model":"claude-haiku-5.5","parts":[{"tool_call":{"id":"toolu_1","name":"shell","arguments":"{\"path\":\"serve\"}"}},{"tool_call":{"id":"toolu_1","name":"shell","arguments":"{\"path\":\"build\"}"}},{"tool_call":{"id":"toolu_1","name":"shell","arguments":"{\"path\":\"watch\"}"}}],"native":null,"stop":{"other":"pause"},"usage":{"input":1000,"cache_read":900,"cache_write":50,"output":70,"cost":{"nanos":5,"unit":"copilot_ai_credit"}}}}
+{"tool_result":{"call_id":"toolu_1","parts":[{"text":"It goes on."}],"is_error":false}}
 {"tool_result":{"call_id":"toolu_1","parts":[{"text":"It goes on."}],"is_error":false}}
 {"tool_result":{"call_id":"toolu_1","parts":[{"text":"It goes on."}],"is_error":false}}
 {"user":{"author":"sepulkit","parts":[{"text":"It's built."}]}}
+{"user":{"author":"sepulkit","parts":[{"text":"Sepulkit has stopped it, because it had done hardly anything for a day, and nothing had happened in this conversation for as long. If it's still needed, start it again."}]}}
 {"assistant":{"model":"claude-haiku-5.5","parts":[{"thinking":"Well"},{"text":"I was about to"}],"native":null,"stop":{"other":"stopped"},"usage":null}}
 {"user":{"author":"sepulkit","parts":[{"text":"The user stopped you here. Don't go on with this unless they ask for it."}]}}
 {"user":{"author":"user","parts":[{"text":"Prompt 5"}]}}

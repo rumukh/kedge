@@ -191,7 +191,7 @@ impl Running {
         let mut next_output = None;
         let mut next_silence = None;
         #[cfg(target_os = "linux")]
-        let mut next_measure = begun + super::MEASURE;
+        let mut next_measure = super::next_measure(begun, begun);
         #[cfg(not(target_os = "linux"))]
         let _ = used;
         let [mut notes_open, mut output_open] = [true, true];
@@ -216,7 +216,7 @@ impl Running {
             }
             #[cfg(target_os = "linux")]
             if next_measure <= now {
-                next_measure = now + super::MEASURE;
+                next_measure = super::next_measure(begun, now);
                 used(used_below(self.guardian.0));
             }
             if is_due(next_output) {

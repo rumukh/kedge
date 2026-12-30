@@ -844,7 +844,7 @@ async fn start(shell: &Shell, session: &Session, arguments: Value) -> (Execution
 }
 
 async fn end_of(shell: &Shell, call: ExecutionId) -> ToolOutcome {
-    let end = shell.commands().end_of(call);
+    let end = shell.ongoing().end_of(call);
     let end = tokio::time::timeout(Duration::from_secs(120), end).await;
     end.expect("it goes on for too long")
         .expect("nobody knows it")
@@ -863,7 +863,7 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
         let (call, outcome) = start(&shell, &session, arguments).await;
         assert_eq!(outcome.background, Some(Background::Task));
         assert!(!outcome.is_error && outcome.state.is_none());
-        let file = shell.commands().look(call).unwrap().file;
+        let file = shell.ongoing().look(call).unwrap().file;
         let id = call.to_string();
         let expected = format!(
             "first\nIt goes on in the background. You're told when it has ended, even if your turn is \
@@ -874,7 +874,9 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
         );
         assert_eq!(text(&outcome), expected);
         assert_eq!(fs::read_to_string(&file).unwrap().trim(), "first");
-        assert_eq!(shell.commands().of(session.place(&shell).session), [call]);
+        assert_eq!(shell.ongoing().look(call).unwrap().output, "first\n");
+        assert_eq!(outcome.details["command"], command);
+        assert_eq!(shell.ongoing().of(session.place(&shell).session), [call]);
 
         let end = end_of(&shell, call).await;
         let (said, details) = (text(&end), &end.details);
@@ -891,11 +893,11 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
             (&json!("exited"), &json!(3))
         );
         assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
-        assert_eq!(shell.commands().of(session.place(&shell).session), []);
-        assert!(
-            shell.commands().end_of(call).await.is_none(),
-            "once is enough"
-        );
+        assert_eq!(shell.ongoing().of(session.place(&shell).session), [call]);
+        assert_eq!(end_of(&shell, call).await, end, "it isn't saved yet");
+        shell.ongoing().forget(call);
+        assert_eq!(shell.ongoing().of(session.place(&shell).session), []);
+        assert!(shell.ongoing().end_of(call).await.is_none());
     }
 }
 
@@ -944,7 +946,7 @@ async fn a_server_stays_until_somebody_stops_it() {
         hearts.wait_until_all_beat().await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(hearts.beating(), hearts.names);
-        shell.commands().stop(call);
+        shell.ongoing().stop(call);
         let end = end_of(&shell, call).await;
         hearts.assert_none_beats("somebody has stopped it");
         let said = text(&end);
@@ -1021,8 +1023,8 @@ async fn a_session_cant_have_any_number_of_them() {
     // It's about one session, and about as many as there are right now.
     let (call, outcome) = start(&shell, &other, arguments.clone()).await;
     assert!(outcome.background.is_some());
-    shell.commands().stop(call);
-    shell.commands().stop(calls[3].0);
+    shell.ongoing().stop(call);
+    shell.ongoing().stop(calls[3].0);
     end_of(&shell, calls[3].0).await;
     let (_, outcome) = start(&shell, &session, arguments).await;
     assert!(outcome.background.is_some());
@@ -1045,14 +1047,7 @@ async fn somebody_can_see_how_much_a_command_computes() {
         let arguments = json!({ "command": command, "background": "task" });
         let (call, outcome) = start(&shell, &session, arguments).await;
         assert!(outcome.background.is_some(), "{}", text(&outcome));
-        let used = || {
-            shell
-                .commands()
-                .look(call)
-                .unwrap()
-                .used
-                .unwrap_or_default()
-        };
+        let used = || shell.ongoing().look(call).unwrap().used.unwrap_or_default();
         let begun = Instant::now();
         while used() < Duration::from_secs(3) {
             assert!(
@@ -1062,7 +1057,7 @@ async fn somebody_can_see_how_much_a_command_computes() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let look = shell.commands().look(call).unwrap();
+        let look = shell.ongoing().look(call).unwrap();
         assert_eq!(look.command, command);
         assert!(look.silence > Duration::from_secs(1), "{look:?}");
     }
