@@ -35,7 +35,7 @@ use sepulkit_link::{
         pairing::{self, own_name},
         reach::{Way, knock},
     },
-    versions,
+    versions, web,
 };
 use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
@@ -391,7 +391,7 @@ async fn many_commands_in_a_row_all_get_through() {
 }
 
 /// Everything that somebody can ask a host for, except for what those who only watch may do.
-const FORBIDDEN: [&str; 36] = [
+const FORBIDDEN: [&str; 38] = [
     "createSession",
     "disposeSession",
     "resolveSessionConfig",
@@ -427,6 +427,8 @@ const FORBIDDEN: [&str; 36] = [
     versions::LOOK_FOR_UPDATE,
     versions::UPDATE,
     versions::WINDOW_WORKS,
+    web::OPEN_PAGE,
+    web::SEARCH_WEB,
     // Whatever comes next isn't allowed either, unless somebody says so.
     "x-sepulkit/somethingNew",
 ];

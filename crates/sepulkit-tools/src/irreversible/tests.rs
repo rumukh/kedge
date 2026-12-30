@@ -1375,6 +1375,9 @@ fn deciding_for_the_user() {
         sepulkit handover; sepulkit handover ~/code/sepulkit --note "Fix the clock, now"; sepulkit handover --help
         sepulkit versions; sepulkit versions back; sepulkit version undo 0.1.0; sepulkit --json versions
         sepulkit update; sepulkit update --check --json; sepulkit --on server update; ./sepulkit install
+        sepulkit web "Does git push --force delete the branch?"; sepulkit web delete; sepulkit web how to trust a folder
+        sepulkit web https://example.com/delete -a | rg "sepulkit trust"; sepulkit --on server web --json http://localhost:3000
+        sepulkit web https://example.com > page.md; cargo run -p sepulkit-cli -- web allow it
     "#;
     for language in [Language::Bash, Language::PowerShell] {
         must_ask(language, commands);

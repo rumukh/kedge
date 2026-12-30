@@ -356,6 +356,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::Uninstall(_)
         | Command::Update(_)
         | Command::Versions { .. }
+        | Command::Web { .. }
         | Command::StopHost => {}
     }
     Ok(DONE)

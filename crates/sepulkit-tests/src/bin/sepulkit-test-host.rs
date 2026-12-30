@@ -13,8 +13,8 @@ use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
-    COPILOT, FakeAccount, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS, allocated, hosts,
-    leaks::Leak, script::ScriptedModel, tools,
+    COPILOT, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS,
+    allocated, hosts, leaks::Leak, script::ScriptedModel, tools,
 };
 use sepulkit_tools::Tools;
 
@@ -84,6 +84,9 @@ fn main() -> ExitCode {
             access: real.access(),
             models: Arc::new(models),
             account: Arc::new(FakeAccount::default()),
+            search: Arc::new(FakeSearch {
+                waiting: place.folder.join("searching"),
+            }),
             first_use: "Making up some models.",
             tools,
             shell: "none",

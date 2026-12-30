@@ -28,7 +28,7 @@ use sepulkit_link::{
 use sepulkit_store::Store;
 use tokio::{
     runtime::Handle,
-    sync::{Notify, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinHandle,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -53,6 +53,7 @@ use crate::{
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
     updates::Updates,
+    web::{MOST_PAGES, Search},
 };
 
 /// How often the host asks which models there are.
@@ -82,6 +83,9 @@ pub struct Host {
     pub about: About,
     pub notices: Notices,
     pub models: Arc<dyn ModelProvider>,
+    pub search: Arc<dyn Search>,
+    /// For those that read a page.
+    pub pages: Semaphore,
     pub tools: Tools,
     /// Makes the next call start faster.
     pub warm_up: WarmUp,
@@ -200,6 +204,8 @@ impl Host {
             once: Arc::default(),
             finder: Finder::default(),
             models: parts.models,
+            search: parts.search,
+            pages: Semaphore::new(MOST_PAGES),
             tools: Tools::new(tools),
             warm_up: parts.warm_up,
             sessions: Sessions::default(),

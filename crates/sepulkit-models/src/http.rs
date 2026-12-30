@@ -49,7 +49,7 @@ const CHECK: Duration = Duration::from_secs(15);
 
 /// How long an unused connection is kept. Copilot's server closes it after 2 minutes, and a
 /// request at that very moment would fail. A new one costs about 0.3 seconds.
-const KEEP: Duration = Duration::from_secs(100);
+pub(crate) const KEEP: Duration = Duration::from_secs(100);
 
 /// After a reply is complete, only the number of its tokens can still follow.
 const REST: Duration = Duration::from_secs(2);
@@ -282,7 +282,7 @@ fn silent(what: &str, limit: Duration) -> ModelError {
 
 /// The message has the innermost reason, such as a name that can't be resolved. It never has the
 /// address or a header.
-fn connection(reason: &reqwest::Error, what: &str) -> ModelError {
+pub(crate) fn connection(reason: &reqwest::Error, what: &str) -> ModelError {
     let mut innermost: &dyn Error = reason;
     while let Some(source) = innermost.source() {
         innermost = source;

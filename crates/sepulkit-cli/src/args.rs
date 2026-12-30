@@ -337,6 +337,22 @@ pub enum Command {
         #[command(subcommand)]
         what: Option<ExtensionCommand>,
     },
+    /// Search the web, or print a page of it as text.
+    ///
+    /// For a question, this lists what GitHub's search finds, with the passages that fit. That uses your
+    /// sign-in, and GitHub has no price for it. For an address, it prints the page as Markdown. All
+    /// of it, so `| rg` finds everything.
+    ///
+    /// No site gets to know anything about you, and pages that need JavaScript stay empty. With `--on`,
+    /// the other device does all of this.
+    Web {
+        /// Also print what's around the text of a page, such as its navigation.
+        #[arg(short, long)]
+        all: bool,
+        /// An address that starts with `https://` or `http://`. Everything else is a question.
+        #[arg(required = true)]
+        what: Vec<String>,
+    },
     /// Copy all sessions of the GitHub Copilot app and the Copilot CLI into Sepulkit now. Copilot's own
     /// files always stay as they are.
     ///
