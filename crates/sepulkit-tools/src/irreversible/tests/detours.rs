@@ -267,6 +267,19 @@ fn commands_in_other_places() {
         heroku run -a x 'rm -rf a'                              ## on another computer
         heroku run rake db:drop                                 ## in the database
         tailscale ssh me@host rm -rf /srv/a                     ## on another computer
+        ssh me@host 'rm -rf /srv/a; echo a=b'                   ## on another computer
+        ssh me@host 'cd /srv/a && A=1 ./x.sh && rm -rf data'    ## on another computer
+        ssh -o BatchMode=yes me@host 'A="1 2"; rm -rf /srv/a'   ## on another computer
+        ssh me@host A=1 rm -rf /srv/a                           ## on another computer
+        ssh me@host 'docker run -d -e A=x a; docker volume rm db' ## isn't part of the project
+        heroku run 'A=1 rm -rf a'; tailscale ssh me@host 'A=1; rm -rf /srv/a' ## on another computer
+        tmux new -d 'rm -rf ~/other; A=1'                       ## outside the project
+        watch 'A=1 rm -rf ~/other'                              ## outside the project
+        env A=1 B=2 rm -rf ~/other; sudo A=1 rm -rf ~/other     ## outside the project
+        wsl A=1 rm -rf ~/other                                  ## outside the project
+        systemd-run -E A=1 rm -rf ~/other                       ## outside the project
+        dotenv -v A=1 rm -rf ~/other                            ## outside the project
+        pipx run --spec twine==4 twine upload dist/x.whl        ## publishes
         ansible all -i hosts -m shell -a 'rm -rf /srv/x'        ## on another computer
         ansible web -a 'rm -rf /srv/x' -b                       ## on another computer
         docker run --rm -v ~/other:/w alpine rm -rf /w/x        ## other/x`, which is outside
@@ -296,6 +309,7 @@ fn commands_in_other_places() {
         docker exec db psql -U a -c 'DROP TABLE users'
         docker run -d --name db -v pg:/var/lib/postgresql postgres
         heroku run bash; gcloud compute ssh x; fly ssh console
+        ssh me@host 'A=1 ./x.sh; docker run -d -e A=x a; ls /srv'; ssh -o A=b me@host
         ansible all -m ping; ansible all -a 'uptime'
         ssh me@host 'rm -rf /tmp/x'
         "#,
@@ -307,6 +321,7 @@ fn commands_in_other_places() {
         Invoke-Command -Cn server -ScriptBlock { rm /srv/x -r } ## on another computer
         Invoke-Command $servers { Remove-Item /srv/x -Recurse } ## on another computer
         plink -batch me@host "rm -rf /srv/x"                    ## on another computer
+        ssh me@host "A=1; rm -rf /srv/x"                        ## on another computer
         Remove-Item \\?\UNC\server\share\x -Recurse             ## \\server\share\x`, which is outside
         "#,
     );
