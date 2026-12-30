@@ -10,7 +10,7 @@ use std::{borrow::Cow, ops::Range};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use sepulkit_highlight::{Language, State};
 
-use crate::{code, rich::Rich};
+use crate::{code, rich::Rich, sentence};
 
 /// What comes after this many bytes of a line says nothing about blocks, but it would take time to
 /// look at it.
@@ -73,13 +73,25 @@ pub fn pieces(text: &str, stops: &[usize]) -> Vec<Piece> {
     pieces
 }
 
-/// The same for a text of which only the first line says something. The rest is what a program has
-/// printed.
+/// The same for what Sepulkit says, such as how a command has ended. Nobody has typed the marks in its
+/// first line, so they aren't shown. The rest is what a program has printed.
 pub fn with_output(text: &str) -> Vec<Piece> {
-    let Some((first, output)) = text.split_once('\n') else {
-        return pieces(text, &[]);
+    let (first, output) = match text.split_once('\n') {
+        Some((first, output)) => (first, Some(output)),
+        None => (text, None),
     };
-    let mut all = pieces(first, &[]);
+    let mut all = match first.len() {
+        0..=LONG_LINE => vec![Piece {
+            text: about_command(first),
+            range: 0..first.len(),
+            continues: false,
+            code: None,
+        }],
+        _ => pieces(first, &[]),
+    };
+    let Some(output) = output else {
+        return all;
+    };
     let cuts = code::pieces(output, None);
     let last = cuts.len() - 1;
     let mut end = first.len();
@@ -94,6 +106,19 @@ pub fn with_output(text: &str) -> Vec<Piece> {
         }
     }));
     all
+}
+
+/// A sentence that can have a command at its end. That can have backticks itself.
+fn about_command(line: &str) -> Rich {
+    let command = line.strip_suffix('`').and_then(|line| line.find('`'));
+    let parts = match command {
+        Some(start) => vec![
+            (sentence::Part::Plain, 0..start),
+            (sentence::Part::Code, start..line.len()),
+        ],
+        None => sentence::parts(line),
+    };
+    Rich::of_parts(line, parts)
 }
 
 /// A block of code, with the lines that surround it, or some lines between two of them.
@@ -232,8 +257,12 @@ mod tests {
     use super::*;
     use crate::{random::Random, rich::Style};
 
-    /// Each piece with its styles: `~` is quiet, `b` bold, `i` italic, `c` code and `l` a link.
     fn show(text: &str) -> Vec<String> {
+        shown(&pieces(text, &[]))
+    }
+
+    /// Each piece with its styles: `~` is quiet, `b` bold, `i` italic, `c` code and `l` a link.
+    fn shown(pieces: &[Piece]) -> Vec<String> {
         let show = |piece: &Piece| {
             let text = piece.text.text();
             let mut shown = String::from(match piece.code {
@@ -271,7 +300,7 @@ mod tests {
             }
             shown + if before == Style::default() { "" } else { "}" }
         };
-        pieces(text, &[]).iter().map(show).collect()
+        pieces.iter().map(show).collect()
     }
 
     #[test]
@@ -330,6 +359,32 @@ mod tests {
         ] {
             assert_eq!(show(text), expected, "{text:?}");
         }
+    }
+
+    /// Nobody has typed the marks of what Sepulkit says.
+    #[test]
+    fn a_note_has_no_marks() {
+        let long = "`a` ".repeat(LONG_LINE);
+        for (text, expected) in [
+            (
+                "It's gone: `a **b**`\n`c`\n",
+                vec!["It's gone: {c:a **b**}", "[]`c`"],
+            ),
+            // PowerShell uses them, too.
+            (
+                "It's gone: `echo \"a`nb\"`",
+                vec!["It's gone: {c:echo \"a`nb\"}"],
+            ),
+            ("`a` and `b`.", vec!["{c:a} and {c:b}."]),
+            ("Only ` one\n\n", vec!["Only ` one", "[]"]),
+        ] {
+            let pieces = with_output(text);
+            assert_eq!(shown(&pieces), expected, "{text:?}");
+            let sources = pieces.iter().map(|piece| piece.text.source());
+            let source = sources.collect::<Vec<_>>().join("\n");
+            assert_eq!(source, text.strip_suffix('\n').unwrap_or(text));
+        }
+        assert!(with_output(&long).len() > 1);
     }
 
     #[test]

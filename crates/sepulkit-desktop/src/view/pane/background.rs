@@ -5,13 +5,15 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, AppContext as _, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TextRun,
+    Window,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
     },
-    div,
+    div, font,
     prelude::FluentBuilder as _,
+    px,
 };
 use jiff::Zoned;
 use sepulkit_link::client::Failure;
@@ -30,6 +32,9 @@ const READ_AGAIN: Duration = Duration::from_secs(1);
 
 /// After this, the user can try once more to stop something.
 const LONGEST_STOP: Duration = Duration::from_secs(20);
+
+/// So much of a command is enough to tell it from others.
+const ENOUGH_OF_A_COMMAND: f32 = 20.0;
 
 #[derive(Default)]
 pub struct Background {
@@ -201,6 +206,7 @@ impl Pane {
 impl Pane {
     pub(super) fn in_background(
         &mut self,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let Some(Strip { head, commands }) = self.strip(cx) else {
@@ -214,7 +220,7 @@ impl Pane {
         let is_shown = |it: &&Command| is_open || !it.is_running;
         let rows = commands.iter().filter(is_shown).enumerate();
         let rows: Vec<Div> = rows
-            .map(|(index, command)| self.in_background_line(index, command, cx))
+            .map(|(index, command)| self.in_background_line(index, command, window, cx))
             .collect();
         let theme = cx.theme();
         Some(
@@ -291,7 +297,13 @@ impl Pane {
             .children(fold)
     }
 
-    fn in_background_line(&self, index: usize, command: &Command, cx: &mut Context<Self>) -> Div {
+    fn in_background_line(
+        &self,
+        index: usize,
+        command: &Command,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = cx.theme();
         let is_stopping = command.is_running && self.background.is_stopping(&command.id);
         let since = command.since.filter(|_| command.is_running);
@@ -369,25 +381,7 @@ impl Pane {
                 move |this, _, _, cx| this.toggle_output(&id, cx)
             }))
             .child(icon)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink_1()
-                    .truncate()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_size(theme.mono_font_size)
-                    .child(command.line.clone()),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink_1()
-                    .truncate()
-                    .text_size(cx.smaller())
-                    .text_color(cx.quiet())
-                    .child(about),
-            )
-            .child(div().flex_1())
+            .child(texts(command, about, window, cx))
             .child(toggle)
             .children(button);
         let output = output.map(|output| self.output_in_background(output, id, cx));
@@ -437,4 +431,51 @@ impl Pane {
             .child(text)
             .children(all)
     }
+}
+
+/// A command, and what else there's to say. If there's no room for both, that goes into a second line,
+/// and if it's no news, nobody sees that.
+fn texts(command: &Command, about: String, window: &Window, cx: &App) -> Div {
+    let theme = cx.theme();
+    let line = SharedString::from(command.line.clone());
+    let run = TextRun {
+        len: line.len(),
+        font: font(theme.mono_font_family.clone()),
+        color: theme.foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let system = window.text_system();
+    let shaped = system.shape_line(line.clone(), theme.mono_font_size, &[run], None);
+    // Rounding can make a difference of less than a pixel.
+    let width = shaped.width.ceil() + px(1.0);
+    let line = div()
+        .flex_basis(width.min(cx.space(ENOUGH_OF_A_COMMAND)))
+        .flex_grow_1()
+        .flex_shrink_1()
+        .min_w_0()
+        .max_w(width)
+        .truncate()
+        .font_family(theme.mono_font_family.clone())
+        .text_size(theme.mono_font_size)
+        .child(line);
+    let about = div()
+        .max_w_full()
+        .truncate()
+        .text_size(cx.smaller())
+        .text_color(cx.quiet())
+        .child(about);
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(cx.space(0.6))
+        .when(command.is_running, |texts| {
+            texts.h(cx.space(1.6)).overflow_hidden()
+        })
+        .child(line)
+        .child(about)
 }

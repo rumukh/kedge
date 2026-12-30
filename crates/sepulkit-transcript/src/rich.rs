@@ -94,8 +94,13 @@ impl Rich {
     /// A sentence that Sepulkit has written, with code between backticks, and with the words of others
     /// between quotation marks. Everything else is shown as it is.
     pub fn sentence(text: &str) -> Self {
+        Self::of_parts(text, sentence::parts(text))
+    }
+
+    /// The same for a text whose parts are known.
+    pub fn of_parts(text: &str, parts: Vec<(Part, Range<usize>)>) -> Self {
         let mut writer = Writer::default();
-        for (part, Range { start, end }) in sentence::parts(text) {
+        for (part, Range { start, end }) in parts {
             match part {
                 Part::Plain => writer.show(&text[start..end], start..end),
                 Part::Code => {
