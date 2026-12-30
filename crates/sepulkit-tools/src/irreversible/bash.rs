@@ -627,9 +627,16 @@ impl<'a> Parser<'a> {
                         is_quoted: true,
                     }
                 } else {
-                    // Nobody looks into files.
-                    self.word();
-                    unknown()
+                    let file = self.word();
+                    let words = vec![Word::text("cat"), file];
+                    let command = Command {
+                        words,
+                        ..Command::default()
+                    };
+                    Word {
+                        pieces: vec![Piece::Output(vec![Step::Pipeline(vec![command])])],
+                        is_quoted: true,
+                    }
                 }
             };
             if ["", "0"].contains(&number) {
@@ -637,7 +644,12 @@ impl<'a> Parser<'a> {
             } else if let [Piece::Output(steps)] = &*input.pieces {
                 command.blocks.push(steps.clone());
             }
-        } else if self.reader.eat("<(") || self.reader.eat(">(") {
+        } else if self.reader.eat("<(") {
+            command.words.push(Word {
+                pieces: vec![Piece::File(self.in_brackets())],
+                is_quoted: true,
+            });
+        } else if self.reader.eat(">(") {
             command.blocks.push(self.in_brackets());
             command.words.push(unknown());
         } else {
@@ -1265,13 +1277,13 @@ mod tests {
     fn redirections_arent_arguments() {
         check(
             "a > b 2>&1 >> c 2> d < e &> f >&2 >| g",
-            "a > b > d > f > g >> c < ?",
+            "a > b > d > f > g >> c < $(cat e)",
         );
         check("> a", "> a");
-        check("a <(b c) x", "a ? x {b c}");
+        check("a <(b c) x", "a <(b c) x");
         check("{ a; } > b", "> b {a}");
         check("a < <(b c); d", "a < $(b c)\nd");
-        check("a 3< <(b) 4<<X 0<c\ne\nX\nd", "a < ? {b}\nd");
+        check("a 3< <(b) 4<<X 0<c\ne\nX\nd", "a < $(cat c) {b}\nd");
         check("2>&-a b >& -c <&-d; e", "a b c d\ne");
         check("a 12345678901>b", "a 12345678901 > b");
     }

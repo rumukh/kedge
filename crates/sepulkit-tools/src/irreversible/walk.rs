@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     rc::Rc,
+    slice,
 };
 
 use super::{
@@ -14,9 +15,10 @@ use super::{
     TOO_LONG, UNKNOWN, Word, bash, cmd,
     code::{self, Does},
     files::{
-        Moved, Parameters, found, harms, is_on_server, moved, one_of, plain, value, within,
-        written_file,
+        Moved, Parameters, duplicated, found, harms, is_on_server, moved, one_of, plain, value,
+        within, written_file,
     },
+    network::{self, Loaded},
     places::{Harm, Places},
     powershell,
     programs::{self, Container, Script, find_option, is_option},
@@ -92,6 +94,11 @@ pub struct Walker<'a> {
     origins: Vec<Origin>,
     /// Files that it has written, with their content. It may well run them.
     files: HashMap<String, String>,
+    /// Those of them that have come from the network, folders with more of them, and the computers
+    /// there. See [`network`].
+    loaded: Vec<String>,
+    unpacked: Vec<(String, String)>,
+    computers: Vec<String>,
     /// Whether it may have made folders or files that aren't there yet.
     makes_things: bool,
     /// Why nobody can say what all of it does.
@@ -191,19 +198,24 @@ fn unknown() -> Vec<String> {
     vec![UNKNOWN.into()]
 }
 
+/// Like all paths here.
+fn with_slashes(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if !cfg!(windows) {
+        return path.into();
+    }
+    let path = path.replace('\\', "/");
+    path.strip_prefix(LONG).unwrap_or(&path).into()
+}
+
 impl<'a> Walker<'a> {
     pub fn new(situation: &'a Situation<'a>) -> Self {
-        let mut folder = situation.folder.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            folder = folder.replace('\\', "/");
-            folder = folder.strip_prefix(LONG).unwrap_or(&folder).into();
-        }
         Self {
             situation,
             places: Places::new(situation),
             state: State {
                 language: situation.language,
-                folder,
+                folder: with_slashes(situation.folder),
                 missing: None,
                 previous_folder: UNKNOWN.into(),
                 pushed_folders: Vec::new(),
@@ -231,6 +243,9 @@ impl<'a> Walker<'a> {
             has_more_reasons: false,
             origins: Vec::new(),
             files: HashMap::new(),
+            loaded: Vec::new(),
+            unpacked: Vec::new(),
+            computers: Vec::new(),
             makes_things: false,
             unclear: None,
             depth: 0,
@@ -266,6 +281,9 @@ impl<'a> Walker<'a> {
             self.state = start.clone();
             self.origins.clear();
             self.files.clear();
+            self.loaded.clear();
+            self.unpacked.clear();
+            self.computers.clear();
             self.makes_things = false;
             self.round = round;
             self.branches = 0;
@@ -289,6 +307,7 @@ impl<'a> Walker<'a> {
     fn note(&mut self, reason: String) {
         // The name of a file can have several lines.
         let reason = reason.replace(['\r', '\n'], " ");
+        let reason = reason.replace(network::is_mark, "");
         if self.reasons.contains(&reason) {
             return;
         }
@@ -983,7 +1002,8 @@ impl<'a> Walker<'a> {
                         // It's a list.
                         all
                     } else {
-                        unknown()
+                        let from = all.iter().find_map(|value| network::part_of(value));
+                        from.map_or_else(unknown, |it| vec![it])
                     }
                 }
                 Piece::List(words) => self.arguments(words)?,
@@ -995,12 +1015,29 @@ impl<'a> Walker<'a> {
                     }
                     parameters
                 }
+                Piece::File(steps) => {
+                    let is_used = mem::replace(&mut self.state.is_used, true);
+                    let written = self.apart(|this| this.steps(steps));
+                    self.state.is_used = is_used;
+                    // Of all others, nobody follows the content.
+                    match written?.iter().find_map(|text| network::part_of(text)) {
+                        Some(text) => {
+                            let file = format!("/dev/fd/{}", 63 + self.loaded.len());
+                            self.remember(&file, &[text], false);
+                            vec![file]
+                        }
+                        None => unknown(),
+                    }
+                }
                 Piece::Unknown(parts) => {
                     // They may contain commands.
+                    let mut from = None;
                     for part in parts {
-                        self.values(part)?;
+                        let values = self.values(part)?;
+                        let mut values = values.iter();
+                        from = from.or_else(|| values.find_map(|value| network::part_of(value)));
                     }
-                    unknown()
+                    from.map_or_else(unknown, |it| vec![it])
                 }
             };
             if splits && !matches!(piece, Piece::Home | Piece::List(_)) {
@@ -1403,6 +1440,9 @@ impl<'a> Walker<'a> {
             return self.function(&function, given, blocks, input);
         }
 
+        if let Some(reason) = self.is_unseen(&program) {
+            return Err(reason);
+        }
         // Without its folder, it can also be a program with the same name.
         if let Some(written) = self.run_written(&program, &line, input)?
             && program.contains(['/', '\\'])
@@ -1411,6 +1451,9 @@ impl<'a> Walker<'a> {
         }
         let mut name = programs::name(&program, self.state.language);
         let shown = programs::shown(&program);
+        if let Some(reason) = self.starts_unseen(&name, shown, &line) {
+            return Err(reason);
+        }
         if name == "sc" && self.state.language == Language::PowerShell {
             // The old PowerShell takes it for `Set-Content`, and everybody else for the program that's
             // about services.
@@ -1487,20 +1530,179 @@ impl<'a> Walker<'a> {
             }
             for moved in moved(&name, &line, input) {
                 self.follow_moved(shown, &moved)?;
+                self.take_along(&moved);
+            }
+            if let Some(duplicated) = duplicated(&name, &line) {
+                self.take_along(&duplicated);
             }
         }
         self.makes_things |= !programs::makes_nothing(&name, &line);
         if !from_blocks.is_empty() && name != "where-object" {
             return Ok(from_blocks);
         }
+        self.unpack(&name, &line, input);
+        if let Some(loaded) = network::loaded(&name, &line) {
+            return Ok(self.load(loaded));
+        }
         let written = self.written(&name, &line, input);
         self.spend(written.iter().map(String::len).sum());
         Ok(written)
     }
 
+    /// Stands for something from this computer.
+    fn mark_for(&mut self, computer: String) -> String {
+        // The last mark is for all that are too many.
+        let is_last = self.computers.len() + 1 >= network::MOST;
+        let computer = if is_last { String::new() } else { computer };
+        let mut known = self.computers.iter();
+        let number = known.position(|it| *it == computer).unwrap_or_else(|| {
+            self.computers.push(computer);
+            self.computers.len() - 1
+        });
+        network::from(number)
+    }
+
+    /// Takes note of a folder with files from the network.
+    fn unpack(&mut self, name: &str, arguments: &[String], input: &Input) {
+        let Some(folder) = network::unpacked(name, arguments) else {
+            return;
+        };
+        let from = match network::cloned_from(name, arguments) {
+            Some(computer) => Some(self.mark_for(computer)),
+            None => {
+                let from = input.iter().find_map(|text| network::part_of(text));
+                from.or_else(|| self.loaded_text(arguments))
+            }
+        };
+        let is_elsewhere = self.state.is_remote || self.state.is_contained;
+        if let Some(from) = from.filter(|_| !is_elsewhere) {
+            self.unpacked.push((self.absolute(&folder), from));
+        }
+    }
+
+    /// What's in a file, if the script has made it.
+    fn text_of(&self, path: &str) -> Option<&String> {
+        if let Some(text) = self.files.get(path) {
+            return Some(text);
+        }
+        let is_in = |folder: &str, path: &str| {
+            let rest = path.strip_prefix(folder.trim_end_matches('/'));
+            rest.is_some_and(|rest| rest.starts_with('/'))
+        };
+        let mut folders = self.unpacked.iter().rev();
+        let (folder, text) = folders.find(|(folder, _)| is_in(folder, path))?;
+        // Among the user's own files, only those can be from there that haven't been there before.
+        let session = with_slashes(self.situation.session);
+        let has_others = is_in(folder, &format!("{session}/"));
+        let is_new = || self.places.look(Path::new(path)).kind == Kind::Nothing;
+        (!has_others || is_new()).then_some(text)
+    }
+
+    /// Takes note of what comes from the network. Returns what the program writes.
+    fn load(&mut self, Loaded { computer, files }: Loaded) -> Vec<String> {
+        let text = self.mark_for(computer);
+        for file in &files {
+            self.remember(file, slice::from_ref(&text), false);
+        }
+        if files.is_empty() {
+            vec![text]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whatever is known about a file or a folder also goes for where it is from now on.
+    fn take_along(&mut self, moved: &Moved) {
+        if self.files.is_empty() && self.unpacked.is_empty() {
+            return;
+        }
+        let to = self.absolute(&moved.to);
+        let is_folder = self.places.look(Path::new(&to)).kind == Kind::Folder;
+        for from in &moved.from {
+            let from = self.absolute(from);
+            let Some(text) = self.text_of(&from).cloned() else {
+                continue;
+            };
+            let name = from.rsplit('/').next().unwrap_or_default();
+            let to = match is_folder && !moved.is_itself {
+                true => within(&to, name),
+                false => to.clone(),
+            };
+            self.remember(&to, slice::from_ref(&text), false);
+            if network::number_of(&text).is_some() {
+                self.unpacked.push((to, text));
+            }
+        }
+    }
+
+    /// What's in these files, if the script has made one of them.
+    pub(super) fn texts(&self, files: &[String]) -> Option<Vec<String>> {
+        if self.files.is_empty() && self.unpacked.is_empty() {
+            return None;
+        }
+        let text = |file: &String| self.text_of(&self.absolute(file));
+        let texts: Vec<_> = files.iter().map(text).collect();
+        let is_any = texts.iter().any(Option::is_some);
+        let texts = texts.into_iter();
+        is_any.then(|| {
+            texts
+                .map(|it| it.cloned().unwrap_or_else(|| UNKNOWN.into()))
+                .collect()
+        })
+    }
+
+    /// What's in the first of these arguments that's a file from the network. Without a folder, a word
+    /// may well be something else, unless the script has made that file.
+    pub(super) fn loaded_text(&self, arguments: &[String]) -> Option<String> {
+        if self.loaded.is_empty() && self.unpacked.is_empty() {
+            return None;
+        }
+        let texts = arguments.iter().filter_map(|argument| {
+            let path = self.absolute(argument);
+            match argument.contains(['/', '\\']) {
+                true => self.text_of(&path),
+                false => self.files.get(&path),
+            }
+        });
+        texts.filter_map(|text| network::part_of(text)).next()
+    }
+
+    /// Why the user has to be asked about a program or a script, if it has just come from the network.
+    fn is_unseen(&self, code: &str) -> Option<String> {
+        // Whatever it does in a container stays there.
+        let number = network::number_of(code).filter(|_| !self.state.is_contained)?;
+        let place = match self.computers.get(number).map(String::as_str) {
+            None | Some("") => "the network".into(),
+            Some(computer) => trust::quote(computer),
+        };
+        Some(format!(
+            "This runs something from {place} that nobody has looked at."
+        ))
+    }
+
+    /// The same for a file that a program starts, and for one that's a program itself.
+    fn starts_unseen(&mut self, name: &str, shown: &str, arguments: &[String]) -> Option<String> {
+        // Any folder but the current one may well be in the `PATH`.
+        let is_it = |file: &&String| {
+            let (folder, name) = file.rsplit_once('/').unwrap_or_default();
+            let name = name.strip_suffix(".exe").unwrap_or(name);
+            name.eq_ignore_ascii_case(shown) && folder != self.state.folder
+        };
+        let mut files: Vec<String> = self.loaded.iter().filter(is_it).cloned().collect();
+        if network::starts_files(name) {
+            files.extend_from_slice(arguments);
+        }
+        let text = self.loaded_text(&files);
+        let text = text.or_else(|| Some(self.mark_for(network::started_from(name, arguments)?)));
+        self.is_unseen(&text?)
+    }
+
     /// Judges what code does, as far as it says that itself.
     fn follow_code(&mut self, program: &str, code: &str, language: &str) -> Asks {
         const EACH: usize = 20;
+        if let Some(reason) = self.is_unseen(code) {
+            return Err(reason);
+        }
         if !self.spend(code.len() * EACH) {
             return Ok(());
         }
@@ -1547,12 +1749,16 @@ impl<'a> Walker<'a> {
 
     /// Takes note of what's in a file from now on.
     fn remember(&mut self, path: &str, content: &[String], is_added: bool) {
-        let path = self.absolute(path);
-        let is_elsewhere = self.state.is_remote || self.state.is_contained;
-        if is_elsewhere || path.contains(UNKNOWN) {
+        if self.state.is_remote || self.state.is_contained {
             return;
         }
+        let path = self.absolute(path);
         let mut text = content.join("\n");
+        // If it's from the network, the same words mean the same file, even if nobody knows which one.
+        let is_loaded = network::number_of(&text).is_some();
+        if path.contains(UNKNOWN) && !is_loaded {
+            return;
+        }
         if is_added {
             let is_new = || self.places.look(Path::new(&path)).kind == Kind::Nothing;
             let before = match self.files.get(&path) {
@@ -1563,6 +1769,9 @@ impl<'a> Walker<'a> {
             text = format!("{before}\n{text}");
         }
         if self.spend(text.len()) {
+            if is_loaded && !self.loaded.contains(&path) {
+                self.loaded.push(path.clone());
+            }
             self.files.insert(path, text);
         }
     }
@@ -1575,11 +1784,22 @@ impl<'a> Walker<'a> {
         arguments: &[String],
         input: &Input,
     ) -> Asks<Option<Vec<String>>> {
-        let Some(text) = self.files.get(&self.absolute(file)).cloned() else {
+        let end = file.rsplit('.').next().unwrap_or_default().to_lowercase();
+        // `test` isn't `./test` in any shell, and `npm.cmd` has nothing to do with what was unpacked
+        // here. But `bash x.sh` has its script from here.
+        let is_script = ["sh", "bash", "py", "js", "mjs", "cjs", "ts", "rb", "pl"];
+        let is_path = file.contains(['/', '\\']) || is_script.contains(&&*end);
+        let path = self.absolute(file);
+        let text = match is_path {
+            true => self.text_of(&path),
+            false => self.files.get(&path),
+        };
+        let is_here =
+            |text: &&String| is_path || file.contains('.') || network::number_of(text).is_none();
+        let Some(text) = text.filter(is_here).cloned() else {
             return Ok(None);
         };
         let is_known = !text.contains(UNKNOWN);
-        let end = file.rsplit('.').next().unwrap_or_default().to_lowercase();
         let code = match &*end {
             "py" => "python",
             "js" | "mjs" | "cjs" | "ts" | "mts" => "node",
@@ -2077,7 +2297,7 @@ impl<'a> Walker<'a> {
         let nothing = Input::default();
         if [".", "source"].contains(&name)
             && let Some(file) = arguments.first()
-            && let Some(text) = self.files.get(&self.absolute(file)).cloned()
+            && let Some(text) = self.text_of(&self.absolute(file)).cloned()
         {
             let place = self.place_of(file).into_iter();
             // It has the `$0` of the shell.

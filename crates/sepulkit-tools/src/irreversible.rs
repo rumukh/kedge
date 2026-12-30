@@ -26,6 +26,7 @@ mod bash;
 mod cmd;
 mod code;
 mod files;
+mod network;
 mod outputs;
 mod places;
 mod powershell;
@@ -386,6 +387,8 @@ enum Piece {
     List(Vec<Word>),
     /// What commands write, as in `$(...)`.
     Output(Vec<Step>),
+    /// A file with that, as in `<(...)`.
+    File(Vec<Step>),
     /// Values with names. As `@name`, PowerShell makes parameters of them.
     Table(Vec<(String, Vec<Word>)>),
     /// Only running it would tell. If it's made from something else, that's in here.
@@ -585,6 +588,7 @@ fn show_word(word: &Word) -> String {
         Piece::Member(of, name) => format!("${of}.{name}"),
         Piece::List(words) => format!("({})", inner(words)),
         Piece::Output(steps) => format!("$({})", show(steps).replace('\n', "; ")),
+        Piece::File(steps) => format!("<({})", show(steps).replace('\n', "; ")),
         Piece::Table(entries) => {
             let entries = entries.iter();
             let entries = entries.map(|(name, values)| format!("{name}={}", inner(values)));

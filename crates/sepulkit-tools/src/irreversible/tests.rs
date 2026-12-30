@@ -13,6 +13,7 @@ use crate::trust::OwnSettings;
 mod detours;
 mod exceptions;
 mod harmless;
+mod network;
 
 /// The user's home folder. The project is in it.
 const HOME: &str = if cfg!(windows) {

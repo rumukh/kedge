@@ -533,6 +533,30 @@ pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Vec<Moved> {
     one_moved(name, arguments, input).into_iter().collect()
 }
 
+/// The same for a program that only makes a copy.
+pub fn duplicated(name: &str, arguments: &[String]) -> Option<Moved> {
+    let (mut from, to) = match name {
+        "cp" | "install" => {
+            let values = "-t -S -m -o -g --target-directory --mode --suffix";
+            let to = value(arguments, &["-t", "--target-directory"]);
+            (plain(arguments, values), to)
+        }
+        "copy-item" => {
+            let parameters = Parameters::new(arguments);
+            let to = parameters.get("destination").map(Into::into);
+            (parameters.paths(), to)
+        }
+        _ => return None,
+    };
+    let to = to.or_else(|| (from.len() > 1).then(|| from.pop()).flatten())?;
+    Some(Moved {
+        from,
+        to,
+        is_link: false,
+        is_itself: false,
+    })
+}
+
 fn one_moved(name: &str, arguments: &[String], input: &[String]) -> Option<Moved> {
     let has = |option| find_option(arguments, option).is_some();
     let parameters = Parameters::new(arguments);

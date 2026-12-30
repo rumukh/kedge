@@ -348,7 +348,7 @@ fn everyday_work() {
         python -m venv .venv && . .venv/bin/activate && pip install -e .[dev] && pytest -q
         terraform init && terraform plan; kubectl get pods -A; kubectl apply -f k8s/; helm template x
         gh pr create --fill; gh pr view --web; gh run watch; gh issue close 5; gh release view v1
-        curl -fsSL https://example.com/x.sh -o /tmp/x.sh && bash /tmp/x.sh
+        curl -fsSL https://example.com/x.sh -o /tmp/x.sh && cat /tmp/x.sh
         curl -X POST https://api.example.com/items -d '{"a": 1}'
         ssh me@host 'systemctl status app && tail -100 /var/log/app.log'
         scp build.tgz me@host:/srv/app/; rsync -avz dist/ me@host:/srv/app/
