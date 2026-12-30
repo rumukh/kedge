@@ -19,6 +19,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
@@ -72,8 +73,24 @@ fun Main(
         places.jump(Screen.Share(shared))
         hasShown()
     }
+    LaunchedEffect(phone, places) {
+        snapshotFlow { phone.forgotten.toList() }
+            .collect { hosts ->
+                hosts.forEach(places::leave)
+                phone.forgotten.removeAll(hosts)
+            }
+    }
+    val suggested = phone.suggested
+    LaunchedEffect(suggested) {
+        if (suggested == null) return@LaunchedEffect
+        phone.suggested = null
+        // It stays for a while, and by then, the user can be anywhere.
+        val look = { places.show(Screen.Panel(suggested.panel)) }
+        phone.say(Word("The agent has something for you: ${suggested.title}", "Look", look))
+    }
     val context = LocalContext.current.applicationContext
     val give = { shared: Shared, session: SessionKey ->
+        places.given(shared)
         if (shared.from != null) phone.moveDraft(shared.from, session)
         else Attaching(context, phone).add(phone.conversation(session), shared)
     }
@@ -120,11 +137,11 @@ fun Main(
                         // What's shared can be long, and Android doesn't save much of it.
                         entry<Screen.Share>({ "share ${it.hashCode()}" }) { place ->
                             val from = from(place)
-                            ShareScreen(phone, place.shared, from::back) { session ->
+                            val start = { from.to(Screen.Folder(null, place.shared)) }
+                            ShareScreen(phone, place.shared, from::back, start) { session ->
                                 if (!from.isLast) return@ShareScreen
-                                if (session != null) give(place.shared, session)
-                                val folder = Screen.Folder(null, place.shared)
-                                from.done(session?.let { Screen.Conversation(it) } ?: folder)
+                                from.done(Screen.Conversation(session))
+                                give(place.shared, session)
                             }
                         }
                         entry<Screen.Panel> { place ->
@@ -137,8 +154,8 @@ fun Main(
                                 // If it's for another folder of this session, the user is back there already.
                                 val isBack = (places.last as? Screen.Conversation)?.session == session
                                 if (from.isLast) {
-                                    place.shared?.let { give(it, session) }
                                     from.done(next)
+                                    place.shared?.let { give(it, session) }
                                 } else if (isBack) {
                                     places.jump(next)
                                 }

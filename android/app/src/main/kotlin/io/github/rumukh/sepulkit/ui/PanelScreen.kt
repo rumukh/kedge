@@ -42,6 +42,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,6 +78,9 @@ import kotlinx.coroutines.flow.conflate
 
 /** Which rows are on the screen is told this often at most, in milliseconds. */
 private const val PAUSE = 100L
+
+/** In this time, nobody can read a question, in milliseconds. */
+private const val UNREAD = 500L
 
 /** A panel of an extension, on a screen of its own. */
 @Composable
@@ -118,24 +122,35 @@ fun PanelScreen(phone: Phone, key: PanelKey, back: () -> Unit) {
         }
     }
     state.question?.let { question ->
-        ExtensionAsks(key.extension, question) { isYes ->
-            // While the phone asks who's there, the extension can ask something else.
-            val answer = { if (panel.state?.question == question) panel.does(Did.Answer(isYes)) }
+        ExtensionAsks(key.extension, question.number, question.text) { isYes ->
+            val answer = { panel.does(Did.Answer(question.number, isYes)) }
             if (isYes) gate.pass(panel, answer) else answer()
         }
     }
     panel.viewed?.let { Viewer(it, phone.pictures) { panel.viewed = null } }
 }
 
-/** Nobody may take that for a question from Sepulkit. */
+/**
+ * Nobody may take that for a question from Sepulkit. The next one can be in the same place as soon as the
+ * last one has an answer. So nothing counts before somebody can have read it, or two quick taps would
+ * answer both.
+ */
 @Composable
-private fun ExtensionAsks(extension: String, question: String, answer: (Boolean) -> Unit) {
+private fun ExtensionAsks(extension: String, number: Long, question: String, answer: (Boolean) -> Unit) {
+    var counts by remember(number) { mutableStateOf(false) }
+    LaunchedEffect(number) {
+        delay(UNREAD)
+        counts = true
+    }
+    val say = { isYes: Boolean -> if (counts) answer(isYes) }
     AlertDialog(
-        { answer(false) },
+        { say(false) },
         title = { Text("The extension $extension asks") },
-        text = { Text(question, Modifier.verticalScroll(rememberScrollState())) },
-        confirmButton = { TextButton({ answer(true) }) { Text("Yes, do it") } },
-        dismissButton = { TextButton({ answer(false) }) { Text("No") } },
+        text = {
+            key(number) { Text(question, Modifier.verticalScroll(rememberScrollState())) }
+        },
+        confirmButton = { TextButton({ say(true) }) { Text("Yes, do it") } },
+        dismissButton = { TextButton({ say(false) }) { Text("No") } },
     )
 }
 
@@ -144,7 +159,7 @@ private fun ExtensionAsks(extension: String, question: String, answer: (Boolean)
 fun CommandDialogs(phone: Phone) {
     val gate = LocalGate.current
     phone.asks.firstOrNull()?.let { asks ->
-        ExtensionAsks(asks.extension, asks.question) { isYes ->
+        ExtensionAsks(asks.extension, asks.number, asks.question) { isYes ->
             if (isYes) gate.pass { phone.answer(asks, isYes = true) } else phone.answer(asks, isYes = false)
         }
     }

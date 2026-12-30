@@ -33,9 +33,15 @@ import io.github.rumukh.sepulkit.Shared
 /** Whoever looks for an older one searches for it. */
 private const val MOST = 40
 
-/** Asks which agent gets this. [choose] gets its session, or null for a new one. */
+/** Asks which agent gets this. [choose] gets its session, and [start] leads to a new one. */
 @Composable
-fun ShareScreen(phone: Phone, shared: Shared, back: () -> Unit, choose: (SessionKey?) -> Unit) {
+fun ShareScreen(
+    phone: Phone,
+    shared: Shared,
+    back: () -> Unit,
+    start: () -> Unit,
+    choose: (SessionKey) -> Unit,
+) {
     val search = rememberTextFieldState()
     LaunchedEffect(phone) {
         snapshotFlow { Order.List(search.text.toString().trim(), MOST, isArchive = false) }
@@ -52,7 +58,7 @@ fun ShareScreen(phone: Phone, shared: Shared, back: () -> Unit, choose: (Session
         }
         SearchField(search, "Find a session")
         LazyColumn(Modifier.fillMaxSize()) {
-            if (search.text.isBlank()) item("new") { New { choose(null) } }
+            if (search.text.isBlank()) item("new") { New(start) }
             val all = phone.sessions?.sessions.orEmpty()
             val possible = all.filter { it.key.host in hosts && it.damage == null }
             val now = System.currentTimeMillis()

@@ -14,6 +14,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
 import androidx.navigation3.runtime.NavKey
+import io.github.rumukh.sepulkit.ui.CommandDialogs
 import io.github.rumukh.sepulkit.ui.ConversationScreen
 import io.github.rumukh.sepulkit.ui.FolderScreen
 import io.github.rumukh.sepulkit.ui.From
@@ -93,21 +94,80 @@ class ConversationTest {
         val places = Places(all)
         val (link, picture) = Screen.Share(Shared("a link")) to Screen.Share(Shared("a picture"))
         places.jump(link)
-        From(places, link).done(Screen.Folder(null, link.shared))
         val folder = Screen.Folder(null, link.shared)
-        assertEquals(listOf(Screen.Sessions, folder), all)
+        // They can still change their mind about a new session.
+        From(places, link).to(folder)
+        From(places, folder).back()
+        assertEquals(listOf(Screen.Sessions, link), all)
+        From(places, link).to(folder)
         // Before they choose a folder, something else needs them, and then they share one more thing.
         val (one, other) = SessionKey("server", "ahp-session:/1") to SessionKey("server", "ahp-session:/2")
         places.jump(one)
         repeat(2) { places.jump(picture) }
-        assertEquals(listOf(Screen.Sessions, folder, picture), all)
+        assertEquals(listOf(Screen.Sessions, link, folder, picture), all)
         From(places, picture).done(Screen.Conversation(other))
-        assertEquals(listOf(Screen.Sessions, folder, Screen.Conversation(other)), all)
+        places.given(picture.shared)
+        assertEquals(listOf(Screen.Sessions, link, folder, Screen.Conversation(other)), all)
         places.back()
         From(places, folder).done(Screen.Conversation(one, "/srv/website"))
+        places.given(link.shared)
         // Its notification leads to where they are already.
         places.jump(one)
         assertEquals(listOf(Screen.Sessions, Screen.Conversation(one, "/srv/website")), all)
+    }
+
+    @Test
+    fun `nothing about a forgotten computer stays on the screen`() {
+        val (gone, there) = SessionKey("gone", "ahp-session:/1") to SessionKey("there", "ahp-session:/1")
+        val (panel, conversation) = PanelKey(gone, "kit", "main") to Screen.Conversation(there)
+        val all =
+            mutableListOf<NavKey>(
+                Screen.Sessions,
+                conversation,
+                Screen.Conversation(gone),
+                Screen.Folder(gone),
+                Screen.Panel(panel),
+                Screen.Settings,
+            )
+        val places = Places(all)
+        places.leave("gone")
+        assertEquals(listOf(Screen.Sessions, conversation, Screen.Settings), all)
+
+        // Whoever has it open writes on, and the rest is gone.
+        val orders = mutableListOf<Order>()
+        val phone = phone(scene("reply"), orders)
+        val session = (scene("reply").first() as Show.Talk).session
+        val screen = phone.open(session)
+        phone.take(Show.Draft(session, ""))
+        screen.add("Half a thought")
+        phone.take(Show.Forgotten(session.host))
+        assertEquals(0 to null, screen.rows.size to screen.about)
+        assertTrue(Order.Write(session, "Half a thought") in orders)
+        assertEquals(listOf(session.host), phone.forgotten)
+        phone.close(session)
+    }
+
+    /** The second of two quick taps is where the next question is by then, and nobody has read that. */
+    @Test
+    fun `nobody says yes to a question that they haven't read`() {
+        val orders = mutableListOf<Order>()
+        val phone = phone(orders = orders)
+        listOf("Delete one?", "Delete all?").forEachIndexed { number, question ->
+            phone.take(Show.Asks(number.toLong(), "kit", question))
+        }
+        compose.mainClock.autoAdvance = false
+        compose.setContent { Theme { CommandDialogs(phone) } }
+        compose.mainClock.advanceTimeBy(1_000)
+        repeat(2) {
+            compose.onNodeWithText("Yes, do it").performClick()
+            compose.mainClock.advanceTimeBy(100)
+        }
+        compose.onNodeWithText("Delete all?").assertExists()
+        val answers = { orders.filterIsInstance<Order.Confirm>().map { it.number } }
+        assertEquals(listOf(0L), answers())
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.onNodeWithText("Yes, do it").performClick()
+        assertEquals(listOf(0L, 1L), answers())
     }
 
     /** Nobody sees that the first tap has counted, because the computer has to answer first. */

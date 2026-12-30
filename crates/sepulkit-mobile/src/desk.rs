@@ -22,6 +22,9 @@ pub struct Desk {
     pub outbox: Outbox,
     /// Commands on their way to an extension, as the user has written them.
     orders: Vec<(PromptId, String)>,
+    /// The ones that were on their way when the app ended the last time. Nobody knows whether they've done
+    /// something, so the user decides whether they go out again, see [`Self::find_lost`].
+    lost: Vec<(PromptId, String)>,
     /// What the user has chosen for a new session. It's gone as soon as the host has the session.
     pub start: Option<Start>,
 }
@@ -35,6 +38,7 @@ impl Desk {
             images: Vec::new(),
             outbox: Outbox::default(),
             orders: Vec::new(),
+            lost: Vec::new(),
             start: None,
         }
     }
@@ -43,23 +47,34 @@ impl Desk {
         self.text.trim().is_empty()
             && self.images.is_empty()
             && self.outbox.is_empty()
-            && self.orders.is_empty()
+            && self.commands().next().is_none()
     }
 
-    /// What a new session is about, in one line.
+    /// All commands that the user may still need.
+    fn commands(&self) -> impl Iterator<Item = &(PromptId, String)> {
+        self.lost.iter().chain(&self.orders)
+    }
+
+    /// What it's about, in one line.
     pub fn line(&self) -> String {
-        let draft = || message::line(&prompt(&self.text, self.images.clone()));
-        let first = self.outbox.iter().next();
-        first.map_or_else(draft, |sent| sent.line.clone())
+        if let Some(sent) = self.outbox.iter().next() {
+            return sent.line.clone();
+        }
+        let mut commands = self.commands();
+        match commands.next() {
+            Some((_, written)) => message::line(&written.as_str().into()),
+            None => message::line(&prompt(&self.text, self.images.clone())),
+        }
     }
 
     /// What was on its way when the app ended goes out again. Its images need their content.
     pub fn unpack(saved: Saved) -> Self {
         let draft = saved.draft.prompt();
         let (text, images) = (text_of(draft), draft.images().cloned().collect());
-        let orders = saved.draft.sent().iter();
-        let orders = orders.filter(|outgoing| saved.orders.contains(&outgoing.id));
-        let orders: Vec<Prompt> = orders.map(|outgoing| outgoing.prompt.clone()).collect();
+        let lost = saved.draft.sent().iter();
+        let lost = lost.filter(|outgoing| saved.orders.contains(&outgoing.id));
+        let lost = lost.map(|outgoing| (outgoing.id, text_of(&outgoing.prompt)));
+        let lost = lost.collect();
         let mut outbox = Outbox::default();
         outbox.restore(Packed::from_draft(
             &saved.draft,
@@ -67,20 +82,16 @@ impl Desk {
             saved.outbox,
             &saved.orders,
         ));
-        let mut desk = Self {
+        Self {
             session: saved.session,
             chat: saved.chat,
             text,
             images,
             outbox,
             orders: Vec::new(),
+            lost,
             start: saved.start,
-        };
-        // Nobody knows whether these have done something. So the user decides whether they go out again.
-        for order in orders.iter().rev() {
-            desk.put_back(order);
         }
-        desk
     }
 
     /// For the disk, in the same form as the desktop app's.
@@ -91,7 +102,7 @@ impl Desk {
             replaces: (sending.what != What::New).then(|| sending.name.clone()),
             prompt: Prompt::clone(&sending.prompt),
         });
-        let orders = self.orders.iter().map(|(id, written)| Outgoing {
+        let orders = self.commands().map(|(id, written)| Outgoing {
             id: *id,
             replaces: None,
             prompt: written.as_str().into(),
@@ -102,7 +113,7 @@ impl Desk {
             draft: Draft::from(self.draft()).with_sent(sent.chain(orders).collect()),
             later: Vec::new(),
             outbox: self.outbox.saved(),
-            orders: self.orders.iter().map(|(id, _)| *id).collect(),
+            orders: self.commands().map(|(id, _)| *id).collect(),
             start: self.start.clone(),
         }
     }
@@ -144,6 +155,17 @@ impl Desk {
         self.orders.retain(|(id, _)| *id != order);
     }
 
+    /// Puts the commands that nobody knows more about back into the prompt. Returns the first line of each.
+    /// Whoever calls this tells the user.
+    pub fn find_lost(&mut self) -> Vec<String> {
+        let lost = std::mem::take(&mut self.lost);
+        let lost: Vec<Prompt> = lost.iter().map(|(_, text)| text.as_str().into()).collect();
+        for command in lost.iter().rev() {
+            self.put_back(command);
+        }
+        lost.iter().map(message::line).collect()
+    }
+
     /// Everything that the user has written here, also what was on its way. Nothing of it is left, and
     /// nothing goes to the host any more.
     pub fn take_all(&mut self) -> Prompt {
@@ -152,6 +174,8 @@ impl Desk {
         for sending in sent.rev() {
             self.put_back(&sending.prompt);
         }
+        self.lost.append(&mut self.orders);
+        self.find_lost();
         let all = self.draft();
         self.text.clear();
         self.images.clear();
@@ -250,12 +274,26 @@ mod tests {
         desk.is_over(first);
         desk.text = "Two".into();
         assert!(!desk.is_empty());
-        let mut desk = restart(&desk);
-        assert_eq!(desk.text, "/todo.add Bread\n\nTwo");
+        // Until the user has heard of it, that can happen again and again.
+        let mut desk = restart(&restart(&desk));
+        assert_eq!(desk.text, "Two");
         let sent = desk.outbox.iter().map(|it| it.line.as_str());
         assert_eq!(sent.collect::<Vec<_>>(), ["One"], "it isn't for the agent");
+        assert_eq!(desk.find_lost(), ["/todo.add Bread"]);
+        assert_eq!(desk.text, "/todo.add Bread\n\nTwo");
         desk.text.clear();
-        assert_eq!(restart(&desk).text, "");
+        assert_eq!(restart(&desk).find_lost(), [""; 0]);
+
+        // The same if the user takes everything to another session.
+        let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
+        desk.order(first, "/todo.add Milk\nand more");
+        assert_eq!(desk.line(), "/todo.add Milk");
+        let mut desk = restart(&desk);
+        desk.order(second, "/todo.add Bread");
+        desk.text = "Two".into();
+        let all = text_of(&desk.take_all());
+        assert_eq!(all, "/todo.add Milk\nand more\n\n/todo.add Bread\n\nTwo");
+        assert!(desk.is_empty());
     }
 
     #[test]

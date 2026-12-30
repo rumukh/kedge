@@ -74,6 +74,7 @@ private val server =
         connection = Connection.There,
         problem = null,
         seen = null,
+        isForgotten = false,
         version = "0.3.0",
         alerts = Alerts.TooOld,
     )
@@ -87,6 +88,7 @@ private val laptop =
         connection = Connection.Away,
         problem = "Nobody answers at 192.0.2.7:4750.",
         seen = System.currentTimeMillis() - 5 * HOUR,
+        isForgotten = false,
         version = "0.3.0",
         alerts = Alerts.Away,
     )

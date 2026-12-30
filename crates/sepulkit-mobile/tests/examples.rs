@@ -16,8 +16,8 @@ use sepulkit_mobile::{
     message::{
         Alerts, Attached, Change, Choice, Command, Connection, Context, Did, Field, Folder,
         Folders, Host, List, Model, Need, Note, Notice, NoticeKind, Order, Page, Pairing, Panel,
-        PanelKey, PanelName, Picture, Piece, Place, Ready, Section, Seen, Session, Show, State,
-        Talk, Waiting, Way, WayOut,
+        PanelKey, PanelName, Picture, Piece, Place, Question, Ready, Section, Seen, Session, Show,
+        State, Talk, Waiting, Way, WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -326,7 +326,10 @@ fn dids() -> [Did; 12] {
             number: 2,
         },
         Did::Refresh,
-        Did::Answer { is_yes: true },
+        Did::Answer {
+            number: 3,
+            is_yes: true,
+        },
         Did::HideProblem,
         Did::See {
             first: 0,
@@ -461,6 +464,7 @@ fn shows() -> Vec<Show> {
         connection,
         problem: (connection == Connection::Away).then(|| "Nobody answers.".into()),
         seen: Some(1_798_500_000_000),
+        is_forgotten: alerts == Alerts::Off,
         version: some("0.3.0"),
         alerts,
         need: needs.next(),
@@ -578,6 +582,7 @@ fn shows() -> Vec<Show> {
             hosts: hosts.into(),
         },
         Show::Hosts { hosts: Vec::new() },
+        Show::Forgotten { host: host() },
         Show::List {
             list: List {
                 sessions: sessions.into(),
@@ -776,6 +781,7 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Said { .. } => 23,
         Show::Asks { .. } => 24,
         Show::Copied { .. } => 25,
+        Show::Forgotten { .. } => 26,
     }
 }
 
@@ -808,7 +814,10 @@ fn drawn_panel() -> Panel {
         problem: some("The extension has crashed."),
         is_old: true,
         failed: some("There's no such file."),
-        question: some("\"Delete all?\""),
+        question: Some(Question {
+            number: 3,
+            text: "\"Delete all?\"".into(),
+        }),
         is_refreshing: true,
         hears_keys: true,
         fields: [
@@ -1349,7 +1358,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
     assert!(has_all(orders.iter().map(kind_of_order), 53));
-    assert!(has_all(shows.iter().map(kind_of_show), 25));
+    assert!(has_all(shows.iter().map(kind_of_show), 26));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.
     let nodes = nodes().iter().map(kind_of_node).collect::<Vec<_>>();

@@ -240,8 +240,10 @@ sealed interface Did {
 
     @Serializable @SerialName("refresh") data object Refresh : Did
 
-    /** To [PanelState.question]. */
-    @Serializable @SerialName("answer") data class Answer(val isYes: Boolean) : Did
+    /** To the [PanelState.question] with this number. */
+    @Serializable
+    @SerialName("answer")
+    data class Answer(val number: Long, val isYes: Boolean) : Did
 
     @Serializable @SerialName("hideProblem") data object HideProblem : Did
 
@@ -271,6 +273,9 @@ data class Seen(
 @JsonClassDiscriminator("show")
 sealed interface Show {
     @Serializable @SerialName("hosts") data class Hosts(val hosts: kotlin.collections.List<Host>) : Show
+
+    /** Nothing that's from this device stays here, also not on the screen. */
+    @Serializable @SerialName("forgotten") data class Forgotten(val host: String) : Show
 
     @Serializable
     @SerialName("pairing")
@@ -403,13 +408,16 @@ data class PanelState(
     /** Why the last thing that the user wanted didn't work. */
     val failed: String? = null,
     /** The extension wants to know something before it does what the user wants. */
-    val question: String? = null,
+    val question: Question? = null,
     val isRefreshing: Boolean = false,
     /** The extension wants to know which keys the user presses. */
     val hearsKeys: Boolean = false,
     /** What's in the fields, by their IDs. */
     val fields: Map<String, Field> = emptyMap(),
-)
+) {
+    /** Each has another [number]. */
+    @Serializable data class Question(val number: Long, val text: String)
+}
 
 /** Some rows of a panel. Those of long lists only come when somebody is about to see them. */
 @Serializable
@@ -450,6 +458,8 @@ data class Host(
     val connection: Connection,
     val problem: String?,
     val seen: Long?,
+    /** That's so long ago that nothing from there is kept here any more. */
+    val isForgotten: Boolean,
     val version: String?,
     val alerts: Alerts,
     val need: Need? = null,

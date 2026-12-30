@@ -52,6 +52,30 @@ class Places(private val all: MutableList<NavKey>) {
         all += next
     }
 
+    /** The user wants to see this now, and then go back to where they are. */
+    fun show(next: Screen) {
+        if (last != next) all += next
+    }
+
+    /** A session has got this, so it doesn't wait any more. */
+    fun given(shared: Shared) {
+        all.removeAll { it is Screen.Share && it.shared == shared || it is Screen.Folder && it.shared == shared }
+    }
+
+    /** Nothing from this device stays on the screen. */
+    fun leave(host: String) {
+        all.removeAll { place ->
+            val session =
+                when (place) {
+                    is Screen.Conversation -> place.session
+                    is Screen.Panel -> place.panel.session
+                    is Screen.Folder -> place.session
+                    else -> null
+                }
+            session?.host == host
+        }
+    }
+
     /** The user wants to see this now, wherever they are. From there, it goes back to the list. */
     fun jump(next: Screen) {
         all.retainAll { it == Screen.Sessions || isWaiting(it) && it != next }

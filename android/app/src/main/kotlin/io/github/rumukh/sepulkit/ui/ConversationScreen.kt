@@ -162,7 +162,7 @@ private fun Gone(conversation: Conversation, about: About, giveAway: (Shared) ->
     }
 }
 
-/** Leads to what extensions have for this session, also if an agent has just made it. */
+/** Leads to what extensions have for this session. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Extensions(phone: Phone, conversation: Conversation, show: (PanelKey) -> Unit) {
@@ -190,12 +190,6 @@ private fun Extensions(phone: Phone, conversation: Conversation, show: (PanelKey
                 },
             )
         }
-    }
-    val suggested = phone.suggested?.takeIf { it.panel.session == session }
-    LaunchedEffect(suggested) {
-        if (suggested == null) return@LaunchedEffect
-        phone.suggested = null
-        phone.say(Word("The agent has something for you: ${suggested.title}", "Look") { show(suggested.panel) })
     }
 }
 

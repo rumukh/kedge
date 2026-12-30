@@ -12,16 +12,28 @@ use std::{
 use ahp_types::state::ChatState;
 use jiff::{SignedDuration, Timestamp};
 use sepulkit_desktop::{
+    host::Host,
     key::{HostId, SessionKey},
-    link::Connector,
+    link::{Connector, Link},
 };
 use sepulkit_link::save;
 use sepulkit_transcript::document::Document;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::{
+    mpsc::{UnboundedSender, unbounded_channel},
+    oneshot,
+};
 
-use super::{Core, blocking, set_around};
-use crate::pictures;
+use super::{
+    Core, blocking,
+    ears::{Ear, last_seen},
+    set_around,
+};
+use crate::{
+    desk::Desk,
+    message::{Alerts, Show},
+    pictures,
+};
 
 /// So many of them stay.
 const MOST: usize = 10;
@@ -29,17 +41,41 @@ const MOST: usize = 10;
 /// None of them needs more space than this. A longer one is there without its first turns.
 const LARGEST: usize = 4 * 1024 * 1024;
 
-/// If the phone hasn't reached a device for so long, nothing of it stays. A phone that's lost and has no
-/// network can't hear that it's locked out.
+/// If the phone hasn't reached a device for so long, nothing of it stays here. A phone that's lost and
+/// has no network can't hear that it's locked out.
 const LONGEST_AWAY: SignedDuration = SignedDuration::from_hours(14 * 24);
 
-type Job = Box<dyn FnOnce(&Path) -> io::Result<()> + Send>;
+/// Works with files, one thing after the other. Otherwise, something that was just being saved would be
+/// back after the user has deleted it.
+#[derive(Clone)]
+pub(super) struct Files(UnboundedSender<Box<dyn FnOnce() + Send>>);
 
-/// Where they are. Everything in there happens one after the other, or one that was just being saved
-/// would be back after the user has deleted it.
+impl Files {
+    pub fn new(connector: &Connector) -> Self {
+        let (jobs, mut queue) = unbounded_channel();
+        connector.spawn(async move {
+            while let Some(job) = queue.recv().await {
+                blocking(job).await;
+            }
+        });
+        Self(jobs)
+    }
+
+    /// Does this when it's its turn, also if nobody waits for the result. `None` if it has crashed.
+    pub fn give<T: Send + 'static, W: FnOnce() -> T + Send + 'static>(
+        &self,
+        work: W,
+    ) -> impl Future<Output = Option<T>> + Send + use<T, W> {
+        let (sender, done) = oneshot::channel();
+        let _ = self.0.send(Box::new(move || drop(sender.send(work()))));
+        async move { done.await.ok() }
+    }
+}
+
+/// Where they are.
 pub(super) struct Shelf {
     folder: PathBuf,
-    jobs: UnboundedSender<Job>,
+    files: Files,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,22 +86,17 @@ struct Kept<Chat> {
 }
 
 impl Shelf {
-    pub fn new(folder: PathBuf, connector: &Connector) -> Self {
-        let (jobs, mut queue) = unbounded_channel::<Job>();
-        let there = folder.clone();
-        connector.spawn(async move {
-            while let Some(job) = queue.recv().await {
-                let folder = there.clone();
-                if let Some(Err(error)) = blocking(move || job(&folder)).await {
-                    tracing::warn!("can't change which conversations stay here: {error}");
-                }
-            }
-        });
-        Self { folder, jobs }
+    pub fn new(folder: PathBuf, files: Files) -> Self {
+        Self { folder, files }
     }
 
     fn give(&self, job: impl FnOnce(&Path) -> io::Result<()> + Send + 'static) {
-        let _ = self.jobs.send(Box::new(job));
+        let folder = self.folder.clone();
+        drop(self.files.give(move || {
+            if let Err(error) = job(&folder) {
+                tracing::warn!("can't change which conversations stay here: {error}");
+            }
+        }));
     }
 
     fn keep(&self, session: &SessionKey, chat: ChatState, at: Timestamp) {
@@ -192,19 +223,73 @@ fn keep_hosts(folder: &Path, hosts: &[HostId]) -> io::Result<()> {
     files.iter().try_for_each(|(_, file)| remove(file))
 }
 
+/// Whether nothing from this device stays here, because the phone hasn't reached it for too long.
+pub(super) fn is_forgotten(host: &Host, ear: Option<&Ear>) -> bool {
+    let is_there = host.is_connected() || ear.is_some_and(|ear| ear.alerts() == Alerts::On);
+    let oldest = Timestamp::now() - LONGEST_AWAY;
+    !is_there && last_seen(host, ear).is_some_and(|seen| seen < oldest)
+}
+
 impl Core {
-    /// The device doesn't let this phone in any more, maybe because it's lost. So what's from there
-    /// doesn't stay here, and nothing of it is saved again.
-    pub(super) fn note_lockout(&mut self, id: &HostId) {
-        if self.locked_out.insert(id.clone()) {
-            self.shelf.keep_only(id, Vec::new());
-            self.forget_pictures();
+    /// The phone may be lost: this device doesn't let it in any more, or the phone hasn't reached it for
+    /// too long. So nothing that's from there stays here until the two talk to each other again.
+    pub(super) fn empty(&mut self, id: &HostId) {
+        let Some(link) = self.host(id).map(|host| host.link.clone()) else {
+            return;
+        };
+        if !self.emptied.insert(id.clone()) {
+            return;
+        }
+        let rest = self.clear_out(id, &link);
+        let id = id.clone();
+        self.spawn(rest, move |core, ()| {
+            // The user may have forgotten it in the meantime.
+            let Some(place) = core.hosts.iter().position(|host| host.id == id) else {
+                return;
+            };
+            if let Some(device) = core.hosts.remove(place).device {
+                core.connect(place, id, device);
+            }
+            core.hosts_news.note();
+            core.list_news.note();
+        });
+    }
+
+    /// Throws away everything that's from this device, also on the screen, and ends its connection. What
+    /// the user has written stays. Once the result is ready, nothing is left on the disk either.
+    pub(super) fn clear_out(
+        &mut self,
+        id: &HostId,
+        link: &Link,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        self.forget_extensions(id);
+        self.panels.retain(|panel| panel.key.session.host != *id);
+        self.talks.retain(|talk| talk.key.host != *id);
+        self.forget_ear(id);
+        self.shelf.keep_only(id, Vec::new());
+        self.forget_pictures();
+        self.tell(Show::Forgotten { host: id.clone() });
+        let end = link.end();
+        let paths = ["devices", "heard"].map(|kind| self.memory(id, kind));
+        let files = self.files.clone();
+        async move {
+            // Until then, some of it can still be written once more.
+            end.await;
+            let work = move || paths.iter().try_for_each(|path| remove(path));
+            let done = files.give(work).await;
+            if let Some(Err(error)) = done {
+                tracing::warn!("can't forget what's from a device: {error}");
+            }
         }
     }
 
     /// If Android has ended the app while the user forgot a device, something of it can still be here.
-    pub(super) fn forget_strangers(&self) {
+    pub(super) fn forget_strangers(&mut self) {
         let hosts: Vec<HostId> = self.hosts.iter().map(|host| host.id.clone()).collect();
+        let is_strange = |desk: &mut Desk| !hosts.contains(&desk.session.host);
+        for desk in self.desks.extract_if(.., is_strange) {
+            self.store.remove_draft(&desk.session, &desk.chat);
+        }
         let folders = ["talks", "devices", "heard"].map(|kind| self.store.folder().join(kind));
         let work = blocking(move || {
             for folder in folders {
@@ -216,19 +301,19 @@ impl Core {
         self.spawn(work, |_, _| {});
     }
 
-    pub(super) fn forget_old(&self) {
-        let oldest = Timestamp::now() - LONGEST_AWAY;
-        for host in self.hosts.iter().filter(|host| !host.is_connected()) {
-            let seen = host.device.as_ref().and_then(|device| device.seen);
-            if seen.is_some_and(|seen| seen < oldest) {
-                self.shelf.keep_only(&host.id, Vec::new());
-            }
-        }
+    /// Empties the devices that the phone hasn't reached for too long. Blocks for a moment.
+    pub(super) fn forget_old(&mut self) {
+        let hosts = self.hosts.iter();
+        let old = hosts.filter(|host| is_forgotten(host, self.ear(&host.id)));
+        // Android starts the app every quarter of an hour, and mostly, all of this is done already.
+        let old = old.filter(|host| self.memory(&host.id, "devices").exists());
+        let old: Vec<HostId> = old.map(|host| host.id.clone()).collect();
+        old.iter().for_each(|id| self.empty(id));
     }
 
     /// The user has left this conversation, so it's saved if there's something new in it.
     pub(super) fn keep(&mut self, session: &SessionKey) {
-        if self.locked_out.contains(&session.host) {
+        if self.emptied.contains(&session.host) {
             return;
         }
         let host = self.hosts.iter().find(|host| host.id == session.host);
@@ -282,7 +367,6 @@ mod tests {
 
     use sepulkit_desktop::link::Engine;
     use serde_json::json;
-    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -358,7 +442,7 @@ mod tests {
         let folder = folder.path().join("talks");
         fs::create_dir(&folder).unwrap();
         let engine = Engine::start().unwrap();
-        let shelf = Shelf::new(folder.clone(), &engine.connector());
+        let shelf = Shelf::new(folder.clone(), Files::new(&engine.connector()));
         let host = HostId::nobody();
         let session = |id: &str| SessionKey::new(&host, &format!("ahp-session:/{id}"));
         for id in ["a", "b", "c"] {

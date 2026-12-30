@@ -6,7 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -88,6 +88,11 @@ impl Screen {
         let name = |session: &SessionKey| session.session.clone();
         match show {
             Show::Hosts { hosts } => self.hosts = hosts,
+            // All screens about it close.
+            Show::Forgotten { .. } => {
+                self.talks.clear();
+                self.panel = message::Panel::default();
+            }
             Show::Pairing { state } => self.pairing = Some(state),
             Show::List { list } => self.list = list,
             Show::Models { models, .. } => self.models = models,
@@ -278,11 +283,32 @@ impl App {
             serde_json::from_slice(&text).unwrap()
         };
         let (now, mut known) = (read(folder), read(before));
-        for name in ["key", "addresses"] {
+        // It was in use until a moment ago, whenever that version was.
+        for name in ["key", "addresses", "last_seen"] {
             known[0][name] = now[0][name].clone();
         }
         fs::write(folder.join("remote-hosts.json"), known.to_string()).unwrap();
         self.restart();
+    }
+
+    /// All files on the phone that are from computers, and not from the user.
+    fn what_is_kept(&self) -> Vec<PathBuf> {
+        let folders = ["app/talks", "app/devices", "app/heard", PICTURES].into_iter();
+        let folders = folders.map(|name| self.folder.path().join(name));
+        let files = folders.filter_map(|folder| fs::read_dir(folder).ok());
+        files.flatten().flatten().map(|file| file.path()).collect()
+    }
+
+    fn until_nothing_is_kept(&self) {
+        let start = Instant::now();
+        loop {
+            let files = self.what_is_kept();
+            if files.is_empty() {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "it still has {files:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The user puts the phone away, and it falls asleep.
@@ -873,6 +899,9 @@ async fn the_last_conversations_are_there_without_a_connection() {
 
     // Nothing of a session stays here if it doesn't exist any more, also if it isn't among those that the
     // phone follows.
+    app.order(Order::Close {
+        session: app.key(&talk),
+    });
     for _ in 0..4 {
         let other = there.new_session(&server).await;
         app.until("the other session", |screen| {
@@ -999,34 +1028,172 @@ async fn a_lost_phone_forgets_the_conversations() {
     let (server, line) = server().await;
     let mut there = server.client().await;
     let talk = there.new_session(&server).await;
-    there
-        .ask(&talk, &prompt("Go on", &[say("A secret.")]))
-        .await;
+    let secret = prompt("A secret title", &[say("A secret.")]);
+    there.ask(&talk, &secret).await;
     for is_in_use in [true, false] {
         let mut app = App::paired(&server, &line, Rights::Full).await;
         app.open(&talk);
         app.wait_for_words(&talk, "A secret.");
+        app.order(Order::Write {
+            session: app.key(&talk),
+            text: "Half a thou".into(),
+        });
         app.put_into_the_pocket();
         app.wait_for_file("app/talks", |text| text.contains("A secret."));
+        app.wait_for_file("app/devices", |text| text.contains("A secret title"));
+        there.ask(&talk, &secret).await;
+        app.until("a notification", |screen| screen.notices.first().map(drop));
         if is_in_use {
             app.order(Order::Look { is_visible: true });
-            app.until_there();
+            app.until("the second answer", |screen| {
+                let rows = screen.talks[&talk.session].rows.iter();
+                let answers = rows.filter(|row| words(&row.content) == "A secret.");
+                (answers.count() == 2).then_some(())
+            });
         }
         fine(&mut server.sepulkit(&["devices", "revoke", "phone"]));
         app.until("that it's locked out", |screen| {
-            (screen.hosts[0].alerts == Alerts::LockedOut).then_some(())
+            let is_locked_out = screen.hosts[0].alerts == Alerts::LockedOut;
+            let is_empty = screen.list.sessions.is_empty() && screen.talks.is_empty();
+            (is_locked_out && is_empty && screen.notices.is_empty()).then_some(())
         });
-        let folder = app.folder.path().join("app/talks");
-        let is_empty = || fs::read_dir(&folder).unwrap().count() == 0;
-        wait_until("an empty folder", is_empty);
-        // It's still on the screen. Usually, that's saved when somebody leaves it.
+        app.until_nothing_is_kept();
+        // It was still on the screen. Usually, that's saved when somebody leaves it.
         app.order(Order::Look { is_visible: false });
         app.order(Order::Close {
             session: app.key(&talk),
         });
         std::thread::sleep(Duration::from_millis(300));
-        assert!(is_empty(), "it's back");
+        assert!(app.what_is_kept().is_empty(), "it's back");
+        // What the user has written isn't from there.
+        app.wait_until_saved(|text| text.contains("Half a thou"));
     }
+}
+
+/// A phone that's lost and has no network can't hear that it's locked out. So after two weeks, nothing
+/// stays. Mostly, only the computer was away for so long, and then everything comes back with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_two_weeks_nothing_of_a_computer_stays() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    there
+        .ask(&talk, &prompt("A title", &[say("An answer.")]))
+        .await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.wait_for_words(&talk, "An answer.");
+    app.order(Order::Look { is_visible: false });
+    app.wait_for_file("app/talks", |text| text.contains("An answer."));
+    app.wait_for_file("app/devices", |text| text.contains("A title"));
+    line.set(Weather::Gone);
+    line.forget();
+    for (days, is_kept) in [(13, true), (15, false)] {
+        app.end();
+        let file = app.folder.path().join("remote-hosts.json");
+        let mut known: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let seen = now.as_secs() - days * 24 * 60 * 60;
+        known[0]["last_seen"]["secs_since_epoch"] = seen.into();
+        fs::write(&file, known.to_string()).unwrap();
+        app.restart();
+        app.until("the list", |screen| {
+            let is_there = !screen.list.sessions.is_empty();
+            let is_right = screen.hosts.first()?.is_forgotten != is_kept && is_there == is_kept;
+            is_right.then_some(())
+        });
+        if !is_kept {
+            app.until_nothing_is_kept();
+        }
+    }
+    line.set(Weather::Fine);
+    app.until("everything", |screen| {
+        (!screen.hosts[0].is_forgotten && screen.list.sessions.len() == 1).then_some(())
+    });
+    app.open(&talk);
+    app.wait_for_words(&talk, "An answer.");
+    app.order(Order::Look { is_visible: false });
+    app.wait_for_file("app/talks", |text| text.contains("An answer."));
+}
+
+/// Somebody looks into a few conversations without a connection. Nobody has heard that, so later, the
+/// phone has to say that it doesn't need the first ones any more. Otherwise, they'd keep it busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_left_without_a_connection_isnt_followed() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let mut talks = Vec::new();
+    for _ in 0..5 {
+        talks.push(there.new_session(&server).await);
+    }
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.until("all sessions", |screen| {
+        (screen.list.sessions.len() == talks.len()).then_some(())
+    });
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    for talk in &talks {
+        let session = app.key(talk);
+        app.order(Order::Open {
+            session: session.clone(),
+            folder: None,
+        });
+        app.order(Order::Close { session });
+    }
+    line.set(Weather::Fine);
+    app.until_there();
+    app.until_it_rests("all of it");
+    let long = prompt(
+        "Go on",
+        &[Step {
+            pieces: 200,
+            pause: 2,
+            ..say(&"One more word. ".repeat(100))
+        }],
+    );
+    let mut passed = Vec::new();
+    for talk in [&talks[4], &talks[0]] {
+        let before = line.passed();
+        there.ask(talk, &long).await;
+        passed.push(line.passed() - before);
+    }
+    assert!(passed[1] * 4 < passed[0], "{passed:?}");
+}
+
+/// Android has ended the app while the user forgot their computer. So that isn't in the list any more, but
+/// everything about it is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_waits_for_a_computer_that_nobody_knows() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    app.send(&talk, "From long ago", When::Now);
+    app.wait_until_saved(|text| text.contains("From long ago"));
+    app.end();
+    fs::write(app.folder.path().join("remote-hosts.json"), "[]").unwrap();
+    app.restart();
+    let drafts = app.folder.path().join("app/drafts");
+    app.until_nothing_is_kept();
+    wait_until("no drafts", || {
+        fs::read_dir(&drafts).map_or(0, Iterator::count) == 0
+    });
+    line.set(Weather::Fine);
+    app.order(Order::Pair {
+        address: line.address.to_string(),
+        code: show_code(&server, Rights::Full).await,
+    });
+    app.until_paired();
+    app.open(&talk);
+    app.send(&talk, &prompt("Now", &[say("Yes.")]), When::Now);
+    app.wait_for_words(&talk, "Yes.");
+    assert_eq!(server.requests().len(), 1);
 }
 
 /// Without a connection, nobody can have seen what's new in a session.
@@ -1722,20 +1889,8 @@ async fn a_computer_can_be_paired_again() {
     let mut there = server.client().await;
     let talk = there.new_session(&server).await;
     there.ask(&talk, &prompt("Hello", &[say("One.")])).await;
-    let mut app = App::paired(&server, &line, Rights::Full).await;
-    app.open(&talk);
-    app.wait_for_words(&talk, "One.");
-    app.order(Order::Close {
-        session: app.key(&talk),
-    });
-    app.order(Order::Forget {
-        host: app.screen.hosts[0].id.clone(),
-    });
-    app.until("no computer", |screen| {
-        screen.hosts.is_empty().then_some(())
-    });
-    // There's one for the screen, and one that listens.
-    wait_until("the end of both connections", || {
+    // How many connections from other devices there are.
+    let connections = || {
         let log = server.log();
         let those = |what: &str| -> HashSet<String> {
             let lines = log.lines().filter(|line| line.contains(what));
@@ -1743,21 +1898,53 @@ async fn a_computer_can_be_paired_again() {
             let numbers = numbers.filter_map(|rest| rest.split_whitespace().next());
             numbers.map(str::to_owned).collect()
         };
-        those("a device has connected").is_subset(&those("a client has gone"))
-    });
-    let folder = app.folder.path().join("app/devices");
-    wait_until("nothing about it", || {
-        fs::read_dir(&folder).map_or(0, Iterator::count) == 0
-    });
-
-    app.screen = Screen::default();
-    app.order(Order::Pair {
-        address: line.address.to_string(),
-        code: show_code(&server, Rights::Full).await,
-    });
-    app.until_paired();
+        let connected = those("a device has connected");
+        connected.difference(&those("a client has gone")).count()
+    };
+    let mut app = App::paired(&server, &line, Rights::Full).await;
     app.open(&talk);
     app.wait_for_words(&talk, "One.");
+    for is_away in [false, true] {
+        app.order(Order::Close {
+            session: app.key(&talk),
+        });
+        if is_away {
+            line.set(Weather::Gone);
+            line.cut();
+            wait_until("no connection", || connections() == 0);
+            // The phone has let go of the conversation by now, so this waits for the computer.
+            for _ in 0..4 {
+                let session = SessionKey::fresh(&app.screen.hosts[0].id);
+                app.order(Order::Open {
+                    session: session.clone(),
+                    folder: None,
+                });
+                app.order(Order::Close { session });
+            }
+        }
+        app.order(Order::Forget {
+            host: app.screen.hosts[0].id.clone(),
+        });
+        app.until("no computer", |screen| {
+            screen.hosts.is_empty().then_some(())
+        });
+        wait_until("the end of both connections", || connections() == 0);
+        app.until_nothing_is_kept();
+
+        line.set(Weather::Fine);
+        app.screen = Screen::default();
+        app.order(Order::Pair {
+            address: line.address.to_string(),
+            code: show_code(&server, Rights::Full).await,
+        });
+        app.until_paired();
+        app.open(&talk);
+        app.wait_for_words(&talk, "One.");
+        // There's one for the screen, and one that listens.
+        wait_until("both connections", || connections() >= 2);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(connections(), 2, "one from before is back");
+    }
     let slowly = Step {
         pieces: 20,
         pause: 5,
@@ -2350,13 +2537,20 @@ async fn a_panel_works_on_the_phone() {
     app.does(&kit, tap("clear"));
     let asks = |panel: &message::Panel| panel.question.is_some();
     app.wait_for_panel("a question", asks);
-    let question = app.screen.panel.question.clone().unwrap();
-    assert!(question.contains("Forget all of it?"), "{question}");
-    app.does(&kit, Did::Answer { is_yes: false });
+    let first = app.screen.panel.question.clone().unwrap();
+    assert!(first.text.contains("Forget all of it?"), "{}", first.text);
+    let answer = |number, is_yes| Did::Answer { number, is_yes };
+    app.does(&kit, answer(first.number, false));
     app.wait_for_panel("no question", |panel| !asks(panel));
     app.does(&kit, tap("clear"));
     app.wait_for_panel("a question", asks);
-    app.does(&kit, Did::Answer { is_yes: true });
+    // A second tap still means the last one.
+    let second = app.screen.panel.question.clone().unwrap();
+    app.does(&kit, answer(first.number, true));
+    app.does(&kit, tap("tap"));
+    app.wait_for_panel_words("Last: a tap.");
+    assert_eq!(app.screen.panel.question.as_ref(), Some(&second));
+    app.does(&kit, answer(second.number, true));
     app.wait_for_panel_words("Last: nothing at all.");
 
     // The user sees at once what they've chosen.
@@ -2602,12 +2796,19 @@ async fn commands_of_extensions_work_on_the_phone() {
     app.send(&talk, "/kit.wipe  now", When::Now);
     app.until("a question", |screen| screen.asked.clone());
     app.wait_until_saved(|text| text.contains("/kit.wipe  now"));
+    // It often starts again in a pocket, and then nobody can hear anything.
+    app.restart_in_the_pocket();
+    app.order(Order::Listen { always: true });
+    app.until("the one that listens", |screen| {
+        (screen.hosts.first()?.alerts == Alerts::On).then_some(())
+    });
     app.restart();
+    app.until_there();
+    assert_eq!(app.screen.problems, [""; 0]);
+    app.open(&talk);
     let reason = app.until("a word about it", |screen| screen.problems.first().cloned());
     assert!(reason.contains("/kit.wipe  now"), "{reason}");
     app.screen.problems.clear();
-    app.until_there();
-    app.open(&talk);
     app.until("the commands again", |screen| {
         (!screen.commands.is_empty()).then_some(())
     });

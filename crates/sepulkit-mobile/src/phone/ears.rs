@@ -25,9 +25,9 @@ use sepulkit_link::{
     save,
 };
 use sepulkit_transcript::{safe, want::Want};
-use tokio::{sync::oneshot, time::sleep};
+use tokio::time::sleep;
 
-use super::{Core, Event, NAME, blocking};
+use super::{Core, Event, NAME};
 use crate::{
     bell::{self, Eyes, Heard, News},
     message::{Alerts, Notice, NoticeKind, Show},
@@ -50,7 +50,11 @@ const LONGEST_ANSWER: Duration = Duration::from_secs(60);
 /// What the phone hears from a device.
 pub(super) struct Ear {
     pub host: HostId,
+    /// Which connection for the screen belongs to it.
+    pub number: u64,
     watch: Option<Watch>,
+    /// When the device was there for the last time, as far as the one that listens knows.
+    seen: Option<Timestamp>,
     heard: Heard,
     /// Where that's saved.
     path: PathBuf,
@@ -63,8 +67,6 @@ pub(super) struct Ear {
     work: usize,
     /// The connection for the screen rests.
     rests: bool,
-    /// That one ends when this is gone.
-    _line: oneshot::Sender<()>,
 }
 
 /// A [`Watcher`], and what it has said last.
@@ -80,19 +82,20 @@ struct Watch {
 }
 
 impl Ear {
-    /// `rests` says whether the connection for the screen does. That one ends with the `line`.
-    pub fn new(host: HostId, path: PathBuf, rests: bool, line: oneshot::Sender<()>) -> Self {
+    /// The number is that of the connection for the screen, and `rests` says whether it does.
+    pub fn new(host: HostId, number: u64, path: PathBuf, rests: bool) -> Self {
         Self {
             heard: read(&path).unwrap_or_default(),
             host,
+            number,
             watch: None,
+            seen: None,
             path,
             is_saving: false,
             is_unsaved: false,
             answers: HashMap::new(),
             work: 0,
             rests,
-            _line: line,
         }
     }
 
@@ -126,15 +129,19 @@ fn read(path: &Path) -> Option<Heard> {
         .ok()
 }
 
+/// When this device was there for the last time, over whichever connection.
+pub(super) fn last_seen(host: &Host, ear: Option<&Ear>) -> Option<Timestamp> {
+    let seen = host.device.as_ref().and_then(|device| device.seen);
+    seen.max(ear.and_then(|ear| ear.seen))
+}
+
 impl Core {
-    fn ear_mut(&mut self, id: &HostId) -> Option<&mut Ear> {
-        self.ears.iter_mut().find(|ear| ear.host == *id)
+    pub(super) fn ear(&self, id: &HostId) -> Option<&Ear> {
+        self.ears.iter().find(|ear| ear.host == *id)
     }
 
-    /// Whether the phone hears when somebody is needed on this device.
-    pub(super) fn alerts(&self, id: &HostId) -> Alerts {
-        let ear = self.ears.iter().find(|ear| ear.host == *id);
-        ear.map_or(Alerts::Off, Ear::alerts)
+    fn ear_mut(&mut self, id: &HostId) -> Option<&mut Ear> {
+        self.ears.iter_mut().find(|ear| ear.host == *id)
     }
 
     /// Whether somebody looks at the app, or has done that a moment ago.
@@ -210,8 +217,8 @@ impl Core {
         let Some(device) = ear.host.device().filter(|_| is_on) else {
             return;
         };
-        self.watches += 1;
-        let number = self.watches;
+        self.connections += 1;
+        let number = self.connections;
         let folder = self.start.folder.clone();
         let version = self.start.version.clone();
         let (watcher, mut news) = Watcher::start(Way { folder, device }, NAME.into(), version);
@@ -235,20 +242,26 @@ impl Core {
     }
 
     pub(super) fn hear_watched(&mut self, id: &HostId, number: u64, news: Watched) {
-        let watch = self.ear_mut(id).and_then(|ear| ear.watch.as_mut());
+        let Some(ear) = self.ear_mut(id) else { return };
+        let watch = ear.watch.as_mut();
         let Some(watch) = watch.filter(|watch| watch.number == number) else {
             return;
         };
+        let was_there = watch.state == WatcherState::Connected;
+        if let Watched::State(state) = &news {
+            watch.state.clone_from(state);
+        }
+        if was_there || watch.state == WatcherState::Connected {
+            ear.seen = Some(Timestamp::now());
+        }
         match news {
             Watched::Busy(is_busy) => watch.is_busy = is_busy,
             Watched::State(state) => {
-                let is_locked_out = state == WatcherState::LockedOut;
-                watch.state = state;
-                if is_locked_out {
-                    self.note_lockout(id);
-                }
+                tracing::info!("listening to a device: {:?}", ear.alerts());
                 self.hosts_news.note();
-                tracing::info!("listening to a device: {:?}", self.alerts(id));
+                if state == WatcherState::LockedOut {
+                    self.empty(id);
+                }
             }
             Watched::Attention(attention) => {
                 watch.attention = Some(attention);
@@ -519,7 +532,7 @@ impl Core {
         }
         ear.is_saving = true;
         let (path, heard) = (ear.path.clone(), ear.heard.clone());
-        let write = blocking(move || {
+        let write = self.files.give(move || {
             fs::create_dir_all(path.parent().unwrap_or(&path))?;
             save::replace(&path, &serde_json::to_vec(&heard)?)
         });
@@ -536,7 +549,7 @@ impl Core {
         });
     }
 
-    /// The user doesn't want to hear anything from this device any more.
+    /// Nobody listens to this device any more, and nothing that it has said counts.
     pub(super) fn forget_ear(&mut self, id: &HostId) {
         for ear in self.ears.extract_if(.., |ear| ear.host == *id) {
             for session in ear.heard.shown() {
@@ -544,9 +557,6 @@ impl Core {
                 self.notices.remove(&session);
                 (self.show)(Show::NoticeOver { session });
             }
-            let path = ear.path;
-            self.connector
-                .spawn(async move { drop(blocking(move || fs::remove_file(path)).await) });
         }
     }
 

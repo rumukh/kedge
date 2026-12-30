@@ -554,6 +554,7 @@
       },
       "what": {
         "is": "answer",
+        "number": 3,
         "isYes": true
       }
     },
@@ -601,6 +602,7 @@
           "connection": "connecting",
           "problem": null,
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "looking",
           "need": {
@@ -620,6 +622,7 @@
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "on",
           "need": {
@@ -691,6 +694,7 @@
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "tooOld",
           "need": {
@@ -720,6 +724,7 @@
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "away",
           "need": null
@@ -732,6 +737,7 @@
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
+          "isForgotten": true,
           "version": "0.3.0",
           "alerts": "off",
           "need": null
@@ -744,6 +750,7 @@
           "connection": "lockedOut",
           "problem": null,
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "lockedOut",
           "need": null
@@ -753,6 +760,10 @@
     {
       "show": "hosts",
       "hosts": []
+    },
+    {
+      "show": "forgotten",
+      "host": "3k9q-example"
     },
     {
       "show": "list",
@@ -2817,7 +2828,10 @@
         "problem": "The extension has crashed.",
         "isOld": true,
         "failed": "There's no such file.",
-        "question": "\"Delete all?\"",
+        "question": {
+          "number": 3,
+          "text": "\"Delete all?\""
+        },
         "isRefreshing": true,
         "hearsKeys": true,
         "fields": {

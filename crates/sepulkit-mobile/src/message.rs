@@ -233,8 +233,9 @@ pub enum Did {
     },
     /// They want to see what's new.
     Refresh,
-    /// Whether they say yes to [`Panel::question`].
+    /// Whether they say yes to [`Panel::question`]. The number says to which one.
     Answer {
+        number: u64,
         is_yes: bool,
     },
     /// They have read [`Panel::failed`].
@@ -271,6 +272,9 @@ pub struct Seen {
 pub enum Show {
     /// All devices that are paired with this phone.
     Hosts { hosts: Vec<Host> },
+    /// Nothing that's from this device stays on the phone, also not on the screen. The user has forgotten
+    /// it, or the phone may be lost.
+    Forgotten { host: HostId },
     /// How pairing with another device goes.
     Pairing { state: Pairing },
     /// The whole list of sessions.
@@ -394,12 +398,21 @@ pub struct Panel {
     /// Why the last thing that the user wanted didn't work.
     pub failed: Option<String>,
     /// The extension wants to know something before it does what the user wants.
-    pub question: Option<String>,
+    pub question: Option<Question>,
     pub is_refreshing: bool,
     /// The extension wants to know which keys the user presses.
     pub hears_keys: bool,
     /// What's in the fields, by their IDs.
     pub fields: BTreeMap<String, Field>,
+}
+
+/// What an extension asks in a panel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Question {
+    /// Another one for each question.
+    pub number: u64,
+    pub text: String,
 }
 
 /// Some rows of a panel. Those of long lists only come when somebody is about to see them.
@@ -456,6 +469,8 @@ pub struct Host {
     pub problem: Option<String>,
     /// When it was there for the last time, in milliseconds since 1970.
     pub seen: Option<i64>,
+    /// That's so long ago that nothing from there is kept here any more.
+    pub is_forgotten: bool,
     /// Its version of Sepulkit.
     pub version: Option<String>,
     pub alerts: Alerts,

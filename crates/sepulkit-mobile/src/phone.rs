@@ -14,7 +14,7 @@ mod start;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    io,
     path::PathBuf,
     sync::{
         Arc,
@@ -51,15 +51,18 @@ use sepulkit_link::{
 use sepulkit_transcript::want::Want;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
-    },
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::spawn_blocking,
     time::{sleep, sleep_until, timeout},
 };
 
-use self::{commands::Unsure, ears::Ear, images::Added, panels::Offers, shelf::Shelf};
+use self::{
+    commands::Unsure,
+    ears::{Ear, last_seen},
+    images::Added,
+    panels::Offers,
+    shelf::{Files, Shelf, is_forgotten},
+};
 use crate::{
     desk::Desk,
     list::{self, Wanted},
@@ -118,7 +121,8 @@ impl Phone {
         let last_word = show.clone();
         let engine = Engine::start()?;
         let app = start.folder.join("app");
-        let shelf = Shelf::new(app.join("talks"), &engine.connector());
+        let files = Files::new(&engine.connector());
+        let shelf = Shelf::new(app.join("talks"), files.clone());
         let store = Store::new(app)?;
         let (events, queue) = unbounded_channel();
         let turns = Arc::<AtomicU64>::default();
@@ -130,9 +134,11 @@ impl Phone {
             events: events.clone(),
             connector: engine.connector(),
             store,
+            files,
             shelf,
             state: State::default(),
             desks: Vec::new(),
+            has_list: false,
             hosts: Vec::new(),
             ears: Vec::new(),
             talks: Vec::new(),
@@ -144,14 +150,14 @@ impl Phone {
             checks: 0,
             has_checked: false,
             is_awake: false,
-            watches: 0,
+            connections: 0,
             looks: 0,
             loading: HashSet::new(),
             loaded: 0,
             with_extensions: HashSet::new(),
             offers: HashMap::new(),
             unsure: HashMap::new(),
-            locked_out: HashSet::new(),
+            emptied: HashSet::new(),
             panels: Vec::new(),
             wanted: Wanted::default(),
             notices: HashMap::new(),
@@ -199,7 +205,8 @@ impl Drop for Phone {
 
 enum Event {
     Order(Order),
-    Host(HostId, Box<Update>),
+    /// What a device says. The number says over which connection.
+    Host(HostId, u64, Box<Update>),
     /// What a device needs the user for. The number says who has heard it.
     Watched(HostId, u64, Watched),
     /// Some work is done, and this is what follows from it.
@@ -214,11 +221,15 @@ struct Core {
     events: UnboundedSender<Event>,
     connector: Connector,
     store: Store,
+    /// For everything that's from a device. What the user has written is in the `store`.
+    files: Files,
     shelf: Shelf,
     /// Where the user was in each conversation.
     state: State,
     desks: Vec<Desk>,
     known: Known,
+    /// Whether the list of devices could be read. Before that, nobody has forgotten one.
+    has_list: bool,
     hosts: Vec<Host>,
     /// One for each of them.
     ears: Vec<Ear>,
@@ -239,8 +250,8 @@ struct Core {
     has_checked: bool,
     /// Whether the phone has to stay awake, as far as Kotlin knows.
     is_awake: bool,
-    /// How many have listened to devices since the start.
-    watches: u64,
+    /// How many connections there were since the start.
+    connections: u64,
     /// How often the user has asked for folders, and how often they've got an answer.
     looks: u64,
     /// The images that are on their way here.
@@ -252,8 +263,8 @@ struct Core {
     offers: HashMap<HostId, Offers>,
     /// The commands of extensions that need a yes first.
     unsure: HashMap<u64, Unsure>,
-    /// These don't let this phone in any more, maybe because it's lost.
-    locked_out: HashSet<HostId>,
+    /// Nothing of what's on these stays here, because the phone may be lost, see [`Core::empty`].
+    emptied: HashSet<HostId>,
     /// The panels that were open lately. The last one comes first.
     panels: Vec<Panel>,
     wanted: Wanted,
@@ -299,7 +310,13 @@ impl Core {
     fn take(&mut self, event: Event) {
         match event {
             Event::Order(order) => self.obey(order),
-            Event::Host(id, update) => self.hear(&id, *update),
+            Event::Host(id, number, update) => {
+                let mut ears = self.ears.iter();
+                // What's from an earlier one can still have been on its way.
+                if ears.any(|ear| ear.host == id && ear.number == number) {
+                    self.hear(&id, *update);
+                }
+            }
             Event::Watched(id, number, news) => self.hear_watched(&id, number, news),
             Event::Then(then) => then(self),
         }
@@ -327,7 +344,7 @@ impl Core {
         if self.hosts_news.take(now) {
             let hosts = self.hosts.iter();
             let hosts: Vec<_> = hosts
-                .map(|host| show_host(host, self.alerts(&host.id), now))
+                .map(|host| show_host(host, self.ear(&host.id), now))
                 .collect();
             if self.told_hosts.as_ref() != Some(&hosts) {
                 self.told_hosts = Some(hosts.clone());
@@ -605,12 +622,12 @@ impl Core {
 
     /// Does something that the user wants. If it doesn't work, they hear why.
     fn try_to(&self, work: impl Future<Output = Result<(), Failure>> + Send + 'static) {
-        self.spawn(work, |core, done| {
-            if let Err(problem) = done {
-                core.tell(Show::Problem {
-                    text: problem.to_string(),
-                });
-            }
+        self.spawn(work, |core, done| match done {
+            // They know why there's no connection any more, see `clear_out`.
+            Ok(()) | Err(Failure::Closed) => {}
+            Err(problem) => core.tell(Show::Problem {
+                text: problem.to_string(),
+            }),
         });
     }
 
@@ -644,19 +661,7 @@ impl Core {
         self.state = loaded.state;
         for mut saved in loaded.drafts {
             store::load_images(self.store.folder(), &mut saved.draft);
-            let had_orders = !saved.orders.is_empty();
-            let desk = Desk::unpack(saved);
-            if had_orders {
-                self.store.save_draft(desk.pack());
-                let line = desk.line();
-                self.tell(Show::Problem {
-                    text: format!(
-                        "The app was closed before an extension was done with this: \"{line}\". It's in \
-                         the prompt again, so send it once more if that's necessary."
-                    ),
-                });
-            }
-            self.desks.push(desk);
+            self.desks.push(Desk::unpack(saved));
         }
         self.store.started_well();
         self.make_room();
@@ -693,11 +698,12 @@ impl Core {
     }
 
     fn set_devices(&mut self, devices: &[known::Device]) {
+        self.has_list = true;
         let is_there = |id: &HostId| devices.iter().any(|it| HostId::of(&it.id()) == *id);
         let gone = self.hosts.extract_if(.., |host| !is_there(&host.id));
-        let gone: Vec<HostId> = gone.map(|host| host.id).collect();
-        for id in gone {
-            self.has_forgotten(&id);
+        let gone: Vec<Host> = gone.collect();
+        for host in gone {
+            self.has_forgotten(&host);
         }
         for device in devices {
             let id = HostId::of(&device.id());
@@ -708,34 +714,22 @@ impl Core {
                 }
                 continue;
             }
-            self.connect(id, device);
+            self.connect(self.hosts.len(), id, device);
         }
         self.hosts_news.note();
         self.list_news.note();
     }
 
     /// The user doesn't want anything from this device any more, so nothing of it stays here.
-    fn has_forgotten(&mut self, id: &HostId) {
-        // If the two are paired again, everything has to come over the new connection.
-        self.talks
-            .retain(|talk| talk.key.host != *id || talk.is_open);
-        for talk in self.talks.iter_mut().filter(|talk| talk.key.host == *id) {
-            talk.is_followed = false;
-            talk.trouble = Some(Trouble::Gone);
-            talk.about.note();
-        }
-        for mut desk in self.desks.extract_if(.., |it| it.session.host == *id) {
+    fn has_forgotten(&mut self, host: &Host) {
+        for mut desk in self.desks.extract_if(.., |it| it.session.host == host.id) {
             // Otherwise, prompts from long ago would go out if the two are paired again.
             desk.outbox.give_back();
             self.store.remove_draft(&desk.session, &desk.chat);
         }
-        let memory = self.memory(id, "devices");
-        self.spawn(blocking(move || fs::remove_file(memory)), |_, _| {});
-        self.shelf.keep_only(id, Vec::new());
-        self.forget_pictures();
-        self.locked_out.remove(id);
-        self.forget_ear(id);
-        self.forget_extensions(id);
+        self.emptied.remove(&host.id);
+        let rest = self.clear_out(&host.id, &host.link);
+        self.spawn(rest, |_, ()| {});
     }
 
     /// Where the app remembers something about a device: in `devices` which sessions it has, and in
@@ -745,7 +739,8 @@ impl Core {
         self.store.folder().join(kind).join(name)
     }
 
-    fn connect(&mut self, id: HostId, device: Device) {
+    /// Looks for this device from now on. It gets this place among the others.
+    fn connect(&mut self, place: usize, id: HostId, device: Device) {
         let Some(there) = id.device() else { return };
         let options = Options {
             to: Target::There(Way {
@@ -761,19 +756,17 @@ impl Core {
         // Android may only have started the app to find out whether somebody is needed.
         let rests = !self.is_here(Instant::now());
         link.pause(rests);
-        let (line, mut end) = oneshot::channel();
-        let ear = Ear::new(id.clone(), self.memory(&id, "heard"), rests, line);
-        self.ears.push(ear);
-        self.hosts.push(Host::there(id.clone(), link, device));
+        self.connections += 1;
+        let number = self.connections;
+        let heard = self.memory(&id, "heard");
+        self.ears.push(Ear::new(id.clone(), number, heard, rests));
+        let host = Host::there(id.clone(), link, device);
+        self.hosts.insert(place, host);
         let events = self.events.clone();
         self.connector.spawn(async move {
-            loop {
-                let update = tokio::select! {
-                    update = updates.recv() => update,
-                    _ = &mut end => return,
-                };
-                let Some(update) = update else { return };
-                if events.send(Event::Host(id.clone(), update.into())).is_err() {
+            while let Some(update) = updates.recv().await {
+                let event = Event::Host(id.clone(), number, update.into());
+                if events.send(event).is_err() {
                     return;
                 }
             }
@@ -841,7 +834,7 @@ impl Core {
         }
         self.hear_news(id, news);
         if is_welcome {
-            self.locked_out.remove(id);
+            self.emptied.remove(id);
             self.tell_seen(id);
             self.deliver_all(id);
         }
@@ -852,7 +845,7 @@ impl Core {
             match news {
                 News::Connection => {
                     if self.host(id).is_some_and(Host::is_locked_out) {
-                        self.note_lockout(id);
+                        self.empty(id);
                     }
                     self.hosts_news.note();
                     self.list_news.note();
@@ -967,12 +960,7 @@ impl Core {
         talk.told = None;
         talk.about.note();
         talk.show_from_start();
-        let desk = self.desks.iter().find(|desk| desk.session == session);
-        let text = desk.map(|desk| desk.text.clone());
-        self.tell(Show::Draft {
-            session: session.clone(),
-            text: text.unwrap_or_default(),
-        });
+        self.tell_draft(&session);
         self.tell_attached(&session, None);
         self.follow_extensions(&session.host);
         self.follow(&session);
@@ -984,6 +972,30 @@ impl Core {
             self.tell(Show::NoticeOver { session });
         }
         self.tidy_up();
+    }
+
+    /// Says what the user was writing there the last time.
+    fn tell_draft(&mut self, session: &SessionKey) {
+        let desk = self.desks.iter_mut().find(|desk| desk.session == *session);
+        let (lost, text) = desk.map_or_else(Default::default, |desk| {
+            (desk.find_lost(), desk.text.clone())
+        });
+        self.tell(Show::Draft {
+            session: session.clone(),
+            text,
+        });
+        if lost.is_empty() {
+            return;
+        }
+        // They hear it here and not at the start: that's often in a pocket, and nobody is there to hear it.
+        self.draft_changed(session);
+        let lost = lost.join("\", \"");
+        self.tell(Show::Problem {
+            text: format!(
+                "The app was closed before an extension was done with this: \"{lost}\". It's in the \
+                 prompt again, so send it once more if that's necessary."
+            ),
+        });
     }
 
     /// Asks the host for everything about a session, and for what changes in it.
@@ -1142,10 +1154,18 @@ impl Core {
         &mut self.desks[index]
     }
 
-    /// Saves what the user has written in a conversation, and brings what they have sent to the host.
-    fn desk_changed(&mut self, session: &SessionKey) {
+    /// Saves what the user has written in a conversation, unless they have just forgotten its device.
+    fn save_desk(&mut self, session: &SessionKey) {
+        if self.has_list && self.host(&session.host).is_none() {
+            return self.desks.retain(|desk| desk.session != *session);
+        }
         let saved = self.desk(session).pack();
         self.store.save_draft(saved);
+    }
+
+    /// The same, and brings what they have sent to the host.
+    fn desk_changed(&mut self, session: &SessionKey) {
+        self.save_desk(session);
         self.list_news.note();
         self.deliver(session);
         if let Some(talk) = self.talk(session) {
@@ -1159,8 +1179,7 @@ impl Core {
     }
 
     fn draft_changed(&mut self, session: &SessionKey) {
-        let saved = self.desk(session).pack();
-        self.store.save_draft(saved);
+        self.save_desk(session);
         // A new session is in the list as soon as there's something in it.
         self.list_news.note();
     }
@@ -1318,7 +1337,7 @@ fn set_around(talk: &mut Talk, host: &Host) {
     talk.set_around(host.place(), !host.can_change(), models.collect());
 }
 
-fn show_host(host: &Host, alerts: Alerts, now: Instant) -> message::Host {
+fn show_host(host: &Host, ear: Option<&Ear>, now: Instant) -> message::Host {
     use sepulkit_desktop::link::Connection as State;
     let device = host.device.as_ref();
     let (connection, problem) = match &host.connection {
@@ -1329,7 +1348,7 @@ fn show_host(host: &Host, alerts: Alerts, now: Instant) -> message::Host {
         State::Lost { .. } if host.is_there(now) => (Connection::Connecting, None),
         State::Lost { .. } => (Connection::Away, None),
     };
-    let seen = device.and_then(|device| device.seen);
+    let seen = last_seen(host, ear);
     let about = host.about.as_ref();
     message::Host {
         id: host.id.clone(),
@@ -1339,8 +1358,9 @@ fn show_host(host: &Host, alerts: Alerts, now: Instant) -> message::Host {
         connection,
         problem,
         seen: seen.map(|seen| seen.as_millisecond()),
+        is_forgotten: is_forgotten(host, ear),
         version: about.map(|about| about.identity.version.clone()),
-        alerts,
+        alerts: ear.map_or(Alerts::Off, Ear::alerts),
         need: need(host, now),
     }
 }

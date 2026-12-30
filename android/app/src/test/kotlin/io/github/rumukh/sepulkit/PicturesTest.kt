@@ -40,6 +40,7 @@ import io.github.rumukh.sepulkit.ui.look
 import java.io.File
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
 import org.junit.Rule
 import org.junit.Test
@@ -116,6 +117,16 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             val seen = System.currentTimeMillis() - 7 * 60_000
             val hosts = phone.hosts!!.map { it.copy(connection = Connection.Away, seen = seen) }
             return phone.apply { take(Show.Hosts(hosts)) }
+        }
+
+        /** One computer has locked the phone out, and the other one wasn't there for weeks. */
+        private fun phoneWithNothingLeft(): Phone {
+            val phone = phone()
+            val (server, laptop) = phone.hosts!!
+            val locked = server.copy(connection = Connection.LockedOut, alerts = Alerts.LockedOut)
+            val seen = System.currentTimeMillis() - 20.days.inWholeMilliseconds
+            phone.take(Show.Hosts(listOf(locked, laptop.copy(seen = seen, isForgotten = true))))
+            return phone.apply { take(Show.List(Sessions())) }
         }
 
         /** Somebody has deleted the session at the computer while the user was writing. */
@@ -225,6 +236,8 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
                             SessionsScreen(it, {}, {}, {}, {}, {})
                         },
+                    "nothing-left" to
+                        Screen(::phoneWithNothingLeft) { SessionsScreen(it, {}, {}, {}, {}, {}) },
                     "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
                     "folders" to Screen({ phone() }) { FolderScreen(it, recentFolders) },
                     "folder" to Screen({ phone() }) { FolderScreen(it, oneFolder) },
@@ -271,7 +284,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "share" to
                         Screen({ phone() }) {
                             val text = "https://example.com/why-caches-are-slow"
-                            ShareScreen(it, Shared("Why caches are slow\n$text", listOf("a", "b")), {}, {})
+                            ShareScreen(it, Shared("Why caches are slow\n$text", listOf("a", "b")), {}, {}, {})
                         },
                     "extensions" to
                         Screen({ phone() }) {

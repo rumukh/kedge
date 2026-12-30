@@ -261,8 +261,10 @@ fun absence(host: Host): String? =
 @Composable
 private fun Missing(host: Host, showDevices: () -> Unit) {
     val seen = host.seen?.takeIf { host.connection == Connection.Away }
-    val last = seen?.let { "Last seen: ${time(it, System.currentTimeMillis())}" }
-    val text = listOfNotNull(absence(host), last).joinToString(" ")
+    val last = seen?.let { "Last seen: ${time(it, System.currentTimeMillis())}." }
+    // It can be that the phone is lost, and that it can't hear that.
+    val rest = "After such a long time, this phone doesn't keep its sessions. They come back with it."
+    val text = listOfNotNull(absence(host), last, rest.takeIf { host.isForgotten }).joinToString(" ")
     Row(
         Modifier.fillMaxWidth()
             .clickable(onClick = showDevices)

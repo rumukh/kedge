@@ -47,8 +47,8 @@ needs for that is in [Sepulkit on a server](server.md).
 - **A later version:** the settings can look for one, and only do that when you want it. If a computer
   has a later version than the app, the list says so.
 - **A lost phone** is locked out with `sepulkit devices revoke NAME` on the computer. As soon as the phone
-  notices that, it forgets the conversations of that computer. If it wasn't locked, read [A lost
-  device](server.md#a-lost-device).
+  notices that, it forgets everything that it knows from that computer. It also does that if it can't reach
+  a computer for two weeks. If it wasn't locked, read [A lost device](server.md#a-lost-device).
 
 The rest of this page is for whoever works on the app.
 

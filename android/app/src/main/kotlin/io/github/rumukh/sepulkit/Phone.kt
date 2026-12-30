@@ -66,6 +66,9 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** What an agent has made for the user to look at. Whoever says so takes it away. */
     var suggested: Show.Suggested? by mutableStateOf(null)
 
+    /** Nothing from these devices stays on the screen. Whoever has made sure of that takes them away. */
+    val forgotten = mutableStateListOf<String>()
+
     /** The last one that was looked at is at the end. */
     private val conversations = LinkedHashMap<SessionKey, Conversation>()
 
@@ -110,6 +113,21 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
         if (others > 0) screens[session] = others else send(Order.Close(session))
     }
 
+    /** Nothing from there stays here. What the user has written there isn't from there. */
+    private fun forget(host: String) {
+        for (conversation in conversations.values.filter { it.key.host == host }) {
+            conversation.save()
+            // A screen can still show it for a moment.
+            conversation.clear()
+            if (conversation.key !in screens) conversations.remove(conversation.key)
+        }
+        opened.values.filter { it.key.session.host == host }.forEach(Panel::clear)
+        pictures.forget()
+        extensions.remove(host)
+        folders = folders?.takeIf { it.host != host }
+        forgotten += host
+    }
+
     /** What the user has written for a session that doesn't exist any more goes to another one. */
     fun moveDraft(from: SessionKey, to: SessionKey) {
         conversations.remove(from)
@@ -138,6 +156,7 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     fun take(show: Show) {
         when (show) {
             is Show.Hosts -> hosts = show.hosts
+            is Show.Forgotten -> forget(show.host)
             is Show.Pairing -> pairing = show.state
             is Show.List -> sessions = show.list
             is Show.Models -> models[show.host] = show.models
@@ -203,7 +222,6 @@ class Conversation(
     /** Where the user was the last time. The view has to go there before it shows anything. */
     var place: Place? by mutableStateOf(null)
 
-
     /** The next change is what the user wants to see. */
     private var staysHere = false
 
@@ -228,6 +246,14 @@ class Conversation(
 
     /** What the user looks at in full size. */
     var viewed: Viewed? by mutableStateOf(null)
+
+    /** Nothing of what was said here stays. */
+    fun clear() {
+        rows.clear()
+        ready.clear()
+        about = null
+        viewed = null
+    }
 
     /** The user has written this the last time. */
     fun start(text: String) {

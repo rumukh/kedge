@@ -57,7 +57,7 @@ class NoticesTest {
         fun say(vararg hosts: Pair<String, Alerts>): String =
             Listening.describe(
                 hosts.map { (name, alerts) ->
-                    Host("id", name, null, true, Connection.Away, null, null, null, alerts)
+                    Host("id", name, null, true, Connection.Away, null, null, false, null, alerts)
                 }
             )
         val (on, away) = Alerts.On to Alerts.Away

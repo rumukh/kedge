@@ -56,14 +56,14 @@ impl Core {
     }
 
     pub(super) fn run_command(&mut self, command: Command, confirmed: Option<Confirmation>) {
-        let host = self.host(&command.session.host);
+        let Some(host) = self.host(&command.session.host) else {
+            let text = "This device isn't paired any more.".into();
+            return self.tell(Show::Problem { text });
+        };
         // Unlike a prompt, it doesn't wait for a connection. By then, nobody would expect it any more.
-        let refusal = host.map(|host| host.refusal(Instant::now()));
-        let refusal = refusal.unwrap_or_else(|| Some("This device isn't paired any more.".into()));
-        if let Some(text) = refusal {
+        if let Some(text) = host.refusal(Instant::now()) {
             return self.give_back(&command, text);
         }
-        let Some(host) = host else { return };
         let door = Door::new(host.link.clone());
         let request = RunCommand {
             id: Uuid::new_v4(),
@@ -130,6 +130,10 @@ impl Core {
 
     /// Nothing has come of it, so the user has their text again.
     fn give_back(&mut self, command: &Command, problem: String) {
+        if self.host(&command.session.host).is_none() {
+            // They have forgotten the device in the meantime.
+            return;
+        }
         let desk = self.desk(&command.session);
         desk.is_over(command.id);
         desk.put_back(&command.written.as_str().into());
