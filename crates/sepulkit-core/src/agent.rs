@@ -67,11 +67,14 @@
 //! its turns fail.
 //!
 //! Only the user can take over what somebody else does here. They do so if they steer its turn, or say
-//! something after they've stopped it, or right after it has failed. From then on, everything is theirs that
-//! it has left, or that still comes for it. What's only waiting until the model can be reached again isn't
-//! over, so nobody takes that over. Another agent can't do any of this. Whatever [it writes](Prompt::from_agent)
-//! waits for the end of the turn, unless it's about the same work, and doesn't bring back what the user has
-//! stopped.
+//! something after they've stopped it, or right after it has failed. That comes before everything else, and
+//! from then on, everything is theirs that it has left, or that still comes for it. What's only waiting until
+//! the model can be reached again isn't over, so nobody takes that over.
+//!
+//! Another [agent](Prompt::from_agent) can't do any of this. What it writes waits for the end of the turn,
+//! unless it's about the same work, and brings nothing back that the user has stopped. If it's about a work of
+//! others that they've stopped, it waits until they say something. If it's about their own, it starts, and
+//! whatever they've stopped stays behind as a work of its own.
 //!
 //! # Trouble with the server
 //!
