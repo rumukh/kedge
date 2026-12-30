@@ -163,6 +163,7 @@ fn no_page_leads_into_the_own_network() {
     let done = end(start(command.env("http_proxy", &site.address)));
     assert_eq!(done.out, "The router starts again.\n");
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn another_device_looks_something_up_from_here() {
     let (server, line) = pair::supervised_server().await;
