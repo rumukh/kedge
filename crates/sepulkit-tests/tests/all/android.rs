@@ -384,6 +384,10 @@ async fn somebody_starts_a_session() {
     let phone = Phone::with_new_app();
     phone.allow_everything();
     phone.pair(&there, &line, "At once").await;
+    phone.tap("Settings");
+    // The screen is still there for the second one, and there's nothing behind the list.
+    let (x, y) = phone.find("Back").middle;
+    phone.shell([format!("input tap {x} {y}; input tap {x} {y}").as_str()]);
     phone.tap("New session");
     let project = server.project();
     phone.tap(&project.file_name().unwrap().to_string_lossy());

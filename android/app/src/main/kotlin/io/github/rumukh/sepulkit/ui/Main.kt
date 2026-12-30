@@ -58,6 +58,24 @@ sealed interface Screen : NavKey {
     @Serializable data object Licences : Screen
 }
 
+/**
+ * Where [place] leads. A screen that fades out still takes taps for a moment. By then, it isn't the last
+ * of the [places] any more, and only that one leads anywhere. Otherwise, two quick taps would go back
+ * twice, and after the first screen, there's nothing left to show.
+ */
+class From(private val places: MutableList<NavKey>, private val place: Screen) {
+    val isLast: Boolean
+        get() = places.last() == place
+
+    fun to(next: Screen) {
+        if (isLast) places += next
+    }
+
+    fun back() {
+        if (isLast && places.size > 1) places.removeAt(places.lastIndex)
+    }
+}
+
 /** [wanted] is what the user wants to see now, wherever they are. After that, [hasShown] is called. */
 @Composable
 fun Main(
@@ -72,10 +90,7 @@ fun Main(
 ) {
     val first = remember { listOfNotNull(Screen.Sessions, wanted?.let { Screen.Conversation(it) }) }
     val places = rememberNavBackStack(*first.toTypedArray())
-    val back: () -> Unit = { places.removeLastOrNull() }
-    val chooseHow: () -> Unit = { places.add(Screen.Hear) }
-    val showSettings: () -> Unit = { places.add(Screen.Settings) }
-    val showDevices: () -> Unit = { places.add(Screen.Devices) }
+    val from = @Composable { place: Screen -> remember(place) { From(places, place) } }
     val hasStopped = { background.pulse.silence != null }
     val hear = { hears: Hears ->
         wishes.hear(hears)
@@ -100,55 +115,71 @@ fun Main(
         } else {
             NavDisplay(
                 places,
-                onBack = back,
+                onBack = { if (places.size > 1) places.removeAt(places.lastIndex) },
                 entryProvider =
                     entryProvider {
-                        entry<Screen.Sessions> {
+                        entry<Screen.Sessions> { place ->
+                            val from = from(place)
+                            val showDevices = { from.to(Screen.Devices) }
+                            val showSettings = { from.to(Screen.Settings) }
                             SessionsScreen(
                                 phone,
-                                open = { places.add(Screen.Conversation(it)) },
+                                open = { from.to(Screen.Conversation(it)) },
                                 showDevices = showDevices,
-                                pair = { places.add(Screen.Pair) },
+                                pair = { from.to(Screen.Pair) },
                                 showSettings = showSettings,
-                                start = { places.add(Screen.Folder(null)) },
+                                start = { from.to(Screen.Folder(null)) },
                             ) {
+                                val chooseHow = { from.to(Screen.Hear) }
                                 News(phone, wishes, background.pulse, chooseHow, showDevices, showSettings)
                             }
                         }
                         entry<Screen.Conversation> { place ->
+                            val from = from(place)
                             ConversationScreen(
                                 phone,
                                 place.session,
                                 place.folder,
-                                back,
-                                chooseFolder = { places.add(Screen.Folder(place.session)) },
-                                showPanel = { places.add(Screen.Panel(it)) },
+                                from::back,
+                                chooseFolder = { from.to(Screen.Folder(place.session)) },
+                                showPanel = { from.to(Screen.Panel(it)) },
                             )
                         }
-                        entry<Screen.Panel> { place -> PanelScreen(phone, place.panel, back) }
+                        entry<Screen.Panel> { place ->
+                            PanelScreen(phone, place.panel, from(place)::back)
+                        }
                         entry<Screen.Folder> { place ->
-                            FolderScreen(phone, place.session, back) { session, folder ->
-                                while (places.size > 1) places.removeAt(places.lastIndex)
-                                places += Screen.Conversation(session, folder)
+                            val from = from(place)
+                            FolderScreen(phone, place.session, from::back) { session, folder ->
+                                // If it's for another folder of this session, the user is back there already.
+                                val isThere = (places.last() as? Screen.Conversation)?.session == session
+                                if (from.isLast || isThere) {
+                                    while (places.size > 1) places.removeAt(places.lastIndex)
+                                    places += Screen.Conversation(session, folder)
+                                }
                             }
                         }
-                        entry<Screen.Devices> {
-                            DevicesScreen(phone, back) { places.add(Screen.Pair) }
+                        entry<Screen.Devices> { place ->
+                            val from = from(place)
+                            DevicesScreen(phone, from::back) { from.to(Screen.Pair) }
                         }
-                        entry<Screen.Pair> {
-                            PairScreen(phone, back, back)
+                        entry<Screen.Pair> { place ->
+                            val from = from(place)
+                            PairScreen(phone, from::back, from::back)
                         }
-                        entry<Screen.Hear> {
-                            HearScreen(wishes.hears, phone.hosts.orEmpty(), hasStopped(), hear, back)
-                        }
-                        entry<Screen.Settings> {
+                        entry<Screen.Hear> { place ->
                             val hosts = phone.hosts.orEmpty()
-                            val showLicences: () -> Unit = { places.add(Screen.Licences) }
+                            HearScreen(wishes.hears, hosts, hasStopped(), hear, from(place)::back)
+                        }
+                        entry<Screen.Settings> { place ->
+                            val from = from(place)
+                            val hosts = phone.hosts.orEmpty()
+                            val showLicences = { from.to(Screen.Licences) }
                             SettingsScreen(
-                                wishes, updates, hosts, hasStopped(), hasLock(), hear, showLicences, back,
+                                wishes, updates, hosts, hasStopped(), hasLock(), hear, showLicences, from::back,
                             )
                         }
-                        entry<Screen.Licences> { LicencesScreen(back) }
+                        entry<Screen.Licences> { place -> LicencesScreen(from(place)::back) }
                     },
             )
         }
