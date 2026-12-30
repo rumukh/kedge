@@ -2736,31 +2736,40 @@ fn nobody_goes_on_with_what_the_user_has_taken_over() {
 /// of it has ever run, so it stays and says why. Somebody else can let it go on, with a new prompt.
 #[test]
 fn a_reminder_of_a_lost_device_that_waits_in_line_stays() {
-    let laptop = GrantId(Uuid::from_u128(1));
-    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
-    let new = world.new_one("a", "today at 13:00", |extra| {
-        extra.session = Some("ahp-session:/one".into());
-    });
-    let by = Some(laptop);
-    let new = Event::Add(Box::new(New { by, ..new }));
-    world.tell(new).unwrap();
-    let run = due(&mut world, "2027-01-04T13:00");
-    hear(&mut world, run, News::Given(Some(Waits::Turn)));
-    assert!(world.one().needs(laptop));
-    let prompt = world.one().runs[0].prompt;
-    world.host.step(world.now, Event::TakeBack(laptop)).unwrap();
-    // Its session takes the prompt away.
-    hear(&mut world, run, ended(End::Cancelled));
-    world.host.step(world.now, Event::Tick).unwrap();
-    assert_eq!(world.one().problem.as_deref(), Some(NOT_ANY_MORE));
+    // Its session takes the prompt away, and may even notice it first.
+    for is_session_first in [false, true] {
+        let laptop = GrantId(Uuid::from_u128(1));
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        let new = world.new_one("a", "today at 13:00", |extra| {
+            extra.session = Some("ahp-session:/one".into());
+        });
+        let by = Some(laptop);
+        let new = Event::Add(Box::new(New { by, ..new }));
+        world.tell(new).unwrap();
+        let run = due(&mut world, "2027-01-04T13:00");
+        hear(&mut world, run, News::Given(Some(Waits::Turn)));
+        assert!(world.one().needs(laptop));
+        let prompt = world.one().runs[0].prompt;
+        let is_lost = |world: &mut World| {
+            world.host.step(world.now, Event::TakeBack(laptop)).unwrap();
+        };
+        if is_session_first {
+            hear(&mut world, run, News::TakenBack);
+            hear(&mut world, run, ended(End::Cancelled));
+            is_lost(&mut world);
+        } else {
+            is_lost(&mut world);
+            hear(&mut world, run, News::TakenBack);
+            hear(&mut world, run, ended(End::Cancelled));
+        }
+        world.host.step(world.now, Event::Tick).unwrap();
+        assert_eq!(world.one().problem.as_deref(), Some(NOT_ANY_MORE));
 
-    let actions = go_on(&mut world);
-    assert_eq!(actions, [Action::Start("a".into(), run)]);
-    assert_ne!(
-        world.one().runs[0].prompt,
-        prompt,
-        "that one can't come back"
-    );
+        let actions = go_on(&mut world);
+        assert_eq!(actions, [Action::Start("a".into(), run)]);
+        let new = world.one().runs[0].prompt;
+        assert_ne!(new, prompt, "that one can't come back");
+    }
 }
 
 /// It has reached its limit, is over, and has left something. The next host has to tell its session that

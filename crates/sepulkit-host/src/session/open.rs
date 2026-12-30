@@ -456,6 +456,9 @@ impl Open {
         });
         let lost: Vec<_> = lost.collect();
         tracing::info!(session = %self.id, ?under_way, "a device may not do this any more");
+        // Otherwise, a run that has only been waiting would just be over.
+        let prompts = under_way.iter().flat_map(|it| &it.prompts);
+        prompts.for_each(|prompt| self.tell(*prompt, automations::News::TakenBack));
         let input = Input::TakeBack(grants);
         match stops {
             true => self.interrupt(input),

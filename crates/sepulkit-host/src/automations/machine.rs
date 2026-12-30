@@ -400,6 +400,9 @@ pub enum News {
     },
     /// It can't run, and it never has.
     Refused(String),
+    /// Its prompt was waiting there, and whoever has wanted it may not do that any more. So it's gone, and it
+    /// can't come back.
+    TakenBack,
     /// Its session can't take any prompt any more, neither this one nor the next.
     Gone(String),
 }
@@ -751,8 +754,7 @@ impl Automation {
         let is_lost = self.needs(grant);
         for run in self.runs.iter_mut().filter(|run| run.by == Some(grant)) {
             if run.waits_in_line() {
-                // Its prompt is taken away there, and can't come back. If somebody else wants it to go on,
-                // that's a new one.
+                // See [`News::TakenBack`]. The session may only find out later.
                 run.started = None;
                 run.prompt = PromptId::new();
                 run.end(stopped(now));
@@ -1196,6 +1198,11 @@ impl Automation {
                 self.end_run(id, ended);
             }
             News::Refused(problem) => self.lose_run(now, id, problem),
+            News::TakenBack => {
+                // If somebody else wants it to go on, that's a new one.
+                (run.started, run.prompt) = (None, PromptId::new());
+                self.lose_run(now, id, NOT_ANY_MORE.into());
+            }
             News::Gone(problem) => {
                 let is_own = run.is_own;
                 // Whoever deletes a session while the agent works there knows of that. But maybe they

@@ -8,12 +8,12 @@ use super::*;
 /// What the model gets for a reply, unless a step says something else.
 const REPLY: u64 = 20_000_000;
 
-fn left(id: &str, kind: &str) -> Step {
+pub fn left(id: &str, kind: &str) -> Step {
     call("run", json!({ "id": id, "background": kind }))
 }
 
 /// What has come of a run, and how many replies it has cost.
-fn result(run: &AutomationRunSummary) -> (String, u64) {
+pub fn result(run: &AutomationRunSummary) -> (String, u64) {
     let about = about(run);
     (about.said, about.cost.map_or(0, |cost| cost.nanos / REPLY))
 }
