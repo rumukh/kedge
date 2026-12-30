@@ -25,7 +25,7 @@ use tokio::time::sleep;
 
 use super::{Core, blocking};
 use crate::{
-    message::{Command, Did, PanelKey, PanelName, Show},
+    message::{CommandName, Did, PanelKey, PanelName, Show},
     panel::Panel,
 };
 
@@ -47,7 +47,7 @@ const MOST_TEXTS: usize = 50;
 pub(super) struct Offers {
     pub painters: Painters,
     panels: Vec<PanelName>,
-    pub commands: Vec<Command>,
+    pub commands: Vec<CommandName>,
 }
 
 impl Core {
@@ -128,7 +128,7 @@ impl Core {
                 for listed in live {
                     let name = &listed.manifest.name;
                     let commands = listed.manifest.commands.iter();
-                    offers.commands.extend(commands.map(|command| Command {
+                    offers.commands.extend(commands.map(|command| CommandName {
                         name: format!("{name}.{}", command.name),
                         title: safe::line(&command.title),
                     }));

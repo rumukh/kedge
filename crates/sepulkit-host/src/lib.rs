@@ -109,6 +109,9 @@ pub struct Parts {
     /// A command in the background is stopped if it has done hardly anything for this long, and
     /// nothing has happened in its session either.
     pub forget: Duration,
+    /// If the agent waits for a command in the background that has done hardly anything for this long,
+    /// it has to look whether that still works, and doesn't wait for it any longer.
+    pub silence: Duration,
     /// How long images and the like stay on the disk after the last session that had them.
     pub keep_content: Duration,
 }
@@ -117,6 +120,7 @@ pub struct Parts {
 pub const LINGER: Duration = Duration::from_secs(60);
 pub const PATIENCE: Duration = Duration::from_secs(60);
 pub const FORGET: Duration = Duration::from_secs(24 * 3600);
+pub const SILENCE: Duration = Duration::from_secs(15 * 60);
 pub const KEEP_CONTENT: Duration = Duration::from_secs(24 * 3600);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;

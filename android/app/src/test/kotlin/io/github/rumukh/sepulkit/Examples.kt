@@ -114,6 +114,43 @@ val oneFolder =
         ),
     )
 
+/** Something goes on next to the agent. If it was stopped, that's what the user has to see. */
+fun background(isStopped: Boolean): Strip {
+    val server =
+        Command(
+            "1",
+            "npm run dev -- --port 5173",
+            "server",
+            System.currentTimeMillis() - 2 * HOUR,
+            isRunning = true,
+            isStopping = false,
+            output = "ready in 412 ms\nGET / 200\nGET /main.js 200".takeIf { isStopped },
+        )
+    val broken =
+        server.copy(
+            id = "2",
+            line = "python -m http.server 8080",
+            about = "has ended with exit code 1",
+            isRunning = false,
+        )
+    val tests =
+        server.copy(
+            id = "3",
+            line = "cargo test --workspace --release -- --include-ignored",
+            about = "",
+            isStopping = true,
+            output = null,
+        )
+    return if (isStopped) {
+        val head = "The agent has stopped, but this goes on:"
+        Strip(head, canFold = false, canStopAll = true, listOf(server, tests))
+    } else {
+        val waits = tests.copy(about = "the agent waits for it", isStopping = false)
+        val all = listOf(server, waits, broken)
+        Strip("3 in the background", canFold = true, canStopAll = true, all)
+    }
+}
+
 val newSession =
     Show.Talk(
         SessionKey(server.id, "ahp-session:/new"),
@@ -169,6 +206,7 @@ private fun sessions(): List<Session> {
         ago: Long,
         activity: String? = null,
         unsent: Int = 0,
+        background: InBackground = InBackground.Nothing,
     ) =
         Session(
             key = SessionKey(host.id, "ahp-session:/${count++}"),
@@ -182,6 +220,7 @@ private fun sessions(): List<Session> {
             unsent = unsent,
             isRead = state != State.New,
             isArchived = false,
+            background = background,
             changed = System.currentTimeMillis() - ago,
             started = System.currentTimeMillis() - ago,
             damage = if (state == State.Damaged) "The file is damaged." else null,
@@ -199,8 +238,22 @@ private fun sessions(): List<Session> {
             2 * MINUTE,
             "Running cargo test --package cache a_damaged_index",
         ),
-        session("Why the cache is slow", Section.New, State.New, server, HOUR),
-        session("Update the dependencies", Section.Rest, State.Quiet, server, 5 * HOUR),
+        session(
+            "Why the cache is slow",
+            Section.New,
+            State.New,
+            server,
+            HOUR,
+            background = InBackground.HasEnded,
+        ),
+        session(
+            "Update the dependencies",
+            Section.Rest,
+            State.Quiet,
+            server,
+            5 * HOUR,
+            background = InBackground.Runs,
+        ),
         session("Rename the settings page", Section.Rest, State.Quiet, laptop, 26 * HOUR, unsent = 1),
         session("An old experiment", Section.Rest, State.Damaged, server, 400 * HOUR),
         session("Try the new parser", Section.Rest, State.Quiet, laptop, 900 * HOUR),

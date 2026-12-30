@@ -152,6 +152,18 @@ sealed interface Order {
     @SerialName("hideNote")
     data class HideNote(val session: SessionKey, val text: String) : Order
 
+    @Serializable
+    @SerialName("stopBackground")
+    data class StopBackground(val session: SessionKey, val command: String?) : Order
+
+    @Serializable
+    @SerialName("showOutput")
+    data class ShowOutput(val session: SessionKey, val command: String?) : Order
+
+    @Serializable
+    @SerialName("hideEnd")
+    data class HideEnd(val session: SessionKey, val command: String) : Order
+
     @Serializable @SerialName("again") data class Again(val session: SessionKey) : Order
 
     @Serializable
@@ -348,7 +360,7 @@ sealed interface Show {
     data class Extensions(
         val host: String,
         val panels: kotlin.collections.List<PanelName>,
-        val commands: kotlin.collections.List<Command>,
+        val commands: kotlin.collections.List<CommandName>,
     ) : Show
 
     /** An extension says this after a command of the user. */
@@ -398,7 +410,7 @@ data class PanelName(
 )
 
 /** The user writes these into a prompt, with a `/` before the [name]. */
-@Serializable data class Command(val name: String, val title: String)
+@Serializable data class CommandName(val name: String, val title: String)
 
 /** What the user sees of a panel. */
 @Serializable
@@ -558,6 +570,7 @@ data class Session(
     val unsent: Int = 0,
     val isRead: Boolean,
     val isArchived: Boolean,
+    val background: InBackground = InBackground.Nothing,
     val changed: Long,
     val started: Long,
     val damage: String?,
@@ -584,6 +597,14 @@ enum class State {
     @SerialName("damaged") Damaged,
 }
 
+/** What goes on in a session next to its agent. */
+@Serializable
+enum class InBackground {
+    @SerialName("nothing") Nothing,
+    @SerialName("runs") Runs,
+    @SerialName("hasEnded") HasEnded,
+}
+
 /** Everything about a conversation, except for its rows. */
 @Serializable
 data class About(
@@ -608,6 +629,7 @@ data class About(
     /** What's there is from the last time: from then. */
     val since: Long? = null,
     val notes: List<Note> = emptyList(),
+    val background: Strip? = null,
     val waiting: List<Waiting> = emptyList(),
 )
 
@@ -623,6 +645,26 @@ enum class Way {
     @SerialName("again") Again,
     @SerialName("hide") Hide,
 }
+
+/** What goes on next to the agent. */
+@Serializable
+data class Strip(
+    val head: String?,
+    val canFold: Boolean,
+    val canStopAll: Boolean,
+    val commands: List<Command>,
+)
+
+@Serializable
+data class Command(
+    val id: String,
+    val line: String,
+    val about: String,
+    val since: Long?,
+    val isRunning: Boolean,
+    val isStopping: Boolean,
+    val output: String?,
+)
 
 @Serializable
 data class Model(

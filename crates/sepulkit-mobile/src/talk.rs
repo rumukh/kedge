@@ -166,6 +166,20 @@ pub struct Talk {
     pub is_kept: bool,
     /// All that's here is from the last time. That's when it was, in milliseconds since 1970.
     pub since: Option<i64>,
+    /// What goes on in the background that the user has just stopped.
+    pub stopped: Vec<String>,
+    /// What the user looks at there.
+    pub output: Option<Output>,
+}
+
+/// What a command in the background prints.
+pub struct Output {
+    /// The ID of the command.
+    pub of: String,
+    /// When the user has opened it. It's another time for each time that they do.
+    pub opened: Instant,
+    /// In words for the user. `None` until it's here.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +224,8 @@ impl Talk {
             hidden: Vec::new(),
             is_kept: false,
             since: None,
+            stopped: Vec::new(),
+            output: None,
         }
     }
 

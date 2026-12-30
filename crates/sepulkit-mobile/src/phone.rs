@@ -4,6 +4,7 @@
 //! anything in between. Work that takes a while happens in other tasks, and comes back as an event
 //! with what follows from it.
 
+mod background;
 mod commands;
 mod ears;
 mod images;
@@ -507,6 +508,14 @@ impl Core {
             Order::HideNote { session, text } => {
                 if let Some(talk) = self.talk(&session) {
                     talk.hidden.push(text);
+                    talk.about.note();
+                }
+            }
+            Order::StopBackground { session, command } => self.stop_background(&session, command),
+            Order::ShowOutput { session, command } => self.show_output(&session, command),
+            Order::HideEnd { session, command } => {
+                if let Some(talk) = self.talk(&session) {
+                    talk.hidden.push(command);
                     talk.about.note();
                 }
             }
@@ -1465,6 +1474,7 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
         is_coming: !talk.is_there(),
         since: talk.since,
         notes: notes.collect(),
+        background: background::show(&extra, chat, talk),
         waiting: waiting(chat, desk),
     }
 }

@@ -494,6 +494,12 @@ impl Rig {
         fs::write(self.place.folder.join(format!("{id}.hold")), "").unwrap();
     }
 
+    /// The same, but until [`Rig::hold`], it also keeps writing something.
+    pub fn hold_aloud(&self, id: &str) {
+        let hold = self.place.folder.join(format!("{id}.hold"));
+        fs::write(hold, format!("{id} is at work\n")).unwrap();
+    }
+
     pub fn release(&self, id: &str) {
         fs::remove_file(self.place.folder.join(format!("{id}.hold"))).unwrap();
     }

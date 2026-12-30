@@ -216,10 +216,8 @@ fn part(item: &Item) -> Option<ResponsePart> {
                 NoteReason::Advice => NoteExtra::Extension,
                 NoteReason::News => NoteExtra::News,
                 NoteReason::Unfinished => NoteExtra::Unfinished,
-                NoteReason::Stopped
-                | NoteReason::Steered
-                | NoteReason::Background
-                | NoteReason::Prompt => NoteExtra::Other,
+                NoteReason::Background => NoteExtra::Background,
+                NoteReason::Stopped | NoteReason::Steered | NoteReason::Prompt => NoteExtra::Other,
             };
             notification(texts(&message.parts), about)
         }
@@ -250,7 +248,7 @@ fn steered() -> ResponsePart {
     notification(text, NoteExtra::Steered)
 }
 
-fn texts(parts: &[Part]) -> String {
+pub fn texts(parts: &[Part]) -> String {
     let texts = parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(text.as_str()),
         Part::Image { .. } => None,

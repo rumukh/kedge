@@ -14,7 +14,7 @@ use sepulkit_desktop::{
 
 use crate::{
     desk::Desk,
-    message::{List, Section, Session, State},
+    message::{InBackground, List, Section, Session, State},
 };
 
 /// What the user wants to see.
@@ -70,6 +70,11 @@ fn show(entry: &Entry, host: &Host, desks: &[Desk], now: Instant) -> Session {
         unsent: desk.map_or(0, |desk| desk.outbox.slow(None).count()),
         is_read: entry.is_read,
         is_archived: entry.is_archived,
+        background: match entry.background {
+            sessions::Background::Nothing => InBackground::Nothing,
+            sessions::Background::Runs => InBackground::Runs,
+            sessions::Background::HasEnded => InBackground::HasEnded,
+        },
         changed: entry.changed.as_millisecond(),
         started: entry.started.as_millisecond(),
         damage: entry.damage.clone(),
@@ -103,6 +108,7 @@ fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Op
         unsent: desk.outbox.slow(None).count(),
         is_read: true,
         is_archived: false,
+        background: InBackground::Nothing,
         changed: 0,
         started: 0,
         damage: None,

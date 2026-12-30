@@ -61,7 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import io.github.rumukh.sepulkit.Command
+import io.github.rumukh.sepulkit.CommandName
 import io.github.rumukh.sepulkit.Connection
 import io.github.rumukh.sepulkit.Content
 import io.github.rumukh.sepulkit.Did
@@ -347,7 +347,7 @@ class KeyReader(private val press: (String) -> Unit) : InputTransformation {
 
 /** The panels of extensions, and the commands that somebody can write into a prompt. */
 @Composable
-fun Offers(offers: Show.Extensions, open: (PanelName) -> Unit, begin: (Command) -> Unit) {
+fun Offers(offers: Show.Extensions, open: (PanelName) -> Unit, begin: (CommandName) -> Unit) {
     LazyColumn(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
         if (offers.panels.isNotEmpty()) item { Head("Panels of extensions") }
         items(offers.panels) {

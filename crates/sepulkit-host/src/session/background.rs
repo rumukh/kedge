@@ -3,6 +3,7 @@
 //! The agent knows what goes on there and what follows from each end, and the shell tool looks after
 //! the commands. This brings the two together, and shows clients what's there. It also stops what
 //! nobody wants any more: whatever is left in an archived session, and what everybody has forgotten.
+//! And if the agent waits for something that does nothing, it has to look.
 
 use std::{
     collections::HashMap,
@@ -20,36 +21,77 @@ use sepulkit_core::{
     tool::Background,
 };
 use sepulkit_link::{
-    extension::{BackgroundEnd, BackgroundKind, InBackground},
+    extension::{BackgroundEnd, BackgroundKind, BackgroundOutput, InBackground},
     files,
 };
-use sepulkit_tools::Look;
+use sepulkit_tools::{Look, Ongoing};
 
 use super::{carry_out::Accepted, open::Open, work};
-use crate::names;
+use crate::{names, rpc::Fault, show::texts};
 
-/// So many looks in a row have to find nothing until a command is forgotten.
+/// So many looks in a row have to find nothing until a command counts as one that does nothing.
 const LOOKS: u32 = 24;
 
 /// In bytes. A command can be a whole script.
 const LONGEST_COMMAND: usize = 200;
 
-/// Finds out what everybody has forgotten.
+/// Finds out which of them do nothing any more.
 #[derive(Default)]
 pub struct Watch {
-    next_look: Option<Instant>,
     /// When something has happened in the conversation.
     news: Option<Instant>,
-    quiet: HashMap<ExecutionId, Quiet>,
+    /// For what everybody has forgotten.
+    forgotten: Round,
+    /// For what the agent waits for in vain.
+    silent: Round,
 }
 
 impl Watch {
     pub fn next_look(&self) -> Option<Instant> {
-        self.next_look
+        self.forgotten
+            .next
+            .into_iter()
+            .chain(self.silent.next)
+            .min()
     }
 
     pub fn has_news(&mut self) {
         self.news = Some(Instant::now());
+    }
+}
+
+/// Looks at some of them every now and then.
+#[derive(Default)]
+struct Round {
+    next: Option<Instant>,
+    quiet: HashMap<ExecutionId, Quiet>,
+}
+
+impl Round {
+    /// Those that have done hardly anything for this long. `is_needed` can say that one of them counts as
+    /// busy all the same, if that's so since the last look.
+    fn find(
+        &mut self,
+        ongoing: &Ongoing,
+        calls: &[ExecutionId],
+        time: Duration,
+        is_needed: impl Fn(&Look, Duration) -> bool,
+    ) -> Vec<ExecutionId> {
+        self.quiet.retain(|call, _| calls.contains(call));
+        let (now, pause) = (Instant::now(), time / LOOKS);
+        if calls.is_empty() {
+            self.next = None;
+        }
+        if calls.is_empty() || *self.next.get_or_insert(now + pause) > now {
+            return Vec::new();
+        }
+        self.next = Some(now + pause);
+        let found = calls.iter().filter(|call| {
+            let quiet = self.quiet.entry(**call).or_default();
+            let look = ongoing.look(**call);
+            look.is_some_and(|look| quiet.look(&look, pause, is_needed(&look, pause)))
+        });
+        found.copied().collect()
     }
 }
 
@@ -63,11 +105,10 @@ struct Quiet {
 
 impl Quiet {
     /// Counts looks and not hours, because a computer that sleeps leaves nobody the time to do
-    /// anything. Returns whether the command is forgotten.
-    fn look(&mut self, look: &Look, pause: Duration, has_news: bool) -> bool {
+    /// anything. Returns whether that was long enough.
+    fn look(&mut self, look: &Look, pause: Duration, is_needed: bool) -> bool {
         let computes = |used: Duration| used.saturating_sub(self.used) >= pause;
-        // Some jobs compute for days without a word. If nobody knows, it may be one of them.
-        if has_news || look.silence < pause || look.used.is_none_or(computes) {
+        if is_needed || look.silence < pause || look.used.is_some_and(computes) {
             *self = Self {
                 looks: 0,
                 used: look.used.unwrap_or_default(),
@@ -111,31 +152,54 @@ impl Open {
         }
     }
 
+    /// What one of them has printed lately. It may have ended, and its agent doesn't know that yet.
+    pub fn read_background(&self, call: ExecutionId) -> Result<BackgroundOutput, Fault> {
+        let agent = self.agent.agent();
+        let is_running = agent.background().iter().any(|it| it.call == call);
+        let look = self.host.ongoing.look(call).filter(|_| is_running);
+        let ended = || {
+            let is_it = |end: &agent::BackgroundEnd| end.what.call == call;
+            let mut notes = agent.waiting().iter();
+            let note = notes.find(|note| note.ended.as_deref().is_some_and(is_it))?;
+            let text = texts(&note.message.parts);
+            // The first line only says what it was.
+            Some(
+                text.split_once('\n')
+                    .map_or("", |(_, output)| output)
+                    .to_owned(),
+            )
+        };
+        match look.map(|look| look.output).or_else(ended) {
+            Some(text) => Ok(BackgroundOutput { text }),
+            None => Err(Fault::invalid("This isn't running any more.")),
+        }
+    }
+
     pub fn look_at_background(&mut self) {
         let agent = self.agent.agent();
-        let (is_working, background) = (agent.turn().is_some(), agent.background());
-        let calls: Vec<ExecutionId> = background.iter().map(|it| it.call).collect();
-        if calls.is_empty() {
-            self.watch = Watch::default();
-            return;
-        }
+        let is_working = agent.turn().is_some();
+        let all: Vec<ExecutionId> = agent.background().iter().map(|it| it.call).collect();
+        let awaited = agent.waits_for().filter(|it| !it.is_silent);
+        let awaited: Vec<ExecutionId> = awaited.map(|it| it.call).collect();
         let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
-        if is_archived && !is_working {
+        if is_archived && !is_working && !all.is_empty() {
             self.stop_background(None, Stopped::Archived);
         }
-        let (now, pause) = (Instant::now(), self.host.forget / LOOKS);
-        if *self.watch.next_look.get_or_insert(now + pause) > now {
-            return;
+
+        let (host, news) = (self.host.clone(), self.watch.news);
+        let is_needed = |look: &Look, pause: Duration| {
+            // Some jobs compute for days without a word. If nobody knows, it may be one of them.
+            let may_compute = look.used.is_none();
+            is_working || may_compute || news.is_some_and(|at| at.elapsed() < pause)
+        };
+        let forgotten = &mut self.watch.forgotten;
+        for call in forgotten.find(&host.ongoing, &all, host.forget, is_needed) {
+            self.stop_background(Some(call), Stopped::Forgotten);
         }
-        self.watch.next_look = Some(now + pause);
-        let has_news = is_working || self.watch.news.is_some_and(|at| now - at < pause);
-        for call in calls {
-            let Some(look) = self.host.ongoing.look(call) else {
-                continue;
-            };
-            let quiet = self.watch.quiet.entry(call).or_default();
-            if quiet.look(&look, pause, has_news) {
-                self.stop_background(Some(call), Stopped::Forgotten);
+        let silent = &mut self.watch.silent;
+        for call in silent.find(&host.ongoing, &awaited, host.silence, |_, _| false) {
+            if let Some(parts) = host.ongoing.silence_of(call) {
+                self.report(Input::BackgroundSilent { call, parts });
             }
         }
     }
@@ -156,7 +220,8 @@ impl Open {
             file: it.details["full_output"]
                 .as_str()
                 .map(|file| files::uri(Path::new(file))),
-            wakes: waits_for.contains(&it.call),
+            awaited: waits_for.contains(&it.call),
+            silent: it.is_silent,
             ended,
         };
         let ended = agent.waiting().iter().filter_map(|note| {
@@ -263,8 +328,8 @@ mod tests {
         let after = |looks: &mut dyn FnMut(u32) -> (Look, bool)| {
             let mut quiet = Quiet::default();
             (1..1_000).find(|hour| {
-                let (look, has_news) = looks(*hour);
-                quiet.look(&look, HOUR, has_news)
+                let (look, is_needed) = looks(*hour);
+                quiet.look(&look, HOUR, is_needed)
             })
         };
         let idle = || look(long, Some(HOUR / 2));
@@ -282,7 +347,8 @@ mod tests {
         assert_eq!(after(&mut |hour| (slow(hour), false)), Some(24));
         let busy = |hour| look(long, Some(HOUR * hour / 20));
         assert_eq!(after(&mut |hour| (busy(hour), false)), None);
-        assert_eq!(after(&mut |_| (look(long, None), false)), None);
+        // If nobody knows what it computes, only its silence counts.
+        assert_eq!(after(&mut |_| (look(long, None), false)), Some(24));
         let talks = |hour: u32| look(if hour % 20 == 0 { HOUR / 2 } else { long }, Some(HOUR / 2));
         assert_eq!(after(&mut |hour| (talks(hour), false)), None);
     }

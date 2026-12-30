@@ -137,6 +137,13 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             return phone(told + gone + Show.Draft(session, "And what does the index have to do with it?"))
         }
 
+        private fun phoneWithBackground(isStopped: Boolean): Phone {
+            val told = scene("reply")
+            val (session, about) = told.first() as Show.Talk
+            val with = about.copy(background = background(isStopped))
+            return phone(told + Show.Talk(session, with))
+        }
+
         /** The computers of [phone] need this. */
         private fun withNeed(phone: Phone, need: Need): Phone {
             val hosts = phone.hosts!!.map { it.copy(need = need.takeIf { _ -> it.canChange }) }
@@ -259,6 +266,16 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                             val session = (scene("reply").first() as Show.Talk).session
                             ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
+                    "background" to
+                        Screen({ phoneWithBackground(isStopped = false) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "stopped" to
+                        Screen({ phoneWithBackground(isStopped = true) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
                     "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
@@ -290,7 +307,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         Screen({ phone() }) {
                             val panels =
                                 listOf(PanelName("todo", "todos", "Todo"), PanelName("dots", "picture", "Dots"))
-                            val commands = listOf(Command("todo.add", "Add a todo"), Command("todo.clear", "Remove what's done"))
+                            val commands = listOf(CommandName("todo.add", "Add a todo"), CommandName("todo.clear", "Remove what's done"))
                             Column(Modifier.background(look.background)) {
                                 Offers(Show.Extensions("server", panels, commands), {}, {})
                             }

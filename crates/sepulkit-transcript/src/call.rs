@@ -315,6 +315,7 @@ impl Call {
                 Some((code, Some(meaning))) => format!("Exit code {code}: {meaning}"),
                 None => self.problem().unwrap_or_else(|| "Failed".into()),
             },
+            Status::Done if self.goes_on() => "In the background".into(),
             // Some codes don't stand for a failure. `rg` says with one that it has found nothing.
             Status::Done => match self.exit() {
                 Some((_, Some(meaning))) => capitalised(&meaning),
@@ -334,6 +335,15 @@ impl Call {
             Status::Unknown => "This version of Sepulkit doesn't know what this means".into(),
             Status::Asks | Status::Running(_) => String::new(),
         }
+    }
+
+    /// Whether it has returned before its command has ended. Somebody else says how that ends.
+    fn goes_on(&self) -> bool {
+        let ToolCallState::Completed(call) = &self.state else {
+            return false;
+        };
+        let details = call.structured_content.as_ref();
+        details.is_some_and(|details| details.get("ended") == Some(&"goes_on".into()))
     }
 
     /// What the host says about a failure, in one line.
@@ -858,6 +868,15 @@ impl Body {
             self.add_code(Role::Values, &text, None);
         }
     }
+}
+
+/// The output of something that isn't a call.
+pub(crate) fn output(text: &str, is_open: impl Fn(Section) -> bool) -> Details {
+    let mut body = Body::default();
+    let text = safe::output(text);
+    let text = text.trim_end_matches('\n');
+    body.add_output(Role::Output, text, None, is_open(Section::Fold));
+    body.rows
 }
 
 /// Whether a text without quotation marks would look like something else: a number, nothing at all,
