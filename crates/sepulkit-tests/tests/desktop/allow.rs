@@ -18,7 +18,7 @@ use crate::{
     devices::{find, make_session, server, with_server},
     driver::{Driver, Part, Test, pictures, play as play_with},
     rig::Rig,
-    tests::{choose_folder, send, state_of, tell_the_rig, until_told},
+    tests::{choose_folder, is_called, send, state_of, tell_the_rig, until_told},
 };
 
 pub const ALL: &[Test] = &[
@@ -242,8 +242,11 @@ async fn in_all_sessions(app: &mut Driver) {
     app.answer(true).await;
     app.until_turns(2).await;
     assert!(app.frame_now(allows_all));
+    // Whoever takes that back wants it to be like all others.
+    choose(app, 2, "menu-of-another").await;
+    until_says(app, ALLOW).await;
 
-    // Off means that everything asks again, also in a session that goes by it.
+    // Off means that everything asks again. It's also off where somebody has allowed all once more.
     app.press("ctrl-n");
     app.press("enter");
     app.until_there("ask").await;
@@ -251,6 +254,7 @@ async fn in_all_sessions(app: &mut Driver) {
     app.until_editor().await;
     send(app, "Another one", &[asks("3"), say("Done.")]).await;
     app.until_turns(1).await;
+    app.press("alt-a");
     app.press("ctrl-,");
     app.until_there(switch(0, false)).await;
     app.wait(MOVE).await;
@@ -264,6 +268,12 @@ async fn in_all_sessions(app: &mut Driver) {
     until_asked(app).await;
     app.answer(true).await;
     app.until_turns(2).await;
+    app.press("ctrl-tab");
+    app.until_pane("the first session", |pane, cx| {
+        is_called(pane, "Tidy up", cx)
+    })
+    .await;
+    until_says(app, ASK).await;
 }
 
 async fn on_another_device(app: &mut Driver) {
