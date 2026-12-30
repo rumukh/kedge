@@ -443,7 +443,7 @@ async fn nothing_gets_lost_if_android_ends_the_app() {
     // It comes back to where it was.
     phone.find("Half a thou");
     phone.find("Sent from below");
-    phone.find("You'll see it here as soon as ");
+    phone.find(" isn't there.");
     phone.tap("Back");
     phone.find("A prompt waits for the connection");
     phone.tap("Hello");

@@ -131,6 +131,8 @@ pub struct Talk {
     place: Option<Position>,
     /// As long as this is there, the rows are older than what the host has sent.
     behind: Option<Behind>,
+    /// The host has sent the chat once more. Somebody may have waited for older turns before that.
+    asks_again: bool,
     questions: HashMap<Key, Asked>,
     /// Where the images in the rows are, by what Kotlin calls them.
     images: HashMap<String, Source>,
@@ -189,6 +191,7 @@ impl Talk {
             looking_for: place.clone(),
             place,
             behind: None,
+            asks_again: false,
             questions: HashMap::new(),
             images: HashMap::new(),
             pictures: HashMap::new(),
@@ -226,6 +229,10 @@ impl Talk {
         self.since = None;
         if self.is_there {
             self.behind = Some(Behind::default());
+            // If older turns were on their way, they may have got lost with the connection.
+            let changes = self.document.older(Older::Waiting);
+            self.apply(&changes);
+            self.asks_again = true;
             return self.changed();
         }
         self.is_there = true;
@@ -362,6 +369,12 @@ impl Talk {
         let changes = self.document.update(chat);
         self.apply(&changes);
         self.news.set_pause(ROWS_PAUSE.max(start.elapsed() * SHARE));
+        if take(&mut self.asks_again) && self.looking_for.is_none() {
+            let first = self.seen.and_then(|(key, _)| self.document.find(key));
+            if first.is_some_and(|row| row < ROWS_LEFT) {
+                self.load_older();
+            }
+        }
     }
 
     /// The rows from `at` on that take the place of so many others.

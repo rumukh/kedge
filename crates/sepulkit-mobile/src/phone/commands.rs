@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use sepulkit_core::id::PromptId;
 use sepulkit_desktop::key::SessionKey;
 use sepulkit_link::{
     client::Failure,
@@ -16,6 +17,7 @@ use crate::message::Show;
 
 #[derive(Clone)]
 pub(super) struct Command {
+    pub id: PromptId,
     session: SessionKey,
     extension: String,
     name: String,
@@ -44,6 +46,7 @@ impl Core {
         known.find(|command| command.name == name)?;
         let (extension, name) = name.split_once('.')?;
         Some(Command {
+            id: PromptId::new(),
             session: session.clone(),
             extension: extension.to_owned(),
             name: name.to_owned(),
@@ -77,6 +80,7 @@ impl Core {
     fn has_run(&mut self, command: Command, done: Result<CommandDone, Failure>) {
         let problem = match done {
             Ok(CommandDone { text }) => {
+                self.is_over(&command);
                 let text = text.filter(|text| !text.trim().is_empty());
                 if let Some(text) = text {
                     self.tell(Show::Said {
@@ -106,15 +110,30 @@ impl Core {
 
     /// The user has said whether they're sure.
     pub(super) fn confirm(&mut self, number: u64, is_yes: bool) {
-        if let Some(unsure) = self.unsure.remove(&number)
-            && is_yes
-        {
-            self.run_command(unsure.command, Some(unsure.confirmation));
+        let Some(unsure) = self.unsure.remove(&number) else {
+            return;
+        };
+        match is_yes {
+            true => self.run_command(unsure.command, Some(unsure.confirmation)),
+            false => self.is_over(&unsure.command),
+        }
+    }
+
+    /// Nobody needs its text any more.
+    fn is_over(&mut self, command: &Command) {
+        let mut desks = self.desks.iter_mut();
+        if let Some(desk) = desks.find(|desk| desk.session == command.session) {
+            desk.is_over(command.id);
+            self.draft_changed(&command.session);
         }
     }
 
     /// Nothing has come of it, so the user has their text again.
-    fn give_back(&self, command: &Command, problem: String) {
+    fn give_back(&mut self, command: &Command, problem: String) {
+        let desk = self.desk(&command.session);
+        desk.is_over(command.id);
+        desk.put_back(&command.written.as_str().into());
+        self.draft_changed(&command.session);
         self.tell(Show::Returned {
             session: command.session.clone(),
             text: command.written.clone(),

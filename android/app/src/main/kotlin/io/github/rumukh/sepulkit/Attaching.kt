@@ -10,7 +10,7 @@ import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Rect
-import android.media.ExifInterface
+
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.graphics.createBitmap
@@ -225,10 +225,10 @@ fun pieces(content: ByteArray): List<() -> ByteArray> {
 /** Whether it was taken with a camera that was on its side. There's nothing to read in a photo. */
 @SuppressLint("ExifInterface") // The other one is for an Android that's too old for this app.
 private fun isTurned(content: ByteArray): Boolean {
-    val turn = ExifInterface(content.inputStream()).getAttributeInt(ExifInterface.TAG_ORIENTATION, 0)
-    return turn > ExifInterface.ORIENTATION_NORMAL
+    val notes = android.media.ExifInterface(content.inputStream())
+    val usual = android.media.ExifInterface.ORIENTATION_NORMAL
+    return notes.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, usual) > usual
 }
-
 /**
  * Writes a picture into this [file] so that a model can see it. What cameras and programs have noted
  * down in there stays on the phone, such as where a photo was taken. Blocks.

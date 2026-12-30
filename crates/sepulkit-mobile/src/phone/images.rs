@@ -118,8 +118,17 @@ impl Core {
     }
 
     pub(super) fn make_room(&self) {
+        self.keep_pictures(pictures::MOST);
+    }
+
+    /// Nobody knows which of them belong to whom, but those that somebody needs again come back.
+    pub(super) fn forget_pictures(&self) {
+        self.keep_pictures(0);
+    }
+
+    fn keep_pictures(&self, most: u64) {
         let folder = self.start.pictures.clone();
-        let work = blocking(move || pictures::make_room(&folder, pictures::MOST));
+        let work = blocking(move || pictures::make_room(&folder, most));
         self.spawn(work, |_, done| {
             if let Some(Err(error)) = done {
                 tracing::debug!("can't make room for new pictures: {error}");

@@ -20,6 +20,8 @@ pub struct Desk {
     /// The pictures that belong to it.
     pub images: Vec<Image>,
     pub outbox: Outbox,
+    /// Commands on their way to an extension, as the user has written them.
+    orders: Vec<(PromptId, String)>,
     /// What the user has chosen for a new session. It's gone as soon as the host has the session.
     pub start: Option<Start>,
 }
@@ -32,12 +34,16 @@ impl Desk {
             text: String::new(),
             images: Vec::new(),
             outbox: Outbox::default(),
+            orders: Vec::new(),
             start: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.images.is_empty() && self.outbox.is_empty()
+        self.text.trim().is_empty()
+            && self.images.is_empty()
+            && self.outbox.is_empty()
+            && self.orders.is_empty()
     }
 
     /// What a new session is about, in one line.
@@ -51,6 +57,9 @@ impl Desk {
     pub fn unpack(saved: Saved) -> Self {
         let draft = saved.draft.prompt();
         let (text, images) = (text_of(draft), draft.images().cloned().collect());
+        let orders = saved.draft.sent().iter();
+        let orders = orders.filter(|outgoing| saved.orders.contains(&outgoing.id));
+        let orders: Vec<Prompt> = orders.map(|outgoing| outgoing.prompt.clone()).collect();
         let mut outbox = Outbox::default();
         outbox.restore(Packed::from_draft(
             &saved.draft,
@@ -58,14 +67,20 @@ impl Desk {
             saved.outbox,
             &saved.orders,
         ));
-        Self {
+        let mut desk = Self {
             session: saved.session,
             chat: saved.chat,
             text,
             images,
             outbox,
+            orders: Vec::new(),
             start: saved.start,
+        };
+        // Nobody knows whether these have done something. So the user decides whether they go out again.
+        for order in orders.iter().rev() {
+            desk.put_back(order);
         }
+        desk
     }
 
     /// For the disk, in the same form as the desktop app's.
@@ -76,13 +91,18 @@ impl Desk {
             replaces: (sending.what != What::New).then(|| sending.name.clone()),
             prompt: Prompt::clone(&sending.prompt),
         });
+        let orders = self.orders.iter().map(|(id, written)| Outgoing {
+            id: *id,
+            replaces: None,
+            prompt: written.as_str().into(),
+        });
         Saved {
             session: self.session.clone(),
             chat: self.chat.clone(),
-            draft: Draft::from(self.draft()).with_sent(sent.collect()),
+            draft: Draft::from(self.draft()).with_sent(sent.chain(orders).collect()),
             later: Vec::new(),
             outbox: self.outbox.saved(),
-            orders: Vec::new(),
+            orders: self.orders.iter().map(|(id, _)| *id).collect(),
             start: self.start.clone(),
         }
     }
@@ -111,6 +131,17 @@ impl Desk {
             ..Wish::default()
         };
         self.outbox.add(outgoing, wish, chat);
+    }
+
+    /// The user gives this to an extension, so it isn't a draft any more. But it stays on the disk until
+    /// [that's over](Self::is_over), or it would be gone if Android ends the app in the meantime.
+    pub fn order(&mut self, id: PromptId, written: &str) {
+        self.text.clear();
+        self.orders.push((id, written.to_owned()));
+    }
+
+    pub fn is_over(&mut self, order: PromptId) {
+        self.orders.retain(|(id, _)| *id != order);
     }
 
     /// Everything that the user has written here, also what was on its way. Nothing of it is left, and
@@ -206,6 +237,25 @@ mod tests {
 
         assert_eq!(desk.put_back(&"One".into()), "One");
         assert_eq!(desk.text, "One\n\nThree");
+    }
+
+    #[test]
+    fn a_command_comes_back_if_nobody_knows_how_it_ended() {
+        let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
+        desk.send("One", When::Now, None);
+        let (first, second) = (PromptId::new(), PromptId::new());
+        desk.text = "/todo.add Milk".into();
+        desk.order(first, "/todo.add Milk");
+        desk.order(second, "/todo.add Bread");
+        desk.is_over(first);
+        desk.text = "Two".into();
+        assert!(!desk.is_empty());
+        let mut desk = restart(&desk);
+        assert_eq!(desk.text, "/todo.add Bread\n\nTwo");
+        let sent = desk.outbox.iter().map(|it| it.line.as_str());
+        assert_eq!(sent.collect::<Vec<_>>(), ["One"], "it isn't for the agent");
+        desk.text.clear();
+        assert_eq!(restart(&desk).text, "");
     }
 
     #[test]

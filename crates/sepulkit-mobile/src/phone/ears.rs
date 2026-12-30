@@ -245,8 +245,7 @@ impl Core {
                 let is_locked_out = state == WatcherState::LockedOut;
                 watch.state = state;
                 if is_locked_out {
-                    // Maybe this phone is lost.
-                    self.shelf.keep_only(id, Vec::new());
+                    self.note_lockout(id);
                 }
                 self.hosts_news.note();
                 tracing::info!("listening to a device: {:?}", self.alerts(id));
@@ -267,6 +266,7 @@ impl Core {
 
     /// The phone has woken up, and it's only worth it if it finds out everything that it can.
     pub(super) fn check(&mut self) {
+        self.forget_old();
         let now = Instant::now();
         self.works = Some(now + LONGEST_WORK);
         // It may have started for this, and then it doesn't listen yet.

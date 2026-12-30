@@ -151,6 +151,7 @@ impl Phone {
             with_extensions: HashSet::new(),
             offers: HashMap::new(),
             unsure: HashMap::new(),
+            locked_out: HashSet::new(),
             panels: Vec::new(),
             wanted: Wanted::default(),
             notices: HashMap::new(),
@@ -251,6 +252,8 @@ struct Core {
     offers: HashMap<HostId, Offers>,
     /// The commands of extensions that need a yes first.
     unsure: HashMap<u64, Unsure>,
+    /// These don't let this phone in any more, maybe because it's lost.
+    locked_out: HashSet<HostId>,
     /// The panels that were open lately. The last one comes first.
     panels: Vec<Panel>,
     wanted: Wanted,
@@ -641,12 +644,28 @@ impl Core {
         self.state = loaded.state;
         for mut saved in loaded.drafts {
             store::load_images(self.store.folder(), &mut saved.draft);
-            self.desks.push(Desk::unpack(saved));
+            let had_orders = !saved.orders.is_empty();
+            let desk = Desk::unpack(saved);
+            if had_orders {
+                self.store.save_draft(desk.pack());
+                let line = desk.line();
+                self.tell(Show::Problem {
+                    text: format!(
+                        "The app was closed before an extension was done with this: \"{line}\". It's in \
+                         the prompt again, so send it once more if that's necessary."
+                    ),
+                });
+            }
+            self.desks.push(desk);
         }
         self.store.started_well();
         self.make_room();
         match self.known.list() {
-            Ok(devices) => self.set_devices(&devices),
+            Ok(devices) => {
+                self.set_devices(&devices);
+                self.forget_strangers();
+                self.forget_old();
+            }
             Err(error) => {
                 tracing::error!("can't read the list of devices: {error}");
                 self.tell(Show::Problem {
@@ -713,6 +732,8 @@ impl Core {
         let memory = self.memory(id, "devices");
         self.spawn(blocking(move || fs::remove_file(memory)), |_, _| {});
         self.shelf.keep_only(id, Vec::new());
+        self.forget_pictures();
+        self.locked_out.remove(id);
         self.forget_ear(id);
         self.forget_extensions(id);
     }
@@ -806,6 +827,9 @@ impl Core {
         }
         let is_welcome = matches!(update, Update::Welcome(_));
         let is_list = matches!(update, Update::Sessions(_));
+        if let Update::SessionRemoved(session) = &update {
+            self.shelf.remove(&SessionKey::new(id, session));
+        }
         let Some(host) = self.host_mut(id) else {
             return;
         };
@@ -817,6 +841,7 @@ impl Core {
         }
         self.hear_news(id, news);
         if is_welcome {
+            self.locked_out.remove(id);
             self.tell_seen(id);
             self.deliver_all(id);
         }
@@ -827,8 +852,7 @@ impl Core {
             match news {
                 News::Connection => {
                     if self.host(id).is_some_and(Host::is_locked_out) {
-                        // Maybe this phone is lost.
-                        self.shelf.keep_only(id, Vec::new());
+                        self.note_lockout(id);
                     }
                     self.hosts_news.note();
                     self.list_news.note();
@@ -990,10 +1014,15 @@ impl Core {
             link.subscribe(&chat, Some(TURNS)).await
         };
         self.spawn(work, move |core, done: Result<(), Failure>| {
-            let Err(problem) = done else { return };
             let Some(talk) = core.talk(&session) else {
+                // It was let go in the meantime. Without a connection, that can take long.
+                if let Some(host) = core.host_mut(&session.host) {
+                    host.close(&session.chat());
+                    host.close(&session.session);
+                }
                 return;
             };
+            let Err(problem) = done else { return };
             talk.is_followed = false;
             let is_gone = matches!(problem.code(), Some(NOT_FOUND | SESSION_NOT_FOUND));
             talk.trouble = Some(match is_gone {
@@ -1138,8 +1167,8 @@ impl Core {
 
     fn send(&mut self, session: &SessionKey, text: &str, when: When) {
         if let Some(command) = self.read_command(session, text) {
-            // It isn't a draft any more.
-            self.write(session, "");
+            self.desk(session).order(command.id, text);
+            self.draft_changed(session);
             return self.run_command(command, None);
         }
         let chat = self.host(&session.host);

@@ -871,13 +871,65 @@ async fn the_last_conversations_are_there_without_a_connection() {
     });
     assert_eq!(app.screen.problems, [""; 0]);
 
-    // Nothing of a session stays here if it doesn't exist any more.
-    let files = || fs::read_dir(app.folder.path().join("app/talks")).unwrap();
-    assert_eq!(files().count(), 1);
+    // Nothing of a session stays here if it doesn't exist any more, also if it isn't among those that the
+    // phone follows.
+    for _ in 0..4 {
+        let other = there.new_session(&server).await;
+        app.until("the other session", |screen| {
+            let mut all = screen.list.sessions.iter();
+            all.any(|it| it.key.session == other.session).then_some(())
+        });
+        app.open(&other);
+        app.order(Order::Close {
+            session: app.key(&other),
+        });
+    }
+    let folder = app.folder.path().join("app/talks");
+    let is_there = || {
+        let mut files = fs::read_dir(&folder).unwrap().flatten();
+        files.any(|file| file.file_name().to_str().unwrap().contains(talk.name()))
+    };
+    assert!(is_there());
     let delete = json!({ "channel": talk.session });
     let delete = there.client.request::<Value>("disposeSession", delete);
     delete.await.unwrap();
-    wait_until("an empty folder", || files().count() == 0);
+    wait_until("the end of its file", || !is_there());
+}
+
+/// Somebody reads what the phone has kept, and scrolls up to where that begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_turns_come_after_reading_without_a_connection() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    for number in 1..=15 {
+        let answer = say(&format!("Answer {number}."));
+        there.ask(&talk, &prompt("Go on", &[answer])).await;
+    }
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.wait_for_words(&talk, "Answer 15.");
+    app.order(Order::Look { is_visible: false });
+    app.wait_for_file("app/talks", |text| text.contains("Answer 15."));
+    line.set(Weather::Gone);
+    line.forget();
+    app.restart();
+    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.open(&talk);
+    app.wait_for_words(&talk, "Answer 15.");
+    let first = app.screen.talks[&talk.session].rows[0].id;
+    app.order(Order::See {
+        session: app.key(&talk),
+        first,
+        last: first,
+        share: 0.0,
+        is_end: false,
+        is_moved: true,
+    });
+    // Now the phone has asked for them, and nobody has heard it.
+    app.wait_until_state(|text| text.contains("\"places\""));
+    line.set(Weather::Fine);
+    app.wait_for_words(&talk, "Answer 5.");
 }
 
 /// A phone that computes without a break has an empty battery soon, and nobody sees why.
@@ -965,9 +1017,15 @@ async fn a_lost_phone_forgets_the_conversations() {
             (screen.hosts[0].alerts == Alerts::LockedOut).then_some(())
         });
         let folder = app.folder.path().join("app/talks");
-        wait_until("an empty folder", || {
-            fs::read_dir(&folder).unwrap().count() == 0
+        let is_empty = || fs::read_dir(&folder).unwrap().count() == 0;
+        wait_until("an empty folder", is_empty);
+        // It's still on the screen. Usually, that's saved when somebody leaves it.
+        app.order(Order::Look { is_visible: false });
+        app.order(Order::Close {
+            session: app.key(&talk),
         });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(is_empty(), "it's back");
     }
 }
 
@@ -1687,6 +1745,10 @@ async fn a_computer_can_be_paired_again() {
         };
         those("a device has connected").is_subset(&those("a client has gone"))
     });
+    let folder = app.folder.path().join("app/devices");
+    wait_until("nothing about it", || {
+        fs::read_dir(&folder).map_or(0, Iterator::count) == 0
+    });
 
     app.screen = Screen::default();
     app.order(Order::Pair {
@@ -1987,7 +2049,10 @@ async fn whatever_was_written_for_a_deleted_session_can_go_to_another_one() {
     });
     app.wait_until_saved(|text| text.contains("Half a thou"));
 
-    // Also after a restart, there's a way to it.
+    // Also after a restart without a connection, there's a way to it.
+    app.wait_for_file("app/devices", |text| !text.contains(&old.session));
+    line.set(Weather::Gone);
+    line.forget();
     app.restart();
     let found = |screen: &Screen| {
         let mut sessions = screen.list.sessions.iter();
@@ -1999,6 +2064,8 @@ async fn whatever_was_written_for_a_deleted_session_can_go_to_another_one() {
     let (section, title) = app.until("what isn't sent", found);
     assert_eq!(section, Section::Unsent);
     assert!(title.starts_with("Half a thou"), "{title}");
+    line.set(Weather::Fine);
+    app.until_there();
     app.open(&old);
     app.open(&new);
     app.order(Order::MoveDraft {
@@ -2530,9 +2597,25 @@ async fn commands_of_extensions_work_on_the_phone() {
         (screen.said == ["Hello, Ada!", "Gone."]).then_some(())
     });
 
+    // Android can end the app while somebody thinks about a question.
+    app.screen.asked = None;
+    app.send(&talk, "/kit.wipe  now", When::Now);
+    app.until("a question", |screen| screen.asked.clone());
+    app.wait_until_saved(|text| text.contains("/kit.wipe  now"));
+    app.restart();
+    let reason = app.until("a word about it", |screen| screen.problems.first().cloned());
+    assert!(reason.contains("/kit.wipe  now"), "{reason}");
+    app.screen.problems.clear();
+    app.until_there();
+    app.open(&talk);
+    app.until("the commands again", |screen| {
+        (!screen.commands.is_empty()).then_some(())
+    });
+
     // What didn't work can be tried again.
     let is_back =
         |screen: &Screen, text: &str| (screen.talks[&talk.session].draft == text).then_some(());
+    app.until("its text", |screen| is_back(screen, "/kit.wipe  now"));
     app.send(&talk, "/kit.greet", When::Now);
     app.until("the text", |screen| is_back(screen, "/kit.greet"));
     let problem = app.until("the reason", |screen| screen.problems.last().cloned());

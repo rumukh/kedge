@@ -80,7 +80,9 @@ fn show(entry: &Entry, host: &Host, desks: &[Desk], now: Instant) -> Session {
 /// somebody has deleted it. Nobody would find it otherwise.
 fn show_unsent(desk: &Desk, host: &Host, now: Instant) -> Option<Session> {
     let sessions = &host.sessions;
-    let is_deleted = || sessions.is_complete && sessions.get(&desk.session.session).is_none();
+    // Without a connection, this is what the phone remembers of them, if anything.
+    let has_list = sessions.is_complete || sessions.iter().next().is_some();
+    let is_deleted = || has_list && sessions.get(&desk.session.session).is_none();
     if desk.is_empty() || desk.start.is_none() && !is_deleted() {
         return None;
     }

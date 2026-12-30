@@ -109,6 +109,7 @@ fun ConversationScreen(
         phone.notSaved?.let { NotSaved(it) }
         host?.need?.let { NeedView(host, it, phone, Modifier.padding(top = 4.dp)) }
         val trouble = about.trouble
+        if (trouble != null && !about.isGone && conversation.rows.isNotEmpty()) NotTheLatest(trouble)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
                 conversation.rows.isNotEmpty() -> Rows(conversation, about)

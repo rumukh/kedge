@@ -10,7 +10,7 @@ use std::{
 };
 
 use ahp_types::state::ChatState;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use sepulkit_desktop::{
     key::{HostId, SessionKey},
     link::Connector,
@@ -28,6 +28,10 @@ const MOST: usize = 10;
 
 /// None of them needs more space than this. A longer one is there without its first turns.
 const LARGEST: usize = 4 * 1024 * 1024;
+
+/// If the phone hasn't reached a device for so long, nothing of it stays. A phone that's lost and has no
+/// network can't hear that it's locked out.
+const LONGEST_AWAY: SignedDuration = SignedDuration::from_hours(14 * 24);
 
 type Job = Box<dyn FnOnce(&Path) -> io::Result<()> + Send>;
 
@@ -64,8 +68,8 @@ impl Shelf {
         let _ = self.jobs.send(Box::new(job));
     }
 
-    fn keep(&self, session: &SessionKey, chat: ChatState) {
-        let (name, at) = (name(session), Timestamp::now().as_millisecond());
+    fn keep(&self, session: &SessionKey, chat: ChatState, at: Timestamp) {
+        let (name, at) = (name(session), at.as_millisecond());
         self.give(move |folder| write(folder, &name, &Kept { at, chat }));
     }
 
@@ -174,9 +178,59 @@ fn read(file: &Path) -> Option<Kept<ChatState>> {
         .ok()
 }
 
+/// Deletes what doesn't belong to one of these hosts. Blocks.
+fn keep_hosts(folder: &Path, hosts: &[HostId]) -> io::Result<()> {
+    let is_known = |name: &str| {
+        let mut hosts = hosts.iter();
+        hosts.any(|host| {
+            name.strip_prefix(&host.file_name())
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+    };
+    let mut files = list(folder)?;
+    files.retain(|(name, _)| !is_known(name));
+    files.iter().try_for_each(|(_, file)| remove(file))
+}
+
 impl Core {
+    /// The device doesn't let this phone in any more, maybe because it's lost. So what's from there
+    /// doesn't stay here, and nothing of it is saved again.
+    pub(super) fn note_lockout(&mut self, id: &HostId) {
+        if self.locked_out.insert(id.clone()) {
+            self.shelf.keep_only(id, Vec::new());
+            self.forget_pictures();
+        }
+    }
+
+    /// If Android has ended the app while the user forgot a device, something of it can still be here.
+    pub(super) fn forget_strangers(&self) {
+        let hosts: Vec<HostId> = self.hosts.iter().map(|host| host.id.clone()).collect();
+        let folders = ["talks", "devices", "heard"].map(|kind| self.store.folder().join(kind));
+        let work = blocking(move || {
+            for folder in folders {
+                if let Err(error) = keep_hosts(&folder, &hosts) {
+                    tracing::warn!("can't tidy up {}: {error}", folder.display());
+                }
+            }
+        });
+        self.spawn(work, |_, _| {});
+    }
+
+    pub(super) fn forget_old(&self) {
+        let oldest = Timestamp::now() - LONGEST_AWAY;
+        for host in self.hosts.iter().filter(|host| !host.is_connected()) {
+            let seen = host.device.as_ref().and_then(|device| device.seen);
+            if seen.is_some_and(|seen| seen < oldest) {
+                self.shelf.keep_only(&host.id, Vec::new());
+            }
+        }
+    }
+
     /// The user has left this conversation, so it's saved if there's something new in it.
     pub(super) fn keep(&mut self, session: &SessionKey) {
+        if self.locked_out.contains(&session.host) {
+            return;
+        }
         let host = self.hosts.iter().find(|host| host.id == session.host);
         let talk = self.talks.iter_mut().find(|talk| talk.key == *session);
         let Some((host, talk)) = host.zip(talk) else {
@@ -184,7 +238,10 @@ impl Core {
         };
         let chat = host.chat(&talk.chat).filter(|_| !talk.is_kept);
         if let Some(chat) = chat {
-            self.shelf.keep(session, chat.clone());
+            let device = host.device.as_ref().filter(|_| !host.is_connected());
+            let seen = device.and_then(|device| device.seen);
+            let at = seen.unwrap_or_else(Timestamp::now);
+            self.shelf.keep(session, chat.clone(), at);
             talk.is_kept = true;
         }
     }
@@ -245,6 +302,28 @@ mod tests {
     }
 
     #[test]
+    fn nothing_stays_of_a_device_that_nobody_knows() {
+        let folder = tempfile::tempdir().unwrap();
+        let hosts = [HostId::here()];
+        let known = format!("{}.json", hosts[0].file_name());
+        for name in [
+            known.as_str(),
+            "here.a.json",
+            "hereafter.json",
+            "gone.a.json",
+            "gone.a.new",
+        ] {
+            fs::write(folder.path().join(name), "{}").unwrap();
+        }
+        keep_hosts(folder.path(), &hosts).unwrap();
+        let mut left = list(folder.path()).unwrap();
+        left.sort();
+        let left: Vec<_> = left.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(left, ["here.a.json".to_owned(), known]);
+        keep_hosts(&folder.path().join("none"), &hosts).unwrap();
+    }
+
+    #[test]
     fn a_long_conversation_stays_without_its_first_turns() {
         let turns = |turns: u32, largest: usize| {
             let kept = Kept {
@@ -283,7 +362,7 @@ mod tests {
         let host = HostId::nobody();
         let session = |id: &str| SessionKey::new(&host, &format!("ahp-session:/{id}"));
         for id in ["a", "b", "c"] {
-            shelf.keep(&session(id), chat(1));
+            shelf.keep(&session(id), chat(1), Timestamp::now());
         }
         shelf.remove(&session("a"));
         shelf.keep_only(&host, vec![session("a"), session("b")]);
