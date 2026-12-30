@@ -7,6 +7,7 @@
 //! - [`session`]: one thread for each open session, with its agent. [`sessions`] knows them all.
 //! - [`imports`]: the sessions that other programs have recorded.
 //! - [`branches`]: the chats of sub-agents, which can only be read.
+//! - [`automations`]: prompts that start by themselves.
 //! - [`extensions`]: programs in TypeScript that change Sepulkit while it runs.
 //! - [`shared`]: the channels that belong to no session. [`notices`]: what needs the user.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
@@ -21,6 +22,7 @@
 //! A crash at any moment loses nothing that a client was told about, because agents save every
 //! step before anyone hears of it. When the host starts again, unfinished sessions go on.
 
+mod automations;
 mod branches;
 mod catalogue;
 mod choices;
@@ -63,10 +65,10 @@ mod websocket;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use sepulkit_core::{model::ModelProvider, tool::Tool};
+use sepulkit_core::{agent::Limits, model::ModelProvider, tool::Tool};
 pub use sepulkit_extensions::Programs;
 use sepulkit_instructions::UserFolders;
-use sepulkit_tools::{Access, Ongoing};
+use sepulkit_tools::{Access, Commands, Ongoing};
 
 pub use self::{
     program::main,
@@ -92,6 +94,12 @@ pub struct Parts {
     pub programs: Programs,
     /// What extensions can do with files and programs, as far as the user has allowed it.
     pub access: Access,
+    /// For the commands with which automations look whether there's something to do.
+    pub commands: Commands,
+    /// What time it is, for automations.
+    pub clock: Clock,
+    /// How often automations look at the clock at least. The computer may have slept.
+    pub look_at_clock: Duration,
     /// Where the user's own instructions and skills are.
     pub user_folders: UserFolders,
     /// The folder of GitHub Copilot's own programs. Their sessions are in the list, too. `None` if
@@ -102,6 +110,8 @@ pub struct Parts {
     pub protect: Protect,
     /// Called whenever it's likely that a tool is needed soon. It has to return at once.
     pub warm_up: WarmUp,
+    /// How patient agents are, among other things.
+    pub limits: Limits,
     /// A session that nobody watches is closed after this long without work.
     pub linger: Duration,
     /// Before Sepulkit changes to another version, commands that are running get this long. After
@@ -123,6 +133,8 @@ pub const PATIENCE: Duration = Duration::from_secs(60);
 pub const FORGET: Duration = Duration::from_secs(24 * 3600);
 pub const SILENCE: Duration = Duration::from_secs(15 * 60);
 pub const KEEP_CONTENT: Duration = Duration::from_secs(24 * 3600);
+pub const LOOK_AT_CLOCK: Duration = Duration::from_secs(5);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
 pub type WarmUp = Box<dyn Fn() + Send + Sync>;
+pub type Clock = Box<dyn Fn() -> jiff::Timestamp + Send + Sync>;

@@ -90,9 +90,11 @@ sepulkit devices                                            # who's paired, and 
 
 Paths start in your home folder on the server. The agents go on when you close the lid, and whatever you've sent before the connection broke runs once.
 
+A server doesn't sleep, so it's a good place for what should start by itself. Tell an agent there, such as "Look at the new issues every weekday at 9". It means your 9:00, also if the server goes by another clock. `sepulkit --on server automation` shows what's set up, and what has come of it. In the desktop app, that's on the same page as what you have on your PC (Ctrl+Shift+R).
+
 ## A lost device
 
-1. **Lock it out** with `sepulkit devices revoke NAME` on the server, or from another paired device: in the desktop app under "Other devices", or with `sepulkit --on server devices revoke NAME`. That counts at once, and codes from `sepulkit pair` that nobody has used yet aren't good any more. Whatever the device had going on the server ends, too: its waiting prompts, the turn that the agent is working on for it, commands that it has approved, and a sign-in. Sepulkit says what that was. If some of it was yours, send it again.
+1. **Lock it out** with `sepulkit devices revoke NAME` on the server, or from another paired device: in the desktop app under "Other devices", or with `sepulkit --on server devices revoke NAME`. That counts at once, and codes from `sepulkit pair` that nobody has used yet aren't good any more. Whatever the device had going on the server ends, too: its waiting prompts, the turn that the agent is working on for it, commands that it has approved, a sign-in, and automations that it has set up. Sepulkit says what that was. If some of it was yours, send it again.
 2. **See who else is in.** `sepulkit` then lists all devices that still get in, and since when. Lock out those that aren't yours.
 
 That's all if the device could only watch, or if nobody else can have used it, for example because it was locked and its disk is encrypted.

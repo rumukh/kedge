@@ -68,6 +68,7 @@ impl Recording {
             model: "m".into(),
             effort: None,
             extra: Value::Null,
+            after: Vec::new(),
         });
         turn
     }

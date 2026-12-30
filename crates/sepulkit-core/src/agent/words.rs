@@ -2,8 +2,8 @@
 //!
 //! What was already sent is saved word for word and stays as it was. So changing a text is safe, except
 //! for those that [`said`](super::said) looks for: [`NOT_ALLOWED`], [`NOT_ANSWERED`], [`STOPPED`],
-//! [`ASKED`] and [`PROMPTS_MISSING`]. It wouldn't recognise the old ones any more, and then the next
-//! fresh stretch wouldn't have what they say.
+//! [`ASKED`], [`PROMPTS_MISSING`] and [`AUTOMATION`]. It wouldn't recognise the old ones any more, and
+//! then the next fresh stretch wouldn't have what they say.
 
 use std::path::Path;
 
@@ -131,6 +131,24 @@ pub(super) const TOOL_IS_GONE: &str = "Not run: this tool isn't available any mo
 pub(super) const APPROVAL_IS_GONE: &str = "Not run: this was approved from a device that isn't \
      allowed to do that any more. If you still need it, make the same call again, so that the user \
      can decide.";
+
+/// Its ID and its name follow.
+const AUTOMATION: &str = "(This is from the automation ";
+
+/// How the second part of a prompt has to begin that an automation has sent. The first one is what
+/// the user, or an agent, wanted it to say.
+pub fn from_automation(id: &str, name: &str) -> String {
+    format!("{AUTOMATION}{id}, \"{name}\"")
+}
+
+/// The ID of the automation that has sent this prompt.
+pub(super) fn automation_of(prompt: &UserMessage) -> Option<&str> {
+    let Some(Part::Text(about)) = prompt.parts.get(1) else {
+        return None;
+    };
+    let (id, _) = about.strip_prefix(AUTOMATION)?.split_once(", \"")?;
+    Some(id)
+}
 
 /// What they've said follows.
 const NOT_ALLOWED: &str = "Not run: the user didn't allow it. They say: ";

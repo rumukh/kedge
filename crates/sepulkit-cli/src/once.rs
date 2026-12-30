@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     args::{Command, ExtensionCommand, How, Origin, QueueChange, Switch},
+    automations,
     calls::{self, Output},
     choices, devices, editor,
     extensions::{self, asked_by},
@@ -387,6 +388,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             }
         }
         Command::Extension { what } => return extension_command(link, what, json).await,
+        Command::Automation { what } => return automations::run(link, what, json).await,
         Command::Trust { folder } => trust(link, folder, true, json).await?,
         Command::Untrust { folder } => trust(link, folder, false, json).await?,
         Command::Devices { change: None } => devices::list(link, json).await?,
@@ -759,6 +761,21 @@ async fn open(link: &mut Link, session: &str) -> Result<Talk> {
     Ok(talk)
 }
 
+/// `-` stands for the standard input.
+pub async fn read_prompt(words: &[String]) -> Result<String> {
+    let text = words.join(" ");
+    if text != "-" {
+        return Ok(text);
+    }
+    // Somewhere else, so that Ctrl+C still works.
+    let read = spawn_blocking(|| {
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text).map(|_| text)
+    });
+    let read = read.await.map_err(|error| error.to_string())?;
+    read.map_err(|error| format!("Can't read the prompt: {error}."))
+}
+
 /// The next ones only come when these are written. So if nobody reads on, this ends early.
 async fn list_calls(link: &mut Link, talk: &Talk, json: bool) -> Result<()> {
     let mut all = Vec::new();
@@ -823,16 +840,7 @@ async fn prompt_and_wait(
     how: How,
     json: bool,
 ) -> Result<u8> {
-    let mut text = words.join(" ");
-    if text == "-" {
-        // Somewhere else, so that Ctrl+C still works.
-        let read = spawn_blocking(|| {
-            let mut text = String::new();
-            io::stdin().read_to_string(&mut text).map(|_| text)
-        });
-        let read = read.await.map_err(|error| error.to_string())?;
-        text = read.map_err(|error| format!("Can't read the prompt: {error}."))?;
-    }
+    let text = read_prompt(words).await?;
     link.open(talk, 1).await?;
     link.wait_for_import(talk).await?;
     if !json {
@@ -869,7 +877,7 @@ async fn prompt_and_wait(
     follow(link, talk, Some(&id), how.yes, Progress::of(&id), json).await
 }
 
-async fn follow(
+pub async fn follow(
     link: &mut Link,
     talk: &Talk,
     turn: Option<&str>,

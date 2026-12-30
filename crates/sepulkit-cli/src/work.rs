@@ -19,13 +19,15 @@ use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
     client::Event,
     extension::{
-        self, CONTEXT_TIER, DEFAULT_CONTEXT, HOST, ImportClient, ImportExtra, ImportReport,
-        ImportSessions, InBackground, LONG_CONTEXT, MoveSession, SessionExtra, SignIn, StartSignIn,
-        THINKING_LEVEL, TrustFolder, UseModel, select_model, with_context,
+        self, CONTEXT_TIER, Chain, DEFAULT_CONTEXT, FromAgent, GIVE_WORK, GiveWork, HOST,
+        ImportClient, ImportExtra, ImportReport, ImportSessions, InBackground, LONG_CONTEXT,
+        MessageExtra, MoveSession, SessionExtra, SignIn, StartSignIn, Starter, THINKING_LEVEL,
+        TrustFolder, UseModel, select_model, with_context,
     },
     files,
     mirror::Mirror,
 };
+use sepulkit_text::safe;
 use serde_json::{Value, json};
 use tokio::time::{timeout, timeout_at};
 use uuid::Uuid;
@@ -40,6 +42,9 @@ use crate::{
 
 /// The shortest part of an ID that counts.
 pub const SHORTEST_PART: usize = 4;
+
+/// So much of the title of another session fits into a line of the list.
+const LONGEST_STARTER: usize = 40;
 
 /// Whether an agent has started this program.
 pub fn is_agent() -> bool {
@@ -58,6 +63,30 @@ pub fn only_for_users() -> Result<()> {
 pub fn own_session() -> Option<String> {
     let id = env::var(SESSION_MARK).ok().filter(|id| !id.is_empty())?;
     Some(Talk::new(&format!("ahp-session:/{id}")).session)
+}
+
+/// Before an agent gives work to another one, its host has to agree, because this has to end somewhere.
+/// Returns who it is, for whoever gets the work. `None` if it's the user.
+pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
+    let Some(channel) = own_session() else {
+        return Ok(None);
+    };
+    let wish = GiveWork { channel, is_new };
+    if link.there().is_none() {
+        return link.request(GIVE_WORK, wish).await.map(Some);
+    }
+    let from: FromAgent = Link::connect(None).await?.request(GIVE_WORK, wish).await?;
+    // The other device doesn't know any of these sessions.
+    Ok(Some(FromAgent {
+        starter: Starter {
+            session: None,
+            ..from.starter
+        },
+        chain: Chain {
+            root: None,
+            ..from.chain
+        },
+    }))
 }
 
 // Sessions.
@@ -206,13 +235,14 @@ pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
     let folder = summary.working_directories.iter().flatten().next();
     let folder = folder.map(|uri| link.path(uri));
     let origin = extra.import.as_ref().map(|it| describe_origin(it).into());
+    let starter = extra.started_by.as_ref().map(describe_starter);
     let archived = is_archived(summary).then(|| "archived".into());
     let running = extra.background.iter().filter(|it| it.ended.is_none());
     let running = match running.count() {
         0 => None,
         count => Some(format!("{count} in the background")),
     };
-    let about = [folder, origin, archived, running].into_iter();
+    let about = [folder, origin, starter, archived, running].into_iter();
     let about: Vec<String> = about.flatten().collect();
     format!(
         "{short}  {:<11}  {doing:<8}  {}  ({})",
@@ -220,6 +250,13 @@ pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
         summary.title,
         about.join(", ")
     )
+}
+
+fn describe_starter(starter: &Starter) -> String {
+    match starter.title.trim() {
+        "" => "started by another agent".into(),
+        title => format!("started by \"{}\"", safe::short(title, LONGEST_STARTER)),
+    }
 }
 
 fn describe_origin(import: &ImportExtra) -> &'static str {
@@ -277,7 +314,8 @@ fn folders_there(link: &Link, folder: &Path) -> Vec<(String, String)> {
 pub async fn create(link: &mut Link, folder: &str, id: Option<&str>) -> Result<Talk> {
     let id = id.map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
     let talk = Talk::new(&id);
-    if link.create(&talk, folder).await? {
+    let from = giver(link, true).await?;
+    if link.create(&talk, folder, from).await? {
         return Ok(talk);
     }
     // The same command again is fine, but the agent mustn't work somewhere else than it says.
@@ -430,13 +468,19 @@ pub struct Prompt {
 
 /// Returns what the user should know about it.
 pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Option<&'static str>> {
-    let mut message = json!({
-        "text": prompt.text,
-        "origin": { "kind": MessageKind::User },
-    });
+    let kind = match is_agent() {
+        true => MessageKind::Agent,
+        false => MessageKind::User,
+    };
+    let mut message = json!({ "text": prompt.text, "origin": { "kind": kind } });
     if let Some(model) = &prompt.model {
         wait_for_models(link, &mut Silent).await?;
         message["model"] = json!(read_model(link, model)?);
+    }
+    // This counts, so it comes last.
+    if let Some(from) = giver(link, false).await? {
+        let sender = from.starter.title;
+        message["_meta"] = json!(extension::to_meta(&MessageExtra { sender }));
     }
     let action = match prompt.steers {
         true => json!({
@@ -857,7 +901,7 @@ const CONTEXTS: [(&str, &str); 2] = [("normal", DEFAULT_CONTEXT), ("long", LONG_
 
 /// Finds a model by its name or a unique part of it. What comes after a colon is how hard it thinks,
 /// or how long the conversation may get.
-fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
+pub fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
     let models = link.models();
     let find = |name: &str| {
         let lower = name.to_lowercase();

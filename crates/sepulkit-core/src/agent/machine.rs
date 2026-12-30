@@ -84,6 +84,8 @@ struct Live {
     refreshing: Option<RequestId>,
     asking: Option<Asking>,
     work: HashMap<ExecutionId, Progress>,
+    /// These turns have to end, and why. See [`Input::Halt`].
+    halted: Option<(Vec<PromptId>, String)>,
     /// What has to end in the background, and why.
     stopping: HashMap<ExecutionId, Stopped>,
     /// What the next host looks after by now, see [`Input::BackgroundMoved`].
@@ -341,6 +343,16 @@ impl Agent {
     /// that. There are none after a turn that was stopped or has failed, because then nothing starts by
     /// itself.
     pub fn waits_for(&self) -> impl Iterator<Item = &InBackground> {
+        self.wakes(false)
+    }
+
+    /// The same with all silent ones. The agent doesn't wait for them any more, but goes on all the same
+    /// when they end.
+    pub fn may_wake(&self) -> impl Iterator<Item = &InBackground> {
+        self.wakes(true)
+    }
+
+    fn wakes(&self, with_silent: bool) -> impl Iterator<Item = &InBackground> {
         let carried = &self.state.carried;
         let goes_on = self.state.goes_on();
         let notes = carried.waiting.iter();
@@ -353,7 +365,7 @@ impl Agent {
         let tasks = carried.background.iter();
         let tasks = tasks.filter(|it| it.kind == Background::Task);
         let tasks: Vec<_> = tasks
-            .filter(|it| !it.is_silent || is_news(it.call))
+            .filter(|it| with_silent || !it.is_silent || is_news(it.call))
             .collect();
         let ended = notes.filter_map(|note| Some(&note.ended.as_ref()?.what));
         ended.chain(tasks).filter(move |_| goes_on)
@@ -522,8 +534,22 @@ impl Agent {
                 Some(running) if running.id == turn => Ok(Taken::Already),
                 _ => Err(Refusal::NotRunning),
             },
+            Input::Halt { turns, message } => {
+                let goes_on = self.may_wake().filter_map(|it| it.turn);
+                if !self
+                    .turn()
+                    .into_iter()
+                    .chain(goes_on)
+                    .any(|it| turns.contains(&it))
+                {
+                    return Err(Refusal::NotRunning);
+                }
+                self.live.halted = Some((turns, message));
+                Ok(Taken::Done)
+            }
             Input::Resume { turn } => match &self.state.carried.failed {
                 Some(failed) if failed.id == turn => {
+                    self.live.halted = None;
                     self.save(fx, Record::TurnResumed { turn, by: fx.by });
                     fx.events.push(Event::TurnResumed { turn });
                     Ok(Taken::Done)
@@ -1212,7 +1238,7 @@ impl Agent {
         details: Value,
         note: Option<(Delivery, Vec<Part>)>,
     ) {
-        let (call, by) = (ended.call, ended.by.first().copied());
+        let (call, by) = (ended.call, ended.right_of_turn());
         let record = Record::BackgroundEnded {
             call,
             end,
@@ -1246,7 +1272,7 @@ impl Agent {
         let by = match task {
             None => return Taken::TooLate,
             Some(task) if task.is_silent => return Taken::Already,
-            Some(task) => task.by.first().copied(),
+            Some(task) => task.right_of_turn(),
         };
         let note = Prompt {
             by,
@@ -1408,6 +1434,12 @@ impl Agent {
             self.end_turn(fx, TurnEnd::Completed);
             return Next::Again;
         }
+        if let Some((halted, message)) = &self.live.halted
+            && halted.contains(&turn.id)
+        {
+            self.fail_turn(fx, FailureKind::Limit, message.clone());
+            return Next::Again;
+        }
         let limits = &self.setup.limits;
         let streak = &self.state.carried.streak;
         if streak.failures >= limits.end_after {
@@ -1445,7 +1477,37 @@ impl Agent {
         (!is_over(now, since, until)).then_some(until)
     }
 
+    /// The turns whose work goes on if this prompt starts one. Everything that wakes the agent at this
+    /// moment comes along, so there can be several.
+    fn goes_on_after(&self, prompt: &Prompt) -> Vec<PromptId> {
+        let carried = &self.state.carried;
+        let turn_of = |note: &Prompt| match (&note.ended, note.silent) {
+            (Some(ended), _) => ended.what.turn,
+            (None, call) => {
+                let mut all = carried.background.iter();
+                all.find(|it| Some(it.call) == call)?.turn
+            }
+        };
+        let wakes = |note: &&Prompt| note.delivery == Delivery::Wake;
+        let notes = carried.waiting.iter().filter(wakes);
+        let mut turns: Vec<PromptId> = notes
+            .filter(|_| wakes(&prompt))
+            .filter_map(turn_of)
+            .collect();
+        turns.sort();
+        turns.dedup();
+        turns
+    }
+
     fn start_turn(&mut self, fx: &mut Effects, prompt: Prompt) -> Next {
+        let after = self.goes_on_after(&prompt);
+        if let Some((halted, _)) = &mut self.live.halted
+            && after.iter().any(|turn| halted.contains(turn))
+        {
+            halted.push(prompt.id);
+        } else if !prompt.delivery.is_note() {
+            self.live.halted = None;
+        }
         if let Some(model) = prompt.model {
             self.use_model(fx, model);
         }
@@ -1458,6 +1520,7 @@ impl Agent {
                 model: model.model.clone(),
                 effort: model.effort.clone(),
                 extra: prompt.extra.clone(),
+                after: after.clone(),
             },
         );
         fx.events.push(Event::TurnStarted {
@@ -1466,6 +1529,7 @@ impl Agent {
             message: prompt.message,
             model,
             extra: prompt.extra,
+            after,
             waited: fx.arrived != Some(prompt.id) && !prompt.delivery.is_note(),
         });
         Next::Again

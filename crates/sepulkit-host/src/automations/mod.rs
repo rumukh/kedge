@@ -1,0 +1,694 @@
+//! Prompts that start by themselves: at a time, or when a command has found something to do.
+//!
+//! One task owns all automations. Whatever happens gets to it as a [`Message`], in order, and
+//! [`Machine`] says what follows. The new state is saved in `automations.json` before anybody hears of
+//! it or anything of it is done. If it can't be saved, what has happened stays in the queue. So neither
+//! a crash nor a full disk makes a run start twice, and none gets lost. Only the limit doesn't wait for
+//! the disk, see [`Owner::halt`].
+//!
+//! - [`plan`]: what the definition of a client means. [`wish`]: what clients want.
+//! - [`machine`]: what happens next. [`show`]: how that looks in AHP.
+//! - [`prompt`]: what an agent gets when it's started.
+//!
+//! What a run does in its session is in [`session::run`](crate::session::run).
+
+mod check;
+mod machine;
+mod plan;
+mod prompt;
+mod show;
+mod wish;
+
+use std::{
+    collections::{HashMap, VecDeque},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use ahp_types::state::AutomationDefinition;
+use jiff::Timestamp;
+use sepulkit_core::{
+    agent::{FailureKind, TurnEnd},
+    id::{GrantId, PromptId},
+};
+use sepulkit_link::{save, when};
+use sepulkit_store::StoreError;
+use sepulkit_tools::Commands;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::{
+    sync::{
+        Semaphore,
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot,
+    },
+    task::spawn_blocking,
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+pub use self::{
+    check::Check,
+    machine::{End, News, Why},
+    wish::{change, run_now},
+};
+use self::{
+    machine::{Action, Automation, Event, MOST_RUNS, Machine, Run},
+    plan::Place,
+    show::Catalogue,
+};
+use crate::{
+    Clock,
+    host::Host,
+    models, names,
+    session::{
+        Job,
+        run::{NewSession, RunJob, What},
+        summary::Marks,
+    },
+};
+
+/// In the host's folder.
+const FILE: &str = "automations.json";
+
+/// How long to wait after something that can't be saved or read.
+const PAUSE_OF_TROUBLE: Duration = Duration::from_secs(5);
+
+/// How long a command may look whether there's something to do.
+const LONGEST_LOOK: Duration = Duration::from_secs(120);
+
+/// So many of them run at the same time.
+const MOST_LOOKS: usize = 4;
+
+/// If nobody has heard anything of a run, somebody asks after so many looks at the clock. That's every
+/// two minutes.
+const LOOKS_PER_QUESTION: u32 = 24;
+
+/// In characters.
+const LONGEST_SAID: usize = 200;
+
+/// So many runs are in the history of each automation, for clients.
+pub const HISTORY: usize = MOST_RUNS;
+
+pub struct Automations {
+    clock: Clock,
+    /// How often the owner looks at the clock at least. The computer may have slept.
+    every: Duration,
+    commands: Commands,
+    to_owner: UnboundedSender<Message>,
+    messages: tokio::sync::Mutex<UnboundedReceiver<Message>>,
+    /// What clients see.
+    pub shown: Catalogue,
+    /// The runs that aren't over, and those that can go on because they've failed. Every session asks
+    /// this about each of its turns.
+    active: Mutex<HashMap<PromptId, Active>>,
+    looks: Semaphore,
+}
+
+#[derive(Clone, Copy)]
+struct Active {
+    run: Uuid,
+    is_over: bool,
+}
+
+enum Message {
+    Tell(Event),
+    /// Somebody waits for what comes of it. If this is about a change, `base` is what was changed.
+    Ask {
+        event: Event,
+        base: Option<Box<AutomationDefinition>>,
+        answer: oneshot::Sender<Result<(), Refused>>,
+    },
+    Find(String, oneshot::Sender<Option<Box<Automation>>>),
+    /// Nobody has this right any more. The answer has the names of what stops because of that.
+    TakeBack(GrantId, oneshot::Sender<Vec<String>>),
+}
+
+/// Why something that a client wants hasn't happened.
+enum Refused {
+    /// Somebody else has changed it in the meantime.
+    Outdated,
+    /// For the user.
+    Because(String),
+    NotSaved(String),
+}
+
+/// How a session tells what comes of a run.
+#[derive(Clone)]
+pub struct Reporter {
+    run: Uuid,
+    to: UnboundedSender<Message>,
+}
+
+impl Reporter {
+    pub fn send(&self, news: News) {
+        let run = self.run;
+        // If nobody is there, the host is about to end, and the next one asks.
+        let _ = self.to.send(Message::Tell(Event::Heard { run, news }));
+    }
+}
+
+impl Automations {
+    pub fn new(commands: Commands, clock: Clock, every: Duration) -> Self {
+        let (to_owner, messages) = unbounded_channel();
+        Self {
+            clock,
+            every,
+            commands,
+            to_owner,
+            messages: tokio::sync::Mutex::new(messages),
+            shown: Catalogue::default(),
+            active: Mutex::default(),
+            looks: Semaphore::new(MOST_LOOKS),
+        }
+    }
+
+    pub fn now(&self) -> Timestamp {
+        (self.clock)()
+    }
+
+    /// From now on, agents can work with automations, because their commands can be checked.
+    pub fn tell_check(&self, check: Check) {
+        self.commands.tell_check(Arc::new(check));
+    }
+
+    fn active(&self) -> MutexGuard<'_, HashMap<PromptId, Active>> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whoever wants to tell something about this prompt, if it's from a run that isn't over or may go
+    /// on.
+    pub fn reporter(&self, prompt: PromptId) -> Option<Reporter> {
+        let run = self.active().get(&prompt)?.run;
+        let to = self.to_owner.clone();
+        Some(Reporter { run, to })
+    }
+
+    /// Whether this prompt is from a run that isn't over.
+    pub fn is_under_way(&self, prompt: PromptId) -> bool {
+        self.active().get(&prompt).is_some_and(|run| !run.is_over)
+    }
+
+    /// Nobody has this right any more. Returns the names of what stops because of that.
+    pub async fn take_back(&self, grant: GrantId) -> Vec<String> {
+        let (answer, stopped) = oneshot::channel();
+        let _ = self.to_owner.send(Message::TakeBack(grant, answer));
+        stopped.await.unwrap_or_default()
+    }
+
+    async fn find(&self, id: &str) -> Option<Automation> {
+        let (answer, found) = oneshot::channel();
+        let _ = self.to_owner.send(Message::Find(id.to_owned(), answer));
+        found.await.ok().flatten().map(|it| *it)
+    }
+
+    async fn ask(&self, event: Event, base: Option<AutomationDefinition>) -> Result<(), Refused> {
+        let (answer, done) = oneshot::channel();
+        let base = base.map(Box::new);
+        let _ = self.to_owner.send(Message::Ask {
+            event,
+            base,
+            answer,
+        });
+        let is_over = || Refused::NotSaved("The host is about to end.".into());
+        done.await.unwrap_or_else(|_| Err(is_over()))
+    }
+}
+
+/// Looks after all automations. Runs as long as the host, whatever crashes in there.
+pub async fn run(host: Arc<Host>) {
+    while let Err(crash) = tokio::spawn(own(host.clone())).await
+        && crash.is_panic()
+        && !host.stop.is_cancelled()
+    {
+        tracing::error!("the automations have crashed, so they start again");
+        sleep(PAUSE_OF_TROUBLE).await;
+    }
+}
+
+async fn own(host: Arc<Host>) {
+    let stop = host.stop.clone();
+    let work = async {
+        let mut messages = host.automations.messages.lock().await;
+        let mut owner = Owner::start(host.clone()).await;
+        owner.go_on().await;
+        loop {
+            let wait = owner.next_look();
+            let message = match wait {
+                Some(wait) => timeout(wait, messages.recv()).await.unwrap_or(None),
+                None => messages.recv().await,
+            };
+            if let Some(message) = message {
+                owner.hear(message).await;
+            }
+            owner.tick().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {}
+        () = work => {}
+    }
+}
+
+struct Owner {
+    host: Arc<Host>,
+    path: PathBuf,
+    machine: Machine,
+    /// What only a newer version understands. It stays in the file.
+    others: Vec<Value>,
+    /// What has happened, but isn't saved yet.
+    waiting: VecDeque<Event>,
+    /// When somebody has asked last how the runs are going.
+    asked: std::time::Instant,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    automations: Vec<Kept>,
+    gone: VecDeque<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Kept {
+    Known(Box<Automation>),
+    Other(Value),
+}
+
+impl Owner {
+    /// Reads what the last host has saved. It has to be sure of that, because the next change replaces
+    /// it.
+    async fn start(host: Arc<Host>) -> Self {
+        let path = host.store.folder().join(FILE);
+        let saved = loop {
+            let path = path.clone();
+            let saved = spawn_blocking(move || read(&path)).await;
+            match saved.map_err(io::Error::other).and_then(|it| it) {
+                Ok(saved) => break saved,
+                Err(error) => tracing::error!(%error, "couldn't read the automations"),
+            }
+            sleep(PAUSE_OF_TROUBLE).await;
+        };
+        let (mut known, mut others) = (Vec::new(), Vec::new());
+        for kept in saved.automations {
+            match kept {
+                Kept::Known(it) => known.push(*it),
+                Kept::Other(value) => others.push(value),
+            }
+        }
+        if !others.is_empty() {
+            let count = others.len();
+            tracing::warn!(count, "some automations are from a newer version");
+        }
+        Self {
+            host,
+            path,
+            machine: Machine::new(known, saved.gone),
+            others,
+            waiting: VecDeque::new(),
+            asked: std::time::Instant::now(),
+        }
+    }
+
+    async fn go_on(&mut self) {
+        self.show();
+        self.take(Event::Started).await;
+    }
+
+    /// How long to wait for something to happen. `None` means as long as it takes.
+    fn next_look(&self) -> Option<Duration> {
+        if !self.waiting.is_empty() {
+            return Some(PAUSE_OF_TROUBLE.min(self.host.automations.every));
+        }
+        let now = self.host.automations.now();
+        let every = self.host.automations.every;
+        let mut runs = self.machine.all.iter().flat_map(Automation::under_way);
+        let is_running = runs.next().is_some();
+        let next = self.machine.next(now);
+        let wait = next.map(|next| next.duration_since(now).try_into().unwrap_or_default());
+        // What has to wait although it's due mustn't keep this busy.
+        let wait = wait.map(|wait: Duration| wait.clamp(every / 5, every));
+        wait.or(is_running.then_some(every))
+    }
+
+    async fn tick(&mut self) {
+        while let Some(event) = self.waiting.pop_front() {
+            if !self.try_to_take(event).await {
+                self.halt();
+                return;
+            }
+        }
+        self.take(Event::Tick).await;
+        // A session that has crashed may have forgotten to say something.
+        let is_long_ago = self.asked.elapsed() > self.host.automations.every * LOOKS_PER_QUESTION;
+        if is_long_ago {
+            self.asked = std::time::Instant::now();
+            let mut actions = Vec::new();
+            self.machine.all.iter().for_each(|it| it.ask(&mut actions));
+            actions.iter().for_each(|action| self.act(action));
+        }
+    }
+
+    /// As long as nothing can be saved, a session may still be able to, and goes on. So nobody would
+    /// look at what that costs.
+    fn halt(&self) {
+        let (mut machine, now) = (self.machine.clone(), self.host.automations.now());
+        for event in &self.waiting {
+            let before = machine.clone();
+            let Ok(actions) = machine.step(now, event.clone()) else {
+                machine = before;
+                continue;
+            };
+            let halts = actions.iter().filter(|it| matches!(it, Action::Halt(..)));
+            halts.for_each(|action| self.act(action));
+        }
+    }
+
+    async fn hear(&mut self, message: Message) {
+        match message {
+            Message::Tell(event) => self.waiting.push_back(event),
+            Message::Ask {
+                event,
+                base,
+                answer,
+            } => {
+                let is_outdated = match (&event, base) {
+                    (Event::Change(new), Some(base)) => {
+                        let known = self.machine.find(&new.id);
+                        known.is_some_and(|it| it.definition != *base)
+                    }
+                    _ => false,
+                };
+                // Its first look may have taken a while. Whoever was locked out before this can't do it any
+                // more, and for whoever is locked out later, there's `TakeBack`.
+                let may = self.host.devices.check(event.by());
+                let done = match may {
+                    Err(fault) => Err(Refused::Because(fault.message)),
+                    Ok(()) if is_outdated => Err(Refused::Outdated),
+                    Ok(()) => self.step(event).await,
+                };
+                let _ = answer.send(done);
+            }
+            Message::Find(id, answer) => {
+                let found = self.machine.find(&id).filter(|it| !it.is_removed);
+                let _ = answer.send(found.cloned().map(Box::new));
+            }
+            Message::TakeBack(grant, answer) => {
+                let lost = self.machine.all.iter().filter(|it| it.needs(grant));
+                let lost = lost.map(|it| it.definition.title.clone()).collect();
+                // It counts from now on, also if it can't be saved: nothing starts without a look at
+                // the right.
+                self.waiting.push_back(Event::TakeBack(grant));
+                let _ = answer.send(lost);
+            }
+        }
+    }
+
+    /// For what happens by itself. If it can't be saved, it stays in the queue.
+    async fn take(&mut self, event: Event) {
+        self.try_to_take(event).await;
+    }
+
+    async fn try_to_take(&mut self, event: Event) -> bool {
+        let is_tick = matches!(event, Event::Tick);
+        let again = event.clone();
+        match self.step(event).await {
+            Ok(()) | Err(Refused::Outdated) => true,
+            Err(Refused::Because(problem)) => {
+                tracing::warn!(problem, "an automation can't do that");
+                true
+            }
+            Err(Refused::NotSaved(problem)) => {
+                tracing::error!(problem, "couldn't save the automations");
+                // Time goes on by itself.
+                if !is_tick {
+                    self.waiting.push_front(again);
+                }
+                false
+            }
+        }
+    }
+
+    async fn step(&mut self, event: Event) -> Result<(), Refused> {
+        let mut next = self.machine.clone();
+        let now = self.host.automations.now();
+        let actions = next.step(now, event).map_err(Refused::Because)?;
+        if next != self.machine {
+            let (all, gone) = (next.all.iter().cloned(), next.gone.clone());
+            let known = all.map(|it| Kept::Known(Box::new(it)));
+            let others = self.others.iter().cloned().map(Kept::Other);
+            let automations = known.chain(others).collect();
+            let (path, saved) = (self.path.clone(), Saved { automations, gone });
+            let saved = spawn_blocking(move || {
+                let text = serde_json::to_vec_pretty(&saved).map_err(io::Error::from)?;
+                save::replace(&path, &text)
+            });
+            let saved = saved.await.map_err(io::Error::other).and_then(|it| it);
+            saved.map_err(|error| Refused::NotSaved(format!("It couldn't be saved: {error}.")))?;
+            self.machine = next;
+        }
+        self.show();
+        actions.iter().for_each(|action| self.act(action));
+        Ok(())
+    }
+
+    fn show(&self) {
+        let runs = self.machine.all.iter().flat_map(|it| &it.runs);
+        let active = runs.filter_map(|run| {
+            let is_over = run.ended.is_some();
+            let active = Active {
+                run: run.id,
+                is_over,
+            };
+            (!is_over || run.may_go_on()).then_some((run.prompt, active))
+        });
+        *self.host.automations.active() = active.collect();
+        let (hub, now) = (&self.host.hub, self.host.automations.now());
+        self.host
+            .automations
+            .shown
+            .update(hub, &self.machine.all, now);
+    }
+
+    fn act(&self, action: &Action) {
+        tracing::debug!(?action, "an automation goes on");
+        let find = |id: &str, run: Uuid| {
+            let it = self.machine.find(id)?;
+            Some((it, it.run(run)?))
+        };
+        match action {
+            Action::Look(id, look) => {
+                if let Some(it) = self.machine.find(id) {
+                    let (host, it, look) = (self.host.clone(), it.clone(), *look);
+                    self.host.work.spawn(async move {
+                        let printed = wish::look_again(&host, &it).await;
+                        if let Ok(Err(problem)) = &printed {
+                            let name = &it.definition.title;
+                            tracing::warn!(name, problem, "an automation couldn't look");
+                        }
+                        // The next host looks once more.
+                        if !host.stop.is_cancelled() {
+                            let event = match printed {
+                                Ok(printed) => Event::Looked { look, printed },
+                                Err(why) => Event::NotLooked { look, why },
+                            };
+                            let _ = host.automations.to_owner.send(Message::Tell(event));
+                        }
+                    });
+                }
+            }
+            Action::Start(id, run) => {
+                if let Some((it, run)) = find(id, *run) {
+                    self.start_run(it, run);
+                }
+            }
+            Action::Ask(id, run) => self.tell_session(find(id, *run), What::HowIsIt),
+            Action::Resume(id, run) => {
+                let found = find(id, *run);
+                let plan = found.and_then(|(it, _)| it.plan.as_ref());
+                let brings_back = plan.is_some_and(|plan| plan.once);
+                self.tell_session(found, What::Resume { brings_back });
+            }
+            Action::GiveUp(id, run) => self.tell_session(find(id, *run), What::GiveUp),
+            Action::Halt(id, run) => {
+                let found = find(id, *run);
+                let plan = found.and_then(|(it, _)| it.plan.as_ref());
+                if let Some(plan) = plan {
+                    self.tell_session(found, What::Halt(machine::at_limit(plan)));
+                }
+            }
+            Action::TidyUp { session } => {
+                let session = names::session_id(session);
+                self.host.sessions.send(&self.host, session, Job::TidyUp);
+            }
+            Action::Forget { session } => {
+                let (id, name) = (names::session_id(session), session.clone());
+                self.host.sessions.send(&self.host, id, Job::Forget(name));
+            }
+        }
+    }
+
+    fn start_run(&self, it: &Automation, run: &Run) {
+        let (Some(plan), Some(prompt)) = (&it.plan, prompt::of(it, run)) else {
+            return;
+        };
+        let reporter = self.reporter(run);
+        let memory = self.host.remembered.get();
+        let model = plan.model.as_ref();
+        let model = model.map(|it| models::choose(it, &memory.models, memory.long_context()));
+        let model = match model.transpose() {
+            Ok(model) => model,
+            Err(fault) => return reporter.send(News::Refused(fault.message)),
+        };
+        let new = match &plan.place {
+            Place::New(folder) if run.is_own => Some(Box::new(NewSession {
+                name: run.session.clone(),
+                title: plan.name.clone(),
+                folder: folder.clone(),
+                model,
+                run: run.id,
+                automation: it.id.clone(),
+                zone: when::name_of(&plan.zone).to_owned(),
+                chain: run.chain,
+            })),
+            _ => None,
+        };
+        let what = What::Start {
+            prompt: Box::new(prompt),
+            new,
+        };
+        self.give(run, what, reporter);
+    }
+
+    fn tell_session(&self, found: Option<(&Automation, &Run)>, what: What) {
+        if let Some((_, run)) = found {
+            self.give(run, what, self.reporter(run));
+        }
+    }
+
+    fn give(&self, run: &Run, what: What, reporter: Reporter) {
+        let (session, prompt) = (names::session_id(&run.session), run.prompt);
+        let by = run.by.filter(|_| what.begins_work());
+        let job = RunJob {
+            prompt,
+            what,
+            reporter,
+        };
+        let job = Job::Run(Box::new(job)).by(by);
+        self.host.sessions.send(&self.host, session, job);
+    }
+
+    fn reporter(&self, run: &Run) -> Reporter {
+        let to = self.host.automations.to_owner.clone();
+        Reporter { run: run.id, to }
+    }
+}
+
+/// If the file is damaged, it's set aside. Any other problem may go away.
+fn read(path: &Path) -> io::Result<Saved> {
+    let text = match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
+        text => text?,
+    };
+    serde_json::from_slice(&text).or_else(|error| {
+        tracing::error!(%error, "{FILE} is damaged, so the host starts without automations");
+        fs::rename(path, path.with_extension("damaged.json"))?;
+        Ok(Saved::default())
+    })
+}
+
+/// How a turn has ended, for the automation that has started it.
+pub fn end_of(end: &TurnEnd) -> End {
+    let failed = |why, message: &str| End::Failed {
+        why,
+        message: message.to_owned(),
+    };
+    match end {
+        // Then the user has taken over.
+        TurnEnd::Completed | TurnEnd::Steered => End::Completed,
+        TurnEnd::Stopped | TurnEnd::Unfinished => End::Cancelled,
+        TurnEnd::Refused => failed(Why::Other, "The model declined to go on."),
+        TurnEnd::Failed(failure) => {
+            let why = match failure.kind {
+                FailureKind::Connection | FailureKind::Unavailable | FailureKind::RateLimited => {
+                    Why::Outage
+                }
+                FailureKind::Limit => Why::Limit,
+                _ => Why::Other,
+            };
+            failed(why, &failure.message)
+        }
+    }
+}
+
+/// How an answer starts, in one line.
+pub fn first_line(answer: &str) -> String {
+    let lines = answer.lines().map(|line| {
+        let line = line.trim_start_matches(['#', '>', '-', '*', ' ']);
+        line.replace("**", "").trim().to_owned()
+    });
+    let line = lines.into_iter().find(|line| !line.is_empty());
+    let line = line.unwrap_or_default();
+    match line.char_indices().nth(LONGEST_SAID) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    }
+}
+
+/// Where a session works that an automation wakes. If it does so only once, it may be archived, see
+/// [`What::Start`]. The outer error says why that isn't possible any more, and the inner one why it isn't
+/// at the moment. Blocks.
+fn folder_of(host: &Host, session: &str, once: bool) -> Result<Result<PathBuf, String>, String> {
+    let reader = host.store.read(names::session_id(session));
+    match reader.and_then(|reader| reader.info()) {
+        Ok(info) if !once && Marks::of(&info).archived == Some(true) => Err(ARCHIVED.into()),
+        Ok(info) => Ok(Ok(info.folder)),
+        Err(StoreError::NotFound) => Err(DELETED.into()),
+        Err(error) => Ok(Err(error.to_string())),
+    }
+}
+
+pub const ARCHIVED: &str = "Its session is archived.";
+pub const DELETED: &str = "Its session was deleted.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_line_says_what_it_is_about() {
+        for (answer, line) in [
+            ("\n## Two new issues\n\n- #1", "Two new issues"),
+            (
+                "**CI is red.** It's the test for",
+                "CI is red. It's the test for",
+            ),
+            ("", ""),
+        ] {
+            assert_eq!(first_line(answer), line);
+        }
+        let long = first_line(&"ab ".repeat(200));
+        assert_eq!(long.chars().count(), LONGEST_SAID + 1);
+    }
+
+    #[test]
+    fn what_a_newer_version_has_saved_stays() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(FILE);
+        assert!(read(&path).unwrap().automations.is_empty());
+
+        let text = r#"{ "automations": [{ "id": "a", "something": "new" }], "gone": ["b"] }"#;
+        fs::write(&path, text).unwrap();
+        let saved = read(&path).unwrap();
+        let again = serde_json::to_value(&saved).unwrap();
+        assert_eq!(again, serde_json::from_str::<Value>(text).unwrap());
+
+        fs::write(&path, "{ \"automations\": [{").unwrap();
+        assert!(read(&path).unwrap().automations.is_empty());
+        assert!(folder.path().join("automations.damaged.json").exists());
+    }
+}

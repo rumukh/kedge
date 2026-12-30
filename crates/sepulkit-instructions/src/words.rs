@@ -73,10 +73,13 @@ const WORK: [&str; 15] = [
     // searched with it and then got the page with `Invoke-WebRequest`, or asked the help first. And it
     // says when to take another agent, because models that hear of agents like to split their work. In
     // tests by others, that took 2.6 to 5.9 times as many tokens and was never faster.
+    //
+    // "Later or regularly" is enough for "remind me tomorrow". When it said "go on later instead of
+    // waiting in a command", small models took the scheduler of Windows for that.
     "With `sepulkit` in your shell, you can search the web (`sepulkit web 'QUESTION'`), read its pages as \
      text (`sepulkit web ADDRESS`), see again what your calls have returned, also from before a summary \
-     (`sepulkit output`), and have another agent check your finished work with fresh eyes. `sepulkit \
-     --help` says how.",
+     (`sepulkit output`), do something later or regularly (`sepulkit automation`), and have another agent \
+     check your finished work with fresh eyes. `sepulkit --help` says how.",
     // Some models watch how full their context is, and hurry when it gets full.
     "When the conversation gets too long, Sepulkit shortens its older part, and you can go on. So its \
      length is no reason to stop early.",

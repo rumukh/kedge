@@ -21,8 +21,8 @@ use ahp_types::{
     common::{ROOT_RESOURCE_URI, Uri},
     notifications::PartialSessionSummary,
     state::{
-        ChatState, RootState, SessionModelInfo, SessionState, SessionSummary, Snapshot,
-        SnapshotState,
+        AutomationState, ChatState, RootState, SessionModelInfo, SessionState, SessionSummary,
+        Snapshot, SnapshotState,
     },
 };
 use futures_util::future::BoxFuture;
@@ -83,6 +83,8 @@ pub enum Update {
     About(Box<HostState>),
     /// Which devices get in there. Only comes if somebody has asked for it.
     Guests(Box<DevicesState>),
+    /// All automations there. The same goes for them.
+    Automations(Box<AutomationState>),
     /// All sessions there are.
     Sessions(Vec<SessionSummary>),
     SessionAdded(Box<SessionSummary>),
@@ -573,6 +575,7 @@ impl Follower {
                     document,
                 });
             }
+            SnapshotState::Automations(state) => self.tell(Update::Automations(state)),
             SnapshotState::Unknown(state) if reader::is_ours(&channel) => {
                 if let Some(update) = self.extensions.state(&channel, state) {
                     self.tell(Update::Extensions(update));

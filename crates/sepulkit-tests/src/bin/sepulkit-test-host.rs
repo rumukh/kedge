@@ -8,20 +8,34 @@ use std::{
     time::Duration,
 };
 
+use sepulkit_core::agent::Limits;
 use sepulkit_host::{Parts, Programs};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
     COPILOT, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS,
-    SILENCE, allocated, hosts, leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
+    RETRIES, SILENCE, allocated, hosts, leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
 };
 use sepulkit_tools::Tools;
 
+fn number(name: &str) -> Option<u32> {
+    let number = std::env::var(name).ok()?;
+    Some(number.parse().expect("a number"))
+}
+
 /// In milliseconds, from the environment.
 fn duration(name: &str) -> Option<Duration> {
-    let millis = std::env::var(name).ok()?;
-    Some(Duration::from_millis(millis.parse().expect("a number")))
+    Some(Duration::from_millis(number(name)?.into()))
+}
+
+/// Tests move the clock of automations with a file that says by how many seconds it's wrong.
+fn clock(file: std::path::PathBuf) -> sepulkit_host::Clock {
+    Box::new(move || {
+        let wrong = fs::read_to_string(&file).unwrap_or_default();
+        let wrong: i64 = wrong.trim().parse().unwrap_or(0);
+        jiff::Timestamp::now() + jiff::SignedDuration::from_secs(wrong)
+    })
 }
 
 fn check(_: &Place) -> Result<(), String> {
@@ -109,6 +123,9 @@ fn main() -> ExitCode {
                 app: std::env::var_os("SEPULKIT_APP").map(Into::into),
             },
             access: real.access(),
+            commands: real.commands(),
+            clock: clock(place.folder.join(sepulkit_tests::CLOCK)),
+            look_at_clock: Duration::from_millis(100),
             models: Arc::new(models),
             account: Arc::new(FakeAccount::default()),
             search: Arc::new(FakeSearch {
@@ -137,6 +154,10 @@ fn main() -> ExitCode {
                     leak.lose();
                 }
             }),
+            limits: Limits {
+                retries: number(RETRIES).unwrap_or(Limits::default().retries),
+                ..Limits::default()
+            },
             linger: duration(LINGER).unwrap_or(sepulkit_host::LINGER),
             patience: duration(PATIENCE).unwrap_or(sepulkit_host::PATIENCE),
             forget: duration(FORGET).unwrap_or(sepulkit_host::FORGET),

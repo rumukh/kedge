@@ -481,6 +481,13 @@ fn describe_losses(name: &str, taken: Option<&TakenBack>) -> Vec<String> {
     if taken.update {
         lines.push("  Sepulkit doesn't get its latest release any more.".into());
     }
+    for title in &taken.automations {
+        // The device may have chosen it.
+        let title = clean_name(title);
+        lines.push(format!(
+            "  The automation \"{title}\" doesn't run by itself any more."
+        ));
+    }
     for session in &taken.sessions {
         let TakenBackIn {
             session,
@@ -660,6 +667,13 @@ mod tests {
             "What laptop had started has ended:\n  Sepulkit doesn't get its latest release any more."
         );
         taken.update = false;
+        taken.automations = vec!["New\nissues".into()];
+        assert_eq!(
+            told(&taken),
+            "What laptop had started has ended:\n  \
+             The automation \"New issues\" doesn't run by itself any more."
+        );
+        taken.automations.clear();
         taken.sign_in = true;
         taken.change = Some("0.2.0".into());
         let session = |title: &str, turn, prompts, approvals| TakenBackIn {

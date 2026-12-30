@@ -19,7 +19,10 @@ use ahp_types::{
 use sepulkit_link::{
     client::{Client, Event, Failure, HostProgram, NOT_WELCOME, Options, Patience, Target},
     devices::{DEVICES, DevicesState},
-    extension::{self, Dispatched, HOST, HostState, ListExtra, STOP_HOST, StopHost, Welcome},
+    extension::{
+        self, Dispatched, FromAgent, HOST, HostState, ListExtra, NewSession, STOP_HOST, StopHost,
+        Welcome,
+    },
     extensions::{Confirmation, confirmation},
     files,
     mirror::Mirror,
@@ -231,6 +234,16 @@ impl Link {
         let client = self.client.clone();
         let followed = self.hear(client.subscribe(channel, None)).await?;
         followed.map_err(|failure| failure.to_string())
+    }
+
+    /// The same for one that earlier versions of the host don't have. Returns whether this one has it.
+    pub async fn follow_if_there(&mut self, channel: &str) -> Result<bool> {
+        let client = self.client.clone();
+        match self.hear(client.subscribe(channel, None)).await? {
+            Ok(()) => Ok(true),
+            Err(failure) if failure.code() == Some(NOT_FOUND) => Ok(false),
+            Err(failure) => Err(failure.to_string()),
+        }
     }
 
     pub fn leave(&mut self, channel: &str) {
@@ -588,9 +601,17 @@ impl Link {
     }
 
     /// Returns false if there's a session with this name already. Maybe this has created it before
-    /// the connection broke.
-    pub async fn create(&mut self, talk: &Talk, folder: &str) -> Result<bool> {
-        let params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+    /// the connection broke. `from` is the agent that wants it, if it's not the user.
+    pub async fn create(
+        &mut self,
+        talk: &Talk,
+        folder: &str,
+        from: Option<FromAgent>,
+    ) -> Result<bool> {
+        let mut params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+        if from.is_some() {
+            params["_meta"] = json!(extension::to_meta(&NewSession { from }));
+        }
         let client = self.client.clone();
         match self.hear(client.request("createSession", params)).await? {
             Err(failure) if failure.code() == Some(SESSION_ALREADY_EXISTS) => Ok(false),

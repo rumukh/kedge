@@ -40,9 +40,15 @@ struct Extra {
     /// The fields of the AHP message that aren't anywhere else.
     #[serde(skip_serializing_if = "Map::is_empty")]
     message: Map<String, Value>,
-    /// Only extensions and the [import](sepulkit_import) have this.
+    /// Only extensions, automations and the [import](sepulkit_import) have this.
     #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<Sender>,
+    /// People only see the first part. The others say something about it to the model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    only_first: bool,
+    /// See [`brings_back`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    brings_back: bool,
 }
 
 /// Who has written a prompt, if it wasn't the user.
@@ -57,6 +63,20 @@ impl Extra {
     fn read(extra: &Value) -> Self {
         Self::deserialize(extra).unwrap_or_default()
     }
+}
+
+const AUTOMATION: &str = "automation";
+
+/// Whether an automation has sent the prompt with this [`Prompt::extra`].
+pub fn is_from_automation(extra: &Value) -> bool {
+    let from = Extra::read(extra).from;
+    from.is_some_and(|from| from.kind == AUTOMATION)
+}
+
+/// Whether its session comes back from the archive for this. A reminder has to come in any case. What
+/// repeats stops there, because whoever has archived the session is done with it.
+pub fn brings_back(extra: &Value) -> bool {
+    Extra::read(extra).brings_back
 }
 
 /// Models know notes from Sepulkit by `<note from="Sepulkit">`. So nothing that an extension says may look
@@ -113,6 +133,46 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
     }
 }
 
+/// An automation starts an agent with this. The first part is what it was told to say. What the model
+/// has to know about that follows, see [`automations`](crate::automations), and people see the last
+/// part of it as an attachment with this label. For the last one, see [`brings_back`].
+pub fn from_automation(
+    id: PromptId,
+    name: &str,
+    parts: Vec<String>,
+    attached: Option<(String, String)>,
+    brings_back: bool,
+) -> Prompt {
+    let attached = attached.map(
+        |(label, text)| json!([{ "type": "simple", "label": label, "modelRepresentation": text }]),
+    );
+    let attached = attached.map(|it| ("attachments".to_owned(), it));
+    let extra = Extra {
+        message: attached.into_iter().collect(),
+        from: Some(Sender {
+            kind: AUTOMATION.into(),
+            name: Some(name.to_owned()),
+        }),
+        only_first: true,
+        brings_back,
+        ..Extra::default()
+    };
+    let parts = parts.iter().map(|part| Part::Text(without_notes(part)));
+    Prompt {
+        id,
+        message: UserMessage {
+            author: Author::User,
+            parts: parts.collect(),
+        },
+        delivery: Delivery::Queue,
+        model: None,
+        extra: json!(extra),
+        by: None,
+        ended: None,
+        silent: None,
+    }
+}
+
 /// Turns the message of a client into a prompt. `model` is the one that the client has chosen for
 /// it. Blocks if the message has images, because those are saved.
 pub fn read(
@@ -147,7 +207,8 @@ pub fn read(
     };
     fields.remove("text");
     // Only the host knows what comes from Sepulkit or from an extension, and what a sender is called.
-    // Whoever says that about themselves only shows that somebody else has written it.
+    // Whoever says that about themselves only shows that somebody else has written it. An agent is
+    // called like its session, and that says nothing that others would trust.
     let kind = &message.origin.kind;
     if [
         MessageKind::User,
@@ -161,13 +222,13 @@ pub fn read(
     // Clients also keep something of their own there, such as where in the text an image belongs.
     let meta = fields.get_mut("_meta");
     let own = meta.and_then(|meta| meta.get_mut(extension::META)?.as_object_mut());
-    if let Some(own) = own {
+    if let Some(own) = own.filter(|_| *kind != MessageKind::Agent) {
         own.remove(MessageExtra::SENDER);
     }
     let extra = Extra {
         id: names::is_special(name).then(|| name.to_owned()),
         message: fields,
-        from: None,
+        ..Extra::default()
     };
     let extra = match extra.id.is_none() && extra.message.is_empty() {
         true => Value::Null,
@@ -188,16 +249,45 @@ pub fn read(
     })
 }
 
-/// A client can say when a waiting prompt goes out. As long as it sends the same words and nothing else,
-/// they're still from whoever they were from.
+/// A client can say when a waiting prompt goes out, and change it. As long as it sends the same words and
+/// nothing else, they're still from whoever they were from.
+///
+/// The one of an automation stays that in any case. What it starts is a run, with a limit, and the model
+/// still has to know what goes with it. So the client only changes what people see of it.
 pub fn keep_sender(prompt: &mut Prompt, waiting: &Prompt) {
+    let known = Extra::read(&waiting.extra);
+    let Some(from) = &known.from else { return };
     let is_same = match (&prompt.message.parts[..], &waiting.message.parts[..]) {
         ([Part::Text(new)], [Part::Text(old), ..]) => new == old,
         _ => false,
     };
-    if is_same && Extra::read(&waiting.extra).from.is_some() {
+    if is_same {
         prompt.message = waiting.message.clone();
         prompt.extra = waiting.extra.clone();
+    } else if from.kind == AUTOMATION {
+        let attachments = |message: &Map<String, Value>| {
+            let attachments = message.get("attachments").and_then(Value::as_array);
+            attachments.cloned().unwrap_or_default()
+        };
+        // There's a part for the text, and then one for each attachment.
+        let mut message = Extra::read(&prompt.extra).message;
+        let mut new = std::mem::take(&mut prompt.message.parts).into_iter();
+        let (mut parts, mut shown) = (Vec::new(), attachments(&known.message));
+        parts.extend(new.next());
+        parts.extend(waiting.message.parts.iter().skip(1).cloned());
+        for (part, attachment) in new.zip(attachments(&message)) {
+            if !shown.contains(&attachment) {
+                parts.push(part);
+                shown.push(attachment);
+            }
+        }
+        message.remove("origin");
+        message.remove("attachments");
+        if !shown.is_empty() {
+            message.insert("attachments".into(), shown.into());
+        }
+        prompt.message.parts = parts;
+        prompt.extra = json!(Extra { message, ..known });
     }
 }
 
@@ -315,12 +405,13 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
     let Extra {
         message: mut fields,
         from,
+        only_first,
         ..
     } = Extra::read(extra);
     let mut parts = message.parts.iter();
     let mut texts = Vec::new();
     let is_from_extension = from.as_ref().is_some_and(|from| from.kind == "extension");
-    if fields.contains_key("attachments") || is_from_extension {
+    if fields.contains_key("attachments") || is_from_extension || only_first {
         // The other parts come from the attachments, or say who has sent it.
         texts.extend(parts.next().and_then(as_text));
     } else {
@@ -346,7 +437,7 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
     let origin = match (message.author, &from) {
         (Author::Sepulkit, _) => "systemNotification",
         (Author::User, None) => "user",
-        (Author::User, Some(from)) if from.kind == "automation" => "automation",
+        (Author::User, Some(from)) if from.kind == AUTOMATION => "automation",
         (Author::User, Some(from)) if from.kind == "extension" => "tool",
         (Author::User, Some(_)) => "agent",
     };
@@ -503,6 +594,15 @@ mod tests {
             assert_eq!(shown["origin"], json!({ "kind": "user" }), "{kind}");
             assert_eq!(shown["_meta"], json!({ "sepulkit": {} }), "{kind}");
         }
+        // An agent is called like its session.
+        let agent = json!({
+            "text": "hi",
+            "origin": { "kind": "agent" },
+            "_meta": extension::to_meta(&sender),
+        });
+        let agent = shown(&read_json("turn-1", agent).unwrap());
+        assert_eq!(agent["origin"], json!({ "kind": "agent" }));
+        assert_eq!(agent["_meta"], json!({ "sepulkit": { "sender": "tidy" } }));
         // Where something is in the text stays.
         let chips =
             json!({ "sepulkit": { "sender": "tidy", "chips": [{ "start": 0, "end": 2 }] } });
@@ -543,6 +643,68 @@ mod tests {
         let before = own.clone();
         keep_sender(&mut own, &before);
         assert_eq!(own, before);
+    }
+
+    /// Whoever changes its words still starts a run with a limit, and the agent still has to know that
+    /// nobody may be there.
+    #[test]
+    fn a_waiting_run_stays_one_whatever_somebody_changes() {
+        let id = PromptId::new();
+        for printed in [None, Some("+ #1 A crash")] {
+            let mut parts = vec!["Look at it".to_owned(), "(It's from an automation.)".into()];
+            parts.extend(printed.map(|printed| format!("It has printed this: {printed}")));
+            let attached = printed.map(|printed| ("Printed".to_owned(), printed.to_owned()));
+            let waiting = from_automation(id, "Issues", parts, attached, true);
+            let shown_first = shown(&waiting);
+            let change = |change: &dyn Fn(&mut Value)| {
+                let mut message = shown_first.clone();
+                change(&mut message);
+                let mut prompt = read_json(&id.to_string(), message).unwrap();
+                keep_sender(&mut prompt, &waiting);
+                assert!(is_from_automation(&prompt.extra) && brings_back(&prompt.extra));
+                prompt
+            };
+            let texts = |prompt: &Prompt| {
+                let texts = prompt.message.parts.iter().filter_map(as_text);
+                texts.map(str::to_owned).collect::<Vec<_>>()
+            };
+
+            // "Send it now" sends what the client has seen.
+            let same = change(&|_| {});
+            assert_eq!(same.message, waiting.message);
+            assert_eq!(shown(&same), shown_first);
+
+            let changed = change(&|message| {
+                message["text"] = "Look at all of it".into();
+                message["origin"] = json!({ "kind": "user" });
+            });
+            assert_eq!(texts(&changed)[0], "Look at all of it");
+            assert_eq!(texts(&changed)[1..], texts(&waiting)[1..]);
+            assert_eq!(shown(&changed)["text"], "Look at all of it");
+            assert_eq!(shown(&changed)["origin"], shown_first["origin"]);
+            assert_eq!(shown(&changed)["attachments"], shown_first["attachments"]);
+
+            // They add something, and take away what isn't theirs. The agent still gets both.
+            let more = change(&|message| {
+                message["attachments"] = json!([{ "type": "simple", "label": "a note" }]);
+            });
+            assert_eq!(texts(&more)[..waiting.message.parts.len()], texts(&waiting));
+            assert_eq!(texts(&more).last().unwrap(), "Attached: a note");
+            let labels = |message: &Value| {
+                let all = message["attachments"].as_array().unwrap().iter();
+                all.map(|it| it["label"].clone()).collect::<Vec<_>>()
+            };
+            let expected = [printed.map(|_| "Printed"), Some("a note")];
+            let expected: Vec<&str> = expected.into_iter().flatten().collect();
+            assert_eq!(labels(&shown(&more)), expected);
+            // It can be changed again.
+            let mut again = read_json(&id.to_string(), shown(&more)).unwrap();
+            keep_sender(&mut again, &more);
+            assert_eq!(
+                (&again.message, shown(&again)),
+                (&more.message, shown(&more))
+            );
+        }
     }
 
     #[test]

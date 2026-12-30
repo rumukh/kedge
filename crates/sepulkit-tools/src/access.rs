@@ -18,12 +18,12 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    blocking,
+    AutomationCall, KnownAutomations, blocking,
     files::{self, explain},
     irreversible::{Found, Language, Situation, Start, in_time, read_settings, why_ask},
     paths,
     process::{End, Launch, Limit, Outcome, Running, Stop, Variables, Watch, no_error_dialogs},
-    shell::{OwnPrograms, variables},
+    shell::{LANGUAGE, OwnPrograms, variables},
     text::Encoding,
     trust::CurrentSettings,
 };
@@ -39,6 +39,7 @@ pub struct Access {
     own_settings: Arc<CurrentSettings>,
     /// Those that programs start with.
     variables: Arc<Variables>,
+    automations: KnownAutomations,
 }
 
 /// The folders that an extension may use.
@@ -69,11 +70,16 @@ pub struct Ended {
 }
 
 impl Access {
-    pub(crate) fn new(own_settings: Arc<CurrentSettings>, own_programs: &OwnPrograms) -> Self {
+    pub(crate) fn new(
+        own_settings: Arc<CurrentSettings>,
+        own_programs: &OwnPrograms,
+        automations: KnownAutomations,
+    ) -> Self {
         no_error_dialogs();
         Self {
             own_settings,
             variables: Arc::new(variables(own_programs)),
+            automations,
         }
     }
 
@@ -267,27 +273,42 @@ impl Access {
             command.push_str(&quote(input));
         }
         let (access, folder) = (self.clone(), folder.to_owned());
-        let check = move || {
-            let project = paths::real(&folder).unwrap_or(folder);
-            let variable = |name: &str| access.variables.get(name)?.to_str().map(Into::into);
-            why_ask(
-                &command,
-                &Situation {
-                    // It's only about the words, and bash has the simplest way to write them.
-                    language: Language::Bash,
-                    project: &project,
-                    session: &project,
-                    scratch: None,
-                    folder: &project,
-                    variable: &variable,
-                    start: &Start::of(&variable),
-                    own_settings: &access.own_settings.get(),
-                    look: &|path| Found::from(&project, path),
-                    read: &|path| read_settings(&project, path),
+        // It's only about the words, and bash has the simplest way to write them.
+        in_time(move || access.check(Language::Bash, &command, &folder)).unwrap_or_else(Some)
+    }
+
+    fn check(&self, language: Language, command: &str, folder: &Path) -> Option<String> {
+        let project = paths::real(folder).unwrap_or_else(|_| folder.into());
+        let variable = |name: &str| self.variables.get(name)?.to_str().map(Into::into);
+        why_ask(
+            command,
+            &Situation {
+                language,
+                project: &project,
+                session: &project,
+                scratch: None,
+                folder: &project,
+                variable: &variable,
+                start: &Start::of(&variable),
+                own_settings: &self.own_settings.get(),
+                look: &|path| Found::from(&project, path),
+                read: &|path| read_settings(&project, path),
+                automation: &|folder, is_remote, arguments, before| {
+                    let call = AutomationCall {
+                        session: None,
+                        session_folder: &project,
+                        folder,
+                        is_remote,
+                        arguments,
+                        before,
+                    };
+                    // The host runs that one in the shell.
+                    self.automations.why_ask(&call, |command, folder| {
+                        self.check(LANGUAGE, command, folder)
+                    })
                 },
-            )
-        };
-        in_time(check).unwrap_or_else(Some)
+            },
+        )
     }
 
     /// Whether there's a program with this name.
@@ -296,7 +317,8 @@ impl Access {
     }
 }
 
-struct FireOnDrop(Arc<Stop>);
+/// Whoever doesn't wait for a program any more doesn't want it any more either.
+pub struct FireOnDrop(pub Arc<Stop>);
 
 impl Drop for FireOnDrop {
     fn drop(&mut self) {
@@ -437,7 +459,7 @@ mod tests {
             let own = own_settings.iter().map(|name| folder.path().join(name));
             let own = Arc::new(CurrentSettings::new(own.collect()));
             Self {
-                access: Access::new(own, &OwnPrograms::default()),
+                access: Access::new(own, &OwnPrograms::default(), KnownAutomations::default()),
                 folder,
                 cancel: CancellationToken::new(),
             }
@@ -686,7 +708,11 @@ mod tests {
         let own = it.folder.path().join("own");
         crate::testing::write_program(&own, "sepulkit-own", "echo own");
         assert!(!it.access.has_program("sepulkit-own"));
-        it.access = Access::new(Arc::default(), &OwnPrograms::new([&own]));
+        it.access = Access::new(
+            Arc::default(),
+            &OwnPrograms::new([&own]),
+            KnownAutomations::default(),
+        );
         assert!(it.access.has_program("sepulkit-own"));
         let ended = it.run("sepulkit-own", &[], "").await.unwrap();
         assert_eq!(ended.output.trim(), "own");

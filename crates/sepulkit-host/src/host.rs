@@ -36,6 +36,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Parts, Protect, WarmUp,
+    automations::Automations,
     choices::Choices,
     connection::Who,
     devices::Devices,
@@ -73,6 +74,7 @@ pub struct Host {
     pub choices: Choices,
     pub imports: Imports,
     pub extensions: Extensions,
+    pub automations: Automations,
     pub remembered: Remembered,
     pub handover: Handover,
     pub updates: Updates,
@@ -92,6 +94,7 @@ pub struct Host {
     pub ongoing: Ongoing,
     /// Makes the next call start faster.
     pub warm_up: WarmUp,
+    limits: Limits,
     pub sessions: Sessions,
     /// See [`Parts::linger`].
     pub linger: Duration,
@@ -204,6 +207,7 @@ impl Host {
             choices,
             imports,
             extensions,
+            automations: Automations::new(parts.commands, parts.clock, parts.look_at_clock),
             remembered,
             handover,
             updates: Updates::default(),
@@ -216,6 +220,7 @@ impl Host {
             tools: Tools::new(tools),
             ongoing: parts.ongoing,
             warm_up: parts.warm_up,
+            limits: parts.limits,
             sessions: Sessions::default(),
             linger: parts.linger,
             forget: parts.forget,
@@ -269,7 +274,7 @@ impl Host {
             system,
             trust,
             tools: self.tools.specs.clone(),
-            limits: Limits::default(),
+            limits: self.limits.clone(),
         }
     }
 

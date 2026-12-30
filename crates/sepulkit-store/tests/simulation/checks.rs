@@ -143,6 +143,8 @@ pub struct Counts {
     pub changed: usize,
     pub failed_requests: usize,
     pub stopped: usize,
+    /// Stopped by a limit of what they may cost.
+    pub halted: usize,
     pub failed_turns: usize,
     pub steered: usize,
     /// Calls that didn't run because a new prompt came first.
@@ -213,6 +215,7 @@ impl Counts {
         self.changed += more.changed;
         self.failed_requests += more.failed_requests;
         self.stopped += more.stopped;
+        self.halted += more.halted;
         self.failed_turns += more.failed_turns;
         self.steered += more.steered;
         self.overtaken += more.overtaken;
@@ -296,8 +299,13 @@ impl Checks {
                     self.counts.silent += 1;
                 }
             }
-            Record::TurnStarted { turn, .. } => {
-                if self.accepted[turn].delivery == Delivery::Wake {
+            Record::TurnStarted { turn, after, .. } => {
+                let prompt = &self.accepted[turn];
+                let of = prompt.ended.as_ref().and_then(|ended| ended.what.turn);
+                let is_woken = prompt.delivery == Delivery::Wake;
+                assert!(is_woken || after.is_empty(), "somebody wanted it");
+                assert!(!is_woken || of.is_none_or(|turn| after.contains(&turn)));
+                if is_woken {
                     let waited = entry.at.since(self.wakes[turn]);
                     let is_enough = waited >= Limits::default().gather;
                     assert!(
@@ -373,6 +381,9 @@ impl Checks {
                 assert!(*end == TurnEnd::Stopped || !self.has_lost_turn());
                 match end {
                     TurnEnd::Stopped => self.counts.stopped += 1,
+                    TurnEnd::Failed(failure) if failure.kind == FailureKind::Limit => {
+                        self.counts.halted += 1;
+                    }
                     TurnEnd::Failed(_) => self.counts.failed_turns += 1,
                     TurnEnd::Steered => self.counts.steered += 1,
                     TurnEnd::Refused => self.counts.refused += 1,
@@ -958,6 +969,7 @@ impl Client {
                 message,
                 model,
                 extra,
+                after,
                 waited,
             } => {
                 let before = self.waiting.len();
@@ -970,6 +982,7 @@ impl Client {
                         model: model.model.clone(),
                         effort: model.effort.clone(),
                         extra: extra.clone(),
+                        after: after.clone(),
                         started: *at,
                         ended: None,
                         usage: Usage::default(),

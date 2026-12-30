@@ -11,7 +11,6 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use sepulkit_link::extension::{select_model, with_context};
-use sepulkit_transcript::words::cost;
 
 use super::Pane;
 use crate::{
@@ -206,7 +205,7 @@ impl Pane {
         let text: SharedString = match self.looks_at(menu, cx) {
             Some(model) if model.id == current.id => format!(
                 "Another level costs about {}, because the model reads everything again.",
-                cost(&price),
+                price.words(),
             )
             .into(),
             // Nobody should think that this is free.

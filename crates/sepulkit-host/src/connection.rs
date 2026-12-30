@@ -23,9 +23,12 @@ use std::{
 use ahp_types::{
     actions::{ActionOrigin, StateAction},
     commands::{
-        CreateSessionParams, DispatchActionParams, DisposeSessionParams, FetchTurnsParams,
-        HostEnvironment, Implementation, InitializeResult, ListSessionsParams, ResourceListParams,
-        ResourceReadParams, ResourceResolveParams, SubscribeView, UnsubscribeParams,
+        AutomationCapabilities, AutomationCreateCapability, AutomationScheduleCapabilities,
+        CreateSessionParams, DispatchActionParams, DisposeSessionParams, FetchAutomationRunsResult,
+        FetchTurnsParams, HostEnvironment, Implementation, InitializeResult,
+        ListAutomationTriggerDefinitionsResult, ListSessionsParams, ResourceListParams,
+        ResourceReadParams, ResourceResolveParams, RunAutomationParams, SubscribeView,
+        UnsubscribeParams,
     },
     common::Uri,
     errors::{ahp_error_codes as ahp, json_rpc_error_codes as code},
@@ -41,12 +44,13 @@ use sepulkit_core::{
     id::{ExecutionId, GrantId, SessionId},
 };
 use sepulkit_link::{
+    automations::{CHANGE_AUTOMATION, ChangeAutomation},
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, ImportSessions, Introduction,
-        MoveSession, ReadBackground, ReadImage, Resume, StartSignIn, StopBackground, StopHost,
-        TrustFolder, UseModel, Welcome,
+        self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, GiveWork, ImportSessions,
+        Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume, StartSignIn,
+        StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -54,6 +58,7 @@ use sepulkit_link::{
     remote::key::DeviceId,
     versions::{self, ChangeVersion, DecideChange, UpdateSepulkit, WindowWorks},
     web::{OPEN_PAGE, OpenPage, SEARCH_WEB, SearchWeb},
+    when,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -73,7 +78,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    branches, catalogue,
+    automations, branches, catalogue,
     content::{self, Content},
     devices::{Asker, Share, Visit},
     extensions, files,
@@ -85,15 +90,17 @@ use crate::{
     network,
     once::Key,
     rpc::{self, Fault, Frame, Incoming, RequestId},
-    session::{Answer, Job, Part, Subscriber},
+    session::{Answer, Job, Part, Subscriber, chain::Wish},
     take_back::take_back,
     updates, web,
 };
 
 /// What a device can ask that may only watch.
-const FOR_VIEWERS: [&str; 10] = [
+const FOR_VIEWERS: [&str; 12] = [
+    "fetchAutomationRuns",
     "fetchTurns",
     "initialize",
+    "listAutomationTriggerDefinitions",
     "listSessions",
     "ping",
     "reconnect",
@@ -116,6 +123,8 @@ fn is_for_viewers(channel: &Channel) -> bool {
             | Channel::Chat(_)
             | Channel::Branch(..)
             | Channel::Extensions
+            | Channel::Automations
+            | Channel::Run(_)
     )
 }
 
@@ -451,6 +460,7 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         outbox,
         name: None,
         rests: false,
+        zone: None,
         wanted: HashSet::new(),
         active_in: HashSet::new(),
     };
@@ -602,6 +612,8 @@ struct Client {
     name: Option<String>,
     /// Whether it sleeps most of the time, see [`Introduction`].
     rests: bool,
+    /// The time zone of its user, see [`Introduction`].
+    zone: Option<Arc<str>>,
     /// The channels that it has asked for and hasn't given up since. Some may not exist.
     wanted: HashSet<Uri>,
     /// The sessions it takes part in, see AHP's `session/activeClientSet`.
@@ -815,12 +827,56 @@ impl Client {
             }
             extension::DISPATCH => {
                 let params = rpc::action_params(params)?;
-                if let Some(Channel::Branch(..)) = Channel::parse(&params.channel) {
-                    return Err(Fault::invalid("This chat can only be read."));
+                match Channel::parse(&params.channel) {
+                    Some(Channel::Branch(..)) => {
+                        return Err(Fault::invalid("This chat can only be read."));
+                    }
+                    Some(Channel::Automations) => {
+                        let Some(reply) = reply.take() else {
+                            return Ok(());
+                        };
+                        self.host.work.spawn(async move {
+                            let action = &params.action;
+                            let done = automations::change(&host, action, None, by).await;
+                            reply.send(done.map(|_| Dispatched { already: false }));
+                        });
+                        return Ok(());
+                    }
+                    _ => {}
                 }
                 let (part, name) = part(&params.channel).ok_or_else(no_channel)?;
                 if let Some(reply) = reply.take() {
                     self.act(part, name, &params, Answer::Reply(reply));
+                }
+            }
+            CHANGE_AUTOMATION => {
+                let params: ChangeAutomation = rpc::params(params)?;
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        let (action, session) = (&params.action, params.session.as_deref());
+                        reply.send(automations::change(&host, action, session, by).await);
+                    });
+                }
+            }
+            "runAutomation" => {
+                let params: RunAutomationParams = rpc::params(params)?;
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(automations::run_now(&host, params, by).await);
+                    });
+                }
+            }
+            // All that the host has is in the list already.
+            "fetchAutomationRuns" => {
+                if let Some(reply) = reply.take() {
+                    reply.send(Ok(FetchAutomationRunsResult {}));
+                }
+            }
+            // A command that looks first can find out all that others have triggers for.
+            "listAutomationTriggerDefinitions" => {
+                if let Some(reply) = reply.take() {
+                    let items = Vec::new();
+                    reply.send(Ok(ListAutomationTriggerDefinitionsResult { items }));
                 }
             }
             extension::USE_MODEL => {
@@ -876,6 +932,19 @@ impl Client {
                 let call = call_id(&params.id)?;
                 if let Some(reply) = reply.take() {
                     self.give(session, Job::ReadBackground(call, reply));
+                }
+            }
+            extension::GIVE_WORK => {
+                let params: GiveWork = rpc::params(params)?;
+                let session = names::session_id(session_name(&params.channel)?);
+                if let Some(reply) = reply.take() {
+                    let wish = Wish {
+                        starts_agent: params.is_new,
+                        counts: !params.is_new,
+                        from: None,
+                        answer: Box::new(|from| reply.send(from)),
+                    };
+                    self.give(session, Job::GiveWork(wish));
                 }
             }
             extension::IMPORT => {
@@ -1060,6 +1129,11 @@ impl Client {
                     self.unsubscribe(&params.channel).await;
                 }
             }
+            extension::ZONE_CHANGED => {
+                if let Ok(ZoneChanged { time_zone }) = rpc::params(params) {
+                    self.note_zone(Some(time_zone));
+                }
+            }
             "dispatchAction" => {
                 let Ok(params) = rpc::action_params(params) else {
                     tracing::debug!("ignored an action that isn't one");
@@ -1083,6 +1157,20 @@ impl Client {
                         _permit: permit,
                     };
                     self.act(part, name, &params, answer);
+                } else if let Some(Channel::Automations) = Channel::parse(&params.channel) {
+                    let (host, id, by) = (self.host.clone(), self.id, self.who.grant());
+                    let Ok(permit) = self.who.permit().await else {
+                        return;
+                    };
+                    self.host.work.spawn(async move {
+                        let _permit = permit;
+                        let action = &params.action;
+                        let done = automations::change(&host, action, None, by).await;
+                        if let Err(fault) = done {
+                            let hub = &host.hub;
+                            hub.reject(id, &params.channel, action, &origin, &fault.message);
+                        }
+                    });
                 } else if Channel::parse(&params.channel).is_some() {
                     let (channel, action) = (&params.channel, &params.action);
                     let reason = "Clients can't change this.";
@@ -1182,8 +1270,10 @@ impl Client {
         let version = version.to_owned();
         self.introduce(params.client_id)?;
         let about: Option<Introduction> = extension::from_meta(params.meta.as_ref());
+        let about = about.unwrap_or_default();
+        self.note_zone(about.time_zone);
         if let Who::Device(visit) = &self.who
-            && about.unwrap_or_default().rests
+            && about.rests
         {
             self.rests = true;
             self.host.devices.rest(visit);
@@ -1225,7 +1315,13 @@ impl Client {
             completion_trigger_characters: None,
             terminal_command_prefix: None,
             telemetry: None,
-            automations: None,
+            automations: Some(AutomationCapabilities {
+                create: Some(AutomationCreateCapability {}),
+                schedules: Some(AutomationScheduleCapabilities::default()),
+                run_cancellation: None,
+                run_history_limit: i64::try_from(automations::HISTORY).ok(),
+                customizations: None,
+            }),
             tcp_connections: None,
             multiple_chat_providers: None,
         };
@@ -1242,6 +1338,7 @@ impl Client {
         let params: HelloAgain = rpc::params(params)?;
         self.introduce(params.client_id)?;
         let resume: Option<Resume> = extension::from_meta(params.meta.as_ref());
+        self.note_zone(resume.as_ref().and_then(|it| it.time_zone.clone()));
         let before = resume.as_ref().and_then(|resume| resume.host);
         let is_new_here = before.is_some_and(|host| host != self.host.identity.instance);
         let seen = u64::try_from(params.last_seen_server_seq).unwrap_or(0);
@@ -1341,6 +1438,12 @@ impl Client {
         Ok(())
     }
 
+    fn note_zone(&mut self, zone: Option<String>) {
+        // Whatever this computer doesn't know is of no use.
+        let zone = zone.filter(|zone| when::zone(zone).is_ok());
+        self.zone = zone.map(Into::into);
+    }
+
     /// Subscribes to these channels. Those that don't exist are missing in the result, and so
     /// are those that take too long.
     async fn snapshots(
@@ -1427,6 +1530,13 @@ impl Client {
                 Some(Channel::Attention) => host.notices.attach(&host.hub, self.id),
                 Some(Channel::Devices) => host.devices.shown.attach(&host.hub, self.id),
                 Some(Channel::Extensions) => host.extensions.attach(&host.hub, self.id),
+                Some(Channel::Automations) => host.automations.shown.attach(&host.hub, self.id),
+                Some(Channel::Run(run)) => {
+                    match host.automations.shown.attach_run(&host.hub, self.id, run) {
+                        Ok(state) => state,
+                        Err(()) => return to.refuse(no_channel()),
+                    }
+                }
                 Some(Channel::Panel(panel)) => {
                     return extensions::subscribe(host, self.id, panel, to);
                 }
@@ -1464,6 +1574,7 @@ impl Client {
             action: Box::new(params.action.clone()),
             connection: self.id,
             origin: self.origin(params.client_seq),
+            zone: self.zone.clone(),
             answer,
         };
         self.give(session, job);
@@ -1505,11 +1616,13 @@ impl Client {
             }
             self.active_in.insert(session);
         }
+        let new: Option<NewSession> = extension::from_meta(params.meta.as_ref());
         if let Some(reply) = reply.take() {
             let job = Job::Create {
                 name,
                 folder,
                 client: params.active_client.map(|client| (client, self.id)),
+                from: new.and_then(|new| new.from),
                 reply,
             };
             self.give(session, job);
@@ -1529,7 +1642,9 @@ fn part(channel: &str) -> Option<(Part, &str)> {
         | Channel::Devices
         | Channel::Branch(..)
         | Channel::Extensions
-        | Channel::Panel(_) => None,
+        | Channel::Panel(_)
+        | Channel::Automations
+        | Channel::Run(_) => None,
     }
 }
 
