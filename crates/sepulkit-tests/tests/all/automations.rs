@@ -46,6 +46,7 @@ mod later;
 mod others;
 
 use crate::{
+    cli::{end, start},
     notices::{phone, said, until as until_needed},
     pair::{self, Pair},
     raw::Raw,
@@ -110,6 +111,7 @@ async fn change(client: &Follower, action: StateAction) -> Result<ChangedAutomat
         action,
         session: None,
         work: None,
+        call: None,
     };
     client.client.request(CHANGE_AUTOMATION, params).await
 }
@@ -960,6 +962,133 @@ async fn a_reminder_brings_its_session_back_from_the_archive() {
     assert!(!is(first.unwrap(), SessionStatus::IsRead));
 }
 
+/// What the user has paused doesn't start because they take its session out of the archive.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_repeats_in_the_archive_only_goes_on_if_it_was_on() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    for id in ["on", "paused"] {
+        let mut definition = define(&rig, id, "every day at 5:00", "Never.");
+        definition.session = Default::default();
+        extra(&mut definition, |it| {
+            it.session = Some(talk.session.clone())
+        });
+        add(&client, id, definition).await.unwrap();
+    }
+    let sepulkit = |arguments: &[&str]| end(start(&mut rig.sepulkit(arguments)));
+    assert_eq!(sepulkit(&["automation", "pause", "paused"]).code, 0);
+    let is = |id: &'static str, expected: (bool, Option<&'static str>)| {
+        move |it: &Follower| {
+            let it = find(it, id)?;
+            let problem = EntryExtra::of(it).problem;
+            ((it.definition.enabled, problem.as_deref()) == expected).then_some(())
+        }
+    };
+    archive(&client, &talk).await;
+    client
+        .until("the stop", is("on", (false, Some(ARCHIVED))))
+        .await;
+    for id in ["on", "paused"] {
+        let refused = sepulkit(&["automation", "run", id]);
+        let expected = "Its session is archived. Take it out of the archive first.";
+        assert!(refused.err.contains(expected), "{refused:?}");
+    }
+    assert_eq!(sepulkit(&["unarchive", talk.name()]).code, 0);
+    client.until("what goes on", is("on", (true, None))).await;
+    is("paused", (false, None))(&client).unwrap();
+
+    // The last host has died before it could save that.
+    archive(&client, &talk).await;
+    client
+        .until("the stop", is("on", (false, Some(ARCHIVED))))
+        .await;
+    drop(client);
+    rig.kill_host();
+    let file = rig.place.folder.join("automations.json");
+    let stopped = fs::read(&file).unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    assert_eq!(sepulkit(&["unarchive", talk.name()]).code, 0);
+    client.until("what goes on", is("on", (true, None))).await;
+    drop(client);
+    rig.kill_host();
+    fs::write(&file, stopped).unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.until("what goes on", is("on", (true, None))).await;
+
+    // They delete it, from the list or from the archive.
+    archive(&client, &talk).await;
+    client
+        .until("the stop", is("on", (false, Some(ARCHIVED))))
+        .await;
+    let gone = json!({ "channel": talk.session });
+    let gone = client
+        .client
+        .request::<serde_json::Value>("disposeSession", gone);
+    gone.await.unwrap();
+    let deleted = Some("Its session was deleted.");
+    client.until("the end", is("on", (false, deleted))).await;
+    is("paused", (false, None))(&client).unwrap();
+}
+
+/// The user archives a session where something repeats, so they're done with that. If a reminder brings the session
+/// back, they decide what goes on there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_repeats_does_not_come_back_with_a_reminder() {
+    for says in ["Call Anna.", NOTHING] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host();
+        let mut client = follow(&rig).await;
+        let talk = client.new_session(&rig).await;
+        let daily = define_in(&rig, &talk, "Daily", "every day at 12:00", "Daily");
+        add(&client, "daily", daily).await.unwrap();
+        let reminder = prompt("Reminder", &[say(says)]);
+        let reminder = define_in(&rig, &talk, "Reminder", "today at 9:00", &reminder);
+        add(&client, "reminder", reminder).await.unwrap();
+        archive(&client, &talk).await;
+        let stopped = |begins: &'static str| {
+            move |it: &Follower| {
+                let it = find(it, "daily")?;
+                let problem = EntryExtra::of(it).problem?;
+                (problem.starts_with(begins) && !it.definition.enabled).then_some(())
+            }
+        };
+        client.until("the stop", stopped(ARCHIVED)).await;
+        set_clock(&rig, &at("08:59:59"));
+        let is_gone = |it: &Follower| find(it, "reminder").is_none().then_some(());
+        client.until("the end of the reminder", is_gone).await;
+        let has_news = says != NOTHING;
+        eventually("where it was before, or in the list", || async {
+            let shown = summary_of(&client, &talk).await;
+            (is(&shown, SessionStatus::IsArchived) != has_news).then_some(())
+        })
+        .await;
+        if !has_news {
+            sleep(Duration::from_secs(1)).await;
+            stopped(ARCHIVED)(&client).unwrap();
+            continue;
+        }
+        let brought_back = stopped("You had archived its session. A reminder has brought");
+        client.until("what the user can do", brought_back).await;
+        let goes_on = AutomationDefinitionPatch {
+            enabled: Some(true),
+            ..Default::default()
+        };
+        update(&client, "daily", goes_on).await.unwrap();
+        let is_on = |it: &Follower| {
+            let it = find(it, "daily")?;
+            let is_on = it.definition.enabled && EntryExtra::of(it).problem.is_none();
+            is_on.then_some(())
+        };
+        client.until("what goes on", is_on).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_stops_at_its_limit_and_goes_on_with_a_higher_one() {
     let rig = Rig::new();
@@ -1431,11 +1560,10 @@ async fn what_cannot_work_is_refused_or_says_so() {
     };
     assert!(failed.error.message.contains("There's no folder"));
     assert!(find(&client, "folder").unwrap().definition.enabled);
-    ran(&mut client, "session", 1).await;
     let entry = find(&client, "session").unwrap();
     let problem = EntryExtra::of(entry).problem;
     assert_eq!(problem.as_deref(), Some("Its session was deleted."));
-    assert!(!entry.definition.enabled);
+    assert!(!entry.definition.enabled && entry.runs.is_empty());
 }
 
 /// The old host has begun with it, or it hasn't. The next one goes on with whatever is there.
@@ -1755,6 +1883,7 @@ async fn what_a_lost_device_has_set_up_never_starts_again() {
         action: StateAction::AutomationCreateRequested(Box::new(new)),
         session: Some(talk.session.clone()),
         work: None,
+        call: None,
     };
     let added = owner
         .client
@@ -1810,6 +1939,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             channel: talk.session.clone(),
             is_new: false,
             work: None,
+            call: None,
         };
         let given = client.client.request::<FromAgent>(GIVE_WORK, wish);
         given.await.unwrap();
@@ -1825,6 +1955,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             action: StateAction::AutomationCreateRequested(Box::new(new)),
             session: Some(session.to_owned()),
             work: None,
+            call: None,
         };
         let added = client
             .client
@@ -1864,6 +1995,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             action: StateAction::AutomationUpdateRequested(Box::new(update)),
             session: Some(session.clone()),
             work: None,
+            call: None,
         };
         let changed = client
             .client
@@ -2046,6 +2178,7 @@ async fn the_host_knows_in_which_time_zone_its_user_is() {
         action: StateAction::AutomationCreateRequested(Box::new(new)),
         session: Some(talk.session.clone()),
         work: None,
+        call: None,
     };
     let added: ChangedAutomation = client
         .client

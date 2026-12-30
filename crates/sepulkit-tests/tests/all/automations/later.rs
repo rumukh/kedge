@@ -484,6 +484,7 @@ async fn a_phone_does_not_ring_for_nothing() {
         action: StateAction::AutomationCreateRequested(Box::new(new)),
         session: Some(session),
         work: None,
+        call: None,
     };
     let added = client
         .client
@@ -650,7 +651,8 @@ async fn whoever_puts_a_session_away_still_gets_their_reminders() {
     let waiting = chat.queued_messages.iter().flatten();
     assert_eq!(waiting.map(|it| &*it.id).collect::<Vec<_>>(), ["next"]);
     // The user hasn't said that they want it back.
-    assert_eq!(news(&client).as_deref(), Some(ARCHIVED));
+    let why = news(&client).unwrap();
+    assert!(why.starts_with("You had archived its session."), "{why}");
 }
 
 /// The user archives the session where something repeats. They see at once that it stops, and it comes back with

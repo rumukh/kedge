@@ -15,7 +15,7 @@ use ahp_types::{
     state::{AutomationDefinition, AutomationDefinitionPatch},
 };
 use sepulkit_contain::be_silent_if_ending;
-use sepulkit_core::id::{GrantId, PromptId};
+use sepulkit_core::id::{ExecutionId, GrantId, PromptId};
 use sepulkit_link::{
     automations::{ChangedAutomation, DefinitionExtra, RunWish, message, repeats},
     extension::{Chain, from_meta},
@@ -35,11 +35,15 @@ use crate::{
     session::{Job, chain::Wish, run::About},
 };
 
+const IN_ARCHIVE: &str = "Its session is archived. Take it out of the archive first.";
+
 /// An agent that wants something.
 pub struct Agent {
     pub session: Uri,
     /// The prompt of the run that it works for, if there's one.
     pub work: Option<PromptId>,
+    /// The call with which it wants that.
+    pub call: Option<ExecutionId>,
 }
 
 /// Adds, changes or removes an automation. If there's no agent, the user wants this.
@@ -50,7 +54,7 @@ pub async fn change(
     by: Option<GrantId>,
 ) -> Result<ChangedAutomation, Fault> {
     let about = match &agent {
-        Some(agent) => Some(ask_about(host, &agent.session).await?),
+        Some(agent) => Some(ask_about(host, &agent.session, agent.call).await?),
         None => None,
     };
     let work = agent.and_then(|agent| agent.work);
@@ -90,21 +94,36 @@ pub async fn run_now(
     by: Option<GrantId>,
 ) -> Result<RunAutomationResult, Fault> {
     let id = automation_id(&params.automation)?;
-    let RunWish { session, work } = from_meta(params.meta.as_ref()).unwrap_or_default();
+    let RunWish {
+        session,
+        work,
+        call,
+    } = from_meta(params.meta.as_ref()).unwrap_or_default();
+    let call = call.map(ExecutionId);
     let work = work.map(PromptId);
     may_go_on(host, work)?;
     let about = match &session {
-        Some(session) => Some(ask_about(host, session).await?),
+        Some(session) => Some(ask_about(host, session, call).await?),
         None => None,
     };
     let by = by.or_else(|| right_of(host, work, about.as_ref()));
     host.devices.check(by)?;
+    let wish = params.request_id;
+    let known = host.automations.find(id).await.ok_or_else(gone)?;
+    // This would only be a run that fails.
+    if known.run_for(&wish).is_none()
+        && let Some(plan) = known.plan.as_ref().filter(|plan| !plan.once)
+        && let Place::Session(name) = &plan.place
+        && let Ok(about) = ask_about(host, &names::session_uri(name), None).await
+        && about.is_archived
+    {
+        return Err(Fault::invalid(IN_ARCHIVE));
+    }
     // Otherwise, two of them could start each other for ever.
     let chain = match &session {
         Some(session) => Some(give_work(host, session).await?),
         None => None,
     };
-    let wish = params.request_id;
     let event = Event::Run {
         id: id.to_owned(),
         wish: wish.clone(),
@@ -225,6 +244,7 @@ impl Who {
             from: self.about.as_ref().map(|it| it.session.clone()),
             needs_trust,
             printed: printed.clone(),
+            pauses: false,
         }));
         host.automations.ask(event, None).await.map_err(fault)?;
         Ok(ChangedAutomation {
@@ -248,6 +268,12 @@ impl Who {
             let mut definition = base.clone();
             apply(&mut definition, &update.changes);
             self.add_zone(&mut definition);
+            if self.payer(&definition).is_some() {
+                // Its times may be from anywhere, but its limit still goes by the same day.
+                let mut extra = DefinitionExtra::of(&definition);
+                extra.zone = DefinitionExtra::of(&base).zone.or(extra.zone);
+                extra.put_into(&mut definition);
+            }
             let session = |it| DefinitionExtra::of(it).session;
             if session(&definition) != session(&base) {
                 name_session(host, &mut definition).await?;
@@ -295,6 +321,7 @@ impl Who {
                 from: known.from.clone(),
                 needs_trust,
                 printed: printed.clone(),
+                pauses: update.changes.enabled == Some(false),
             }));
             match host.automations.ask(event, Some(base)).await {
                 Ok(()) => {
@@ -354,10 +381,9 @@ impl Who {
         let folder = match &plan.place {
             Place::Session(name) => {
                 // This also gets it here if another program has recorded it.
-                let about = ask_about(host, &names::session_uri(name)).await?;
+                let about = ask_about(host, &names::session_uri(name), None).await?;
                 if about.is_archived && !plan.once {
-                    let problem = "Its session is archived. Take it out of the archive first.";
-                    return Err(Fault::invalid(problem));
+                    return Err(Fault::invalid(IN_ARCHIVE));
                 }
                 about.folder
             }
@@ -389,7 +415,7 @@ async fn name_session(
 ) -> Result<(), Fault> {
     let mut extra = DefinitionExtra::of(definition);
     if let Some(session) = &extra.session {
-        extra.session = Some(ask_about(host, session).await?.session);
+        extra.session = Some(ask_about(host, session, None).await?.session);
         extra.put_into(definition);
     }
     Ok(())
@@ -428,8 +454,12 @@ fn apply(definition: &mut AutomationDefinition, changes: &AutomationDefinitionPa
     }
 }
 
-async fn ask_about(host: &Arc<Host>, session: &str) -> Result<About, Fault> {
-    ask(host, session, Job::About).await
+async fn ask_about(
+    host: &Arc<Host>,
+    session: &str,
+    call: Option<ExecutionId>,
+) -> Result<About, Fault> {
+    ask(host, session, |answer| Job::About(call, answer)).await
 }
 
 /// If this run has reached its limit, its agent can't go on by giving its work to anybody else.
@@ -445,6 +475,7 @@ async fn give_work(host: &Arc<Host>, session: &str) -> Result<Chain, Fault> {
         Job::GiveWork(Wish {
             starts_agent: false,
             counts: true,
+            call: None,
             from: None,
             answer: Box::new(|given| drop(answer.send(given))),
         })

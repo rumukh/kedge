@@ -861,6 +861,7 @@ impl Client {
                         let agent = params.session.map(|session| automations::Agent {
                             session,
                             work: params.work.map(PromptId),
+                            call: params.call.map(ExecutionId),
                         });
                         reply.send(automations::change(&host, &params.action, agent, by).await);
                     });
@@ -957,6 +958,7 @@ impl Client {
                     let wish = Wish {
                         starts_agent: params.is_new,
                         counts: !params.is_new,
+                        call: params.call.map(ExecutionId),
                         from: None,
                         answer: Box::new(answer),
                     };

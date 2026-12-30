@@ -23,7 +23,7 @@ use sepulkit_core::{
     agent::{
         Delivery, Event, Input, Left, ModelChoice, Prompt, Status, Stopped, TurnEnd, TurnHead,
     },
-    id::{GrantId, PromptId},
+    id::{ExecutionId, GrantId, PromptId},
     message::Usage,
     tool::Background,
 };
@@ -42,7 +42,9 @@ use super::{
     summary::{self, RunOf, Unseen},
 };
 use crate::{
-    automations::{ARCHIVED, Cost, DELETED, End, News, Reached, Reporter, Why, end_of, first_line},
+    automations::{
+        ARCHIVED, Cost, DELETED, End, News, Reached, Reporter, Whereabouts, Why, end_of, first_line,
+    },
     names, notices, prompts,
     rpc::Fault,
     show,
@@ -333,13 +335,14 @@ fn not_taken(trouble: Trouble) -> News {
 }
 
 impl Open {
-    pub fn about(&self) -> About {
+    /// `call` is what wants to know that, if it's an agent.
+    pub fn about(&self, call: Option<ExecutionId>) -> About {
         About {
             session: self.session_uri.clone(),
             folder: self.agent.info().folder.clone(),
             is_archived: self.is_archived(),
             zone: self.marks.zone.clone(),
-            by: self.right_of_agent(),
+            by: self.right_of_agent(call),
             allows_all: self.allowed.is_some(),
         }
     }
@@ -402,13 +405,24 @@ impl Open {
         }
     }
 
+    /// What repeats here only goes on as long as the user wants this session.
+    pub fn tell_automations(&self, to: Whereabouts) {
+        if let Some(names::Channel::Session(name)) = names::Channel::parse(&self.session_uri) {
+            self.host.automations.has_moved(name, to);
+        }
+    }
+
     /// The user is done with this session, or wants it back, and what repeats here follows that. Its prompt
     /// may just be waiting here for the end of a turn. A reminder comes all the same, and brings the session
     /// back.
-    pub fn tell_automations_of_archive(&mut self, is_archived: bool) {
-        if let Some(names::Channel::Session(name)) = names::Channel::parse(&self.session_uri) {
-            self.host.automations.has_archived(name, is_archived);
-        }
+    pub fn user_has_moved_it(&mut self, is_archived: bool) {
+        // They've decided about it, so it stays where it is now.
+        self.marks.archived_before_run = false;
+        self.set_archived(is_archived);
+        self.tell_automations(match is_archived {
+            true => Whereabouts::InArchive,
+            false => Whereabouts::InList,
+        });
         if !is_archived {
             return;
         }
@@ -693,7 +707,10 @@ impl Open {
             false => self.is_only_for_run(),
         };
         if !is_run {
-            self.marks.archived_before_run = false;
+            if mem::take(&mut self.marks.archived_before_run) {
+                // The user goes on here, so it stays in the list.
+                self.tell_automations(Whereabouts::InList);
+            }
         } else if comes_back && self.is_archived() {
             self.marks.archived_before_run = true;
             self.set_archived(false);
@@ -721,16 +738,16 @@ impl Open {
         grants.find(|grant| agent.under_way(*grant).turn.is_some())
     }
 
-    /// With which right its agent does something just now. If no turn is running, that's something in the
-    /// background, such as a script.
-    pub fn right_of_agent(&self) -> Option<GrantId> {
+    /// With which right this call of its agent does something. It can go on in the background, next to
+    /// something that another device has set going.
+    pub fn right_of_agent(&self, call: Option<ExecutionId>) -> Option<GrantId> {
         let agent = self.agent.agent();
-        match agent.turn() {
-            Some(_) => self.right_of_turn(),
-            None => agent
-                .background()
-                .iter()
-                .find_map(|it| it.by.first().copied()),
+        let mut background = agent.background().iter();
+        match background.find(|it| Some(it.call) == call) {
+            Some(left) => left.right_of_turn(),
+            None if agent.turn().is_some() => self.right_of_turn(),
+            // A program that doesn't say where it comes from.
+            None => agent.background().first()?.right_of_turn(),
         }
     }
 
@@ -850,6 +867,10 @@ impl Open {
         };
         if !is_quiet && !goes_on {
             self.marks.unseen = None;
+            if was_archived {
+                // It stays in the list, because there's something to see.
+                self.tell_automations(Whereabouts::BroughtBack);
+            }
             return;
         }
         if let Some(unseen) = self.marks.unseen.as_mut().filter(|_| is_outage) {

@@ -58,6 +58,7 @@ use self::{
 };
 pub use self::{carry_out::Part, open::now};
 use crate::{
+    automations::Whereabouts,
     handover::Business,
     history::{self, Limit},
     host::Host,
@@ -143,8 +144,8 @@ pub enum Job {
     },
     /// From an automation.
     Run(Box<RunJob>),
-    /// An automation wants to know this.
-    About(oneshot::Sender<Result<About, Fault>>),
+    /// An automation wants to know this, or this call of the agent that sets one up.
+    About(Option<ExecutionId>, oneshot::Sender<Result<About, Fault>>),
     /// An automation goes on in this session from now on.
     Keep,
     /// The next run of the automation has begun that had made this session.
@@ -231,7 +232,7 @@ impl Job {
             | Self::GiveWork(_)
             | Self::Prompt { .. }
             | Self::Run(_)
-            | Self::About(_) => true,
+            | Self::About(..) => true,
             _ => false,
         }
     }
@@ -711,8 +712,8 @@ impl Actor {
                 self.answer(answer, done);
             }
             Job::Run(job) => self.do_run(*job),
-            Job::About(answer) => {
-                let about = self.open().map(|open| open.about());
+            Job::About(call, answer) => {
+                let about = self.open().map(|open| open.about(call));
                 let _ = answer.send(about);
             }
             Job::Keep => {
@@ -1109,6 +1110,7 @@ impl Actor {
         let host = &self.host;
         host.sessions.forget(self.id);
         host.notices.set(host, self.id, None);
+        host.automations.has_moved(name, Whereabouts::Nowhere);
         let (session, chat) = (names::session_uri(name), names::chat_uri(name));
         let gone = StateAction::SessionChatRemoved(SessionChatRemovedAction { chat: chat.clone() });
         host.hub.publish(&session, &gone, None);

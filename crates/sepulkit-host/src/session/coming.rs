@@ -523,7 +523,7 @@ impl Job {
             Self::Where(work) => work(Err(fault.clone())),
             Self::GiveWork(wish) => (wish.answer)(Err(fault.clone())),
             Self::Run(job) => job.refuse(fault),
-            Self::About(answer) => drop(answer.send(Err(fault.clone()))),
+            Self::About(_, answer) => drop(answer.send(Err(fault.clone()))),
             // It finds out by itself.
             Self::Then(work) => work(),
             _ => {}

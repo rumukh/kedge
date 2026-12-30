@@ -1543,6 +1543,7 @@ impl Open {
     fn want_back(&mut self) {
         if self.is_archived() && self.marks.archived.is_none() {
             self.set_archived(false);
+            self.tell_automations(automations::Whereabouts::InList);
         }
     }
 }

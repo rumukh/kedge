@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    AGENT_MARK, AutomationCall, KnownAutomations, SESSION_MARK, WORK_MARK, ZONE_MARK, arguments,
-    call_check, failure,
+    AGENT_MARK, AutomationCall, CALL_MARK, KnownAutomations, SESSION_MARK, WORK_MARK, ZONE_MARK,
+    arguments, call_check, failure,
     irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
     paths,
     process::{self, End, Finished, Limit, Paused, Stop, Variables, Watch},
@@ -675,6 +675,7 @@ impl Call {
         variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
         variables.insert(ZONE_MARK.into(), self.time_zone.clone());
         variables.insert(WORK_MARK.into(), self.work.map(|work| work.to_string()));
+        variables.insert(CALL_MARK.into(), Some(command.call.to_string()));
         let shell_command = Command {
             text: &self.command,
             folder: self.folder(),

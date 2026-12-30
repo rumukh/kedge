@@ -15,7 +15,7 @@
 use ahp_types::{errors::ahp_error_codes as ahp, state::MessageKind};
 use sepulkit_core::{
     agent::Left,
-    id::{GrantId, PromptId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Author, UserMessage},
 };
 use sepulkit_link::extension::{Chain, FromAgent, Starter};
@@ -52,6 +52,8 @@ pub struct Wish {
     pub starts_agent: bool,
     /// Whether it counts. Otherwise this only finds out whether it's fine.
     pub counts: bool,
+    /// The call that it comes from.
+    pub call: Option<ExecutionId>,
     /// Who wants that. `None` if it's the agent of the session that gets this.
     pub from: Option<Giver>,
     pub answer: Box<dyn FnOnce(Result<Giver, Fault>) + Send>,
@@ -62,7 +64,7 @@ impl Actor {
     pub fn give_work(&mut self, mut wish: Wish) {
         let giver = match wish.from.take() {
             Some(giver) => Ok(giver),
-            None => self.next_in_chain(wish.starts_agent),
+            None => self.next_in_chain(wish.starts_agent, wish.call),
         };
         let giver = match giver {
             Ok(giver) => giver,
@@ -86,7 +88,11 @@ impl Actor {
     }
 
     /// What the agent of this session passes on.
-    fn next_in_chain(&mut self, starts_agent: bool) -> Result<Giver, Fault> {
+    fn next_in_chain(
+        &mut self,
+        starts_agent: bool,
+        call: Option<ExecutionId>,
+    ) -> Result<Giver, Fault> {
         let id = self.id;
         let open = match self.open() {
             Ok(open) => open,
@@ -118,7 +124,7 @@ impl Actor {
                 level: own.level + u32::from(starts_agent),
             },
         };
-        let by = open.right_of_agent();
+        let by = open.right_of_agent(call);
         Ok(Giver { from, by })
     }
 }

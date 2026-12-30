@@ -11,7 +11,7 @@ use ahp_types::{
     state::{PendingMessageKind, ToolCallState, TurnState},
 };
 use sepulkit_link::{
-    AGENT_MARK, SESSION_MARK,
+    AGENT_MARK, CALL_MARK, SESSION_MARK,
     devices::Rights,
     extension::{self, CallEnding, CallExtra, HOST, SignIn},
     extensions::{self as link, CommandDone, RunCommand},
@@ -357,6 +357,93 @@ async fn what_the_agent_of_a_lost_device_has_asked_others_for_ends_as_well() {
     let mut asked = asked(server);
     asked.sort();
     assert_eq!(asked, ["Mine", "Mine", "look", "theirs"]);
+}
+
+/// Two people work in the same session, and both have left a script in its background. Each of these starts another
+/// agent while a turn is running that has nothing to do with it, and once more after that. Who has only approved a
+/// script doesn't answer for what it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_has_the_right_of_whoever_has_set_it_going() {
+    let mut scene = Scene::new().await;
+    let server = &scene.pair.server;
+    let (owners, theirs) = (["owners-1", "owners-2"], ["theirs-1", "theirs-2"]);
+    let scripts = ["owners", "theirs"];
+    for id in scripts
+        .iter()
+        .chain(&["slow"])
+        .chain(&owners)
+        .chain(&theirs)
+    {
+        server.hold(id);
+    }
+    let leaves = |id: &str, asks: bool| {
+        let task = json!({ "id": id, "background": "task", "ask": asks });
+        prompt(id, &[call("run", task), say("I'm waiting."), say("Yes.")])
+    };
+    let sent = leaves("theirs", false);
+    let sent = scene.from_laptop.prompt(&scene.talk, "theirs", &sent);
+    sent.await.unwrap();
+    assert!(is_complete(
+        &scene.owner.end_of(&scene.talk, "theirs").await
+    ));
+    let sent = leaves("owners", true);
+    let sent = scene.owner.prompt(&scene.talk, "owners", &sent);
+    sent.await.unwrap();
+    let question = scene.from_laptop.question(&scene.talk).await;
+    let yes = scene.from_laptop.answer(&scene.talk, &question, true, None);
+    yes.await.unwrap();
+    assert!(is_complete(
+        &scene.owner.end_of(&scene.talk, "owners").await
+    ));
+
+    let both = |it: &Follower| {
+        let running = it.extra(&scene.talk).background;
+        let id = |name| {
+            let mut running = running.iter();
+            let it = running.find(|it| it.command.contains(name))?;
+            Some(it.id.clone())
+        };
+        Some([id("owners")?, id("theirs")?])
+    };
+    let calls = scene.owner.until("both scripts", both).await;
+    let start_with = |call: &str, id: &str| {
+        let text = runs(id);
+        let mut agent = server.sepulkit(&["new", "--no-wait", "--id", id, &text]);
+        agent.env(AGENT_MARK, "1").env(CALL_MARK, call);
+        agent.env(SESSION_MARK, scene.talk.name());
+        let done = end(start(&mut agent));
+        assert_eq!(done.code, 0, "{done:?}");
+    };
+    let slow = runs("slow");
+    let sent = scene.owner.prompt(&scene.talk, "slow", &slow);
+    sent.await.unwrap();
+    server.command("slow").await;
+    start_with(&calls[0], owners[0]);
+    start_with(&calls[1], theirs[0]);
+    server.release("slow");
+    assert!(is_complete(&scene.owner.end_of(&scene.talk, "slow").await));
+    start_with(&calls[0], owners[1]);
+    start_with(&calls[1], theirs[1]);
+    for id in owners.iter().chain(&theirs) {
+        server.command(id).await;
+    }
+
+    let ended = scene.lose(Loss::LockedOut);
+    let sessions = ended["sessions"].as_array().unwrap().iter();
+    let others = sessions.filter(|it| it["turn"] == true);
+    let mut others: Vec<&str> = others.filter_map(|it| it["title"].as_str()).collect();
+    others.sort_unstable();
+    assert_eq!(others, theirs, "{ended}");
+    for id in scripts.iter().chain(&owners).chain(&theirs) {
+        server.release(id);
+    }
+    for id in owners {
+        let talk = Talk::named(id);
+        scene.owner.open(&talk, None).await;
+        let is_over = |it: &Follower| it.chat(&talk).turns.first().cloned();
+        let turn = scene.owner.until("the end of its work", is_over).await;
+        assert_eq!(text(&turn), format!("{id} is done."));
+    }
 }
 
 /// The session hasn't even got it yet.

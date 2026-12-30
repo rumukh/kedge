@@ -131,8 +131,9 @@ pub struct InBackground {
 }
 
 impl InBackground {
-    /// The right of whoever has started its turn. The one that this wakes the agent for has the same.
-    pub(super) fn right_of_turn(&self) -> Option<GrantId> {
+    /// The right of whoever has started its turn. The one that this wakes the agent for has the same, and so
+    /// has whatever the command itself wants.
+    pub fn right_of_turn(&self) -> Option<GrantId> {
         let mut all = self.by.iter().copied();
         all.find(|by| Some(*by) != self.approved_by)
     }

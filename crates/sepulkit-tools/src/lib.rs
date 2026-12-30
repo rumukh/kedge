@@ -139,6 +139,9 @@ pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
 /// The run of an automation that this command is for. The same in `sepulkit-link`.
 pub const WORK_MARK: &str = "SEPULKIT_WORK";
 
+/// The call that has started this command. The same in `sepulkit-link`.
+pub const CALL_MARK: &str = "SEPULKIT_CALL";
+
 /// Says that an agent runs this command. The same in `sepulkit-link`.
 pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
 

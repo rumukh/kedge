@@ -67,5 +67,9 @@ pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
 /// for the automation, too. The same in `sepulkit-tools`.
 pub const WORK_MARK: &str = "SEPULKIT_WORK";
 
+/// The ID of the call that has started this command. If the command wants something of the host, that has the
+/// right of whoever has set the call going. The same in `sepulkit-tools`.
+pub const CALL_MARK: &str = "SEPULKIT_CALL";
+
 /// Set for `sepulkit update` if the host runs it for another device, see [`versions::Asked`].
 pub const UPDATE_MARK: &str = "SEPULKIT_UPDATE";

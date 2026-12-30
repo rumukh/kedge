@@ -107,6 +107,7 @@ async fn give(client: &Follower, talk: &Talk, is_new: bool) -> Result<FromAgent,
         channel,
         is_new,
         work,
+        call: None,
     };
     let given = client.client.request(GIVE_WORK, wish).await;
     given.map_err(|failure| failure.to_string())

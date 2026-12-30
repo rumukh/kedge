@@ -676,8 +676,11 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
         end(start(&mut agent(&rig, "check", None, &change)))
     };
     fine(&change("Mine", &["--name", "Moved", "--when", daily]));
-    let moved = |it: &Follower| Some(EntryExtra::of(&named(it, "Moved")?).paid_by);
-    assert_eq!(client.until("the change", moved).await, None);
+    let moved = client.until("the change", |it| named(it, "Moved")).await;
+    assert_eq!(EntryExtra::of(&moved).paid_by, None);
+    // Wherever this computer is, the limit still goes by the same day.
+    let zone = DefinitionExtra::of(&moved.definition).zone;
+    assert_eq!(zone.as_deref(), Some("Europe/Berlin"));
     for name in ["Check", "Moved", "Second"] {
         let refused = change(name, &["--limit", "none"]);
         assert_ne!(refused.code, 0, "{refused:?}");

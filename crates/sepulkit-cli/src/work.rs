@@ -16,7 +16,7 @@ use ahp_types::{
     },
 };
 use sepulkit_link::{
-    AGENT_MARK, SESSION_MARK, WORK_MARK,
+    AGENT_MARK, CALL_MARK, SESSION_MARK, WORK_MARK,
     client::Event,
     extension::{
         self, CONTEXT_TIER, Chain, DEFAULT_CONTEXT, FromAgent, GIVE_WORK, GiveWork, HOST,
@@ -70,6 +70,11 @@ pub fn own_work() -> Option<Uuid> {
     env::var(WORK_MARK).ok()?.parse().ok()
 }
 
+/// The call of an agent that has started this program, if it was one.
+pub fn own_call() -> Option<Uuid> {
+    env::var(CALL_MARK).ok()?.parse().ok()
+}
+
 /// Before an agent gives work to another one, its host has to agree, because this has to end somewhere.
 /// Returns who it is, for whoever gets the work. `None` if it's the user.
 pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
@@ -80,6 +85,7 @@ pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
         channel,
         is_new,
         work: own_work(),
+        call: own_call(),
     };
     if link.there().is_none() {
         return link.request(GIVE_WORK, wish).await.map(Some);

@@ -250,6 +250,9 @@ pub struct ChangeAutomation {
     /// that one, too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<Uuid>,
+    /// See [`GiveWork::call`](crate::extension::GiveWork::call).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<Uuid>,
 }
 
 /// What Sepulkit adds to AHP's `runAutomation`.
@@ -262,6 +265,9 @@ pub struct RunWish {
     /// See [`ChangeAutomation::work`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<Uuid>,
+    /// See [`ChangeAutomation::call`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -9,7 +9,10 @@ use ahp_types::{
         StateAction,
     },
     commands::{RunAutomationParams, RunAutomationResult},
-    state::{AutomationDefinition, AutomationEntry, AutomationRunLifecycle, AutomationRunSummary},
+    state::{
+        AutomationDefinition, AutomationDefinitionPatch, AutomationEntry, AutomationRunLifecycle,
+        AutomationRunSummary,
+    },
 };
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 use sepulkit_link::{
@@ -31,7 +34,7 @@ use crate::{
     once::{DONE, follow as follow_turn, line, print_json, read_prompt},
     screen::Script,
     transcript::Progress,
-    work::{self, ago, is_agent, own_session, own_work, short_id},
+    work::{self, ago, is_agent, own_call, own_session, own_work, short_id},
 };
 
 pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -> Result<u8> {
@@ -147,6 +150,7 @@ async fn ask(link: &mut Link, action: StateAction) -> Result<ChangedAutomation> 
         action,
         session: own_session().filter(|_| is_here),
         work: own_work().filter(|_| is_here),
+        call: own_call().filter(|_| is_here),
     };
     link.request(CHANGE_AUTOMATION, params).await
 }
@@ -219,22 +223,24 @@ async fn change(
     }
     // Whoever repairs it wants it to go on.
     new.enabled |= EntryExtra::of(entry).problem.is_some();
-    update(link, entry, new).await
+    update(link, entry, automations::difference(old, new)).await
 }
 
 async fn set_enabled(link: &mut Link, name: &str, enabled: bool) -> Result<ChangedAutomation> {
     let entry = find(link, name).await?;
-    let mut new = entry.definition.clone();
-    new.enabled = enabled;
-    update(link, &entry, new).await
+    // It says so also if nothing is different, because one that has stopped is only off by itself.
+    let changes = AutomationDefinitionPatch {
+        enabled: Some(enabled),
+        ..AutomationDefinitionPatch::default()
+    };
+    update(link, &entry, changes).await
 }
 
 async fn update(
     link: &mut Link,
     entry: &AutomationEntry,
-    new: AutomationDefinition,
+    changes: AutomationDefinitionPatch,
 ) -> Result<ChangedAutomation> {
-    let changes = automations::difference(&entry.definition, new);
     let resource = entry.resource.clone();
     let update = AutomationUpdateRequestedAction { resource, changes };
     ask(
@@ -337,6 +343,7 @@ async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Resu
     let wish = RunWish {
         session: own_session().filter(|_| is_here),
         work: own_work().filter(|_| is_here),
+        call: own_call().filter(|_| is_here),
     };
     let params = RunAutomationParams {
         channel: AUTOMATIONS.into(),

@@ -323,9 +323,13 @@ impl Step {
 }
 
 /// Variables that mean something to `sepulkit`, and what a change of them does.
-const OWN_VARIABLES: [(&str, &str); 4] = [
+const OWN_VARIABLES: [(&str, &str); 5] = [
     (crate::AGENT_MARK, HIDES),
     (crate::SESSION_MARK, HIDES),
+    (
+        crate::CALL_MARK,
+        "hides from Sepulkit which device has to answer for this",
+    ),
     (
         crate::WORK_MARK,
         "hides from Sepulkit which automation has to pay for this",

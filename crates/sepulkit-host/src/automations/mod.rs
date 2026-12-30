@@ -20,7 +20,7 @@ mod show;
 mod wish;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -51,7 +51,7 @@ use uuid::Uuid;
 
 pub use self::{
     check::Check,
-    machine::{Cost, End, News, Reached, Why},
+    machine::{Cost, End, News, Reached, Whereabouts, Why},
     show::subscribe,
     wish::{Agent, change, may_go_on, run_now},
 };
@@ -222,13 +222,10 @@ impl Automations {
         self.runs().get(&prompt).is_some_and(|run| !run.is_over)
     }
 
-    /// The user has archived the session with this name, or has taken it out of the archive.
-    pub fn has_archived(&self, session: &str, is_archived: bool) {
+    /// Where the session with this name is from now on.
+    pub fn has_moved(&self, session: &str, to: Whereabouts) {
         let session = session.to_owned();
-        let event = Event::Archived {
-            session,
-            is_archived,
-        };
+        let event = Event::Moved { session, to };
         let _ = self.to_owner.send(Message::Tell(event));
     }
 
@@ -360,6 +357,22 @@ impl Owner {
     async fn go_on(&mut self) {
         self.show();
         self.take(Event::Started).await;
+        self.look_into_archive().await;
+    }
+
+    /// Some have stopped because their sessions are in the archive. If one isn't there any more, its session
+    /// says so, but the last host may have died before that was saved.
+    async fn look_into_archive(&mut self) {
+        let sessions = self.machine.all.iter();
+        let sessions = sessions.filter_map(Automation::archived_session);
+        let sessions: BTreeSet<String> = sessions.map(str::to_owned).collect();
+        for session in sessions {
+            let (host, name) = (self.host.clone(), session.clone());
+            let place = spawn_blocking(move || whereabouts(&host, &name)).await;
+            if let Ok(Some(to @ (Whereabouts::InList | Whereabouts::Nowhere))) = place {
+                self.waiting.push_back(Event::Moved { session, to });
+            }
+        }
     }
 
     /// How long to wait for something to happen. `None` means as long as it takes.
@@ -395,6 +408,7 @@ impl Owner {
             actions
                 .iter()
                 .for_each(|action| self.act(&self.machine, action));
+            self.look_into_archive().await;
         }
     }
 
@@ -744,7 +758,27 @@ fn folder_of(host: &Host, session: &str, once: bool) -> Result<Result<PathBuf, S
     }
 }
 
+/// `None` if nobody can tell now. Blocks.
+fn whereabouts(host: &Host, session: &str) -> Option<Whereabouts> {
+    let reader = host.store.read(names::session_id(session));
+    match reader.and_then(|reader| reader.info()) {
+        Ok(info) => {
+            let marks = Marks::of(&info);
+            // It may only be in the list for a reminder, and go back after that.
+            let is_archived = marks.archived == Some(true) || marks.archived_before_run;
+            Some(match is_archived {
+                true => Whereabouts::InArchive,
+                false => Whereabouts::InList,
+            })
+        }
+        Err(StoreError::NotFound) => Some(Whereabouts::Nowhere),
+        Err(_) => None,
+    }
+}
+
 pub const ARCHIVED: &str = "Its session is archived. Once it's out of the archive, this goes on.";
+pub const BROUGHT_BACK: &str = "You had archived its session. A reminder has brought that back, but this only \
+                                goes on if you say so.";
 pub const DELETED: &str = "Its session was deleted.";
 
 #[cfg(test)]

@@ -425,6 +425,10 @@ pub struct GiveWork {
     /// See [`MessageExtra::work`]. If that one has reached its limit, the answer says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<Uuid>,
+    /// The call of the agent that this comes from, see [`CALL_MARK`](crate::CALL_MARK). Whatever becomes of
+    /// this has the right of whoever has set that going.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<Uuid>,
 }
 
 /// Under [`META`] in the parameters of `createSession`.
