@@ -57,22 +57,35 @@ pub fn count<'a>(hosts: impl Iterator<Item = &'a Host>) -> (usize, usize) {
     })
 }
 
-/// How the agent's answer starts in this session, if the end of a run is the last thing that has
-/// happened there. So a notification can say more than that an agent is done.
-pub fn last_words(host: &Host, session: &str) -> Option<String> {
-    let changed = host.sessions.get(session)?.changed;
+fn runs_in<'a>(host: &'a Host, session: &str) -> impl Iterator<Item = &'a AutomationRunSummary> {
     let all = host.automations.iter().flat_map(|it| &it.entries);
-    // The newest one comes first.
-    let mut runs = all.flat_map(|entry| &entry.runs);
-    let run = runs.find(|run| run.primary_session.as_deref() == Some(session))?;
-    let AutomationRunLifecycle::Completed(completed) = &run.lifecycle else {
-        return None;
-    };
+    let runs = all.flat_map(|entry| &entry.runs);
+    runs.filter(move |run| run.primary_session.as_deref() == Some(session))
+}
+
+/// What has come of a run, if its end is the last thing that has happened in this session. So a
+/// notification can say more than that an agent is done, or nothing at all.
+pub fn last_run(host: &Host, session: &str) -> Option<RunExtra> {
+    let changed = host.sessions.get(session)?.changed;
+    let ends = runs_in(host, session).filter_map(|run| match &run.lifecycle {
+        AutomationRunLifecycle::Completed(it) => Some((time(Some(&it.completed_at))?, run)),
+        _ => None,
+    });
+    let (ended, run) = ends.max_by_key(|(ended, _)| *ended)?;
     // Both are from the same clock.
-    let passed = changed.duration_since(time(Some(&completed.completed_at))?);
+    let is_last = changed.duration_since(ended).abs() < SignedDuration::from_secs(5);
     let extra = RunExtra::of(run);
-    let is_last = passed.abs() < SignedDuration::from_secs(5);
-    (is_last && !extra.said.is_empty()).then(|| safe::line(&extra.said))
+    is_last.then(|| RunExtra {
+        said: safe::line(&extra.said),
+        ..extra
+    })
+}
+
+/// Whether the agent works in this session because of an automation.
+pub fn works_in(host: &Host, session: &str) -> bool {
+    let is_at_work =
+        |run: &AutomationRunSummary| matches!(run.lifecycle, AutomationRunLifecycle::Running(_));
+    runs_in(host, session).any(is_at_work)
 }
 
 /// Everything that the page says about one.
@@ -934,9 +947,10 @@ mod tests {
             &json!({ "turn": "", "said": "Two new issues." }),
         )];
         here.take(all(vec![entry("every hour", &runs, &json!({}))]));
-        let words = |host: &Host| last_words(host, "ahp-session:/1");
+        let words = |host: &Host| last_run(host, "ahp-session:/1").map(|run| run.said);
         assert_eq!(words(&here).as_deref(), Some("Two new issues."));
-        assert_eq!(last_words(&here, "ahp-session:/2"), None);
+        assert_eq!(last_run(&here, "ahp-session:/2"), None);
+        assert!(!works_in(&here, "ahp-session:/1"));
         // Somebody has gone on with it, so it's about something else now.
         let session = "ahp-session:/1".to_owned();
         let changes = PartialSessionSummary {

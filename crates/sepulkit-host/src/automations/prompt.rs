@@ -116,7 +116,7 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
         }
     };
     Some(prompts::from_automation(
-        run.prompt, &plan.name, parts, attached,
+        run.prompt, &plan.name, parts, attached, plan.once,
     ))
 }
 

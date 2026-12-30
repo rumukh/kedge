@@ -38,6 +38,8 @@ use sepulkit_tests::{
 use serde_json::json;
 use tokio::time::sleep;
 
+mod later;
+
 use crate::{
     notices::{phone, said, until as until_needed},
     pair::{self, Pair},
@@ -1063,13 +1065,11 @@ async fn the_limit_also_counts_for_what_a_run_does_later() {
     set_clock(&rig, &at("08:00:00"));
     rig.start_host();
     let mut client = follow(&rig).await;
-    let step = |index: usize| {
-        let id = format!("step-{index}");
-        call("run", json!({ "id": id, "read_only": true }))
+    let much = Step {
+        credits: 1,
+        ..call("run", json!({ "id": "much" }))
     };
-    let mut steps = vec![say("It builds.")];
-    steps.extend((0..60).map(step));
-    steps.push(say("Done with it."));
+    let steps = [say("It builds."), much, say("Done with it.")];
     let mut definition = define(&rig, "Much", "every hour", &leaves("build", steps));
     let limit = |definition: &mut AutomationDefinition, limit| {
         extra(definition, |it| it.limit = limit);
@@ -1083,21 +1083,28 @@ async fn the_limit_also_counts_for_what_a_run_does_later() {
     rig.hold("build");
     set_clock(&rig, &at("08:59:59"));
     waits_for(&mut client, "much", Some(Waits::Command)).await;
+    rig.hold("much");
     rig.release("build");
+    rig.command("much").await;
+    let is_at_limit = |it: &Follower| {
+        let is_at_limit = EntryExtra::of(find(it, "much")?).is_at_limit;
+        is_at_limit.then_some(())
+    };
+    client.until("the limit", is_at_limit).await;
+    rig.release("much");
     let run = ran(&mut client, "much", 1).await;
     let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
         panic!("{run:?}");
     };
     assert_eq!(failed.error.error_type, "limit");
-    let cost = about(&run).cost.unwrap().nanos;
-    assert!((1_000_000_000..1_200_000_000).contains(&cost), "{cost}");
+    let cost = |run: &AutomationRunSummary| about(run).cost.unwrap().nanos;
+    assert_eq!(cost(&run), 1_000_000_000 + 2 * 20_000_000);
     let higher = limit(&mut definition, None);
     update(&client, "much", higher).await.unwrap();
     let run = ran(&mut client, "much", 1).await;
     assert_eq!(about(&run).said, "Done with it.");
-    assert_eq!(about(&run).cost.unwrap().nanos, 63 * 20_000_000);
+    assert_eq!(cost(&run), 1_000_000_000 + 3 * 20_000_000);
 }
-
 /// It hangs, for example. Nobody waits for that for ever, so the run is over. But if it ends one day, its agent
 /// goes on, and that costs something, too.
 #[tokio::test(flavor = "multi_thread")]

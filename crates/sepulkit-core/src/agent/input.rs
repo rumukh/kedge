@@ -44,11 +44,13 @@ pub enum Input {
     Stop {
         turn: PromptId,
     },
-    /// The turn has used up what it may cost. When its current step has ended, it fails with
-    /// [`FailureKind::Limit`](super::FailureKind::Limit) and this message, unless it's done anyway. A
-    /// crash before that forgets it.
+    /// The work of these turns has used up what it may cost. If one of them is running, it fails after
+    /// its current step with [`FailureKind::Limit`](super::FailureKind::Limit) and this message, unless
+    /// it's done anyway. If they have left something in the background, the turn that this starts later
+    /// fails before it asks the model. That ends with the next prompt of somebody else, and a crash
+    /// forgets it.
     Halt {
-        turn: PromptId,
+        turns: Vec<PromptId>,
         message: String,
     },
     /// Goes on with the last turn after it [failed](super::TurnEnd::Failed).

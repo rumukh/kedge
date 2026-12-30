@@ -1081,7 +1081,7 @@ fn a_turn_that_has_reached_its_limit_ends_after_its_step() {
     let mut rig = Rig::new();
     rig.send(say(1, "go", Delivery::Queue)).unwrap();
     let halt = |number| Input::Halt {
-        turn: id(number),
+        turns: vec![id(number)],
         message: "It has cost enough.".into(),
     };
     assert_eq!(rig.send(halt(2)), Err(Refusal::NotRunning));

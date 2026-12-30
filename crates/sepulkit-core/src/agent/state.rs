@@ -106,10 +106,22 @@ pub struct InBackground {
     /// The rights with which it was set going, see [`Prompt::by`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by: Vec<GrantId>,
+    /// The one of these whose owner has only approved the call. What the agent does with its result is
+    /// the work of somebody else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<GrantId>,
     /// It has done hardly anything for a long time, and the agent was told. Nobody waits for it any
     /// more, but its end still wakes the agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_silent: bool,
+}
+
+impl InBackground {
+    /// The right of whoever has started its turn. The one that this wakes the agent for has the same.
+    pub(super) fn right_of_turn(&self) -> Option<GrantId> {
+        let mut all = self.by.iter().copied();
+        all.find(|by| Some(*by) != self.approved_by)
+    }
 }
 
 /// How often the conversation was [kept](super::keep) in the server's cache.
@@ -859,10 +871,9 @@ impl State {
             }) = call.map(|call| &call.phase)
         {
             let turn = self.carried.turn.as_ref();
-            let of_turn = turn.iter().flat_map(|turn| &turn.by);
-            let mut all: Vec<GrantId> = of_turn.chain(by).copied().collect();
-            all.sort();
-            all.dedup();
+            let mut all: Vec<GrantId> = turn.map(|turn| turn.by.clone()).unwrap_or_default();
+            let approved_by = by.filter(|by| !all.contains(by));
+            all.extend(approved_by);
             self.carried.background.push(InBackground {
                 call: ended.call,
                 kind,
@@ -871,6 +882,7 @@ impl State {
                 turn: turn.map(|turn| turn.id),
                 details: ended.details.clone(),
                 by: all,
+                approved_by,
                 is_silent: false,
             });
         }

@@ -35,6 +35,8 @@ pub struct TurnHead {
     pub effort: Option<String>,
     /// See [`Prompt::extra`](super::Prompt::extra).
     pub extra: Value,
+    /// See [`Record::TurnStarted`](super::Record::TurnStarted).
+    pub after: Vec<PromptId>,
     pub started: Timestamp,
     /// `None` while it's running.
     pub ended: Option<Ended>,
@@ -216,6 +218,7 @@ impl Turn {
                         model,
                         effort,
                         extra,
+                        after,
                     },
                 ) if started == id => {
                     turn = Some(Turn {
@@ -225,6 +228,7 @@ impl Turn {
                             model,
                             effort,
                             extra,
+                            after,
                             started: at,
                             ended: None,
                             usage: Usage::default(),

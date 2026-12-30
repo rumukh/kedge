@@ -16,6 +16,7 @@ use ahp_types::{
 use sepulkit_core::{agent::Status, id::SessionId};
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
+    attention::Need,
     extension::{self, ImportClient, ImportExtra, InBackground, SessionExtra},
     files,
 };
@@ -63,6 +64,13 @@ pub struct Marks {
     /// The same for the archive.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archived_before_run: bool,
+    /// If the user hadn't read everything before the last run, and that one has said nothing new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unseen: Option<Unseen>,
+    /// Nobody needs this session any more. But something still goes on in its background, and the archive
+    /// would end that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archive_later: bool,
     /// How many automations have led to what the agent does, without a word of the user in between.
     #[serde(skip_serializing_if = "is_zero")]
     pub links: u32,
@@ -74,6 +82,13 @@ pub struct Marks {
 
 fn is_zero(count: &u32) -> bool {
     *count == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unseen {
+    /// What the session needed them for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<Need>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

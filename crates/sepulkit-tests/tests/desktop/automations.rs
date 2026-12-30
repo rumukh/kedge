@@ -84,6 +84,19 @@ pub const ALL: &[Test] = &[
         for name in ["Quiet", "News"] {
             sepulkit(&rig, &["run", name]);
         }
+        // Another one looks for something in the session that has the news, and finds nothing.
+        rig.wait_for_file("told");
+        let all: serde_json::Value = serde_json::from_slice(&sepulkit(&rig, &["--json"])).unwrap();
+        let mut all = all.as_array().unwrap().iter();
+        let news = all.find(|it| it["definition"]["title"] == "News").unwrap();
+        let session = news["runs"][0]["primarySession"].as_str().unwrap();
+        let quiet = prompt("Again", &[say("Nothing to report.")]);
+        let when = "every weekday at 9:00";
+        add(
+            &rig,
+            &["Again", "--when", when, "--session", session, &quiet],
+        );
+        sepulkit(&rig, &["run", "Again"]);
         part.finish();
     }),
     ("automations_on_other_devices_are_there_too", || {
@@ -329,6 +342,11 @@ async fn hear_of_it(app: &mut Driver) {
         panic!("{alerts:?}");
     };
     assert_eq!((&*alert.title, &*alert.text), ("News", "Two new issues."));
+    // As long as the user hasn't seen that, it's still what matters there.
+    tell_the_rig("told");
+    until_ran(app, "Again").await;
+    app.wait(Duration::from_secs(3)).await;
+    assert_eq!(app.frame_now(|frame, _| frame.alerts().to_vec()), alerts);
 }
 
 async fn use_it_there(app: &mut Driver) {

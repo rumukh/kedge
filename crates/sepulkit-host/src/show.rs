@@ -714,6 +714,7 @@ impl Show<'_> {
                 model,
                 extra,
                 waited,
+                ..
             } => {
                 let started = turn_started(turn, at, &message, &model, &extra, waited);
                 // The order that AHP wants for queued prompts.

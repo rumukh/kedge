@@ -57,7 +57,7 @@ use super::{
     background::{self, Watch},
     carry_out::{Accepted, Part, Trouble},
     coming::View,
-    run::{self, OpenRun},
+    run::OpenRun,
     summary::{self, CHAT_TITLE, Marks, chat_summary},
     work::{self, Asking, Running},
 };
@@ -1024,25 +1024,21 @@ impl Open {
             self.watch.has_news();
         }
         self.show_waiting_first(&mut events);
-        // If something in the background has ended just before the last turn, the next one can follow in
-        // the same step.
-        let goes_on = events.iter().any(|event| match event {
-            Event::TurnStarted { message, .. } => run::is_woken(message),
-            _ => false,
-        });
-        for event in events {
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
             match &event {
                 Event::TurnStarted {
                     turn,
                     model,
                     message,
                     extra,
+                    after,
                     ..
                 } => {
                     self.model.clone_from(&model.model);
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
-                    self.turn_starts(*turn, message, extra);
+                    self.turn_starts(*turn, message, extra, after);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),
@@ -1061,6 +1057,10 @@ impl Open {
             // Whoever looks at a session may say so a moment late, when its next turn is already
             // running. So the end of that one is news again.
             if (starts || ends) && self.marks.read {
+                if let Some(before) = &mut self.marks.read_before_run {
+                    // By now, they have seen what was here before the run.
+                    *before = true;
+                }
                 self.set_read(false);
             }
             if starts {
@@ -1096,7 +1096,14 @@ impl Open {
                 self.tell_chat(action);
             }
             if let Some((turn, end)) = ended {
-                self.turn_has_ended(turn, &end, goes_on);
+                // If something in the background had ended just before that, the next one starts in the
+                // same step.
+                let mut later = events.as_slice().iter();
+                let next = later.find_map(|event| match event {
+                    Event::TurnStarted { after, .. } => Some(after.as_slice()),
+                    _ => None,
+                });
+                self.turn_has_ended(turn, &end, next.unwrap_or_default());
                 self.tell_waiting_runs();
             }
             if let Some(title) = title
@@ -1173,7 +1180,7 @@ impl Open {
     }
 
     /// Whoever hears of a change may ask for the list at once, and has to find it there.
-    fn update_list(&self) -> SessionSummary {
+    pub fn update_list(&self) -> SessionSummary {
         let activity = self.chat.activity.clone();
         let source = self.source.as_ref();
         let mut summary = summary::summary(self.agent.info(), &self.marks, source, activity);
@@ -1296,7 +1303,8 @@ impl Open {
 
     fn sync_need(&mut self) {
         let (last, running) = (self.chat.turns.last(), self.chat.active_turn.as_ref());
-        let need = notices::need(&self.summary, last, running);
+        let unseen = self.marks.unseen.as_ref();
+        let need = notices::need(&self.summary, last, running, unseen);
         if self.need.as_ref() != Some(&need) {
             self.host.notices.set(&self.host, self.id, need.clone());
             self.need = Some(need);
@@ -1464,6 +1472,9 @@ impl Open {
 
     pub fn set_read(&mut self, is_read: bool) {
         self.marks.read = is_read;
+        if is_read {
+            self.marks.unseen = None;
+        }
         self.marks_have_changed();
         let action = SessionIsReadChangedAction { is_read };
         self.tell_session(StateAction::SessionIsReadChanged(action));

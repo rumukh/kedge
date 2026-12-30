@@ -1123,9 +1123,9 @@ impl<D: Disk> World<D> {
                 Input::Stop { turn: turn.head.id }
             }
             WishKind::Halt => {
-                let turn = self.client.turns.last()?.head.id;
+                let turns = vec![self.client.turns.last()?.head.id];
                 let message = "It has cost enough.".into();
-                Input::Halt { turn, message }
+                Input::Halt { turns, message }
             }
             WishKind::Resume => {
                 let turn = self.client.turns.last()?;

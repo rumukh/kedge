@@ -118,7 +118,11 @@ impl Open {
                 self.agent.set_title(title)?;
                 self.tell_session(action.clone());
             }
-            StateAction::SessionIsReadChanged(change) => self.set_read(change.is_read),
+            StateAction::SessionIsReadChanged(change) => {
+                // Whoever wants to see it again doesn't want it to go away.
+                self.marks.archive_later &= change.is_read;
+                self.set_read(change.is_read);
+            }
             StateAction::SessionIsArchivedChanged(change) => self.set_archived(change.is_archived),
             StateAction::SessionActiveClientSet(change) => {
                 let new = &change.active_client;

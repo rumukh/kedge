@@ -888,6 +888,9 @@ impl Actor {
         let marks = Marks {
             name: Some(name).filter(|name| names::is_special(name)),
             project: Some(summary::project_of(&folder)),
+            // Until the run has something to say, there's nothing in here for the user.
+            read: run.is_some(),
+            chat_read: run.is_some(),
             run,
             zone,
             ..Marks::default()

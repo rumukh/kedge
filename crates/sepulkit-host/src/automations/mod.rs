@@ -398,8 +398,7 @@ impl Owner {
                 let _ = answer.send(found.cloned().map(Box::new));
             }
             Message::TakeBack(grant, answer) => {
-                let is_lost = |it: &&Automation| it.by == Some(grant) && it.is_on();
-                let lost = self.machine.all.iter().filter(is_lost);
+                let lost = self.machine.all.iter().filter(|it| it.needs(grant));
                 let lost = lost.map(|it| it.definition.title.clone()).collect();
                 // It counts from now on, also if it can't be saved: nothing starts without a look at
                 // the right.
@@ -561,7 +560,6 @@ impl Owner {
             prompt: Box::new(prompt),
             new,
             links: run.links,
-            brings_back: plan.once,
         };
         self.give(run, what, reporter);
     }

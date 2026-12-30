@@ -299,8 +299,13 @@ impl Checks {
                     self.counts.silent += 1;
                 }
             }
-            Record::TurnStarted { turn, .. } => {
-                if self.accepted[turn].delivery == Delivery::Wake {
+            Record::TurnStarted { turn, after, .. } => {
+                let prompt = &self.accepted[turn];
+                let of = prompt.ended.as_ref().and_then(|ended| ended.what.turn);
+                let is_woken = prompt.delivery == Delivery::Wake;
+                assert!(is_woken || after.is_empty(), "somebody wanted it");
+                assert!(!is_woken || of.is_none_or(|turn| after.contains(&turn)));
+                if is_woken {
                     let waited = entry.at.since(self.wakes[turn]);
                     let is_enough = waited >= Limits::default().gather;
                     assert!(
@@ -964,6 +969,7 @@ impl Client {
                 message,
                 model,
                 extra,
+                after,
                 waited,
             } => {
                 let before = self.waiting.len();
@@ -976,6 +982,7 @@ impl Client {
                         model: model.model.clone(),
                         effort: model.effort.clone(),
                         extra: extra.clone(),
+                        after: after.clone(),
                         started: *at,
                         ended: None,
                         usage: Usage::default(),
