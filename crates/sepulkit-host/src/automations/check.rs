@@ -78,6 +78,8 @@ enum Folder {
 const UNCLEAR: &str = "This sets up an automation, and a part of it is only known once it runs. So \
                        Sepulkit can't tell what it does.";
 
+const NOT_THERE: &str = "There's none with this name yet, so Sepulkit can't tell what that means.";
+
 fn ask(reason: String) -> AutomationEffect {
     AutomationEffect {
         why_ask: Some(reason),
@@ -113,9 +115,10 @@ impl World<'_> {
         match (wish, there) {
             (Wish::Other, _) => AutomationEffect::default(),
             (Wish::Add(details), there) => {
-                let on = there.as_ref().map(|there| format!(" on {there}"));
+                let place = there.map(|there| format!("on {there}"));
+                let on = place.as_ref().map(|place| format!(" {place}"));
                 let start = format!("This starts an agent{} by itself", on.unwrap_or_default());
-                self.of_new(call, &start, &details, None, there)
+                self.of_new(call, &start, &details, None, place)
             }
             // What it has now may go on for ever.
             (Wish::Change(_, details), Some(there)) if details.when.is_none() => {
@@ -126,7 +129,8 @@ impl World<'_> {
                     "This changes an automation on {there}. From then on, it starts an agent by \
                      itself"
                 );
-                self.of_new(call, &start, &details, None, Some(there))
+                let place = Some(format!("on {there}"));
+                self.of_new(call, &start, &details, None, place)
             }
             (Wish::Resume(_), Some(there)) => {
                 ask(format!("This lets an automation on {there} go on."))
@@ -134,12 +138,32 @@ impl World<'_> {
             (Wish::Remove(_), Some(there)) => {
                 ask(format!("This removes an automation on {there}."))
             }
+            // Whoever adds one or renames another one in the same command gives it this name first.
+            (Wish::Change(name, details), None) if self.find(&name).is_none() => {
+                let start = format!("This changes the automation {}.", quote(&name));
+                if details.when.is_none() {
+                    return ask(format!("{start} {NOT_THERE}"));
+                }
+                let start = format!("{start} From then on, it starts an agent by itself");
+                let place = Some("in a folder that isn't known yet".to_owned());
+                self.of_new(call, &start, &details, None, place)
+            }
+            (Wish::Resume(name), None) if self.find(&name).is_none() => {
+                let name = quote(&name);
+                ask(format!(
+                    "This lets the automation {name} go on. {NOT_THERE}"
+                ))
+            }
+            (Wish::Remove(name), None) if self.find(&name).is_none() => {
+                let name = quote(&name);
+                ask(format!("This removes the automation {name}. {NOT_THERE}"))
+            }
             (Wish::Change(name, details), None) => self.of_known(&name, |it| {
                 let start = format!(
                     "This changes the automation {}. From then on, it starts an agent by itself",
                     quote(&it.definition.title)
                 );
-                self.of_new(call, &start, &details, Some(&it.definition), None)
+                self.of_new(call, &start, &details, Some(it), None)
             }),
             (Wish::Resume(name), None) => self.of_known(&name, |it| {
                 let start = format!(
@@ -167,27 +191,36 @@ impl World<'_> {
         }
     }
 
-    /// If there's no such automation, `sepulkit` says so and changes nothing.
+    fn find(&self, name: &str) -> Option<&AutomationEntry> {
+        automations::find(&self.known, name).ok()
+    }
+
     fn of_known(
         &self,
         name: &str,
         effect: impl FnOnce(&AutomationEntry) -> AutomationEffect,
     ) -> AutomationEffect {
-        automations::find(&self.known, name).map_or_else(|_| AutomationEffect::default(), effect)
+        self.find(name)
+            .map_or_else(AutomationEffect::default, effect)
     }
 
-    /// `known` is how it was before, if it's there already and if that's here.
+    /// `known` is how it was before, if it's there already and if that's here. `elsewhere` says where
+    /// it works, if that can't be checked from here.
     fn of_new(
         &self,
         call: &AutomationCall,
         start: &str,
         details: &Details,
-        known: Option<&AutomationDefinition>,
-        there: Option<String>,
+        known: Option<&AutomationEntry>,
+        elsewhere: Option<String>,
     ) -> AutomationEffect {
         if details.is_unclear() {
             return ask(UNCLEAR.into());
         }
+        // One that has stopped by itself goes on after this. Maybe that was because the user doesn't
+        // trust its folder any more.
+        let goes_on = known.is_some_and(|it| EntryExtra::of(it).problem.is_some());
+        let known = known.map(|it| &it.definition);
         let zone = details.zone.as_deref().map(when::zone);
         let zone = zone.unwrap_or_else(|| Ok(self.now.time_zone().clone()));
         let mut new = known
@@ -200,12 +233,12 @@ impl World<'_> {
         }
         let effect = self.of_repeating(start, &new);
         let has_place = details.here || details.session.is_some() || details.folder.is_some();
-        if known.is_some() && details.look.is_none() && !has_place {
+        if known.is_some() && details.look.is_none() && !has_place && !goes_on {
             // The command that looks first was checked before.
             return effect;
         }
-        let folder = match there {
-            Some(there) => Folder::Elsewhere(format!("on {there}")),
+        let folder = match elsewhere {
+            Some(place) => Folder::Elsewhere(place),
             None => {
                 let is_here = known.is_none() && call.session.is_some() && details.is_here(&new);
                 self.folder(call, details, is_here, known)
@@ -416,9 +449,35 @@ mod tests {
                 "This removes an automation on `server`.",
             ),
             ("automation|add|CI|--when|every \0 minutes|x", UNCLEAR),
-            // `sepulkit` refuses these.
+            // `sepulkit` refuses this.
             ("automation|add|CI|--when|now and then|x", ""),
-            ("automation|change|CI|--when|every hour", ""),
+            // The same command may add it first, or give this name to another one.
+            (
+                "automation|change|CI|--when|every hour",
+                "This changes the automation `CI`. From then on, it starts an agent by itself every \
+                 hour, until somebody ends it. It can use up to 200 credits a day.",
+            ),
+            ("automation|change|CI|--when|in 5 minutes", ""),
+            (
+                "automation|change|CI|--when|every minute|--once|--if|gh x",
+                "The command that looks first would run in a folder that isn't known yet, so Sepulkit \
+                 can't check it from here.",
+            ),
+            (
+                "automation|change|CI|--if|gh x",
+                "This changes the automation `CI`. There's none with this name yet, so Sepulkit can't \
+                 tell what that means.",
+            ),
+            (
+                "automation|resume|CI",
+                "This lets the automation `CI` go on. There's none with this name yet, so Sepulkit \
+                 can't tell what that means.",
+            ),
+            (
+                "automation|remove|CI",
+                "This removes the automation `CI`. There's none with this name yet, so Sepulkit can't \
+                 tell what that means.",
+            ),
         ] {
             assert_eq!(ask(line).replace("`C:/", "`/"), expected, "{line}");
         }
@@ -480,6 +539,37 @@ mod tests {
         }
     }
 
+    /// It has stopped because the user doesn't trust its folder any more. If a change lets it go on,
+    /// that's the same as `resume`.
+    #[test]
+    fn a_change_is_no_way_around_a_folder_that_lost_its_trust() {
+        let look = |entry: &mut AutomationEntry| {
+            let mut extra = DefinitionExtra::of(&entry.definition);
+            extra.look = Some("gh x".into());
+            extra.put_into(&mut entry.definition);
+            let folder = vec!["file:///other".to_owned()];
+            entry.definition.session.working_directories = Some(folder);
+        };
+        let once = "every minute, until it has run once";
+        let known = [
+            entry("Works", once, look),
+            entry("Stopped", once, |entry| {
+                look(entry);
+                let meta = json!({ "sepulkit": { "problem": "You don't trust it any more." } });
+                entry.meta = serde_json::from_value(meta).unwrap();
+            }),
+        ];
+        let ask = |line: &str| effect(SessionId::new(), &known, line);
+        assert_eq!(ask("automation|change|works|--limit|100"), "");
+        for line in [
+            "automation|change|stopped|--limit|100",
+            "automation|resume|stopped",
+        ] {
+            let asked = ask(line);
+            assert!(asked.contains("you don't trust that folder"), "{asked}");
+        }
+    }
+
     #[test]
     fn only_its_own_ones_can_an_agent_remove_without_a_yes() {
         let session = SessionId::new();
@@ -511,6 +601,10 @@ mod tests {
         assert_eq!(ask("Theirs"), theirs);
         let yours = "This removes the automation `Yours`, which you have set up.";
         assert_eq!(ask("Yours"), yours);
-        assert_eq!(ask("Nobody's"), "");
+        let nobodys = ask("Nobody's");
+        assert!(
+            nobodys.contains("There's none with this name yet"),
+            "{nobodys}"
+        );
     }
 }

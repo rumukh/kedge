@@ -274,6 +274,17 @@ pub enum Event {
     TakeBack(GrantId),
 }
 
+impl Event {
+    /// The right that somebody needs for it.
+    pub fn by(&self) -> Option<GrantId> {
+        match self {
+            Self::Add(new) | Self::Change(new) => new.by,
+            Self::Run { by, .. } => *by,
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct New {
     pub id: String,
@@ -941,6 +952,7 @@ impl Automation {
         self.definition = new.definition;
         self.modified = now;
         self.by = new.by;
+        self.links = new.links;
         self.needs_trust = new.needs_trust;
         let has_changed = |what: fn(&Plan, &Plan) -> bool| {
             let before = before.as_ref();

@@ -15,10 +15,10 @@ use jiff::{Timestamp, Zoned, tz::TimeZone};
 use sepulkit_link::{
     automations::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
-        DefinitionExtra, Details, EntryExtra, LeaveReason, RunExtra, Standing, describe_when,
-        in_order, repeats, standing,
+        DefinitionExtra, Details, EntryExtra, LeaveReason, RunExtra, RunWish, Standing,
+        describe_when, in_order, repeats, standing,
     },
-    extension::{SessionExtra, from_meta},
+    extension::{SessionExtra, from_meta, to_meta},
     mirror::Mirror,
     when,
 };
@@ -313,11 +313,12 @@ fn session_here(link: &Link) -> Result<String> {
 
 async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Result<u8> {
     let entry = find(link, name).await?;
+    let session = own_session().filter(|_| link.there().is_none());
     let params = RunAutomationParams {
         channel: AUTOMATIONS.into(),
         automation: entry.resource.clone(),
         request_id: Uuid::now_v7().to_string(),
-        meta: None,
+        meta: to_meta(&RunWish { session }),
     };
     let begun: RunAutomationResult = link.request("runAutomation", params).await?;
     // Before the session has the prompt, a command may look first.

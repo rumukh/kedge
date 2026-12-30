@@ -16,7 +16,8 @@ use ahp_types::{
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::id::GrantId;
 use sepulkit_link::{
-    automations::{ChangedAutomation, DefinitionExtra, message, repeats},
+    automations::{ChangedAutomation, DefinitionExtra, RunWish, message, repeats},
+    extension::from_meta,
     files, when,
 };
 use tokio::{sync::oneshot, task::spawn_blocking};
@@ -77,8 +78,14 @@ pub async fn run_now(
     params: RunAutomationParams,
     by: Option<GrantId>,
 ) -> Result<RunAutomationResult, Fault> {
-    host.devices.check(by)?;
     let id = automation_id(&params.automation)?;
+    let RunWish { session } = from_meta(params.meta.as_ref()).unwrap_or_default();
+    // Whoever has started the agent answers for it.
+    let by = match (by, &session) {
+        (None, Some(session)) => ask_about(host, session).await?.by,
+        (by, _) => by,
+    };
+    host.devices.check(by)?;
     let wish = params.request_id;
     let event = Event::Run {
         id: id.to_owned(),
@@ -175,19 +182,9 @@ impl Who {
             }
             _ => (None, false),
         };
-        let links = match repeats(&definition) {
-            true => 0,
-            false => self.about.as_ref().map_or(0, |it| it.links),
-        };
-        if links >= MOST_LINKS {
-            return Err(Fault::invalid(format!(
-                "{links} automations have led to each other by now, and the user has said nothing in \
-                 between. So ask them whether this should go on."
-            )));
-        }
         let event = Event::Add(Box::new(New {
             id: id.to_owned(),
-            links,
+            links: self.count_links(&definition)?,
             definition,
             plan,
             by: self.by,
@@ -255,10 +252,10 @@ impl Who {
             }
             let event = Event::Change(Box::new(New {
                 id: id.to_owned(),
+                links: self.count_links(&definition)?,
                 definition,
                 plan,
                 by: self.by,
-                links: known.links,
                 from: known.from.clone(),
                 needs_trust,
                 printed: printed.clone(),
@@ -273,6 +270,23 @@ impl Who {
                 Err(Refused::Outdated) => {}
                 Err(refused) => return Err(fault(refused)),
             }
+        }
+    }
+
+    /// How many automations have led to this one without a word of the user in between. What repeats has
+    /// their consent. In its only run, an agent can give an automation another time instead of setting up
+    /// the next one, so that counts as well.
+    fn count_links(&self, definition: &AutomationDefinition) -> Result<u32, Fault> {
+        let links = match (&self.about, repeats(definition)) {
+            (Some(about), false) => about.links,
+            _ => 0,
+        };
+        match links >= MOST_LINKS {
+            false => Ok(links),
+            true => Err(Fault::invalid(format!(
+                "{links} automations have led to each other by now, and the user has said nothing in \
+                 between. So ask them whether this should go on."
+            ))),
         }
     }
 

@@ -260,6 +260,31 @@ fn a_command_that_looks_first_is_checked_like_all_others() {
         ] {
             assert_eq!(ask(command, &place), expected, "{command}");
         }
+        // What `sepulkit` gets may be something else than what's written there.
+        let is_old = shell.name().contains("5.1");
+        for (command, is_unclear) in [
+            ("sepulkit automation change News 'echo \"a\"'", is_old),
+            ("sepulkit automation change News ''", is_old),
+            ("sepulkit automation change \"News\" 'echo a'", false),
+            (
+                on(
+                    "$PSNativeCommandArgumentPassing = 'Legacy'; sepulkit automation change News ''",
+                    "sepulkit automation change News ''",
+                ),
+                cfg!(windows),
+            ),
+            (
+                on(
+                    "$env:Sepulkit_Session = 'x'; sepulkit automation change News 'echo a'",
+                    "SEPULKIT_SESSION=x sepulkit automation change News 'echo a'",
+                ),
+                true,
+            ),
+        ] {
+            let asked = ask(command, &place);
+            let says_so = asked.contains("o Sepulkit can't tell");
+            assert_eq!(says_so, is_unclear, "{}, {command}: {asked}", shell.name());
+        }
         // Whoever allows it there has to know that it isn't only for once.
         place.trusted = false;
         let expected = "This folder isn't trusted. It goes on for ever.";

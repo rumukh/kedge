@@ -21,6 +21,8 @@ pub const LANGUAGE: Language = Language::PowerShell;
 
 const START: &str = include_str!("powershell.ps1");
 
+const OLD: &str = "Windows PowerShell 5.1 (which has no `&&`, `||` and `?:`)";
+
 /// How many PowerShells wait for a command. They're for commands that come in quick succession.
 const SPARES: usize = 2;
 
@@ -83,10 +85,17 @@ impl Interpreter {
         variables.remove("PSModulePath");
         let system = Path::new(variables.get("SystemRoot")?);
         let program = system.join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-        program.is_file().then(|| {
-            let description = "Windows PowerShell 5.1 (which has no `&&`, `||` and `?:`)";
-            Self::with(program, variables, description)
-        })
+        program
+            .is_file()
+            .then(|| Self::with(program, variables, OLD))
+    }
+
+    /// Whether programs may get other arguments than those that are written there. The one that comes with
+    /// Windows leaves out empty ones and doesn't mask quotation marks. The new one only does that if it's
+    /// told to.
+    pub fn changes_arguments(&self, command: &str) -> bool {
+        let wish = "psnativecommandargumentpassing";
+        self.description == OLD || command.to_lowercase().contains(wish)
     }
 
     fn with(program: PathBuf, mut variables: Variables, description: &'static str) -> Self {

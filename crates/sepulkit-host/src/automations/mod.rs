@@ -353,9 +353,13 @@ impl Owner {
                     }
                     _ => false,
                 };
-                let done = match is_outdated {
-                    true => Err(Refused::Outdated),
-                    false => self.step(event).await,
+                // Its first look may have taken a while. Whoever was locked out before this can't do it any
+                // more, and for whoever is locked out later, there's `TakeBack`.
+                let may = self.host.devices.check(event.by());
+                let done = match may {
+                    Err(fault) => Err(Refused::Because(fault.message)),
+                    Ok(()) if is_outdated => Err(Refused::Outdated),
+                    Ok(()) => self.step(event).await,
                 };
                 let _ = answer.send(done);
             }

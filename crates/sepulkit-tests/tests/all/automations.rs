@@ -903,32 +903,33 @@ async fn what_was_found_later_is_never_deleted() {
     rig.start_host();
     let mut client = follow(&rig).await;
     let nothing = prompt("Look", &[say(NOTHING)]);
-    let definition = define(&rig, "Looks", "every minute", &nothing);
+    let definition = define(&rig, "Looks", "every 10 minutes", &nothing);
     add(&client, "looks", definition).await.unwrap();
-    set_clock(&rig, &at("08:00:59"));
+    set_clock(&rig, &at("08:09:59"));
     let first = ran(&mut client, "looks", 1).await;
     let session = first.primary_session.clone().unwrap();
     let broken = prompt("Look again", &[say("It's broken.")]);
-    let mut later = define(&rig, "Later", "at 8:02", &broken);
+    let mut later = define(&rig, "Later", "at 8:12", &broken);
     later.session = Default::default();
     extra(&mut later, |it| it.session = Some(session.clone()));
     add(&client, "later", later).await.unwrap();
+    set_clock(&rig, &at("08:11:59"));
+    let is_gone = |it: &Follower| find(it, "later").is_none().then_some(());
+    client.until("what it found later", is_gone).await;
+    let seen = json!({ "type": "session/isReadChanged", "isRead": true });
+    let seen: StateAction = serde_json::from_value(seen).unwrap();
+    client.client.dispatch(&session, &seen).await.unwrap();
+
     let mut last = first.resource;
-    for minute in 2..=24 {
-        set_clock(&rig, &at(&format!("08:{:02}:59", minute - 1)));
+    for run in 2..=24 {
+        let minutes = 10 * run - 1;
+        let time = format!("{:02}:{:02}:59", 8 + minutes / 60, minutes % 60);
+        set_clock(&rig, &at(&time));
         let next = |it: &Follower| {
             let run = find(it, "looks")?.runs.first()?;
             (run.resource != last && is_over(run)).then(|| run.resource.clone())
         };
-        let next = client.until(&format!("run {minute}"), next).await;
-        if minute == 2 {
-            let is_gone = |it: &Follower| find(it, "later").is_none().then_some(());
-            client.until("what it found later", is_gone).await;
-            let seen = json!({ "type": "session/isReadChanged", "isRead": true });
-            let seen: StateAction = serde_json::from_value(seen).unwrap();
-            client.client.dispatch(&session, &seen).await.unwrap();
-        }
-        last = next;
+        last = client.until(&format!("run {run}"), next).await;
     }
     // The other ones that are that old are gone.
     eventually("the old ones to be deleted", || async {
@@ -965,6 +966,12 @@ async fn a_run_outlasts_a_disk_that_fails() {
     fs::create_dir(&file).unwrap();
     rig.start_host();
     let mut client = follow(&rig).await;
+    // It tries for a few seconds.
+    let problem = "a run can't get at its session now";
+    eventually("the disk to fail", || async {
+        rig.log().contains(problem).then_some(())
+    })
+    .await;
     set_clock(&rig, &at("09:59:59"));
     let left_out = |it: &Follower| EntryExtra::of(find(it, "builds")?).left_out;
     let left_out = client.until("what was left out", left_out).await;
@@ -1009,6 +1016,73 @@ async fn a_run_that_goes_on_still_belongs_to_its_device() {
     let run = ran(&mut owner, "theirs", 1).await;
     let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
     assert!(is_cancelled, "{run:?}");
+}
+
+/// A command that looks first can take a while. Until it's through, the device may be locked out.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_device_has_asked_for_is_over_with_it() {
+    let (server, line) = pair::server().await;
+    set_clock(&server, &at("08:00:00"));
+    server.start_host();
+    let pair = Pair::between(server, line, Rights::Full).await;
+    let server = &pair.server;
+    let (mut owner, mut laptop) = (follow(server).await, pair.client().await);
+    let own = define(server, "Own", "every hour", "Work");
+    add(&owner, "own", own).await.unwrap();
+    let mut slow = define(server, "Slow", "every hour", "Work");
+    server.file("go", "");
+    extra(&mut slow, |it| {
+        let waits = match cfg!(windows) {
+            true => "while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }",
+            false => "while ! [ -e go ]; do sleep 0.05; done",
+        };
+        it.look = Some(waits.into());
+    });
+    add(&owner, "slow", slow.clone()).await.unwrap();
+    fs::remove_file(server.project().join("go")).unwrap();
+
+    // The laptop changes one, and its agent runs the other one.
+    let talk = owner.new_session(server).await;
+    laptop.open(&talk, None).await;
+    server.hold("build");
+    let build = prompt("Build", &[call("run", json!({ "id": "build" }))]);
+    laptop.prompt(&talk, "build", &build).await.unwrap();
+    server.command("build").await;
+    let run = json!({
+        "channel": AUTOMATIONS,
+        "automation": format!("{AUTOMATION}slow"),
+        "requestId": "agent",
+        "_meta": { "sepulkit": { "session": talk.session } },
+    });
+    let run = owner
+        .client
+        .request::<serde_json::Value>("runAutomation", run);
+    run.await.unwrap();
+    let change = AutomationDefinitionPatch {
+        message: Some(automations::message("Do something else")),
+        meta: slow.meta,
+        ..Default::default()
+    };
+    let lock_out = async {
+        sleep(Duration::from_secs(1)).await;
+        let id = pair.laptop_id();
+        let mut revoke = server.sepulkit(&["devices", "revoke", id.as_str()]);
+        assert!(revoke.output().unwrap().status.success());
+        server.file("go", "");
+    };
+    // It never gets an answer, because it can't connect any more.
+    tokio::select! {
+        changed = update(&laptop, "own", change) => panic!("{changed:?}"),
+        () = lock_out => {}
+    }
+
+    let run = ran(&mut owner, "slow", 1).await;
+    let has_failed = matches!(run.lifecycle, AutomationRunLifecycle::Failed(_));
+    assert!(has_failed && run.primary_session.is_none(), "{run:?}");
+    // The command has long been through by now.
+    sleep(Duration::from_secs(2)).await;
+    let own = &find(&owner, "own").unwrap().definition;
+    assert_eq!(own.message.text, "Work");
 }
 
 /// Otherwise, whoever has a lost laptop could keep an agent at work for ever.
@@ -1107,6 +1181,8 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
     let mut client = follow(&rig).await;
     let talk = client.new_session(&rig).await;
     client.ask(&talk, "Go on until it's done").await;
+    let old = define(&rig, "Old", "tomorrow at 20:00", "Work");
+    add(&client, "old", old).await.unwrap();
 
     let add = async |client: &Follower, number: usize, session: &str| {
         let new = AutomationCreateRequestedAction {
@@ -1148,6 +1224,24 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
         refused.contains("50 automations have led to each other"),
         "{refused}"
     );
+    // To give another one a new time is no way around that.
+    let update = AutomationUpdateRequestedAction {
+        resource: format!("{AUTOMATION}old"),
+        changes: AutomationDefinitionPatch {
+            triggers: Some(define(&rig, "Old", "in 5 minutes", "Work").triggers),
+            ..Default::default()
+        },
+    };
+    let params = ChangeAutomation {
+        channel: AUTOMATIONS.into(),
+        action: StateAction::AutomationUpdateRequested(Box::new(update)),
+        session: Some(session.clone()),
+    };
+    let changed = client
+        .client
+        .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
+    let refused = changed.await.unwrap_err().to_string();
+    assert!(refused.contains("led to each other"), "{refused}");
     // One word of the user is enough.
     let talk = Talk::named(session.strip_prefix("ahp-session:/").unwrap());
     client.open(&talk, None).await;

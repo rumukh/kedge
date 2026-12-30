@@ -113,6 +113,9 @@ impl Arguments {
         let wish = match (what, name) {
             _ if !is_it => Wish::Other,
             (Some("add"), Some(_)) => Wish::Add(details),
+            (Some("change" | "resume" | "remove" | "rm"), Some(name)) if name.contains(UNKNOWN) => {
+                return Err(UNCLEAR.into());
+            }
             (Some("change"), Some(name)) => Wish::Change(name, details),
             (Some("resume"), Some(name)) => Wish::Resume(name),
             (Some("remove" | "rm"), Some(name)) => Wish::Remove(name),
@@ -226,6 +229,9 @@ mod tests {
             "automation|add|News|\0|--when|in 5 minutes",
             "automation|add|News|--when|in 5 minutes|--unheard-of",
             "automation|add|News|--when|in 5 minutes|--once=no|x",
+            "automation|change|Build \0|--when|every hour",
+            "automation|resume|Build \0",
+            "automation|rm|\0 build",
         ] {
             assert!(read(unclear).is_err(), "{unclear}");
         }

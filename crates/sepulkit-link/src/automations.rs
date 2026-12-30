@@ -191,6 +191,15 @@ pub struct ChangeAutomation {
     pub session: Option<Uri>,
 }
 
+/// What Sepulkit adds to AHP's `runAutomation`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RunWish {
+    /// The session of the agent that wants this. Missing if it's the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uri>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangedAutomation {

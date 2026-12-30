@@ -118,6 +118,11 @@ impl Interpreter {
         &self.variables
     }
 
+    /// Programs always get what's written there.
+    pub fn changes_arguments(&self, _command: &str) -> bool {
+        false
+    }
+
     /// Bash starts within milliseconds.
     pub fn warm_up(&self) {}
 

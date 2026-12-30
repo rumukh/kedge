@@ -239,7 +239,7 @@ impl Shell {
                         arguments,
                     };
                     // The host will run it, so it doesn't have the variables of the agent.
-                    self.automations.why_ask(&call, |command, folder| {
+                    let asks = self.automations.why_ask(&call, |command, folder| {
                         self.check_at(
                             command,
                             &At {
@@ -251,10 +251,29 @@ impl Shell {
                                 look: &Found::at,
                             },
                         )
-                    })
+                    });
+                    asks.or_else(|| self.why_unclear(command, arguments))
                 },
             },
         )
+    }
+
+    /// Why `sepulkit automation` may do something else than what was checked.
+    fn why_unclear(&self, command: &str, arguments: &[String]) -> Option<String> {
+        if command.to_uppercase().contains(SESSION_MARK) {
+            // For another session, the command that looks first would run in another folder.
+            return Some(format!(
+                "This is about automations and about `{SESSION_MARK}`, so Sepulkit can't tell for which \
+                 session they'd be."
+            ));
+        }
+        let is_changed = |argument: &String| argument.is_empty() || argument.contains('"');
+        if arguments.iter().any(is_changed) && self.interpreter.changes_arguments(command) {
+            let reason = "This is about automations, and this PowerShell leaves out empty arguments and \
+                          splits others at quotation marks. So Sepulkit can't tell what it does.";
+            return Some(reason.into());
+        }
+        None
     }
 
     pub fn automations(&self) -> &KnownAutomations {

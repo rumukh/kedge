@@ -194,7 +194,7 @@ pub struct Cron {
     /// Whether these two are anything but a `*`. If both are, one of them is enough.
     picks_days: bool,
     picks_weekdays: bool,
-    /// It comes every hour or every few hours, whatever the clock says.
+    /// It comes in every hour, whatever the clock says.
     is_even: bool,
 }
 
@@ -214,15 +214,16 @@ impl FromStr for Cron {
         if weekdays.has(7) {
             weekdays.add(0);
         }
+        let hours = read(1, hour)?;
         Ok(Self {
             minutes: read(0, minute)?,
-            hours: read(1, hour)?,
+            hours,
             days: read(2, day)?,
             months: read(3, month)?,
             weekdays,
             picks_days: day != "*",
             picks_weekdays: weekday != "*",
-            is_even: hour.starts_with('*'),
+            is_even: hours.0.count_ones() == 24,
         })
     }
 }
@@ -1006,6 +1007,28 @@ mod tests {
         // Several times in the hour that's missing become a single one.
         assert_eq!(spring("0 2,3 * * *").len(), 3);
         assert_eq!(autumn("0 2,3 * * *").len(), 4);
+
+        // "Every 2 hours" is at certain times of the day.
+        let night = |times: Vec<String>, day: &str| {
+            let times = times.into_iter().filter(|it| it.starts_with(day));
+            times.take(3).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            night(spring("0 */2 * * *"), "03-28"),
+            [
+                "03-28 00:00+01:00",
+                "03-28 03:00+02:00",
+                "03-28 04:00+02:00"
+            ]
+        );
+        assert_eq!(
+            night(autumn("0 */2 * * *"), "10-31"),
+            [
+                "10-31 00:00+02:00",
+                "10-31 02:00+02:00",
+                "10-31 04:00+01:00"
+            ]
+        );
 
         // What comes evenly goes on evenly.
         assert_eq!(spring("0 * * * *").len(), 48);
