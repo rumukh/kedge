@@ -10,7 +10,7 @@ use sepulkit_link::{
 };
 
 use super::*;
-use crate::automations::prompt;
+use crate::automations::{DELETED, prompt};
 
 const CREDIT: u64 = 1_000_000_000;
 
@@ -1053,6 +1053,69 @@ fn a_good_run_is_enough_to_let_it_go_on() {
     assert_eq!(state(&world), (true, false));
     world.go_on(SignedDuration::from_hours(30));
     assert_eq!((world.host.find("a"), world.talks.len()), (None, 5));
+}
+
+/// If it has stopped because of something else, a good run doesn't change that. Whoever had set it up may be locked
+/// out, for example, and then it could only start for nobody.
+#[test]
+fn a_good_run_brings_nothing_back_that_has_stopped_for_another_reason() {
+    let there = |extra: &mut DefinitionExtra| extra.session = Some("ahp-session:/one".into());
+    let archive = |world: &mut World, is_archived| {
+        let session = "one".into();
+        world.tell(Event::Archived {
+            session,
+            is_archived,
+        })
+    };
+    // What has happened before: nothing, it has only failed, or its session is in the archive.
+    for before in ["", "failed", "archived"] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        let lost = GrantId::new();
+        let mut new = world.new_one("a", "every hour", there);
+        new.by = Some(lost);
+        world.tell(Event::Add(Box::new(new))).unwrap();
+        match before {
+            "failed" => world.agent.how = failure(Why::Other),
+            "archived" => archive(&mut world, true).unwrap(),
+            _ => {}
+        }
+        world.go_on(SignedDuration::from_mins(310));
+        world.lose_device(lost, "a");
+        archive(&mut world, false).unwrap();
+        let problem = Some(not_any_more(true));
+        assert_eq!(world.one().problem, problem, "{before}");
+        let count = world.talks.len();
+        world.agent.how = End::Completed;
+        world.run_by_hand("a", "1", None).unwrap();
+        world.go_on(SignedDuration::from_hours(5));
+        let it = world.one();
+        assert_eq!(
+            (it.problem.clone(), it.definition.enabled),
+            (problem, false)
+        );
+        assert_eq!(world.talks.len(), count + 1, "{before}");
+    }
+
+    // It has failed, and then its session was deleted.
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.agent.how = failure(Why::Other);
+    world.add_with("a", "every hour", there);
+    world.go_on(SignedDuration::from_hours(5));
+    world.delete();
+    world.run_by_hand("a", "1", None).unwrap();
+    assert_eq!(world.one().problem.as_deref(), Some(DELETED));
+    // The user gives it another place, tries that, and hasn't said yet that it should go on.
+    world.change("a", |definition| {
+        let elsewhere = DefinitionExtra {
+            session: None,
+            ..DefinitionExtra::of(definition)
+        };
+        elsewhere.put_into(definition);
+    });
+    world.agent.how = End::Completed;
+    world.run_by_hand("a", "2", None).unwrap();
+    world.go_on(SignedDuration::from_hours(5));
+    assert_eq!(world.one().problem.as_deref(), Some(DELETED));
 }
 
 /// Its only run has failed. The user tries it once more, and while the agent is at work, they also let the first one

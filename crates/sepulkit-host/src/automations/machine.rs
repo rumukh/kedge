@@ -952,13 +952,17 @@ impl Automation {
     /// Whoever archives a session is done with it. So what repeats there stops at once, and not only when it's
     /// due, because nobody would see why. What only comes once brings its session back.
     fn follow_session(&mut self, now: Timestamp, is_archived: bool) {
-        let is_ours = self.problem.as_deref() == Some(ARCHIVED);
         let once = self.plan.as_ref().is_some_and(|plan| plan.once);
         match is_archived {
             true if self.definition.enabled && !once => self.stop(ARCHIVED.into()),
-            false if is_ours => self.start_again(now),
+            false if self.is_in_archive() => self.start_again(now),
             _ => {}
         }
+    }
+
+    /// Whether it has stopped for that reason.
+    fn is_in_archive(&self) -> bool {
+        self.problem.as_deref() == Some(ARCHIVED)
     }
 
     /// An agent that works goes on, and its limit still counts. That's also so if its session may just
@@ -1004,8 +1008,11 @@ impl Automation {
             // After a failure, somebody else can still let it go on.
             run.end(stopped(now));
         }
-        if is_lost {
-            self.stop(not_any_more(self.by == Some(grant)));
+        let is_own = self.by == Some(grant);
+        // Otherwise, it would start again one day, and each of its runs would be over at once.
+        let could_go_on = self.gave_up || self.is_in_archive();
+        if is_lost || is_own && could_go_on {
+            self.stop(not_any_more(is_own));
         }
     }
 
