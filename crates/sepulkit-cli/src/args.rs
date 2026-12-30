@@ -102,6 +102,12 @@ impl Arguments {
 const FOR_AGENTS: &str = "\
 You're an agent in Sepulkit, so this only has what helps you. `sepulkit COMMAND --help` says more.
 
+Look something up on the web:
+  sepulkit web 'What is new in the latest stable version of Rust?'
+  This lists pages with their dates, and what they say about it. It's best to ask a whole question.
+  sepulkit web https://doc.rust-lang.org/stable/releases.html
+  This prints a page as Markdown. All of it, so for a long one, add `| rg -C 5 'WORD'`.
+
 See again what one of your calls has returned, also if it isn't in your conversation any more:
   sepulkit output                   lists your calls and their IDs, one per line, the latest first
   sepulkit output | rg 'npm test'   lists only those with this in their title
@@ -406,8 +412,8 @@ pub enum Command {
     /// sign-in, and GitHub has no price for it. For an address, it prints the page as Markdown. All
     /// of it, so `| rg` finds everything.
     ///
-    /// No site gets to know anything about you, and pages that need JavaScript stay empty. With `--on`,
-    /// the other device does all of this.
+    /// It never sends a sign-in, a cookie or anything else about you to a site. Pages that need
+    /// JavaScript have no text. With `--on`, the other device does all of this.
     Web {
         /// Also print what's around the text of a page, such as its navigation.
         #[arg(short, long)]
@@ -855,7 +861,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "output", "output", "output", "new", "list", "show", "prompt", "wait", "stop"
+                "web", "web", "output", "output", "output", "new", "list", "show", "prompt",
+                "wait", "stop"
             ]
         );
         let help = help_for_agents(&Arguments::command());

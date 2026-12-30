@@ -116,14 +116,24 @@ fn show_found(question: &str, found: &Found, json: bool) {
         None if pages.is_empty() => note("Nothing found."),
         None => {}
     }
-    let is_one_word = !question.contains(char::is_whitespace);
-    let has_place = question.contains('.') && question.contains('/');
-    if is_one_word && (has_place || question.starts_with("www.")) {
+    if let Some(address) = address_in(question) {
         let program = program();
         note(&format!(
-            "That was a search. `{program} web https://{question}` prints the page."
+            "That was a search. `{program} web {address}` prints the page."
         ));
     }
+}
+
+/// Whoever writes one into a question may just want the page.
+fn address_in(question: &str) -> Option<String> {
+    let mut words = question.split_whitespace();
+    let is_whole = |word: &&str| word.starts_with("https://") || word.starts_with("http://");
+    if let Some(address) = words.clone().find(is_whole) {
+        return Some(address.to_owned());
+    }
+    let word = words.next().filter(|_| words.next().is_none())?;
+    let has_place = word.contains('.') && word.contains('/');
+    (has_place || word.starts_with("www.")).then(|| format!("https://{word}"))
 }
 
 /// The day is there because the search doesn't always know the newest pages.
@@ -147,6 +157,24 @@ fn describe(page: &FoundPage) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_in_a_question_is_found() {
+        for (question, expected) in [
+            ("docs.rs/tokio", Some("https://docs.rs/tokio")),
+            ("www.example.com", Some("https://www.example.com")),
+            (
+                "https://example.com/a timeout",
+                Some("https://example.com/a"),
+            ),
+            ("What does http://a.b/ say?", Some("http://a.b/")),
+            ("tokio::net", None),
+            ("Node.js", None),
+            ("Is it docs.rs/tokio or lib.rs?", None),
+        ] {
+            assert_eq!(address_in(question).as_deref(), expected, "{question}");
+        }
+    }
 
     #[test]
     fn whatever_starts_like_an_address_is_one() {

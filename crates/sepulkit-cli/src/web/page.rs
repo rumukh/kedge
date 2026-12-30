@@ -4,8 +4,8 @@
 //! how long it takes, how large it is, and how often one address leads to another. What has arrived
 //! until then still counts, with a note that it isn't all.
 //!
-//! Nothing about the user goes there: no cookies, no sign-in, not even their language. The server only
-//! hears the name of this program.
+//! Nothing about the user goes there: no sign-in, no cookies, not even their language. The server only
+//! hears the name of this program, and sees the address of the computer.
 
 use std::{
     collections::HashSet,
@@ -110,8 +110,8 @@ async fn read_within(address: &str, all: bool, limits: Limits) -> Result<Page> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("`sepulkit web` never signs in, so an address can't have a password.".into());
     }
-    let is_near_from_the_start = is_near(&url);
-    let client = client(&url, limits).map_err(|error| describe(&error))?;
+    let start = url.clone();
+    let client = client(&start, limits).map_err(|error| describe(&error))?;
     let until = Instant::now() + limits.all;
     let mut seen = HashSet::new();
     loop {
@@ -142,8 +142,9 @@ async fn read_within(address: &str, all: bool, limits: Limits) -> Result<Page> {
                 "{url} leads to something that isn't a page: {next}"
             ));
         }
-        // Strangers could make the user's own devices do something.
-        if !is_near_from_the_start && leads_near(&next).await {
+        // Strangers could make the user's own devices do something. But within the own network, one page
+        // may lead to another.
+        if leads_near(&next).await && !leads_near(&start).await {
             return Err(format!(
                 "{url} leads into your own network, to {next}. If that's right, open that address."
             ));
