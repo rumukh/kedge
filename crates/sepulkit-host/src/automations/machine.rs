@@ -396,6 +396,9 @@ impl Machine {
                 lost.for_each(|it| it.stop(NOT_ANY_MORE.into()));
             }
         }
+        // The agent of an old run may have set up something that goes on there.
+        let is_needed = |session: &str| self.all.iter().any(|it| it.goes_on_in(session));
+        actions.retain(|it| !matches!(it, Action::Forget { session } if is_needed(session)));
         Ok(actions)
     }
 
@@ -507,6 +510,11 @@ impl Automation {
     pub fn run_for(&self, wish: &str) -> Option<&Run> {
         let mut runs = self.runs.iter();
         runs.find(|run| matches!(&run.cause, Cause::Hand(it) if it == wish))
+    }
+
+    fn goes_on_in(&self, session: &str) -> bool {
+        let place = self.plan.as_ref().map(|plan| &plan.place);
+        matches!(place, Some(Place::Session(name)) if name == session)
     }
 
     /// From now on, every time up to this one is over.

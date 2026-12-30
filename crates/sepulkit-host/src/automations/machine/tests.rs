@@ -923,6 +923,27 @@ fn only_what_nobody_needs_is_cleared_up() {
     assert_eq!(world.one().runs.len(), MOST_RUNS);
 }
 
+/// With nothing to report, an agent may still want to look again later.
+#[test]
+fn a_session_stays_while_something_goes_on_there() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.agent.is_quiet = true;
+    world.add("every hour");
+    world.go_on(SignedDuration::from_mins(150));
+    let runs = world.one().runs.iter().map(|run| run.session.clone());
+    let [second, first] = &runs.collect::<Vec<_>>()[..] else {
+        panic!("it should have run twice");
+    };
+    world.add_with("b", "in 10 days", |extra| {
+        extra.session = Some(format!("ahp-session:/{first}"));
+    });
+    world.go_on(SignedDuration::from_hours(MOST_RUNS as i64));
+    let forgotten = world.tidied.iter();
+    let forgotten = forgotten.filter(|it| matches!(it, Action::Forget { .. }));
+    let session = second.clone();
+    assert_eq!(forgotten.collect::<Vec<_>>(), [&Action::Forget { session }]);
+}
+
 #[test]
 fn what_a_lost_device_has_set_up_stops() {
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
