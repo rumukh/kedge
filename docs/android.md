@@ -30,6 +30,8 @@ needs for that is in [Sepulkit on a server](server.md).
   Windows" in its settings, signing in is enough.
 - **Share a link, a text or a screenshot** from another app with Sepulkit, and choose the session it's
   for. It's in what you're writing there then, and nothing is sent before you do that.
+- **A server or a long job** that an agent has started goes on in the background. It's above the prompt, with
+  what it prints and a button that stops it.
 - **Copy** code with the button above it, and all of an answer with the one below it. By selecting, you only
   get what's on the screen.
 - **If somebody deletes a session** while you write in it, your text is still there. It's in the list as not
