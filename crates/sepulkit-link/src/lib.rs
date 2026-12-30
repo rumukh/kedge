@@ -11,6 +11,7 @@
 //! - [`devices`]: what a host says about the devices that may connect to it.
 //! - [`files`]: names of files.
 //! - [`frugal`]: sockets that still work when the system has no memory left for them.
+//! - [`memory`]: gives memory back to the system.
 //! - [`mirror`]: the client's copy of what the host shows.
 //! - [`often`]: what happens again and again, for logs.
 //! - [`remote`]: hosts on other devices.
@@ -31,6 +32,7 @@ pub mod extension;
 pub mod extensions;
 pub mod files;
 pub mod frugal;
+pub mod memory;
 pub mod mirror;
 pub mod often;
 pub mod pipe;

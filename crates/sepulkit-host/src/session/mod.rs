@@ -40,7 +40,7 @@ use sepulkit_extensions as extensions;
 use sepulkit_link::{
     devices::TakenBackIn,
     extension::{AddFile, Chain, Dispatched, FromAgent, Starter},
-    files,
+    files, memory,
 };
 use sepulkit_store::{NewSession, StoreError};
 use serde_json::Value;
@@ -60,7 +60,7 @@ use crate::{
     history::{self, Limit},
     host::Host,
     hub::{ConnectionId, Hub, Place, Reply},
-    memory, names,
+    names,
     rpc::Fault,
     sessions::{Inbox, Pulse},
 };

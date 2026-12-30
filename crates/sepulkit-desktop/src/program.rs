@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use sepulkit_link::{extensions::pictures::DRAW, place::Place};
+use sepulkit_link::{extensions::pictures::DRAW, memory, place::Place};
 use sepulkit_supervisor::{
     launch::{self, IN_THE_WAY, LAUNCHED, PROBLEM},
     platform::no_error_dialogs,
@@ -75,6 +75,7 @@ pub fn run_with(
     is_test: bool,
     then: impl FnOnce(Running, &mut gpui_kit::AsyncApp) + 'static,
 ) -> ExitCode {
+    memory::prepare();
     // If it crashes, whoever watches it has to know that at once.
     no_error_dialogs();
     let arguments = Arguments::read(env::args_os().skip(1));
