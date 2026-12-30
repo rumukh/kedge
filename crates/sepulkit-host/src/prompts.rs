@@ -73,6 +73,14 @@ pub fn is_from_automation(extra: &Value) -> bool {
     from.is_some_and(|from| from.kind == AUTOMATION)
 }
 
+/// The same for another agent.
+pub fn is_from_agent(extra: &Value) -> bool {
+    let message = Extra::read(extra).message;
+    message
+        .get("origin")
+        .is_some_and(|origin| origin["kind"] == "agent")
+}
+
 /// Whether its session comes back from the archive for this. A reminder has to come in any case. What
 /// repeats stops there, because whoever has archived the session is done with it.
 pub fn brings_back(extra: &Value) -> bool {
