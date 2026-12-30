@@ -13,6 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
 
 mod markdown;
+mod network;
 mod page;
 
 use crate::{

@@ -137,6 +137,7 @@ pub fn apply(theme: &Theme, colors: &mut Colors, code: &mut Colors) {
             .and_then(|color| Color::read(color, behind))
     };
     let own = |name: &str| given(colors, name, WHITE).unwrap_or(BLACK);
+    let found = own("base.yellow.light");
     let page = given(&theme.colors, "background", BLACK).unwrap_or_else(|| own("background"));
     let theirs = |name: &str| given(&theme.colors, name, page);
 
@@ -209,6 +210,7 @@ pub fn apply(theme: &Theme, colors: &mut Colors, code: &mut Colors) {
     for name in ["caret", "ring", "drag.border"] {
         set(name, accent.solid());
     }
+    set("base.yellow.light", found.under(ink, page, TEXT).solid());
     let selection = theirs("selection").map(|color| color.under(ink, page, SIGN));
     let selection = selection.map_or_else(|| accent.thin(0.25), Color::solid);
     set("selection.background", selection);
@@ -323,7 +325,7 @@ mod tests {
     fn own() -> (Colors, Colors) {
         let colors = json!({
             "background": "#ffffff", "foreground": "#000000", "primary.background": "#1b6985",
-            "overlay": "#00000040",
+            "overlay": "#00000040", "base.yellow.light": "#ffe899",
         });
         let code = json!({
             "comment": { "color": "#70777e", "font_style": "italic" },
@@ -403,6 +405,7 @@ mod tests {
                     );
                 };
                 reads("foreground", page, TEXT);
+                reads("foreground", color(&colors, "base.yellow.light"), TEXT);
                 reads("link", page, TEXT);
                 reads("muted.foreground", page, SIGN);
                 for name in ["primary", "success", "warning", "danger"] {

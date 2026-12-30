@@ -49,6 +49,18 @@ impl Texts {
         places.min_by(|a, b| f32::from(a.y).total_cmp(&f32::from(b.y)))
     }
 
+    /// Where a place in the text of a row is, from the top of its line to the bottom.
+    pub fn line_of(&self, key: Key, at: usize) -> Option<Range<Pixels>> {
+        let texts = self.0.borrow();
+        let mut texts = texts.get(&key)?.iter();
+        let (laid, at) = texts.find_map(|laid| {
+            let at = at.checked_sub(laid.start.at)?;
+            (at <= laid.layout.len()).then_some((laid, at))
+        })?;
+        let top = laid.layout.position_for_index(at)?.y;
+        Some(top..top + laid.layout.line_height())
+    }
+
     /// The place in any text that's nearest to a point.
     pub fn nearest(&self, point: Point<Pixels>) -> Option<Place> {
         let texts = self.0.borrow();
@@ -224,13 +236,8 @@ impl Passage {
     }
 }
 
-/// Shows as much of a line as fits, and a sign that there's more. Returns where it ends.
-fn paint_end(
-    look: &Look,
-    layout: &TextLayout,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<Pixels> {
+/// Where a line ends that's too long, so that there's space for the sign that says so.
+fn find_end(look: &Look, layout: &TextLayout, window: &Window) -> Option<(Pixels, ShapedLine)> {
     let bounds = layout.bounds();
     let space = window.content_mask().bounds.right() - bounds.left();
     let line = layout.line_layouts().into_iter().next()?;
@@ -244,16 +251,7 @@ fn paint_end(
     let sign = text.shape_line("…".into(), look.size, &[run], None);
     let last = line.index_for_x((space - sign.width).max(Pixels::ZERO));
     let end = bounds.left() + line.x_for_index(last.unwrap_or(0));
-    let origin = point(end, bounds.top());
-    let _ = sign.paint(
-        origin,
-        layout.line_height(),
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
-    Some(end)
+    Some((end, sign))
 }
 
 /// Paints a small hook beside every row of the screen that isn't the start of a line.
@@ -428,8 +426,17 @@ impl Element for Passage {
             paint_wraps(wraps, layout, window);
         }
         let end = self.end.as_ref();
-        let end = end.and_then(|look| paint_end(look, layout, window, cx));
-        let mask = end.map(|end| {
+        let end = end.and_then(|look| find_end(look, layout, window));
+        let mask = end.map(|(end, sign)| {
+            let (top, height) = (layout.bounds().top(), layout.line_height());
+            // It stands for everything that's marked in the rest of the line.
+            let is_beyond = |range| self.areas(range).any(|area| area.right() > end + px(1.0));
+            let mark = self.marked.iter().rfind(|(range, _)| is_beyond(range));
+            if let Some((_, color)) = mark {
+                let area = Bounds::new(point(end, top), size(sign.width, height));
+                window.paint_quad(fill(area, *color));
+            }
+            let _ = sign.paint(point(end, top), height, TextAlign::Left, None, window, cx);
             let mut bounds = window.content_mask().bounds;
             bounds.size.width = end - bounds.left();
             ContentMask { bounds }

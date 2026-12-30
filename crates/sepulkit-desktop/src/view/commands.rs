@@ -15,6 +15,10 @@ actions!(
         NewSession,
         NewSessionThere,
         FindSession,
+        /// In the conversation.
+        Find,
+        FindNext,
+        FindPrevious,
         ShowCommands,
         NextSession,
         PreviousSession,
@@ -104,6 +108,8 @@ pub const CHOICES: &str = "Choices";
 pub const MODELS: &str = "Models";
 /// The title of a session while the user changes it.
 pub const TITLE: &str = "Title";
+/// The field for what the user is looking for in a conversation.
+pub const FIND: &str = "Find";
 /// A chat in which nobody can write.
 pub const READ_ONLY: &str = "ReadOnly";
 /// An image over the whole window.
@@ -153,6 +159,9 @@ pub const COMMANDS: &[Command] = commands! {
         "Choose the model" ChooseModel ["ctrl-m"],
         "Add files and images" AddFiles ["ctrl-o"],
         "Switch between prompt and conversation" SwitchPane ["f6"],
+        "Find in the conversation" Find ["ctrl-f"],
+        "Find the next one" FindNext ["f3"],
+        "Find the one before" FindPrevious ["shift-f3"],
         "Go to the waiting prompts" ShowWaiting ["alt-up"],
         "See what sub-agents did" ShowChats ["f7"],
         "Rename" Rename ["f2"],
@@ -246,6 +255,8 @@ pub const HINTS: &[Hint] = &[
     ),
     hint("Press it", "In the conversation", "Enter"),
     hint("Copy what's selected", "In the conversation", "Ctrl+C"),
+    hint("Find the next one", "In the search", "Enter"),
+    hint("Find the one before", "In the search", "Shift+Enter"),
     hint("Go to another image", "In a large image", "Left, Right"),
     hint(
         "Larger, or smaller",
@@ -287,6 +298,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("shift-tab", PreviousLevel, Some(MODELS)),
         KeyBinding::new("alt-c", NextContext, Some(MODELS)),
         KeyBinding::new("escape", Leave, Some(TITLE)),
+        KeyBinding::new("escape", Leave, Some(FIND)),
         KeyBinding::new("escape", Leave, Some(READ_ONLY)),
         KeyBinding::new("escape", Interrupt, Some(CHAT)),
         KeyBinding::new("enter", Choose, Some(CHOICES)),

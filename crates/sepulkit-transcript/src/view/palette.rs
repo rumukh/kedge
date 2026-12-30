@@ -62,6 +62,9 @@ pub struct Palette {
     pub link: Hsla,
     pub border: Hsla,
     pub selection: Hsla,
+    /// Behind what the user is looking for, and behind the one where they are.
+    pub found: Hsla,
+    pub found_now: Hsla,
     pub ring: Hsla,
     /// Behind code and outputs.
     pub surface: Hsla,
@@ -120,6 +123,12 @@ impl Palette {
             link: theme.link,
             border: theme.border,
             selection: theme.selection,
+            found: theme.yellow_light,
+            // It stands out from the others, but text can still be read on it.
+            found_now: Hsla {
+                l: theme.yellow_light.l + if theme.mode.is_dark() { 0.13 } else { -0.17 },
+                ..theme.yellow_light
+            },
             ring: theme.ring,
             surface: theme.muted.opacity(0.5),
             chip: theme.foreground.opacity(0.07),

@@ -19,6 +19,11 @@ struct Witness {
     buttons: HashMap<Key, ((f32, f32), Instant)>,
 }
 
+/// Whether a row with this height was visible from its top to its bottom.
+fn is_all(height: f32, part: &Range<f32>) -> bool {
+    part.start < 2.0 && part.end > height - 2.0
+}
+
 impl Witness {
     /// Looks at each picture, and now and then in between.
     fn watch(user: &mut User) -> Rc<RefCell<Self>> {
@@ -56,11 +61,18 @@ impl Witness {
                 let Some(placed) = transcript.scroll.find(index) else {
                     continue;
                 };
-                let part = (-placed.top).max(0.0)..(height - placed.top).min(placed.height);
+                // There's nothing to see in the space at its top.
+                let space = f32::from(transcript.shared.palette.gap(row.gap));
+                let above = Some(-placed.top).filter(|above| *above > space + 2.0);
+                let part = above.unwrap_or(0.0)..(height - placed.top).min(placed.height);
                 let new = (row.content.clone(), placed.height, part.clone());
                 let (content, before, all) = self.seen.entry(row.key).or_insert(new.clone());
-                if Arc::ptr_eq(content, &row.content) && (*before - placed.height).abs() < 2.0 {
+                let is_same = Arc::ptr_eq(content, &row.content);
+                if is_same && (*before - placed.height).abs() < 2.0 {
                     *all = all.start.min(part.start)..all.end.max(part.end);
+                } else if is_same && is_all(*before, all) {
+                    // Its lines are at other places now, but none of them is new.
+                    (*before, *all) = (placed.height, 0.0..placed.height);
                 } else {
                     self.seen.insert(row.key, new);
                 }
@@ -92,7 +104,7 @@ impl Witness {
             };
             let is_seen = document.rows()[rows].iter().all(|row| {
                 let seen = self.seen.get(&row.key);
-                seen.is_some_and(|(_, height, all)| all.start < 2.0 && all.end > height - 2.0)
+                seen.is_some_and(|(_, height, all)| is_all(*height, all))
             });
             let now = cx.background_executor().now();
             // It should be 900. Between two looks, it has missed some of that.
@@ -122,7 +134,7 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             size_now.height * (random.below(100) as f32 / 100.0),
         )
     };
-    match random.below(46) {
+    match random.below(52) {
         0..12 => {
             let before = user.current();
             user.change(|chat| talk.go_on(chat, random));
@@ -245,6 +257,21 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             };
             user.update(|transcript, cx| transcript.set_painters(painters, cx));
         }
+        45..49 => {
+            const TEXTS: [&str; 8] = ["line", "e", "ls", "echo 5", "text", "way", "zz", ""];
+            let text = TEXTS[random.below(TEXTS.len())];
+            match random.below(4) {
+                0 => user.again(text, random.below(2) == 0),
+                // As if it's in a field, and the user has pressed the keys for that.
+                1 => user.update(|transcript, cx| {
+                    transcript.find_from_here();
+                    transcript.find_selected(cx);
+                }),
+                _ => user.look_for(text),
+            }
+        }
+        49..51 => user.next(random.below(2) == 0),
+        51 if random.below(2) == 0 => user.end(),
         44 => {
             // The host would refuse answers to what isn't up to date, but nobody plays it here.
             let is_decided = {
@@ -338,6 +365,15 @@ fn follow(
                 };
                 user.update(|transcript, cx| transcript.loaded(&read, Ok(result), cx));
             }
+            Want::ReadForSearch(read) => {
+                let result = ResourceReadResult {
+                    data: "line\n".repeat(1 + random.below(300)),
+                    encoding: ContentEncoding::Utf8,
+                    content_type: None,
+                    size: None,
+                };
+                user.update(|transcript, cx| transcript.read_for_search(&read, Ok(result), cx));
+            }
             Want::Image(order) => {
                 let result = match random.below(3) {
                     0 => images::damaged(),
@@ -389,12 +425,19 @@ fn check(user: &mut User) {
     }
 }
 
-/// `SEEDS` can be the number of different runs.
+/// `SEEDS` can be the number of different runs, and `SEED` a single one that has failed.
 #[gpui::test]
 fn anything_can_happen_at_any_time(cx: &mut TestAppContext) {
-    let seeds = std::env::var("SEEDS").map_or(2, |seeds| seeds.parse().unwrap());
+    let number = |name: &str| {
+        let number = std::env::var(name).ok()?;
+        Some(number.parse::<u64>().unwrap())
+    };
+    let seeds = match number("SEED") {
+        Some(seed) => seed..=seed,
+        None => 1..=number("SEEDS").unwrap_or(2),
+    };
     let mut answers = 0;
-    for seed in 1..=seeds {
+    for seed in seeds {
         println!("seed {seed}");
         let mut random = Random(seed * 1_000_003);
         let mut user = User::new(cx, |chat| chat.prompt("Go"));
@@ -435,5 +478,5 @@ fn anything_can_happen_at_any_time(cx: &mut TestAppContext) {
         assert!(!user.is_behind());
     }
     println!("answers {answers}");
-    assert!(answers > 0);
+    assert!(answers > 0 || number("SEED").is_some());
 }

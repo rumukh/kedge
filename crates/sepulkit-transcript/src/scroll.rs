@@ -15,6 +15,9 @@ use crate::document::Change;
 /// A smaller difference than this is an error in the calculation. Everything is in pixels.
 const TINY: f32 = 0.5;
 
+/// How far down a place comes that somebody has looked for, as a share of the view.
+const SHOWN: f32 = 0.35;
+
 /// What's known about a row before it's visible.
 #[derive(Clone, Copy, Debug)]
 pub struct Item<K> {
@@ -60,6 +63,8 @@ enum Goal<K> {
     StayOrEnd,
     /// This row becomes visible as a whole. If the end is visible then, the view follows.
     Reveal(K),
+    /// A place in this row becomes visible, and so much of the row is above that.
+    Show(K, f32),
 }
 
 #[derive(Debug)]
@@ -334,6 +339,13 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
                     self.anchor = index;
                 }
             }
+            Goal::Show(key, share) => {
+                if let Some(index) = self.rows.iter().position(|row| row.item.key == key) {
+                    let above = share * self.know(index, &mut measure);
+                    self.offset = self.height * SHOWN - above;
+                    self.anchor = index;
+                }
+            }
             Goal::Stay | Goal::StayOrEnd => {}
         }
 
@@ -461,6 +473,18 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
     /// Moves the view only as far as it's necessary to show this row.
     pub fn reveal(&mut self, key: K) {
         self.aim(Goal::Reveal(key));
+    }
+
+    /// Goes to a place in this row. So much of the row is above that, from 0 to 1. The view stays there,
+    /// also if that's at the end.
+    pub fn show(&mut self, key: K, share: f32) {
+        self.share = None;
+        self.aim(Goal::Show(key, share));
+    }
+
+    /// Stays here, also if the view has followed the end so far.
+    pub fn stay(&mut self) {
+        self.aim(Goal::Stay);
     }
 
     /// The user opens or closes something in this row. So this is the one that has to stay, also

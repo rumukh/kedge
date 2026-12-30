@@ -116,6 +116,7 @@ enum Act {
     Archive,
     Delete,
     LookAround,
+    LookForWord,
     WriteNothing,
     ChangeSize,
     OpenPages,
@@ -136,6 +137,7 @@ const ACTS: &[(Act, usize)] = &[
     (Act::Archive, 1),
     (Act::Delete, 1),
     (Act::LookAround, 10),
+    (Act::LookForWord, 3),
     (Act::WriteNothing, 3),
     (Act::ChangeSize, 1),
     (Act::OpenPages, 3),
@@ -179,6 +181,7 @@ impl Day<'_> {
                 Act::Archive => self.archive().await,
                 Act::Delete => self.delete().await,
                 Act::LookAround => self.look_around().await,
+                Act::LookForWord => self.look_for_word().await,
                 Act::WriteNothing => self.write_nothing().await,
                 Act::ChangeSize => {
                     self.app.press("ctrl-=");
@@ -404,8 +407,8 @@ impl Day<'_> {
             .await;
     }
 
-    /// Goes to a session that has nothing to do with this person, and reads in it.
-    async fn look_around(&mut self) {
+    /// Goes to a session that has nothing to do with this person. Returns whether there's one.
+    async fn visit(&mut self) -> bool {
         let roll = self.dice.number();
         let key = self.app.frame_now(|frame, cx| {
             let entries = frame.hosts().read(cx).entries();
@@ -416,7 +419,7 @@ impl Day<'_> {
             let at = roll.checked_rem(keys.len() as u64)?;
             Some(keys[at as usize].clone())
         });
-        let Some(key) = key else { return };
+        let Some(key) = key else { return false };
         let frame = self.app.frame.clone();
         self.app
             .window(|window, cx| frame.update(cx, |frame, cx| frame.open(key, window, cx)));
@@ -431,6 +434,14 @@ impl Day<'_> {
             }
             self.app.wait(Duration::from_millis(20)).await;
         }
+        true
+    }
+
+    /// Reads in such a session.
+    async fn look_around(&mut self) {
+        if !self.visit().await {
+            return;
+        }
         self.app.press("f6");
         for _ in 0..8 {
             let keys = *self
@@ -439,6 +450,23 @@ impl Day<'_> {
             self.app.press_exactly(keys);
             self.app.wait(Duration::from_millis(60)).await;
         }
+        self.app.press_exactly("end");
+        self.app.press("f6");
+    }
+
+    /// Looks for a word in such a session. For that, all of it is loaded.
+    async fn look_for_word(&mut self) {
+        if !self.visit().await {
+            return;
+        }
+        self.app.press("ctrl-f");
+        self.app.write("a");
+        for keys in ["enter", "enter", "shift-enter", "f3", "f3"] {
+            self.app.wait(Duration::from_millis(200)).await;
+            self.app.press_exactly(keys);
+        }
+        self.app.press("escape");
+        self.app.press("f6");
         self.app.press_exactly("end");
         self.app.press("f6");
     }

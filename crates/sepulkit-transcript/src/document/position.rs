@@ -96,12 +96,11 @@ impl Document {
             let key = self.rows[*index].key;
             key.part == part && !matches!(key.place, Place::Working | Place::Footer)
         });
-        let is_text = |item: &super::item::Item| matches!(item.kind, Kind::Text(_));
-        if turn
-            .items
-            .iter()
-            .any(|item| item.part == part && is_text(item))
-        {
+        let mut items = turn.items.iter();
+        let is_text = items.any(|item| item.part == part && matches!(item.kind, Kind::Text(_)));
+        // An empty one has no blocks, but a group of steps can begin with it.
+        let has_blocks = |row: usize| self.rows[row].key.block().is_some();
+        if is_text && same.clone().any(has_blocks) {
             return self.find_block(same, position, share);
         }
         let Some(first) = same.next() else {

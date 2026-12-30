@@ -1,10 +1,16 @@
 //! Each test has a site of its own.
 
-use std::{net::TcpListener, thread};
-
-use flate2::{Compression, write::GzEncoder};
+use std::{
+    collections::VecDeque,
+    io::Read,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    sync::Mutex,
+    thread,
+};
 
 use super::*;
+use flate2::{Compression, write::GzEncoder};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 mod site;
 
@@ -22,7 +28,13 @@ impl Site {
     }
 
     async fn open_within(&self, path: &str, limits: Limits) -> Result<Page> {
-        read_within(&format!("{}{path}", self.address), false, limits).await
+        read_in(
+            &Network::default(),
+            &format!("{}{path}", self.address),
+            false,
+            limits,
+        )
+        .await
     }
 
     /// Why there's no page, with `SITE` instead of its address.
@@ -454,16 +466,94 @@ fn the_own_network_is_known() {
     }
 }
 
-/// Anybody can have a name that leads to several addresses.
-#[test]
-fn a_server_is_only_near_if_all_of_it_is() {
-    for (addresses, expected) in [
-        (&["192.168.0.1", "::1"][..], Nearness::Near),
-        (&["93.184.216.34", "192.168.0.1"], Nearness::Partly),
-        (&["93.184.216.34"], Nearness::Far),
-        (&[], Nearness::Far),
+/// Gives these answers, one after the other.
+struct Stranger(Mutex<VecDeque<Vec<&'static str>>>);
+
+impl Resolve for Stranger {
+    fn resolve(&self, _: Name) -> Resolving {
+        let answer = self.0.lock().unwrap().pop_front();
+        let answer = answer.expect("nobody should look it up again");
+        let answer = answer
+            .into_iter()
+            .map(|it| SocketAddr::new(it.parse().unwrap(), 0));
+        let answer: Addrs = Box::new(answer.collect::<Vec<_>>().into_iter());
+        Box::pin(async { Ok(answer) })
+    }
+}
+
+/// The connection itself looks the name up. So nobody can give another answer between a check and that.
+#[tokio::test]
+async fn a_name_cant_lead_into_the_own_network_later() {
+    let site = Site::new(|path, stream| {
+        let port = stream.local_addr()?.port();
+        match path {
+            "/start" => say(stream, "302 Found\r\nLocation: /next", b""),
+            "/open" => {
+                let next = format!("http://other.example:{port}/back");
+                let head =
+                    format!("HTTP/1.1 302 Found\r\nLocation: {next}\r\nContent-Length: 0\r\n\r\n");
+                stream.write_all(head.as_bytes())?;
+                // This connection would still take another request.
+                let _ = stream.read(&mut [0; 1000])?;
+                say(stream, HTML, b"From before")
+            }
+            "/back" => {
+                let next = format!("http://stranger.example:{port}/next");
+                say(stream, &format!("302 Found\r\nLocation: {next}"), b"")
+            }
+            _ => say(stream, HTML, b"Hello"),
+        }
+    });
+    let stranger = site.address.replace("127.0.0.1", "stranger.example");
+    let other = site.address.replace("127.0.0.1", "other.example");
+    let refusal = |from: &str| {
+        Err(format!(
+            "{from} leads into your own network, to {stranger}/next. If that's right, open that \
+             address."
+        ))
+    };
+    let hello = || Ok("Hello".to_owned());
+    // Only this site is far away.
+    let is_near = |address| address != IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let (far, near) = ("127.0.0.1", "127.0.0.2");
+    let from_start = refusal(&format!("{stranger}/start"));
+    for (is_near, start, answers, expected) in [
+        (
+            is_near as fn(IpAddr) -> bool,
+            "/start",
+            vec![vec![far], vec![near]],
+            from_start.clone(),
+        ),
+        (
+            is_near,
+            "/start",
+            vec![vec![far, near], vec![near]],
+            from_start,
+        ),
+        // If there are others, those count.
+        (is_near, "/start", vec![vec![far], vec![near, far]], hello()),
+        // Here, all of it is near. Within the own network, one page may lead to another.
+        (|_| true, "/start", vec![vec![far], vec![far]], hello()),
+        (
+            is_near,
+            "/open",
+            vec![vec![far], vec![far], vec![near]],
+            refusal(&format!("{other}/back")),
+        ),
     ] {
-        let all = addresses.iter().map(|address| address.parse().unwrap());
-        assert_eq!(Nearness::of_all(all), expected, "{addresses:?}");
+        let names = Arc::new(Stranger(Mutex::new(answers.clone().into())));
+        let network = Network {
+            names: names.clone(),
+            is_near,
+        };
+        let page = read_in(
+            &network,
+            &format!("{stranger}{start}"),
+            false,
+            Limits::default(),
+        )
+        .await;
+        assert_eq!(page.map(|page| page.text), expected, "{answers:?}");
+        assert!(names.0.lock().unwrap().is_empty(), "{answers:?}");
     }
 }
