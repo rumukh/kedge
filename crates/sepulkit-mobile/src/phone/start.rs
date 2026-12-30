@@ -400,20 +400,12 @@ pub(super) fn own_choice(host: &Host, allows_all: bool) -> Option<bool> {
     (allows_all != host.allows_all()).then_some(allows_all)
 }
 
-/// What a note says. If nothing asks the user anyway, trust is only about what the agent follows.
 pub(super) fn text(note: &Note, place: Option<&str>, allows_all: AllowsAll) -> String {
-    let (folder, sessions) = match (note, allows_all) {
-        (Note::Untrusted(folder), AllowsAll::Here) => (folder, "in this session"),
-        (Note::Untrusted(folder), AllowsAll::Everywhere) => (folder, "in all sessions"),
-        _ => return note.text(place),
-    };
-    let on = place.map(|place| format!(" on {place}"));
-    format!(
-        "Do you trust what's in \"{}\"{}? If you do, the agent follows its instructions. If you don't, it \
-         doesn't. It never asks you before it does something, because you allow all {sessions}.",
-        folder.name(),
-        on.unwrap_or_default()
-    )
+    match allows_all {
+        AllowsAll::No => note.text(place),
+        AllowsAll::Here => note.text_without_questions(place, false),
+        AllowsAll::Everywhere => note.text_without_questions(place, true),
+    }
 }
 
 /// What another level costs, if the model then has to read everything again.
