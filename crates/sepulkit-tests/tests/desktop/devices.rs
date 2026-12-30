@@ -365,7 +365,7 @@ async fn make_code(owner: &Follower) -> String {
 }
 
 /// The host on the other device.
-fn server<'a>(frame: &Frame, cx: &'a App) -> Option<&'a Host> {
+pub fn server<'a>(frame: &Frame, cx: &'a App) -> Option<&'a Host> {
     let mut hosts = frame.hosts().read(cx).iter();
     hosts.find(|host| host.device.is_some())
 }

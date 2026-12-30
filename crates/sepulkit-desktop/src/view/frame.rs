@@ -1055,6 +1055,12 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::Deny, window, cx| {
                 this.with_pane(cx, |pane, cx| pane.answer(false, window, cx));
             }))
+            .on_action(cx.listener(|this, _: &commands::AllowAll, window, cx| {
+                this.with_pane(cx, |pane, cx| pane.answer_all(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &commands::AskAgain, _, cx| {
+                this.with_pane(cx, |pane, cx| pane.allow_all(false, cx));
+            }))
             .on_action(cx.listener(|this, _: &commands::AddFiles, _, cx| {
                 this.with_pane(cx, Pane::browse_files);
             }))

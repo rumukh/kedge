@@ -8,7 +8,6 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        menu::{DropdownMenu as _, PopupMenuItem},
     },
     div, px, relative,
 };
@@ -36,14 +35,22 @@ impl Pane {
         let start = self.start.as_ref();
         let on = self.host(cx).on();
         let text = if start.is_some_and(|start| start.read(cx).is_asking(cx)) {
-            format!("Alt+Y trusts the folder{on}, with Alt+N the agent asks every time")
+            let no = match self.host(cx).allows_all() {
+                true => "Alt+N doesn't",
+                false => "with Alt+N the agent asks every time",
+            };
+            format!("Alt+Y trusts the folder{on}, {no}")
         } else if start.is_some() {
             format!("What should the agent do{on}?")
         } else if self.turn(cx).is_none() {
             format!("What's next{on}?")
         } else if self.is_asking(cx) {
+            let all = match self.host(cx).can_allow_all() {
+                true => ", Alt+A allows all",
+                false => "",
+            };
             format!(
-                "Alt+Y allows it{on}, Alt+N denies it. Or write what the agent should do instead."
+                "Alt+Y allows it{on}, Alt+N denies it{all}. Or write what the agent should do instead."
             )
         } else {
             "Enter tells the agent now, Alt+Enter after this turn".into()
@@ -266,10 +273,7 @@ impl Pane {
             button.flex_shrink(FIRST).min_w_0().into_any_element()
         });
         let extra = self.extra(cx);
-        let trust = extra.trusted.map(|is_trusted| match host.can_change() {
-            true => self.trust_button(is_trusted, cx).into_any_element(),
-            false => trust_line(is_trusted, cx).into_any_element(),
-        });
+        let asks = self.asks(cx);
         let context = extra.context.map(|context| {
             let share = context.used as f32 / context.limit.max(1) as f32;
             let (used, limit) = (words::tokens(context.used), words::tokens(context.limit));
@@ -309,44 +313,10 @@ impl Pane {
             .text_size(cx.smaller())
             .text_color(cx.quiet())
             .children(folder)
-            .children(trust)
+            .children(asks)
             .child(div().flex_1())
             .children(context)
             .children(cost)
-    }
-
-    fn trust_button(&self, is_trusted: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let (icon, label) = trust(is_trusted);
-        let this = cx.entity().downgrade();
-        let on = self.host(cx).on();
-        Button::new("trust")
-            .ghost()
-            .xsmall()
-            .icon(icon.in_button())
-            .label(label)
-            .dropdown_menu(move |menu, _, _| {
-                let explain = match is_trusted {
-                    true => format!("The agent works in this folder{on} without asking."),
-                    false => format!("The agent asks before every change and every command{on}."),
-                };
-                let change = match is_trusted {
-                    true => "Ask me every time".to_owned(),
-                    false => format!("Trust this folder{on}"),
-                };
-                let this = this.clone();
-                let change = PopupMenuItem::new(change).on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.trust(!is_trusted, cx));
-                });
-                menu.label(explain).separator().item(change)
-            })
-    }
-
-    pub(super) fn trust(&mut self, is_trusted: bool, cx: &mut Context<Self>) {
-        let Some(folder) = self.folder(cx) else {
-            return;
-        };
-        let link = self.host(cx).link.clone();
-        self.try_to(async move { link.trust(&folder, is_trusted).await }, cx);
     }
 }
 
@@ -361,26 +331,6 @@ fn explain_cost(kept: Option<&Cost>) -> String {
         ));
     }
     text
-}
-
-fn trust(is_trusted: bool) -> (Icon, &'static str) {
-    match is_trusted {
-        true => (Icon::Shield, "Trusted"),
-        false => (Icon::ShieldOff, "Asks before changes"),
-    }
-}
-
-/// The same for whoever can't change it.
-fn trust_line(is_trusted: bool, cx: &App) -> Div {
-    let (icon, label) = trust(is_trusted);
-    div()
-        .flex_none()
-        .px(cx.space(0.4))
-        .flex()
-        .items_center()
-        .gap(cx.space(0.35))
-        .child(icon.show(cx.space(1.0), cx.quiet()))
-        .child(label)
 }
 
 /// How full something is. That's never a reason to worry, so it has no colour.

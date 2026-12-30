@@ -337,6 +337,7 @@ mod tests {
             running: running("one"),
             change: None,
             choices: None,
+            allows_all: None,
             last_change: None,
         };
         let mut heard = Heard::now(&host);

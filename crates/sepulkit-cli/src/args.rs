@@ -45,6 +45,10 @@ pub struct Arguments {
     /// Print JSON for scripts instead of text.
     #[arg(long, global = true)]
     pub json: bool,
+    /// From now on, let the agent do everything in this session without asking you. `sepulkit allow-all
+    /// --help` says more.
+    #[arg(long, visible_alias = "yolo")]
+    pub allow_all: bool,
 }
 
 impl Arguments {
@@ -56,9 +60,18 @@ impl Arguments {
             command = command.override_help(help);
         }
         let arguments = Self::from_arg_matches(&command.get_matches());
-        let arguments = arguments.unwrap_or_else(|problem| {
+        let mut arguments = arguments.unwrap_or_else(|problem| {
             problem.format(&mut Self::command()).exit();
         });
+        let allows_all = arguments.allow_all;
+        let has_place_for_that = match &mut arguments.command {
+            None | Some(Command::Open { .. }) => true,
+            Some(Command::New { how, .. } | Command::Prompt { how, .. }) => {
+                how.allow_all |= allows_all;
+                true
+            }
+            Some(_) => false,
+        };
         let needs_person = matches!(
             arguments.command,
             None | Some(Command::Open { .. } | Command::SignIn { .. })
@@ -84,6 +97,9 @@ impl Arguments {
             "Run this on the other device itself."
         } else if arguments.json && needs_person {
             "`--json` is for scripts, and this command needs a person."
+        } else if allows_all && !has_place_for_that {
+            "`--allow-all` goes with a conversation, `new` or `prompt`. For everything else, there's \
+             `sepulkit allow-all on`."
         } else if arguments.on.is_some() && uses_code {
             "Enter the code on the device that should work with the other one, without `--on`."
         } else {
@@ -397,6 +413,21 @@ pub enum Command {
         /// The current folder if you leave it out. On another device, you have to say it.
         folder: Option<PathBuf>,
     },
+    /// Let agents do everything without asking you, or say how it is.
+    ///
+    /// Nothing waits for a yes then, wherever the agent works: no command, also none that can't be undone,
+    /// no change to a file and no privilege of an extension. A question that's open is answered with yes.
+    /// What the agent starts itself gets the same. It counts until you switch it off, also after a restart.
+    ///
+    /// Whether an agent follows the instructions in a folder still depends on `sepulkit trust`.
+    #[command(visible_alias = "yolo")]
+    AllowAll {
+        /// `on` or `off`. For a session, there's also `reset`: then it's like all others again.
+        #[arg(value_enum, hide_possible_values = true)]
+        wish: Option<Allow>,
+        #[arg(help = session_help!("Only in this one. Otherwise, it's in all where you haven't said anything else. "))]
+        session: Option<String>,
+    },
     /// Let another device work with the sessions here.
     ///
     /// Without an address, this shows a command and a code. Run the command on the other device and
@@ -688,6 +719,24 @@ pub enum Switch {
 impl Switch {
     pub fn is_on(self) -> bool {
         self == Self::On
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Allow {
+    On,
+    Off,
+    Reset,
+}
+
+impl Allow {
+    /// `None` means that it's like in all other sessions.
+    pub fn is_on(self) -> Option<bool> {
+        match self {
+            Self::On => Some(true),
+            Self::Off => Some(false),
+            Self::Reset => None,
+        }
     }
 }
 
@@ -998,6 +1047,10 @@ pub struct How {
     /// Approve everything that the agent asks because of this prompt.
     #[arg(short, long, conflicts_with = "no_wait")]
     pub yes: bool,
+    /// From now on, let the agent do everything in this session without asking you. `sepulkit allow-all
+    /// --help` says more.
+    #[arg(long, visible_alias = "yolo")]
+    pub allow_all: bool,
     /// The ID of the prompt, and of the session if it's a new one. If you run the same command
     /// again with the same ID, the prompt still runs only once.
     #[arg(long)]

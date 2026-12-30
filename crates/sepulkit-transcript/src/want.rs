@@ -16,6 +16,12 @@ pub enum Want {
         turn: String,
         call: String,
     },
+    /// The same, and nothing in this session should ask any more. AHP has no action for that. The host
+    /// also answers this call with yes when it hears of it.
+    ApproveAll {
+        turn: String,
+        call: String,
+    },
     Deny {
         turn: String,
         call: String,
@@ -79,7 +85,8 @@ impl Want {
             Self::Resume { turn } => StateAction::ChatTurnResume(ChatTurnResumeAction {
                 turn_id: turn.clone(),
             }),
-            Self::SignIn
+            Self::ApproveAll { .. }
+            | Self::SignIn
             | Self::LoadOlder { .. }
             | Self::Read(_)
             | Self::ReadForSearch(_)
@@ -93,7 +100,9 @@ impl Want {
     /// The call or the turn that this is about, and what the user has decided.
     pub fn wish(&self) -> Option<(&str, Wish)> {
         match self {
-            Self::Approve { call, .. } => Some((call, Wish::Approve)),
+            Self::Approve { call, .. } | Self::ApproveAll { call, .. } => {
+                Some((call, Wish::Approve))
+            }
             Self::Deny { call, .. } => Some((call, Wish::Deny)),
             Self::Stop { turn } => Some((turn, Wish::Stop)),
             Self::Resume { turn } => Some((turn, Wish::Resume)),

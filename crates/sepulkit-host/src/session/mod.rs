@@ -3,6 +3,7 @@
 //! Each open session has one. It owns the agent and does one [`Job`] after the other, so nothing
 //! in here needs a lock, and a slow disk only holds up the one session that writes to it.
 
+pub mod allow_all;
 mod background;
 mod carry_out;
 pub mod chain;
@@ -46,8 +47,8 @@ use sepulkit_store::{NewSession, StoreError};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 
-pub use self::{carry_out::Part, open::now};
 use self::{
+    allow_all::AllowAll,
     carry_out::{Accepted, Trouble},
     chain::Wish,
     coming::{Arrival, Coming},
@@ -55,6 +56,7 @@ use self::{
     run::{About, RunJob},
     summary::{Marks, RunOf},
 };
+pub use self::{carry_out::Part, open::now};
 use crate::{
     handover::Business,
     history::{self, Limit},
@@ -116,6 +118,8 @@ pub enum Job {
     UseModel(ModelSelection, Reply),
     /// From now on, the agent works in this folder.
     MoveTo(PathBuf, Reply),
+    /// See [`Open::allow_all`].
+    AllowAll(Option<bool>, Reply),
     /// A file for the agent.
     AddFile(AddFile, Reply),
     /// This goes on in the background, and shouldn't any more. `None` means everything there.
@@ -170,6 +174,8 @@ pub enum Job {
     },
     /// The user trusts other folders now.
     TrustChanged,
+    /// The user has said something else about all sessions, see [`allow_all`].
+    AllowAllChanged,
     /// There are other models now.
     ModelsChanged,
     /// The user has said whether long conversations are kept in the server's cache.
@@ -216,6 +222,7 @@ impl Job {
             | Self::Act { .. }
             | Self::UseModel(..)
             | Self::MoveTo(..)
+            | Self::AllowAll(..)
             | Self::AddFile(..)
             | Self::StopBackground { .. }
             | Self::ReadBackground(..)
@@ -328,9 +335,10 @@ struct Create {
     run: Option<RunOf>,
     /// See [`Marks::zone`].
     zone: Option<String>,
-    /// See [`Marks`] for these two.
+    /// See [`Marks`] for these three.
     started_by: Option<Starter>,
     chain: Option<Chain>,
+    allow_all: Option<AllowAll>,
 }
 
 impl Create {
@@ -345,6 +353,7 @@ impl Create {
             zone: None,
             started_by: None,
             chain: None,
+            allow_all: None,
         }
     }
 }
@@ -489,6 +498,7 @@ impl Actor {
     fn take_back(&mut self) {
         let Some(open) = &mut self.open else { return };
         self.taken_back.extend(open.take_back());
+        open.look_at_allow_all();
         let devices = &self.host.devices;
         let is_lost = |(ending, _): &mut (Ending, Instant)| match ending {
             Ending::Stop => false,
@@ -607,8 +617,10 @@ impl Actor {
                 reply,
             } => {
                 let (started_by, chain) = from.map(|it| (it.starter, it.chain)).unzip();
+                let session = started_by.as_ref().and_then(|it| it.session.as_deref());
                 let created = self.create(Create {
                     client,
+                    allow_all: self.host.allowed_like_in(session, by),
                     started_by,
                     chain,
                     ..Create::new(name, folder)
@@ -659,6 +671,13 @@ impl Actor {
             Job::MoveTo(folder, reply) => {
                 let done = match self.open() {
                     Ok(open) => open.move_to(&folder),
+                    Err(fault) => Err(fault.into()),
+                };
+                self.answer(Answer::Reply(reply), done);
+            }
+            Job::AllowAll(on, reply) => {
+                let done = match self.open() {
+                    Ok(open) => open.allow_all(on, by),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(Answer::Reply(reply), done);
@@ -729,8 +748,8 @@ impl Actor {
                 }
             }
             Job::Arrived(Arrival::Done(imported)) => self.has_arrived(imported),
-            // It's only for what follows after every job.
-            Job::ModelsChanged => {}
+            // These are only for what comes before or follows after every job.
+            Job::ModelsChanged | Job::AllowAllChanged => {}
             // With any input, the agent looks again what there's to do, and when.
             Job::KeepingChanged => {
                 if let Some(open) = &mut self.open {
@@ -884,6 +903,8 @@ impl Actor {
         open.act(output.actions);
         open.follow(&alive);
         self.taken_back.extend(open.take_back());
+        // Before the agent goes on.
+        open.look_at_allow_all();
         open.look_at_change();
         self.host.sessions.remember(self.id, open.summary.clone());
         self.open = Some(open);
@@ -901,6 +922,7 @@ impl Actor {
             zone,
             started_by,
             chain,
+            allow_all,
         } = new;
         let host = self.host.clone();
         if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
@@ -936,10 +958,12 @@ impl Actor {
             zone,
             started_by,
             chain,
+            allow_all,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
+        open.look_at_allow_all();
         open.look_at_change();
         if let Some((client, connection)) = client {
             open.client_joined(&client, connection);

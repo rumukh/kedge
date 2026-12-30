@@ -409,6 +409,10 @@ pub enum NoteReason {
     /// Something that went on [in the background](crate::tool::Background) has ended, or is
     /// [silent](super::InBackground::is_silent).
     Background,
+    /// The user has [allowed everything](super::Input::AllowAll), so nobody is asked about calls.
+    AllowsAll,
+    /// They're asked again.
+    AsksAgain,
     /// It came as a [note](super::Delivery::Note).
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]

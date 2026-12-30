@@ -43,6 +43,9 @@ actions!(
         Interrupt,
         Allow,
         Deny,
+        AllowAll,
+        /// The opposite of that.
+        AskAgain,
         /// To the conversation, or to what the agent asks, or back.
         SwitchPane,
         ShowWaiting,
@@ -155,6 +158,8 @@ pub const COMMANDS: &[Command] = commands! {
         "Send after this turn" SendLater ["alt-enter"],
         "Allow it, or trust the folder" Allow ["alt-y"],
         "Deny it, or don't trust the folder" Deny ["alt-n"],
+        "Allow all in this session" AllowAll ["alt-a"],
+        "Ask again in this session" AskAgain [],
         "Stop the agent" Stop ["ctrl-shift-backspace"],
         "Stop what goes on in the background" StopBackground [],
         "Choose the model" ChooseModel ["ctrl-m"],

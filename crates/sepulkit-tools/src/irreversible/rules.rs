@@ -755,6 +755,11 @@ const GROUPS: &[Group] = &[
         rules: &[
             // Another folder may be one that the user trusts.
             ("sepulkit", "trust | approve | allow | move"),
+            (
+                "sepulkit",
+                "allow-all ... on | allow-all ... reset | yolo ... on | yolo ... reset | ... --allow-all \
+                 | ... --yolo",
+            ),
             // For its own ones, an agent has the tool `ext`, which asks about privileges.
             (
                 "sepulkit",
@@ -1234,9 +1239,11 @@ pub fn is_about_automations(arguments: &[String]) -> bool {
 
 /// Finds what only the user should decide in the lines that a conversation with an agent gets.
 fn decision(said: &[String]) -> Option<(String, &'static str)> {
-    const DECISIONS: [(&str, &str); 8] = [
+    const DECISIONS: [(&str, &str); 10] = [
         ("y", RIGHTS),
         ("yes", RIGHTS),
+        ("/allow-all", RIGHTS),
+        ("/yolo", RIGHTS),
         ("/trust", RIGHTS),
         ("/move", RIGHTS),
         ("/sign-in", ACCOUNT),

@@ -16,6 +16,7 @@
 //! | [`FIND_CALLS`] | A chat only has the calls of the turns that a client has loaded. This finds each one in a session, also by the end of its ID |
 //! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
+//! | [`ALLOW_ALL`] | AHP only knows an answer to each single question, not that a session needn't ask any |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
 //! | [`GIVE_WORK`], and [`NewSession`] in the parameters of `createSession` | An agent can start another one or send it a prompt, and that one can do the same. Nothing says where that ends |
@@ -427,7 +428,8 @@ pub struct GiveWork {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSession {
-    /// The agent that creates it. Missing if it's the user.
+    /// The agent that creates it. What the user has said about [`ALLOW_ALL`] in its session counts in the
+    /// new one, too. Missing if it's the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<FromAgent>,
 }
@@ -540,12 +542,21 @@ pub struct HostState {
     /// before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Choices>,
+    /// Whether [`ALLOW_ALL`] is on in all sessions where the user hasn't said anything else. Missing if
+    /// the host is from before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_all: Option<bool>,
     /// How the last change has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<ChangeEnd>,
 }
 
 impl HostState {
+    /// Whether nothing asks the user in this session.
+    pub fn allows_all_in(&self, session: &SessionExtra) -> bool {
+        session.allows_all.or(self.allows_all).unwrap_or_default()
+    }
+
     /// What a device gets that may only watch. With the code, it could sign the host in to an
     /// account of its choice.
     pub fn for_viewers(&self) -> Self {
@@ -624,6 +635,23 @@ pub struct TrustFolder {
     pub channel: Uri,
     pub folder: String,
     pub trusted: bool,
+}
+
+/// A request with [`AllowAll`]. There's an answer when it's saved.
+///
+/// While it's on, nothing in a session asks the user before a call, also in a folder that they don't
+/// trust, and the question that's open is answered with yes. Only the user can switch it on, never an
+/// agent. If a device has done that and loses its rights, it's off again.
+pub const ALLOW_ALL: &str = "x-sepulkit/allowAll";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowAll {
+    /// A session, or [`HOST`] for all of them.
+    pub channel: Uri,
+    /// `None` is only for a session, and means that it goes by [`HostState::allows_all`] again.
+    #[serde(default)]
+    pub on: Option<bool>,
 }
 
 /// A request to [`HOST`] with [`ImportSessions`]. The host looks at once whether other programs have
@@ -718,6 +746,10 @@ pub struct SessionExtra {
     /// rings when it's done, only if something has failed or if the agent asks something.
     #[serde(default, skip_serializing_if = "is_false")]
     pub for_agents: bool,
+    /// What the user has said about [`ALLOW_ALL`] in this session. Missing if it goes by
+    /// [`HostState::allows_all`], see [`HostState::allows_all_in`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_all: Option<bool>,
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,
@@ -1163,6 +1195,7 @@ mod tests {
             running: None,
             change: None,
             choices: None,
+            allows_all: Some(true),
             last_change: None,
         };
 

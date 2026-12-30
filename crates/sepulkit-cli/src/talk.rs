@@ -13,6 +13,7 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, SessionStatus, Turn, TurnState};
+use clap::ValueEnum;
 use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use sepulkit_link::{
     client::Event,
@@ -33,7 +34,8 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    args::PanelAction,
+    allow_all,
+    args::{Allow, PanelAction},
     calls, choices, editor, extensions, images,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
@@ -76,6 +78,7 @@ Write a prompt and press Enter. If the agent is working, it starts nothing else 
   /NAME.COMMAND [TEXT] run a command of an extension
   /back NAME [VERSION] go back to an older version of an extension
   /trust, /untrust     let the agent work in this folder without asking, or not
+  /allow-all [off]     nothing asks you any more in this session, or it does again
   /sign-in, /sign-out  your GitHub Copilot account
   /settings [NAME on]  what Sepulkit does by itself and what that costs. on and off change it
   /version        show which version of Sepulkit runs. If a new one waits for commands, you can say
@@ -404,7 +407,13 @@ impl Chatting {
         let hint = "/trust changes that.";
         let warning = work::describe_trust(link, talk).map(|it| format!("{it} {hint}"));
         let problems = work::describe_problems(link, talk);
-        let lines = missing.iter().chain(&warning).chain(&problems);
+        let allows_all = link.host().allows_all_in(&work::extra_of(link, talk));
+        let allowed = allows_all.then(|| allow_all::describe(link, talk, "/allow-all"));
+        let lines = missing
+            .iter()
+            .chain(&allowed)
+            .chain(&warning)
+            .chain(&problems);
         lines.for_each(|line| self.console.note(line));
     }
 
@@ -801,6 +810,16 @@ impl Chatting {
                 let folder = link.path(&session_folder(link, talk)?);
                 work::trust(link, &folder, command == "trust").await?;
                 self.console.note(&format!("Done: {folder}"));
+            }
+            "allow-all" | "yolo" => {
+                let wish = match rest {
+                    "" => Allow::On,
+                    word => Allow::from_str(word, true)
+                        .map_err(|_| "It's /allow-all, /allow-all off or /allow-all reset.")?,
+                };
+                allow_all::change(link, Some(talk), wish.is_on()).await?;
+                let now = allow_all::describe(link, talk, "/allow-all");
+                self.console.note(&now);
             }
             "sign-in" => {
                 let plain_text = (rest == "plain-text").then_some(true);

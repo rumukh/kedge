@@ -1,5 +1,6 @@
 //! Tests of the whole of Sepulkit. Every test starts a real host, see `rig`.
 
+mod allow_all;
 mod android;
 mod automations;
 mod autostart;
