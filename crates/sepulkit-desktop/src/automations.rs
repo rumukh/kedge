@@ -916,7 +916,7 @@ mod tests {
         assert_eq!(entry.definition.message, old.message);
 
         // While somebody writes, there's no reason to complain.
-        texts.when = "every Mon".into();
+        texts.when = "every Mo".into();
         assert_eq!(hint(&texts, &entry), EXAMPLES);
         entry.definition.enabled = false;
         texts.when = "every hour".into();
@@ -937,10 +937,10 @@ mod tests {
         assert!(problem(|it| it.name = " ".into()).contains("a name"));
         assert!(problem(|it| it.prompt.clear()).contains("is empty"));
         assert!(problem(|it| it.when.clear()).contains("When should it start?"));
-        let error = problem(|it| it.when = "every Mon".into());
+        let error = problem(|it| it.when = "every Mo".into());
         assert_eq!(
             error,
-            "\"every Mon\" isn't a time that Sepulkit understands."
+            "\"every Mo\" isn't a time that Sepulkit understands."
         );
         assert!(problem(|it| it.limit = "a lot".into()).contains("isn't a limit"));
     }
