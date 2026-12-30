@@ -11,9 +11,9 @@ use std::{
 };
 
 use gpui_kit::{
-    Action as _, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    Action as _, AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity,
+    FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -74,6 +74,9 @@ pub struct AutomationsPage {
     new: FocusHandle,
     /// The user has removed this one, so the keys go on to the next one.
     removed: Option<Key>,
+    /// What this page has said about them. If one goes by itself, it still keeps its place: a click or a key
+    /// may already be on its way there, and the next one mustn't get it.
+    shown: HashMap<Key, About>,
     /// Their hosts are just doing something with these. If that can take a while, this is what the user
     /// sees.
     busy: HashMap<Key, Option<&'static str>>,
@@ -108,9 +111,9 @@ impl AutomationsPage {
         let autostart = StartWithWindows::new(window, cx);
         let subscriptions = [
             cx.observe(&autostart, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&hosts, window, |this, _, changed: &Changed, window, cx| {
+            cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
                 match changed.news {
-                    News::Automations | News::Device => this.arrange(window, cx),
+                    News::Automations | News::Device => this.arrange(cx),
                     // What sessions are called, and whether they need the user.
                     News::List | News::Connection | News::Models => {}
                     _ => return,
@@ -132,26 +135,27 @@ impl AutomationsPage {
             places: HashMap::new(),
             new: cx.focus_handle(),
             removed: None,
+            shown: HashMap::new(),
             busy: HashMap::new(),
             problem: None,
             autostart,
             _clock: clock,
             _subscriptions: subscriptions,
         };
-        page.arrange(window, cx);
+        page.arrange(cx);
         page
     }
 
-    fn arrange(&mut self, window: &Window, cx: &App) {
+    fn arrange(&mut self, cx: &App) {
         let hosts = self.hosts.read(cx).iter();
         let all = hosts.flat_map(|host| {
             let entries = host.automations.iter().flat_map(|it| &it.entries);
             entries.map(|entry| (rank(entry), Key::new(&host.id, &entry.resource)))
         });
         let mut all: Vec<_> = all.collect();
-        let is_gone = |key: &Key| all.iter().all(|(_, known)| known != key);
-        while let Some(index) = self.order.iter().position(is_gone) {
-            self.take_out(index, window);
+        let is_gone = |key: &mut Key| all.iter().all(|(_, known)| known != key);
+        if let Some(removed) = self.removed.take_if(is_gone) {
+            self.take_out(&removed);
         }
         all.retain(|(_, key)| !self.order.contains(key));
         all.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -166,17 +170,15 @@ impl AutomationsPage {
         }
     }
 
-    /// If the keys were in this row, they go on to the one that comes to its place.
-    fn take_out(&mut self, index: usize, window: &Window) {
-        let key = self.order.remove(index);
-        let Some(places) = self.places.remove(&key) else {
+    /// The user has removed this one, so the keys are in its row, or they come back there from the question
+    /// about that. They go on to the one that comes to its place.
+    fn take_out(&mut self, key: &Key) {
+        let index = self.order.iter().position(|it| it == key);
+        let places = self.places.remove(key);
+        let (Some(index), Some(places)) = (index, places) else {
             return;
         };
-        // The question whether to remove it may still have them.
-        let is_removed = self.removed.take_if(|it| *it == key).is_some();
-        if !is_removed && !places.iter().any(|place| place.is_focused(window)) {
-            return;
-        }
+        self.order.remove(index);
         match self.order.get(index).or(self.order.last()) {
             Some(next) => drop(self.places.insert(next.clone(), places)),
             None => self.new = places[REMOVE].clone(),
@@ -194,6 +196,8 @@ impl AutomationsPage {
         self.busy.remove(&key);
         match problem {
             Some(text) => {
+                // If the user wanted to remove it, it's still there.
+                self.removed.take_if(|it| *it == key);
                 let modified = self.modified(&key, cx);
                 self.problem = Some(Problem {
                     key,
@@ -261,6 +265,10 @@ impl AutomationsPage {
     }
 
     fn remove(&mut self, key: Key, cx: &mut Context<Self>) {
+        if self.about(&key, cx).is_none() {
+            // It has gone by itself while the user was thinking about it.
+            return;
+        }
         self.removed = Some(key.clone());
         let automation = key.automation.clone();
         let remove = |link: Link| async move { link.remove_automation(&automation).await };
@@ -440,18 +448,53 @@ impl AutomationsPage {
         intro.into_any_element()
     }
 
-    fn row(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let about = self.about(key, cx)?;
+    fn row(
+        &self,
+        key: &Key,
+        about: &About,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (host, now) = (self.hosts.read(cx).get(&key.host), Instant::now());
         let (is_there, refusal) = (host.is_there(now), host.refusal(now));
-        let mark = mark(&about, is_there, cx);
-        let mut lines = vec![self.head(key, &about, refusal, window, cx)];
-        lines.extend(Self::lines(key, &about, cx));
+        let mark = mark(about, is_there, cx);
+        let buttons = match refusal {
+            Some(refusal) => quiet(refusal, cx).into_any_element(),
+            None => self.buttons(key, about, window, cx),
+        };
+        let mut lines = vec![self.head(key, about, Some(buttons), cx)];
+        lines.extend(Self::lines(key, about, cx));
         let doing = self.busy.get(key).copied().flatten();
         lines.extend(doing.map(|doing| quiet(doing, cx).into_any_element()));
         if let Some(problem) = self.problem.as_ref().filter(|it| it.key == *key) {
             lines.push(failure(name("problem", key), &problem.text, cx));
         }
+        Self::framed(mark, lines, cx)
+    }
+
+    /// One that has gone by itself. It takes as much room as before, so nothing else moves.
+    fn gone(
+        &self,
+        key: &Key,
+        about: &About,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut places = self.places[key].iter();
+        if places.any(|place| place.is_focused(window)) {
+            window.focus(&self.new, cx);
+        }
+        let host = self.hosts.read(cx).get(&key.host);
+        let farewell = about.farewell(&key.automation, host);
+        let about = about.clone().gone();
+        let mut lines = Self::lines(key, &about, cx);
+        // That was what it was doing, or when it comes next.
+        lines[0] = quiet(farewell, cx).into_any_element();
+        lines.insert(0, self.head(key, &about, None, cx));
+        Self::framed(mark(&about, false, cx), lines, cx)
+    }
+
+    fn framed(mark: AnyElement, lines: Vec<AnyElement>, cx: &App) -> AnyElement {
         let lines = div().flex_1().min_w_0().flex().flex_col().children(lines);
         let row = div()
             .w_full()
@@ -462,32 +505,20 @@ impl AutomationsPage {
             .gap(cx.space(0.5))
             .child(mark)
             .child(lines);
-        Some(row.into_any_element())
+        row.into_any_element()
     }
 
     /// Its name, when it starts, and what the user can do with it, or why that's nothing at the moment. In a
     /// narrow window, that goes below the name.
-    fn head(
-        &self,
-        key: &Key,
-        about: &About,
-        refusal: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let title = self.title(key, about, cx);
-        let buttons = match refusal {
-            Some(refusal) => quiet(refusal, cx).into_any_element(),
-            None => self.buttons(key, about, window, cx),
-        };
+    fn head(&self, key: &Key, about: &About, buttons: Option<AnyElement>, cx: &App) -> AnyElement {
         let head = div()
             .w_full()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_x(cx.space(0.7))
-            .child(title)
-            .child(buttons);
+            .child(self.title(key, about, cx))
+            .children(buttons);
         head.into_any_element()
     }
 
@@ -573,10 +604,13 @@ impl AutomationsPage {
         let (id, label) = what.names();
         let pressed = {
             let (key, place) = (key.clone(), place.clone());
-            cx.listener(move |this, _, window, cx| {
+            cx.listener(move |this, click: &ClickEvent, window, cx| {
                 // Without this, they'd only be there after a key, and not after a click.
                 window.focus(&place, cx);
-                this.press(what, &key, window, cx);
+                // After the first click of two, the button does the opposite.
+                if click.click_count() == 1 {
+                    this.press(what, &key, window, cx);
+                }
             })
         };
         let button = Button::new(name(id, key))
@@ -745,7 +779,22 @@ impl Render for AutomationsPage {
         if keys.is_empty() {
             rows.push(self.intro(cx));
         }
-        rows.extend(keys.iter().filter_map(|key| self.row(key, window, cx)));
+        for key in keys {
+            let about = match self.about(&key, cx) {
+                Some(about) => {
+                    rows.push(self.row(&key, &about, window, cx));
+                    about
+                }
+                None => {
+                    let Some(about) = self.shown.remove(&key) else {
+                        continue;
+                    };
+                    rows.push(self.gone(&key, &about, window, cx));
+                    about
+                }
+            };
+            self.shown.insert(key, about);
+        }
         rows.extend(self.restart(cx));
         rows.extend(self.without(cx));
         // A dialog begins below a tenth of the window. If it were too high for the rest, it would move up with

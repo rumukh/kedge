@@ -396,9 +396,12 @@ impl Pane {
             .tab_stop(false)
             .icon(icon.in_button())
             .tooltip(tooltip)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                work(this, &name, window, cx);
+                // After the first click of two, this button does something else, or it belongs to another one.
+                if click.click_count() == 1 {
+                    work(this, &name, window, cx);
+                }
             }))
     }
 

@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     env,
     ffi::OsStr,
+    ops::RangeInclusive,
     panic,
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -779,10 +780,28 @@ impl Driver {
     }
 
     pub fn click_at(&mut self, position: Point<Pixels>, button: MouseButton, count: usize) {
+        self.clicks(position, button, 1..=count);
+    }
+
+    /// The second click of two. The first one may have changed what's there.
+    pub fn click_again(&mut self, id: impl Into<ElementId>) {
+        let place = self.window(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds().center()
+        });
+        self.clicks(place, MouseButton::Left, 2..=2);
+    }
+
+    fn clicks(
+        &mut self,
+        position: Point<Pixels>,
+        button: MouseButton,
+        counts: RangeInclusive<usize>,
+    ) {
         self.move_to(position);
         let modifiers = Modifiers::default();
         self.window(|window, cx| {
-            for click_count in 1..=count {
+            for click_count in counts {
                 let down = MouseDownEvent {
                     button,
                     position,

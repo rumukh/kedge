@@ -200,21 +200,29 @@ impl Pane {
         }
         let (now, later) = (now.label("Send now"), later.label("After this turn"));
         let when_done = "The agent gets it when it's done";
-        // The last one does the same as Enter.
-        if self.when_of_enter(cx) == When::Later {
-            let stops = "This stops the automation, and the agent gets it at once";
-            let now = now.outline().tooltip(tip(stops, &commands::SendLater));
-            let later = later.primary().tooltip(format!("{when_done}  Enter"));
-            return vec![stop, now, later];
-        }
-        let when = match self.is_asking(cx) {
-            true => "Instead of your answer. The agent won't do what it asks for  Enter",
-            false => "The agent gets it before it starts anything else  Enter",
+        // The highlighted one does the same as Enter. Both always stay where they are, because the turn of an
+        // automation may begin just before a click.
+        let (later, now) = match self.when_of_enter(cx) {
+            When::Later => {
+                let stops = "This stops the automation, and the agent gets it at once";
+                let later = later.primary().tooltip(format!("{when_done}  Enter"));
+                (
+                    later,
+                    now.outline().tooltip(tip(stops, &commands::SendLater)),
+                )
+            }
+            When::Now => {
+                let when = match self.is_asking(cx) {
+                    true => "Instead of your answer. The agent won't do what it asks for  Enter",
+                    false => "The agent gets it before it starts anything else  Enter",
+                };
+                let later = later
+                    .outline()
+                    .tooltip(tip(when_done, &commands::SendLater));
+                (later, now.primary().tooltip(when))
+            }
         };
-        let later = later
-            .outline()
-            .tooltip(tip(when_done, &commands::SendLater));
-        vec![stop, later, now.primary().tooltip(when)]
+        vec![stop, later, now]
     }
 
     pub fn browse_files(&mut self, cx: &mut Context<Self>) {

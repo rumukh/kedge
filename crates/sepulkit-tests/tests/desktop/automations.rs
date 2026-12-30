@@ -5,6 +5,8 @@ use std::time::Duration;
 use ahp_types::state::{AutomationEntry, AutomationRunLifecycle, ChatState, PendingMessageKind};
 use gpui_kit::{
     App, ElementId, Pixels, SharedString,
+    component::WindowExt as _,
+    px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use sepulkit_desktop::{
@@ -55,6 +57,20 @@ pub const ALL: &[Test] = &[
         }
         Part::start(&rig, "automations/many").finish();
     }),
+    ("an_automation_that_goes_by_itself_keeps_its_place", || {
+        let rig = Rig::with_host();
+        rig.hold("first");
+        let first = call("run", json!({ "id": "first" }));
+        let first = prompt("First", &[first, say("Done.")]);
+        add(&rig, &["First", "--when", "every day at 5:00", &first]);
+        add(&rig, &["Second", "--when", "every day at 9:00", "Second"]);
+        sepulkit(&rig, &["run", "First", "--no-wait"]);
+        running(&rig, "First");
+        let part = Part::start(&rig, "automations/gone");
+        rig.wait_for_file("looks");
+        sepulkit(&rig, &["remove", "First"]);
+        part.finish();
+    }),
     ("whoever_wants_a_new_automation_sees_what_to_say", || {
         Part::start(&Rig::with_host(), "automations/new").finish();
     }),
@@ -83,6 +99,8 @@ pub const ALL: &[Test] = &[
             let part = Part::start(&rig, "automations/closed");
             rig.wait_for_file("closed");
             rig.file("go", "");
+            rig.wait_for_file("failed");
+            sepulkit(&rig, &["change", "News", "--when", "every day at 8:00"]);
             part.finish();
             let all = String::from_utf8(sepulkit(&rig, &[])).unwrap();
             assert!(all.contains("Looks first: echo news"), "{all}");
@@ -250,6 +268,7 @@ pub fn play(part: &str) {
     match part {
         "automations/page" => play_with(use_the_page),
         "automations/many" => play_with(see_many),
+        "automations/gone" => play_with(see_one_go),
         "automations/new" => play_with(want_a_new_one),
         "automations/asks" => play_with(answer_it),
         "automations/closed" => play_with(close_it),
@@ -375,6 +394,9 @@ async fn use_the_page(app: &mut Driver) {
     open_page(app).await;
     app.click(button(app, "pause", "News"));
     until_focus(app, button(app, "resume", "News")).await;
+    app.click_again(button(app, "resume", "News"));
+    app.wait(MOVE).await;
+    assert!(app.is_there(button(app, "resume", "News")), "it's paused");
     app.picture("paused");
     app.press("enter");
     until_focus(app, button(app, "pause", "News")).await;
@@ -501,6 +523,32 @@ async fn see_many(app: &mut Driver) {
     app.picture("one-less");
 }
 
+/// Somebody else has removed it just when the user wants to press a button there. That mustn't hit the next one.
+async fn see_one_go(app: &mut Driver) {
+    app.until_there("automations").await;
+    open_page(app).await;
+    let [first, second] = [("show", "First"), ("run", "Second")];
+    let (show, run) = (
+        button(app, first.0, first.1),
+        button(app, second.0, second.1),
+    );
+    app.press("tab");
+    until_focus(app, show.clone()).await;
+    let place = |app: &mut Driver| {
+        app.window(|window, cx| {
+            window.render_frame(cx);
+            window.find(run.clone()).bounds()
+        })
+    };
+    let before = place(app);
+    app.picture("before");
+    tell_the_rig("looks");
+    app.until_gone(show).await;
+    assert_eq!(place(app), before);
+    until_focus(app, "new-automation".into()).await;
+    app.picture("gone");
+}
+
 /// What an empty editor says to whoever wants a new one.
 fn says_what_to_write(pane: &Pane, _: &App) -> bool {
     pane.placeholder()
@@ -607,17 +655,22 @@ async fn close_it(app: &mut Driver) {
     write_into(app, LOOK, slow);
     app.press("ctrl-enter");
     app.picture("saves");
-    app.press("escape");
+    app.click("cancel-automation");
     app.until_gone("save-automation").await;
     let problem = button(app, "problem", "News");
     assert!(!app.is_there(problem.clone()));
+    let change = button(app, "change", "News");
+    let is_busy = app.window(|window, cx| {
+        window.render_frame(cx);
+        window.find(change.clone()).disabled()
+    });
+    assert_eq!(is_busy, Some(true));
     app.wait(MOVE).await;
     app.picture("closed");
     tell_the_rig("closed");
     app.until_there(problem.clone()).await;
     let why = app.label(problem.clone());
     assert!(why.contains("exit code 3"), "{why}");
-    let change = button(app, "change", "News");
     app.until_enabled(change.clone()).await;
     app.picture("problem");
 
@@ -626,7 +679,7 @@ async fn close_it(app: &mut Driver) {
     app.press("escape");
     app.until_dialog(false).await;
     open_page(app).await;
-    app.click(change);
+    app.click(change.clone());
     app.until_there("save-automation").await;
     app.until_field(LOOK, slow).await;
     assert_eq!(app.label("why-not-saved"), why);
@@ -639,17 +692,49 @@ async fn close_it(app: &mut Driver) {
     app.until_gone("save-automation").await;
     app.wait(MOVE).await;
     app.until_there(problem.clone()).await;
-    // A change that works is the end of that.
-    app.until_enabled(button(app, "change", "News")).await;
-    app.click(button(app, "change", "News"));
+    tell_the_rig("failed");
+    let definition = |frame: &Frame, cx: &App| find(frame, "News", cx).unwrap().definition;
+    app.until_it("what somebody else has changed", |frame, cx| {
+        describe_fully(&definition(frame, cx)).starts_with("every day")
+    })
+    .await;
+    // That stays, and the user's own text is back. A change that works is the end of the problem.
+    app.click(change.clone());
     app.until_there("save-automation").await;
+    app.until_field("When", "every day at 8:00").await;
     app.until_field(LOOK, "exit 4").await;
     app.wait(MOVE).await;
     write_into(app, LOOK, "echo news");
     write_into(app, "At most", "300");
     app.press("enter");
-    app.until_gone("save-automation").await;
+    // The user goes on while it's being saved, so this stays here.
+    write_into(app, "Name", "Old news");
+    app.until_it("the change", |frame, cx| {
+        DefinitionExtra::of(&definition(frame, cx)).limit == Some(300)
+    })
+    .await;
+    app.until_enabled("save-automation").await;
+    app.until_field("Name", "Old news").await;
+    app.picture("has-more");
+
+    // That's what a click on a notification does.
+    app.window(|window, cx| window.close_all_dialogs(cx));
+    app.until_dialog(false).await;
+    open_page(app).await;
     assert!(!app.is_there(problem));
+    app.click(change.clone());
+    app.until_there("save-automation").await;
+    app.until_field("Name", "Old news").await;
+    app.until_field(LOOK, "echo news").await;
+    app.wait(MOVE).await;
+    app.picture("back");
+    // Only this button forgets it.
+    app.click("cancel-automation");
+    app.until_gone("save-automation").await;
+    app.wait(MOVE).await;
+    app.click(change);
+    app.until_there("save-automation").await;
+    app.until_field("Name", "News").await;
 }
 
 async fn raise_limits(app: &mut Driver) {
@@ -750,6 +835,13 @@ async fn go_on_next_to_it(app: &mut Driver) {
     app.until_chat("work", |chat| chat.active_turn.is_some())
         .await;
     app.write(&prompt("Next", &[say("Here it is.")]));
+    let order = |app: &mut Driver| {
+        app.window(|window, cx| {
+            window.render_frame(cx);
+            ["later", "send"].map(|id| window.find(id).bounds().left())
+        })
+    };
+    let before = order(app);
     app.press("alt-enter");
     let is_waiting =
         |count: usize| move |pane: &Pane, cx: &App| waiting_prompts(pane, cx).len() == count;
@@ -773,6 +865,11 @@ async fn go_on_next_to_it(app: &mut Driver) {
     app.picture("next-to-a-run");
     app.click(("start", 0_usize));
     app.until_there(("when", 0_usize)).await;
+    // The second click of two would end the run.
+    app.click_again(("when", 0_usize));
+    app.wait(MOVE).await;
+    let next = ("Next".to_owned(), PendingMessageKind::Queued);
+    assert_eq!(app.look(waiting_prompts), [next]);
 
     // Enter doesn't stop the run, and the other key does.
     app.until_pane("a word about the run", |pane, _| {
@@ -791,6 +888,10 @@ async fn go_on_next_to_it(app: &mut Driver) {
     assert!(app.look(is_waiting(2)), "there was nothing to send");
     app.write(&prompt("At once", &[say("Yes.")]));
     app.picture("two-ways");
+    // One of them has a border, and the other one doesn't.
+    let mut moved = order(app).into_iter().zip(before);
+    let is_near = |(now, before): (Pixels, Pixels)| (now - before).abs() < px(5.0);
+    assert!(moved.all(is_near), "a click could hit the other one");
     app.press("alt-enter");
     app.until_pane("a prompt for now", |pane, cx| {
         waiting_prompts(pane, cx).contains(&("At once".into(), PendingMessageKind::Steering))

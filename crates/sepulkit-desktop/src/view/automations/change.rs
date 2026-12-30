@@ -31,12 +31,38 @@ use crate::{
 const LINES_OF_PROMPT: (usize, usize) = (3, 10);
 const LINES_OF_LOOK: (usize, usize) = (1, 5);
 
-/// What users have written in vain, and why it isn't saved. They had closed the dialog by the time that
-/// its host said so. So it's there again when they come back, also after the page was closed.
+/// What users have written, and what wasn't saved when the dialog was closed. It's there again when they come
+/// back, also after the page was closed.
 #[derive(Default)]
-struct Unsaved(HashMap<Key, (Texts, SharedString)>);
+struct Unsaved(HashMap<Key, Draft>);
+
+struct Draft {
+    /// What was in the fields before they've written it.
+    before: Texts,
+    texts: Texts,
+    /// Why its host didn't want it.
+    why: Option<SharedString>,
+}
 
 impl Global for Unsaved {}
+
+impl Unsaved {
+    /// This is what has come of a change that was still being saved when the dialog was closed.
+    fn settle(&mut self, key: &Key, saved: &Texts, problem: Option<SharedString>) {
+        let Some(draft) = self.0.get_mut(key) else {
+            return;
+        };
+        match problem {
+            Some(_) => draft.why = problem,
+            None if draft.texts == *saved => drop(self.0.remove(key)),
+            // The user has written more while it was being saved.
+            None => draft.before.clone_from(saved),
+        }
+    }
+}
+
+const IS_BACK: &str = "You hadn't saved this the last time. “Cancel” forgets it.";
+const HAS_MORE: &str = "It's saved, except for what you've written since then.";
 
 pub struct Change {
     hosts: Entity<Hosts>,
@@ -60,7 +86,9 @@ pub struct Change {
     mistakes: Vec<Mistake>,
     /// What only its host can say.
     problem: Option<SharedString>,
-    /// The user has closed it.
+    /// What there's to know about the texts if there's no problem.
+    note: Option<&'static str>,
+    /// The user has closed it, or it's saved.
     is_closed: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -84,15 +112,18 @@ impl Change {
         let has_stopped = EntryExtra::of(entry).problem.is_some();
         let shares_limit = matches!(standing(entry), Standing::AtLimit(Some(_)));
         let title = format!("Change “{}”{on}", safe::title(&before.name));
-        let unsaved = cx.default_global::<Unsaved>().0.remove(key);
-        let (texts, problem) =
-            unsaved.map_or((None, None), |(texts, why)| (Some(texts), Some(why)));
-        let texts = texts.unwrap_or_else(|| before.clone());
+        let draft = cx.default_global::<Unsaved>().0.remove(key);
+        let (texts, problem) = draft.map_or_else(
+            || (before.clone(), None),
+            |draft| (draft.texts.over(&draft.before, &before), draft.why),
+        );
+        let is_back = texts != before;
         let below = (hosts.clone(), page.clone());
         let page = cx.new(|cx| Self {
             has_stopped,
             gives_limit: about_limit && shares_limit,
-            problem,
+            problem: problem.filter(|_| is_back),
+            note: is_back.then_some(IS_BACK),
             ..Self::new(below, key.clone(), before, &texts, window, cx)
         });
         let limit = page.read(cx).limit.clone();
@@ -165,6 +196,12 @@ impl Change {
         ];
         let look_too = look.as_ref();
         subscriptions.extend(look_too.map(|it| Self::listen(it, Field::Look, window, cx)));
+        // A click on a notification closes all dialogs, and doesn't ask them.
+        subscriptions.push(cx.on_release(|this, cx| {
+            if !this.is_closed {
+                this.keep(cx);
+            }
+        }));
         Self {
             hosts,
             page,
@@ -180,6 +217,7 @@ impl Change {
             saving: None,
             mistakes: Vec::new(),
             problem: None,
+            note: None,
             is_closed: false,
             _subscriptions: subscriptions,
         }
@@ -207,7 +245,7 @@ impl Change {
             // The user has read what was wrong. And what's below the times says what they mean.
             InputEvent::Change => {
                 self.mistakes.retain(|it| it.field != field);
-                self.problem = None;
+                (self.problem, self.note) = (None, None);
                 cx.notify();
             }
             // In the prompt, only Ctrl+Enter saves. In the other fields, Enter is a key of the dialog.
@@ -230,8 +268,23 @@ impl Change {
         }
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    /// What the user has written is there again the next time.
+    fn keep(&mut self, cx: &mut App) {
         self.is_closed = true;
+        let texts = self.texts(cx);
+        if texts != self.before {
+            let draft = Draft {
+                before: self.before.clone(),
+                texts,
+                why: self.problem.clone(),
+            };
+            let Unsaved(all) = cx.default_global();
+            all.insert(self.key.clone(), draft);
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.keep(cx);
         if let Some(saving) = self.saving {
             let key = self.key.clone();
             let _ = self
@@ -240,11 +293,20 @@ impl Change {
         }
     }
 
+    /// The button for that. As long as nothing is being saved, it says that the user doesn't want any of it.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.saving {
+            Some(_) => self.close(cx),
+            None => self.is_closed = true,
+        }
+        window.close_dialog(cx);
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving.is_some() {
             return;
         }
-        self.problem = None;
+        (self.problem, self.note) = (None, None);
         self.mistakes.clear();
         cx.notify();
         let host = self.hosts.read(cx).get(&self.key.host);
@@ -264,6 +326,7 @@ impl Change {
         }
         new.enabled |= self.has_stopped;
         if new == entry.definition && !self.gives_limit {
+            self.is_closed = true;
             return window.close_dialog(cx);
         }
         let mut changes = difference(&entry.definition, new);
@@ -283,24 +346,18 @@ impl Change {
             let problem = change.await.err();
             let problem = problem.map(|it| SharedString::from(plain(&said(&it.to_string()))));
             let is_open = this.update_in(cx, |this, window, cx| {
-                this.saving = None;
-                if this.is_closed {
-                    return false;
+                if !this.is_closed {
+                    this.has_saved(&texts, problem.clone(), window, cx);
+                    return true;
                 }
-                this.problem = problem.clone();
-                if problem.is_none() {
-                    window.close_dialog(cx);
-                }
-                cx.notify();
-                true
+                false
             });
             // If the user hasn't waited for it, the page below says what has come of it.
-            let problem = problem.filter(|_| !is_open.unwrap_or(false));
-            if let Some(why) = problem.clone() {
-                let key = key.clone();
+            let problem = problem.filter(|_| !is_open.as_ref().is_ok_and(|is_open| *is_open));
+            if !is_open.unwrap_or(false) {
                 let _ = cx.update(|_, cx| {
-                    let Unsaved(all) = cx.default_global();
-                    all.insert(key, (texts, why));
+                    let unsaved = cx.default_global::<Unsaved>();
+                    unsaved.settle(&key, &texts, problem.clone());
                 });
             }
             let shown = page.update(cx, |page, cx| page.has_saved(key, problem.clone(), cx));
@@ -312,6 +369,31 @@ impl Change {
         });
         // A new command may look for two minutes, and somebody has to hear if it doesn't work.
         saving.detach();
+    }
+
+    /// Its host has saved these `texts`, or there was a problem.
+    fn has_saved(
+        &mut self,
+        texts: &Texts,
+        problem: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = None;
+        if problem.is_none() {
+            self.before.clone_from(texts);
+            (self.has_stopped, self.gives_limit) = (false, false);
+            // The user may have gone on writing.
+            match self.texts(cx) == *texts {
+                true => {
+                    self.is_closed = true;
+                    window.close_dialog(cx);
+                }
+                false => self.note = Some(HAS_MORE),
+            }
+        }
+        self.problem = problem;
+        cx.notify();
     }
 }
 
@@ -411,9 +493,10 @@ impl Render for Change {
                 Some(_) => "Close",
                 None => "Cancel",
             })
-            .on_click(|_, window, cx| window.close_dialog(cx));
+            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)));
         let problem = self.problem.as_ref();
         let problem = problem.map(|it| failure("why-not-saved".into(), it, cx));
+        let note = self.note.map(|note| quiet(note, cx).into_any_element());
         div()
             .w_full()
             .flex()
@@ -430,7 +513,7 @@ impl Render for Change {
             .child(field(WHEN, when, self.below(Field::When, hint, cx), cx))
             .children(look)
             .child(field(LIMIT, limit, self.below(Field::Limit, None, cx), cx))
-            .children(problem)
+            .children(problem.or(note))
             .child(
                 div()
                     .w_full()

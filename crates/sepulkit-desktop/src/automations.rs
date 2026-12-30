@@ -12,7 +12,7 @@ use sepulkit_link::{
     automations::{
         DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, LeftOut, RunExtra, Standing,
         Waits, describe_to_change, describe_when, is_over, is_single, message, only_time, repeats,
-        standing,
+        set_when, standing,
     },
     extension::{Cost, MessageExtra, from_meta, grouped},
     when::{self, When},
@@ -138,6 +138,8 @@ pub struct About {
     pub way_out: Option<WayOut>,
     /// Where its agent is at work, or what it waits for.
     pub at_work: Option<SessionKey>,
+    /// Whether it's still there after it has run.
+    pub repeats: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -369,6 +371,30 @@ impl About {
             can_go_on,
             way_out,
             at_work,
+            repeats: repeats(definition),
+        }
+    }
+
+    /// What there's to say about it once it has gone by itself, or because somebody else has removed it.
+    pub fn farewell(&self, automation: &str, host: &Host) -> &'static str {
+        let mut runs = host.last_runs.iter();
+        match !self.repeats && runs.any(|run| run.automation == automation) {
+            true => "It's done.",
+            false => "It isn't there any more.",
+        }
+    }
+
+    /// What's still true about it then.
+    pub fn gone(mut self) -> Self {
+        let next = self.place.start.strip_prefix("Next: ");
+        if let Some((_, place)) = next.and_then(|next| next.split_once(", in ")) {
+            self.place.start = format!("In {place}");
+        }
+        Self {
+            state: State::Quiet,
+            note: None,
+            is_on: true,
+            ..self
         }
     }
 }
@@ -614,6 +640,22 @@ impl Texts {
         }
     }
 
+    /// What the user had changed about the one from `before`. Everything else is as it is in `now`, because
+    /// somebody else may have changed that since then.
+    pub fn over(self, before: &Self, now: &Self) -> Self {
+        let field = |own: String, before: &str, now: &str| match own.trim() == before.trim() {
+            true => now.to_owned(),
+            false => own,
+        };
+        Self {
+            name: field(self.name, &before.name, &now.name),
+            prompt: field(self.prompt, &before.prompt, &now.prompt),
+            when: field(self.when, &before.when, &now.when),
+            look: field(self.look, &before.look, &now.look),
+            limit: field(self.limit, &before.limit, &now.limit),
+        }
+    }
+
     /// Whether there's another command that looks first. Its host tries that before it saves anything.
     pub fn has_new_look(&self, before: &Self) -> bool {
         let look = self.look.trim();
@@ -625,15 +667,21 @@ impl Texts {
     pub fn hint(&self, before: &Self, entry: &AutomationEntry, now: &Zoned) -> String {
         let when = self.when.trim();
         let is_new = when != before.when.trim();
+        let mut definition = entry.definition.clone();
         let next = match is_new {
-            true => {
-                let when = When::read(when, now).ok();
-                when.and_then(|when| when.next(now.timestamp()))
-            }
+            true => When::read(when, now).ok().and_then(|when| {
+                set_when(&mut definition, &when, false);
+                when.next(now.timestamp())
+            }),
             false => {
                 let only = only_time(entry).filter(|only| *only > now.timestamp());
                 time(entry.next_run_at.as_deref()).or(only)
             }
+        };
+        // `Monday at 7:00` looks a lot like `every Monday at 7:00`.
+        let start = match is_single(&definition) {
+            true => "Only once",
+            false => "Next",
         };
         // Whoever changes one that has stopped wants it to go on. And if the only run is at work, another
         // time is for another one.
@@ -644,7 +692,7 @@ impl Texts {
             _ => entry.definition.enabled,
         };
         match next {
-            Some(next) if goes_on => format!("Next: {}.", when::moment(next, now)),
+            Some(next) if goes_on => format!("{start}: {}.", when::moment(next, now)),
             Some(next) => {
                 let next = when::moment(next, now);
                 format!("That would be {next}, but it's paused.")
@@ -1079,6 +1127,8 @@ mod tests {
         assert_eq!(entry.definition, old);
         // An agent gives it another name in the meantime.
         entry.definition.title = "Issues".into();
+        texts.when = "Monday at 7:00".into();
+        assert_eq!(hint(&texts, &entry), "Only once: Monday at 7:00.");
         texts.when = "every Monday at 7:00 ".into();
         texts.limit = String::new();
         assert_eq!(hint(&texts, &entry), "Next: Monday at 7:00.");
@@ -1151,6 +1201,21 @@ mod tests {
         assert_eq!(way_out(full), Some(WayOut::RaiseLimit));
         let shared = json!({ "isAtLimit": true, "paidBy": "Nightly" });
         assert_eq!(way_out(shared), Some(WayOut::GiveLimit));
+    }
+
+    #[test]
+    fn what_others_have_changed_stays_when_texts_come_back() {
+        let texts = |name: &str, when: &str, look: &str| Texts {
+            name: name.into(),
+            when: when.into(),
+            look: look.into(),
+            ..Texts::default()
+        };
+        let before = texts("News", "every hour", "echo news");
+        let own = texts("News", "every hour ", "exit 3");
+        let now = texts("News", "every day at 8:00", "echo more");
+        let expected = texts("News", "every day at 8:00", "exit 3");
+        assert_eq!(own.over(&before, &now), expected);
     }
 
     #[test]
@@ -1242,11 +1307,24 @@ mod tests {
         let runs = [run("completed", Some(1), &said)];
         here.take(all(vec![entry("tomorrow at 18:00", &runs, &json!({}))]));
         let gone = here.automations.as_ref().unwrap().entries[0].clone();
+        let about = About::new(&gone, &here, &now());
+        let farewell = |about: &About, host: &Host| about.farewell(&gone.resource, host);
+        assert_eq!(farewell(&about, &here), "It isn't there any more.");
         let gone = json!({ "type": "automation/removed", "resource": gone.resource });
         let gone = json!({ "channel": AUTOMATIONS, "action": gone, "serverSeq": 1 });
         here.take(Update::Changed(serde_json::from_value(gone).unwrap()));
         assert_eq!(count([&here].into_iter()), (0, 0));
         let run = last_run(&here, "ahp-session:/1").unwrap();
         assert_eq!(run.said, "Call Anna.");
+        assert_eq!(farewell(&about, &here), "It's done.");
+        // Somebody has removed this one, and it doesn't come again.
+        let repeats = About {
+            repeats: true,
+            ..about
+        };
+        assert_eq!(farewell(&repeats, &here), "It isn't there any more.");
+        let entry = entry("every day at 9:00", &[], &json!({}));
+        let gone = About::new(&entry, &here, &now()).gone();
+        assert_eq!(gone.place.start, "In the folder website");
     }
 }
