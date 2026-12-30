@@ -1279,11 +1279,14 @@ impl Agent {
     }
 
     fn cancel_call(&mut self, fx: &mut Effects, call: ExecutionId, why: Cancelled) {
-        if let Some(Progress::Running { cancelled, .. }) = self.live.work.get_mut(&call)
-            && cancelled.is_none()
-        {
+        if let Some(Progress::Running { cancelled, .. }) = self.live.work.get_mut(&call) {
+            match cancelled {
+                None => fx.actions.push(Action::Cancel { call }),
+                // It already ends for a restart, but that wouldn't end what it leaves in the background.
+                Some(Cancelled::ForRestart) => {}
+                Some(Cancelled::ByUser) => return,
+            }
             *cancelled = Some(why);
-            fx.actions.push(Action::Cancel { call });
         }
     }
 

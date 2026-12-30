@@ -283,21 +283,28 @@ fn a_handover_doesnt_wait_for_a_command_either() {
 /// The command had just let go of its call when the user stopped the turn.
 #[test]
 fn a_stop_that_comes_a_little_late_still_counts() {
-    let mut rig = Rig::new();
-    rig.send(say(1, "delete it", Delivery::Queue)).unwrap();
-    rig.reply(vec![call("shell", "{}")]);
-    let delete = rig.check(false, None);
-    rig.send(say(2, "wait", Delivery::Steer)).unwrap();
-    rig.send(Input::Stop { turn: id(1) }).unwrap();
-    rig.ran(delete, goes_on(Background::Task));
-    assert_eq!(rig.stops(), Some(delete));
-    rig.end(delete, "Half of it.");
-    rig.wait(LATER);
-    assert!(rig.asks_nothing());
-    rig.send(say(3, "What's left?", Delivery::Queue)).unwrap();
-    let sent = rig.reply(vec![text("ok")]);
-    let last = sent.last().unwrap();
-    assert_eq!(last, "Sepulkit: Half of it. The user has stopped it.");
+    let before = [
+        say(2, "wait", Delivery::Steer),
+        // It was going to end anyway, for a restart.
+        Input::Interrupt,
+    ];
+    for input in before {
+        let mut rig = Rig::new();
+        rig.send(say(1, "delete it", Delivery::Queue)).unwrap();
+        rig.reply(vec![call("shell", "{}")]);
+        let delete = rig.check(false, None);
+        rig.send(input).unwrap();
+        rig.send(Input::Stop { turn: id(1) }).unwrap();
+        rig.ran(delete, goes_on(Background::Task));
+        assert_eq!(rig.stops(), Some(delete));
+        rig.end(delete, "Half of it.");
+        rig.wait(LATER);
+        assert!(rig.asks_nothing());
+        rig.send(say(3, "What's left?", Delivery::Queue)).unwrap();
+        let sent = rig.reply(vec![text("ok")]);
+        let last = sent.last().unwrap();
+        assert_eq!(last, "Sepulkit: Half of it. The user has stopped it.");
+    }
 }
 
 /// The agent has given up on it. Whatever it has left behind, nobody would know about it.
