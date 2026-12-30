@@ -34,7 +34,7 @@ pub use access::{Access, Ended, Program, Reach};
 use edit::{Edit, Write};
 use files::Permit;
 use read::Read;
-pub use shell::folder as shell_folder;
+pub use shell::{Commands, Look, folder as shell_folder};
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 
@@ -105,6 +105,12 @@ impl Tools {
     /// Always the same ones in the same order.
     pub fn all(&self) -> &Arc<[Arc<dyn Tool>]> {
         &self.all
+    }
+
+    /// The commands that go on although their calls have returned. They end with these tools at the
+    /// latest.
+    pub fn commands(&self) -> &Commands {
+        self.shell.commands()
     }
 
     /// Makes the next command start faster. Call this when one is likely to come soon, for example

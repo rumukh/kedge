@@ -5,7 +5,7 @@ use std::{
     ffi::{OsStr, OsString, c_void},
     io,
     marker::PhantomData,
-    mem::{self, size_of, size_of_val, zeroed},
+    mem::{size_of, size_of_val, zeroed},
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
@@ -53,8 +53,8 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, PIPE_SIZE,
-    Variables, keep,
+    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, MEASURE, PATIENCE, PAUSE,
+    PIPE_SIZE, Variables, Watch, keep,
 };
 
 mod job;
@@ -225,22 +225,28 @@ impl Running {
 
     /// Sends the program its message and waits until it has ended. Then ends what it left behind.
     ///
-    /// The first limit is for [`Progress::Starting`], and the second one begins after it. `output`
-    /// gets the output as it comes, and `None` when there's nothing new for a moment.
+    /// `longest_start` is for [`Progress::Starting`], and the limit of the watch begins after it.
     /// `progress` sees all notes so far.
     pub fn finish(
         mut self,
         message: &[u8],
-        limits: (Duration, Duration),
-        stop: &Stop,
+        longest_start: Duration,
         progress: impl Fn(&[u8]) -> Progress,
-        mut output: impl FnMut(Option<&[u8]>),
+        watch: Watch,
     ) -> io::Result<Finished> {
+        let Watch {
+            limit,
+            stop,
+            output,
+            used,
+        } = watch;
         let _ahead = Ahead::new();
         settle();
-        let mut deadline = Instant::now() + limits.0;
-        let mut is_starting = true;
+        let start_until = Instant::now() + longest_start;
+        // When its command has begun.
+        let mut begun = None;
         let mut next_look = Instant::now() + LOOK_INTERVAL;
+        let mut next_measure = Instant::now() + MEASURE;
         self.family.begin();
         let mut notes = Vec::new();
         let mut message = match self.message.take() {
@@ -256,12 +262,17 @@ impl Running {
         let mut end = loop {
             let now = Instant::now();
             let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
+            let deadline = begun.map_or(start_until, |begun| limit.end(begun));
             let is_over = deadline <= now;
             if next_look <= now {
                 // They'll be ended with the others anyway. But if this process is killed before
                 // that, only those that were found end with it.
                 self.family.look_for_strays(true);
                 next_look = Instant::now() + LOOK_INTERVAL;
+                if next_measure <= now {
+                    used(self.family.used());
+                    next_measure = now + MEASURE;
+                }
             }
             if is_due(next_output) {
                 next_output = None;
@@ -304,8 +315,8 @@ impl Running {
                     match progress(&notes) {
                         Progress::Starting => {}
                         Progress::Running { .. } => {
-                            if mem::take(&mut is_starting) {
-                                deadline = Instant::now() + limits.1;
+                            if begun.is_none() {
+                                begun = Some(Instant::now());
                                 self.go_ahead(false);
                             }
                         }

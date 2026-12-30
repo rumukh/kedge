@@ -6,6 +6,7 @@ use std::{
     io::{self, Write},
     mem,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,46 +15,55 @@ use std::{
 /// These are bytes and not characters, because that's closer to the number of tokens.
 const HALF: usize = 12_000;
 
+/// How much it gets of what comes after its call has returned. Nothing ever clears this from the
+/// conversation, and in most cases the end says how it went.
+const LAST: usize = 4_000;
+
 /// A message for a terminal, such as a title or a link, is hardly ever longer than this. If more is
 /// taken for one, it may just as well be a file with odd bytes in it.
 const LONGEST_MESSAGE: usize = 2_000;
 
-/// Nobody reads more than this, and a command that never stops writing would fill the disk.
-const LARGEST_FILE: u64 = 100 << 20;
+/// A command that never stops writing would fill the disk. So its beginning is kept, and then only the
+/// latest, in two files of this size that take turns.
+const LARGEST_FILE: u64 = 50 << 20;
 
 /// How often the user gets new output. More often only costs time.
 const LIVE_INTERVAL: Duration = Duration::from_millis(50);
 /// If more than this comes in between, the user only gets the end of it.
 const LIVE_AMOUNT: usize = 32 * 1024;
 
-pub struct Output<'a> {
+pub struct Output {
     cleaner: Cleaner,
     excerpt: Excerpt,
     file: Saved,
-    show: &'a dyn Fn(&str),
+    show: Arc<dyn Fn(&str) + Send + Sync>,
     unseen: String,
     shown: Option<Instant>,
+    /// When the command has last written something.
+    last: Instant,
 }
 
 pub struct Collected {
     pub text: String,
-    /// The file with everything, if the text doesn't have it.
+    /// The file with everything, if the text doesn't have it, or if somebody may still want it.
     pub file: Option<PathBuf>,
 }
 
-impl<'a> Output<'a> {
-    pub fn new(file: PathBuf, show: &'a dyn Fn(&str)) -> Self {
+impl Output {
+    pub fn new(file: PathBuf, show: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         Self {
             cleaner: Cleaner::default(),
             excerpt: Excerpt::default(),
-            file: Saved::new(file),
+            file: Saved::new(file, LARGEST_FILE),
             show,
             unseen: String::new(),
             shown: None,
+            last: Instant::now(),
         }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        self.last = Instant::now();
         self.file.write(bytes);
         let start = self.unseen.len();
         self.cleaner.push(bytes, &mut self.unseen);
@@ -81,95 +91,183 @@ impl<'a> Output<'a> {
         }
     }
 
-    pub fn finish(mut self) -> Collected {
+    /// How long the command has been silent.
+    pub fn silence(&self) -> Duration {
+        self.last.elapsed()
+    }
+
+    /// Where all of it is, in words, if it's [kept](Self::so_far).
+    pub fn place(&self) -> String {
+        self.file.place()
+    }
+
+    pub fn file(&self) -> &Path {
+        &self.file.path
+    }
+
+    /// What there is until now. The command goes on, and [`Self::finish`] returns the end of what comes
+    /// later. From now on, everything stays in the file.
+    pub fn so_far(&mut self) -> Collected {
+        self.file.keep();
+        self.collect(Excerpt::new(0, LAST))
+    }
+
+    pub fn finish(&mut self) -> Collected {
+        self.collect(Excerpt::default())
+    }
+
+    fn collect(&mut self, next: Excerpt) -> Collected {
         self.show();
-        let (mut head, left_out, tail) = self.excerpt.finish();
-        let hidden = self.cleaner.hidden;
-        if left_out.is_none() && hidden > LONGEST_MESSAGE {
-            if !head.is_empty() && !head.ends_with('\n') {
-                head.push('\n');
+        let (mut text, left_out, tail) = mem::replace(&mut self.excerpt, next).finish();
+        let hidden = mem::take(&mut self.cleaner.hidden);
+        let amount = match left_out {
+            Some(LeftOut { lines: 0, bytes }) => format!("{bytes} characters"),
+            Some(LeftOut { lines: 1, bytes }) => format!("1 line, {bytes} characters"),
+            Some(LeftOut { lines, bytes }) => format!("{lines} lines, {bytes} characters"),
+            None if hidden > LONGEST_MESSAGE => format!("{hidden} characters for a terminal"),
+            None => {
+                self.file.remove();
+                let file = self.file.path();
+                return Collected { text, file };
             }
-            let place = self.file.describe();
-            head.push_str(&format!(
-                "[... {hidden} characters for a terminal left out. {place} ...]\n"
-            ));
-            return Collected {
-                text: head,
-                file: self.file.path(),
-            };
-        }
-        let Some(LeftOut { lines, bytes }) = left_out else {
-            self.file.remove();
-            return Collected {
-                text: head,
-                file: None,
-            };
         };
-        let amount = match lines {
-            0 => format!("{bytes} characters"),
-            1 => format!("1 line, {bytes} characters"),
-            _ => format!("{lines} lines, {bytes} characters"),
-        };
-        let place = self.file.describe();
-        Collected {
-            text: format!("{head}\n[... {amount} left out. {place} ...]\n{tail}"),
-            file: self.file.path(),
+        let is_cut = left_out.is_some() || !text.ends_with('\n');
+        if is_cut && !text.is_empty() {
+            text.push('\n');
         }
+        text += &match self.file.is_kept {
+            // Whoever reads this gets to know that anyway.
+            true => format!("[... {amount} left out ...]\n"),
+            false => format!("[... {amount} left out. {} ...]\n", self.file.describe()),
+        };
+        let file = self.file.path();
+        text += &tail;
+        Collected { text, file }
     }
 }
 
 /// Keeps everything in a file from the first byte on, so that something is left if this process
 /// dies while a command runs.
 struct Saved {
+    /// Has the beginning.
     path: PathBuf,
+    /// How large a file may get.
+    largest: u64,
+    /// The one that's written to.
     file: Option<File>,
+    /// How much is in there.
     written: u64,
+    /// The beginning is complete, so what comes now goes into other files.
+    is_full: bool,
+    /// Even if nothing is missing in what somebody gets.
+    is_kept: bool,
     problem: Option<io::Error>,
 }
 
 impl Saved {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, largest: u64) -> Self {
         Self {
             path,
+            largest,
             file: None,
             written: 0,
+            is_full: false,
+            is_kept: false,
             problem: None,
         }
     }
 
+    /// From now on, there's a file, also if the command hasn't written anything yet.
+    fn keep(&mut self) {
+        self.is_kept = true;
+        self.write(b"");
+    }
+
     fn write(&mut self, bytes: &[u8]) {
-        if self.problem.is_some() || self.written >= LARGEST_FILE {
-            return;
-        }
-        if let Err(problem) = self.try_write(bytes) {
+        if self.problem.is_none()
+            && let Err(problem) = self.try_write(bytes)
+        {
             self.problem = Some(problem);
         }
     }
 
-    fn try_write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let file = match &mut self.file {
-            Some(file) => file,
-            None => {
-                if let Some(folder) = self.path.parent() {
-                    fs::create_dir_all(folder)?;
+    fn try_write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        loop {
+            let file = match &mut self.file {
+                Some(file) => file,
+                None => {
+                    if let Some(folder) = self.path.parent() {
+                        fs::create_dir_all(folder)?;
+                    }
+                    self.file.insert(File::create(&self.path)?)
                 }
-                self.file.insert(File::create(&self.path)?)
+            };
+            let room = usize::try_from(self.largest - self.written).unwrap_or(usize::MAX);
+            let (now, later) = bytes.split_at(bytes.len().min(room));
+            file.write_all(now)?;
+            self.written += now.len() as u64;
+            if later.is_empty() {
+                return Ok(());
             }
-        };
-        file.write_all(bytes)?;
-        self.written += bytes.len() as u64;
+            self.start_another()?;
+            bytes = later;
+        }
+    }
+
+    fn start_another(&mut self) -> io::Result<()> {
+        let latest = self.other("latest");
+        if self.is_full {
+            self.file = None;
+            // If that isn't possible, because somebody has it open, it just starts over.
+            let _ = fs::rename(&latest, self.other("before"));
+        } else if let Some(file) = &mut self.file {
+            // Whoever only looks at the end of this one would think that nothing happens any more.
+            let more = format!(
+                "\n[This file is full. The latest is in {}]\n",
+                latest.display()
+            );
+            file.write_all(more.as_bytes())?;
+        }
+        self.is_full = true;
+        self.file = Some(File::create(&latest)?);
+        self.written = 0;
         Ok(())
     }
 
+    fn other(&self, name: &str) -> PathBuf {
+        let first = self.path.file_stem().unwrap_or_default().display();
+        self.path.with_file_name(format!("{first}-{name}.txt"))
+    }
+
     fn describe(&self) -> String {
-        let path = self.path.display();
         match &self.problem {
             Some(problem) => format!("Saving the full output failed: {problem}"),
-            None if self.written >= LARGEST_FILE => {
-                format!("The first {} MB are in {path}", LARGEST_FILE >> 20)
-            }
-            None => format!("Full output: {path}"),
+            None => format!("Full output: {}", self.files()),
         }
+    }
+
+    fn place(&self) -> String {
+        match &self.problem {
+            Some(problem) => format!("Saving its output failed: {problem}"),
+            None => format!("Its output: {}", self.files()),
+        }
+    }
+
+    fn files(&self) -> String {
+        let first = self.path.display();
+        if !self.is_full {
+            return first.to_string();
+        }
+        let mut files = format!(
+            "{first} (the first {} MB), {} (the latest)",
+            self.largest >> 20,
+            self.other("latest").display()
+        );
+        let before = self.other("before");
+        if before.is_file() {
+            files += &format!(", {} (before that)", before.display());
+        }
+        files
     }
 
     fn path(&self) -> Option<PathBuf> {
@@ -177,7 +275,7 @@ impl Saved {
     }
 
     fn remove(&mut self) {
-        if self.file.take().is_some() {
+        if !self.is_kept && self.file.take().is_some() {
             // If it stays, it only takes up space until the session is deleted.
             let _ = fs::remove_file(&self.path);
         }
@@ -303,8 +401,9 @@ impl Cleaner {
 }
 
 /// The beginning and the end of a text of any length.
-#[derive(Default)]
 struct Excerpt {
+    /// How much there's room for at the beginning, and at the end.
+    most: (usize, usize),
     head: String,
     tail: String,
     /// The current line, because a `\r` can still take it back.
@@ -326,7 +425,24 @@ impl LeftOut {
     }
 }
 
+impl Default for Excerpt {
+    fn default() -> Self {
+        Self::new(HALF, HALF)
+    }
+}
+
 impl Excerpt {
+    fn new(head: usize, tail: usize) -> Self {
+        Self {
+            most: (head, tail),
+            head: String::new(),
+            tail: String::new(),
+            line: String::new(),
+            starts_again: false,
+            left_out: LeftOut::default(),
+        }
+    }
+
     fn push(&mut self, text: &str) {
         for piece in text.split_inclusive(['\n', '\r']) {
             let (content, end) = match piece.as_bytes().last() {
@@ -355,13 +471,13 @@ impl Excerpt {
     fn keep_line(&mut self) {
         let mut line = self.line.as_str();
         if self.tail.is_empty() {
-            let room = line.floor_char_boundary(HALF - self.head.len());
+            let room = line.floor_char_boundary(self.most.0 - self.head.len());
             self.head.push_str(&line[..room]);
             line = &line[room..];
         }
         self.tail.push_str(line);
         self.line.clear();
-        if self.tail.len() > 4 * HALF {
+        if self.tail.len() > 4 * self.most.1 {
             self.shorten_tail();
         }
     }
@@ -369,7 +485,7 @@ impl Excerpt {
     fn shorten_tail(&mut self) {
         let cut = self
             .tail
-            .ceil_char_boundary(self.tail.len().saturating_sub(HALF));
+            .ceil_char_boundary(self.tail.len().saturating_sub(self.most.1));
         self.left_out.add(&self.tail[..cut]);
         self.tail.drain(..cut);
     }
@@ -377,17 +493,18 @@ impl Excerpt {
     /// Returns everything, or the head, how much is missing, and the tail.
     fn finish(mut self) -> (String, Option<LeftOut>, String) {
         self.keep_line();
-        if self.left_out.bytes == 0 && self.head.len() + self.tail.len() <= 2 * HALF {
+        let (head, tail) = self.most;
+        if self.left_out.bytes == 0 && self.head.len() + self.tail.len() <= head + tail {
             self.head.push_str(&self.tail);
             return (self.head, None, String::new());
         }
         self.shorten_tail();
         // Whole lines are easier to read, unless that costs too much.
-        if let Some(end) = self.head.rfind('\n').filter(|end| *end > HALF / 4 * 3) {
+        if let Some(end) = self.head.rfind('\n').filter(|end| *end > head / 4 * 3) {
             self.left_out.add(&self.head[end + 1..]);
             self.head.truncate(end);
         }
-        if let Some(end) = self.tail.find('\n').filter(|end| *end < HALF / 4) {
+        if let Some(end) = self.tail.find('\n').filter(|end| *end < tail / 4) {
             self.left_out.add(&self.tail[..=end]);
             self.tail.drain(..=end);
         }
@@ -397,7 +514,7 @@ impl Excerpt {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::sync::Mutex;
 
     use super::*;
 
@@ -494,19 +611,23 @@ mod tests {
     fn the_file_only_stays_if_something_is_missing() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("new").join("out.txt");
-        let shown = RefCell::new(String::new());
-        let show = |text: &str| shown.borrow_mut().push_str(text);
+        let shown = Arc::new(Mutex::new(String::new()));
+        let new = || {
+            let shown = Arc::clone(&shown);
+            let show = move |text: &str| shown.lock().unwrap().push_str(text);
+            Output::new(path.clone(), Arc::new(show))
+        };
 
-        let mut output = Output::new(path.clone(), &show);
+        let mut output = new();
         output.push(b"short\r\n");
         assert_eq!(fs::read(&path).unwrap(), b"short\r\n", "it's there at once");
         let short = output.finish();
         assert_eq!((short.text.as_str(), short.file), ("short\n", None));
         assert!(!path.exists());
-        assert_eq!(shown.take(), "short\n");
+        assert_eq!(*shown.lock().unwrap(), "short\n");
 
         // It could be anything.
-        let mut output = Output::new(path.clone(), &show);
+        let mut output = new();
         output.push(b"a\x1b]");
         output.push(&b"b".repeat(5_000));
         let odd = output.finish();
@@ -517,12 +638,83 @@ mod tests {
         );
         assert!(odd.file.is_some() && path.exists());
 
-        let mut output = Output::new(path.clone(), &show);
+        let mut output = new();
         let long = b"\x1b[31mcolour\x1b[0m\r\n".repeat(10_000);
         output.push(&long);
         let collected = output.finish();
         assert_eq!(collected.file.as_deref(), Some(path.as_path()));
         assert!(collected.text.contains("left out. Full output: "));
         assert_eq!(fs::read(&path).unwrap(), long);
+    }
+
+    #[test]
+    fn what_comes_later_is_told_apart() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("out.txt");
+        let new = || Output::new(path.clone(), Arc::new(|_| {}));
+
+        // Somebody may look for the file before there's anything in it.
+        let mut output = new();
+        assert_eq!(output.so_far().text, "");
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert_eq!(output.place(), format!("Its output: {}", path.display()));
+        output.push(b"later\n");
+        let later = output.finish();
+        assert_eq!(later.text, "later\n");
+        assert_eq!(later.file.as_deref(), Some(path.as_path()));
+
+        // Of the rest, the end is enough.
+        let mut output = new();
+        output.push("early\n".repeat(10_000).as_bytes());
+        let early = output.so_far().text;
+        assert!(early.len() > HALF && early.contains(" left out ...]\nearly\n"));
+        output.push(format!("{}the end\n", "later\n".repeat(10_000)).as_bytes());
+        let later = output.finish().text;
+        assert!(later.starts_with("[... ") && later.len() < LAST + 100);
+        assert!(later.ends_with("later\nthe end\n") && !later.contains("early"));
+        let everything = fs::read_to_string(&path).unwrap();
+        assert_eq!(everything.lines().count(), 20_001);
+    }
+
+    #[test]
+    fn a_file_that_would_get_too_large_keeps_its_beginning_and_the_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("out.txt");
+        let mut saved = Saved::new(path.clone(), 1_000);
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        for number in 0..500 {
+            saved.write(format!("line {number:03}\n").as_bytes());
+        }
+        let (latest, before) = (saved.other("latest"), saved.other("before"));
+        let first = read(&path);
+        assert!(first.starts_with("line 000\n") && first.len() < 1_200);
+        let more = format!(
+            "\n[This file is full. The latest is in {}]\n",
+            latest.display()
+        );
+        assert!(first.ends_with(&more), "{first}");
+        let end = read(&before) + &read(&latest);
+        assert!(end.len() >= 1_000 && end.ends_with("line 498\nline 499\n"));
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+        let place = saved.place();
+        for file in [&path, &latest, &before] {
+            assert!(place.contains(&file.display().to_string()), "{place}");
+        }
+    }
+
+    /// The command goes on, and the agent hears that.
+    #[test]
+    fn a_full_disk_stops_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        // This looks like one: a file is where the folder should be.
+        fs::write(folder.path().join("a"), "").unwrap();
+        let path = folder.path().join("a").join("out.txt");
+        let mut output = Output::new(path, Arc::new(|_| {}));
+        output.push(b"first\n");
+        let so_far = output.so_far();
+        assert_eq!((so_far.text.as_str(), so_far.file), ("first\n", None));
+        assert!(output.place().starts_with("Saving its output failed: "));
+        output.push(b"second\n");
+        assert_eq!(output.finish().text, "second\n");
     }
 }

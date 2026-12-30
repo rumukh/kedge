@@ -7218,6 +7218,7 @@ version = "0.6.1"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures-util",
  "ignore",
  "image",
  "libc",
