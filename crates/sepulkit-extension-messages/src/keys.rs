@@ -22,7 +22,7 @@ const NAMED: [&str; 14] = [
 /// same extension can be used on both. A test of `sepulkit-desktop` finds out if this isn't right any
 /// more.
 const TAKEN: &str = "\
-    ctrl-a ctrl-shift-a ctrl-b ctrl-c alt-c ctrl-shift-d ctrl-e ctrl-shift-e ctrl-f ctrl-h ctrl-i \
+    ctrl-a ctrl-shift-a alt-a ctrl-b ctrl-c alt-c ctrl-shift-d ctrl-e ctrl-shift-e ctrl-f ctrl-h ctrl-i \
     ctrl-shift-i ctrl-k ctrl-shift-l ctrl-m ctrl-n ctrl-shift-n alt-n ctrl-o ctrl-shift-p ctrl-q \
     ctrl-shift-u ctrl-v ctrl-shift-v ctrl-x ctrl-shift-x ctrl-y alt-y ctrl-z ctrl-shift-z \
     ctrl-0 ctrl-= ctrl-[ ctrl-] ctrl-, ctrl-. ctrl-enter alt-enter alt-escape \
