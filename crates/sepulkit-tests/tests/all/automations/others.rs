@@ -2,6 +2,7 @@
 
 use std::process::Command;
 
+use ahp_types::state::{ResponsePart, Turn};
 use sepulkit_link::{AGENT_MARK, SESSION_MARK, WORK_MARK};
 
 use super::{
@@ -131,40 +132,104 @@ async fn the_limit_stops_everybody_who_works_for_a_run() {
     let run = ran(&mut client, "check", 1).await;
     let cost = about(&run).cost.unwrap().nanos;
     assert_eq!(cost, 1_000_000_000 + 4 * 20_000_000, "{run:?}");
+    // Nobody has even seen a failure where nothing was at work at the time.
     let own = talk_of(&run);
     client.open(&own, None).await;
     let turns = &client.chat(&own).turns;
-    assert!(turns.len() == 2 && turns.iter().all(is_complete));
+    let has_failed = |turn: &Turn| {
+        let mut parts = turn.response_parts.iter();
+        parts.any(|part| matches!(part, ResponsePart::Error(_)))
+    };
+    assert!(turns.len() == 2 && !turns.iter().any(has_failed));
 }
 
 /// The run was over in a moment, so nobody has to see its automation any more. But the agent that it has
-/// asked works for hours, and the next host knows that, too.
+/// asked works for hours, or hasn't even begun because it's busy, and the next host knows that, too.
 #[tokio::test(flavor = "multi_thread")]
 async fn another_agent_still_has_the_limit_when_the_run_is_over() {
+    for is_busy in [false, true] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host();
+        let mut client = follow(&rig).await;
+        rig.hold("ask");
+        rig.hold("look");
+        let ask = prompt("Ask", &[runs("ask"), say("It's at work.")]);
+        let mut ask = define(&rig, "Ask", "today at 9:00", &ask);
+        extra(&mut ask, |it| it.limit = Some(1));
+        add(&client, "ask", ask).await.unwrap();
+        set_clock(&rig, &at("08:59:59"));
+        rig.command("ask").await;
+        let asked = if is_busy {
+            let own = prompt("Work", &[runs("look"), say("That's mine.")]);
+            fine(&end(start(&mut rig.sepulkit(&[
+                "new",
+                "--id",
+                OTHER,
+                "--no-wait",
+                &own,
+            ]))));
+            rig.command("look").await;
+            let text = prompt("Look at it", &[much(), say("Never.")]);
+            start(&mut agent(&rig, "ask", None, &["prompt", OTHER, &text]))
+        } else {
+            let steps = [runs("look"), much(), say("Never.")];
+            start(&mut asks(&rig, "ask", &steps))
+        };
+        rig.command("look").await;
+        eventually("the other agent", || async {
+            let run = saved(&rig, "ask")?["runs"][0].take();
+            run["helpers"].as_array().map(drop)
+        })
+        .await;
+        rig.release("ask");
+        let is_gone = |it: &Follower| find(it, "ask").is_none().then_some(());
+        client.until("the end of the run", is_gone).await;
+        settle(&mut client).await;
+        assert!(saved(&rig, "ask").is_some());
+
+        rig.kill_host();
+        rig.start_host();
+        stops_at_limit(&end(asked), "Ask");
+        let is_gone = || async { saved(&rig, "ask").is_none().then_some(()) };
+        eventually("the end of all of it", is_gone).await;
+    }
+}
+
+/// The other agent couldn't go on, and whoever has asked it has to see to that. The session is free for
+/// everybody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_of_another_agent_holds_up_nobody() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
-    rig.start_host();
+    rig.start_host_with(&[(RETRIES, "0")]);
     let mut client = follow(&rig).await;
-    rig.hold("ask");
-    rig.hold("look");
-    let ask = prompt("Ask", &[runs("ask"), say("It's at work.")]);
-    let mut ask = define(&rig, "Ask", "today at 9:00", &ask);
-    extra(&mut ask, |it| it.limit = Some(1));
-    add(&client, "ask", ask).await.unwrap();
+    rig.hold("tests");
+    let check = define(
+        &rig,
+        "Check",
+        "every hour",
+        &leaves("tests", [say("It runs.")]),
+    );
+    add(&client, "check", check).await.unwrap();
     set_clock(&rig, &at("08:59:59"));
-    rig.command("ask").await;
-    let steps = [runs("look"), much(), say("Never.")];
-    let asked = start(&mut asks(&rig, "ask", &steps));
-    rig.command("look").await;
-    rig.release("ask");
-    let is_gone = |it: &Follower| find(it, "ask").is_none().then_some(());
-    client.until("the end of the run", is_gone).await;
-    settle(&mut client).await;
-    assert!(saved(&rig, "ask").is_some());
-
-    rig.kill_host();
-    rig.start_host();
-    stops_at_limit(&end(asked), "Ask");
-    let is_gone = || async { saved(&rig, "ask").is_none().then_some(()) };
-    eventually("the end of all of it", is_gone).await;
+    waits_for(&mut client, "check", Some(Waits::Command)).await;
+    let fails = Step {
+        fail: 1,
+        error: Some(script::Failure::Connection),
+        ..say("Never.")
+    };
+    let failed = end(start(&mut asks(&rig, "check", &[fails])));
+    assert_ne!(failed.code, 0, "{failed:?}");
+    let look = prompt("Look", &[say("Nothing new.")]);
+    let other = Talk::named(OTHER);
+    let look = define_in(&rig, &other, "Look", "every day at 9:10", &look);
+    add(&client, "look", look).await.unwrap();
+    set_clock(&rig, &at("09:09:59"));
+    is_result(&ran(&mut client, "look", 1).await, "Nothing new.", 1);
+    waits_for(&mut client, "check", Some(Waits::Command)).await;
+    // It can still be asked once more.
+    let again = prompt("Once more", &[say("It's fine.")]);
+    let again = ["prompt", OTHER, &again];
+    fine(&end(start(&mut agent(&rig, "check", None, &again))));
 }
