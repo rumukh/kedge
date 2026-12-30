@@ -481,6 +481,8 @@ impl Frame {
                 self.make(key, chat, saved, window, cx)
             }
         };
+        // If there's a list, it was about the one before.
+        self.picker = None;
         self.show(pane, window, cx);
         self.focus_pane(window, cx);
     }
