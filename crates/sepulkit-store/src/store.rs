@@ -13,9 +13,9 @@ use std::{
 };
 
 use sepulkit_core::{
-    agent::{Agent, Output, Setup, Status},
+    agent::{Agent, Output, Saved, Setup, Status},
     blob::{BlobId, Blobs},
-    id::SessionId,
+    id::{ExecutionId, SessionId},
     time::Timestamp,
 };
 
@@ -156,10 +156,25 @@ impl Store {
         setup: Setup,
         now: Timestamp,
     ) -> Result<(Session, Output), StoreError> {
+        self.session_with(id, setup, now, Vec::new())
+    }
+
+    /// The same if some of what this session has left in the background is still there, because the last
+    /// host has handed it over, see [`Saved::alive`](sepulkit_core::agent::Saved::alive).
+    pub fn session_with(
+        &self,
+        id: SessionId,
+        setup: Setup,
+        now: Timestamp,
+        alive: Vec<ExecutionId>,
+    ) -> Result<(Session, Output), StoreError> {
         let ticket = self.reserve(id)?;
         let result = self.open_file(id).and_then(|file| {
             let (info, _) = crate::file::read_info(file.db())?.ok_or(StoreError::NotFound)?;
-            let saved = file.saved()?;
+            let saved = Saved {
+                alive,
+                ..file.saved()?
+            };
             let (agent, step) = Agent::restore(id, saved, setup, self.seed(), now)
                 .map_err(|error| StoreError::Damaged(error.to_string()))?;
             Ok((file, info, agent, step))

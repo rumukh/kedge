@@ -211,6 +211,9 @@ pub struct TakenBackIn {
     /// How many commands were cancelled or didn't start, because the device had approved them.
     #[serde(default)]
     pub approvals: u32,
+    /// How many went on in the background and were stopped, because the device had set them going.
+    #[serde(default)]
+    pub background: u32,
     /// The agent had brought in another version of Sepulkit in that turn, this one. The change is
     /// called off.
     #[serde(default, skip_serializing_if = "Option::is_none")]

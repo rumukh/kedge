@@ -495,6 +495,7 @@ fn describe_losses(name: &str, taken: Option<&TakenBack>) -> Vec<String> {
             turn,
             prompts,
             approvals,
+            background,
             change,
         } = session;
         let count = |count: u32, one: &str, more: &str| match count {
@@ -513,6 +514,11 @@ fn describe_losses(name: &str, taken: Option<&TakenBack>) -> Vec<String> {
                 *approvals,
                 "1 command that it had approved was stopped",
                 "commands that it had approved were stopped",
+            ),
+            count(
+                *background,
+                "1 command in the background was stopped",
+                "commands in the background were stopped",
             ),
             (change.as_ref())
                 .map(|version| format!("Sepulkit doesn't change to its version {version}")),
@@ -676,12 +682,14 @@ mod tests {
             turn,
             prompts,
             approvals,
+            background: 0,
             change: None,
         };
         taken.sessions = vec![
             session("Fix it", true, 2, 0),
             session("Fine.\nNothing of it was running", false, 1, 1),
             TakenBackIn {
+                background: 2,
                 change: Some("20261228-ab12cd3".into()),
                 ..session("Better", true, 0, 0)
             },
@@ -694,8 +702,8 @@ mod tests {
              Fix it (1a2b3c4d): the agent was stopped, 2 waiting prompts were removed\n  \
              Fine. Nothing of it was running (1a2b3c4d): 1 waiting prompt was removed, 1 command \
              that it had approved was stopped\n  \
-             Better (1a2b3c4d): the agent was stopped, Sepulkit doesn't change to its version \
-             20261228-ab12cd3"
+             Better (1a2b3c4d): the agent was stopped, 2 commands in the background were stopped, \
+             Sepulkit doesn't change to its version 20261228-ab12cd3"
         );
         assert!(describe_losses("laptop", None).is_empty());
     }

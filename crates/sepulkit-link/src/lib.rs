@@ -17,6 +17,7 @@
 //! - [`save`]: small files that several programs change.
 //! - [`text`]: text that comes from somewhere else.
 //! - [`versions`]: what a host says about its version, and how it changes to another one.
+//! - [`web`]: a search, and pages as text.
 //! - [`when`]: times at which something happens by itself, in words and as cron expressions.
 //!
 //! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
@@ -38,6 +39,7 @@ pub mod remote;
 pub mod save;
 pub mod text;
 pub mod versions;
+pub mod web;
 pub mod when;
 #[cfg(windows)]
 mod windows;

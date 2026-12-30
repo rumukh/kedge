@@ -274,6 +274,30 @@ fn an_automation_can_go_on_in_a_session() {
     assert!(shown.contains(", with scripted-large\n"), "{shown}");
 }
 
+/// The run isn't over when its agent only waits for something.
+#[test]
+fn whoever_waits_for_a_run_sees_all_of_it() {
+    let rig = Rig::with_host();
+    rig.hold("tests");
+    let steps = [
+        call("run", json!({ "id": "tests", "background": "task" })),
+        say("I'm testing."),
+        say("All are green."),
+    ];
+    let tests = prompt("Test it", &steps);
+    automation(&rig, &["add", "Tests", "--when", "every hour", &tests]);
+    let running = start(&mut rig.sepulkit(&["automation", "run", "Tests"]));
+    crate::rig::wait_until("the end of the first turn", || {
+        let expected = "\n  Its agent waits for a command in the background, and goes on by itself when that \
+                        has ended.";
+        automation(&rig, &[]).contains(expected)
+    });
+    rig.release("tests");
+    let done = end(running);
+    let expected = (0, "I'm testing.\n\nAll are green.\n\n");
+    assert_eq!((done.code, &*done.out), expected, "{done:?}");
+}
+
 /// An agent tries out what it has set up for later. That goes on in its own session, and there, its own
 /// turn has to end first.
 #[tokio::test(flavor = "multi_thread")]

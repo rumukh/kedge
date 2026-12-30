@@ -82,6 +82,9 @@ pub struct ToolContext {
     pub blobs: Arc<dyn Blobs>,
     /// When this fires, stop everything the call has started, then return what there is.
     pub cancel: CancellationToken,
+    /// When this fires, nobody can wait for the call any longer. If it can, it returns what there is by
+    /// now, and the rest goes on [in the background](ToolOutcome::background). All others ignore this.
+    pub detach: CancellationToken,
     /// Shows output to the user while the call runs. It's neither saved nor sent to the model.
     pub live_output: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -96,4 +99,20 @@ pub struct ToolOutcome {
     /// What the tool wants to remember for its next call in this session, such as the current
     /// folder of the shell. `None` leaves it as it was.
     pub state: Option<Value>,
+    /// Something that this call has started goes on without it. Its end comes later, as
+    /// [`Input::BackgroundEnded`](crate::agent::Input::BackgroundEnded).
+    pub background: Option<Background>,
+}
+
+/// What goes on in the background after its call has returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Background {
+    /// It stays until somebody stops it. If it ends all the same, the agent hears that together with its
+    /// next request.
+    Server,
+    /// It comes to an end, and the agent waits for that. So its end wakes the agent.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Task,
 }

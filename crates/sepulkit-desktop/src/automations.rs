@@ -211,7 +211,9 @@ impl About {
                         "It can't reach the model at the moment. It tries again by itself.",
                     ),
                     (Some(Waits::Trouble), _) => works(State::Asks, Waits::Trouble.words()),
-                    (Some(Waits::Turn), _) => works(State::Works, Waits::Turn.words()),
+                    (Some(waits @ (Waits::Turn | Waits::Command)), _) => {
+                        works(State::Works, waits.words())
+                    }
                     (None, Some(State::Asks)) => {
                         let since = since(session.map(|session| session.changed), now);
                         needs_you(&format!(

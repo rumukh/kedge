@@ -71,6 +71,7 @@ fn show(session: &mut Session, blob: BlobId) {
         model: None,
         extra: Value::Null,
         by: None,
+        ended: None,
     };
     session.handle(NOW, Input::Prompt(prompt)).unwrap();
 }
@@ -111,6 +112,7 @@ fn import_with(
             }],
             state: None,
             by: None,
+            background: None,
             left_out: LeftOut::default(),
         })
     });

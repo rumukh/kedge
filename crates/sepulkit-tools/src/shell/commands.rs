@@ -7,12 +7,11 @@ use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    Command, FireOnDrop, Interpreter, LANGUAGE, OwnPrograms, Shell, Trouble, meaning, output,
-};
+use super::{Command, Interpreter, LANGUAGE, OwnPrograms, Shell, Trouble, meaning, output};
 use crate::{
     Automations, KnownAutomations,
-    process::{End, Stop},
+    access::FireOnDrop,
+    process::{End, Limit, Stop, Watch},
 };
 
 /// In bytes. Whoever only looks for news doesn't need more.
@@ -91,7 +90,7 @@ impl Commands {
             variables: &variables,
         };
         let (mut bytes, mut is_too_long) = (Vec::new(), false);
-        let ran = self.interpreter.run(&command, limit, stop, |more| {
+        let mut take = |more: Option<&[u8]>| {
             let more = more.unwrap_or_default();
             if bytes.len() + more.len() > LARGEST {
                 is_too_long = true;
@@ -99,7 +98,14 @@ impl Commands {
             } else {
                 bytes.extend_from_slice(more);
             }
-        });
+        };
+        let watch = Watch {
+            limit: &Limit::new(Some(limit)),
+            stop,
+            output: &mut take,
+            used: &|_| {},
+        };
+        let ran = self.interpreter.run(&command, watch, &|| {});
         let printed = output::plain(&bytes);
         if is_too_long {
             let most = LARGEST / 1024;

@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["spikes", "crates/sepulkit-builder"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT OR Apache-2.0"
@@ -56,10 +56,12 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
+encoding_rs = "0.8"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Later versions of the two have to be tried first, see docs/gates/typing-streaming.md.
 gpui = "=0.3.0"
+html5gum = { version = "0.9", default-features = false }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre", "x11"] }
 if-addrs = "0.16"
 ignore = "0.4.35"

@@ -210,6 +210,7 @@ impl SessionFile {
         Ok(Saved {
             prompts: self.prompts()?,
             entries: self.entries(first.unwrap_or(0))?,
+            alive: Vec::new(),
         })
     }
 
@@ -506,6 +507,7 @@ fn belongs_to_turn(record: &Record) -> bool {
             | Record::PromptAccepted(_)
             | Record::PromptRemoved { .. }
             | Record::PromptsOrdered { .. }
+            | Record::BackgroundEnded { .. }
             | Record::Refreshed { .. }
     )
 }

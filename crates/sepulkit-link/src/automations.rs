@@ -194,6 +194,8 @@ pub enum Waits {
     /// Somebody has stopped the agent of its session, or it has failed, and prompts are waiting there. They
     /// only go on when the user wants that.
     User,
+    /// Its agent has left something in the background, and goes on when that has ended.
+    Command,
     /// Something is out of order, such as the connection to the model. It tries again by itself.
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]
@@ -208,6 +210,10 @@ impl Waits {
             Self::User => {
                 "It waits for you: in its session, the agent was stopped or has failed, and prompts are \
                  waiting there."
+            }
+            Self::Command => {
+                "Its agent waits for a command in the background, and goes on by itself when that has \
+                 ended."
             }
             Self::Trouble => {
                 "Something is out of order, such as the connection to the model. It tries again by \

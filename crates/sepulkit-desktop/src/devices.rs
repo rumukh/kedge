@@ -163,6 +163,11 @@ fn what_has_ended(it: &TakenBackIn) -> String {
             "a command that it had approved was stopped",
             "commands that it had approved were stopped",
         ),
+        count(
+            it.background,
+            "a command in the background was stopped",
+            "commands in the background were stopped",
+        ),
         it.change.as_deref().map(|version| {
             let version = safe::line(version);
             format!("Sepulkit doesn't change to its version {version}")
@@ -249,6 +254,7 @@ mod tests {
             turn,
             prompts,
             approvals,
+            background: prompts,
             change: turn.then(|| "0.2.0".into()),
         };
         taken.sessions = vec![
@@ -258,13 +264,15 @@ mod tests {
         let ended = Ended::from(&taken);
         let lines = ended.sessions.iter();
         let lines: Vec<_> = lines.map(|it| (&*it.title, &*it.what)).collect();
-        let second = "a waiting prompt was removed, a command that it had approved was stopped";
+        let second = "a waiting prompt was removed, a command that it had approved was stopped, \
+                      a command in the background was stopped";
         assert_eq!(
             lines,
             [
                 (
                     "Fix it",
                     "the agent was stopped, 2 waiting prompts were removed, \
+                     2 commands in the background were stopped, \
                      Sepulkit doesn't change to its version 0.2.0"
                 ),
                 ("Two ⏎ lines", second),

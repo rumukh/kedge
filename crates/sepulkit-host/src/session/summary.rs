@@ -16,7 +16,7 @@ use ahp_types::{
 use sepulkit_core::{agent::Status, id::SessionId};
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
-    extension::{self, ImportClient, ImportExtra, SessionExtra},
+    extension::{self, ImportClient, ImportExtra, InBackground, SessionExtra},
     files,
 };
 use sepulkit_store::{Listed, SessionInfo, Store};
@@ -257,6 +257,17 @@ pub fn summary(
     }
 }
 
+/// Only open sessions have something there.
+pub fn add_background(summary: &mut SessionSummary, background: Vec<InBackground>) {
+    if !background.is_empty() {
+        let extra = extension::from_meta::<SessionExtra>(summary.meta.as_ref());
+        summary.meta = extension::to_meta(&SessionExtra {
+            background,
+            ..extra.unwrap_or_default()
+        });
+    }
+}
+
 pub fn import(info: &SessionInfo, source: &Source) -> ImportExtra {
     ImportExtra {
         from: source.from.clone(),
@@ -347,11 +358,11 @@ pub fn changes(old: &SessionSummary, new: &SessionSummary) -> Option<PartialSess
     let mut changes = PartialSessionSummary {
         title: news(&old.title, &new.title),
         status: news(&old.status, &new.status),
-        // Nothing stands for no change, so it takes an empty text to clear it.
+        // Nothing stands for no change, so it takes something empty to clear one of these.
         activity: news(&old.activity, &new.activity).map(Option::unwrap_or_default),
+        meta: news(&old.meta, &new.meta).map(Option::unwrap_or_default),
         project: news(&old.project, &new.project).flatten(),
         working_directories: news(&old.working_directories, &new.working_directories).flatten(),
-        meta: news(&old.meta, &new.meta).flatten(),
         chats: news(&old.chats, &new.chats).flatten(),
         ..PartialSessionSummary::default()
     };

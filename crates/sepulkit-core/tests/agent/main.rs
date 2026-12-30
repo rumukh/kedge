@@ -1,6 +1,7 @@
 //! What the loop does, one situation at a time. Random combinations of all this are in
 //! `sepulkit-store/tests/simulation`.
 
+mod background;
 mod context;
 mod keep;
 mod said;
@@ -82,6 +83,7 @@ fn say(number: u128, text: &str, delivery: Delivery) -> Input {
         model: None,
         extra: json!({ "number": number }),
         by: None,
+        ended: None,
     })
 }
 
@@ -158,7 +160,7 @@ impl Rig {
             return answer;
         }
         // Whoever reads the log now must know exactly as much.
-        let (restored, _) = self.restored();
+        let (restored, _) = self.restored(self.alive());
         let running = |agent: &Agent| agent.saved_state()["calls"].to_string();
         if !running(&self.agent).contains("Started") {
             assert_eq!(restored.saved_state(), self.agent.saved_state());
@@ -171,7 +173,13 @@ impl Rig {
         lines.map(|it| serde_json::from_str(it).unwrap()).collect()
     }
 
-    fn restored(&self) -> (Agent, sepulkit_core::agent::Step) {
+    fn alive(&self) -> Vec<ExecutionId> {
+        let all = self.agent.background().iter();
+        all.map(|it| it.call).collect()
+    }
+
+    /// `alive` is what still goes on in the background.
+    fn restored(&self, alive: Vec<ExecutionId>) -> (Agent, sepulkit_core::agent::Step) {
         let entries = self.entries();
         let mut prompts: Vec<KnownPrompt> = Vec::new();
         for entry in &entries {
@@ -197,6 +205,7 @@ impl Rig {
         let saved = Saved {
             prompts,
             entries: entries[last_stretch.unwrap_or(0)..].to_vec(),
+            alive,
         };
         Agent::restore(SESSION, saved, self.setup.clone(), 8, self.now).unwrap()
     }
@@ -209,7 +218,17 @@ impl Rig {
 
     /// The same, but the new host may do something before the agent goes on.
     fn crash_and_look(&mut self) {
-        let (agent, step) = self.restored();
+        self.start_again(Vec::new());
+    }
+
+    /// Another host takes over, together with what goes on in the background.
+    fn hand_over(&mut self) {
+        self.start_again(self.alive());
+        self.send(Input::Release).unwrap();
+    }
+
+    fn start_again(&mut self, alive: Vec<ExecutionId>) {
+        let (agent, step) = self.restored(alive);
         self.agent = agent;
         self.save(&step.records);
         self.events = step.output.events;
@@ -544,7 +563,9 @@ fn what_runs_side_by_side_ends_before_a_new_prompt() {
             "User: wait"
         ]
     );
-    assert!(rig.actions.is_empty(), "{:?}", rig.actions);
+    // They were told that nobody waits any more, but they can't do anything about that.
+    let is_detach = |action: &Action| matches!(action, Action::Detach { .. });
+    assert!(rig.actions.iter().all(is_detach), "{:?}", rig.actions);
 }
 
 #[test]
@@ -1891,7 +1912,7 @@ fn what_a_lost_device_has_sent_ends_and_the_rest_goes_on() {
         let expected = UnderWay {
             prompts: vec![id(2), id(5)],
             turn: Some(id(1)),
-            calls: Vec::new(),
+            ..UnderWay::default()
         };
         assert_eq!(rig.take_back(LOST), expected);
         match dies {

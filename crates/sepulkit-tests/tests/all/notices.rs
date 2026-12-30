@@ -122,6 +122,29 @@ async fn everything_that_needs_the_user_is_said_once() {
     assert!(count <= 8, "it has said {count} things");
 }
 
+/// It goes on when that has ended, and has more to say then. A server is something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_waits_for_something_isnt_done() {
+    let rig = Rig::with_host();
+    let (mut client, mut phone) = (rig.client().await, phone(&rig).await);
+    let talk = client.new_session(&rig).await;
+    let start = |id: &str, kind: &str| {
+        rig.hold(id);
+        call("run", json!({ "id": id, "background": kind }))
+    };
+    let steps = [
+        start("server", "server"),
+        start("tests", "task"),
+        say("They run."),
+        say("They've passed."),
+    ];
+    client.ask(&talk, &prompt("Test it", &steps)).await;
+    sleep(LATER).await;
+    assert_eq!(said(&phone).len(), 1, "only the start");
+    rig.release("tests");
+    until(&mut phone, &[(NeedKind::Done, "They've passed.")]).await;
+}
+
 /// Somebody sits at the computer and sees everything that happens. Their phone stays silent.
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_hears_of_what_was_seen_at_once() {

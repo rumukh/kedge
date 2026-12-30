@@ -10,7 +10,10 @@ use std::{
 use async_trait::async_trait;
 use sepulkit_core::{agent::Limits, model::ModelErrorKind};
 use sepulkit_instructions::UserFolders;
-use sepulkit_link::place::{DATA, Own, PROGRAMS, Place};
+use sepulkit_link::{
+    place::{DATA, Own, PROGRAMS, Place},
+    web::{Found, FoundPage},
+};
 use sepulkit_models::{
     Provider,
     copilot::{self, Copilot, DeviceCode, Options, SignInSource},
@@ -20,7 +23,8 @@ use sepulkit_supervisor::run::own_folder;
 use sepulkit_tools::Tools;
 
 use crate::{
-    Account, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, PATIENCE, Parts, Programs, SignedIn, User, start,
+    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, PATIENCE, Parts, Programs, Search,
+    SignedIn, User, start,
 };
 
 pub fn main() -> ExitCode {
@@ -37,6 +41,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     options.runtime = env::var_os("SEPULKIT_COPILOT_RUNTIME").map(Into::into);
     let copilot = Copilot::with_options(options);
     let models = Provider::new(copilot.clone(), store.blobs());
+    let search = copilot::Search::new(copilot.clone());
 
     let own = own_files(&place.folder);
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
@@ -51,8 +56,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         look_at_clock: LOOK_AT_CLOCK,
         models: Arc::new(models.map_err(|error| error.message)?),
         account: Arc::new(CopilotAccount(copilot)),
+        search: Arc::new(CopilotSearch(search.map_err(|error| error.message)?)),
         first_use: FIRST_USE,
         tools: tools.all().to_vec(),
+        ongoing: tools.ongoing().clone(),
         shell: tools.shell(),
         copilot: sepulkit_import::home(),
         user_folders,
@@ -64,6 +71,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         limits: Limits::default(),
         linger: LINGER,
         patience: PATIENCE,
+        forget: FORGET,
         keep_content: KEEP_CONTENT,
     })
 }
@@ -133,6 +141,26 @@ impl Account for CopilotAccount {
 
     async fn sign_out(&self) -> Result<bool, String> {
         self.0.sign_out().await.map_err(|error| error.message)
+    }
+}
+
+struct CopilotSearch(copilot::Search);
+
+#[async_trait]
+impl Search for CopilotSearch {
+    async fn find(&self, question: &str) -> Result<Found, String> {
+        let found = self.0.find(question).await.map_err(|error| error.message)?;
+        let page = |page: copilot::FoundPage| FoundPage {
+            title: page.title,
+            address: page.address,
+            changed: page.changed,
+            seen: page.seen,
+            text: page.text,
+        };
+        Ok(Found {
+            pages: found.pages.into_iter().map(page).collect(),
+            other: found.other,
+        })
     }
 }
 

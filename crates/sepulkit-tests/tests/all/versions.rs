@@ -260,6 +260,43 @@ async fn the_user_decides_about_commands_that_take_long() {
 }
 
 /// Whoever knows it already doesn't have to wait for the question.
+/// Hours of work could be lost, so somebody has to agree to that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_decides_about_what_goes_on_in_the_background() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let variables = [(PATIENCE, "1000")];
+    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+    let talk = client.new_session(&rig).await;
+    rig.hold("film");
+    let film = call("run", json!({ "id": "film", "background": "task" }));
+    let steps = [film, say("It takes hours."), say("I'll start it again.")];
+    client.ask(&talk, &prompt("Render it", &steps)).await;
+    rig.command("film").await;
+
+    let id = client.want("second", None).await;
+    let asked = client.is_asked().await;
+    assert_eq!(asked.commands.len(), 1);
+    assert_eq!(asked.commands[0].title, "Start film");
+    assert_eq!(asked.commands[0].session, talk.session);
+    client.decide(id, Decision::Interrupt).await;
+    assert_eq!(client.end(id).await.problem, None);
+    let turn = client.until("what follows from that", |it| {
+        it.chat(&talk).turns.get(1).cloned()
+    });
+    let turn = turn.await;
+    assert_eq!(text(&turn), "I'll start it again.");
+    assert!(
+        turn.message.text.contains("because Sepulkit had to end"),
+        "{turn:?}"
+    );
+    assert_eq!(rig.ledger()["film"], (1, 0));
+    assert_eq!(client.version(), "second");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_can_decide_before_anyone_asks() {
     let rig = Rig::supervised();

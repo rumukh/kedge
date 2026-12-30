@@ -19,7 +19,10 @@ use ahp_types::{
     },
 };
 use sepulkit_core::id::SessionId;
-use sepulkit_link::attention::{Attention, MOST_NEEDS, Need, NeedKind};
+use sepulkit_link::{
+    attention::{Attention, MOST_NEEDS, Need, NeedKind},
+    extension::{self, SessionExtra},
+};
 use sepulkit_store::{Listed, Store, StoreError};
 use tokio::time::sleep;
 
@@ -178,6 +181,11 @@ pub fn need(
     running: Option<&ActiveTurn>,
 ) -> Option<Need> {
     let kind = kind(summary.status)?;
+    let extra = extension::from_meta::<SessionExtra>(summary.meta.as_ref());
+    if kind == NeedKind::Done && extra.is_some_and(|it| it.will_go_on()) {
+        // Something still runs in the background, and the agent will say how that has ended.
+        return None;
+    }
     let (id, at, text) = match kind {
         NeedKind::Asks => {
             // If there are several, the last one is the newest.

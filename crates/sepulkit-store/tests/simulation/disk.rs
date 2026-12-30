@@ -6,7 +6,7 @@ use sepulkit_core::{
     agent::{
         Agent, Entry, Input, KnownPrompt, ModelChoice, Output, Record, Saved, Setup, Step, Turn,
     },
-    id::{GrantId, PromptId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Part, UserMessage},
     time::Timestamp,
 };
@@ -19,13 +19,15 @@ pub const SESSION: SessionId = SessionId(Uuid::from_u128(0x5e55));
 pub trait Disk {
     type Session: SavedSession;
 
-    /// A host starts. The first one creates the session, with this model.
+    /// A host starts. The first one creates the session, with this model. It has taken these over from
+    /// the last one.
     fn open(
         &mut self,
         model: &ModelChoice,
         setup: Setup,
         seed: u64,
         now: Timestamp,
+        alive: Vec<ExecutionId>,
     ) -> (Self::Session, Output);
 
     /// All records from this one on, counted from zero.
@@ -69,6 +71,10 @@ pub enum Sabotage {
     TrustsForever,
     /// The agent doesn't hear that the user has changed their mind about the folder.
     KeepsOldRules,
+    /// That something has ended in the background isn't saved.
+    ForgetsEnds,
+    /// It thinks that everything still goes on in the background after a crash.
+    SeesGhosts,
 }
 
 /// A log in memory. It goes through JSON like on a real disk.
@@ -98,7 +104,8 @@ impl Memory {
                     self.log.borrow().len().is_multiple_of(3)
                 }
                 (Record::CallEnded(ended), Sabotage::LosesResults) => ended.parts.len() == 1,
-                (Record::CallStarted { .. }, Sabotage::ActsFirst) => true,
+                (Record::CallStarted { .. }, Sabotage::ActsFirst)
+                | (Record::BackgroundEnded { .. }, Sabotage::ForgetsEnds) => true,
                 _ => false,
             };
             if !is_lost {
@@ -109,7 +116,7 @@ impl Memory {
         step.output
     }
 
-    fn saved(&self) -> Saved {
+    fn saved(&self, mut alive: Vec<ExecutionId>) -> Saved {
         let mut entries = self.log(0);
         match self.sabotage {
             Sabotage::RunsAgain => {
@@ -137,6 +144,9 @@ impl Memory {
         let mut prompts: Vec<KnownPrompt> = Vec::new();
         for entry in &entries {
             match &entry.record {
+                Record::CallEnded(ended) if self.sabotage == Sabotage::SeesGhosts => {
+                    alive.push(ended.call);
+                }
                 Record::PromptAccepted(prompt) => {
                     prompts.retain(|known| known.id != prompt.id);
                     prompts.push(KnownPrompt {
@@ -157,6 +167,7 @@ impl Memory {
         Saved {
             prompts,
             entries: entries.split_off(first),
+            alive,
         }
     }
 }
@@ -170,11 +181,12 @@ impl Disk for Memory {
         setup: Setup,
         seed: u64,
         now: Timestamp,
+        alive: Vec<ExecutionId>,
     ) -> (MemorySession, Output) {
         let (agent, step) = if self.log.borrow().is_empty() {
             Agent::new(SESSION, model.clone(), setup, seed, now)
         } else {
-            Agent::restore(SESSION, self.saved(), setup, seed, now).unwrap()
+            Agent::restore(SESSION, self.saved(alive), setup, seed, now).unwrap()
         };
         let output = self.save(step);
         let disk = self.clone();
@@ -281,6 +293,7 @@ impl Disk for Files {
         setup: Setup,
         seed: u64,
         now: Timestamp,
+        alive: Vec<ExecutionId>,
     ) -> (FileSession, Output) {
         self.store = None;
         let store = Store::open_for_simulation(self.folder.path(), seed).unwrap();
@@ -295,7 +308,7 @@ impl Disk for Files {
             let nothing = session.save_again().unwrap();
             (session, nothing)
         } else {
-            store.session(SESSION, setup, now).unwrap()
+            store.session_with(SESSION, setup, now, alive).unwrap()
         };
         self.store = Some(store);
         let session = Some(session);

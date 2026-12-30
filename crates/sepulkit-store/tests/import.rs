@@ -99,6 +99,7 @@ fn turn(number: u128) -> Vec<Entry> {
             pictures: Vec::new(),
             state: None,
             by: None,
+            background: None,
             left_out: LeftOut::default(),
         }),
     ];
@@ -338,6 +339,7 @@ fn an_import_knows_what_an_agent_has_added() {
         model: None,
         extra: Value::Null,
         by: None,
+        ended: None,
     };
     session.handle(NOW, Input::Prompt(prompt)).unwrap();
     drop(session);

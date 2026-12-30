@@ -54,8 +54,10 @@ use sepulkit_store::{Session, StoreError};
 
 use super::{
     Answer, Job,
+    background::{self, Watch},
     carry_out::{Accepted, Part, Trouble},
     coming::View,
+    run::{self, OpenRun},
     summary::{self, CHAT_TITLE, Marks, chat_summary},
     work::{self, Asking, Running},
 };
@@ -147,7 +149,11 @@ pub struct Open {
     trusted_calls: HashSet<ExecutionId>,
     scratch: Option<PathBuf>,
     wake: Option<Wake>,
-    reports: Inbox,
+    /// Over what goes on in the background.
+    pub watch: Watch,
+    /// If the last thing here is from an automation.
+    pub open_run: Option<OpenRun>,
+    pub reports: Inbox,
 }
 
 /// An action, and the client that has sent it.
@@ -248,6 +254,7 @@ impl Open {
                 .map(|turn| show::active_turn(id.into(), turn)),
             steering_message: steering.next().cloned(),
             queued_messages: Some(waiting).filter(|waiting| !waiting.is_empty()),
+            background_work: Some(background::in_ahp(agent.agent())).filter(|it| !it.is_empty()),
             draft: marks.draft.clone(),
             ..summary::chat(chat_uri, CHAT_TITLE, status, names::time(changed))
         };
@@ -299,10 +306,13 @@ impl Open {
             trusted_calls: HashSet::new(),
             scratch: None,
             wake: None,
+            watch: Watch::default(),
+            open_run: None,
             reports,
             host,
             agent,
         };
+        open.open_run = open.find_run()?;
         open.state.customizations = Some(open.read_instructions());
         open.look_at_gauges();
         open.state.meta = open.meta();
@@ -341,6 +351,7 @@ impl Open {
 
     /// The same for something that nobody waits for.
     pub fn report(&mut self, input: Input) {
+        let mut ended = None;
         match &input {
             Input::Refreshed { request, .. } => {
                 self.asks.remove(request);
@@ -356,6 +367,7 @@ impl Open {
                 self.host.handover.has_answer(&self.host, self.id);
             }
             Input::Ran { call, .. } => drop(self.runs.remove(call)),
+            Input::BackgroundEnded { call, .. } => ended = Some(*call),
             // The user has to approve it anyway.
             Input::Checked { call, check } if !matches!(check, Ok(it) if it.needs_approval.is_none()) =>
             {
@@ -363,7 +375,12 @@ impl Open {
             }
             _ => {}
         }
-        if let Ok((_, events)) = self.give(input) {
+        let given = self.give(input);
+        if let Some(call) = ended {
+            // The agent has it now, also if it can't save it at the moment.
+            self.host.ongoing.forget(call);
+        }
+        if let Ok((_, events)) = given {
             self.show(events);
         }
     }
@@ -429,6 +446,7 @@ impl Open {
                 turn: it.turn.is_some(),
                 prompts: count(it.prompts.len()),
                 approvals: count(it.calls.len()),
+                background: count(it.background.len()),
                 change: it.turn.and(change.clone()),
             };
             (*grant, lost)
@@ -445,6 +463,8 @@ impl Open {
             let calls = under_way.iter().flat_map(|it| &it.calls);
             let runs = calls.filter_map(|call| self.runs.get(call));
             runs.for_each(|run| run.cancel.cancel());
+            let background = under_way.iter().flat_map(|it| &it.background);
+            background.for_each(|call| self.host.ongoing.stop(*call));
         }
         lost
     }
@@ -580,6 +600,13 @@ impl Open {
                     run.cancel.cancel();
                 }
             }
+            Action::Detach { call } => {
+                if let Some(run) = self.runs.get(&call) {
+                    run.detach.cancel();
+                }
+            }
+            // Somebody has been waiting for its end since its call has returned.
+            Action::EndBackground { call } => self.host.ongoing.stop(call),
             Action::Wake { at } => self.wake = Some(Wake { at, since: now() }),
         }
     }
@@ -653,12 +680,14 @@ impl Open {
     pub fn business(&self) -> Business {
         let calls = self.runs.keys();
         let calls = calls.map(|call| (*call, self.title_of(*call)));
-        let calls: Vec<_> = calls.collect();
+        // The next version can't take these over yet.
+        let background = self.agent.agent().background().iter();
+        let background = background.map(|it| (it.call, it.title.clone()));
         Business {
             round: 0,
             session: self.session_uri.clone(),
-            is_waiting: calls.is_empty() && !self.is_at_rest(),
-            calls,
+            is_waiting: self.runs.is_empty() && !self.is_at_rest(),
+            calls: calls.chain(background).collect(),
             unsaved: self.unsaved.as_ref().map(|it| it.problem.clone()),
         }
     }
@@ -932,7 +961,7 @@ impl Open {
         let consulting = self.consulting.as_ref().filter(|it| !it.is_shown);
         let consulting = consulting.map(|it| it.since + SHORT_ADVICE);
         let times = output.chain(wake).chain(save).chain(self.marks_due);
-        let times = times.chain(consulting);
+        let times = times.chain(consulting).chain(self.watch.next_look());
         times.chain(late.map(|late| late.until)).min()
     }
 
@@ -961,6 +990,7 @@ impl Open {
             // They aren't worth holding anything up, so this happens when there's time.
             self.save_marks();
         }
+        self.look_at_background();
         let is_due = |run: &Running| run.show_at.is_some_and(|due| due <= at);
         let due = self.runs.iter().filter(|(_, run)| is_due(run));
         let due: Vec<ExecutionId> = due.map(|(call, _)| *call).collect();
@@ -989,14 +1019,29 @@ impl Open {
     // What clients see.
 
     pub fn show(&mut self, mut events: Vec<Event>) {
+        if !events.is_empty() {
+            self.watch.has_news();
+        }
         self.show_waiting_first(&mut events);
+        // If something in the background has ended just before the last turn, the next one can follow in
+        // the same step.
+        let goes_on = events.iter().any(|event| match event {
+            Event::TurnStarted { message, .. } => run::is_woken(message),
+            _ => false,
+        });
         for event in events {
             match &event {
-                Event::TurnStarted { turn, model, .. } => {
+                Event::TurnStarted {
+                    turn,
+                    model,
+                    message,
+                    extra,
+                    ..
+                } => {
                     self.model.clone_from(&model.model);
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
-                    self.note_before_run(*turn);
+                    self.turn_starts(*turn, message, extra);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),
@@ -1050,7 +1095,7 @@ impl Open {
                 self.tell_chat(action);
             }
             if let Some((turn, end)) = ended {
-                self.run_has_ended(turn, &end);
+                self.turn_has_ended(turn, &end, goes_on);
                 self.tell_waiting_runs();
             }
             if let Some(title) = title
@@ -1059,6 +1104,7 @@ impl Open {
                 tracing::warn!(session = %self.id, %error, "couldn't save a title");
             }
         }
+        self.look_at_run();
     }
 
     /// If nothing is running, a prompt starts at once. But a client that has added it to the
@@ -1089,6 +1135,7 @@ impl Open {
                     model,
                     extra: extra.clone(),
                     by: None,
+                    ended: None,
                 };
                 events.insert(index, Event::PromptWaiting(waiting));
             }
@@ -1128,6 +1175,7 @@ impl Open {
         let activity = self.chat.activity.clone();
         let source = self.source.as_ref();
         let mut summary = summary::summary(self.agent.info(), &self.marks, source, activity);
+        summary::add_background(&mut summary, self.in_background());
         for chat in summary.chats.iter_mut().flatten() {
             // The marks only follow at the end of the step.
             chat.status = Some(self.chat.status);
@@ -1207,6 +1255,7 @@ impl Open {
             ));
         }
         self.sync_folder(&summary);
+        self.sync_background();
         self.sync_chat();
         self.sync_questions();
         self.look_at_gauges();
@@ -1401,6 +1450,7 @@ impl Open {
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
             cost_of_new_level: of_new_level.map(show::cost),
             time_zone: self.marks.zone.clone(),
+            background: self.in_background(),
         })
     }
 

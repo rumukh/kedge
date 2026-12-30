@@ -4,6 +4,8 @@
 //! it without warning, again and again. In the end, the files are compared with what the clients
 //! were told and with a ledger that only the tools write to.
 //!
+//! Some commands go on for a moment after their calls, and end with the process.
+//!
 //! `SEPULKIT_KILLS` sets the number of kills.
 
 use std::{
@@ -31,7 +33,7 @@ use sepulkit_core::{
     },
     model::{ModelRequest, ReplyEvent},
     time::Timestamp,
-    tool::{CallCheck, ToolOutcome, ToolSpec},
+    tool::{Background, CallCheck, ToolOutcome, ToolSpec},
 };
 use sepulkit_store::{NewSession, Session, Store};
 use serde_json::{Value, json};
@@ -63,6 +65,7 @@ fn setup() -> Setup {
         limits: Limits {
             // Small, so that fresh stretches and summaries are part of it.
             context: 4_000,
+            gather: Duration::from_millis(20),
             ..Limits::default()
         },
     }
@@ -117,10 +120,12 @@ fn serve(store: &Store, number: usize, folder: &Path, prompts: &Receiver<String>
         inputs.push_back(Input::Decide { call, decision });
     }
     session.consults(true);
+    let mut wake = None;
     loop {
         while let Ok(prompt) = prompts.try_recv() {
             inputs.push_back(prompt_input(&prompt));
         }
+        inputs.extend(wake.take_if(|at| *at <= now()).map(|_| Input::Wake));
         let input = match inputs.pop_front() {
             Some(input) => input,
             None => {
@@ -134,7 +139,7 @@ fn serve(store: &Store, number: usize, folder: &Path, prompts: &Receiver<String>
                 }
             }
         };
-        step(&mut session, number, folder, input, &mut inputs);
+        step(&mut session, number, folder, input, &mut inputs, &mut wake);
     }
 }
 
@@ -150,6 +155,7 @@ fn step(
     folder: &Path,
     input: Input,
     inputs: &mut VecDeque<Input>,
+    wake: &mut Option<Timestamp>,
 ) {
     let prompt = match &input {
         Input::Prompt(prompt) => Some(prompt.id),
@@ -191,21 +197,31 @@ fn step(
                 let n = work.arguments["n"].as_u64().unwrap();
                 thread::sleep(Duration::from_millis(n % 4));
                 append(folder, "ledger", &format!("end {}", work.call.0));
+                // Some of them leave something behind that ends a little later.
+                let kinds = [Some(Background::Task), Some(Background::Server), None];
+                let background = kinds[(n as usize % 9).min(2)];
                 let outcome = ToolOutcome {
                     parts: vec![Part::Text("x".repeat(n as usize % 7 * 300 + 1))],
+                    background,
                     ..ToolOutcome::default()
                 };
                 let call = work.call;
                 inputs.push_back(Input::Ran { call, outcome });
+                if background.is_some() {
+                    let outcome = ToolOutcome::default();
+                    inputs.push_back(Input::BackgroundEnded { call, outcome });
+                }
             }
             Action::Consult { id: request, .. } => {
                 let notes = Vec::new();
                 inputs.push_back(Input::Advised { request, notes });
             }
+            Action::Wake { at } => *wake = Some(at),
             Action::Abort { .. }
             | Action::Cancel { .. }
-            | Action::Refresh { .. }
-            | Action::Wake { .. } => {}
+            | Action::Detach { .. }
+            | Action::EndBackground { .. }
+            | Action::Refresh { .. } => {}
         }
     }
 }
@@ -232,6 +248,7 @@ fn prompt_input(id: &str) -> Input {
         model: None,
         extra: Value::Null,
         by: None,
+        ended: None,
     })
 }
 
@@ -451,6 +468,7 @@ fn check(folder: &Path, sent: &[(usize, String)]) -> String {
     let store = Store::open(&folder.join("store"), Duration::from_secs(10)).unwrap();
     assert!(store.unfinished().unwrap().is_empty());
     let (mut lost, mut stretches, mut records) = (0, 0, 0);
+    let (mut background, mut gone) = (0, 0);
     let mut in_log: HashSet<ExecutionId> = HashSet::new();
     for number in 0..SESSIONS {
         let id = session_id(number);
@@ -467,22 +485,32 @@ fn check(folder: &Path, sent: &[(usize, String)]) -> String {
         records += log.len();
         let prompts = sent.iter().filter(|(session, _)| *session == number);
         check_prompts(&log, prompts.map(|(_, prompt)| prompt.as_str()));
+        let mut goes_on: HashSet<ExecutionId> = HashSet::new();
         for entry in &log {
             match &entry.record {
                 Record::CallStarted { call, .. } => assert!(in_log.insert(*call)),
                 Record::CallEnded(call) => {
                     let name = call.call.0.to_string();
                     let has_ended = ended.contains(name.as_str());
+                    if call.background.is_some() {
+                        background += 1;
+                        goes_on.insert(call.call);
+                    }
                     match call.end {
                         CallEnd::Finished => assert!(has_ended, "a result out of nowhere"),
                         CallEnd::Unknown => lost += 1,
                         end => panic!("{end:?}"),
                     }
                 }
+                Record::BackgroundEnded { call, end, .. } => {
+                    assert!(goes_on.remove(call), "it has ended before");
+                    gone += usize::from(*end == CallEnd::Unknown);
+                }
                 Record::StretchStarted(_) => stretches += 1,
                 _ => {}
             }
         }
+        assert!(goes_on.is_empty(), "nobody knows how it ended");
         check_requests(folder, number, &log);
     }
     for call in started.keys() {
@@ -490,8 +518,8 @@ fn check(folder: &Path, sent: &[(usize, String)]) -> String {
         assert!(in_log.contains(&call), "it ran before that was saved");
     }
     format!(
-        "{records} records, {} commands, {lost} of them with an unknown outcome, {stretches} \
-         stretches",
+        "{records} records, {} commands, {lost} of them with an unknown outcome, {background} that \
+         went on, {gone} of them until a kill, {stretches} stretches",
         started.len()
     )
 }

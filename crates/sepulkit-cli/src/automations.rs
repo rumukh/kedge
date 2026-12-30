@@ -339,8 +339,13 @@ async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Resu
     let place = DefinitionExtra::of(&entry.definition).session;
     let session = run.primary_session.clone().or(place);
     let talk = Talk::new(&session.ok_or("The run is over already.")?);
-    // An agent would wait for the end of its own turn, and that never comes.
-    let waits = extra.waits.filter(|it| is_agent() || *it != Waits::Turn);
+    let waits = extra.waits.filter(|it| match it {
+        // An agent would wait for the end of its own turn, and that never comes.
+        Waits::Turn => is_agent(),
+        // It has begun, and there's something to see already.
+        Waits::Command => false,
+        Waits::User | Waits::Trouble => true,
+    });
     if no_wait || waits.is_some() {
         match (waits, json) {
             (_, true) => print_json(&run),

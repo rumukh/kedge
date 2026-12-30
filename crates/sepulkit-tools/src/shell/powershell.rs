@@ -14,7 +14,7 @@ use std::{
 use super::{Command, Ran, Snapshot, Trouble, changes};
 use crate::{
     irreversible::Language,
-    process::{self, Channels, End, Launch, Progress, Running, Stop, Variables},
+    process::{self, Channels, End, Launch, Progress, Running, Variables, Watch},
 };
 
 pub const LANGUAGE: Language = Language::PowerShell;
@@ -142,13 +142,14 @@ impl Interpreter {
         }
     }
 
-    pub fn run(
-        &self,
-        command: &Command,
-        limit: Duration,
-        stop: &Stop,
-        mut output: impl FnMut(Option<&[u8]>),
-    ) -> Result<Ran, Trouble> {
+    /// `begins` is called when the command begins, because PowerShell may have to start before that.
+    pub fn run(&self, command: &Command, watch: Watch, begins: &dyn Fn()) -> Result<Ran, Trouble> {
+        let Watch {
+            limit,
+            stop,
+            output,
+            used,
+        } = watch;
         // PowerShell stops practising when it sees the first byte.
         let mut message = b"!".to_vec();
         push_string(&mut message, &command.folder.to_string_lossy());
@@ -170,6 +171,7 @@ impl Interpreter {
         let look_at_notes = |notes: &[u8]| {
             let reports = Reports::new(notes);
             if reports.started && !is_running.replace(true) {
+                begins();
                 self.warm_up();
             }
             let shell = reports.shell;
@@ -187,7 +189,7 @@ impl Interpreter {
             };
             // Its own complaints, such as those about the folder, aren't the command's output.
             let mut early = Vec::new();
-            let show = |bytes: Option<&[u8]>| {
+            let mut show = |bytes: Option<&[u8]>| {
                 if is_running.get() {
                     if !early.is_empty() {
                         output(Some(&std::mem::take(&mut early)));
@@ -198,8 +200,13 @@ impl Interpreter {
                 }
             };
             // The limit is for the command, and not for PowerShell.
-            let limits = (LONGEST_START, limit);
-            let finished = running.finish(&message, limits, stop, look_at_notes, show)?;
+            let watch = Watch {
+                limit,
+                stop,
+                output: &mut show,
+                used,
+            };
+            let finished = running.finish(&message, LONGEST_START, look_at_notes, watch)?;
             let reports = Reports::new(&finished.notes);
             if reports.started && !early.is_empty() {
                 output(Some(&early));

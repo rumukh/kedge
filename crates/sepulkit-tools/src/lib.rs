@@ -37,7 +37,7 @@ pub use automations::{AutomationCall, AutomationEffect, Automations};
 use edit::{Edit, Write};
 use files::Permit;
 use read::Read;
-pub use shell::{Commands, folder as shell_folder};
+pub use shell::{Commands, Look, Ongoing, folder as shell_folder};
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 
@@ -114,6 +114,12 @@ impl Tools {
     /// Always the same ones in the same order.
     pub fn all(&self) -> &Arc<[Arc<dyn Tool>]> {
         &self.all
+    }
+
+    /// The commands that go on although their calls have returned. They end with these tools at the
+    /// latest.
+    pub fn ongoing(&self) -> &Ongoing {
+        self.shell.ongoing()
     }
 
     /// Makes the next command start faster. Call this when one is likely to come soon, for example

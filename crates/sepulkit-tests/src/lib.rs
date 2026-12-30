@@ -14,15 +14,18 @@ pub mod script;
 pub mod tools;
 
 use std::{
-    env, fs, io,
-    path::Path,
+    env, fs,
+    future::pending,
+    io,
+    path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use sepulkit_host::{Account, SignedIn, User};
+use sepulkit_host::{Account, Search, SignedIn, User};
+use sepulkit_link::web::{Found, FoundPage};
 use sepulkit_supervisor::run::own_folder;
 
 /// With this variable, the fake account behaves like on a computer without a keyring.
@@ -39,6 +42,9 @@ pub const LINGER: &str = "SEPULKIT_TEST_LINGER";
 
 /// How many milliseconds commands get before Sepulkit changes to another version.
 pub const PATIENCE: &str = "SEPULKIT_TEST_PATIENCE";
+
+/// How many milliseconds something in the background can do nothing until it's stopped.
+pub const FORGET: &str = "SEPULKIT_TEST_FORGET";
 
 /// How often an agent asks once more if it can't reach the model.
 pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
@@ -217,5 +223,46 @@ impl Account for FakeAccount {
     async fn sign_out(&self) -> Result<bool, String> {
         let _busy = Busy::start(&self.is_busy)?;
         Ok(IS_SIGNED_IN.swap(false, Ordering::Relaxed))
+    }
+}
+
+/// A search of the web that makes everything up.
+pub struct FakeSearch {
+    /// This file is there as long as somebody waits for an answer that never comes.
+    pub waiting: PathBuf,
+}
+
+struct Waits<'a>(&'a Path);
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
+    }
+}
+
+#[async_trait]
+impl Search for FakeSearch {
+    async fn find(&self, question: &str) -> Result<Found, String> {
+        match question {
+            "nothing" => return Ok(Found::default()),
+            "not allowed" => return Err("This account has no search.".into()),
+            "forever" => {
+                let _waits = Waits(&self.waiting);
+                fs::write(&self.waiting, "").map_err(|error| error.to_string())?;
+                pending::<()>().await;
+            }
+            _ => {}
+        }
+        let page = |name: &str, changed: Option<&str>| FoundPage {
+            title: name.into(),
+            address: format!("https://example.com/{name}"),
+            changed: changed.map(str::to_owned),
+            seen: Some("2026-12-29".into()),
+            text: format!("About: {question}"),
+        };
+        Ok(Found {
+            pages: vec![page("First", Some("2026-12-30")), page("Second", None)],
+            other: None,
+        })
     }
 }

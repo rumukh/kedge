@@ -26,7 +26,7 @@ use sepulkit_link::{
     },
     client::Failure,
     devices::Rights,
-    extension::{HOST, MessageExtra, TRUST_FOLDER, TrustFolder, from_meta},
+    extension::{HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER, TrustFolder, from_meta},
     files, save,
     versions::Decision,
     when::When,
@@ -43,7 +43,7 @@ use crate::{
     pair::{self, Pair},
     raw::Raw,
     remote::as_json,
-    rig::{Follower, Rig, Talk, eventually, text, turn_started},
+    rig::{Follower, Rig, Talk, eventually, is_complete, text, turn_started},
     versions::start_with_a_long_command,
 };
 
@@ -972,6 +972,179 @@ async fn a_run_stops_at_its_limit_and_goes_on_with_a_higher_one() {
     for index in 0..60 {
         assert_eq!(rig.ledger()[&format!("step-{index}")], (1, 1));
     }
+}
+
+/// The agent leaves this in the background, goes on with the first of these steps, and with the others once
+/// that has ended.
+fn leaves(id: &str, then: impl IntoIterator<Item = Step>) -> String {
+    let start = call("run", json!({ "id": id, "background": "task" }));
+    let steps = [start].into_iter().chain(then);
+    prompt(id, &steps.collect::<Vec<_>>())
+}
+
+/// The agent starts its tests and ends its turn until they're through. That's still the same run: it costs
+/// something, another one would get in its way, and only its last answer is worth reading.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_lasts_until_nothing_of_it_goes_on() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let mut phone = phone(&rig).await;
+    rig.hold("tests");
+    let tests = leaves("tests", [say("I'm testing."), say("All are green.")]);
+    let definition = define(&rig, "Tests", "every hour", &tests);
+    add(&client, "tests", definition).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "tests", Some(Waits::Command)).await;
+    assert!(is(&client.list().await[0], SessionStatus::IsRead));
+    set_clock(&rig, &at("09:59:59"));
+    let left_out = |it: &Follower| EntryExtra::of(find(it, "tests")?).left_out;
+    let left_out = client.until("a time that's left out", left_out).await;
+    assert_eq!((left_out.count, left_out.why), (1, LeaveReason::Running));
+    let run = &find(&client, "tests").unwrap().runs[0];
+    assert!(!is_over(run), "{run:?}");
+    assert_eq!(about(run).cost.unwrap().nanos, 2 * 20_000_000);
+    rig.release("tests");
+    let run = ran(&mut client, "tests", 1).await;
+    let (said_last, cost) = (about(&run).said, about(&run).cost.unwrap());
+    assert_eq!(
+        (&*said_last, cost.nanos),
+        ("All are green.", 3 * 20_000_000)
+    );
+    let of_day = EntryExtra::of(find(&client, "tests").unwrap()).cost_of_day;
+    assert_eq!(of_day, Some(cost));
+    until_needed(&mut phone, &[(NeedKind::Done, "All are green.")]).await;
+    assert_eq!(said(&phone).len(), 2, "only the start and the end");
+}
+
+/// What goes on in the background ends with its host, and the agent has to hear that. The next host knows
+/// that this is still about the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_waits_for_a_command_outlasts_its_host() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    rig.hold("tests");
+    let go_on = Step {
+        repeat_result: true,
+        ..Step::default()
+    };
+    let step = call("run", json!({ "id": "again" }));
+    let tests = leaves("tests", [say("I'm testing."), step, go_on]);
+    let definition = define(&rig, "Tests", "every hour", &tests);
+    add(&client, "tests", definition).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "tests", Some(Waits::Command)).await;
+    rig.hold("again");
+    rig.kill_host();
+    rig.start_host();
+    // In the middle of its second turn, once more.
+    rig.command("again").await;
+    rig.kill_host();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let run = ran(&mut client, "tests", 1).await;
+    let (said, cost) = (about(&run).said, about(&run).cost.unwrap());
+    assert!(said.starts_with("Outcome unknown"), "{said}");
+    assert_eq!(cost.nanos, 4 * 20_000_000);
+    client.open(&talk_of(&run), None).await;
+    let turns = client.chat(&talk_of(&run)).turns.iter();
+    let kinds: Vec<_> = turns.map(|turn| &turn.message.origin.kind).collect();
+    use MessageKind::{Automation, SystemNotification};
+    assert_eq!(kinds, [&Automation, &SystemNotification]);
+}
+
+/// Otherwise, something that ends again and again could cost whatever it wants.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limit_also_counts_for_what_a_run_does_later() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let step = |index: usize| {
+        let id = format!("step-{index}");
+        call("run", json!({ "id": id, "read_only": true }))
+    };
+    let mut steps = vec![say("It builds.")];
+    steps.extend((0..60).map(step));
+    steps.push(say("Done with it."));
+    let mut definition = define(&rig, "Much", "every hour", &leaves("build", steps));
+    let limit = |definition: &mut AutomationDefinition, limit| {
+        extra(definition, |it| it.limit = limit);
+        AutomationDefinitionPatch {
+            meta: definition.meta.clone(),
+            ..Default::default()
+        }
+    };
+    limit(&mut definition, Some(1));
+    add(&client, "much", definition.clone()).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "much", 1).await;
+    let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
+        panic!("{run:?}");
+    };
+    assert_eq!(failed.error.error_type, "limit");
+    let cost = about(&run).cost.unwrap().nanos;
+    assert!((1_000_000_000..1_200_000_000).contains(&cost), "{cost}");
+    let higher = limit(&mut definition, None);
+    update(&client, "much", higher).await.unwrap();
+    let run = ran(&mut client, "much", 1).await;
+    assert_eq!(about(&run).said, "Done with it.");
+    assert_eq!(about(&run).cost.unwrap().nanos, 63 * 20_000_000);
+}
+
+/// If the user doesn't want it any more or says something else there, the run is over. What comes after that
+/// is theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_can_put_an_end_to_a_run_that_waits() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let all = ["stopped", "archived", "asked"];
+    for id in all {
+        rig.hold(id);
+        let waits = leaves(id, [say("It runs."), say("It's through.")]);
+        let definition = define(&rig, id, "every hour", &waits);
+        add(&client, id, definition).await.unwrap();
+    }
+    set_clock(&rig, &at("08:59:59"));
+    let mut talks = Vec::new();
+    for id in all {
+        waits_for(&mut client, id, Some(Waits::Command)).await;
+        talks.push(talk_of(&find(&client, id).unwrap().runs[0]));
+    }
+    let [stopped, archived, asked] = &talks[..] else {
+        unreachable!("there are three");
+    };
+    let stop = json!({ "channel": stopped.chat });
+    let stop = client
+        .client
+        .request::<serde_json::Value>(STOP_BACKGROUND, stop);
+    stop.await.unwrap();
+    archive(&client, archived).await;
+    client.open(asked, None).await;
+    let how_is_it = prompt("And how is it?", &[say("Fine."), say("It's through.")]);
+    client.ask(asked, &how_is_it).await;
+    for (id, how) in all.into_iter().zip(["", "", "It runs."]) {
+        let run = ran(&mut client, id, 1).await;
+        let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
+        assert_eq!(is_cancelled, how.is_empty(), "{run:?}");
+        assert_eq!(about(&run).said, how);
+    }
+    rig.release("asked");
+    let through = |it: &Follower| {
+        let turn = it.chat(asked).turns.get(2)?;
+        is_complete(turn).then(|| text(turn))
+    };
+    assert_eq!(
+        client.until("the third turn", through).await,
+        "It's through."
+    );
+    let run = &find(&client, "asked").unwrap().runs[0];
+    assert_eq!(about(run).cost.unwrap().nanos, 2 * 20_000_000);
 }
 
 /// An unanswered question stops one automation and no other.

@@ -88,6 +88,7 @@ impl Session {
             scratch: self.place.scratch.clone(),
             blobs: self.blobs.clone(),
             cancel: Default::default(),
+            detach: Default::default(),
             live_output: Arc::clone(&self.live_output),
         }
     }

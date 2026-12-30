@@ -39,21 +39,25 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{self, SplitSink, SplitStream},
 };
-use sepulkit_core::id::{GrantId, SessionId};
+use sepulkit_core::{
+    agent::Stopped,
+    id::{ExecutionId, GrantId, SessionId},
+};
 use sepulkit_link::{
     automations::{CHANGE_AUTOMATION, ChangeAutomation},
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, ImportSessions, Introduction,
-        MoveSession, ReadImage, Resume, StartSignIn, StopHost, TrustFolder, UseModel, Welcome,
-        ZoneChanged,
+        self, AddFile, BackgroundOutput, Dispatched, FindCalls, FindFiles, FoundFiles,
+        ImportSessions, Introduction, MoveSession, ReadBackground, ReadImage, Resume, StartSignIn,
+        StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
     pipe::{self, LONGEST_REQUEST, Lines, Moment, Stream, Traffic},
     remote::key::DeviceId,
     versions::{self, ChangeVersion, DecideChange, UpdateSepulkit, WindowWorks},
+    web::{OPEN_PAGE, OpenPage, SEARCH_WEB, SearchWeb},
     when,
 };
 use serde::{Deserialize, Serialize};
@@ -71,6 +75,7 @@ use tokio_tungstenite::{
     tungstenite::{self, Message},
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::{
     automations, branches, catalogue,
@@ -87,11 +92,11 @@ use crate::{
     rpc::{self, Fault, Frame, Incoming, RequestId},
     session::{Answer, Job, Part, Subscriber},
     take_back::take_back,
-    updates,
+    updates, web,
 };
 
 /// What a device can ask that may only watch.
-const FOR_VIEWERS: [&str; 11] = [
+const FOR_VIEWERS: [&str; 12] = [
     "fetchAutomationRuns",
     "fetchTurns",
     "initialize",
@@ -102,6 +107,7 @@ const FOR_VIEWERS: [&str; 11] = [
     "resourceRead",
     "subscribe",
     extension::FIND_CALLS,
+    extension::READ_BACKGROUND,
     extension::READ_IMAGE,
 ];
 
@@ -628,6 +634,13 @@ impl Client {
         }
     }
 
+    fn asker(&self) -> web::Asker {
+        web::Asker {
+            device: self.who.device_that_acts(),
+            has_gone: self.outbox.end.clone(),
+        }
+    }
+
     fn leave(&mut self) {
         self.host.hub.disconnect(self.id);
         self.host.handover.left(self.id);
@@ -901,6 +914,34 @@ impl Client {
                     self.give(session, Job::MoveTo(folder, reply));
                 }
             }
+            extension::STOP_BACKGROUND => {
+                let params: StopBackground = rpc::params(params)?;
+                let session = chat_with_agent(&params.channel)?;
+                let call = params.id.as_deref().map(call_id).transpose()?;
+                let why = match params.by_agent {
+                    true => Stopped::ByAgent,
+                    false => Stopped::ByUser,
+                };
+                if let Some(reply) = reply.take() {
+                    self.give(session, Job::StopBackground { call, why, reply });
+                }
+            }
+            extension::READ_BACKGROUND => {
+                let params: ReadBackground = rpc::params(params)?;
+                let session = chat_with_agent(&params.channel)?;
+                let call = call_id(&params.id)?;
+                answer_later(&self.host, reply, move || {
+                    let ongoing = &host.ongoing;
+                    let is_there = ongoing.of(session).contains(&call);
+                    let look = is_there.then(|| ongoing.look(call)).flatten();
+                    let look =
+                        look.ok_or_else(|| Fault::invalid("This isn't running any more."))?;
+                    Ok(BackgroundOutput {
+                        text: look.output,
+                        file: sepulkit_link::files::uri(&look.file),
+                    })
+                });
+            }
             extension::IMPORT => {
                 let params: ImportSessions = rpc::params(params)?;
                 answer_later(&self.host, reply, move || {
@@ -1016,6 +1057,24 @@ impl Client {
                 if let Some(reply) = reply.take() {
                     self.host.work.spawn(async move {
                         reply.send(updates::update(&host, &params, device).await);
+                    });
+                }
+            }
+            SEARCH_WEB => {
+                let params: SearchWeb = rpc::params(params)?;
+                let asker = self.asker();
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(web::search(&host, &params.question, asker).await);
+                    });
+                }
+            }
+            OPEN_PAGE => {
+                let params: OpenPage = rpc::params(params)?;
+                let asker = self.asker();
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(web::open(&host, &params, asker).await);
                     });
                 }
             }
@@ -1584,6 +1643,19 @@ fn part(channel: &str) -> Option<(Part, &str)> {
 fn folder(uri: &str) -> Result<PathBuf, Fault> {
     let path = sepulkit_link::files::path(uri);
     path.ok_or_else(|| Fault::invalid(format!("This isn't a folder on this computer: {uri}")))
+}
+
+/// The session of a chat, but not the chat of one of its sub-agents.
+fn chat_with_agent(uri: &str) -> Result<SessionId, Fault> {
+    match part(uri) {
+        Some((Part::Chat, name)) => Ok(names::session_id(name)),
+        _ => Err(no_channel()),
+    }
+}
+
+fn call_id(id: &str) -> Result<ExecutionId, Fault> {
+    let call = Uuid::try_parse(id).map(ExecutionId);
+    call.map_err(|_| Fault::invalid(format!("This isn't the ID of a call: {id}")))
 }
 
 fn session_name(uri: &str) -> Result<&str, Fault> {

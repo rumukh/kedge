@@ -6,13 +6,12 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 
 use super::{Command, Ran, Snapshot, Trouble, changes};
 use crate::{
     irreversible::Language,
-    process::{Launch, Running, Stop, Variables},
+    process::{Launch, Running, Variables, Watch},
 };
 
 pub const LANGUAGE: Language = Language::Bash;
@@ -138,13 +137,8 @@ impl Interpreter {
     /// Bash starts within milliseconds.
     pub fn warm_up(&self) {}
 
-    pub fn run(
-        &self,
-        command: &Command,
-        limit: Duration,
-        stop: &Stop,
-        output: impl FnMut(Option<&[u8]>),
-    ) -> Result<Ran, Trouble> {
+    /// `begins` is called when the command begins.
+    pub fn run(&self, command: &Command, watch: Watch, begins: &dyn Fn()) -> Result<Ran, Trouble> {
         // The folder and the variables take the same way as the command. If bash had to start with
         // them, one that's too long would keep it from starting ever again.
         let mut message = command.folder.as_os_str().as_bytes().to_vec();
@@ -179,7 +173,8 @@ impl Interpreter {
             folder: Path::new("/"),
             variables: &self.variables,
         })?;
-        let finished = running.finish(&message, limit, stop, output)?;
+        begins();
+        let finished = running.finish(&message, watch)?;
         if finished.notes == b"!\0\0" {
             return Err(Trouble::Folder);
         }

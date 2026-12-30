@@ -216,7 +216,10 @@ fn part(item: &Item) -> Option<ResponsePart> {
                 NoteReason::Advice => NoteExtra::Extension,
                 NoteReason::News => NoteExtra::News,
                 NoteReason::Unfinished => NoteExtra::Unfinished,
-                NoteReason::Stopped | NoteReason::Steered | NoteReason::Prompt => NoteExtra::Other,
+                NoteReason::Stopped
+                | NoteReason::Steered
+                | NoteReason::Background
+                | NoteReason::Prompt => NoteExtra::Other,
             };
             notification(texts(&message.parts), about)
         }
@@ -781,6 +784,7 @@ impl Show<'_> {
             }
             // That's in the session, not in the chat.
             Event::ModelChosen(_) => return Vec::new(),
+            Event::BackgroundChanged => return Vec::new(),
         };
         // Whatever it was waiting for, it goes on now.
         if self.chat.activity.is_some() {

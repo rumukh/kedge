@@ -11,7 +11,8 @@
 //!    those first, in one transaction. If saving fails, do nothing from that step.
 //! 2. **Report everything that was started.** Each [`Action::Ask`], [`Action::Check`],
 //!    [`Action::Run`] and [`Action::Consult`] needs its answer, also if the code behind it panics.
-//!    Otherwise the turn waits forever.
+//!    Otherwise the turn waits forever. The same goes for the end of whatever a call has left in the
+//!    background.
 //! 3. **Never run anything on your own.** What a crash has interrupted is settled when the agent
 //!    is restored.
 //!
@@ -21,16 +22,31 @@
 //! conversation is a plain list of turns.
 //!
 //! If somebody [steers](Delivery::Steer) a running agent, nothing begins any more from the moment on
-//! that the prompt is saved. It may say that the next call would be wrong. What's running comes to
-//! its end, and a reply that the model is writing does, too. Then the calls that haven't begun get a
-//! result that says so, the turn ends as [`TurnEnd::Steered`], and the next one takes over, all in one
-//! step. The agent decides then which of these calls are still right. If it wasn't done, a note says
-//! so, because a prompt alone looks like the next task.
+//! that the prompt is saved. It may say that the next call would be wrong. What's running goes on in
+//! the background, or comes to its end if it can't do that. A reply that the model is writing comes to
+//! its end, too. Then the calls that haven't begun get a result that says so, the turn ends as
+//! [`TurnEnd::Steered`], and the next one takes over, all in one step. The agent decides then which of
+//! these calls are still right. If it wasn't done, a note says so, because a prompt alone looks like
+//! the next task.
 //!
 //! A turn that completes is followed by the next waiting prompt. After any other end the waiting
 //! prompts stay where they are: the user may want to change them first. A prompt that arrives
 //! then, or a waiting one that's changed or [started](Input::StartPrompt), starts at once, and
 //! the others follow.
+//!
+//! # In the background
+//!
+//! A call can return although something of it [goes on](crate::tool::ToolOutcome::background). Either
+//! the model wanted that, or nobody could wait any longer, because somebody steers or the host hands
+//! over. Its [end](Input::BackgroundEnded) becomes a note, and both are saved in the same step. If a
+//! turn is running, the model gets the note with the next request. If not, the end of a
+//! [task](crate::tool::Background::Task) starts one, a [moment](Limits::gather) later, so that others
+//! can come along. The end of a [server](crate::tool::Background::Server) waits for the next prompt.
+//!
+//! After a turn that was stopped or has failed, no end starts another one. Stopping a turn doesn't stop
+//! what goes on in the background, only [somebody](Stopped) who doesn't want that any more does. After a
+//! crash, all of it is gone, and nothing is started again, but the agent hears that, too. Only what one
+//! host has handed over to the next [goes on](Saved::alive).
 //!
 //! # Trouble with the server
 //!
@@ -94,6 +110,7 @@
 //! | [`PromptWaiting`](Event::PromptWaiting) | `chat/pendingMessageSet` |
 //! | [`PromptRemoved`](Event::PromptRemoved) | `chat/pendingMessageRemoved` |
 //! | [`PromptsOrdered`](Event::PromptsOrdered) | `chat/queuedMessagesReordered` |
+//! | [`BackgroundChanged`](Event::BackgroundChanged) | `chat/backgroundWorkSet` and `chat/backgroundWorkRemoved` |
 //!
 //! | State of a call | AHP action |
 //! |---|---|
@@ -125,14 +142,16 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub use self::{
     adopt::Adoption,
-    input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
+    input::{
+        BackgroundEnd, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken,
+    },
     machine::{Agent, MOST_REMINDERS, NoBeginning, Saved, UnderWay},
     output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
     record::{
         CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,
         Pictures, Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
     },
-    state::{Carried, KnownPrompt},
+    state::{Carried, InBackground, KnownPrompt},
     turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead, texts_of},
     words::from_automation,
 };
@@ -181,6 +200,9 @@ pub struct Limits {
     pub end_after: u32,
     /// How long a call may take to stop after it was cancelled because the user stopped the turn.
     pub stop_grace: Duration,
+    /// When something has ended in the background, how long the agent waits for others before it starts
+    /// a turn about it.
+    pub gather: Duration,
 }
 
 impl Default for Limits {
@@ -196,6 +218,7 @@ impl Default for Limits {
             hint_after: 5,
             end_after: 8,
             stop_grace: Duration::from_secs(20),
+            gather: Duration::from_secs(2),
         }
     }
 }

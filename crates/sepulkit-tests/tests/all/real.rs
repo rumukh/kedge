@@ -28,10 +28,14 @@ use crate::{
 const REAL_HOST: &str = env!("CARGO_BIN_EXE_sepulkit-test-real-host");
 const RUNTIME: &str = env!("CARGO_BIN_EXE_sepulkit-test-runtime");
 
-/// The bodies of all requests.
+const EVENTS: &str = "text/event-stream";
+const PAGE: &str = "<nav>Menu</nav><h1>News</h1><p>There's a <b>clock</b> now.";
+
+/// The bodies of all requests to the model.
 type Requests = Arc<Mutex<Vec<Value>>>;
 
-/// Speaks the API that Copilot has for Gemini, because that's the simplest.
+/// Speaks the API that Copilot has for Gemini, because that's the simplest. It also has GitHub's search
+/// of the web, and the page that this finds.
 fn start_model() -> (String, Requests) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -60,6 +64,9 @@ fn serve(mut stream: TcpStream, seen: &Requests) {
             continue;
         };
         let head = head.to_lowercase();
+        if head.starts_with("get /news ") {
+            return answer(&mut stream, "text/html", PAGE);
+        }
         let length = head
             .lines()
             .find_map(|it| it.strip_prefix("content-length: "));
@@ -67,6 +74,18 @@ fn serve(mut stream: TcpStream, seen: &Requests) {
             break serde_json::from_str::<Value>(body).unwrap();
         }
     };
+    if body["method"] == "tools/call" {
+        let page = json!({
+            "title": "News",
+            "url": format!("http://{}/news", stream.local_addr().unwrap()),
+            "snippets": [body["params"]["arguments"]["query"]],
+            "last_updated_date": "2026-12-30T00:00:00",
+        });
+        let found = json!({ "search_result_groups": [{ "items": [page] }] });
+        let result = json!({ "content": [{ "type": "text", "text": found.to_string() }] });
+        let message = json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
+        return answer(&mut stream, EVENTS, &format!("data: {message}\n\n"));
+    }
     seen.lock().unwrap().push(body.clone());
     let step = next_step(&body);
     // Roughly what a real one would count.
@@ -87,19 +106,22 @@ fn serve(mut stream: TcpStream, seen: &Requests) {
         "tool_calls"
     };
     events.push(json!({ "delta": {}, "finish_reason": reason }));
-    let mut answer = String::from(
-        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
-    );
+    let mut said = String::new();
     for mut choice in events {
         choice["index"] = 0.into();
         let usage =
             json!({ "prompt_tokens": size, "completion_tokens": 10, "total_tokens": size + 10 });
         let event =
             json!({ "id": "1", "model": "gemini-fake", "choices": [choice], "usage": usage });
-        answer += &format!("data: {event}\n\n");
+        said += &format!("data: {event}\n\n");
     }
-    answer += "data: [DONE]\n\n";
-    stream.write_all(answer.as_bytes()).unwrap();
+    said += "data: [DONE]\n\n";
+    answer(&mut stream, EVENTS, &said);
+}
+
+fn answer(stream: &mut TcpStream, kind: &str, text: &str) {
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n");
+    stream.write_all((head + text).as_bytes()).unwrap();
 }
 
 /// The step of the last prompt's script that's next.
@@ -485,6 +507,41 @@ fn an_agent_can_search_with_ripgrep() {
     // The user doesn't see a failure either.
     assert_eq!(results[2], "Exit code: 1 (nothing found)");
     assert!(!notes.contains("failed"), "{notes}");
+}
+
+/// In a trusted folder, nobody has to agree to it.
+#[test]
+fn an_agent_looks_something_up_on_the_web() {
+    let mut rig = Rig::without_versions();
+    rig.host_program = REAL_HOST;
+    // Its commands find the `sepulkit` next to the host.
+    rig.add_version("first", Flavour::Good);
+    let real = Real::with(rig, Vec::new());
+    real.fine(&["trust"]);
+    let search = call(
+        "shell",
+        json!({ "command": "sepulkit web \"What's new in Sepulkit?\"" }),
+    );
+    let text = prompt("Look it up", &[search, say("There's a page.")]);
+    let answer = real.fine(&["new", "--id", "web", &text]);
+    assert_eq!(answer, "There's a page.\n\n");
+    let results = real.results();
+    let lines: Vec<_> = results[0].lines().collect();
+    let [title, address, text, end] = lines[..] else {
+        panic!("{results:?}");
+    };
+    assert_eq!(title, "News (2026-12-30)");
+    assert_eq!((text, end), ("What's new in Sepulkit?", "Exit code: 0"));
+
+    let open = call(
+        "shell",
+        json!({ "command": format!("sepulkit web {address}") }),
+    );
+    let text = prompt("Open it", &[open, say("There's a clock.")]);
+    let answer = real.fine(&["prompt", "web", &text]);
+    assert_eq!(answer, "There's a clock.\n\n");
+    let page = "# News\n\nThere's a **clock** now.\nExit code: 0";
+    assert_eq!(real.results().last().unwrap(), page);
 }
 
 /// What was cleared from a long conversation isn't lost. The agent itself finds it, without knowing

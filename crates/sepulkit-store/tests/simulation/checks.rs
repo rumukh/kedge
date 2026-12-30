@@ -8,12 +8,15 @@ use std::{
 
 use sepulkit_core::{
     agent::{
-        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, MOST_REMINDERS,
-        Matter, Moment, NoteReason, Prompt, Record, StretchReason, Turn, TurnEnd, TurnHead, Work,
+        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, InBackground, Item,
+        Limits, MOST_REMINDERS, Matter, Moment, NoteReason, Prompt, Record, StretchReason, Turn,
+        TurnEnd, TurnHead, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{AssistantMessage, AssistantPart, Message, Part, StopReason, Usage},
     model::{Asked, ModelRequest},
+    time::Timestamp,
+    tool::Background,
 };
 use serde_json::Value;
 
@@ -34,6 +37,8 @@ pub struct Checks {
     pub approved_by_clients: HashSet<ExecutionId>,
     /// Prompts that a client has taken back. Maybe that never arrived.
     pub removed_by_clients: HashSet<PromptId>,
+    /// What the agent itself wanted to end in the background. Maybe that never arrived.
+    pub stopped_by_agent: HashSet<ExecutionId>,
     /// From now on, nothing starts any more that came with this right.
     pub lost: Option<GrantId>,
     pub parallel_calls: usize,
@@ -62,6 +67,21 @@ pub struct Checks {
     /// Every call that a tool has really run.
     executed: HashSet<ExecutionId>,
     running: HashMap<ExecutionId, bool>,
+    /// These can take their time, because they were told to stop or to let go.
+    were_told: HashSet<ExecutionId>,
+    detached: HashSet<ExecutionId>,
+    background: HashMap<ExecutionId, Background>,
+    /// What this host was told to end there.
+    ends_wanted: HashSet<ExecutionId>,
+    ended_in_background: HashSet<ExecutionId>,
+    /// This has just ended, so the agent has to hear it, unless it may know that already.
+    untold: Option<(ExecutionId, bool)>,
+    /// When the notes were saved that may start a turn.
+    wakes: HashMap<PromptId, Timestamp>,
+    /// The last turn was stopped or has failed, so nothing starts by itself.
+    pub is_paused: bool,
+    /// It was only stopped because a device is lost. The user hasn't stopped anything.
+    goes_on: bool,
     tool_states: HashMap<String, Value>,
     stretches: usize,
     /// When the current one has begun.
@@ -139,6 +159,16 @@ pub struct Counts {
     pub taken_back: usize,
     /// How often the user has changed their mind about the folder, and the next request knew it.
     pub new_trust: usize,
+    /// Calls that have left something in the background.
+    pub background: usize,
+    /// Some of them only because nobody could wait for them.
+    pub let_go: usize,
+    /// How much of that has moved on to another host.
+    pub moved: usize,
+    /// How often something was gone after a start.
+    pub gone: usize,
+    /// Turns that have started because something has ended.
+    pub woken: usize,
 }
 
 #[derive(Clone)]
@@ -195,6 +225,11 @@ impl Counts {
         self.reminded += more.reminded;
         self.taken_back += more.taken_back;
         self.new_trust += more.new_trust;
+        self.background += more.background;
+        self.let_go += more.let_go;
+        self.moved += more.moved;
+        self.gone += more.gone;
+        self.woken += more.woken;
     }
 }
 
@@ -202,13 +237,79 @@ impl Checks {
     /// Everything that was saved since the last time.
     pub fn saved(&mut self, entries: &[Entry], now: Time) {
         for entry in entries {
+            self.background(entry);
             self.record(&entry.record, now);
         }
+        let is_told = self.untold.take().is_none_or(|(_, may_know)| may_know);
+        assert!(is_told, "the agent doesn't hear about its end");
         for prompt in &self.acknowledged {
             assert!(
                 self.accepted.contains_key(prompt),
                 "a client was told that {prompt} is saved, but it isn't"
             );
+        }
+    }
+
+    /// What goes on although its call has returned.
+    fn background(&mut self, entry: &Entry) {
+        match &entry.record {
+            Record::CallEnded(ended) => {
+                let Some(kind) = ended.background else { return };
+                assert_eq!(ended.end, CallEnd::Finished);
+                self.background.insert(ended.call, kind);
+                self.counts.background += 1;
+                let wanted = self.calls[&ended.call].arguments.contains("\"background\"");
+                self.counts.let_go += usize::from(!wanted);
+            }
+            Record::BackgroundEnded { call, end, .. } => {
+                assert!(
+                    self.background.remove(call).is_some(),
+                    "it has ended before"
+                );
+                assert!(self.ended_in_background.insert(*call));
+                // If the agent has stopped it, it knows that. But somebody else may have been faster.
+                let may_know = *end == CallEnd::Cancelled && self.stopped_by_agent.contains(call);
+                self.untold = Some((*call, may_know));
+                self.counts.gone += usize::from(*end == CallEnd::Unknown);
+            }
+            Record::PromptAccepted(prompt) if prompt.ended.is_some() => {
+                let known = self.accepted.get(&prompt.id);
+                if known.is_none() {
+                    let ended = self.untold.take().map(|(call, _)| call);
+                    let about = prompt.ended.as_ref().map(|it| it.what.call);
+                    assert_eq!(ended, about, "nothing has ended");
+                    if prompt.delivery == Delivery::Wake {
+                        self.wakes.insert(prompt.id, entry.at);
+                    }
+                }
+                assert!(known.is_none_or(|known| known.message == prompt.message));
+            }
+            Record::TurnStarted { turn, .. } => {
+                if self.accepted[turn].delivery == Delivery::Wake {
+                    let waited = entry.at.since(self.wakes[turn]);
+                    let is_enough = waited >= Limits::default().gather;
+                    assert!(
+                        is_enough || self.clock_was_set,
+                        "nothing else can come along"
+                    );
+                    assert!(!self.is_paused, "it was stopped or has failed");
+                    self.counts.woken += 1;
+                }
+                self.is_paused = false;
+            }
+            Record::TurnResumed { .. } => self.is_paused = false,
+            Record::StopWanted { goes_on, .. } => {
+                assert!(!goes_on || self.lost.is_some(), "the user has stopped it");
+                self.goes_on = *goes_on;
+            }
+            Record::TurnEnded { end, .. } => {
+                self.is_paused = match end {
+                    TurnEnd::Completed | TurnEnd::Steered => false,
+                    TurnEnd::Stopped => !self.goes_on,
+                    _ => true,
+                };
+            }
+            _ => {}
         }
     }
 
@@ -225,7 +326,8 @@ impl Checks {
                     .accepted
                     .values()
                     .find(|other| other.id != prompt.id && text_of(&other.message) == text);
-                assert!(twin.is_none(), "\"{text}\" was accepted twice");
+                let is_end = prompt.ended.is_some();
+                assert!(twin.is_none() || is_end, "\"{text}\" was accepted twice");
                 self.accepted.insert(prompt.id, prompt.clone());
             }
             Record::PromptRemoved { id } => {
@@ -240,7 +342,7 @@ impl Checks {
                 assert!(self.turn.is_none(), "two turns at once");
                 self.starts(*turn);
                 assert_eq!(message, &self.accepted[turn].message);
-                self.expected.push(text_of(message));
+                self.expected.extend(first_text(&message.parts));
                 self.turn = Some(*turn);
                 self.turn_by = self.accepted[turn].by.into_iter().collect();
                 assert!(!self.has_lost_turn(), "a lost device goes on");
@@ -285,7 +387,7 @@ impl Checks {
                 if let Some(prompt) = prompt {
                     self.starts(*prompt);
                 }
-                self.expected.push(text_of(message));
+                self.expected.extend(first_text(&message.parts));
             }
             Record::StretchStarted(stretch) => {
                 self.all_calls_have_ended();
@@ -391,9 +493,8 @@ impl Checks {
                 self.counts.lost_calls += usize::from(ended.end == CallEnd::Unknown);
                 assert!(!ended.parts.is_empty());
                 // What a model refuses may go out, together with its answer.
-                if let (Part::Text(text), false) = (&ended.parts[0], self.refused) {
-                    // Long ones may be cut in the middle.
-                    self.expected.push(text.chars().take(60).collect());
+                if !self.refused {
+                    self.expected.extend(first_text(&ended.parts));
                 }
             }
             Record::CutShort { request, reply, .. } => self.has_answered(*request, reply),
@@ -412,7 +513,9 @@ impl Checks {
             }
             Record::ModelChosen(choice) => self.model.clone_from(&choice.model),
             Record::Asked { .. } => assert!(self.turn.is_some()),
-            Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
+            Record::PromptsOrdered { .. }
+            | Record::StopWanted { .. }
+            | Record::BackgroundEnded { .. } => {}
         }
     }
 
@@ -681,17 +784,47 @@ impl Checks {
         self.running.insert(work.call, read_only);
     }
 
+    pub fn cancels(&mut self, call: ExecutionId) {
+        assert!(self.running.contains_key(&call), "it doesn't run");
+        self.were_told.insert(call);
+    }
+
+    pub fn detaches(&mut self, call: ExecutionId) {
+        assert!(self.running.contains_key(&call), "it doesn't run");
+        assert!(self.detached.insert(call), "it knows that already");
+        self.were_told.insert(call);
+    }
+
+    /// If somebody has something new to say, nobody just waits for what's still running.
+    pub fn makes_way(&self) {
+        let mut running = self.running.keys();
+        assert!(!self.has_steering() || running.all(|call| self.were_told.contains(call)));
+    }
+
+    pub fn ends_background(&mut self, call: ExecutionId) {
+        assert!(self.ends_wanted.insert(call), "it knows that already");
+        // Or the agent has given up on the call before it let go.
+        let is_unknown = self.calls[&call].end == Some(CallEnd::Unknown);
+        assert!(self.background.contains_key(&call) || is_unknown);
+    }
+
     pub fn host_died(&mut self) {
         self.running.clear();
+        self.ends_wanted.clear();
     }
 
     /// When everything has calmed down, nothing may be left over.
     pub fn end(&self) {
         assert!(self.turn.is_none());
+        assert_eq!(self.background.len(), 0, "something goes on forever");
         for (id, prompt) in &self.accepted {
-            let is_note = prompt.delivery == Delivery::Note;
+            let may_wait = match prompt.delivery {
+                Delivery::Note => true,
+                Delivery::Wake => self.is_paused,
+                _ => false,
+            };
             assert!(
-                is_note || self.started.contains(id) != self.removed.contains(id),
+                may_wait || self.started.contains(id) != self.removed.contains(id),
                 "{id} was accepted, but never ran"
             );
         }
@@ -699,6 +832,14 @@ impl Checks {
         for id in &self.executed {
             assert!(self.calls[id].started);
         }
+    }
+}
+
+/// How this begins. Long texts may be cut in the middle.
+fn first_text(parts: &[Part]) -> Option<String> {
+    match parts.first()? {
+        Part::Text(text) => Some(text.chars().take(60).collect()),
+        Part::Image { .. } => None,
     }
 }
 
@@ -763,6 +904,7 @@ fn accepted_by_server(request: &ModelRequest) {
 pub struct Client {
     pub turns: Vec<Turn>,
     pub waiting: Vec<Prompt>,
+    pub background: Vec<InBackground>,
 }
 
 impl Client {
@@ -884,6 +1026,8 @@ impl Client {
                 let place = |prompt: &Prompt| order.iter().position(|id| *id == prompt.id);
                 self.waiting.sort_by_key(place);
             }
+            // It's up to the client to look what's different.
+            Event::BackgroundChanged => {}
             Event::Summarising { .. } | Event::Retrying { .. } | Event::ModelChosen(_) => {}
         }
     }

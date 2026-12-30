@@ -3,6 +3,7 @@
 mod android;
 mod automations;
 mod autostart;
+mod background;
 mod beyond;
 mod boards;
 mod changes;
@@ -40,7 +41,10 @@ mod rig;
 #[cfg(unix)]
 mod service;
 mod sessions;
+#[path = "../../../sepulkit-cli/src/web/page/tests/site.rs"]
+mod site;
 mod speed;
 mod terminal;
 mod updates;
 mod versions;
+mod web;

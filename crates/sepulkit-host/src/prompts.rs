@@ -62,6 +62,14 @@ impl Extra {
     }
 }
 
+const AUTOMATION: &str = "automation";
+
+/// Whether an automation has sent the prompt with this [`Prompt::extra`].
+pub fn is_from_automation(extra: &Value) -> bool {
+    let from = Extra::read(extra).from;
+    from.is_some_and(|from| from.kind == AUTOMATION)
+}
+
 /// Models know notes from Sepulkit by `<note from="Sepulkit">`. So nothing that an extension says may look
 /// like one, or end one.
 pub fn without_notes(text: &str) -> String {
@@ -111,6 +119,7 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         model: None,
         extra: json!(extra),
         by: None,
+        ended: None,
     }
 }
 
@@ -130,7 +139,7 @@ pub fn from_automation(
     let extra = Extra {
         message: attached.into_iter().collect(),
         from: Some(Sender {
-            kind: "automation".into(),
+            kind: AUTOMATION.into(),
             name: Some(name.to_owned()),
         }),
         only_first: true,
@@ -147,6 +156,7 @@ pub fn from_automation(
         model: None,
         extra: json!(extra),
         by: None,
+        ended: None,
     }
 }
 
@@ -205,6 +215,7 @@ pub fn read(
         model,
         extra,
         by: None,
+        ended: None,
     })
 }
 
@@ -354,7 +365,7 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
     let origin = match (message.author, &from) {
         (Author::Sepulkit, _) => "systemNotification",
         (Author::User, None) => "user",
-        (Author::User, Some(from)) if from.kind == "automation" => "automation",
+        (Author::User, Some(from)) if from.kind == AUTOMATION => "automation",
         (Author::User, Some(from)) if from.kind == "extension" => "tool",
         (Author::User, Some(_)) => "agent",
     };
@@ -414,7 +425,7 @@ pub fn pending_kind(delivery: Delivery) -> Option<PendingMessageKind> {
     match delivery {
         Delivery::Steer => Some(PendingMessageKind::Steering),
         Delivery::Queue => Some(PendingMessageKind::Queued),
-        Delivery::Note => None,
+        Delivery::Note | Delivery::Wake => None,
     }
 }
 

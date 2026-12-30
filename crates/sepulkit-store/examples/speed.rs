@@ -63,6 +63,7 @@ fn prompt() -> Input {
         model: None,
         extra: Value::Null,
         by: None,
+        ended: None,
     })
 }
 

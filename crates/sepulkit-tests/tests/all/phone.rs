@@ -2,7 +2,7 @@
 //! comes over the border as JSON, and does what a user would do with it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
@@ -1276,6 +1276,55 @@ async fn a_prompt_without_a_connection_arrives_once() {
         "the agent has heard each of them once"
     );
     assert!(app.screen.problems.is_empty());
+}
+
+/// Something doesn't work, so somebody forgets their computer and pairs with it again. That's as if
+/// the phone had never known it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_can_be_paired_again() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    there.ask(&talk, &prompt("Hello", &[say("One.")])).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.wait_for_words(&talk, "One.");
+    app.order(Order::Close {
+        session: app.key(&talk),
+    });
+    app.order(Order::Forget {
+        host: app.screen.hosts[0].id.clone(),
+    });
+    app.until("no computer", |screen| {
+        screen.hosts.is_empty().then_some(())
+    });
+    // There's one for the screen, and one that listens.
+    wait_until("the end of both connections", || {
+        let log = server.log();
+        let those = |what: &str| -> HashSet<String> {
+            let lines = log.lines().filter(|line| line.contains(what));
+            let numbers = lines.filter_map(|line| line.split("connection=").nth(1));
+            let numbers = numbers.filter_map(|rest| rest.split_whitespace().next());
+            numbers.map(str::to_owned).collect()
+        };
+        those("a device has connected").is_subset(&those("a client has gone"))
+    });
+
+    app.screen = Screen::default();
+    app.order(Order::Pair {
+        address: line.address.to_string(),
+        code: show_code(&server, Rights::Full).await,
+    });
+    app.until_paired();
+    app.open(&talk);
+    app.wait_for_words(&talk, "One.");
+    let slowly = Step {
+        pieces: 20,
+        pause: 5,
+        ..say("Each word comes once, whoever has listened before.")
+    };
+    there.ask(&talk, &prompt("Go on", &[slowly])).await;
+    app.wait_for_words(&talk, "Each word comes once, whoever has listened before.");
 }
 
 /// The user looks for a folder, starts a session in it, and chooses another model.

@@ -19,6 +19,7 @@ mod images;
 mod install;
 mod link;
 mod once;
+mod running;
 mod screen;
 mod service;
 mod takeover;
@@ -28,6 +29,7 @@ mod transcript;
 mod uninstall;
 mod update;
 mod versions;
+mod web;
 mod work;
 
 use std::{panic::resume_unwind, process::ExitCode, thread, time::Duration};
@@ -123,6 +125,9 @@ async fn run(arguments: Arguments) -> Result<u8> {
         Some(Command::Install(wish)) => return change(install::run(wish, json)).await,
         Some(Command::Update(wish)) => return change(update::run(on, wish, json)).await,
         Some(Command::Uninstall(wish)) => return uninstall::run(wish).await.map(|()| once::DONE),
+        Some(Command::Web { all, what }) => {
+            return web::run(on, &what, all, json).await.map(|()| once::DONE);
+        }
         _ => {}
     }
     let is_talk = matches!(arguments.command, None | Some(Command::Open { .. }));
