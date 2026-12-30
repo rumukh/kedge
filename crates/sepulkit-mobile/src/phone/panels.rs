@@ -1,6 +1,7 @@
 //! What extensions draw: panels, and what's in conversations.
 
 use std::{
+    mem,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -11,7 +12,8 @@ use sepulkit_desktop::{
     link::Link,
 };
 use sepulkit_link::extensions::{
-    EXTENSIONS, ListedStatus, PANEL_EVENT, RENDER, Render, Rendered, SHOW_ROWS, Suggested,
+    EXTENSIONS, ListedStatus, PANEL_EVENT, PanelEvent, RENDER, Render, Rendered, SHOW_ROWS,
+    Suggested,
 };
 use sepulkit_panels::{door::Door, reader::Update};
 use sepulkit_transcript::{
@@ -227,17 +229,20 @@ impl Core {
             return;
         }
         panel.is_followed = true;
-        panel.opened.send_replace(false);
-        let channel = panel.channel.clone();
+        panel.is_opened = false;
+        let door = Door::new(link);
+        let work = door.subscribe(panel.channel.clone());
         let late = key.clone();
         let key = key.clone();
-        let work = async move { Door::new(link).subscribe(channel).await };
-        self.spawn(work, move |core, answer| {
+        self.begin(work, move |core, answer| {
             let Some(panel) = core.panel(&key) else {
                 return;
             };
-            panel.opened.send_replace(true);
+            panel.is_opened = true;
             panel.set_trouble(answer.err().map(|problem| problem.to_string()));
+            for (number, event) in mem::take(&mut panel.early) {
+                core.tell_extension(&key, &door, number, event);
+            }
         });
         self.spawn(sleep(LATE), move |core, ()| {
             if let Some(panel) = core.panel(&late) {
@@ -290,31 +295,17 @@ impl Core {
         if self.panel(key).is_some_and(|panel| panel.has_waiting()) {
             self.follow_panel(key);
         }
+        let door = Door::new(link);
         while let Some((number, event)) = self.panel(key).and_then(Panel::next_event) {
-            let door = Door::new(link.clone());
-            let opened = self.panel(key).map(|panel| panel.opened.subscribe());
-            let (late, key) = (key.clone(), key.clone());
-            let work = async move {
-                if let Some(mut opened) = opened {
-                    let _ = opened.wait_for(|is_open| *is_open).await;
-                }
-                door.ask::<IgnoredAny>(PANEL_EVENT, &event).await
-            };
-            self.spawn(work, move |core, answer| {
-                if let Some(panel) = core.panel(&key) {
-                    panel.answered(number, answer.map(drop));
-                    core.serve_panel(&key);
-                    core.leave_panels();
-                }
-            });
+            self.tell_extension(key, &door, number, event);
+            let key = key.clone();
             self.spawn(sleep(PATIENCE), move |core, ()| {
-                if core.panel(&late).is_some_and(|panel| panel.is_slow(number)) {
-                    core.serve_panel(&late);
+                if core.panel(&key).is_some_and(|panel| panel.is_slow(number)) {
+                    core.serve_panel(&key);
                 }
             });
         }
         if let Some((pause, rows)) = self.panel(key).and_then(Panel::take_rows) {
-            let door = Door::new(link);
             let key = key.clone();
             let work = async move {
                 sleep(pause).await;
@@ -334,6 +325,24 @@ impl Core {
             });
         }
         self.save_panel(key);
+    }
+
+    /// Everything arrives in the order in which the user has done it. That also goes for what waits until the
+    /// panel is open there.
+    fn tell_extension(&mut self, key: &PanelKey, door: &Door, number: u64, event: PanelEvent) {
+        let Some(panel) = self.panel(key) else { return };
+        if !panel.is_opened {
+            return panel.early.push((number, event));
+        }
+        let key = key.clone();
+        let work = door.ask::<IgnoredAny>(PANEL_EVENT, &event);
+        self.begin(work, move |core, answer| {
+            if let Some(panel) = core.panel(&key) {
+                panel.answered(number, answer.map(drop));
+                core.serve_panel(&key);
+                core.leave_panels();
+            }
+        });
     }
 
     /// What the user has written into its fields, as long as nobody else has it.

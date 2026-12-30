@@ -21,6 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -347,6 +348,24 @@ impl Core {
         });
     }
 
+    /// The same, but it begins now. So what begins one after the other gets to a host in this order. As tasks
+    /// of their own, the second one could be faster.
+    fn begin<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+        then: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        let mut work = Box::pin(work);
+        let begun = work.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        let rest = async move {
+            match begun {
+                Poll::Ready(result) => result,
+                Poll::Pending => work.await,
+            }
+        };
+        self.spawn(rest, then);
+    }
+
     /// Shows everything that's new and due. Returns when something is due the next time.
     fn show_news(&mut self, now: Instant) -> Option<Instant> {
         if self.hosts_news.take(now) {
@@ -649,7 +668,7 @@ impl Core {
 
     /// Does something that the user wants. If it doesn't work, they hear why.
     fn try_to(&self, work: impl Future<Output = Result<(), Failure>> + Send + 'static) {
-        self.spawn(work, |core, done| match done {
+        self.begin(work, |core, done| match done {
             // They know why there's no connection any more, see `clear_out`.
             Ok(()) | Err(Failure::Closed) => {}
             Err(problem) => core.tell(Show::Problem {
@@ -1168,7 +1187,7 @@ impl Core {
                 if is_change {
                     self.begin_work(&session, &want);
                 }
-                self.spawn(work, move |core, done| {
+                self.begin(work, move |core, done| {
                     if is_change {
                         core.end_work(&session, &want, done.is_ok());
                     }

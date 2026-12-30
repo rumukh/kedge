@@ -31,7 +31,6 @@ use sepulkit_transcript::{
     parts::{Node, Picture, Sheet},
     safe,
 };
-use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::{
@@ -89,8 +88,9 @@ pub struct Panel {
     pub is_open: bool,
     /// The host keeps it up to date.
     pub is_followed: bool,
-    /// Whether the host has answered that. Before, it takes no events for it.
-    pub opened: watch::Sender<bool>,
+    /// Whether the host has answered that. Before, it takes no events for it, so they wait.
+    pub is_opened: bool,
+    pub early: Vec<(u64, PanelEvent)>,
     pub news: Pace,
     /// What Kotlin knows.
     told: Option<message::Panel>,
@@ -155,7 +155,8 @@ impl Panel {
             is_late: false,
             is_open: false,
             is_followed: false,
-            opened: watch::Sender::new(false),
+            is_opened: false,
+            early: Vec::new(),
             news: Pace::new(PAUSE),
             told: None,
         }
@@ -595,7 +596,8 @@ impl Panel {
     /// more. If it goes round in circles, more and more time has to pass before that.
     pub fn take_rows(&mut self) -> Option<(Duration, ShowRows)> {
         let sheet = self.sheet.as_ref().filter(|sheet| !sheet.is_complete())?;
-        if self.is_asking || self.visible.is_empty() || self.outgoing.has_waiting() {
+        let has_more = self.outgoing.has_waiting() || !self.early.is_empty();
+        if self.is_asking || self.visible.is_empty() || has_more {
             return None;
         }
         let Range { start, end } = self.visible;
