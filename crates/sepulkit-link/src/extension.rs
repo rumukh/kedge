@@ -652,6 +652,11 @@ pub struct AllowAll {
     /// `None` is only for a session, and means that it goes by [`HostState::allows_all`] again.
     #[serde(default)]
     pub on: Option<bool>,
+    /// The ID of the tool call whose question the user answers with this. If that isn't open any more,
+    /// the host refuses it and changes nothing: somebody may have said no in the meantime, and that was
+    /// the user's last word. Missing if it isn't an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 }
 
 /// A request to [`HOST`] with [`ImportSessions`]. The host looks at once whether other programs have

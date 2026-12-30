@@ -18,21 +18,38 @@ use crate::{
     cli::{Done, end, fine, json, new_session, sepulkit, start, talk},
     extensions::{self, HOOKS, publish},
     pair::Pair,
+    raw::Raw,
     remote,
     rig::{Follower, Rig, Talk, calls, is_complete, text},
 };
 
 /// Says it for this channel.
-async fn allow(client: &Follower, channel: &str, on: Option<bool>) -> Result<Value, Failure> {
+pub async fn allow(client: &Follower, channel: &str, on: Option<bool>) -> Result<Value, Failure> {
     let params = AllowAll {
         channel: channel.into(),
         on,
+        call: None,
+    };
+    client.client.request(ALLOW_ALL, params).await
+}
+
+/// The same as the answer to this question.
+async fn answer(
+    client: &Follower,
+    channel: &str,
+    on: Option<bool>,
+    (_, call): &(String, String),
+) -> Result<Value, Failure> {
+    let params = AllowAll {
+        channel: channel.into(),
+        on,
+        call: Some(call.clone()),
     };
     client.client.request(ALLOW_ALL, params).await
 }
 
 /// Two calls that need a yes: one always, and one because nobody trusts the folder.
-fn risky(name: &str) -> String {
+pub fn risky(name: &str) -> String {
     let steps = [
         call("run", json!({ "id": name, "ask": true })),
         call(
@@ -182,6 +199,81 @@ async fn it_counts_for_all_sessions_unless_one_says_something_else() {
     allow(&client, HOST, Some(false)).await.unwrap();
     client.prompt(&new, "e", &risky("e")).await.unwrap();
     client.question(&new).await;
+}
+
+/// From another device, an answer can be on its way for long. If the user has said something else in the
+/// meantime, nobody expects any more that it counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_only_answers_a_question_that_is_still_open() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let session = client.new_session(&rig).await;
+    client.prompt(&session, "a", &risky("a")).await.unwrap();
+    let first = client.question(&session).await;
+    client.answer(&session, &first, false, None).await.unwrap();
+    let is_late = |done: Result<Value, Failure>| {
+        let problem = done.unwrap_err().to_string();
+        assert_eq!(problem, "This question isn't open any more.");
+    };
+    is_late(answer(&client, &session.session, Some(true), &first).await);
+    let next = |it: &Follower| {
+        let turn = it.chat(&session).active_turn.as_ref()?;
+        let mut calls = calls(&turn.response_parts);
+        let open = calls.find_map(|call| match call {
+            ToolCallState::PendingConfirmation(open) => Some(open.tool_call_id.clone()),
+            _ => None,
+        })?;
+        Some((turn.id.clone(), open))
+    };
+    let second = client.until("the next question", next).await;
+    until(&mut client, &session, (Some(false), None, false)).await;
+
+    // If everything is allowed in all other sessions, "like there" allows just as much.
+    let (own, all) = (&session.session, HOST);
+    allow(&client, own, Some(false)).await.unwrap();
+    allow(&client, all, Some(true)).await.unwrap();
+    is_late(answer(&client, own, None, &first).await);
+    let nonsense = answer(&client, all, Some(true), &second).await;
+    let nonsense = nonsense.unwrap_err().to_string();
+    assert_eq!(nonsense, "A question belongs to a session.");
+    until(&mut client, &session, (Some(true), Some(false), false)).await;
+    assert_eq!(next(&client), Some(second.clone()));
+
+    // It's a yes, also if the client didn't know yet what counts for all of them.
+    answer(&client, own, Some(true), &second).await.unwrap();
+    assert_eq!(text(&client.end_of(&session, "a").await), "a is done.");
+    until(&mut client, &session, (Some(true), None, true)).await;
+    allow(&client, own, Some(false)).await.unwrap();
+    allow(&client, all, Some(false)).await.unwrap();
+    client.prompt(&session, "b", &risky("b")).await.unwrap();
+    let third = client.question(&session).await;
+    answer(&client, own, None, &third).await.unwrap();
+    assert_eq!(text(&client.end_of(&session, "b").await), "b is done.");
+    until(&mut client, &session, (Some(false), Some(true), true)).await;
+}
+
+/// The connection broke before the answer came. So the client asks again, but by now, the user has
+/// switched it off somewhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_does_not_switch_it_on_again() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let session = client.new_session(&rig).await;
+    let params = json!({ "channel": session.session, "on": true });
+    let mut raw = Raw::connect(&rig).await;
+    let hello = raw.hello(&[]).await;
+    let first = raw.request(ALLOW_ALL, params.clone()).await;
+    allow(&client, &session.session, Some(false)).await.unwrap();
+
+    let mut back = Raw::connect(&rig).await;
+    back.name.clone_from(&raw.name);
+    let seen = hello["serverSeq"].as_u64().unwrap();
+    back.come_back(seen, &[]).await;
+    let again = back.request(ALLOW_ALL, params).await;
+    assert_eq!(again, first, "the same request gets the same answer");
+    let list = client.list().await;
+    let meta = list[0].meta.as_ref().unwrap();
+    assert_eq!(meta["sepulkit"]["allowsAll"], false);
 }
 
 /// As if the agent of this session did it.

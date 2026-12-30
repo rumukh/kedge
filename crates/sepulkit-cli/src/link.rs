@@ -514,6 +514,17 @@ impl Link {
         answer.map_err(|failure| failure.to_string())
     }
 
+    /// See [`Client::request_now`].
+    pub async fn request_now<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R> {
+        let client = self.client.clone();
+        let answer = self.hear(client.request_now(method, params)).await?;
+        answer.map_err(|failure| failure.to_string())
+    }
+
     /// The same if it matters why the host refuses it.
     pub async fn try_to<R: DeserializeOwned>(
         &mut self,

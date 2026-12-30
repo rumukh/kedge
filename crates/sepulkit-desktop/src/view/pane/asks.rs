@@ -171,7 +171,7 @@ impl Pane {
                     link.trust(&folder, is_trusted).await?;
                 }
                 match changes_all {
-                    true => link.allow_all(&session, on).await,
+                    true => link.allow_all(&session, allows_all, on).await,
                     false => Ok(()),
                 }
             },
@@ -221,7 +221,7 @@ impl Pane {
         }
         let (link, session) = (host.link.clone(), self.key.session.clone());
         let on = self.own_choice(is_on, cx);
-        self.try_to(async move { link.allow_all(&session, on).await }, cx);
+        self.try_to(async move { link.allow_all(&session, is_on, on).await }, cx);
     }
 
     /// What the user has to say about this session to have it like that. If it's like that in all of them,

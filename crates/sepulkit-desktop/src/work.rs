@@ -470,12 +470,34 @@ impl Link {
     }
 
     /// Whether nothing asks the user in a session, or with [`HOST`] in all of them. See [`ALLOW_ALL`].
-    pub async fn allow_all(&self, channel: &str, on: Option<bool>) -> Done {
+    /// `allows` is what they want, and `on` is how to say it.
+    pub async fn allow_all(&self, channel: &str, allows: bool, on: Option<bool>) -> Done {
         let params = AllowAll {
             channel: channel.to_owned(),
             on,
+            call: None,
         };
-        self.request::<Value>(ALLOW_ALL, params).await.map(drop)
+        self.say_allow_all(allows, params).await
+    }
+
+    /// The same for a session, as a yes to the question about this call. If somebody has answered that in
+    /// the meantime, nothing changes.
+    pub async fn answer_allow_all(&self, session: &str, call: String, on: Option<bool>) -> Done {
+        let params = AllowAll {
+            channel: session.to_owned(),
+            on,
+            call: Some(call),
+        };
+        self.say_allow_all(true, params).await
+    }
+
+    async fn say_allow_all(&self, allows: bool, params: AllowAll) -> Done {
+        let done = match allows {
+            // Hours later, nobody expects any more that everything is allowed.
+            true => self.request_now::<Value>(ALLOW_ALL, params).await,
+            false => self.request(ALLOW_ALL, params).await,
+        };
+        done.map(drop)
     }
 
     /// How it goes on is in the state of the host.
