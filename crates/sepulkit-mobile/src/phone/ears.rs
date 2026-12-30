@@ -17,6 +17,7 @@ use jiff::{SignedDuration, Timestamp};
 use sepulkit_desktop::{
     host::{self, Host},
     key::{HostId, SessionKey},
+    link::Connection,
 };
 use sepulkit_link::{
     attention::{Attention, Need, NeedKind},
@@ -27,7 +28,7 @@ use sepulkit_link::{
 use sepulkit_transcript::{safe, want::Want};
 use tokio::time::sleep;
 
-use super::{Core, Event, NAME, shelf::Reason};
+use super::{Core, Event, NAME};
 use crate::{
     bell::{self, Eyes, Heard, News},
     message::{Alerts, Notice, NoticeKind, Show},
@@ -56,8 +57,11 @@ pub(super) struct Ear {
     /// Which connection for the screen belongs to it.
     pub number: u64,
     watch: Option<Watch>,
-    /// When the device was there for the last time, as far as the one that listens knows.
+    /// When the device has said something for the last time to the one that listens.
     seen: Option<Timestamp>,
+    /// The same for the connection for the screen, if that's lost. What the phone knows of its conversations
+    /// is from then.
+    pub silent_since: Option<Timestamp>,
     /// When that was written down for the last time.
     noted: Timestamp,
     heard: Heard,
@@ -95,6 +99,7 @@ impl Ear {
             number,
             watch: None,
             seen: None,
+            silent_since: None,
             noted: Timestamp::now(),
             path,
             is_saving: false,
@@ -133,6 +138,20 @@ fn read(path: &Path) -> Option<Heard> {
     serde_json::from_slice(&json)
         .inspect_err(|error| tracing::warn!("{} is damaged: {error}", path.display()))
         .ok()
+}
+
+impl Core {
+    /// The connection for the screen is lost, or there's one again.
+    pub(super) fn note_silence(&mut self, id: &HostId) {
+        let connection = self.host(id).map(|host| host.connection.clone());
+        let Some(ear) = self.ear_mut(id) else { return };
+        match connection {
+            Some(Connection::Lost { since }) => ear.silent_since = Some(since),
+            Some(Connection::Connected { .. }) => ear.silent_since = None,
+            // It was lost before that.
+            _ => {}
+        }
+    }
 }
 
 /// When this device was there for the last time, over whichever connection.
@@ -253,11 +272,14 @@ impl Core {
         let Some(watch) = watch.filter(|watch| watch.number == number) else {
             return;
         };
-        let was_there = watch.state == WatcherState::Connected;
         if let Watched::State(state) = &news {
             watch.state.clone_from(state);
         }
-        if was_there || watch.state == WatcherState::Connected {
+        // The end of a connection doesn't count. If the phone was asleep, it only hears of that hours later.
+        if matches!(
+            news,
+            Watched::Attention(_) | Watched::State(WatcherState::Connected)
+        ) {
             ear.seen = Some(Timestamp::now());
         }
         match news {
@@ -266,10 +288,10 @@ impl Core {
                 tracing::info!("listening to a device: {:?}", ear.alerts());
                 self.hosts_news.note();
                 match state {
-                    // The two talk to each other again.
-                    WatcherState::Connected => drop(self.emptied.remove(id)),
-                    WatcherState::LockedOut => self.empty(id, Reason::LockedOut),
-                    _ => {}
+                    WatcherState::Connected => self.let_in(id),
+                    WatcherState::LockedOut => self.lock_out(id),
+                    WatcherState::Away(_) => self.forget_old(),
+                    WatcherState::Looking | WatcherState::TooOld => {}
                 }
             }
             Watched::Attention(attention) => {
@@ -286,42 +308,47 @@ impl Core {
         deaf.for_each(Ear::look_again);
     }
 
-    /// A connection only writes down when it begins and ends, and one that listens can be there for weeks.
-    /// If the phone is off after that, it still has to know that it wasn't away for so long.
-    fn note_seen(&mut self) {
-        let now = Timestamp::now();
-        for ear in self.ears.iter_mut().filter(|it| it.alerts() == Alerts::On) {
-            ear.seen = Some(now);
-            let Some(device) = ear.host.device() else {
-                continue;
-            };
-            if now.duration_since(ear.noted) > OFTEN_ENOUGH {
-                ear.noted = now;
-                let known = self.known.clone();
-                known.later(move |known| known.note_seen(&device, SystemTime::now()));
-            }
+    /// This device has just answered. A connection only writes down when it begins and ends, and one that
+    /// listens can be there for weeks. If the phone is off after that, it still has to know that it wasn't
+    /// away for so long.
+    fn note_seen(&mut self, id: &HostId) {
+        let (now, known) = (Timestamp::now(), self.known.clone());
+        let Some(ear) = self.ear_mut(id) else { return };
+        ear.seen = Some(now);
+        if let Some(device) = ear.host.device()
+            && now.duration_since(ear.noted) > OFTEN_ENOUGH
+        {
+            ear.noted = now;
+            known.later(move |known| known.note_seen(&device, SystemTime::now()));
         }
     }
 
     /// The phone has woken up, and it's only worth it if it finds out everything that it can.
     pub(super) fn check(&mut self) {
-        self.note_seen();
         self.forget_old();
         let now = Instant::now();
         self.works = Some(now + LONGEST_WORK);
         // It may have started for this, and then it doesn't listen yet.
         self.checks += 1;
         self.rest(now);
-        let watches = self.ears.iter().filter_map(|ear| ear.watch.as_ref());
-        let checks: Vec<_> = watches.map(|watch| watch.watcher.check()).collect();
+        let checks = self.ears.iter().filter_map(|ear| {
+            let watch = ear.watch.as_ref()?;
+            Some((ear.host.clone(), watch.watcher.check()))
+        });
+        let checks: Vec<_> = checks.collect();
         let work = async move {
-            for check in checks {
-                check.await;
+            let mut there = Vec::new();
+            for (id, check) in checks {
+                if check.await {
+                    there.push(id);
+                }
             }
+            there
         };
-        self.spawn(work, |core, ()| {
+        self.spawn(work, |core, there| {
             core.checks -= 1;
             core.has_checked = true;
+            there.iter().for_each(|id| core.note_seen(id));
             core.ring_all();
         });
     }

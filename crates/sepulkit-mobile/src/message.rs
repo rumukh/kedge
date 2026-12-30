@@ -52,8 +52,12 @@ pub enum Order {
     },
     /// Whether the user has seen what's new in a session.
     MarkRead { session: SessionKey, is_read: bool },
-    /// The session is gone for good after this, with everything that the user has written for it.
-    Delete { session: SessionKey },
+    /// The session is gone for good after this, with everything that the user has written for it. If they've
+    /// only heard that this `is_unsent`, nothing else goes.
+    Delete {
+        session: SessionKey,
+        is_unsent: bool,
+    },
     /// What the list of sessions should show.
     List {
         /// All of these words have to be in there. Without any, it's the usual list.
@@ -683,7 +687,7 @@ pub struct Talk {
     pub is_gone: bool,
     /// The host is still sending it.
     pub is_coming: bool,
-    /// What's there is from the last time: from then, in milliseconds since 1970.
+    /// What's here is from then, in milliseconds since 1970, because the device isn't there.
     pub since: Option<i64>,
     /// What the user should know before going on with it.
     pub notes: Vec<Note>,

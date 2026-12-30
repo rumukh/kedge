@@ -104,6 +104,12 @@ impl Shelf {
         self.give(move |folder| write(folder, &name, &Kept { at, chat }));
     }
 
+    /// Whether there's a conversation of this host. Blocks for a moment.
+    fn has(&self, host: &HostId) -> bool {
+        let start = format!("{}.", host.file_name());
+        list(&self.folder).is_ok_and(|files| files.iter().any(|(name, _)| name.starts_with(&start)))
+    }
+
     pub fn remove(&self, session: &SessionKey) {
         let name = name(session);
         self.give(move |folder| {
@@ -242,12 +248,80 @@ pub(super) enum Reason {
     TooLong,
 }
 
+impl Reason {
+    /// What has to go besides the conversations, see [`Core::memory`]. The list of sessions is the last one:
+    /// as long as it's there, all of this can happen once more.
+    fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Forgotten => &["heard", "locked", "devices"],
+            Self::LockedOut => &["heard", "devices"],
+            // What the user has heard of doesn't say more than when that was. Without it, nothing would ring
+            // that waits for them once the device is back.
+            Self::TooLong => &["devices"],
+        }
+    }
+}
+
 impl Core {
+    /// This device doesn't let the phone in any more. If it doesn't let anybody else in either, it doesn't
+    /// even answer from now on. So this has to be on the disk.
+    pub(super) fn lock_out(&mut self, id: &HostId) {
+        if self.locked_out.insert(id.clone()) {
+            let path = self.memory(id, "locked");
+            self.do_with_files(move || {
+                fs::create_dir_all(path.parent().unwrap_or(&path))?;
+                save::replace(&path, b"{}")
+            });
+            self.hosts_news.note();
+            self.list_news.note();
+            // After two weeks, a bit more has stayed.
+            self.emptied.remove(id);
+        }
+        self.empty(id, Reason::LockedOut);
+    }
+
+    /// The two talk to each other, so what's from there can be here again.
+    pub(super) fn let_in(&mut self, id: &HostId) {
+        self.emptied.remove(id);
+        if self.locked_out.remove(id) {
+            let path = self.memory(id, "locked");
+            self.do_with_files(move || remove(&path));
+            self.hosts_news.note();
+            self.list_news.note();
+        }
+    }
+
+    /// Finds out which devices haven't let the phone in the last time. Blocks for a moment.
+    pub(super) fn find_locked_out(&mut self) {
+        let hosts = self.hosts.iter().map(|host| &host.id);
+        let locked_out = hosts.filter(|id| self.memory(id, "locked").exists());
+        self.locked_out = locked_out.cloned().collect();
+    }
+
+    fn do_with_files(&self, work: impl FnOnce() -> io::Result<()> + Send + 'static) {
+        drop(self.files.give(move || {
+            if let Err(error) = work() {
+                tracing::warn!("can't change what stays here from a device: {error}");
+            }
+        }));
+    }
+
+    /// Whether there's still something from this device that has to go. Blocks for a moment.
+    fn has_something_of(&self, host: &Host, reason: Reason) -> bool {
+        let is_there = |kind: &&str| self.memory(&host.id, kind).exists();
+        reason.kinds().iter().any(is_there)
+            || self.shelf.has(&host.id)
+            || host.sessions.iter().next().is_some()
+            || self.talks.iter().any(|talk| talk.key.host == host.id)
+    }
+
     /// Nothing that's from this device stays here until the two talk to each other again.
-    pub(super) fn empty(&mut self, id: &HostId, reason: Reason) {
+    fn empty(&mut self, id: &HostId, reason: Reason) {
         let Some(host) = self.host(id) else { return };
         let (link, seen) = (host.link.clone(), last_seen(host, self.ear(id)));
-        if !self.emptied.insert(id.clone()) {
+        // Android starts the app every quarter of an hour, and mostly, all of this is done already.
+        let is_empty = !self.has_something_of(host, reason);
+        if !self.emptied.insert(id.clone()) || is_empty {
             return;
         }
         let rest = self.clear_out(id, &link, reason);
@@ -287,12 +361,8 @@ impl Core {
         self.forget_pictures();
         self.tell(Show::Forgotten { host: id.clone() });
         let end = link.end();
-        // What the user has heard of doesn't say more than when that was. Without it, nothing would ring
-        // that waits for them once the device is back.
-        let heard = (reason != Reason::TooLong).then_some("heard");
-        // The list of sessions goes last: as long as it's there, all of this can happen once more.
-        let kinds = heard.into_iter().chain(["devices"]);
-        let paths: Vec<PathBuf> = kinds.map(|kind| self.memory(id, kind)).collect();
+        let paths = reason.kinds().iter().map(|kind| self.memory(id, kind));
+        let paths: Vec<PathBuf> = paths.collect();
         let files = self.files.clone();
         async move {
             // Until then, some of it can still be written once more.
@@ -312,7 +382,8 @@ impl Core {
         for desk in self.desks.extract_if(.., is_strange) {
             self.store.remove_draft(&desk.session, &desk.chat);
         }
-        let folders = ["talks", "devices", "heard"].map(|kind| self.store.folder().join(kind));
+        let kinds = ["talks", "devices", "heard", "locked"];
+        let folders = kinds.map(|kind| self.store.folder().join(kind));
         let work = self.files.give(move || {
             let mut count = 0;
             for folder in folders {
@@ -330,14 +401,19 @@ impl Core {
         });
     }
 
-    /// Empties the devices that the phone hasn't reached for too long. Blocks for a moment.
+    /// Empties the devices that the phone hasn't reached for too long, and those that don't let it in, if
+    /// Android has ended the app before that was done. Blocks for a moment.
     pub(super) fn forget_old(&mut self) {
-        let hosts = self.hosts.iter();
-        let old = hosts.filter(|host| is_forgotten(host, self.ear(&host.id)));
-        // Android starts the app every quarter of an hour, and mostly, all of this is done already.
-        let old = old.filter(|host| self.memory(&host.id, "devices").exists());
-        let old: Vec<HostId> = old.map(|host| host.id.clone()).collect();
-        old.iter().for_each(|id| self.empty(id, Reason::TooLong));
+        let old = self.hosts.iter().filter_map(|host| {
+            let reason = match self.locked_out.contains(&host.id) {
+                true => Reason::LockedOut,
+                false if is_forgotten(host, self.ear(&host.id)) => Reason::TooLong,
+                false => return None,
+            };
+            Some((host.id.clone(), reason))
+        });
+        let old: Vec<(HostId, Reason)> = old.collect();
+        old.iter().for_each(|(id, reason)| self.empty(id, *reason));
     }
 
     /// The user has left this conversation, so it's saved if there's something new in it.
@@ -345,6 +421,7 @@ impl Core {
         if self.emptied.contains(&session.host) {
             return;
         }
+        let since = self.ear(&session.host).and_then(|ear| ear.silent_since);
         let host = self.hosts.iter().find(|host| host.id == session.host);
         let talk = self.talks.iter_mut().find(|talk| talk.key == *session);
         let Some((host, talk)) = host.zip(talk) else {
@@ -352,9 +429,7 @@ impl Core {
         };
         let chat = host.chat(&talk.chat).filter(|_| !talk.is_kept);
         if let Some(chat) = chat {
-            let device = host.device.as_ref().filter(|_| !host.is_connected());
-            let seen = device.and_then(|device| device.seen);
-            let at = seen.unwrap_or_else(Timestamp::now);
+            let at = since.unwrap_or_else(Timestamp::now);
             self.shelf.keep(session, chat.clone(), at);
             talk.is_kept = true;
         }

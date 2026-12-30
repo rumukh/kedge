@@ -78,8 +78,40 @@ impl Core {
         self.store.remove_draft(&old.session, &old.chat);
     }
 
+    /// The user doesn't want to send this any more. They haven't said anything about the session that it was
+    /// for, so that stays.
+    fn throw_away(&mut self, session: &SessionKey) {
+        let index = self.desks.iter().position(|desk| desk.session == *session);
+        let desk = index.map(|index| self.desks.remove(index));
+        // It can have got there while they were thinking about it.
+        let is_late = desk
+            .as_ref()
+            .is_none_or(|desk| desk.is_empty() || desk.outbox.may_be_there());
+        if let Some(mut desk) = desk {
+            desk.outbox.give_back();
+            self.store.remove_draft(&desk.session, &desk.chat);
+        }
+        self.list_news.note();
+        if let Some(talk) = self.talk(session) {
+            talk.about.note();
+        }
+        let sessions = self.host(&session.host).map(|host| &host.sessions);
+        let is_there = sessions.is_some_and(|all| all.get(&session.session).is_some());
+        if is_late && is_there {
+            self.tell(Show::Problem {
+                text:
+                    "The agent may have got your prompt in the meantime, so the session is still \
+                       there."
+                        .into(),
+            });
+        }
+    }
+
     /// Nobody can bring it back after this.
-    pub(super) fn delete(&mut self, session: &SessionKey) {
+    pub(super) fn delete(&mut self, session: &SessionKey, is_unsent: bool) {
+        if is_unsent && !self.is_new(session) {
+            return self.throw_away(session);
+        }
         let desk = self.desks.iter().find(|desk| desk.session == *session);
         // A new one may only be here so far.
         let may_exist = desk.is_none_or(|it| it.start.is_none() || it.outbox.may_be_there())

@@ -130,6 +130,12 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
         forgotten += host
     }
 
+    /** If somebody goes there once more, they see what the other half has left of it. */
+    fun delete(session: SessionKey, isUnsent: Boolean) {
+        if (session !in screens) conversations.remove(session)
+        send(Order.Delete(session, isUnsent))
+    }
+
     /** What the user has written for a session that doesn't exist any more goes to another one. */
     fun moveDraft(from: SessionKey, to: SessionKey) {
         conversations.remove(from)

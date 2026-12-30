@@ -310,8 +310,7 @@ impl Networks<'_> {
         self.0.shell(["svc", name, state]);
     }
 
-    /// Android can take its time until a network works, and the app can do nothing about that. On an
-    /// emulator in CI, it once was 98 seconds.
+    /// Android can take its time until a network works, and the app can do nothing about that.
     fn wait(&self) {
         let start = Instant::now();
         let ping = ["ping", "-c", "1", "-W", "1", COMPUTER];
@@ -504,7 +503,7 @@ async fn nothing_gets_lost_if_android_ends_the_app() {
     assert_eq!(server.requests().len(), 2, "nothing was sent twice");
 }
 
-/// Wi-Fi at home, mobile data outside, nothing at all in a lift, and Wi-Fi again.
+/// Wi-Fi at home, mobile data outside, nothing at all in a lift, then mobile data and Wi-Fi again.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn somebody_goes_out_and_comes_back() {
@@ -527,7 +526,7 @@ async fn somebody_goes_out_and_comes_back() {
     phone.tap("Send");
     phone.find("Waits for the connection");
     phone.find(" isn't there. This is from ");
-    networks.turn("wifi", true);
+    networks.turn("data", true);
     networks.wait();
     let sent = there.until("the prompt", |it| {
         let turns = &it.chat(&talk).turns;
@@ -538,6 +537,11 @@ async fn somebody_goes_out_and_comes_back() {
         let is_over = |node: &Node| !node.text.contains(" isn't there");
         nodes.iter().all(is_over).then_some(())
     });
+
+    // On some emulators, it takes minutes until this one works. The app doesn't have to wait for it.
+    networks.turn("wifi", true);
+    there.ask(&talk, &prompt("Go on", &[say("At home.")])).await;
+    phone.find("At home.");
 }
 
 /// An extension has a panel, and somebody uses it with their fingers.
@@ -624,11 +628,21 @@ async fn a_phone_in_a_pocket_rings() {
     let asleep = Asleep::new(&phone);
     let second = ask(&mut there, &server, "second").await;
     phone.wait_for_questions(&["first", "second"]);
-    // The network has forgotten the connection, and nobody has told the phone.
-    line.forget();
-    let third = ask(&mut there, &server, "third").await;
-    sleep(Duration::from_secs(5));
-    assert!(!phone.notices().contains(&question("third")));
+    // The network has forgotten the connection, and nobody has told the phone. If Android changes to another
+    // network at that moment, the app finds out by itself, and then this has to happen once more.
+    let mut tries = 0;
+    let third = loop {
+        line.forget();
+        let third = ask(&mut there, &server, "third").await;
+        sleep(Duration::from_secs(5));
+        if !phone.notices().contains(&question("third")) {
+            break third;
+        }
+        tries += 1;
+        assert!(tries < 3, "nobody forgets the connection");
+        there.stop(&third, "third").await.unwrap();
+        phone.wait_for_questions(&["first", "second"]);
+    };
     phone.wake_app();
     phone.wait_for_questions(&["first", "second", "third"]);
     drop(asleep);

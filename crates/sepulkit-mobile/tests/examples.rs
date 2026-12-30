@@ -114,6 +114,7 @@ fn orders() -> Vec<Order> {
             is_read: false,
         },
         Order::Delete {
+            is_unsent: true,
             session: session.clone(),
         },
         Order::List {

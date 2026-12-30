@@ -66,7 +66,10 @@ sealed interface Order {
     @SerialName("markRead")
     data class MarkRead(val session: SessionKey, val isRead: Boolean) : Order
 
-    @Serializable @SerialName("delete") data class Delete(val session: SessionKey) : Order
+    /** If the user has only heard that this [isUnsent], nothing else goes. */
+    @Serializable
+    @SerialName("delete")
+    data class Delete(val session: SessionKey, val isUnsent: Boolean) : Order
 
     /** With [isArchive], it's what the user has put away, instead of everything else. */
     @Serializable

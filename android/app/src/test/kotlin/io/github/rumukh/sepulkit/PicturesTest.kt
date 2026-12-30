@@ -113,8 +113,8 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         private fun phoneWithoutConnection(told: List<Show>): Phone {
             val (session, about) = told.first() as Show.Talk
             val prompt = Waiting("1", "And what does this say?", 1, When.Now, isThere = false, null)
-            val phone = phone(told + Show.Talk(session, about.copy(waiting = listOf(prompt))))
             val seen = System.currentTimeMillis() - 7 * 60_000
+            val phone = phone(told + Show.Talk(session, about.copy(waiting = listOf(prompt), since = seen)))
             val hosts = phone.hosts!!.map { it.copy(connection = Connection.Away, seen = seen) }
             return phone.apply { take(Show.Hosts(hosts)) }
         }

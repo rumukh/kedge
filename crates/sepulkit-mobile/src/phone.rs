@@ -28,6 +28,7 @@ use ahp_types::{
     errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND},
     state::{ChatState, ModelSelection, PendingMessageKind},
 };
+use jiff::Timestamp;
 use sepulkit_desktop::{
     host::{self, Device, Host, News},
     key::{HostId, SessionKey},
@@ -41,7 +42,7 @@ use sepulkit_desktop::{
     work::When,
 };
 use sepulkit_link::{
-    client::{Failure, Options, Patience, Target, Watched},
+    client::{Failure, NOT_WELCOME, Options, Patience, Target, Watched},
     remote::{
         invitation::Invitation,
         known::{self, Known},
@@ -160,6 +161,7 @@ impl Phone {
             unsure: HashMap::new(),
             questions: 0,
             emptied: HashSet::new(),
+            locked_out: HashSet::new(),
             panels: Vec::new(),
             wanted: Wanted::default(),
             notices: HashMap::new(),
@@ -269,6 +271,8 @@ struct Core {
     questions: u64,
     /// Nothing of what's on these stays here, because the phone may be lost, see [`Core::empty`].
     emptied: HashSet<HostId>,
+    /// These didn't let the phone in the last time, see [`Core::lock_out`].
+    locked_out: HashSet<HostId>,
     /// The panels that were open lately. The last one comes first.
     panels: Vec<Panel>,
     wanted: Wanted,
@@ -346,10 +350,11 @@ impl Core {
     /// Shows everything that's new and due. Returns when something is due the next time.
     fn show_news(&mut self, now: Instant) -> Option<Instant> {
         if self.hosts_news.take(now) {
-            let hosts = self.hosts.iter();
-            let hosts: Vec<_> = hosts
-                .map(|host| show_host(host, self.ear(&host.id), now))
-                .collect();
+            let hosts = self.hosts.iter().map(|host| {
+                let is_locked_out = self.locked_out.contains(&host.id);
+                show_host(host, self.ear(&host.id), is_locked_out, now)
+            });
+            let hosts: Vec<_> = hosts.collect();
             if self.told_hosts.as_ref() != Some(&hosts) {
                 self.told_hosts = Some(hosts.clone());
                 self.tell(Show::Hosts { hosts });
@@ -359,7 +364,12 @@ impl Core {
             let hosts = self.hosts.iter();
             let old = hosts.filter(|host| is_forgotten(host, self.ear(&host.id)));
             let old: Vec<&HostId> = old.map(|host| &host.id).collect();
-            let list = list::arrange(&self.hosts, &self.desks, &self.wanted, &old, now);
+            // Whoever has found a phone that was locked out can't read what its owner has written. That's
+            // there again as soon as the two are paired again.
+            let desks = self.desks.iter();
+            let desks = desks.filter(|desk| !self.locked_out.contains(&desk.session.host));
+            let desks: Vec<&Desk> = desks.collect();
+            let list = list::arrange(&self.hosts, &desks, &self.wanted, &old, now);
             if self.told_list.as_ref() != Some(&list) {
                 self.told_list = Some(list.clone());
                 self.tell(Show::List { list });
@@ -384,6 +394,8 @@ impl Core {
         let session = self.talks[index].key.clone();
         let host = self.hosts.iter().find(|host| host.id == session.host);
         let desk = self.desks.iter().find(|desk| desk.session == session);
+        let ear = self.ears.iter().find(|ear| ear.host == session.host);
+        let silent_since = ear.and_then(|ear| ear.silent_since);
         let talk = &mut self.talks[index];
         let chat = host.and_then(|host| host.chat(&talk.chat));
         let rows = talk.take_rows(chat, now);
@@ -392,7 +404,7 @@ impl Core {
         let is_open = talk.is_open;
         let mut shows = Vec::new();
         if is_open && talk.about.take(now) {
-            let about = about(host, talk, desk, now);
+            let about = about(host, silent_since, talk, desk, now);
             if talk.told.as_ref() != Some(&about) {
                 talk.told = Some(about.clone());
                 shows.push(Show::Talk {
@@ -466,7 +478,7 @@ impl Core {
                 is_archived,
             } => self.archive(&session, is_archived),
             Order::MarkRead { session, is_read } => self.mark_read(&session, is_read),
-            Order::Delete { session } => self.delete(&session),
+            Order::Delete { session, is_unsent } => self.delete(&session, is_unsent),
             Order::List {
                 search,
                 most,
@@ -684,6 +696,7 @@ impl Core {
             Ok(devices) => {
                 self.set_devices(&devices);
                 self.forget_strangers();
+                self.find_locked_out();
                 self.forget_old();
             }
             Err(error) => {
@@ -743,6 +756,7 @@ impl Core {
             self.store.remove_draft(&desk.session, &desk.chat);
         }
         self.emptied.remove(&host.id);
+        self.locked_out.remove(&host.id);
         let rest = self.clear_out(&host.id, &host.link, Reason::Forgotten);
         self.spawn(rest, |_, ()| {});
     }
@@ -849,7 +863,7 @@ impl Core {
         }
         self.hear_news(id, news);
         if is_welcome {
-            self.emptied.remove(id);
+            self.let_in(id);
             self.tell_seen(id);
             self.deliver_all(id);
         }
@@ -859,9 +873,12 @@ impl Core {
         for news in news {
             match news {
                 News::Connection => {
-                    if self.host(id).is_some_and(Host::is_locked_out) {
-                        self.empty(id, Reason::LockedOut);
+                    match self.host(id) {
+                        Some(host) if host.is_locked_out() => self.lock_out(id),
+                        Some(host) if !host.is_connected() => self.forget_old(),
+                        _ => {}
                     }
+                    self.note_silence(id);
                     self.hosts_news.note();
                     self.list_news.note();
                     self.note_talks(id);
@@ -954,6 +971,10 @@ impl Core {
     // Conversations.
 
     fn open(&mut self, session: SessionKey) {
+        if self.locked_out.contains(&session.host) {
+            // Android has brought somebody back to where they were before that.
+            return self.tell(Show::Forgotten { host: session.host });
+        }
         let index = self.talks.iter().position(|talk| talk.key == session);
         let talk = match index {
             Some(index) => self.talks.remove(index),
@@ -1356,15 +1377,18 @@ fn set_around(talk: &mut Talk, host: &Host) {
     talk.set_around(host.place(), !host.can_change(), models.collect());
 }
 
-fn show_host(host: &Host, ear: Option<&Ear>, now: Instant) -> message::Host {
+fn show_host(host: &Host, ear: Option<&Ear>, is_locked_out: bool, now: Instant) -> message::Host {
     use sepulkit_desktop::link::Connection as State;
     let device = host.device.as_ref();
     let (connection, problem) = match &host.connection {
         State::Connected { .. } => (Connection::There, None),
-        State::NoHost(why) if host.is_locked_out() => (Connection::LockedOut, Some(why.clone())),
-        State::NoHost(why) => (Connection::Away, Some(why.clone())),
         State::Starting => (Connection::Connecting, None),
         State::Lost { .. } if host.is_there(now) => (Connection::Connecting, None),
+        // By now, it may not even answer.
+        State::NoHost(_) | State::Lost { .. } if is_locked_out => {
+            (Connection::LockedOut, Some(NOT_WELCOME.into()))
+        }
+        State::NoHost(why) => (Connection::Away, Some(why.clone())),
         State::Lost { .. } => (Connection::Away, None),
     };
     let seen = last_seen(host, ear);
@@ -1412,7 +1436,13 @@ fn need(host: &Host, now: Instant) -> Option<message::Need> {
 }
 
 /// Everything about a conversation, except for its rows.
-fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) -> message::Talk {
+fn about(
+    host: Option<&Host>,
+    silent_since: Option<Timestamp>,
+    talk: &Talk,
+    desk: Option<&Desk>,
+    now: Instant,
+) -> message::Talk {
     let trouble = talk.trouble.as_ref();
     let is_gone = host.is_none() || trouble == Some(&Trouble::Gone);
     let trouble = match trouble {
@@ -1472,7 +1502,7 @@ fn about(host: Option<&Host>, talk: &Talk, desk: Option<&Desk>, now: Instant) ->
         trouble,
         is_gone,
         is_coming: !talk.is_there(),
-        since: talk.since,
+        since: talk.since.or(silent_since.map(Timestamp::as_millisecond)),
         notes: notes.collect(),
         background: background::show(&extra, chat, talk),
         waiting: waiting(chat, desk),

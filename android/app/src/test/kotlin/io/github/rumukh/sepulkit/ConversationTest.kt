@@ -9,10 +9,12 @@ import androidx.compose.ui.test.dragAndDrop
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.navigation3.runtime.NavKey
 import io.github.rumukh.sepulkit.ui.CommandDialogs
 import io.github.rumukh.sepulkit.ui.ConversationScreen
@@ -20,6 +22,7 @@ import io.github.rumukh.sepulkit.ui.FolderScreen
 import io.github.rumukh.sepulkit.ui.From
 import io.github.rumukh.sepulkit.ui.Places
 import io.github.rumukh.sepulkit.ui.Screen
+import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.Theme
 import io.github.rumukh.sepulkit.ui.Words
 import org.junit.Assert.assertTrue
@@ -165,6 +168,30 @@ class ConversationTest {
         assertTrue(Order.Write(session, "Half a thought") in orders)
         assertEquals(listOf(session.host), phone.forgotten)
         phone.close(session)
+    }
+
+    /** While somebody reads that only their prompt will be gone, its computer comes back. */
+    @Test
+    fun `nothing gets deleted that the user hasn't heard of`() {
+        val orders = mutableListOf<Order>()
+        val phone = phone(orders = orders)
+        val unsent = phone.sessions!!.sessions.first { it.section == Section.Unsent }
+        val key = unsent.key
+        phone.open(key)
+        phone.take(Show.Draft(key, unsent.title))
+        phone.close(key)
+        compose.setContent { Theme { SessionsScreen(phone, {}, {}, {}, {}, {}) } }
+        compose.onNodeWithText(unsent.title).performTouchInput { longClick() }
+        compose.onNodeWithText("Delete…").performClick()
+        compose.onNodeWithText("your prompt", substring = true).assertExists()
+        val session = unsent.copy(title = "A long conversation", section = Section.Rest, state = State.Quiet)
+        compose.runOnIdle { phone.take(Show.List(Sessions(listOf(session)))) }
+        compose.onNodeWithText("Delete").performClick()
+        assertEquals(listOf(Order.Delete(key, isUnsent = true)), orders.filterIsInstance<Order.Delete>())
+        // Whoever goes there now doesn't find it any more.
+        phone.open(key)
+        phone.take(Show.Draft(key, ""))
+        assertEquals("", phone.conversation(key).draft.text.toString())
     }
 
     /** The second of two quick taps is where the next question is by then, and nobody has read that. */

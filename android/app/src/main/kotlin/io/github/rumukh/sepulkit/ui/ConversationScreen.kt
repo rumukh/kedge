@@ -208,8 +208,7 @@ private fun chosen(session: SessionKey, about: About): Chosen {
 private fun whereItIs(host: Host?, about: About, hasRows: Boolean): String {
     val absence = host?.let(::absence)
     if (absence == null) return listOfNotNull(about.project, about.place).joinToString(" · ")
-    val known = about.since ?: host.seen
-    val seen = known?.takeIf { hasRows && host.connection != Connection.Connecting }
+    val seen = about.since?.takeIf { hasRows && host.connection != Connection.Connecting }
     val since = seen?.let { "This is from ${time(it, System.currentTimeMillis())}." }
     return listOfNotNull(absence, since).joinToString(" ")
 }

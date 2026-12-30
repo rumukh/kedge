@@ -48,7 +48,7 @@ fn section(entry: &Entry) -> Section {
     }
 }
 
-fn show(entry: &Entry, host: &Host, desks: &[Desk], now: Instant) -> Session {
+fn show(entry: &Entry, host: &Host, desks: &[&Desk], now: Instant) -> Session {
     let project = Some(&entry.project.name).filter(|name| !name.is_empty());
     let desk = desks.iter().find(|desk| desk.session == entry.key);
     Session {
@@ -119,7 +119,7 @@ fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Op
 /// doesn't keep what's on the `forgotten` ones, see [`Host::is_forgotten`](crate::message::Host).
 pub fn arrange(
     hosts: &[Host],
-    desks: &[Desk],
+    desks: &[&Desk],
     wanted: &Wanted,
     forgotten: &[&HostId],
     now: Instant,
