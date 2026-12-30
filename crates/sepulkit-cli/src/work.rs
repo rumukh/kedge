@@ -41,11 +41,16 @@ use crate::{
 /// The shortest part of an ID that counts.
 pub const SHORTEST_PART: usize = 4;
 
+/// Whether an agent has started this program.
+pub fn is_agent() -> bool {
+    env::var_os(AGENT_MARK).is_some()
+}
+
 /// Agents can use this program, too. But they can't decide what they're allowed to do.
 pub fn only_for_users() -> Result<()> {
-    match env::var_os(AGENT_MARK) {
-        Some(_) => Err("An agent can't do this. The user has to.".into()),
-        None => Ok(()),
+    match is_agent() {
+        true => Err("An agent can't do this. The user has to.".into()),
+        false => Ok(()),
     }
 }
 

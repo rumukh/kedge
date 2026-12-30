@@ -4,15 +4,17 @@ use std::path::PathBuf;
 
 use crate::{
     LeftOut, Project, Reason, UserFolders,
-    files::{self, Files, Owner},
+    files::{self, CLAUDE, Files, Owner},
 };
 
 /// How many bytes all of them may have together. That's about 18,000 tokens, or 9% of the context.
 /// The longest instructions of 40 well-known projects have half of it.
 const ROOM: usize = 64_000;
 
-/// In a folder of the project, the first of them counts more.
-const NAMES: [&str; 2] = ["AGENTS.md", ".github/copilot-instructions.md"];
+/// In a folder of the project, the first of them counts more. The names on one line are for the same
+/// thing, so the second one only counts if there's nothing with the first one. Many projects have
+/// both, and then `CLAUDE.md` mostly just leads to the other one.
+const NAMES: [&[&str]; 2] = [&["AGENTS.md", CLAUDE], &[".github/copilot-instructions.md"]];
 
 pub struct Instructions {
     pub path: PathBuf,
@@ -46,16 +48,21 @@ pub fn find(
     }
     let count = search.found.len();
     for folder in &project.folders {
-        for name in NAMES {
-            let path = files::inside(folder.path, name);
-            if of_user.contains(&path) {
-                // The session is in Sepulkit's own folder.
-                continue;
-            }
-            if folder.is_trusted {
-                search.look_at(path, Owner::Project);
-            } else if files::is_there(folder.path, name) {
-                search.leave_out(path, Reason::NotTrusted);
+        for names in NAMES {
+            for name in names {
+                let path = files::inside(folder.path, name);
+                if of_user.contains(&path) {
+                    // The session is in Sepulkit's own folder.
+                    break;
+                }
+                if folder.is_trusted {
+                    if search.look_at(path, Owner::Project) {
+                        break;
+                    }
+                } else if files::is_there(folder.path, name) {
+                    search.leave_out(path, Reason::NotTrusted);
+                    break;
+                }
             }
         }
     }
@@ -64,9 +71,10 @@ pub fn find(
 }
 
 impl Search<'_> {
-    fn look_at(&mut self, path: PathBuf, owner: Owner) {
+    /// Returns whether there's something at this place, also if nobody can use it.
+    fn look_at(&mut self, path: PathBuf, owner: Owner) -> bool {
         let text = match self.files.read(&path, owner, self.room + 1) {
-            Ok(None) => return,
+            Ok(None) => return false,
             Ok(Some(content)) if content.len() > self.room => Err(format!(
                 "There's no room for it. All instructions together can have up to {} KB.",
                 ROOM / 1_000
@@ -74,20 +82,22 @@ impl Search<'_> {
             Ok(Some(content)) => text(content),
             Err(problem) => Err(problem),
         };
-        let text = match text {
-            Ok(text) => text,
-            Err(problem) => return self.leave_out(path, Reason::Problem(problem)),
-        };
-        if text.is_empty() {
-            return;
+        match text {
+            Err(problem) => self.leave_out(path, Reason::Problem(problem)),
+            Ok(text) if text.is_empty() => {}
+            // Many projects have the same text twice, or a link, so that every agent finds it.
+            Ok(text) => match self.found.iter().find(|other| other.text == text) {
+                Some(same) => {
+                    let same = same.path.clone();
+                    self.leave_out(path, Reason::Replaced(same));
+                }
+                None => {
+                    self.room -= text.len();
+                    self.found.push(Instructions { path, text });
+                }
+            },
         }
-        // Many projects have the same text twice, or a link, so that every agent finds it.
-        if let Some(same) = self.found.iter().find(|other| other.text == text) {
-            let same = same.path.clone();
-            return self.leave_out(path, Reason::Replaced(same));
-        }
-        self.room -= text.len();
-        self.found.push(Instructions { path, text });
+        true
     }
 
     fn leave_out(&mut self, path: PathBuf, reason: Reason) {
