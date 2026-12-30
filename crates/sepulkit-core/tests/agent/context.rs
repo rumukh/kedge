@@ -572,7 +572,7 @@ fn a_stretch_from_an_earlier_version_goes_on() {
     rig.step("{}", outcome("ok", false));
     assert!(!rig.log.concat().contains("\"trust\""));
 
-    let (agent, _) = rig.restored();
+    let (agent, _) = rig.restored(Vec::new());
     rig.agent = agent;
     rig.agent.set_setup(setup(true, "Use tabs."));
     rig.compares = false;

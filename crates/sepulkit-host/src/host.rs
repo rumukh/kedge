@@ -26,6 +26,7 @@ use sepulkit_link::{
     remote::{address::PORT, pairing::own_name},
 };
 use sepulkit_store::Store;
+use sepulkit_tools::Ongoing;
 use tokio::{
     runtime::Handle,
     sync::{Notify, Semaphore, watch},
@@ -87,11 +88,15 @@ pub struct Host {
     /// For those that read a page.
     pub pages: Semaphore,
     pub tools: Tools,
+    /// See [`Parts::ongoing`].
+    pub ongoing: Ongoing,
     /// Makes the next call start faster.
     pub warm_up: WarmUp,
     pub sessions: Sessions,
     /// See [`Parts::linger`].
     pub linger: Duration,
+    /// See [`Parts::forget`].
+    pub forget: Duration,
     /// See [`Parts::keep_content`].
     pub keep_content: Duration,
     /// The clients that are connected.
@@ -207,9 +212,11 @@ impl Host {
             search: parts.search,
             pages: Semaphore::new(MOST_PAGES),
             tools: Tools::new(tools),
+            ongoing: parts.ongoing,
             warm_up: parts.warm_up,
             sessions: Sessions::default(),
             linger: parts.linger,
+            forget: parts.forget,
             keep_content: parts.keep_content,
             connections: TaskTracker::new(),
             work,

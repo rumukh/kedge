@@ -17,10 +17,11 @@
 //! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
+//! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
 //! | [`CHOOSE`](crate::choices::CHOOSE) | Whether the host does something by itself that costs disk space or credits |
-//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
@@ -346,6 +347,44 @@ pub struct MoveSession {
     pub folder: Uri,
 }
 
+/// A request with [`StopBackground`], answered with [`Dispatched`] at once. When it has ended,
+/// [`SessionExtra::background`] says so.
+pub const STOP_BACKGROUND: &str = "x-sepulkit/stopBackground";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopBackground {
+    /// The chat.
+    pub channel: Uri,
+    /// See [`InBackground::id`]. Without it, everything ends that goes on there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The agent of this session does it, so it knows that already.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub by_agent: bool,
+}
+
+/// A request with [`ReadBackground`], answered with [`BackgroundOutput`], as long as it goes on.
+pub const READ_BACKGROUND: &str = "x-sepulkit/readBackground";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadBackground {
+    /// The chat.
+    pub channel: Uri,
+    /// See [`InBackground::id`].
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundOutput {
+    /// The latest lines.
+    pub text: String,
+    /// Gets all of it.
+    pub file: Uri,
+}
+
 /// How hard a model thinks. It's an ordinary setting of AHP: `configSchema` of the model has the
 /// possible values.
 pub const THINKING_LEVEL: &str = "thinkingLevel";
@@ -608,6 +647,70 @@ pub struct SessionExtra {
     /// anyway: before the first one, after a long break, or if another level was just chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_of_new_level: Option<Cost>,
+    /// What goes on in the background, and what has ended there by itself without the agent knowing it
+    /// yet. The latest comes last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<InBackground>,
+}
+
+impl SessionExtra {
+    /// Whether the agent will go on by itself, although no turn is running.
+    pub fn will_go_on(&self) -> bool {
+        self.background.iter().any(|it| it.wakes)
+    }
+}
+
+/// A command that goes on although its call has returned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InBackground {
+    /// The one of its call.
+    pub id: String,
+    pub kind: BackgroundKind,
+    /// Its first line, or as much of it as fits.
+    pub command: String,
+    pub started_at: String,
+    /// The ID of the turn that has started it, if its prompt has a UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// Gets everything that it writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Uri>,
+    /// When it has ended, the agent goes on by itself, even if its turn is over by then.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wakes: bool,
+    /// Missing as long as it's running. After that, it's only here until the agent knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<BackgroundEnd>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackgroundKind {
+    /// It should stay until somebody stops it.
+    Server,
+    /// It comes to an end, and the agent waits for that.
+    #[serde(other)]
+    Task,
+}
+
+/// How a command in the background has ended, unless somebody has stopped it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "how", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum BackgroundEnd {
+    /// By itself.
+    Exited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
+    },
+    /// It has reached the limit that the agent had given it.
+    TimedOut,
+    /// It had done hardly anything for a long time, and nothing had happened in the session either. So
+    /// the host has stopped it.
+    Forgotten,
+    /// Together with the host. If that has died, nobody knows how far the command got.
+    #[serde(other)]
+    WithHost,
 }
 
 fn is_false(value: &bool) -> bool {

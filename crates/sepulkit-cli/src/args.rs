@@ -189,6 +189,9 @@ pub enum Command {
         session: String,
     },
     /// Send a prompt to the agent of a session, and print the answer.
+    ///
+    /// If the agent waits for something in the background after that, such as a long test, this waits
+    /// until it has gone on and is really done.
     Prompt {
         #[arg(help = SESSION_HELP)]
         session: String,
@@ -282,10 +285,24 @@ pub enum Command {
         /// Why, or what the agent should do instead.
         reason: Vec<String>,
     },
-    /// Stop the agent. Waiting prompts stay.
+    /// Stop the agent. Waiting prompts stay, and what it has left in the background goes on.
     Stop {
         #[arg(help = SESSION_HELP)]
         session: String,
+    },
+    /// List what goes on in the background, such as servers and long jobs, or stop it.
+    ///
+    /// Agents start these. They go on when the agent is done, until they've ended or somebody stops
+    /// them, or until their session is archived or deleted.
+    Running {
+        #[arg(help = session_help!("Only what this one has started. For an agent, that's its own session. "))]
+        session: Option<String>,
+        /// Stop the one with this ID, or whose ID ends like this. `all` stops everything in the list.
+        #[arg(long, value_name = "ID", conflicts_with = "wait")]
+        stop: Option<String>,
+        /// Wait until the one with this ID has ended.
+        #[arg(long, value_name = "ID")]
+        wait: Option<String>,
     },
     /// Go on with a turn that has failed.
     Resume {

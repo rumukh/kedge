@@ -11,6 +11,8 @@
 //! new processes looks the way it does.
 #![allow(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+use std::{collections::HashMap, fs};
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::File,
@@ -27,7 +29,9 @@ use std::{
 
 use libc::{c_char, c_int, pid_t};
 
-use super::{A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, keep};
+use super::{
+    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, Watch, keep,
+};
 
 /// How long processes have to clean up after being asked to end. Then they're killed.
 const GRACE: Duration = Duration::from_millis(500);
@@ -165,17 +169,17 @@ impl Running {
     }
 
     /// Sends the program its message and waits until it has ended. Then ends what it left behind.
-    ///
-    /// `output` gets the output as it comes, and `None` when there's nothing new for a moment.
-    pub fn finish(
-        mut self,
-        mut message: &[u8],
-        limit: Duration,
-        stop: &Stop,
-        mut output: impl FnMut(Option<&[u8]>),
-    ) -> io::Result<Finished> {
+    pub fn finish(mut self, mut message: &[u8], watch: Watch) -> io::Result<Finished> {
+        let Watch {
+            limit,
+            stop,
+            output,
+            used,
+        } = watch;
+        let begun = Instant::now();
         let mut buffer = vec![0; 64 * 1024];
-        let mut until = Instant::now() + limit;
+        // How long to wait for the end, once it was told to come to it.
+        let mut patience = None;
         let mut control = Some(self.control);
         let mut end = None;
         let mut program = None;
@@ -186,10 +190,15 @@ impl Running {
         // When to take more output, and when to say that there's nothing new.
         let mut next_output = None;
         let mut next_silence = None;
+        #[cfg(target_os = "linux")]
+        let mut next_measure = super::next_measure(begun, begun);
+        #[cfg(not(target_os = "linux"))]
+        let _ = used;
         let [mut notes_open, mut output_open] = [true, true];
 
         loop {
             let now = Instant::now();
+            let until = patience.unwrap_or_else(|| limit.end(begun));
             let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
             // Whoever shows the output may have kept us from noticing that the program has ended.
             let has_news = || {
@@ -202,8 +211,13 @@ impl Running {
                     break;
                 }
                 end.get_or_insert(End::TimedOut);
-                until = Instant::now() + PATIENCE;
+                patience = Some(Instant::now() + PATIENCE);
                 continue;
+            }
+            #[cfg(target_os = "linux")]
+            if next_measure <= now {
+                next_measure = super::next_measure(begun, now);
+                used(used_below(self.guardian.0));
             }
             if is_due(next_output) {
                 next_output = None;
@@ -217,6 +231,8 @@ impl Running {
                 self.message = None;
             }
             let next = [next_output, next_silence].into_iter().flatten();
+            #[cfg(target_os = "linux")]
+            let next = next.chain([next_measure]);
             let next = next.fold(until, Instant::min);
             let to_program = self.message.as_ref().filter(|_| !message.is_empty());
             let mut waiting = [
@@ -257,7 +273,7 @@ impl Running {
                         _ => {
                             end.get_or_insert(End::Exited(number));
                             if control.take().is_some() {
-                                until = Instant::now() + PATIENCE;
+                                patience = Some(Instant::now() + PATIENCE);
                             }
                         }
                     }
@@ -270,7 +286,7 @@ impl Running {
             }
             if stopped && control.take().is_some() {
                 end.get_or_insert(End::Stopped);
-                until = Instant::now() + PATIENCE;
+                patience = Some(Instant::now() + PATIENCE);
             }
             if message_ready && let Some(pipe) = &self.message {
                 message = &message[write(pipe, message)..];
@@ -331,6 +347,43 @@ impl Running {
             survivors,
         })
     }
+}
+
+/// How much processor time a process and everything below it have used, also what has ended by now.
+#[cfg(target_os = "linux")]
+fn used_below(process: pid_t) -> Duration {
+    // The parent, and the time in ticks. That has the children in it that it has waited for.
+    let mut all: HashMap<pid_t, Vec<(pid_t, u64)>> = HashMap::new();
+    let mut ticks = 0;
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        let stat = fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        // The name before that can contain anything.
+        let fields: Vec<&str> = match stat.rsplit_once(')') {
+            Some((_, rest)) => rest.split_whitespace().collect(),
+            None => continue,
+        };
+        let number = |at: usize| fields.get(at).and_then(|field| field.parse::<u64>().ok());
+        let time = (11..15).filter_map(number).sum();
+        let parent = fields.get(1).and_then(|field| field.parse().ok());
+        if id == process {
+            ticks += time;
+        }
+        all.entry(parent.unwrap_or(0)).or_default().push((id, time));
+    }
+    let mut parents = vec![process];
+    while let Some(parent) = parents.pop() {
+        for (id, time) in all.remove(&parent).unwrap_or_default() {
+            ticks += time;
+            parents.push(id);
+        }
+    }
+    // SAFETY: Only asks for a number.
+    let in_a_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1);
+    Duration::from_millis(ticks * 1000 / in_a_second.unsigned_abs())
 }
 
 /// Interrupts [`Running::finish`] from another thread.

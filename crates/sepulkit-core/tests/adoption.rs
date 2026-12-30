@@ -119,6 +119,7 @@ impl Recording {
                 pictures: Vec::new(),
                 state: None,
                 by: None,
+                background: None,
                 left_out: LeftOut::default(),
             }));
         }
@@ -287,6 +288,7 @@ fn go_on_with(
             at: NOW,
             record: Record::StretchStarted(Box::new(stretch)),
         }],
+        alive: Vec::new(),
     };
     let session = SessionId(Uuid::from_u128(1));
     let now = Timestamp(NOW.0 + 24 * 60 * 60 * 1_000);
@@ -296,6 +298,7 @@ fn go_on_with(
         id: PromptId(Uuid::from_u128(100)),
         message: user("Go on."),
         delivery: Delivery::Queue,
+        ended: None,
         model,
         extra: Value::Null,
         by: None,

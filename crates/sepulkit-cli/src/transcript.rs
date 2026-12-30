@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use ahp_types::state::{
-    ChatState, Message, ResponsePart, ToolCallCancellationReason, ToolCallState, ToolInput,
-    ToolResultContent, Turn, TurnState,
+    ChatState, Message, MessageKind, ResponsePart, ToolCallCancellationReason, ToolCallState,
+    ToolInput, ToolResultContent, Turn, TurnState,
 };
 use sepulkit_link::extension::{self, CallEnding, CallExtra, NoteExtra};
 use sepulkit_text::{safe, tricks};
@@ -203,8 +203,13 @@ impl Progress {
             self.turn = turn.id.to_owned();
             self.parts.clear();
             self.end = None;
-            let images = images::attached(turn.prompt);
-            screen.prompt(turn.id, &turn.prompt.text, &images);
+            match turn.prompt.origin.kind {
+                MessageKind::SystemNotification => screen.note(&shortened(&turn.prompt.text)),
+                _ => {
+                    let images = images::attached(turn.prompt);
+                    screen.prompt(turn.id, &turn.prompt.text, &images);
+                }
+            }
         }
         let parts = turn.parts;
         let ids: Vec<String> = parts.iter().enumerate().map(part_id).collect();
@@ -281,9 +286,9 @@ impl Progress {
                 self.last_call = None;
                 // It's long, and only the model needs it.
                 let is_news = extension::from_meta(note.meta.as_ref()) == Some(NoteExtra::News);
-                screen.note(match is_news {
-                    true => "The agent got to know what's new about extensions.",
-                    false => note.content.as_text(),
+                screen.note(&match is_news {
+                    true => "The agent got to know what's new about extensions.".into(),
+                    false => shortened(note.content.as_text()),
                 });
                 1
             }
@@ -314,6 +319,19 @@ impl Progress {
             screen.say(gap);
         }
     }
+}
+
+/// What the agent got to know from Sepulkit. If that's the end of a command, it has the last lines that
+/// the command has written, and the first and the last of those are enough for people.
+fn shortened(note: &str) -> Cow<'_, str> {
+    const FIRST: usize = 2;
+    const LAST: usize = 4;
+    let lines: Vec<&str> = note.lines().collect();
+    if lines.len() <= FIRST + LAST + 1 {
+        return note.into();
+    }
+    let (first, last) = (&lines[..FIRST], &lines[lines.len() - LAST..]);
+    format!("{}\n…\n{}", first.join("\n"), last.join("\n")).into()
 }
 
 /// What's missing after this text to have an empty line there. Where a picture divides a text, there

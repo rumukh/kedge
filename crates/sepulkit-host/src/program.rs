@@ -23,7 +23,7 @@ use sepulkit_supervisor::run::own_folder;
 use sepulkit_tools::Tools;
 
 use crate::{
-    Account, KEEP_CONTENT, LINGER, PATIENCE, Parts, Programs, Search, SignedIn, User, start,
+    Account, FORGET, KEEP_CONTENT, LINGER, PATIENCE, Parts, Programs, Search, SignedIn, User, start,
 };
 
 pub fn main() -> ExitCode {
@@ -55,6 +55,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         search: Arc::new(CopilotSearch(search.map_err(|error| error.message)?)),
         first_use: FIRST_USE,
         tools: tools.all().to_vec(),
+        ongoing: tools.ongoing().clone(),
         shell: tools.shell(),
         copilot: sepulkit_import::home(),
         user_folders,
@@ -65,6 +66,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         warm_up: Box::new(move || tools.warm_up()),
         linger: LINGER,
         patience: PATIENCE,
+        forget: FORGET,
         keep_content: KEEP_CONTENT,
     })
 }

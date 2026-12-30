@@ -14,6 +14,7 @@ use crate::{
         AssistantMessage, AssistantPart, InText, Part, Picture, ToolCall, Usage, UserMessage,
     },
     time::Timestamp,
+    tool::Background,
 };
 
 /// One prompt and everything the agent did because of it.
@@ -141,6 +142,8 @@ pub struct CallResult {
     /// `None` if it never ran.
     pub took: Option<Duration>,
     pub approved: bool,
+    /// Something of it went on after that.
+    pub background: Option<Background>,
     pub left_out: LeftOut,
 }
 
@@ -190,6 +193,7 @@ impl Call {
             pictures: ended.pictures,
             took,
             approved: self.state.is_approved(),
+            background: ended.background,
             left_out: ended.left_out,
         });
     }
