@@ -58,6 +58,7 @@ pub async fn change(
         None => None,
     };
     let work = agent.and_then(|agent| agent.work);
+    host.automations.shown.ready().await;
     let who = Who {
         by: by.or_else(|| right_of(host, work, about.as_ref())),
         about,
@@ -101,7 +102,7 @@ pub async fn run_now(
     } = from_meta(params.meta.as_ref()).unwrap_or_default();
     let call = call.map(ExecutionId);
     let work = work.map(PromptId);
-    may_go_on(host, work)?;
+    host.automations.shown.ready().await;
     let about = match &session {
         Some(session) => Some(ask_about(host, session, call).await?),
         None => None,
@@ -121,7 +122,7 @@ pub async fn run_now(
     }
     // Otherwise, two of them could start each other for ever.
     let chain = match &session {
-        Some(session) => Some(give_work(host, session).await?),
+        Some(session) => Some(give_work(host, session, work).await?),
         None => None,
     };
     let event = Event::Run {
@@ -346,8 +347,7 @@ impl Who {
     ) -> Result<Option<Chain>, Fault> {
         match &self.about {
             Some(about) if definition.enabled && !repeats(definition) => {
-                may_go_on(host, self.work)?;
-                give_work(host, &about.session).await.map(Some)
+                give_work(host, &about.session, self.work).await.map(Some)
             }
             // The user wants this or says yes to all of its runs, or nothing starts.
             _ => Ok(None),
@@ -466,19 +466,18 @@ async fn ask_about(
     ask(host, session, |answer| Job::About(call, answer)).await
 }
 
-/// If this run has reached its limit, its agent can't go on by giving its work to anybody else.
-pub fn may_go_on(host: &Host, work: Option<PromptId>) -> Result<(), Fault> {
-    let limit = work.and_then(|work| host.automations.limit_of(work));
-    limit.map_or(Ok(()), |limit| Err(Fault::invalid(&*limit.message)))
-}
-
 /// The agent of this session sets something going. The session of the run isn't one of another agent,
 /// because this one goes on in it.
-async fn give_work(host: &Arc<Host>, session: &str) -> Result<Chain, Fault> {
+async fn give_work(
+    host: &Arc<Host>,
+    session: &str,
+    work: Option<PromptId>,
+) -> Result<Chain, Fault> {
     let given = ask(host, session, |answer| {
         Job::GiveWork(Wish {
             starts_agent: false,
             counts: true,
+            work,
             call: None,
             from: None,
             answer: Box::new(|given| drop(answer.send(given))),

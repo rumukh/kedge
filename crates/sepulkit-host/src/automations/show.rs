@@ -92,6 +92,13 @@ impl Catalogue {
         }
     }
 
+    /// The same for whoever needs them in any case.
+    pub async fn ready(&self) {
+        let mut is_there = self.is_there.subscribe();
+        // It can't fail, because whoever says so is right here.
+        let _ = is_there.wait_for(|is_there| *is_there).await;
+    }
+
     fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId, run: Option<Uuid>, to: Subscriber) {
         let shown = self.lock();
         let (channel, state) = match run {

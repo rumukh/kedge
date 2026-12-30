@@ -387,8 +387,9 @@ fn credits(plan: &Plan) -> String {
 
 #[derive(Clone)]
 pub enum Event {
-    /// The host has just started with this state.
-    Started,
+    /// The host has just started with this state. This is what the sessions know about the costs of
+    /// [some of its runs](Automation::to_catch_up). It's counted before anything goes on.
+    Started(Vec<(Uuid, Cost)>),
     /// Time goes on.
     Tick,
     Add(Box<New>),
@@ -571,7 +572,21 @@ impl Machine {
         let at_limit = self.all.iter().filter(|it| it.is_at_limit(now));
         let at_limit: HashSet<String> = at_limit.map(|it| it.id.clone()).collect();
         match event {
-            Event::Started => self.all.iter().for_each(|it| it.go_on(&mut actions)),
+            Event::Started(costs) => {
+                for (
+                    run,
+                    Cost {
+                        session,
+                        turn,
+                        cost,
+                    },
+                ) in costs
+                {
+                    let news = News::Cost { turn, cost };
+                    self.hear(now, run, Some(session), news, &mut actions);
+                }
+                self.all.iter().for_each(|it| it.go_on(&mut actions));
+            }
             Event::Tick => {
                 let payers = self.payers();
                 let is_done = |it: &mut Automation| it.is_done() && !payers.contains(&it.id);
@@ -614,18 +629,7 @@ impl Machine {
                     it.has_not_looked(now, why);
                 }
             }
-            Event::Heard { run, from, news } => {
-                let found = self.all.iter_mut().find(|it| it.run(run).is_some());
-                if let Some(it) = found {
-                    let cost = |it: &Automation| it.run(run).map_or(0, |run| run.cost);
-                    let before = cost(it);
-                    it.hear(now, run, from, news, &mut actions);
-                    let more = cost(it) - before;
-                    if let Some(payer) = it.payer.clone().filter(|_| more > 0) {
-                        self.charge(now, &payer, more);
-                    }
-                }
-            }
+            Event::Heard { run, from, news } => self.hear(now, run, from, news, &mut actions),
             Event::Moved { session, to } => {
                 let all = self.all.iter_mut();
                 let theirs = all.filter(|it| it.goes_on_in(&session));
@@ -645,6 +649,25 @@ impl Machine {
         let is_needed = |session: &str| self.all.iter().any(|it| it.goes_on_in(session));
         actions.retain(|it| !matches!(it, Action::Forget { session } if is_needed(session)));
         Ok(actions)
+    }
+
+    fn hear(
+        &mut self,
+        now: Timestamp,
+        run: Uuid,
+        from: Option<SessionId>,
+        news: News,
+        actions: &mut Vec<Action>,
+    ) {
+        let found = self.all.iter_mut().find(|it| it.run(run).is_some());
+        let Some(it) = found else { return };
+        let cost = |it: &Automation| it.run(run).map_or(0, |run| run.cost);
+        let before = cost(it);
+        it.hear(now, run, from, news, actions);
+        let more = cost(it) - before;
+        if let Some(payer) = it.payer.clone().filter(|_| more > 0) {
+            self.charge(now, &payer, more);
+        }
     }
 
     /// When the next [`Event::Tick`] has something to do, unless the clock jumps. It can be over.
@@ -848,6 +871,21 @@ impl Automation {
     /// The runs that aren't over. There's more than one only if an old one goes on.
     pub fn under_way(&self) -> impl Iterator<Item = &Run> {
         self.runs.iter().filter(|run| run.ended.is_none())
+    }
+
+    /// The runs that may have gone on without this. So after a start of the host, their sessions know more.
+    pub fn to_catch_up(&self) -> impl Iterator<Item = &Run> {
+        let failed = self.last_failure().map(|run| run.id);
+        let may_go_on = move |run: &&Run| {
+            run.ended.is_none() || run.goes_on_without() || failed == Some(run.id)
+        };
+        self.runs.iter().filter(may_go_on)
+    }
+
+    /// The last run, if that has failed. Maybe somebody has taken it up again, and the last host didn't get to
+    /// hear that.
+    fn last_failure(&self) -> Option<&Run> {
+        self.runs.front().filter(|run| run.has_failed())
     }
 
     fn is_under_way(&self) -> bool {
@@ -1071,8 +1109,8 @@ impl Automation {
         let lifted = self.runs.iter().filter(|run| run.is_lifted);
         actions.extend(lifted.map(|run| Action::Lift(id.clone(), run.id)));
         self.ask(actions);
-        if let Some(run) = self.runs.front().filter(|run| run.has_failed()) {
-            // Maybe the last host didn't get to say this, or to hear that somebody has taken it up again.
+        if let Some(run) = self.last_failure() {
+            // Maybe the last host didn't get to say this.
             actions.push(Action::GiveUp(id.clone(), run.id));
             actions.push(Action::Ask(id.clone(), run.id));
         }

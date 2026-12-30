@@ -617,6 +617,72 @@ async fn whoever_goes_on_with_a_run_answers_for_it() {
     }
 }
 
+/// The other agent has used up the limit, and the host has died before the automation could save that. So the
+/// next one looks into all sessions of the run before the agent goes on that waits for the other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_host_knows_what_another_agent_has_cost() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let client = follow(&rig).await;
+    for id in ["ask", "look", "much"] {
+        rig.hold(id);
+    }
+    let check = prompt("Check", &[runs("ask"), say("Never.")]);
+    let mut check = define(&rig, "Check", "every day at 9:00", &check);
+    extra(&mut check, |it| it.limit = Some(1));
+    add(&client, "check", check).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("ask").await;
+    let steps = [runs("look"), much(), say("Never.")];
+    let asked = start(&mut asks(&rig, "check", &steps));
+    rig.command("look").await;
+    eventually("the other agent", || async {
+        let run = saved(&rig, "check")?["runs"][0].take();
+        run["helpers"].as_array().map(drop)
+    })
+    .await;
+    let in_the_way = rig.place.folder.join("automations.new");
+    fs::create_dir(&in_the_way).unwrap();
+    rig.release("look");
+    rig.command("much").await;
+    rig.kill_host();
+    fs::remove_dir(&in_the_way).unwrap();
+    let count = rig.requests().len();
+
+    rig.start_host();
+    stops_at_limit(&end(asked), "Check");
+    let mut client = follow(&rig).await;
+    is_at_limit(&ran(&mut client, "check", 1).await);
+    assert_eq!(rig.requests().len(), count);
+}
+
+/// A program that an agent has started asks as soon as there's a host again, and that one hasn't even read its
+/// automations yet. The limit counts all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_counts_from_the_first_moment() {
+    let rig = Rig::new();
+    let (client, _) = waiting_run(&rig, 1).await;
+    let stopped = end(start(&mut asks(&rig, "check", &[much(), say("Never.")])));
+    stops_at_limit(&stopped, "Check");
+    let (sessions, count) = (client.list().await.len(), rig.requests().len());
+    let more = prompt("Look again", &[say("Never.")]);
+    let mut new = agent(&rig, "check", None, &["new", &more]);
+    rig.kill_host();
+    let back = without_automations(&rig);
+    let clients = || rig.log().matches("a client says hello").count();
+    let before = clients();
+    rig.start_host();
+    let new = start(&mut new);
+    let is_there = || async { (clients() > before).then_some(()) };
+    eventually("somebody who asks", is_there).await;
+    back();
+    stops_at_limit(&end(new), "Check");
+    let client = follow(&rig).await;
+    let now = (client.list().await.len(), rig.requests().len());
+    assert_eq!(now, (sessions, count));
+}
+
 /// What the other agent costs can't be saved at the moment. It has to stop all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_holds_while_nobody_can_save_the_costs() {

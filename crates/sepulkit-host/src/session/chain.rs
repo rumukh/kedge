@@ -52,6 +52,9 @@ pub struct Wish {
     pub starts_agent: bool,
     /// Whether it counts. Otherwise this only finds out whether it's fine.
     pub counts: bool,
+    /// The run that it's for, if that's one of an automation. If that has reached its limit, its agent can't go
+    /// on by giving its work to anybody else.
+    pub work: Option<PromptId>,
     /// The call that it comes from.
     pub call: Option<ExecutionId>,
     /// Who wants that. `None` if it's the agent of the session that gets this.
@@ -64,7 +67,7 @@ impl Actor {
     pub fn give_work(&mut self, mut wish: Wish) {
         let giver = match wish.from.take() {
             Some(giver) => Ok(giver),
-            None => self.next_in_chain(wish.starts_agent, wish.call),
+            None => self.next_in_chain(&wish),
         };
         let giver = match giver {
             Ok(giver) => giver,
@@ -88,12 +91,8 @@ impl Actor {
     }
 
     /// What the agent of this session passes on.
-    fn next_in_chain(
-        &mut self,
-        starts_agent: bool,
-        call: Option<ExecutionId>,
-    ) -> Result<Giver, Fault> {
-        let id = self.id;
+    fn next_in_chain(&mut self, wish: &Wish) -> Result<Giver, Fault> {
+        let (id, starts_agent) = (self.id, wish.starts_agent);
         let open = match self.open() {
             Ok(open) => open,
             // Somebody tries out another Sepulkit, for example, and the agent is from the usual one.
@@ -110,6 +109,9 @@ impl Actor {
             }
             Err(fault) => return Err(fault),
         };
+        if let Some(limit) = wish.work.and_then(|work| open.limit_of(work)) {
+            return Err(Fault::invalid(&*limit.message));
+        }
         let own = open.marks.chain.unwrap_or_default();
         if starts_agent && own.level >= MOST_LEVELS {
             return Err(Fault::invalid(TOO_DEEP));
@@ -124,7 +126,7 @@ impl Actor {
                 level: own.level + u32::from(starts_agent),
             },
         };
-        let by = open.right_of_agent(call);
+        let by = open.right_of_agent(wish.call);
         Ok(Giver { from, by })
     }
 }
