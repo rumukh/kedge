@@ -207,7 +207,8 @@ pub fn read(
     };
     fields.remove("text");
     // Only the host knows what comes from Sepulkit or from an extension, and what a sender is called.
-    // Whoever says that about themselves only shows that somebody else has written it.
+    // Whoever says that about themselves only shows that somebody else has written it. An agent is
+    // called like its session, and that says nothing that others would trust.
     let kind = &message.origin.kind;
     if [
         MessageKind::User,
@@ -221,7 +222,7 @@ pub fn read(
     // Clients also keep something of their own there, such as where in the text an image belongs.
     let meta = fields.get_mut("_meta");
     let own = meta.and_then(|meta| meta.get_mut(extension::META)?.as_object_mut());
-    if let Some(own) = own {
+    if let Some(own) = own.filter(|_| *kind != MessageKind::Agent) {
         own.remove(MessageExtra::SENDER);
     }
     let extra = Extra {
@@ -593,6 +594,15 @@ mod tests {
             assert_eq!(shown["origin"], json!({ "kind": "user" }), "{kind}");
             assert_eq!(shown["_meta"], json!({ "sepulkit": {} }), "{kind}");
         }
+        // An agent is called like its session.
+        let agent = json!({
+            "text": "hi",
+            "origin": { "kind": "agent" },
+            "_meta": extension::to_meta(&sender),
+        });
+        let agent = shown(&read_json("turn-1", agent).unwrap());
+        assert_eq!(agent["origin"], json!({ "kind": "agent" }));
+        assert_eq!(agent["_meta"], json!({ "sepulkit": { "sender": "tidy" } }));
         // Where something is in the text stays.
         let chips =
             json!({ "sepulkit": { "sender": "tidy", "chips": [{ "start": 0, "end": 2 }] } });

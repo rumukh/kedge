@@ -17,7 +17,7 @@ use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::id::GrantId;
 use sepulkit_link::{
     automations::{ChangedAutomation, DefinitionExtra, RunWish, message, repeats},
-    extension::from_meta,
+    extension::{Chain, from_meta},
     files, when,
 };
 use tokio::{sync::oneshot, task::spawn_blocking};
@@ -31,12 +31,8 @@ use crate::{
     host::Host,
     models, names,
     rpc::Fault,
-    session::{Job, run::About},
+    session::{Job, chain::Wish, run::About},
 };
-
-/// What runs a single time starts without a question. So an agent could set up the next one in each run,
-/// and that would never end. Nobody needs so many in a row, except by mistake.
-const MOST_LINKS: u32 = 50;
 
 /// Adds, changes or removes an automation. `session` is the one of the agent that wants this, if it's
 /// one.
@@ -87,15 +83,17 @@ pub async fn run_now(
     // Whoever has started the agent answers for it.
     let by = by.or(about.as_ref().and_then(|it| it.by));
     host.devices.check(by)?;
+    // Otherwise, two of them could start each other for ever.
+    let chain = match &session {
+        Some(session) => Some(give_work(host, session).await?),
+        None => None,
+    };
     let wish = params.request_id;
     let event = Event::Run {
         id: id.to_owned(),
         wish: wish.clone(),
         by,
-        links: match &about {
-            Some(about) => count_links(about)? + 1,
-            None => 0,
-        },
+        chain,
     };
     host.automations.ask(event, None).await.map_err(fault)?;
     let known = host.automations.find(id).await.ok_or_else(gone)?;
@@ -195,10 +193,11 @@ impl Who {
             }
             _ => (None, false),
         };
+        let chain = self.give_work(host, &definition).await?;
         keep_session(host, &plan);
         let event = Event::Add(Box::new(New {
             id: id.to_owned(),
-            links: self.count_links(&definition)?,
+            chain,
             definition,
             plan,
             by: self.by,
@@ -264,15 +263,16 @@ impl Who {
                     }
                 }
             }
+            let chain = self.give_work(host, &definition).await?;
             if is_elsewhere {
                 keep_session(host, &plan);
             }
             let event = Event::Change(Box::new(New {
                 id: id.to_owned(),
-                links: self.count_links(&definition)?,
                 definition,
                 plan,
                 by: self.by,
+                chain,
                 from: known.from.clone(),
                 needs_trust,
                 printed: printed.clone(),
@@ -290,13 +290,20 @@ impl Who {
         }
     }
 
-    /// How many automations have led to this one without a word of the user in between. What repeats has
-    /// their consent. In its only run, an agent can give an automation another time instead of setting up
-    /// the next one, so that counts as well.
-    fn count_links(&self, definition: &AutomationDefinition) -> Result<u32, Fault> {
-        match (&self.about, repeats(definition)) {
-            (Some(about), false) => count_links(about),
-            _ => Ok(0),
+    /// What runs a single time starts without a question. So an agent could set up the next one in each
+    /// run, or give the same one another time, and that would never end. This says no if agents have set
+    /// too much going. It comes last, because what fails before it shouldn't count.
+    async fn give_work(
+        &self,
+        host: &Arc<Host>,
+        definition: &AutomationDefinition,
+    ) -> Result<Option<Chain>, Fault> {
+        match &self.about {
+            Some(about) if definition.enabled && !repeats(definition) => {
+                give_work(host, &about.session).await.map(Some)
+            }
+            // The user wants this or says yes to all of its runs, or nothing starts.
+            _ => Ok(None),
         }
     }
 
@@ -336,16 +343,6 @@ impl Who {
                 Err(Fault::invalid(format!("There's no folder {folder}.")))
             }
         }
-    }
-}
-
-fn count_links(about: &About) -> Result<u32, Fault> {
-    match about.links {
-        links if links < MOST_LINKS => Ok(links),
-        links => Err(Fault::invalid(format!(
-            "{links} automations have led to each other by now, and the user has said nothing in \
-             between. So ask them whether this should go on."
-        ))),
     }
 }
 
@@ -404,15 +401,37 @@ fn apply(definition: &mut AutomationDefinition, changes: &AutomationDefinitionPa
 }
 
 async fn ask_about(host: &Arc<Host>, session: &str) -> Result<About, Fault> {
+    ask(host, session, Job::About).await
+}
+
+/// The agent of this session sets something going. The session of the run isn't one of another agent,
+/// because this one goes on in it.
+async fn give_work(host: &Arc<Host>, session: &str) -> Result<Chain, Fault> {
+    let given = ask(host, session, |answer| {
+        Job::GiveWork(Wish {
+            starts_agent: false,
+            counts: true,
+            from: None,
+            answer: Box::new(|given| drop(answer.send(given))),
+        })
+    });
+    Ok(given.await?.chain)
+}
+
+async fn ask<T>(
+    host: &Arc<Host>,
+    session: &str,
+    question: impl FnOnce(oneshot::Sender<Result<T, Fault>>) -> Job,
+) -> Result<T, Fault> {
     let Some(names::Channel::Session(name)) = names::Channel::parse(session) else {
         let message = format!("This isn't the URI of a session: {session}");
         return Err(Fault::invalid(message));
     };
-    let (answer, about) = oneshot::channel();
-    let job = Job::About(answer);
-    host.sessions.send(host, names::session_id(name), job);
+    let (answer, given) = oneshot::channel();
+    host.sessions
+        .send(host, names::session_id(name), question(answer));
     let crashed = |_| Fault::internal("The session has crashed.");
-    about.await.map_err(crashed)?
+    given.await.map_err(crashed)?
 }
 
 fn automation_id(uri: &str) -> Result<&str, Fault> {

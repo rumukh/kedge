@@ -17,7 +17,7 @@ use sepulkit_core::{agent::Status, id::SessionId};
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
     attention::Need,
-    extension::{self, ImportClient, ImportExtra, InBackground, SessionExtra},
+    extension::{self, Chain, ImportClient, ImportExtra, InBackground, SessionExtra, Starter},
     files,
 };
 use sepulkit_store::{Listed, SessionInfo, Store};
@@ -71,9 +71,14 @@ pub struct Marks {
     /// would end that.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archive_later: bool,
-    /// How many automations have led to what the agent does, without a word of the user in between.
+    /// The agent that has started this session, if it was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<Starter>,
+    /// See [`chain`](super::chain) for these two. `None` if the user has had the last word here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<Chain>,
     #[serde(skip_serializing_if = "is_zero")]
-    pub links: u32,
+    pub given: u32,
     /// The time zone of whoever has written the last prompt, if that's known. If they talk about
     /// 9:00, it's theirs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,6 +251,11 @@ pub fn summary(
         }]
     };
     let is_archived = marks.is_archived(info, source);
+    let extra = SessionExtra {
+        import: source.map(|source| import(info, source)),
+        started_by: marks.started_by.clone(),
+        ..SessionExtra::default()
+    };
     SessionSummary {
         provider: PROVIDER.into(),
         title: title(info),
@@ -259,12 +269,9 @@ pub fn summary(
         created_at: names::time(info.created),
         modified_at: names::time(info.changed),
         changes: None,
-        meta: source.and_then(|source| {
-            extension::to_meta(&SessionExtra {
-                import: Some(import(info, source)),
-                ..SessionExtra::default()
-            })
-        }),
+        meta: Some(extra)
+            .filter(|extra| *extra != SessionExtra::default())
+            .and_then(|extra| extension::to_meta(&extra)),
         // An imported session can have hundreds of them, one for each sub-agent. They're only in
         // its state.
         chats: source.is_none().then(chats),

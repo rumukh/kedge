@@ -333,10 +333,24 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 - **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once, even while the session waits for a slow disk.
 - **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts other folders than before. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
-- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices, move a session to a folder that the user may trust more, or change [what costs something](#what-costs-something-needs-a-yes). Each of their commands has the variable `SEPULKIT_AGENT`, whatever the last one has made of it, and `sepulkit` looks at it. If a command changes that, the check asks the user. This stops accidents and misled agents, but not a program that talks to the host itself. If an agent that they've started has a question, they're told that only the user can answer it, so that they don't ask again and again whether somebody has.
+- **Agents can use `sepulkit`,** but they can't approve, trust, sign in, pair devices, move a session to a folder that the user may trust more, or change [what costs something](#what-costs-something-needs-a-yes). Each of their commands has the variable `SEPULKIT_AGENT`, whatever the last one has made of it, and `sepulkit` looks at it. If a command changes that, the check asks the user. This stops accidents and misled agents, but not a program that talks to the host itself. If an agent that they've started has a question, they're told that only the user can answer it, so that they don't ask again and again whether somebody has. What they start and prompt [comes to an end](#agents-that-give-work-to-each-other).
 - **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `sepulkit` in the wrong terminal once.
 - **When the host ends,** running commands have 28 seconds to stop, also those in the background. The agents go on when it starts again, and hear what has ended.
 - **Who can connect** and what Sepulkit adds to AHP is in [ahp.md](ahp.md).
+
+### Agents that give work to each other
+
+Every agent knows that another one could check its work, also the one that's checking, and small models like to share theirs. Without a limit, that could go on all night until the credits are gone. So the host has two, and the client of an agent asks it before anybody gets work:
+
+- **Who has started whom.** The user's agent can start others, and those can have their work checked. Whoever checks that can't start any more.
+- **How often without a word from the user.** Each prompt from an agent to another one counts, and so does an automation that runs once, or that an agent runs by hand. After 100 of them, nothing more starts until the user says something. While a dozen agents were building Sepulkit, it was about 60 in the busiest night, so nobody should notice this in normal work.
+
+Whoever is refused hears what to do instead: do it themselves, or ask the user in their answer. With the user's next prompt, everything begins anew for that session.
+
+- **The session where the user has had the last word does the counting,** for all agents that have come from there. Each session remembers which one that is and how many agents were in between. So a restart changes nothing, and it doesn't matter how the agents have shared their work.
+- **A prompt says if it's from an agent.** Otherwise, two agents that write to each other would seem to hear from the user each time. Clients show it, too, and the list of sessions says which agent has started one.
+- **On another device,** the agent's own host counts. A session that's started there only gets to know how many agents were before it.
+- **This is for accidents,** like everything that looks at `SEPULKIT_AGENT` and `SEPULKIT_SESSION`. A program that talks to the host itself can claim what it likes.
 
 ### What costs something needs a yes
 
@@ -358,7 +372,7 @@ The user says what they want in their own words, and an agent sets it up with `s
 
 For the end of a command that it has started itself, an agent doesn't need this: that one can go on [in the background](#in-the-background) and wakes it. But it ends with the host. Automations are for everything else: a certain time, a build on another computer, and whatever repeats.
 
-- **What repeats needs a yes, once.** It costs something for ever, also when nobody thinks of it any more. The question says when the agent starts and what that can cost. Changing one and letting one go on needs a yes only if it repeats afterwards. What runs a single time needs none, so an agent that works through the night can say "tell me when this build is through" and go on by itself. After 50 of those in a row without a word of the user, the host refuses the next one. What agents run by hand counts, too.
+- **What repeats needs a yes, once.** It costs something for ever, also when nobody thinks of it any more. The question says when the agent starts and what that can cost. Changing one and letting one go on needs a yes only if it repeats afterwards. What runs a single time needs none, so an agent that works through the night can say "tell me when this build is through" and go on by itself. That's work that [one agent gives to another](#agents-that-give-work-to-each-other), so it can't go on for ever without a word from the user.
 - **The command that looks first is checked, too,** as if the agent ran it there itself, because nobody looks at it later. If it could start agents with `sepulkit`, it always needs a yes: it runs again and again, and nobody would count those. In a folder that isn't trusted, there's always a question, and if the user stops trusting a folder, such an automation stops.
 - **An agent removes only its own ones by itself.** For all others, it needs a yes.
 - **What repeats gets a new session for each run,** because in a long conversation, each run would read all of it again. What an agent sets up for a single time goes on in its own session: that's nearly always something that it waits for or wants to do later, and it knows what it's about. Whoever wants it otherwise can say so. If the agent is still busy there, the prompt waits for the end of its turn.

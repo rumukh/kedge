@@ -6,6 +6,7 @@ mod autostart;
 mod background;
 mod beyond;
 mod boards;
+mod chain;
 mod changes;
 mod choices;
 mod cli;

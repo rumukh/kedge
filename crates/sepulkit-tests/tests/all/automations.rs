@@ -26,7 +26,10 @@ use sepulkit_link::{
     },
     client::Failure,
     devices::Rights,
-    extension::{HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER, TrustFolder, from_meta},
+    extension::{
+        FromAgent, GIVE_WORK, GiveWork, HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER,
+        TrustFolder, from_meta,
+    },
     files, save,
     versions::Decision,
     when::When,
@@ -1699,6 +1702,15 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
     client.ask(&talk, "Go on until it's done").await;
     let old = define(&rig, "Old", "tomorrow at 20:00", "Work");
     add(&client, "old", old).await.unwrap();
+    // Everything that agents give to each other counts in the same place.
+    for _ in 0..97 {
+        let wish = GiveWork {
+            channel: talk.session.clone(),
+            is_new: false,
+        };
+        let given = client.client.request::<FromAgent>(GIVE_WORK, wish);
+        given.await.unwrap();
+    }
 
     let add = async |client: &Follower, number: usize, session: &str| {
         let new = AutomationCreateRequestedAction {
@@ -1735,29 +1747,30 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
         .await;
         count += 1;
     };
-    assert_eq!(count, 50);
-    assert!(
-        refused.contains("50 automations have led to each other"),
-        "{refused}"
-    );
-    // To give another one a new time is no way around that.
-    let update = AutomationUpdateRequestedAction {
-        resource: format!("{AUTOMATION}old"),
-        changes: AutomationDefinitionPatch {
-            triggers: Some(define(&rig, "Old", "in 5 minutes", "Work").triggers),
-            ..Default::default()
-        },
+    assert_eq!(count, 3);
+    assert!(refused.contains("100 times"), "{refused}");
+    // To give another one a new time is no way around that. But an agent can always pause it.
+    let change = async |changes: AutomationDefinitionPatch| {
+        let update = AutomationUpdateRequestedAction {
+            resource: format!("{AUTOMATION}old"),
+            changes,
+        };
+        let params = ChangeAutomation {
+            channel: AUTOMATIONS.into(),
+            action: StateAction::AutomationUpdateRequested(Box::new(update)),
+            session: Some(session.clone()),
+        };
+        let changed = client
+            .client
+            .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
+        changed.await.map_err(|failure| failure.to_string())
     };
-    let params = ChangeAutomation {
-        channel: AUTOMATIONS.into(),
-        action: StateAction::AutomationUpdateRequested(Box::new(update)),
-        session: Some(session.clone()),
+    let sooner = AutomationDefinitionPatch {
+        triggers: Some(define(&rig, "Old", "in 5 minutes", "Work").triggers),
+        ..Default::default()
     };
-    let changed = client
-        .client
-        .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
-    let refused = changed.await.unwrap_err().to_string();
-    assert!(refused.contains("led to each other"), "{refused}");
+    let refused = change(sooner).await.unwrap_err();
+    assert!(refused.contains("100 times"), "{refused}");
     // Two that start each other aren't either.
     let run = |session: Option<&String>| {
         let run = json!({
@@ -1771,8 +1784,13 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             .request::<serde_json::Value>("runAutomation", run)
     };
     let refused = run(Some(&session)).await.unwrap_err().to_string();
-    assert!(refused.contains("led to each other"), "{refused}");
+    assert!(refused.contains("100 times"), "{refused}");
     run(None).await.unwrap();
+    let paused = AutomationDefinitionPatch {
+        enabled: Some(false),
+        ..Default::default()
+    };
+    change(paused).await.unwrap();
     // One word of the user is enough.
     let talk = Talk::named(session.strip_prefix("ahp-session:/").unwrap());
     client.open(&talk, None).await;

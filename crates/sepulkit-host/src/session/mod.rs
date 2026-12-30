@@ -5,6 +5,7 @@
 
 mod background;
 mod carry_out;
+pub mod chain;
 mod coming;
 mod open;
 mod pictures;
@@ -38,7 +39,7 @@ use sepulkit_core::{
 use sepulkit_extensions as extensions;
 use sepulkit_link::{
     devices::TakenBackIn,
-    extension::{AddFile, Dispatched},
+    extension::{AddFile, Chain, Dispatched, FromAgent, Starter},
     files,
 };
 use sepulkit_store::{NewSession, StoreError};
@@ -48,6 +49,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 pub use self::{carry_out::Part, open::now};
 use self::{
     carry_out::{Accepted, Trouble},
+    chain::Wish,
     coming::{Arrival, Coming},
     open::Open,
     run::{About, RunJob},
@@ -76,6 +78,8 @@ pub enum Job {
         /// `None` means the user's home folder.
         folder: Option<PathBuf>,
         client: Option<(SessionActiveClient, ConnectionId)>,
+        /// If it isn't the user who creates it.
+        from: Option<FromAgent>,
         reply: Reply,
     },
     Delete {
@@ -126,6 +130,8 @@ pub enum Job {
     Then(Box<dyn FnOnce() + Send>),
     /// The same for something that has to know where the session works.
     Where(Box<dyn FnOnce(Result<extensions::Place, Fault>) + Send>),
+    /// An agent wants to give work to another one.
+    GiveWork(Wish),
     /// The user has done something in an extension that sends this.
     Prompt {
         prompt: Prompt,
@@ -212,6 +218,7 @@ impl Job {
             | Self::ReadBackground(..)
             | Self::Then(_)
             | Self::Where(_)
+            | Self::GiveWork(_)
             | Self::Prompt { .. }
             | Self::Run(_)
             | Self::About(_) => true,
@@ -318,6 +325,9 @@ struct Create {
     run: Option<RunOf>,
     /// See [`Marks::zone`].
     zone: Option<String>,
+    /// See [`Marks`] for these two.
+    started_by: Option<Starter>,
+    chain: Option<Chain>,
 }
 
 impl Create {
@@ -330,6 +340,8 @@ impl Create {
             model: None,
             run: None,
             zone: None,
+            started_by: None,
+            chain: None,
         }
     }
 }
@@ -584,10 +596,14 @@ impl Actor {
                 name,
                 folder,
                 client,
+                from,
                 reply,
             } => {
+                let (started_by, chain) = from.map(|it| (it.starter, it.chain)).unzip();
                 let created = self.create(Create {
                     client,
+                    started_by,
+                    chain,
                     ..Create::new(name, folder)
                 });
                 reply.send(created.map(|()| Value::Null));
@@ -655,10 +671,12 @@ impl Actor {
                 let open = self.open();
                 work(open.map(|open| open.whereabouts()));
             }
+            Job::GiveWork(wish) => self.give_work(wish),
             Job::Prompt { prompt, answer } => {
                 let done = match self.open() {
                     Ok(open) => {
                         open.note_taken();
+                        open.user_has_spoken();
                         open.take_prompt(prompt, by)
                     }
                     Err(fault) => Err(fault.into()),
@@ -860,6 +878,8 @@ impl Actor {
             model,
             run,
             zone,
+            started_by,
+            chain,
         } = new;
         let host = self.host.clone();
         if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
@@ -893,6 +913,8 @@ impl Actor {
             chat_read: run.is_some(),
             run,
             zone,
+            started_by,
+            chain,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;

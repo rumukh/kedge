@@ -23,6 +23,7 @@ use jiff::{SignedDuration, Timestamp, civil::Date};
 use sepulkit_core::id::{GrantId, PromptId};
 use sepulkit_link::{
     automations::{LeaveReason, Waits},
+    extension::Chain,
     when,
 };
 use serde::{Deserialize, Serialize};
@@ -138,9 +139,9 @@ pub struct Automation {
     /// In billionths of a credit.
     #[serde(default)]
     pub costs: BTreeMap<Date, u64>,
-    /// How many automations have led to this one without a word of the user in between.
-    #[serde(default)]
-    pub links: u32,
+    /// Where its runs come from, if an agent has set it up without a question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<Chain>,
     /// Maybe nobody was asked about its command, because the user trusted the folder.
     #[serde(default)]
     pub needs_trust: bool,
@@ -227,9 +228,10 @@ pub struct Run {
     /// without having cost any more, there's no use in that.
     #[serde(skip)]
     tried_with: Option<u64>,
-    /// How many runs have led to this one without a word of the user in between, with this one.
-    #[serde(default)]
-    pub links: u32,
+    /// The same for this run, or where the agent comes from that has started it by hand. If the run has a
+    /// session of its own, that one goes on with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<Chain>,
     /// Something that it has started still goes on in the background of its session. Its agent doesn't
     /// wait for that, but when it ends, the run goes on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -289,8 +291,8 @@ pub enum Event {
         id: String,
         wish: String,
         by: Option<GrantId>,
-        /// See [`Run::links`].
-        links: u32,
+        /// See [`Run::chain`].
+        chain: Option<Chain>,
     },
     /// What came of [`Action::Look`]: all that the command has printed, or why it didn't work.
     Looked {
@@ -339,7 +341,7 @@ pub struct New {
     pub plan: Plan,
     pub by: Option<GrantId>,
     pub from: Option<String>,
-    pub links: u32,
+    pub chain: Option<Chain>,
     pub needs_trust: bool,
     /// What its command has printed just now. `None` if it didn't have to look.
     pub printed: Option<String>,
@@ -445,10 +447,10 @@ impl Machine {
                 id,
                 wish,
                 by,
-                links,
+                chain,
             } => {
                 let it = self.find_mut(&id)?;
-                it.run_by_hand(now, wish, by, links, &mut actions)?;
+                it.run_by_hand(now, wish, by, chain, &mut actions)?;
             }
             Event::Looked { look, printed } => {
                 if let Some(it) = self.find_by_look(look) {
@@ -548,7 +550,7 @@ impl Machine {
             look: None,
             runs: VecDeque::new(),
             costs: BTreeMap::new(),
-            links: new.links,
+            chain: new.chain,
             needs_trust: new.needs_trust,
             is_over: false,
             is_removed: false,
@@ -846,10 +848,8 @@ impl Automation {
         printed: Option<Result<Vec<String>, String>>,
         actions: &mut Vec<Action>,
     ) {
-        let once = self.plan.as_ref().is_some_and(|plan| plan.once);
-        // The user knows of what repeats.
-        let links = if once { self.links + 1 } else { 1 };
-        if let Some(run) = self.add_run(now, cause, self.by, links, printed, actions) {
+        let run = self.add_run(now, cause, self.by, self.chain, printed, actions);
+        if let Some(run) = run {
             actions.push(Action::Start(self.id.clone(), run));
         }
     }
@@ -859,7 +859,7 @@ impl Automation {
         now: Timestamp,
         cause: Cause,
         by: Option<GrantId>,
-        links: u32,
+        chain: Option<Chain>,
         printed: Option<Result<Vec<String>, String>>,
         actions: &mut Vec<Action>,
     ) -> Option<Uuid> {
@@ -886,7 +886,7 @@ impl Automation {
             stuck_since: None,
             waits: None,
             tried_with: None,
-            links,
+            chain,
             leaves: false,
             ended: None,
         };
@@ -926,7 +926,7 @@ impl Automation {
         now: Timestamp,
         wish: String,
         by: Option<GrantId>,
-        links: u32,
+        chain: Option<Chain>,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         if self.run_for(&wish).is_some() {
@@ -942,7 +942,7 @@ impl Automation {
         if self.is_at_limit(now) {
             return Err(raise_first(&plan));
         }
-        let Some(run) = self.add_run(now, cause.clone(), by, links, None, actions) else {
+        let Some(run) = self.add_run(now, cause.clone(), by, chain, None, actions) else {
             return Ok(());
         };
         match plan.look {
@@ -1234,7 +1234,7 @@ impl Automation {
         self.definition = new.definition;
         self.modified = now;
         self.by = new.by;
-        self.links = new.links;
+        self.chain = new.chain;
         self.needs_trust = new.needs_trust;
         let has_changed = |what: fn(&Plan, &Plan) -> bool| {
             let before = before.as_ref();

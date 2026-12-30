@@ -18,10 +18,11 @@
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
+//! | [`GIVE_WORK`], and [`NewSession`] in the parameters of `createSession` | An agent can start another one or send it a prompt, and that one can do the same. Nothing says where that ends |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
 //! | [`CHOOSE`](crate::choices::CHOOSE) | Whether the host does something by itself that costs disk space or credits |
-//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, and what's wrong with one |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, which agent has started one, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
@@ -403,6 +404,66 @@ pub struct BackgroundOutput {
     pub text: String,
 }
 
+/// A request with [`GiveWork`], answered with [`FromAgent`]. An agent asks this about its own session
+/// before it gives work to another agent, a new one or one that's there already.
+///
+/// It's refused if that has gone too far since the user has last said something, and then the error
+/// says what the agent should do instead. A prompt from an agent has the origin `agent`, because all
+/// others count as a word from the user.
+pub const GIVE_WORK: &str = "x-sepulkit/giveWork";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GiveWork {
+    /// The session of the agent that asks.
+    pub channel: Uri,
+    /// It's about to create a session. Only prompts are counted, so it asks once more before the first
+    /// one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_new: bool,
+}
+
+/// Under [`META`] in the parameters of `createSession`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSession {
+    /// The agent that creates it. Missing if it's the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<FromAgent>,
+}
+
+/// An agent that gives work to another one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FromAgent {
+    #[serde(flatten)]
+    pub starter: Starter,
+    pub chain: Chain,
+}
+
+/// The agent that has started a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Starter {
+    /// Its own session. Missing if that's on another device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uri>,
+    /// What that was called at the time.
+    pub title: String,
+}
+
+/// How a session goes back to the user. The default stands for one where they've had the last word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chain {
+    /// The session where they've had it. That one counts how often agents have given each other work
+    /// since then. Missing if it's this one, or if it's on another device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<Uuid>,
+    /// How many agents have started each other on the way from there.
+    pub level: u32,
+}
+
 /// How hard a model thinks. It's an ordinary setting of AHP: `configSchema` of the model has the
 /// possible values.
 pub const THINKING_LEVEL: &str = "thinkingLevel";
@@ -650,6 +711,9 @@ pub struct SessionExtra {
     /// Missing if it's from Sepulkit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportExtra>,
+    /// Missing if the user has started it, or if nobody knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<Starter>,
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,

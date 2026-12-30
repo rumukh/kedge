@@ -16,7 +16,10 @@ use sepulkit_core::{
     id::{GrantId, PromptId},
     message::{Author, Usage, UserMessage},
 };
-use sepulkit_link::automations::{Waits, is_nothing};
+use sepulkit_link::{
+    automations::{Waits, is_nothing},
+    extension::Chain,
+};
 use sepulkit_store::{Reader, StoreError};
 use serde_json::Value;
 use uuid::Uuid;
@@ -59,8 +62,6 @@ pub enum What {
         prompt: Box<Prompt>,
         /// If the session is only for this run.
         new: Option<Box<NewSession>>,
-        /// See [`Marks::links`](super::summary::Marks::links).
-        links: u32,
     },
     HowIsIt,
     /// Goes on after a failure.
@@ -91,6 +92,8 @@ pub struct NewSession {
     pub run: Uuid,
     /// Nobody has written anything there yet, so it goes by the clock of the automation.
     pub zone: String,
+    /// See [`Marks::chain`](super::summary::Marks::chain).
+    pub chain: Option<Chain>,
 }
 
 /// The last run in a session, as long as nobody has written anything else there.
@@ -166,9 +169,8 @@ pub struct About {
     pub session: Uri,
     pub folder: PathBuf,
     pub is_archived: bool,
-    /// See [`Marks`](super::summary::Marks) for these two.
+    /// See [`Marks::zone`](super::summary::Marks::zone).
     pub zone: Option<String>,
-    pub links: u32,
     /// The right with which somebody has started what the agent is doing.
     pub by: Option<GrantId>,
 }
@@ -186,7 +188,7 @@ impl Actor {
         } = job;
         let by = self.by;
         let news = match what {
-            What::Start { prompt, new, links } => self.start_run(*prompt, new, links),
+            What::Start { prompt, new } => self.start_run(*prompt, new),
             what => match self.open_for_run() {
                 Ok(open) => match what {
                     What::Start { .. } | What::HowIsIt => open.how_is(prompt),
@@ -224,19 +226,21 @@ impl Actor {
         })
     }
 
-    fn start_run(&mut self, prompt: Prompt, new: Option<Box<NewSession>>, links: u32) -> Vec<News> {
+    fn start_run(&mut self, prompt: Prompt, new: Option<Box<NewSession>>) -> Vec<News> {
         let by = self.by;
         let run = new.as_ref().map(|new| RunOf {
             automation: new.automation.clone(),
             id: new.run,
         });
         let zone = new.as_ref().map(|new| new.zone.clone());
+        let chain = new.as_ref().and_then(|new| new.chain);
         if let Some(new) = new {
             let created = self.create(Create {
                 title: new.title,
                 model: new.model,
                 run: run.clone(),
                 zone: Some(new.zone),
+                chain,
                 ..Create::new(new.name, new.folder)
             });
             match created {
@@ -277,11 +281,11 @@ impl Actor {
             Some(run) if !open.marks.taken => {
                 open.marks.run = Some(run);
                 open.marks.zone = open.marks.zone.take().or(zone);
+                open.marks.chain = open.marks.chain.or(chain);
             }
             Some(_) => {}
             None => open.note_taken(),
         }
-        open.marks.links = links;
         // If the host dies after the prompt is saved, nobody comes here again.
         if !open.save_marks() {
             return vec![not_taken(Trouble::NotSaved)];
@@ -337,7 +341,6 @@ impl Open {
             folder: self.agent.info().folder.clone(),
             is_archived: self.is_archived(),
             zone: self.marks.zone.clone(),
-            links: self.marks.links,
             by: grants.find(|grant| agent.under_way(*grant).turn.is_some()),
         }
     }
@@ -561,8 +564,8 @@ impl Open {
         }
     }
 
-    /// Whoever writes this prompt knows of everything that happens here. And what they call 9:00 is
-    /// 9:00 in this time zone.
+    /// What whoever writes this prompt calls 9:00 is 9:00 in this time zone. And if an automation has made
+    /// this session, it belongs to them now.
     pub fn note_zone(&mut self, action: &StateAction, zone: Option<&str>) {
         let is_prompt = matches!(
             action,
@@ -573,11 +576,10 @@ impl Open {
         }
         let zone = zone.map(str::to_owned).or(self.marks.zone.clone());
         let is_run = self.marks.run.is_some();
-        let before = (self.marks.links, self.marks.taken, self.marks.zone.take());
-        self.marks.links = 0;
+        let before = (self.marks.taken, self.marks.zone.take());
         self.marks.taken |= is_run;
         self.marks.zone = zone;
-        if before != (0, self.marks.taken, self.marks.zone.clone()) {
+        if before != (self.marks.taken, self.marks.zone.clone()) {
             self.marks_have_changed();
         }
     }

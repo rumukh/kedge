@@ -520,6 +520,7 @@ impl Job {
             }
             Self::Prompt { answer, .. } => answer.send(hub, Err(fault.clone())),
             Self::Where(work) => work(Err(fault.clone())),
+            Self::GiveWork(wish) => (wish.answer)(Err(fault.clone())),
             Self::Run(job) => job.refuse(fault),
             Self::About(answer) => drop(answer.send(Err(fault.clone()))),
             // It finds out by itself.

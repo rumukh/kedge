@@ -51,6 +51,7 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
             how,
             prompt,
         } => {
+            count_here(link).await?;
             let (changed, is_here) = add(link, &name, when, &how, &prompt).await?;
             say(link, &changed, Some(is_here), json);
         }
@@ -69,6 +70,7 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
             prompt,
         } => {
             let entry = find(link, &automation).await?;
+            count_here(link).await?;
             let changed = change(link, &entry, name, when, &how, &prompt).await?;
             let has_place = how.here || how.session.is_some() || how.folder.is_some();
             say(link, &changed, has_place.then_some(how.here), json);
@@ -78,6 +80,7 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
             say(link, &changed, None, json);
         }
         AutomationCommand::Resume { automation } => {
+            count_here(link).await?;
             let changed = set_enabled(link, &automation, true).await?;
             say(link, &changed, None, json);
         }
@@ -127,12 +130,20 @@ async fn find(link: &mut Link, name: &str) -> Result<AutomationEntry> {
     Ok(found.clone())
 }
 
+/// The host over there knows nothing of a session here. So the one here counts what its agents set going
+/// there.
+async fn count_here(link: &mut Link) -> Result<()> {
+    match link.there() {
+        Some(_) => work::giver(link, false).await.map(drop),
+        None => Ok(()),
+    }
+}
+
 /// Asks the host for it, and says who wants it.
 async fn ask(link: &mut Link, action: StateAction) -> Result<ChangedAutomation> {
     let params = ChangeAutomation {
         channel: AUTOMATIONS.into(),
         action,
-        // The host over there knows nothing of a session here.
         session: own_session().filter(|_| link.there().is_none()),
     };
     link.request(CHANGE_AUTOMATION, params).await
@@ -309,6 +320,7 @@ fn session_here(link: &Link) -> Result<String> {
 
 async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Result<u8> {
     let entry = find(link, name).await?;
+    count_here(link).await?;
     let session = own_session().filter(|_| link.there().is_none());
     let params = RunAutomationParams {
         channel: AUTOMATIONS.into(),

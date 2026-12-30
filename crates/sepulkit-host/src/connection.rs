@@ -48,9 +48,9 @@ use sepulkit_link::{
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, ImportSessions, Introduction,
-        MoveSession, ReadBackground, ReadImage, Resume, StartSignIn, StopBackground, StopHost,
-        TrustFolder, UseModel, Welcome, ZoneChanged,
+        self, AddFile, Dispatched, FindCalls, FindFiles, FoundFiles, GiveWork, ImportSessions,
+        Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume, StartSignIn,
+        StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -90,7 +90,7 @@ use crate::{
     network,
     once::Key,
     rpc::{self, Fault, Frame, Incoming, RequestId},
-    session::{Answer, Job, Part, Subscriber},
+    session::{Answer, Job, Part, Subscriber, chain::Wish},
     take_back::take_back,
     updates, web,
 };
@@ -934,6 +934,19 @@ impl Client {
                     self.give(session, Job::ReadBackground(call, reply));
                 }
             }
+            extension::GIVE_WORK => {
+                let params: GiveWork = rpc::params(params)?;
+                let session = names::session_id(session_name(&params.channel)?);
+                if let Some(reply) = reply.take() {
+                    let wish = Wish {
+                        starts_agent: params.is_new,
+                        counts: !params.is_new,
+                        from: None,
+                        answer: Box::new(|from| reply.send(from)),
+                    };
+                    self.give(session, Job::GiveWork(wish));
+                }
+            }
             extension::IMPORT => {
                 let params: ImportSessions = rpc::params(params)?;
                 answer_later(&self.host, reply, move || {
@@ -1603,11 +1616,13 @@ impl Client {
             }
             self.active_in.insert(session);
         }
+        let new: Option<NewSession> = extension::from_meta(params.meta.as_ref());
         if let Some(reply) = reply.take() {
             let job = Job::Create {
                 name,
                 folder,
                 client: params.active_client.map(|client| (client, self.id)),
+                from: new.and_then(|new| new.from),
                 reply,
             };
             self.give(session, job);

@@ -164,7 +164,7 @@ impl World {
             definition,
             by: None,
             from: None,
-            links: 0,
+            chain: None,
             needs_trust: false,
             printed: extra.look.is_some().then(|| self.prints.clone().unwrap()),
         }
@@ -204,7 +204,7 @@ impl World {
             definition,
             by: None,
             from: None,
-            links: 0,
+            chain: None,
             needs_trust: false,
             printed: is_new.then(|| self.prints.clone().unwrap()),
         }
@@ -739,12 +739,12 @@ fn a_single_time_waits_for_a_run_that_somebody_wanted() {
     world.go_on(SignedDuration::from_mins(59));
     let wish = |world: &mut World| {
         let (id, wish) = ("a".into(), "1".into());
-        let (by, links) = (None, 0);
+        let (by, chain) = (None, None);
         world.tell(Event::Run {
             id,
             wish,
             by,
-            links,
+            chain,
         })
     };
     wish(&mut world).unwrap();
@@ -1078,7 +1078,7 @@ fn it_never_costs_more_than_it_may() {
         id: "a".into(),
         wish,
         by: None,
-        links: 0,
+        chain: None,
     };
     let problem = world.tell(by_hand).unwrap_err();
     assert!(problem.contains("its limit of 12 credits"), "{problem}");
@@ -1254,7 +1254,7 @@ fn whoever_removes_it_does_not_get_rid_of_the_limit() {
         id: "a".into(),
         wish: "1".into(),
         by: None,
-        links: 0,
+        chain: None,
     };
     assert!(world.tell(wish).is_err(), "nobody finds it any more");
     // The next host knows of it, too.
@@ -1720,7 +1720,7 @@ fn only_what_it_is_about_ends_with_a_look() {
             id: "a".into(),
             wish: "1".into(),
             by: Some(lost),
-            links: 0,
+            chain: None,
         };
         let actions = world.host.step(world.now, run).unwrap();
         let [Action::Look(_, look)] = actions[..] else {
@@ -1803,7 +1803,7 @@ fn a_run_goes_where_the_automation_goes_now() {
         id: "a".into(),
         wish: "1".into(),
         by: None,
-        links: 0,
+        chain: None,
     };
     let actions = world.host.step(world.now, run).unwrap();
     let mut new = world.new_one("a", "every hour", |extra| {
@@ -1982,7 +1982,7 @@ fn a_run_that_could_not_begin_is_kept_and_goes_where_the_automation_goes_now() {
             id: "a".into(),
             wish: count.to_string(),
             by: None,
-            links: 0,
+            chain: None,
         };
         world.tell(wish).unwrap();
     }
@@ -2104,18 +2104,32 @@ fn the_next_host_asks_what_has_come_of_the_last_failure() {
     assert_eq!(world.one().cost_of_day(world.now), 2 * CREDIT);
 }
 
-/// What an agent sets up can lead to the next one, and so on. The user has said yes to everything that
-/// repeats.
+/// Two automations could start each other for ever, each time in a new session. So a run that an agent
+/// starts by hand goes back to where that one comes from, also if the user has said yes to all others.
 #[test]
-fn only_what_runs_once_leads_to_the_next_one() {
-    for (when, links) in [("today at 13:00", 4), ("every hour", 1)] {
-        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
-        let new = world.new_one("a", when, |_| {});
-        let new = New { links: 3, ..new };
-        world.tell(Event::Add(Box::new(new))).unwrap();
-        due(&mut world, "2027-01-04T13:00");
-        assert_eq!(world.one().runs[0].links, links, "{when}");
-    }
+fn a_run_goes_back_to_whoever_wanted_it() {
+    let chain = |level| {
+        let root = Some(Uuid::from_u128(1));
+        Some(Chain { root, level })
+    };
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    let new = world.new_one("a", "every hour", |_| {});
+    let new = New {
+        chain: chain(1),
+        ..new
+    };
+    world.tell(Event::Add(Box::new(new))).unwrap();
+    let wish = Event::Run {
+        id: "a".into(),
+        wish: "1".into(),
+        by: None,
+        chain: chain(2),
+    };
+    world.tell(wish).unwrap();
+    world.go_on(SignedDuration::from_mins(61));
+    let runs = world.one().runs.iter();
+    let chains: Vec<_> = runs.map(|run| run.chain).collect();
+    assert_eq!(chains, [chain(1), chain(2)]);
 }
 
 /// Somebody tries it out while it waits for something, and gives it another command in the meantime. What
@@ -2131,7 +2145,7 @@ fn a_new_command_does_not_start_a_second_run() {
         id: "a".into(),
         wish: "1".into(),
         by: None,
-        links: 0,
+        chain: None,
     };
     world.tell(wish).unwrap();
     world.prints = Ok("It's through.".into());
@@ -2163,7 +2177,7 @@ fn what_has_to_wait_at_its_time_comes_after_its_end() {
         id: "a".into(),
         wish: "1".into(),
         by: None,
-        links: 0,
+        chain: None,
     };
     world.tell(wish).unwrap();
     world.go_on(SignedDuration::from_mins(20));
@@ -2284,7 +2298,7 @@ fn what_a_run_has_left_counts_for_its_limit_as_long_as_it_can_go_on() {
         id: again.id,
         wish: "1".into(),
         by: None,
-        links: 0,
+        chain: None,
     });
     assert!(again.is_err());
     world.agent.leaves = None;

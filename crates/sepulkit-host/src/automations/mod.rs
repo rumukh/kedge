@@ -553,13 +553,13 @@ impl Owner {
                 run: run.id,
                 automation: it.id.clone(),
                 zone: when::name_of(&plan.zone).to_owned(),
+                chain: run.chain,
             })),
             _ => None,
         };
         let what = What::Start {
             prompt: Box::new(prompt),
             new,
-            links: run.links,
         };
         self.give(run, what, reporter);
     }
