@@ -4,6 +4,9 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.os.Looper
+import androidx.core.net.toUri
+import androidx.test.core.app.ApplicationProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -18,6 +21,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -96,6 +100,33 @@ class AttachingTest {
         for (content in damaged) {
             assertThrows(IOException::class.java) { prepare(content, file) }
         }
+    }
+
+    @Test
+    fun `several pictures come at once, and one of them can't be read`() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val content = picture(30, 20) { _, _ -> Color.RED }.write(Bitmap.CompressFormat.PNG)
+        val orders = mutableListOf<Order>()
+        val phone = Phone(orders::add)
+        val conversation = phone.conversation(SessionKey("server", "ahp-session:/a"))
+        for (number in 1..5) {
+            val picture = "content://photos/$number".toUri()
+            shadowOf(context.contentResolver).registerInputStreamSupplier(picture) {
+                // Another app can throw whatever it likes.
+                if (number == 3) throw IllegalStateException() else content.inputStream()
+            }
+            Attaching(context, phone).add(conversation, picture)
+        }
+        assertEquals(5, conversation.coming.size)
+        val end = System.nanoTime() + 20_000_000_000
+        while ((orders.size < 4 || phone.words.isEmpty()) && System.nanoTime() < end) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertEquals(listOf("This picture can't be read."), phone.words.map(Word::text))
+        val pictures = orders.map { it as Order.Attach }
+        assertEquals(List(4) { 30 to 20 }, pictures.map { it.width to it.height })
+        assertTrue(pictures.all { File(it.file).length() > 0 })
     }
 
     @Test

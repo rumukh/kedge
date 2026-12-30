@@ -1,5 +1,6 @@
 package io.github.rumukh.sepulkit.ui
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,7 +26,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,6 +41,9 @@ import io.github.rumukh.sepulkit.Host
 import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
+
+/** Whoever taps again after this means it. In milliseconds. */
+private const val ONCE_MORE = 2_000L
 
 /**
  * Asks where an agent should work: in a new session, or in [session] from now on. [begun] gets the new
@@ -62,6 +68,8 @@ fun FolderScreen(
         phone.folders = null
         show(null)
     }
+    // One that came too late, when the user wasn't here any more, would lead away at once.
+    LaunchedEffect(Unit) { phone.begun = null }
     LaunchedEffect(phone.begun) {
         phone.begun?.let {
             phone.begun = null
@@ -71,8 +79,12 @@ fun FolderScreen(
     val folders = phone.folders?.takeIf { it.host == host?.id }?.folders
     val inside = folders as? Folders.Inside
     BackHandler(inside != null) { show(null) }
+    var asked by remember { mutableLongStateOf(-ONCE_MORE) }
     val work = { folder: String ->
-        if (host != null) {
+        // Until the computer has answered, nothing happens here, so some people tap once more.
+        val now = SystemClock.uptimeMillis()
+        if (host != null && now - asked > ONCE_MORE) {
+            asked = now
             phone.order(Order.WorkIn(host.id, folder, session))
             // A new session says so when it's there. For the others, there's nothing to wait for.
             if (session != null) back()
