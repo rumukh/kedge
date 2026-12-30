@@ -493,10 +493,14 @@ async fn what_everybody_has_forgotten_is_stopped() {
     assert!(next.contains("hardly anything for a day"), "{next}");
 }
 
-/// For this one, a few seconds are as long as a quarter of an hour. If `sepulkit` came too early, it
-/// would start another one that knows nothing of that.
+/// Stands for a quarter of an hour. On a busy computer, a command needs some seconds until it prints
+/// anything.
+const LONG_SILENCE: Duration = Duration::from_millis(7_200);
+
+/// If `sepulkit` came too early, it would start another host that doesn't know how long that is.
 fn start_impatient_host(rig: &Rig) {
-    rig.start_host_with(&[(SILENCE, "2400")]);
+    let silence = LONG_SILENCE.as_millis().to_string();
+    rig.start_host_with(&[(SILENCE, &silence)]);
     wait_until("the host", || rig.place.had_host());
 }
 
@@ -540,7 +544,7 @@ fn nobody_waits_forever_for_a_task_that_does_nothing() {
         "{list}"
     );
     // Once is enough.
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(LONG_SILENCE + Duration::from_secs(2));
     let shown = json(&rig, &["show", &session, "--all"]);
     let turns = shown["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 2, "{shown}");
@@ -581,10 +585,11 @@ fn an_agent_hears_that_its_task_hangs() {
         command.env(AGENT_MARK, "1").env(SESSION_MARK, &session);
         start(&mut command)
     };
-    let connections = || rig.log().matches("a client says hello").count();
-    let before = connections();
     let waiting = agent("--wait");
-    wait_until("the agent waits", || connections() > before);
+    // By then, it knows that the task is still at work. Otherwise, it would have a reason to go on waiting.
+    wait_until("the agent waits", || {
+        rig.log_of(waiting.id()).contains(r#"method="subscribe""#)
+    });
     rig.hold("tests");
     let waited = end(waiting);
     assert_eq!(waited.code, 0, "{waited:?}");
