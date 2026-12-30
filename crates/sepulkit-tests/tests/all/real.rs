@@ -134,7 +134,8 @@ fn next_step(request: &Value) -> Step {
     let is_prompt = |it: &Value| it["role"] == "user" && !text(it).starts_with("<note");
     let at = messages.iter().rposition(is_prompt).unwrap();
     let replies = messages[at..].iter().filter(|it| it["role"] == "assistant");
-    let prompt = text(&messages[at]);
+    // A shell on Windows may have made other line ends of them.
+    let prompt = text(&messages[at]).replace("\r\n", "\n");
     let script = prompt.split_once("```script\n").unwrap().1;
     let steps: Vec<Step> = serde_json::from_str(script.split_once("\n```").unwrap().0).unwrap();
     let mut step = steps[replies.count()].clone();
@@ -409,6 +410,35 @@ fn an_agent_cleans_up_after_itself() {
     let (code, _, asked) = real.sepulkit(&["prompt", "clean", &delete(&others)]);
     assert_eq!(code, 3, "{asked}");
     assert!(others.exists());
+}
+
+/// Nobody has to say that. The commands of an agent know for which run they are.
+#[test]
+fn what_an_agent_of_an_automation_gives_to_another_one_is_the_same_run() {
+    let real = Real::new().and_sepulkit();
+    real.fine(&["trust"]);
+    let other = prompt("Look at it", &[say("It's fine.")]);
+    real.rig.file("other.txt", &other);
+    let ask = "cat other.txt | sepulkit new --id other -";
+    let steps = [call("shell", json!({ "command": ask })), say("It's fine.")];
+    let steps = prompt("Check it", &steps);
+    let daily = "every day at 9:00";
+    real.fine(&["automation", "add", "Check", "--when", daily, &steps]);
+    real.fine(&["automation", "run", "Check"]);
+
+    let session = |name: &str| -> Value {
+        serde_json::from_str(&real.fine(&["show", name, "--json"])).unwrap()
+    };
+    let turn = session("last")["turns"][0].take();
+    let about = session("other")["turns"][0]["message"]["_meta"]["sepulkit"].take();
+    assert_eq!(turn["message"]["origin"]["kind"], "automation", "{turn}");
+    assert_eq!(about, json!({ "sender": "Check", "work": turn["id"] }));
+    // What the user asks an agent to do has nothing to do with it.
+    let ask = "cat other.txt | sepulkit new --id third -";
+    let steps = [call("shell", json!({ "command": ask })), say("It's fine.")];
+    real.fine(&["new", "--id", "own", &prompt("Ask them", &steps)]);
+    let about = session("third")["turns"][0]["message"]["_meta"]["sepulkit"].take();
+    assert_eq!(about, json!({ "sender": "Ask them" }));
 }
 
 /// Agents have no tool for it, only a command. What ends by itself needs no question. What goes on for

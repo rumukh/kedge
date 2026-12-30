@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     blob::Blobs,
-    id::{ExecutionId, SessionId},
+    id::{ExecutionId, PromptId, SessionId},
     message::Part,
 };
 
@@ -51,6 +51,9 @@ pub struct Workplace {
     /// What time it is for whoever the agent works for, such as `Europe/Berlin`. They may be somewhere
     /// else than this computer. `None` if nobody knows it.
     pub time_zone: Option<String>,
+    /// Whose work the agent does, see [`Prompt::work`](crate::agent::Prompt::work). If it gives some of
+    /// it to another agent, that one does the same work.
+    pub work: Option<PromptId>,
     /// The folder because of which they do. It can be one above it.
     pub trusted_folder: Option<PathBuf>,
     /// What this tool returned as [`ToolOutcome::state`] last time in this session.

@@ -386,8 +386,11 @@ impl Checks {
         left.for_each(|it| *it = None);
     }
 
-    pub fn halts(&mut self, work: PromptId) {
-        self.halted.insert(work);
+    pub fn halts(&mut self, work: PromptId, halts: bool) {
+        match halts {
+            true => self.halted.insert(work),
+            false => self.halted.remove(&work),
+        };
     }
 
     fn record(&mut self, record: &Record, now: Time) {

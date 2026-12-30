@@ -10,7 +10,7 @@ use std::{
 };
 
 use sepulkit_link::{
-    AGENT_MARK, ZONE_MARK,
+    AGENT_MARK, WORK_MARK, ZONE_MARK,
     client::{IN_USE, START_PROBLEM},
     pipe::{self, Listener},
     place::Place,
@@ -566,6 +566,7 @@ fn mark_children() {
         std::env::set_var(AGENT_MARK, "1");
         // An agent may have started this one.
         std::env::remove_var(ZONE_MARK);
+        std::env::remove_var(WORK_MARK);
         std::env::remove_var(INSTANCE);
         std::env::remove_var(VERSION_FOLDER);
     }

@@ -135,6 +135,9 @@ pub const SESSION_MARK: &str = "SEPULKIT_SESSION";
 /// The time zone of whoever that agent works for. The same as in `sepulkit-link`.
 pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
 
+/// The run of an automation that this command is for. The same in `sepulkit-link`.
+pub const WORK_MARK: &str = "SEPULKIT_WORK";
+
 /// Says that an agent runs this command. The same in `sepulkit-link`.
 pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
 
@@ -259,6 +262,7 @@ mod tests {
             scratch: folder.join("scratch"),
             trusted: true,
             time_zone: None,
+            work: None,
             trusted_folder: None,
             state: None,
             shell_folder: None,

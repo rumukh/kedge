@@ -846,11 +846,15 @@ pub enum ImportClient {
 pub struct MessageExtra {
     /// The name of the agent, the automation or the extension.
     pub sender: String,
+    /// If it's from an agent that works for an automation: the ID of the prompt with which that has begun.
+    /// So this belongs to the same run, and it counts for its limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Uuid>,
 }
 
 impl MessageExtra {
-    /// Under this, `sender` is in there. Only the host says who that is.
-    pub const SENDER: &str = "sender";
+    /// Under these, the fields are in there. Only the host and agents can say that.
+    pub const FIELDS: [&str; 2] = ["sender", "work"];
 }
 
 /// Under [`META`] in an attachment that's an image: its size in pixels, if the host knows it. Then a

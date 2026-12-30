@@ -16,7 +16,7 @@ use ahp_types::{
     },
 };
 use sepulkit_link::{
-    AGENT_MARK, SESSION_MARK,
+    AGENT_MARK, SESSION_MARK, WORK_MARK,
     client::Event,
     extension::{
         self, CONTEXT_TIER, Chain, DEFAULT_CONTEXT, FromAgent, GIVE_WORK, GiveWork, HOST,
@@ -63,6 +63,14 @@ pub fn only_for_users() -> Result<()> {
 pub fn own_session() -> Option<String> {
     let id = env::var(SESSION_MARK).ok().filter(|id| !id.is_empty())?;
     Some(Talk::new(&format!("ahp-session:/{id}")).session)
+}
+
+/// The run of an automation that this program was started for, if it was. Another device doesn't know it.
+fn own_work(link: &Link) -> Option<Uuid> {
+    let work = env::var(WORK_MARK)
+        .ok()
+        .filter(|_| link.there().is_none())?;
+    work.parse().ok()
 }
 
 /// Before an agent gives work to another one, its host has to agree, because this has to end somewhere.
@@ -479,8 +487,8 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
     }
     // This counts, so it comes last.
     if let Some(from) = giver(link, false).await? {
-        let sender = from.starter.title;
-        message["_meta"] = json!(extension::to_meta(&MessageExtra { sender }));
+        let (sender, work) = (from.starter.title, own_work(link));
+        message["_meta"] = json!(extension::to_meta(&MessageExtra { sender, work }));
     }
     let action = match prompt.steers {
         true => json!({

@@ -242,6 +242,7 @@ impl Session<'_> {
             scratch: self.world.folder.path().join("scratch"),
             trusted: self.place.trusted,
             time_zone: None,
+            work: None,
             trusted_folder: None,
             state: None,
             shell_folder: None,

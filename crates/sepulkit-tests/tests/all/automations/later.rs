@@ -18,12 +18,12 @@ fn result(run: &AutomationRunSummary) -> (String, u64) {
     (about.said, about.cost.map_or(0, |cost| cost.nanos / REPLY))
 }
 
-fn is_result(run: &AutomationRunSummary, said: &str, replies: u64) {
+pub fn is_result(run: &AutomationRunSummary, said: &str, replies: u64) {
     assert_eq!(result(run), (said.into(), replies), "{run:?}");
 }
 
 /// The text of this turn, once it's complete. The first one has number 1.
-async fn turn(client: &mut Follower, talk: &Talk, number: usize) -> String {
+pub async fn turn(client: &mut Follower, talk: &Talk, number: usize) -> String {
     let there = |it: &Follower| {
         let turn = it.chat(talk).turns.get(number - 1)?;
         is_complete(turn).then(|| text(turn))
@@ -32,7 +32,7 @@ async fn turn(client: &mut Follower, talk: &Talk, number: usize) -> String {
 }
 
 /// By now, whatever mustn't happen would have happened. That's longer than the agent and the notices wait.
-async fn settle(client: &mut Follower) {
+pub async fn settle(client: &mut Follower) {
     sleep(Duration::from_secs(4)).await;
     client.until("anything", |_| Some(())).await;
 }

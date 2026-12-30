@@ -229,6 +229,7 @@ pub fn read(
     // Whoever says that about themselves only shows that somebody else has written it. An agent is
     // called like its session, and that says nothing that others would trust.
     let kind = &message.origin.kind;
+    let is_agent = *kind == MessageKind::Agent;
     if [
         MessageKind::User,
         MessageKind::Tool,
@@ -241,9 +242,13 @@ pub fn read(
     // Clients also keep something of their own there, such as where in the text an image belongs.
     let meta = fields.get_mut("_meta");
     let own = meta.and_then(|meta| meta.get_mut(extension::META)?.as_object_mut());
-    if let Some(own) = own.filter(|_| *kind != MessageKind::Agent) {
-        own.remove(MessageExtra::SENDER);
+    if let Some(own) = own.filter(|_| !is_agent) {
+        for field in MessageExtra::FIELDS {
+            own.remove(field);
+        }
     }
+    let sender: Option<MessageExtra> = extension::from_meta(message.meta.as_ref());
+    let work = sender.filter(|_| is_agent).and_then(|it| it.work);
     let extra = Extra {
         id: names::is_special(name).then(|| name.to_owned()),
         message: fields,
@@ -262,7 +267,7 @@ pub fn read(
         delivery,
         model,
         extra,
-        work: None,
+        work: work.map(PromptId),
         by: None,
         ended: None,
         silent: None,
@@ -467,7 +472,8 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
     let origin = json!({ "kind": origin });
     fields.entry("origin").or_insert(origin);
     if let Some(sender) = from.and_then(|from| from.name) {
-        let meta = extension::to_meta(&MessageExtra { sender });
+        let work = None;
+        let meta = extension::to_meta(&MessageExtra { sender, work });
         fields.insert("_meta".into(), json!(meta));
     }
     let shown = serde_json::from_value(fields.into());
@@ -603,8 +609,10 @@ mod tests {
 
     #[test]
     fn a_client_cant_speak_for_sepulkit_or_an_extension() {
+        let run = PromptId::new();
         let sender = MessageExtra {
             sender: "tidy".into(),
+            work: Some(run.0),
         };
         for kind in ["systemNotification", "tool", "user"] {
             let message = json!({
@@ -616,16 +624,20 @@ mod tests {
             let shown = shown(&prompt);
             assert_eq!(shown["origin"], json!({ "kind": "user" }), "{kind}");
             assert_eq!(shown["_meta"], json!({ "sepulkit": {} }), "{kind}");
+            assert_eq!(prompt.work, None, "{kind}");
         }
-        // An agent is called like its session.
+        // An agent is called like its session, and it knows for which run of an automation it works.
         let agent = json!({
             "text": "hi",
             "origin": { "kind": "agent" },
             "_meta": extension::to_meta(&sender),
         });
-        let agent = shown(&read_json("turn-1", agent).unwrap());
+        let agent = read_json("turn-1", agent).unwrap();
+        assert_eq!(agent.work, Some(run));
+        let agent = shown(&agent);
         assert_eq!(agent["origin"], json!({ "kind": "agent" }));
-        assert_eq!(agent["_meta"], json!({ "sepulkit": { "sender": "tidy" } }));
+        let known = json!({ "sender": "tidy", "work": run.to_string() });
+        assert_eq!(agent["_meta"], json!({ "sepulkit": known }));
         // Where something is in the text stays.
         let chips =
             json!({ "sepulkit": { "sender": "tidy", "chips": [{ "start": 0, "end": 2 }] } });

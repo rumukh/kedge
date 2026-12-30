@@ -47,10 +47,14 @@ pub enum Input {
     /// This [work](Prompt::work) has used up what it may cost. If a turn of it is running, that one fails
     /// after its current step with [`FailureKind::Limit`](super::FailureKind::Limit) and this message,
     /// unless it's done anyway. Each later one fails before it asks the model. That lasts until one of
-    /// them is resumed, and a crash forgets it.
+    /// them is resumed, or until [`Input::Lift`], and a crash forgets it.
     Halt {
         work: PromptId,
         message: String,
+    },
+    /// It may cost more now. So [`Input::Halt`] doesn't count for this [work](Prompt::work) any more.
+    Lift {
+        work: PromptId,
     },
     /// Goes on with the last turn after it [failed](super::TurnEnd::Failed).
     Resume {

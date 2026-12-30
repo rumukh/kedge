@@ -242,6 +242,13 @@ pub struct Run {
     /// wait for that, but when it ends, the run goes on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leaves: bool,
+    /// Other sessions where something goes on for it, because its agent has given some of its work to
+    /// theirs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<SessionId>,
+    /// Everybody who works for it had to stop because of the limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_halted: bool,
     /// After its failure, the user has written something else in its session. So it can't go on any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_taken_over: bool,
@@ -377,7 +384,9 @@ pub enum News {
     Trouble(String),
     /// What this turn has cost until now, all in all.
     Cost { turn: PromptId, cost: u64 },
-    /// See [`Run::leaves`]. It comes right before the end, and once more if it isn't so any more.
+    /// Whether something still goes on there without the run. It comes right before the end, and once more
+    /// if it isn't so any more. From another session than its own, this is all that counts, apart from the
+    /// costs. See [`Run::leaves`] and [`Run::helpers`].
     Leaves(bool),
     /// See [`Run::is_taken_over`].
     TakenOver,
@@ -400,13 +409,15 @@ pub enum Action {
     Look(String, Uuid),
     /// Give the prompt to the session of this run, which may have to be created before.
     Start(String, Uuid),
-    /// Ask the session how it's going.
+    /// Ask its session how it's going, and all others where something goes on for it.
     Ask(String, Uuid),
     /// Go on after a failure.
     Resume(String, Uuid),
     /// The run has reached the limit, so its agent has to stop after its current step, and every other one
     /// that works for it.
     Halt(String, Uuid),
+    /// It may cost more now, so that doesn't count any more. What the others were doing for it goes on.
+    Lift(String, Uuid),
     /// The outage lasts too long. Until now, the run was going to go on by itself, so nobody was told
     /// that it has failed.
     GiveUp(String, Uuid),
@@ -657,7 +668,7 @@ impl Automation {
 
     /// Whether nothing of it is left to do.
     fn is_done(&self) -> bool {
-        let is_left = self.is_under_way() || self.runs.iter().any(|run| run.leaves);
+        let is_left = self.is_under_way() || self.runs.iter().any(Run::goes_on_without);
         (self.is_over || self.is_removed) && !is_left
     }
 
@@ -773,20 +784,15 @@ impl Automation {
             Some(look) => look.cause == run.cause,
             None => false,
         };
-        for run in self.under_way() {
-            if run.again.is_some() || is_looking(run) {
-                continue;
+        for run in &self.runs {
+            let id = self.id.clone();
+            let is_at_work = run.ended.is_none() && run.again.is_none() && !is_looking(run);
+            if is_at_work && run.started.is_none() && !self.is_removed {
+                actions.push(Action::Start(id, run.id));
+            } else if is_at_work || run.goes_on_without() {
+                actions.push(Action::Ask(id, run.id));
             }
-            actions.push(match run.started.is_none() && !self.is_removed {
-                true => Action::Start(self.id.clone(), run.id),
-                false => Action::Ask(self.id.clone(), run.id),
-            });
         }
-        let left = self
-            .runs
-            .iter()
-            .filter(|run| run.leaves && run.ended.is_some());
-        actions.extend(left.map(|run| Action::Ask(self.id.clone(), run.id)));
     }
 
     fn tick(&mut self, now: Timestamp, actions: &mut Vec<Action>) {
@@ -926,6 +932,8 @@ impl Automation {
             tried_with: None,
             chain,
             leaves: false,
+            helpers: Vec::new(),
+            is_halted: false,
             is_taken_over: false,
             ended: None,
         };
@@ -946,8 +954,10 @@ impl Automation {
         }
         self.runs.push_front(run);
         while self.runs.len() > MOST_RUNS {
-            let may_go =
-                |run: &Run| run.ended.is_some() && !run.leaves && self.only_run != Some(run.id);
+            let may_go = |run: &Run| {
+                let is_over = run.ended.is_some() && !run.goes_on_without();
+                is_over && self.only_run != Some(run.id)
+            };
             let oldest = self.runs.iter().rposition(may_go);
             let Some(old) = oldest.and_then(|at| self.runs.remove(at)) else {
                 break;
@@ -1067,7 +1077,7 @@ impl Automation {
         let Some(run) = self.runs.iter_mut().find(|run| run.id == id) else {
             return;
         };
-        let home = names::session_id(&run.session);
+        let home = run.home();
         let from = from.unwrap_or(home);
         match news {
             News::Cost { turn, cost } => {
@@ -1079,16 +1089,25 @@ impl Automation {
                 };
                 return self.count(now, id, cost, from == home, actions);
             }
-            // It only does something for this run. How that one is, its own session says.
-            _ if from != home => return,
             News::Leaves(leaves) => {
-                run.leaves = leaves;
+                if from == home {
+                    run.leaves = leaves;
+                } else {
+                    run.helpers.retain(|helper| *helper != from);
+                    run.helpers.extend(leaves.then_some(from));
+                }
                 if leaves && is_at_limit {
-                    // This host hasn't said that yet.
-                    actions.push(Action::Halt(automation, id));
+                    // This host or that session hasn't heard that yet.
+                    self.halt(id, actions);
                 }
                 return;
             }
+            // How the run is, its own session says.
+            News::Gone(_) | News::Refused(_) if from != home => {
+                run.helpers.retain(|helper| *helper != from);
+                return;
+            }
+            _ if from != home => return,
             News::TakenOver => {
                 run.is_taken_over = true;
                 if run.ended.is_none() {
@@ -1155,6 +1174,7 @@ impl Automation {
                 {
                     // It has a higher one since then, and the last host may not have got to say so.
                     run.tried_with = Some(run.cost);
+                    self.lift(actions);
                     actions.push(Action::Resume(automation, id));
                     return;
                 }
@@ -1234,6 +1254,13 @@ impl Automation {
         }
         let is_under_way = self.run(id).is_some_and(|run| run.ended.is_none());
         if self.is_at_limit(now) && (more > 0 || is_under_way) {
+            self.halt(id, actions);
+        }
+    }
+
+    fn halt(&mut self, id: Uuid, actions: &mut Vec<Action>) {
+        if let Some(run) = self.runs.iter_mut().find(|run| run.id == id) {
+            run.is_halted = true;
             actions.push(Action::Halt(self.id.clone(), id));
         }
     }
@@ -1421,13 +1448,31 @@ impl Automation {
                 }
             }
         }
-        match goes_on {
-            Some(_) if is_wanted && self.is_at_limit(now) => return Err(raise_first(&plan)),
-            Some(run) if !self.is_at_limit(now) => self.take_up(run, actions),
-            _ => {}
+        let is_at_limit = self.is_at_limit(now);
+        if goes_on.is_some() && is_wanted && is_at_limit {
+            return Err(raise_first(&plan));
+        }
+        if !is_at_limit {
+            if is_higher || goes_on.is_some() {
+                self.lift(actions);
+            }
+            if let Some(run) = goes_on {
+                self.take_up(run, actions);
+            }
         }
         self.take_first_look(now, new.printed.as_deref(), actions);
         Ok(())
+    }
+
+    /// It may cost more now. So wherever something goes on, the limit from before doesn't count any more.
+    /// It has also stopped the other agents that were at work for the last run.
+    fn lift(&mut self, actions: &mut Vec<Action>) {
+        for (number, run) in self.runs.iter_mut().enumerate() {
+            let matters = number == 0 || run.ended.is_none() || run.goes_on_without();
+            if matters && std::mem::take(&mut run.is_halted) {
+                actions.push(Action::Lift(self.id.clone(), run.id));
+            }
+        }
     }
 
     /// Lets a run go on that has ended too early. If it had never begun, it does so now. Its session may
@@ -1548,11 +1593,21 @@ impl Run {
         !self.is_taken_over && ended.is_some_and(|ended| ended.how != End::Cancelled)
     }
 
+    /// Whether something still goes on that it has started, also if its agent is through.
+    fn goes_on_without(&self) -> bool {
+        self.leaves || !self.helpers.is_empty()
+    }
+
+    /// Its own session.
+    pub fn home(&self) -> SessionId {
+        names::session_id(&self.session)
+    }
+
     /// All sessions in which somebody works or has worked for it.
     pub fn sessions(&self) -> Vec<SessionId> {
         let others = self.costs.iter().map(|it| it.session);
-        let mut all: Vec<SessionId> = others.collect();
-        all.push(names::session_id(&self.session));
+        let mut all: Vec<SessionId> = others.chain(self.helpers.iter().copied()).collect();
+        all.push(self.home());
         all.sort();
         all.dedup();
         all

@@ -618,12 +618,13 @@ impl<D: Disk> World<D> {
             _ => false,
         };
         let halts = match &input {
-            Input::Halt { work, .. } => Some(*work),
+            Input::Halt { work, .. } => Some((*work, true)),
+            Input::Lift { work } => Some((*work, false)),
             _ => None,
         };
         let output = host.session.handle(by, now, input);
-        if let Some(work) = halts.filter(|_| output.answer == Ok(Taken::Done)) {
-            self.checks.halts(work);
+        if let Some((work, halts)) = halts.filter(|_| output.answer == Ok(Taken::Done)) {
+            self.checks.halts(work, halts);
         }
         let agent = host.session.agent();
         let still_is = agent.turn().is_none() || !was_done || is_wish;
@@ -1152,7 +1153,10 @@ impl<D: Disk> World<D> {
                 let works: Vec<PromptId> = works.take(2).collect();
                 let work = *works.get(self.rng.below(works.len() as u64) as usize)?;
                 let message = "It has cost enough.".into();
-                Input::Halt { work, message }
+                match self.rng.below(4) {
+                    0 => Input::Lift { work },
+                    _ => Input::Halt { work, message },
+                }
             }
             WishKind::Resume => {
                 let turn = self.client.turns.last()?;

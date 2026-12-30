@@ -194,6 +194,7 @@ fn marks_of_an_agent_stay() {
         export SEPULKIT_AGENT=                  ## HIDES
         SEPULKIT_AGENT= ./a.sh                  ## HIDES
         SEPULKIT_SESSION=x a                    ## HIDES
+        SEPULKIT_WORK= sepulkit new "Look at it" ## hides from Sepulkit which automation has to pay
         SEPULKIT_RELEASES=https://a.example sepulkit update ## where Sepulkit gets its next version
         env -u SEPULKIT_AGENT a                 ## HIDES
         env --unset=SEPULKIT_SESSION a          ## HIDES

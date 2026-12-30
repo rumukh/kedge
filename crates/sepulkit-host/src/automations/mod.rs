@@ -102,14 +102,13 @@ pub struct Automations {
     messages: tokio::sync::Mutex<UnboundedReceiver<Message>>,
     /// What clients see.
     pub shown: Catalogue,
-    /// The runs that aren't over, and those that can go on because they've failed. Every session asks
-    /// this about each of its turns.
-    active: Mutex<HashMap<PromptId, Active>>,
+    /// All runs by their prompts. Every session asks this about each turn that belongs to one.
+    runs: Mutex<HashMap<PromptId, Known>>,
     looks: Semaphore,
 }
 
 #[derive(Clone, Copy)]
-struct Active {
+struct Known {
     run: Uuid,
     is_over: bool,
 }
@@ -140,14 +139,13 @@ enum Refused {
 #[derive(Clone)]
 pub struct Reporter {
     run: Uuid,
-    /// See [`Event::Heard`].
-    from: Option<SessionId>,
+    from: SessionId,
     to: UnboundedSender<Message>,
 }
 
 impl Reporter {
     pub fn send(&self, news: News) {
-        let (run, from) = (self.run, self.from);
+        let (run, from) = (self.run, Some(self.from));
         // If nobody is there, the host is about to end, and the next one asks.
         let _ = self
             .to
@@ -165,7 +163,7 @@ impl Automations {
             to_owner,
             messages: tokio::sync::Mutex::new(messages),
             shown: Catalogue::default(),
-            active: Mutex::default(),
+            runs: Mutex::default(),
             looks: Semaphore::new(MOST_LOOKS),
         }
     }
@@ -179,21 +177,20 @@ impl Automations {
         self.commands.tell_check(Arc::new(check));
     }
 
-    fn active(&self) -> MutexGuard<'_, HashMap<PromptId, Active>> {
-        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    fn runs(&self) -> MutexGuard<'_, HashMap<PromptId, Known>> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whoever wants to know what this session has to tell about this prompt, if it's from a run that isn't
-    /// over or may go on.
+    /// Whoever wants to know what this session has to tell about this prompt, if it's the one of a run.
     pub fn reporter(&self, prompt: PromptId, from: SessionId) -> Option<Reporter> {
-        let run = self.active().get(&prompt)?.run;
-        let (from, to) = (Some(from), self.to_owner.clone());
+        let run = self.runs().get(&prompt)?.run;
+        let to = self.to_owner.clone();
         Some(Reporter { run, from, to })
     }
 
     /// Whether this prompt is from a run that isn't over.
     pub fn is_under_way(&self, prompt: PromptId) -> bool {
-        self.active().get(&prompt).is_some_and(|run| !run.is_over)
+        self.runs().get(&prompt).is_some_and(|run| !run.is_over)
     }
 
     /// Nobody has this right any more. Returns the names of what stops because of that.
@@ -463,15 +460,15 @@ impl Owner {
 
     fn show(&self) {
         let runs = self.machine.all.iter().flat_map(|it| &it.runs);
-        let active = runs.filter_map(|run| {
+        let known = runs.map(|run| {
             let is_over = run.ended.is_some();
-            let active = Active {
+            let known = Known {
                 run: run.id,
                 is_over,
             };
-            (!is_over || run.may_go_on()).then_some((run.prompt, active))
+            (run.prompt, known)
         });
-        *self.host.automations.active() = active.collect();
+        *self.host.automations.runs() = known.collect();
         let (hub, now) = (&self.host.hub, self.host.automations.now());
         self.host
             .automations
@@ -511,24 +508,43 @@ impl Owner {
                     self.start_run(it, run);
                 }
             }
-            Action::Ask(id, run) => self.tell_session(find(id, *run), What::HowIsIt),
-            Action::Resume(id, run) => {
-                let found = find(id, *run);
-                let plan = found.and_then(|(it, _)| it.plan.as_ref());
-                if let Some(plan) = plan {
-                    let (name, brings_back) = (plan.name.clone(), plan.once);
-                    self.tell_session(found, What::Resume { name, brings_back });
+            Action::Ask(id, run) => {
+                if let Some((_, run)) = find(id, *run) {
+                    for session in run.helpers.iter().copied().chain([run.home()]) {
+                        self.give(session, run, What::HowIsIt);
+                    }
                 }
             }
-            Action::GiveUp(id, run) => self.tell_session(find(id, *run), What::GiveUp),
+            Action::Resume(id, run) => {
+                if let Some((it, run)) = find(id, *run)
+                    && let Some(plan) = &it.plan
+                {
+                    let (name, brings_back) = (plan.name.clone(), plan.once);
+                    self.give(run.home(), run, What::Resume { name, brings_back });
+                }
+            }
+            Action::GiveUp(id, run) => {
+                if let Some((_, run)) = find(id, *run) {
+                    self.give(run.home(), run, What::GiveUp);
+                }
+            }
             Action::Halt(id, run) => {
                 if let Some((it, run)) = find(id, *run)
                     && let Some(plan) = &it.plan
                 {
                     let message = machine::at_limit(plan);
                     for session in run.sessions() {
-                        let what = What::Halt(message.clone());
-                        self.give_to(session, run, what, self.reporter(run));
+                        self.give(session, run, What::Halt(message.clone()));
+                    }
+                }
+            }
+            Action::Lift(id, run) => {
+                if let Some((it, run)) = find(id, *run)
+                    && let Some(plan) = &it.plan
+                {
+                    for session in run.sessions() {
+                        let name = plan.name.clone();
+                        self.give(session, run, What::Lift { name });
                     }
                 }
             }
@@ -547,7 +563,7 @@ impl Owner {
         let (Some(plan), Some(prompt)) = (&it.plan, prompt::of(it, run)) else {
             return;
         };
-        let reporter = self.reporter(run);
+        let reporter = self.reporter(run, run.home());
         let memory = self.host.remembered.get();
         let model = plan.model.as_ref();
         let model = model.map(|it| models::choose(it, &memory.models, memory.long_context()));
@@ -572,21 +588,11 @@ impl Owner {
             prompt: Box::new(prompt),
             new,
         };
-        self.give(run, what, reporter);
+        self.give(run.home(), run, what);
     }
 
-    fn tell_session(&self, found: Option<(&Automation, &Run)>, what: What) {
-        if let Some((_, run)) = found {
-            self.give(run, what, self.reporter(run));
-        }
-    }
-
-    fn give(&self, run: &Run, what: What, reporter: Reporter) {
-        self.give_to(names::session_id(&run.session), run, what, reporter);
-    }
-
-    fn give_to(&self, session: SessionId, run: &Run, what: What, reporter: Reporter) {
-        let prompt = run.prompt;
+    fn give(&self, session: SessionId, run: &Run, what: What) {
+        let (prompt, reporter) = (run.prompt, self.reporter(run, session));
         let by = run.by.filter(|_| what.begins_work());
         let job = RunJob {
             prompt,
@@ -597,11 +603,11 @@ impl Owner {
         self.host.sessions.send(&self.host, session, job);
     }
 
-    fn reporter(&self, run: &Run) -> Reporter {
+    fn reporter(&self, run: &Run, from: SessionId) -> Reporter {
         let to = self.host.automations.to_owner.clone();
         Reporter {
             run: run.id,
-            from: None,
+            from,
             to,
         }
     }

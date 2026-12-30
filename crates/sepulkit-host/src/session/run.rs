@@ -4,6 +4,10 @@
 //! because something has ended which it had left [in the background](super::background). The agent keeps
 //! that apart from everything else in here. So this only has to say where it is with each of them.
 //!
+//! The agent of a run can give some of its work to the one of another session, and that belongs to the same
+//! run. How the run ends is up to the session where it has begun, its home. The other one only tells what it
+//! costs and whether something still goes on there.
+//!
 //! Whatever an automation wants can come again after a crash, with the same IDs. So it first looks what's
 //! there already.
 
@@ -79,6 +83,12 @@ pub enum What {
     /// It has used up what it may cost, and this says so. Its turn ends after its step, and none that
     /// something in the background would start later gets to the model.
     Halt(String),
+    /// It may cost more now, so that doesn't count any more. If another agent had to stop here because of
+    /// it, that one goes on. For the run itself, there's [`What::Resume`].
+    Lift {
+        /// The automation.
+        name: String,
+    },
     /// It won't go on by itself any more.
     GiveUp,
 }
@@ -86,7 +96,10 @@ pub enum What {
 impl What {
     /// Whether an agent works because of this. All others may ask or stop a run.
     pub fn begins_work(&self) -> bool {
-        matches!(self, Self::Start { .. } | Self::Resume { .. })
+        matches!(
+            self,
+            Self::Start { .. } | Self::Resume { .. } | Self::Lift { .. }
+        )
     }
 }
 
@@ -109,7 +122,7 @@ pub struct OpenRun {
     work: PromptId,
     /// What the automation knows. `None` if it hasn't heard anything yet.
     told: Option<Phase>,
-    /// Whether its prompt has come here. Otherwise, its agent has given some work to this one.
+    /// Whether its prompt has come here. Otherwise, its agent has given some of its work to this one.
     is_home: bool,
 }
 
@@ -123,6 +136,13 @@ enum Phase {
         /// more, but if it ends one day, the run goes on.
         leaves: bool,
     },
+}
+
+impl Phase {
+    /// Whether anything of it goes on or may do so.
+    fn goes_on(self) -> bool {
+        self != Self::Over { leaves: false }
+    }
 }
 
 fn nanos(usage: &Usage) -> u64 {
@@ -165,6 +185,13 @@ impl Actor {
                         let work = prompt;
                         open.report(Input::Halt { work, message });
                         Vec::new()
+                    }
+                    What::Lift { name } => {
+                        open.report(Input::Lift { work: prompt });
+                        match open.has_prompt(prompt) {
+                            true => Vec::new(),
+                            false => open.resume_run(prompt, &name, by, false),
+                        }
                     }
                     What::GiveUp => {
                         open.give_up(prompt);
@@ -340,8 +367,8 @@ impl Open {
     /// The last turn has failed because of an outage, and the run that it belongs to goes on by itself.
     /// Another prompt would put an end to that.
     fn waits_for_run(&self) -> bool {
-        let failed = self.failed_run();
-        failed.is_some_and(|work| self.host.automations.is_under_way(work))
+        let goes_on = |work| self.has_prompt(work) && self.host.automations.is_under_way(work);
+        self.failed_run().is_some_and(goes_on)
     }
 
     /// The run whose turn was the last one here, if that has failed and can be resumed.
@@ -356,8 +383,9 @@ impl Open {
             return Phase::Works;
         }
         let (is_paused, is_busy) = (agent.is_paused(), agent.turn().is_some());
+        // The prompt of the run, or what another agent has said that works for it.
         let mut waiting = agent.waiting().iter();
-        if waiting.any(|prompt| prompt.id == work) {
+        if waiting.any(|prompt| prompt.work == Some(work) && !prompt.delivery.is_note()) {
             return Phase::Waits(match is_paused {
                 true => Waits::User,
                 false => Waits::Turn,
@@ -429,12 +457,16 @@ impl Open {
             });
             Ok(costs.collect::<Vec<_>>())
         });
-        match costs {
-            // It was never here.
-            Ok(costs) if costs.is_empty() => vec![gone()],
-            Ok(costs) => costs.into_iter().chain(self.news_of(work, phase)).collect(),
-            Err(error) => vec![self.trouble(&error)],
-        }
+        let costs = match costs {
+            Ok(costs) => costs,
+            Err(error) => return vec![self.trouble(&error)],
+        };
+        let news = match self.has_prompt(work) && !costs.is_empty() {
+            true => self.news_of(work, phase),
+            // It has begun in another session, or it was never here.
+            false => vec![News::Leaves(phase.goes_on()), gone()],
+        };
+        costs.into_iter().chain(news).collect()
     }
 
     /// The same without what it has cost.
@@ -493,22 +525,26 @@ impl Open {
     ) -> Vec<News> {
         let failed = self.agent.agent().failed();
         let failed = failed.filter(|(_, failed)| *failed == Some(work));
-        let news = self.how_is(work);
-        let problem = news.iter().find_map(|news| match news {
-            News::Ended {
-                how: End::Failed { message, .. },
+        let is_over = matches!(self.phase_of(work), Phase::Over { .. });
+        let end = is_over.then(|| self.end_of_run(work).ok().flatten());
+        // Whoever has given some of its work to this agent has to see how it goes, and maybe has done it
+        // themselves by now. But they don't know that somebody has raised the limit.
+        let is_home = self.has_prompt(work);
+        let problem = match end.flatten() {
+            Some(News::Ended {
+                how: End::Failed { why, message },
                 ..
-            } => Some(message),
-            _ => None,
-        });
-        // It's still at work or waits for something, or it has come to another end since then.
-        let Some(problem) = problem else {
-            return news;
+            }) if is_home || why == Why::Limit => message,
+            // It's still at work or waits for something, or it has come to another end since then.
+            _ => return self.how_is(work),
         };
         let input = match failed {
             Some((turn, _)) => Input::Resume { turn },
             // Others have gone on here in the meantime. So it needs a turn of its own.
-            None => Input::Prompt(prompts::goes_on(work, name, problem)),
+            None => {
+                self.report(Input::Lift { work });
+                Input::Prompt(prompts::goes_on(work, name, &problem))
+            }
         };
         if self.is_archived() {
             // Whoever has archived it is done with it.
@@ -574,9 +610,11 @@ impl Open {
     fn goes_on(&mut self, work: PromptId) {
         let run = self.find_run(work);
         run.told = Some(Phase::Works);
-        if run.is_home {
-            self.tell(work, News::Given(None));
-        }
+        let news = match run.is_home {
+            true => News::Given(None),
+            false => News::Leaves(true),
+        };
+        self.tell(work, news);
     }
 
     /// What's in here for the user before the next turn starts.
@@ -627,9 +665,11 @@ impl Open {
         let mut runs = mem::take(&mut self.open_runs);
         runs.retain_mut(|run| {
             let phase = self.phase_of(run.work);
-            // How it ends is up to the session where it has begun.
-            if run.told.replace(phase) != Some(phase) && run.is_home {
-                let news = self.news_of(run.work, phase);
+            if run.told.replace(phase) != Some(phase) {
+                let news = match run.is_home {
+                    true => self.news_of(run.work, phase),
+                    false => vec![News::Leaves(phase.goes_on())],
+                };
                 news.into_iter().for_each(|news| self.tell(run.work, news));
             }
             works.contains(&run.work)

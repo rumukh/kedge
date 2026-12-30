@@ -63,6 +63,55 @@ struct Agent {
     is_quiet: bool,
     /// They leave something in the background that does nothing, and ends after this time.
     leaves: Option<SignedDuration>,
+    /// They give some work to another agent, and that takes this one so long.
+    gives: Option<SignedDuration>,
+}
+
+impl Agent {
+    fn helper(&self, now: Timestamp) -> Option<Helper> {
+        self.gives.map(|takes| Helper {
+            session: SessionId::new(),
+            turn: PromptId::new(),
+            started: now,
+            takes,
+            cost: 0,
+            before: 0,
+            ended: None,
+        })
+    }
+}
+
+/// An agent that does something for a run in another session. It costs as much as all others.
+struct Helper {
+    session: SessionId,
+    turn: PromptId,
+    started: Timestamp,
+    takes: SignedDuration,
+    cost: u64,
+    /// What it had cost when it went on after the limit.
+    before: u64,
+    ended: Option<End>,
+}
+
+impl Helper {
+    fn work(&mut self, now: Timestamp, cost: u64) {
+        let worked = now.duration_since(self.started);
+        let worked = worked.clamp(SignedDuration::ZERO, self.takes);
+        let is_done = worked == self.takes;
+        let replies = worked.as_mins() as u64 + u64::from(is_done);
+        self.cost = self.cost.max(self.before + replies * cost);
+        self.ended = is_done.then_some(End::Completed);
+    }
+
+    fn news(&self) -> Vec<News> {
+        let (turn, cost) = (self.turn, self.cost);
+        let cost = News::Cost { turn, cost };
+        // What comes last here is carried out first.
+        match self.ended {
+            None => vec![News::Leaves(true), cost],
+            Some(_) => vec![cost, News::Leaves(false)],
+        }
+    }
 }
 
 /// What a session has of a prompt.
@@ -85,11 +134,19 @@ struct Talk {
     /// Nobody waited for that any more, so there may be another run by now.
     is_woken: bool,
     is_halted: bool,
+    helper: Option<Helper>,
 }
 
 impl Talk {
     fn cost(&self) -> u64 {
         self.turns.iter().map(|(_, cost)| cost).sum()
+    }
+
+    /// The session where another agent is at work for it.
+    fn helps(&self) -> Option<SessionId> {
+        let helper = self.helper.as_ref();
+        let helper = helper.filter(|it| it.ended.is_none());
+        helper.map(|it| it.session)
     }
 
     fn last_cost(&mut self) -> &mut u64 {
@@ -147,6 +204,7 @@ impl World {
                 how: End::Completed,
                 is_quiet: false,
                 leaves: None,
+                gives: None,
             },
             prints: Ok(String::new()),
             looks: 0,
@@ -270,6 +328,10 @@ impl World {
         let (all, gone) = (self.disk.all.clone(), self.disk.gone.clone());
         let saved = serde_json::to_string(&Saved { all, gone }).unwrap();
         let saved: Saved = serde_json::from_str(&saved).unwrap();
+        // Sessions only keep that in memory.
+        self.talks
+            .values_mut()
+            .for_each(|talk| talk.is_halted = false);
         self.host = Machine::new(saved.all, saved.gone);
         self.tell(Event::Started).unwrap();
     }
@@ -335,11 +397,13 @@ impl World {
                         news,
                     }];
                 }
+                let is_queued = self.is_busy && !run.is_own;
+                let helper = self.agent.helper(self.now).filter(|_| !is_queued);
                 self.talks.entry(run.prompt).or_insert(Talk {
                     automation: id,
                     is_repair: matches!(run.printed, Some(Err(_))),
                     session: (!run.is_own).then(|| run.session.clone()),
-                    is_queued: self.is_busy && !run.is_own,
+                    is_queued,
                     started: self.now,
                     turns: vec![(run.prompt, 0)],
                     before: 0,
@@ -347,6 +411,7 @@ impl World {
                     wakes: None,
                     is_woken: false,
                     is_halted: false,
+                    helper,
                 });
                 self.check();
                 self.how_is(&run)
@@ -370,15 +435,37 @@ impl World {
                     return Vec::new();
                 };
                 let talk = self.talks.get_mut(&run.prompt).unwrap();
+                // If the run is over, that only counts for what follows.
+                let is_over = talk.ended.is_some();
                 talk.is_halted = true;
-                if talk.ended.is_some() {
-                    // That only counts for what follows.
-                    return Vec::new();
+                talk.ended.get_or_insert_with(at_limit);
+                if let Some(helper) = &mut talk.helper {
+                    helper.ended.get_or_insert_with(at_limit);
                 }
-                talk.ended = Some(at_limit());
-                // What it has cost is known.
-                let costs = talk.turns.len();
-                self.how_is(&run).split_off(costs)
+                let news = |event: &Event| match event {
+                    // What it has cost is known.
+                    Event::Heard { from, news, .. } => {
+                        !matches!(news, News::Cost { .. }) && (from.is_some() || !is_over)
+                    }
+                    _ => false,
+                };
+                self.how_is(&run).into_iter().filter(news).collect()
+            }
+            Action::Lift(id, run) => {
+                let Some(run) = run_of(&id, run) else {
+                    return Vec::new();
+                };
+                let Some(talk) = self.talks.get_mut(&run.prompt) else {
+                    return Vec::new();
+                };
+                talk.is_halted = false;
+                let helper = talk.helper.as_mut();
+                let Some(helper) = helper.filter(|it| it.ended == Some(at_limit())) else {
+                    return Vec::new();
+                };
+                (helper.started, helper.before, helper.ended) = (self.now, helper.cost, None);
+                let is_theirs = |event: &Event| matches!(event, Event::Heard { from: Some(_), .. });
+                self.how_is(&run).into_iter().filter(is_theirs).collect()
             }
             action @ (Action::GiveUp(..) | Action::TidyUp { .. } | Action::Forget { .. }) => {
                 self.tidied.push(action);
@@ -414,10 +501,18 @@ impl World {
                 }
             }
         };
-        let heard = news.into_iter().map(|news| Event::Heard {
-            run: run.id,
-            from: None,
-            news,
+        let helper = self
+            .talks
+            .get(&run.prompt)
+            .and_then(|it| it.helper.as_ref());
+        let theirs = helper.into_iter().flat_map(|helper| {
+            let news = helper.news().into_iter();
+            news.map(|news| (Some(helper.session), news))
+        });
+        let news = news.into_iter().map(|news| (None, news));
+        let heard = theirs.chain(news).map(|(from, news)| {
+            let run = run.id;
+            Event::Heard { run, from, news }
         });
         heard.collect()
     }
@@ -429,9 +524,14 @@ impl World {
             if talk.is_queued {
                 if !self.is_busy {
                     (talk.is_queued, talk.started) = (false, self.now);
+                    talk.helper = self.agent.helper(self.now);
                     heard.push((talk.automation.clone(), *prompt));
                 }
                 continue;
+            }
+            if let Some(helper) = talk.helper.as_mut().filter(|it| it.ended.is_none()) {
+                helper.work(self.now, self.agent.cost);
+                heard.push((talk.automation.clone(), *prompt));
             }
             if talk.wakes.take_if(|at| *at <= self.now).is_some() {
                 (talk.is_woken, talk.started, talk.before) = (true, self.now, 0);
@@ -484,7 +584,8 @@ impl World {
             let minute = Timestamp::from_second((self.now.as_second() / 60 + 1) * 60).unwrap();
             let mut talks = self.talks.values();
             let is_wrong = |it: &Automation| it.settled.duration_since(self.now) > FAR_BACK;
-            let may_work = |it: &Talk| it.ended.is_none() || it.wakes.is_some();
+            let may_work =
+                |it: &Talk| it.ended.is_none() || it.wakes.is_some() || it.helps().is_some();
             let next = match talks.any(may_work) || self.host.all.iter().any(is_wrong) {
                 true => minute,
                 false => self
@@ -523,15 +624,16 @@ impl World {
         // Whatever costs something has somebody who looks at its limit.
         for (prompt, talk) in &self.talks {
             let is_at_work = talk.ended.is_none() && !talk.is_queued;
-            let is_known = || {
-                let it = self.host.find(&talk.automation)?;
-                it.under_way().find(|run| run.prompt == *prompt)
-            };
-            assert!(
-                !is_at_work || is_known().is_some(),
-                "{} works alone",
-                talk.automation
-            );
+            let runs = |it: &'_ Automation| it.runs.iter().find(|it| it.prompt == *prompt).cloned();
+            let run = self.host.find(&talk.automation).and_then(runs);
+            let is_known = run.as_ref().is_some_and(|run| run.ended.is_none());
+            assert!(!is_at_work || is_known, "{} works alone", talk.automation);
+            let is_known = talk.helps().is_none_or(|it| {
+                let run = run.as_ref().filter(|run| run.started.is_some());
+                run.is_none_or(|run| run.helpers.contains(&it) && run.sessions().contains(&it))
+            });
+            assert!(is_known, "nobody knows of the other agent: {run:?}");
+            assert!(run.is_some() || talk.helps().is_none(), "it's forgotten");
         }
     }
 
@@ -2318,7 +2420,8 @@ fn a_run_that_cannot_go_on_with_a_higher_limit_ends() {
     // The limit becomes higher just before it ends.
     let new = world.new_one("a", "every hour", |extra| extra.limit = Some(9));
     let change = Event::Change(Box::new(new));
-    assert_eq!(world.host.step(world.now, change).unwrap(), []);
+    let lift = [Action::Lift("a".into(), run)];
+    assert_eq!(world.host.step(world.now, change).unwrap(), lift);
     let resume = [Action::Resume("a".into(), run)];
     assert_eq!(hear(&mut world, run, at_limit()), resume);
     hear(&mut world, run, costs(2 * CREDIT));
@@ -2443,6 +2546,91 @@ fn everything_counts_that_was_done_for_a_run() {
     assert_eq!(world.one().under_way().count(), 0);
 }
 
+/// The agent of a run gives some of its work to another one and doesn't wait for that. The user doesn't see
+/// the automation any more, or has removed it. But the limit still counts.
+#[test]
+fn another_agent_can_go_on_after_the_run_but_not_after_its_limit() {
+    for is_removed in [false, true] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.agent.gives = Some(SignedDuration::from_hours(3));
+        world.add_with("a", "today at 13:00", |extra| extra.limit = Some(50));
+        world.go_on_until(world.at("2027-01-04T13:01"));
+        if is_removed {
+            world.tell(Event::Remove("a".into())).unwrap();
+        }
+        world.go_on_until(world.at("2027-01-04T13:20"));
+        // The next host knows that, too.
+        world.start();
+        world.check();
+        let it = world.one();
+        assert!(!it.is_visible() && it.under_way().count() == 0);
+        let run = it.runs[0].clone();
+        assert_eq!(run.cost, (4 + 20) * CREDIT);
+
+        world.go_on_until(world.at("2027-01-04T17:00"));
+        let talk = &world.talks[&run.prompt];
+        let helper = talk.helper.as_ref().unwrap();
+        assert_eq!(helper.ended, Some(at_limit()));
+        assert_eq!(talk.cost() + helper.cost, 50 * CREDIT);
+        assert_eq!(world.host.find("a"), None);
+    }
+}
+
+/// The limit stops everybody who works for it, and with a higher one, all of them go on.
+#[test]
+fn a_higher_limit_is_for_everybody_who_works_for_the_run() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.agent.gives = Some(SignedDuration::from_mins(30));
+    world.agent.takes = SignedDuration::from_mins(10);
+    world.add_with("a", "every day at 13:00", |extra| extra.limit = Some(10));
+    world.go_on_until(world.at("2027-01-04T13:20"));
+    let run = world.one().runs[0].clone();
+    let ends = |world: &World| {
+        let talk = &world.talks[&run.prompt];
+        let helper = talk.helper.as_ref().unwrap();
+        (talk.ended.clone().unwrap(), helper.ended.clone().unwrap())
+    };
+    assert_eq!(ends(&world), (at_limit(), at_limit()));
+    assert_eq!(run.cost, 10 * CREDIT);
+    // Its own agent was through before that.
+    world.change("a", set_limit(Some(30)));
+    world.go_on(SignedDuration::from_mins(60));
+    assert_eq!(ends(&world), (End::Completed, at_limit()));
+    world.change("a", set_limit(None));
+    world.go_on(SignedDuration::from_mins(60));
+    assert_eq!(ends(&world), (End::Completed, End::Completed));
+}
+
+/// Somebody deletes the session of the other agent, or it can't be opened any more.
+#[test]
+fn nobody_waits_for_another_agent_that_is_gone() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("today at 13:00");
+    let run = due(&mut world, "2027-01-04T13:00");
+    let other = SessionId(Uuid::from_u128(7));
+    let theirs = |world: &mut World, news| {
+        let from = Some(other);
+        let heard = Event::Heard { run, from, news };
+        world.host.step(world.now, heard).unwrap()
+    };
+    assert_eq!(theirs(&mut world, News::Leaves(true)), []);
+    assert_eq!(theirs(&mut world, News::Leaves(true)), []);
+    assert_eq!(world.one().runs[0].helpers, [other]);
+    hear(&mut world, run, News::Leaves(false));
+    hear(&mut world, run, ended(End::Completed));
+    world.host.step(world.now, Event::Tick).unwrap();
+    let mut actions = Vec::new();
+    world.one().ask(&mut actions);
+    assert_eq!(actions, [Action::Ask("a".into(), run)]);
+    theirs(&mut world, News::Trouble("The disk is busy.".into()));
+    world.host.step(world.now, Event::Tick).unwrap();
+    assert!(!world.one().is_visible());
+    let gone = "Its session was deleted.".into();
+    theirs(&mut world, News::Gone(gone));
+    world.host.step(world.now, Event::Tick).unwrap();
+    assert_eq!(world.host.find("a"), None);
+}
+
 /// After an outage, the user deletes the session with the error, and lets the reminder go on. It has a new
 /// session then, and what it has cost before is still in there.
 #[test]
@@ -2536,7 +2724,9 @@ fn nobody_goes_on_with_what_the_user_has_taken_over() {
     hear(&mut world, next, News::TakenOver);
     let new = world.changed("a", set_limit(Some(100)));
     let changed = Event::Change(Box::new(new));
-    assert_eq!(world.host.step(world.now, changed).unwrap(), []);
+    // Only what others were doing for it goes on.
+    let lift = [Action::Lift("a".into(), next)];
+    assert_eq!(world.host.step(world.now, changed).unwrap(), lift);
     world.now += SignedDuration::from_hours(1);
     world.host.step(world.now, Event::Tick).unwrap();
     assert_ne!(world.one().runs[0].id, next);
@@ -2915,6 +3105,8 @@ fn a_single_one_never_ends_in_silence() {
             world.refuses = (dice.roll(6) == 0).then(|| "There's no such folder.".into());
             let hours = SignedDuration::from_hours(dice.roll(5) as i64);
             world.agent.leaves = (dice.roll(3) == 0).then_some(hours);
+            let minutes = SignedDuration::from_mins(dice.roll(90) as i64);
+            world.agent.gives = (dice.roll(3) == 0).then_some(minutes);
             world.is_busy = dice.roll(3) == 0;
             let id = ["a", "b", "c", "d"][dice.roll(4) as usize];
             let is_there = world
@@ -3013,6 +3205,8 @@ fn whatever_happens_no_run_is_lost_and_none_comes_twice() {
             world.agent.takes = SignedDuration::from_mins(dice.roll(30) as i64);
             let hours = SignedDuration::from_hours(dice.roll(5) as i64);
             world.agent.leaves = (dice.roll(4) == 0).then_some(hours);
+            let minutes = SignedDuration::from_mins(dice.roll(90) as i64);
+            world.agent.gives = (dice.roll(4) == 0).then_some(minutes);
             let id = ["a", "b", "c"][dice.roll(3) as usize];
             match dice.roll(13) {
                 0 => {
@@ -3062,17 +3256,18 @@ fn whatever_happens_no_run_is_lost_and_none_comes_twice() {
                 for (day, cost) in &it.costs {
                     // The last reply of each run may be a bit too much.
                     let over = cost.saturating_sub(most);
-                    let left = world.talks.values().filter(|talk| talk.is_woken);
-                    let left = left.filter(|talk| talk.automation == it.id).count() as u64;
+                    let talks = || world.talks.values().filter(|talk| talk.automation == it.id);
+                    let left = talks().filter(|talk| talk.is_woken).count() as u64;
                     let runs = 1 + u64::from(world.can_be_two) + world.other_days + left;
-                    let is_fine = over <= runs * 32 * CREDIT;
+                    let helpers = talks().filter(|talk| talk.helper.is_some()).count() as u64;
+                    let is_fine = over <= (runs * 32 + helpers * 92) * CREDIT;
                     assert!(is_fine, "{about}: {day} has cost {cost}");
                 }
             }
         }
         // In peace, everything goes on.
         world.dies = None;
-        world.agent.leaves = None;
+        (world.agent.leaves, world.agent.gives) = (None, None);
         world.agent.takes = SignedDuration::from_mins(2);
         world.agent.cost = 0;
         let latest = world.host.all.iter().map(|it| it.settled).max().unwrap();
@@ -3089,6 +3284,11 @@ fn whatever_happens_no_run_is_lost_and_none_comes_twice() {
             let (plan, about) = (it.plan.as_ref().unwrap(), format!("seed {seed}, {}", it.id));
             assert_eq!(plan.last(it.settled, world.now), None, "{about}");
             assert_eq!((&it.look, it.definition.enabled), (&None, true), "{about}");
+            // Whatever it was, it counts, and only once.
+            let talks = world.talks.values().filter(|talk| talk.automation == it.id);
+            let helper = |talk: &Talk| talk.helper.as_ref().map_or(0, |helper| helper.cost);
+            let all: u64 = talks.map(|talk| talk.cost() + helper(talk)).sum();
+            assert_eq!(it.costs.values().sum::<u64>(), all, "{about}");
         }
         let given: usize = world.host.all.iter().map(|it| it.admitted as usize).sum();
         assert_eq!(given, world.talks.len(), "seed {seed}");

@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use sepulkit_core::{
     blob::{BlobId, Blobs},
-    id::{ExecutionId, SessionId},
+    id::{ExecutionId, PromptId, SessionId},
     message::Part,
     tool::{Tool, ToolContext, ToolOutcome, Workplace},
 };
@@ -42,6 +42,7 @@ impl Session {
                 scratch,
                 trusted: true,
                 time_zone: None,
+                work: None,
                 trusted_folder: None,
                 state: None,
                 shell_folder: None,
@@ -63,6 +64,10 @@ impl Session {
 
     pub fn set_time_zone(&mut self, zone: &str) {
         self.place.time_zone = Some(zone.into());
+    }
+
+    pub fn set_work(&mut self, work: Option<PromptId>) {
+        self.place.work = work;
     }
 
     pub fn scratch(&self) -> &Path {

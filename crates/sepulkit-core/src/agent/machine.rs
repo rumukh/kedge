@@ -573,13 +573,16 @@ impl Agent {
                 _ => Err(Refusal::NotRunning),
             },
             Input::Halt { work, message } => {
-                let is_over = self.work_of_turn() != Some(Some(work));
-                if is_over && self.left_by(work) == Left::Nothing {
+                if !self.works().contains(&work) {
                     return Err(Refusal::NotRunning);
                 }
                 self.live.halted.insert(work, message);
                 Ok(Taken::Done)
             }
+            Input::Lift { work } => match self.live.halted.remove(&work) {
+                Some(_) => Ok(Taken::Done),
+                None => Ok(Taken::Already),
+            },
             Input::Resume { turn } => match &self.state.carried.failed {
                 Some(failed) if failed.id == turn => {
                     if let Some(work) = failed.work {

@@ -280,6 +280,41 @@ fn a_limit_also_counts_for_what_would_start_later() {
     }
 }
 
+/// Another agent has given it some work, and then a second time. By then, that one had reached its limit.
+#[test]
+fn a_limit_also_counts_for_what_waits_and_only_until_it_is_a_higher_one() {
+    for is_higher in [false, true] {
+        let mut rig = Rig::new();
+        let more = |number, text| {
+            let Input::Prompt(prompt) = say(number, text, Delivery::Queue) else {
+                unreachable!()
+            };
+            let work = Some(id(9));
+            Input::Prompt(Prompt { work, ..prompt })
+        };
+        rig.send(say(1, "What's new?", Delivery::Queue)).unwrap();
+        rig.send(more(2, "Look at this")).unwrap();
+        let (work, message) = (id(9), "It has cost enough.".into());
+        assert_eq!(rig.send(Input::Lift { work }), Ok(Taken::Already));
+        rig.send(Input::Halt { work, message }).unwrap();
+        if is_higher {
+            assert_eq!(rig.send(Input::Lift { work }), Ok(Taken::Done));
+        }
+        rig.send(say(3, "And this?", Delivery::Queue)).unwrap();
+        rig.reply(vec![text("Nothing.")]);
+        if is_higher {
+            assert_eq!(rig.hears(), "User: Look at this");
+        }
+        assert_eq!(rig.hears(), "User: And this?");
+        let ends = rig.ends().into_iter().map(|(turn, end)| {
+            let has_failed = matches!(end, TurnEnd::Failed(it) if it.kind == FailureKind::Limit);
+            (turn, has_failed)
+        });
+        let ends: Vec<_> = ends.collect();
+        assert_eq!(ends, [(id(1), false), (id(2), !is_higher), (id(3), false)]);
+    }
+}
+
 /// The user may have written what comes next, or wait for something. They don't even know that this has
 /// a limit.
 #[test]
