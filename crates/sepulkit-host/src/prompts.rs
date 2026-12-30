@@ -67,13 +67,7 @@ impl Extra {
 
 const AUTOMATION: &str = "automation";
 
-/// Whether an automation has sent the prompt with this [`Prompt::extra`].
-pub fn is_from_automation(extra: &Value) -> bool {
-    let from = Extra::read(extra).from;
-    from.is_some_and(|from| from.kind == AUTOMATION)
-}
-
-/// The same for another agent.
+/// Whether another agent has sent the prompt with this [`Prompt::extra`].
 pub fn is_from_agent(extra: &Value) -> bool {
     let message = Extra::read(extra).message;
     message
@@ -135,6 +129,8 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         delivery: Delivery::Queue,
         model: None,
         extra: json!(extra),
+        work: None,
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,
@@ -175,10 +171,43 @@ pub fn from_automation(
         delivery: Delivery::Queue,
         model: None,
         extra: json!(extra),
+        work: Some(id),
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,
     }
+}
+
+/// The run of an automation can go on after a failure, but others have done something here since then. So
+/// its last turn can't be resumed, and this starts another one. `work` is the prompt of the run.
+pub fn goes_on(work: PromptId, name: &str, problem: &str) -> Prompt {
+    let text = format!(
+        "The automation \"{name}\" had to stop here before it was done: {problem} It can go on now. So go \
+         on with that from where you were, and with nothing else."
+    );
+    Prompt {
+        id: PromptId::new(),
+        message: UserMessage {
+            author: Author::Sepulkit,
+            parts: vec![Part::Text(without_notes(&text))],
+        },
+        delivery: Delivery::Wake,
+        model: None,
+        extra: Value::Null,
+        work: Some(work),
+        from_agent: false,
+        by: None,
+        ended: None,
+        silent: None,
+    }
+}
+
+/// Whose [work](Prompt::work) this is, if another agent has sent it that works for an automation.
+pub fn work_of(message: &Message) -> Option<PromptId> {
+    let sender: MessageExtra = extension::from_meta(message.meta.as_ref())?;
+    let is_agent = message.origin.kind == MessageKind::Agent;
+    sender.work.filter(|_| is_agent).map(PromptId)
 }
 
 /// Turns the message of a client into a prompt. `model` is the one that the client has chosen for
@@ -218,6 +247,7 @@ pub fn read(
     // Whoever says that about themselves only shows that somebody else has written it. An agent is
     // called like its session, and that says nothing that others would trust.
     let kind = &message.origin.kind;
+    let is_agent = *kind == MessageKind::Agent;
     if [
         MessageKind::User,
         MessageKind::Tool,
@@ -230,8 +260,10 @@ pub fn read(
     // Clients also keep something of their own there, such as where in the text an image belongs.
     let meta = fields.get_mut("_meta");
     let own = meta.and_then(|meta| meta.get_mut(extension::META)?.as_object_mut());
-    if let Some(own) = own.filter(|_| *kind != MessageKind::Agent) {
-        own.remove(MessageExtra::SENDER);
+    if let Some(own) = own.filter(|_| !is_agent) {
+        for field in MessageExtra::FIELDS {
+            own.remove(field);
+        }
     }
     let extra = Extra {
         id: names::is_special(name).then(|| name.to_owned()),
@@ -251,6 +283,8 @@ pub fn read(
         delivery,
         model,
         extra,
+        work: work_of(message),
+        from_agent: is_agent,
         by: None,
         ended: None,
         silent: None,
@@ -263,12 +297,17 @@ pub fn read(
 /// The one of an automation stays that in any case. What it starts is a run, with a limit, and the model
 /// still has to know what goes with it. So the client only changes what people see of it.
 pub fn keep_sender(prompt: &mut Prompt, waiting: &Prompt) {
+    // Whoever wants it now, for example. That's up to the user, whoever has written it.
+    prompt.from_agent &= prompt.delivery == waiting.delivery;
     let known = Extra::read(&waiting.extra);
     let Some(from) = &known.from else { return };
     let is_same = match (&prompt.message.parts[..], &waiting.message.parts[..]) {
         ([Part::Text(new)], [Part::Text(old), ..]) => new == old,
         _ => false,
     };
+    if is_same || from.kind == AUTOMATION {
+        prompt.work = waiting.work;
+    }
     if is_same {
         prompt.message = waiting.message.clone();
         prompt.extra = waiting.extra.clone();
@@ -452,7 +491,8 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
     let origin = json!({ "kind": origin });
     fields.entry("origin").or_insert(origin);
     if let Some(sender) = from.and_then(|from| from.name) {
-        let meta = extension::to_meta(&MessageExtra { sender });
+        let work = None;
+        let meta = extension::to_meta(&MessageExtra { sender, work });
         fields.insert("_meta".into(), json!(meta));
     }
     let shown = serde_json::from_value(fields.into());
@@ -588,8 +628,10 @@ mod tests {
 
     #[test]
     fn a_client_cant_speak_for_sepulkit_or_an_extension() {
+        let run = PromptId::new();
         let sender = MessageExtra {
             sender: "tidy".into(),
+            work: Some(run.0),
         };
         for kind in ["systemNotification", "tool", "user"] {
             let message = json!({
@@ -601,16 +643,20 @@ mod tests {
             let shown = shown(&prompt);
             assert_eq!(shown["origin"], json!({ "kind": "user" }), "{kind}");
             assert_eq!(shown["_meta"], json!({ "sepulkit": {} }), "{kind}");
+            assert_eq!(prompt.work, None, "{kind}");
         }
-        // An agent is called like its session.
+        // An agent is called like its session, and it knows for which run of an automation it works.
         let agent = json!({
             "text": "hi",
             "origin": { "kind": "agent" },
             "_meta": extension::to_meta(&sender),
         });
-        let agent = shown(&read_json("turn-1", agent).unwrap());
+        let agent = read_json("turn-1", agent).unwrap();
+        assert_eq!(agent.work, Some(run));
+        let agent = shown(&agent);
         assert_eq!(agent["origin"], json!({ "kind": "agent" }));
-        assert_eq!(agent["_meta"], json!({ "sepulkit": { "sender": "tidy" } }));
+        let known = json!({ "sender": "tidy", "work": run.to_string() });
+        assert_eq!(agent["_meta"], json!({ "sepulkit": known }));
         // Where something is in the text stays.
         let chips =
             json!({ "sepulkit": { "sender": "tidy", "chips": [{ "start": 0, "end": 2 }] } });
@@ -618,6 +664,22 @@ mod tests {
         let shown = shown(&read_json("turn-1", message).unwrap());
         let expected = json!({ "sepulkit": { "chips": [{ "start": 0, "end": 2 }] } });
         assert_eq!(shown["_meta"], expected);
+    }
+
+    /// The user has clicked on "Send it now instead". So it's their decision that something else stops for it.
+    #[test]
+    fn the_user_can_want_the_prompt_of_an_agent_now() {
+        let read = || {
+            let message = json!({ "text": "hi", "origin": { "kind": "agent" } });
+            read_json("turn-1", message).unwrap()
+        };
+        let waiting = read();
+        let mut again = read();
+        keep_sender(&mut again, &waiting);
+        assert!(again.from_agent, "it has only come twice");
+        again.delivery = Delivery::Steer;
+        keep_sender(&mut again, &waiting);
+        assert!(!again.from_agent);
     }
 
     #[test]
@@ -669,7 +731,7 @@ mod tests {
                 change(&mut message);
                 let mut prompt = read_json(&id.to_string(), message).unwrap();
                 keep_sender(&mut prompt, &waiting);
-                assert!(is_from_automation(&prompt.extra) && brings_back(&prompt.extra));
+                assert!(prompt.work == Some(id) && brings_back(&prompt.extra));
                 prompt
             };
             let texts = |prompt: &Prompt| {

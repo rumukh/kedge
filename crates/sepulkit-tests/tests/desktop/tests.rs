@@ -514,11 +514,11 @@ pub async fn until_told(app: &mut Driver, name: &str) {
 }
 
 /// This command won't end before [`release`].
-fn hold(id: &str) {
+pub fn hold(id: &str) {
     tell_the_rig(&format!("{id}.hold"));
 }
 
-fn release(id: &str) {
+pub fn release(id: &str) {
     std::fs::remove_file(data().join(format!("{id}.hold"))).unwrap();
 }
 
@@ -544,7 +544,7 @@ pub async fn send(app: &mut Driver, title: &str, steps: &[Step]) {
 }
 
 /// The first lines of the prompts that wait, and when the agent gets them.
-fn waiting_prompts(pane: &Pane, cx: &App) -> Vec<(String, PendingMessageKind)> {
+pub fn waiting_prompts(pane: &Pane, cx: &App) -> Vec<(String, PendingMessageKind)> {
     let chat = pane.state(cx);
     let waiting = chat.and_then(|chat| chat.queued_messages.as_ref());
     let waiting = waiting.into_iter().flatten().map(|waiting| {
@@ -2021,7 +2021,7 @@ async fn see_everything(app: &mut Driver, size: &str) {
         (
             "automations",
             "ctrl-shift-r",
-            &["surface", "close", "tell-an-agent"],
+            &["surface", "close", "new-automation"],
         ),
     ];
     for (name, keys, inside) in dialogs {

@@ -8,9 +8,9 @@ use std::{
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, ModelChoice,
-        NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Stopped, Taken, Turn, TurnEnd,
-        Work,
+        Action, Agent, CallState, Decision, Delivery, Event, InBackground, Input, Item, Limits,
+        ModelChoice, NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Stopped, Taken,
+        Turn, TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{Author, Part, StopReason, UserMessage},
@@ -285,7 +285,8 @@ impl<D: Disk> World<D> {
         for _ in 0..if is_long { 4 } else { 0 } {
             self.wish(end, WishKind::Model);
         }
-        if self.rng.percent(50) {
+        // Most of them come too late or too early.
+        for _ in 0..self.rng.below(12) {
             self.wish(end, WishKind::Halt);
         }
         for _ in 0..self.rng.below(4) {
@@ -616,7 +617,30 @@ impl<D: Disk> World<D> {
             }
             _ => false,
         };
+        let halts = match &input {
+            Input::Halt { work, .. } => Some((*work, true)),
+            Input::Lift { work } => Some((*work, false)),
+            _ => None,
+        };
+        // Its answer may have got lost. Whose work it is can have changed by then.
+        let comes_twice = match &input {
+            Input::Prompt(prompt) => agent.waiting().iter().any(|it| {
+                let work = it.work;
+                let same = Prompt {
+                    by,
+                    work,
+                    ..prompt.clone()
+                };
+                *it == same
+            }),
+            _ => false,
+        };
         let output = host.session.handle(by, now, input);
+        let is_fine = !comes_twice || output.answer == Ok(Taken::Already);
+        assert!(is_fine, "it has only come twice");
+        if let Some((work, halts)) = halts.filter(|_| output.answer == Ok(Taken::Done)) {
+            self.checks.halts(work, halts);
+        }
         let agent = host.session.agent();
         let still_is = agent.turn().is_none() || !was_done || is_wish;
         assert!(still_is, "it wasn't done");
@@ -660,8 +684,10 @@ impl<D: Disk> World<D> {
             let agent = host.session.agent();
             let waiting = agent.waiting().iter();
             let waiting = waiting.filter(|prompt| !prompt.delivery.is_note());
-            // Clients don't see who has sent it.
+            // Clients don't see who has sent it, or whose work it is.
             let shown = |prompt: &Prompt| Prompt {
+                work: None,
+                from_agent: false,
                 by: None,
                 ended: None,
                 silent: None,
@@ -671,11 +697,23 @@ impl<D: Disk> World<D> {
                 waiting.map(shown).eq(self.client.waiting.iter().map(shown)),
                 "clients see another queue"
             );
-            let seen = &self.client.background;
-            assert_eq!(agent.background(), seen, "clients see something else");
-            let is_free = agent.turn().is_none() && !agent.is_on_hold() && !self.checks.is_paused;
+            // They don't see whose work it is, and that can change without anything else.
+            let shown = |all: &[InBackground]| {
+                let all = all.iter().cloned();
+                let all = all.map(|it| InBackground { work: None, ..it });
+                all.collect::<Vec<_>>()
+            };
+            let seen = shown(&self.client.background);
+            assert_eq!(
+                shown(agent.background()),
+                seen,
+                "clients see something else"
+            );
+            let works = &self.checks.works;
+            let is_free = agent.turn().is_none() && !agent.is_on_hold();
+            let mut waiting = self.client.waiting.iter();
             assert!(
-                !is_free || self.client.waiting.is_empty(),
+                !is_free || waiting.all(|prompt| works.is_broken_off(works.of_prompt(prompt))),
                 "a prompt has to wait for nothing"
             );
             self.checks.makes_way();
@@ -1107,6 +1145,26 @@ impl<D: Disk> World<D> {
         Some(match kind {
             WishKind::Prompt(delivery) => {
                 let id = PromptId(Uuid::from_u128(0xaaaa_0000 + number as u128));
+                // Something else begins with it, or another agent has something to say about that.
+                let known = self.client.turns.iter().rev();
+                let known = known.filter_map(|turn| turn.head.work).next();
+                let elsewhere = 0xbbbb_0000 + u128::from(self.rng.below(3));
+                let elsewhere = PromptId(Uuid::from_u128(elsewhere));
+                let (work, from_agent) = match self.rng.below(20) {
+                    _ if delivery == Delivery::Note => (None, false),
+                    0..8 => (Some(id), false),
+                    8..11 => (known, true),
+                    // An automation goes on with what has failed.
+                    11..13 => (self.checks.works.newest_broken_off(), false),
+                    // An agent of another session wants something here for an automation that isn't.
+                    13..15 => (Some(elsewhere), true),
+                    _ => (None, self.rng.percent(30)),
+                };
+                let goes_on = work.is_some_and(|work| work != id) && !from_agent;
+                let delivery = match goes_on {
+                    true => Delivery::Wake,
+                    false => delivery,
+                };
                 Input::Prompt(Prompt {
                     id,
                     message: UserMessage {
@@ -1122,6 +1180,8 @@ impl<D: Disk> World<D> {
                         false => None,
                     },
                     extra: json!({ "number": number }),
+                    work,
+                    from_agent,
                     by: None,
                     ended: None,
                     silent: None,
@@ -1149,9 +1209,20 @@ impl<D: Disk> World<D> {
                 Input::Stop { turn: turn.head.id }
             }
             WishKind::Halt => {
-                let turns = vec![self.client.turns.last()?.head.id];
+                // Maybe it's one that has only left something.
+                let works = self
+                    .client
+                    .turns
+                    .iter()
+                    .rev()
+                    .filter_map(|turn| turn.head.work);
+                let works: Vec<PromptId> = works.take(2).collect();
+                let work = *works.get(self.rng.below(works.len() as u64) as usize)?;
                 let message = "It has cost enough.".into();
-                Input::Halt { turns, message }
+                match self.rng.below(4) {
+                    0 => Input::Lift { work },
+                    _ => Input::Halt { work, message },
+                }
             }
             WishKind::Resume => {
                 let turn = self.client.turns.last()?;

@@ -270,6 +270,8 @@ impl Handover {
             },
             delivery: Delivery::Note,
             model: None,
+            work: None,
+            from_agent: false,
             by: None,
             ended: None,
             silent: None,

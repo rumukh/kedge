@@ -1,7 +1,15 @@
 //! What an automation does with a session.
 //!
-//! Everything in here can come again after a crash, with the same IDs. So it first looks what's there
-//! already.
+//! Each run is a [work](Prompt::work) of its own: the turn of its prompt, and all others that follow
+//! because something has ended which it had left [in the background](super::background). The agent keeps
+//! that apart from everything else in here. So this only has to say where it is with each of them.
+//!
+//! The agent of a run can give some of its work to the one of another session, and that belongs to the same
+//! run. How the run ends is up to the session where it has begun, its home. The other one only tells what it
+//! costs and whether something still goes on there.
+//!
+//! Whatever an automation wants can come again after a crash, with the same IDs. So it first looks what's
+//! there already.
 
 use std::{mem, path::PathBuf};
 
@@ -9,12 +17,15 @@ use ahp_types::{
     actions::{ChatIsReadChangedAction, StateAction},
     common::Uri,
     errors::{ahp_error_codes as ahp, json_rpc_error_codes as rpc},
-    state::{MessageKind, ResponsePart, SessionStatus, Turn, TurnState},
+    state::{ResponsePart, SessionStatus, Turn, TurnState},
 };
 use sepulkit_core::{
-    agent::{Event, Input, ModelChoice, Prompt, Status, TurnEnd, TurnHead},
-    id::{GrantId, PromptId},
-    message::{Author, Usage, UserMessage},
+    agent::{
+        Delivery, Event, Input, Left, ModelChoice, Prompt, Status, Stopped, TurnEnd, TurnHead,
+    },
+    id::{ExecutionId, GrantId, PromptId},
+    message::Usage,
+    tool::Background,
 };
 use sepulkit_link::{
     automations::{Waits, is_nothing},
@@ -31,8 +42,10 @@ use super::{
     summary::{self, RunOf, Unseen},
 };
 use crate::{
-    automations::{ARCHIVED, DELETED, End, News, Reporter, Why, end_of, first_line},
-    notices, prompts,
+    automations::{
+        ARCHIVED, Cost, DELETED, End, News, Reached, Reporter, Whereabouts, Why, end_of, first_line,
+    },
+    names, notices, prompts,
     rpc::Fault,
     show,
 };
@@ -66,12 +79,19 @@ pub enum What {
     HowIsIt,
     /// Goes on after a failure.
     Resume {
+        /// The automation.
+        name: String,
         /// See [`prompts::brings_back`].
         brings_back: bool,
     },
-    /// It has used up what it may cost, and this says so. Its turn ends after its step, and none that
-    /// something in the background would start later gets to the model.
-    Halt(String),
+    /// It has used up what it may cost. Its turn ends after its step, and none that something in the
+    /// background would start later gets to the model.
+    Halt(Reached),
+    /// It may cost more now, so that doesn't count any more. For the run itself, there's [`What::Resume`].
+    Lift {
+        /// The automation. With this, another agent goes on that had to stop here because of the limit.
+        name: Option<String>,
+    },
     /// It won't go on by itself any more.
     GiveUp,
 }
@@ -79,7 +99,10 @@ pub enum What {
 impl What {
     /// Whether an agent works because of this. All others may ask or stop a run.
     pub fn begins_work(&self) -> bool {
-        matches!(self, Self::Start { .. } | Self::Resume { .. })
+        matches!(
+            self,
+            Self::Start { .. } | Self::Resume { .. } | Self::Lift { .. }
+        )
     }
 }
 
@@ -98,67 +121,39 @@ pub struct NewSession {
     pub set_up_in: Option<Uri>,
 }
 
-/// The last run in a session, as long as nobody has written anything else there.
-///
-/// Its first turn is from the automation. Others can follow, because something has ended that one of its
-/// turns had left [in the background], and only after all of them, the run is over. In between, there can
-/// be turns that go on with the work of somebody else. Those have nothing to do with it. But if somebody
-/// writes something new, they take over, and whatever comes after that is theirs.
-///
-/// [in the background]: super::background
+/// The run of an automation that something in this session is for.
 pub struct OpenRun {
-    /// The prompt of the run, and its first turn.
-    prompt: PromptId,
-    turns: Vec<PromptId>,
-    /// What its last turn has cost until now, and all before that one together.
-    cost: u64,
-    before: u64,
-    phase: Phase,
+    /// The ID of its prompt.
+    work: PromptId,
+    /// What the automation knows. `None` if it hasn't heard anything yet.
+    told: Option<Phase>,
+    /// Whether its prompt has come here. Otherwise, its agent has given some of its work to this one.
+    is_home: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    /// One of its turns is running.
     Works,
-    /// Its last turn has ended, but its agent waits for something in the background.
-    Waits,
+    Waits(Waits),
     Over {
         /// Whether it `leaves` something there that does nothing. Its agent doesn't wait for that any
         /// more, but if it ends one day, the run goes on.
         leaves: bool,
     },
+    /// Its last turn has failed, or the model didn't want to help. It can go on, but not by itself.
+    BrokenOff,
 }
 
-impl OpenRun {
-    fn new(prompt: PromptId) -> Self {
-        Self {
-            prompt,
-            turns: vec![prompt],
-            cost: 0,
-            before: 0,
-            phase: Phase::Works,
-        }
+impl Phase {
+    /// Whether anything of it goes on or may do so by itself.
+    fn goes_on(self) -> bool {
+        !matches!(self, Self::Over { leaves: false } | Self::BrokenOff)
     }
 
-    /// Whether one of these turns belongs to it.
-    fn has_any(&self, turns: impl IntoIterator<Item = PromptId>) -> bool {
-        turns.into_iter().any(|turn| self.turns.contains(&turn))
+    fn is_over(self) -> bool {
+        matches!(self, Self::Over { .. } | Self::BrokenOff)
     }
-
-    /// The one that counts.
-    fn last_turn(&self) -> PromptId {
-        self.turns.last().copied().unwrap_or(self.prompt)
-    }
-
-    fn goes_on_in(&mut self, turn: PromptId) {
-        self.turns.push(turn);
-        self.before += mem::take(&mut self.cost);
-        self.phase = Phase::Works;
-    }
-}
-
-/// Whether a turn with this prompt has begun by itself, because something in the background had ended.
-pub fn is_woken(prompt: &UserMessage) -> bool {
-    prompt.author == Author::Sepulkit
 }
 
 fn nanos(usage: &Usage) -> u64 {
@@ -175,6 +170,8 @@ pub struct About {
     pub zone: Option<String>,
     /// The right with which somebody has started what the agent is doing.
     pub by: Option<GrantId>,
+    /// Nobody is asked before its calls.
+    pub allows_all: bool,
 }
 
 impl Actor {
@@ -194,14 +191,19 @@ impl Actor {
             what => match self.open_for_run() {
                 Ok(open) => match what {
                     What::Start { .. } | What::HowIsIt => open.how_is(prompt),
-                    What::Resume { brings_back } => open.resume_run(prompt, by, brings_back),
-                    What::Halt(message) => {
-                        let run = open.open_run.as_ref();
-                        if let Some(run) = run.filter(|run| run.prompt == prompt) {
-                            let turns = run.turns.clone();
-                            open.report(Input::Halt { turns, message });
-                        }
+                    What::Resume { name, brings_back } => {
+                        open.resume_run(prompt, &name, by, brings_back)
+                    }
+                    What::Halt(limit) => {
+                        open.halt(prompt, limit);
                         Vec::new()
+                    }
+                    What::Lift { name } => {
+                        open.lift(prompt);
+                        match name.filter(|_| !open.has_prompt(prompt)) {
+                            None => Vec::new(),
+                            Some(name) => open.resume_run(prompt, &name, by, false),
+                        }
                     }
                     What::GiveUp => {
                         open.give_up(prompt);
@@ -258,28 +260,19 @@ impl Actor {
             Ok(open) => open,
             Err(news) => return news,
         };
-        if open.knows(prompt.id) {
+        if open.has_prompt(prompt.id) {
             return open.how_is(prompt.id);
         }
         let is_archived = open.is_archived();
         if is_archived && !prompts::brings_back(&prompt.extra) {
             return vec![News::Gone(ARCHIVED.into())];
         }
-        let waits = match (open.waits_for_user(), open.waits_for_run()) {
-            (true, _) => Some(Waits::User),
-            (_, true) => Some(Waits::Trouble),
-            _ => None,
-        };
-        if let Some(waits) = waits {
-            // The user has to see what it waits for.
-            if is_archived {
-                open.set_archived(false);
-            }
-            return vec![News::Busy(waits)];
+        let is_at_limit = open.host.automations.limit_of(prompt.id).is_some();
+        if is_at_limit || open.waits_for_run() {
+            return vec![News::Busy];
         }
         if is_archived {
-            open.marks.archived_before_run = true;
-            open.set_archived(false);
+            open.bring_back();
         }
         match run {
             // The last host may have died before it could save that.
@@ -327,6 +320,7 @@ impl Actor {
 fn refused(fault: &Fault) -> News {
     match fault.code {
         rpc::INTERNAL_ERROR => News::Trouble(fault.message.clone()),
+        ahp::PERMISSION_DENIED => News::TakenBack,
         _ => News::Refused(fault.message.clone()),
     }
 }
@@ -340,15 +334,15 @@ fn not_taken(trouble: Trouble) -> News {
 }
 
 impl Open {
-    pub fn about(&self) -> About {
-        let agent = self.agent.agent();
-        let mut grants = agent.grants().into_iter();
+    /// `call` is what wants to know that, if it's an agent.
+    pub fn about(&self, call: Option<ExecutionId>) -> About {
         About {
             session: self.session_uri.clone(),
             folder: self.agent.info().folder.clone(),
             is_archived: self.is_archived(),
             zone: self.marks.zone.clone(),
-            by: grants.find(|grant| agent.under_way(*grant).turn.is_some()),
+            by: self.right_of_agent(call),
+            allows_all: self.allowed.is_some(),
         }
     }
 
@@ -363,276 +357,437 @@ impl Open {
 
     /// There's more in here now than the run that it was made for. So nothing of it goes by itself.
     pub fn note_taken(&mut self) {
-        if self.is_only_for_run() {
-            self.marks.taken = true;
+        let is_only_for_run = self.is_only_for_run();
+        if is_only_for_run || self.marks.archive_later {
+            self.marks.taken |= is_only_for_run;
+            self.marks.archive_later = false;
             self.marks_have_changed();
         }
     }
 
-    fn knows(&self, prompt: PromptId) -> bool {
-        self.how_is(prompt) != [gone()]
-    }
-
-    /// Some prompts wait since the last turn was stopped or has failed. The user wanted to look at them
-    /// first, and another prompt would start them, too.
-    fn waits_for_user(&self) -> bool {
-        let agent = self.agent.agent();
-        let mut waiting = agent.waiting().iter();
-        agent.is_done() && !waiting.all(|prompt| prompt.delivery.is_note())
-    }
-
-    /// The last turn has failed because of an outage, and the run that it belongs to goes on by itself.
-    /// Another prompt would put an end to that.
+    /// The last turn has failed because of an outage, and the run that it belongs to goes on by itself. The
+    /// next one couldn't reach the model either.
     fn waits_for_run(&self) -> bool {
-        let last = self.chat.turns.last();
-        let has_failed = last.is_some_and(|turn| turn.state == TurnState::Error)
-            && self.agent.agent().turn().is_none();
-        let run = self.open_run.as_ref().filter(|_| has_failed);
-        run.is_some_and(|run| self.host.automations.is_under_way(run.prompt))
+        let goes_on = |work| self.has_prompt(work) && self.host.automations.is_under_way(work);
+        self.failed_run().is_some_and(goes_on)
     }
 
-    /// Whether its agent waits for something that this run has left in the background.
-    fn goes_on_later(&self, run: &OpenRun) -> bool {
-        let waits_for = self.agent.agent().waits_for();
-        run.has_any(waits_for.filter_map(|it| it.turn))
+    /// The run whose turn was the last one here, if that has failed and can be resumed.
+    pub fn failed_run(&self) -> Option<PromptId> {
+        self.agent.agent().failed().and_then(|(_, work)| work)
     }
 
-    /// Whether anything of it that's still there would wake the agent, see [`Phase::Over`].
-    fn leaves(&self, run: &OpenRun) -> bool {
-        let may_wake = self.agent.agent().may_wake();
-        run.has_any(may_wake.filter_map(|it| it.turn))
-    }
-
-    /// Into the archive with this session. That would end what goes on in its background, so it waits
-    /// for that.
-    fn put_away(&mut self) {
-        if self.agent.agent().background().is_empty() {
-            return self.set_archived(true);
+    /// Where a run is now.
+    fn phase_of(&self, work: PromptId) -> Phase {
+        let agent = self.agent.agent();
+        if agent.work_of_turn() == Some(Some(work)) {
+            return Phase::Works;
         }
-        self.marks.archive_later = true;
-        self.marks_have_changed();
-    }
-
-    /// For a session that was just opened.
-    pub fn find_run(&self) -> Result<Option<OpenRun>, StoreError> {
-        let running = self.chat.active_turn.as_ref().map(|turn| &turn.message);
-        let last = running.or_else(|| Some(&self.chat.turns.last()?.message));
-        let is_possible = last.is_some_and(|message| {
-            use MessageKind::{Automation, SystemNotification};
-            matches!(message.origin.kind, Automation | SystemNotification)
-        });
-        if !is_possible {
-            return Ok(None);
+        if agent.is_broken_off(Some(work)) {
+            return Phase::BrokenOff;
         }
-        let turns = turns_of(&self.host.store.read(self.id)?, None)?;
-        let first = turns.first();
-        let first = first.filter(|head| prompts::is_from_automation(&head.extra));
-        let Some((first, (last, earlier))) = first.zip(turns.split_last()) else {
-            return Ok(None);
-        };
-        let mut run = OpenRun {
-            prompt: first.id,
-            turns: turns.iter().map(|head| head.id).collect(),
-            cost: nanos(&last.usage),
-            before: earlier.iter().map(|head| nanos(&head.usage)).sum(),
-            phase: Phase::Works,
-        };
-        if let Some(ended) = &last.ended {
-            run.phase = self.phase_after(&run, &ended.end);
-        }
-        Ok(Some(run))
-    }
-
-    /// Where a run is whose last turn has ended like this.
-    fn phase_after(&self, run: &OpenRun, end: &TurnEnd) -> Phase {
-        match *end == TurnEnd::Completed && self.goes_on_later(run) {
-            true => Phase::Waits,
-            false => Phase::Over {
-                leaves: self.leaves(run),
+        // The prompt of the run, what another agent has said that works for it, or the end of a task.
+        let waiting = agent.waiting().iter();
+        let (notes, prompts): (Vec<&Prompt>, Vec<&Prompt>) = waiting
+            .filter(|prompt| prompt.work == Some(work))
+            .partition(|prompt| prompt.delivery.is_note());
+        match agent.left_by(Some(work)) {
+            _ if !prompts.is_empty() => Phase::Waits(Waits::Turn),
+            // It could go on, but the agent is still busy with something else.
+            Left::Awaited if !notes.is_empty() && agent.turn().is_some() => {
+                Phase::Waits(Waits::Turn)
+            }
+            Left::Awaited => Phase::Waits(Waits::Command),
+            left => Phase::Over {
+                leaves: left != Left::Nothing,
             },
         }
     }
 
-    /// A turn has ended. If the next one doesn't start by itself, the runs that wait for that should say
-    /// so.
-    pub fn tell_waiting_runs(&self) {
-        if !self.waits_for_user() {
+    /// What repeats here only goes on as long as the user wants this session.
+    pub fn tell_automations(&self, to: Whereabouts) {
+        if let Some(names::Channel::Session(name)) = names::Channel::parse(&self.session_uri) {
+            self.host.automations.has_moved(name, to);
+        }
+    }
+
+    /// The user is done with this session, or wants it back, and what repeats here follows that. Its prompt
+    /// may just be waiting here for the end of a turn. A reminder comes all the same, and brings the session
+    /// back.
+    pub fn user_has_moved_it(&mut self, is_archived: bool) {
+        // They've decided about it, so it stays where it is now.
+        self.marks.archived_before_run = false;
+        self.marks.brought_back = false;
+        self.marks.archive_later = false;
+        self.set_archived(is_archived);
+        self.tell_automations(match is_archived {
+            true => Whereabouts::InArchive,
+            false => Whereabouts::InList,
+        });
+        if !is_archived {
             return;
         }
-        for prompt in self.agent.agent().waiting() {
-            if let Some(reporter) = self.host.automations.reporter(prompt.id) {
-                reporter.send(News::Given(Some(Waits::User)));
+        let waiting = self.agent.agent().waiting().iter();
+        let runs = waiting.filter(|prompt| {
+            prompt.work == Some(prompt.id) && !prompts::brings_back(&prompt.extra)
+        });
+        for run in runs.map(|prompt| prompt.id).collect::<Vec<_>>() {
+            self.tell(run, News::Gone(ARCHIVED.into()));
+            self.report(Input::RemovePrompt(run));
+        }
+    }
+
+    /// The user has put it into the archive, but this has to come all the same.
+    fn bring_back(&mut self) {
+        self.marks.archived_before_run = true;
+        self.set_archived(false);
+    }
+
+    /// There's something to see, so the user finds it in the list, and decides about what repeats here.
+    fn show_it(&mut self) {
+        if self.marks.archived_before_run && !mem::replace(&mut self.marks.brought_back, true) {
+            self.marks_have_changed();
+            self.tell_automations(Whereabouts::BroughtBack);
+        }
+    }
+
+    /// From now on, it doesn't go into the archive by itself any more.
+    pub fn stay_in_list(&mut self) {
+        self.show_it();
+        (self.marks.archived_before_run, self.marks.archive_later) = (false, false);
+        self.marks_have_changed();
+    }
+
+    /// Into the archive with this session. That would end what goes on in its background, so it waits
+    /// for that, and for whatever somebody still wants here.
+    fn put_away(&mut self) {
+        let agent = self.agent.agent();
+        let has_to_wait = !agent.is_done() || !agent.background().is_empty();
+        self.marks.archive_later = has_to_wait;
+        self.marks.archived_before_run &= has_to_wait;
+        if mem::take(&mut self.marks.brought_back) {
+            self.tell_automations(Whereabouts::InArchive);
+        }
+        match has_to_wait {
+            true => self.marks_have_changed(),
+            false => self.set_archived(true),
+        }
+    }
+
+    /// Its agent is about to go on, and nothing of a run may do so that has reached its limit. The automation
+    /// says that as well, but if the host has just started, the model would have been asked by then. And the
+    /// last host may have died before the automation knew what the last reply has cost. Blocks for a moment.
+    pub fn look_at_limits(&mut self) {
+        let works = self.agent.agent().works();
+        if works.is_empty() {
+            return;
+        }
+        self.host.automations.shown.wait();
+        for work in works {
+            let costs = self.costs_of(work).unwrap_or_default();
+            let limit = self.host.automations.limit_with(work, &costs);
+            if let Some(limit) = limit {
+                self.halt(work, limit);
             }
         }
+    }
+
+    /// The last reply may have used up the rest of a limit. Its automation says so, too, but only after it has
+    /// saved that, and by then, the model may have been asked once more.
+    pub fn look_at_new_cost(&mut self) {
+        if let Some((work, cost)) = self.new_cost.take()
+            && !self.halts.contains_key(&work)
+            && let Some(limit) = self.host.automations.limit_with(work, &[cost])
+        {
+            self.halt(work, limit);
+        }
+    }
+
+    /// What each turn of this work has cost here.
+    fn costs_of(&self, work: PromptId) -> Result<Vec<Cost>, StoreError> {
+        let reader = self.host.store.read(self.id)?;
+        let turns = turns_of(&reader, work)?.into_iter();
+        let costs = turns.map(|head| Cost {
+            session: self.id,
+            turn: head.id,
+            cost: nanos(&head.usage),
+        });
+        Ok(costs.collect())
+    }
+
+    /// This work may not cost anything more today.
+    fn halt(&mut self, work: PromptId, limit: Reached) {
+        let message = limit.message.to_string();
+        self.halts.insert(work, limit);
+        self.report(Input::Halt { work, message });
+    }
+
+    fn lift(&mut self, work: PromptId) {
+        self.halts.remove(&work);
+        self.report(Input::Lift { work });
+    }
+
+    /// A session can stay open for days, and nobody tells it that a new one has begun.
+    pub fn lift_old_limits(&mut self) {
+        if self.halts.is_empty() {
+            return;
+        }
+        let now = self.host.automations.now();
+        let old = self.halts.iter().filter(|(_, limit)| now >= limit.until);
+        for work in old.map(|(work, _)| *work).collect::<Vec<_>>() {
+            self.lift(work);
+        }
+    }
+
+    /// Why this turn can't be resumed now, if it's one of a run and that has reached its limit.
+    pub fn may_resume(&self, turn: PromptId) -> Result<(), Fault> {
+        let failed = self.agent.agent().failed();
+        let failed = failed.filter(|(failed, _)| *failed == turn);
+        let Some(work) = failed.and_then(|(_, work)| work) else {
+            return Ok(());
+        };
+        self.host.automations.shown.wait();
+        let limit = self.host.automations.limit_of(work);
+        limit.map_or(Ok(()), |limit| Err(Fault::invalid(limit.refusal())))
+    }
+
+    /// For a session that was just opened.
+    pub fn find_runs(&mut self) {
+        let agent = self.agent.agent();
+        let running = agent.work_of_turn().flatten();
+        self.work = running.or_else(|| self.failed_run());
+        for work in self.agent.agent().works() {
+            self.find_run(work);
+        }
+    }
+
+    fn find_run(&mut self, work: PromptId) -> &mut OpenRun {
+        let known = self.open_runs.iter().position(|run| run.work == work);
+        let at = known.unwrap_or_else(|| {
+            let is_home = self.has_prompt(work);
+            self.open_runs.push(OpenRun {
+                work,
+                told: None,
+                is_home,
+            });
+            self.open_runs.len() - 1
+        });
+        &mut self.open_runs[at]
     }
 
     /// What came of this prompt until now.
-    pub fn how_is(&self, prompt: PromptId) -> Vec<News> {
-        if self
-            .agent
-            .agent()
-            .waiting()
-            .iter()
-            .any(|it| it.id == prompt)
-        {
-            let waits = match self.waits_for_user() {
-                true => Waits::User,
-                false => Waits::Turn,
-            };
-            return vec![News::Given(Some(waits))];
+    pub fn how_is(&self, work: PromptId) -> Vec<News> {
+        let phase = self.phase_of(work);
+        let mut waiting = self.agent.agent().waiting().iter();
+        if waiting.any(|prompt| prompt.id == work) {
+            return self.news_of(work, phase);
         }
-        let run = self.open_run.as_ref().filter(|run| run.prompt == prompt);
-        let leaves = match run.map(|run| (run.phase, run.before + run.cost)) {
-            Some((Phase::Works, cost)) => return vec![News::Cost(cost), News::Given(None)],
-            Some((Phase::Waits, cost)) => {
-                return vec![News::Cost(cost), News::Given(Some(Waits::Command))];
-            }
-            Some((Phase::Over { leaves }, _)) => leaves,
-            None => false,
+        let costs = match self.costs_of(work) {
+            Ok(costs) => costs.into_iter(),
+            Err(error) => return vec![self.trouble(&error)],
         };
-        self.how_it_ended(prompt, leaves)
+        let costs: Vec<News> = costs
+            .map(|Cost { turn, cost, .. }| News::Cost { turn, cost })
+            .collect();
+        let news = match self.has_prompt(work) && !costs.is_empty() {
+            true => self.news_of(work, phase),
+            // It has begun in another session, or it was never here.
+            false => vec![News::Leaves(phase.goes_on()), gone()],
+        };
+        costs.into_iter().chain(news).collect()
     }
 
-    fn how_it_ended(&self, prompt: PromptId, leaves: bool) -> Vec<News> {
-        self.read_end(prompt, leaves).unwrap_or_else(|error| {
-            tracing::warn!(session = %self.id, %error, "couldn't find out how a run is");
-            vec![News::Trouble(error.to_string())]
-        })
+    /// The same without what it has cost.
+    fn news_of(&self, work: PromptId, phase: Phase) -> Vec<News> {
+        match phase {
+            Phase::Works => return vec![News::By(self.right_of_turn()), News::Given(None)],
+            Phase::Waits(waits) => return vec![News::Given(Some(waits))],
+            Phase::Over { .. } | Phase::BrokenOff => {}
+        }
+        let leaves = phase.goes_on();
+        let end = self.end_of_run(work).unwrap_or_else(|error| {
+            // Somebody asks again in a while.
+            Some(self.trouble(&error))
+        });
+        let end = end.unwrap_or_else(gone);
+        vec![News::Leaves(leaves), end]
     }
 
-    fn read_end(&self, prompt: PromptId, leaves: bool) -> Result<Vec<News>, StoreError> {
+    fn trouble(&self, error: &StoreError) -> News {
+        tracing::warn!(session = %self.id, %error, "couldn't find out how a run is");
+        News::Trouble(error.to_string())
+    }
+
+    /// `None` if it was never here, or if its prompt was taken back.
+    fn end_of_run(&self, work: PromptId) -> Result<Option<News>, StoreError> {
         let reader = self.host.store.read(self.id)?;
-        // If it isn't there, nobody has to look through the whole session for it.
-        let Some(mut turn) = reader.turn(prompt)? else {
-            return Ok(vec![gone()]);
-        };
-        let turns = turns_of(&reader, Some(prompt))?;
-        if let Some(last) = turns.last().filter(|last| last.id != prompt)
-            && let Some(last) = reader.turn(last.id)?
-        {
-            turn = last;
-        }
-        let cost = turns.iter().map(|head| nanos(&head.usage)).sum();
-        let mut news = vec![News::Cost(cost), News::Leaves(leaves)];
-        if let Some(ended) = &turn.head.ended {
-            let shown = show::turn(self.id.into(), &turn);
-            news.push(ended_with(&ended.end, &shown));
-        }
-        Ok(news)
+        let last = turns_of(&reader, work)?.pop();
+        let turn = last.map(|head| reader.turn(head.id)).transpose()?.flatten();
+        Ok(turn.and_then(|turn| {
+            let end = &turn.head.ended.as_ref()?.end;
+            let is_broken_off = self.agent.agent().is_broken_off(Some(work));
+            Some(match end {
+                // Otherwise, nobody could have let it go on.
+                TurnEnd::Failed(_) | TurnEnd::Refused if !is_broken_off => News::TakenOver,
+                TurnEnd::Completed => match self.stopped_task(work) {
+                    Some(Stopped::NoRight) => News::TakenBack,
+                    Some(_) => gone(),
+                    None => ended_with(end, &show::turn(self.id.into(), &turn)),
+                },
+                end => ended_with(end, &show::turn(self.id.into(), &turn)),
+            })
+        }))
+    }
+
+    /// Why something in the background was stopped that this run was waiting for, if that's so. So nothing
+    /// comes of it any more.
+    fn stopped_task(&self, work: PromptId) -> Option<Stopped> {
+        let mut notes = self.agent.agent().waiting().iter();
+        notes.find_map(|note| {
+            let ended = note.ended.as_ref()?;
+            let is_task = ended.what.kind == Background::Task;
+            // Otherwise, its end would wake the agent.
+            let is_it = note.work == Some(work) && is_task && note.delivery == Delivery::Note;
+            is_it.then(|| ended.why.unwrap_or(Stopped::ByUser))
+        })
     }
 
     /// `by` is the right that the run has. Whoever loses it ends what goes on with it.
     fn resume_run(
         &mut self,
-        prompt: PromptId,
+        work: PromptId,
+        name: &str,
         by: Option<GrantId>,
         brings_back: bool,
     ) -> Vec<News> {
-        let run = self.open_run.as_ref().filter(|run| run.prompt == prompt);
-        let mut waiting = self.agent.agent().waiting().iter();
-        let turn = match run {
-            Some(run) if matches!(run.phase, Phase::Over { .. }) => run.last_turn(),
-            Some(_) => return self.how_is(prompt),
-            // It hasn't even begun.
-            None if waiting.any(|it| it.id == prompt) => return self.how_is(prompt),
-            // The user has gone on in another way.
-            None => return vec![gone()],
+        let failed = self.agent.agent().failed();
+        let failed = failed.filter(|(_, failed)| *failed == Some(work));
+        let is_broken_off = self.phase_of(work) == Phase::BrokenOff;
+        let end = is_broken_off.then(|| self.end_of_run(work).ok().flatten());
+        // Whoever has given some of its work to this agent has to see how it goes, and maybe has done it
+        // themselves by now. But they don't know that somebody has raised the limit.
+        let is_home = self.has_prompt(work);
+        let problem = match end.flatten() {
+            Some(News::Ended {
+                how: End::Failed { why, message },
+                ..
+            }) if is_home || why == Why::Limit => message,
+            // It's still at work or waits for something, or it has come to another end since then.
+            _ => return self.how_is(work),
+        };
+        // Other agents may have used up the rest while it was waiting for the network.
+        if let Some(limit) = self.host.automations.limit_of(work) {
+            let (why, message) = (Why::Limit, limit.message.to_string());
+            return vec![News::Ended {
+                how: End::Failed { why, message },
+                said: String::new(),
+                is_quiet: false,
+            }];
+        }
+        let input = match failed {
+            Some((turn, _)) => Input::Resume { turn },
+            // Others have gone on here in the meantime. So it needs a turn of its own.
+            None => {
+                self.lift(work);
+                Input::Prompt(prompts::goes_on(work, name, &problem))
+            }
         };
         if self.is_archived() {
             // Whoever has archived it is done with it.
             match self.marks.run.is_some() {
-                _ if brings_back => self.set_archived(false),
+                _ if brings_back => self.bring_back(),
                 true => return vec![gone()],
                 false => return vec![News::Gone(ARCHIVED.into())],
             }
         }
         self.by = by;
-        let taken = self.pass_on(Input::Resume { turn });
+        let taken = self.pass_on(input);
         self.by = None;
         match taken {
-            Ok(_) => vec![News::Given(None)],
-            Err(Trouble::Refused(fault)) if fault.code != rpc::INTERNAL_ERROR => {
-                let news = self.how_is(prompt);
-                let has_failed = |news: &News| {
-                    let how = match news {
-                        News::Ended { how, .. } => how,
-                        _ => return false,
-                    };
-                    matches!(how, End::Failed { .. })
-                };
-                match news.iter().any(has_failed) {
-                    // Nobody can go on with it any more.
-                    true => vec![gone()],
-                    // The user has done that already, and by now, it has come to its end.
-                    false => news,
-                }
-            }
+            Ok(_) => self.how_is(work),
             Err(trouble) => vec![not_taken(trouble)],
         }
     }
 
     /// What whoever writes this prompt calls 9:00 is 9:00 in this time zone. And if an automation has made
-    /// this session, it belongs to them now.
+    /// this session, it belongs to them now, unless it's another agent that works for the same run.
     pub fn note_zone(&mut self, action: &StateAction, zone: Option<&str>) {
-        let is_prompt = matches!(
-            action,
-            StateAction::ChatTurnStarted(_) | StateAction::ChatPendingMessageSet(_)
-        );
-        if !is_prompt {
-            return;
-        }
+        let message = match action {
+            StateAction::ChatTurnStarted(new) => &new.message,
+            StateAction::ChatPendingMessageSet(new) => &new.message,
+            _ => return,
+        };
+        let is_own = prompts::work_of(message).is_some_and(|work| self.has_prompt(work));
         let zone = zone.map(str::to_owned).or(self.marks.zone.clone());
         let is_run = self.marks.run.is_some();
         let before = (self.marks.taken, self.marks.zone.take());
-        self.marks.taken |= is_run;
+        self.marks.taken |= is_run && !is_own;
         self.marks.zone = zone;
         if before != (self.marks.taken, self.marks.zone.clone()) {
             self.marks_have_changed();
         }
     }
 
-    /// A turn is about to start, and that's before anybody sees it. `after` are the turns whose work it
-    /// goes on with, see [`Event::TurnStarted`].
-    pub fn turn_starts(
-        &mut self,
-        turn: PromptId,
-        prompt: &UserMessage,
-        extra: &Value,
-        after: &[PromptId],
-    ) {
-        // If there's nothing to report in the end, it's as if it had never been there.
+    /// A turn is about to start, and that's before anybody sees it. `extra` is from its prompt.
+    pub fn turn_starts(&mut self, turn: PromptId, extra: &Value, work: Option<PromptId>) {
+        self.work = work;
+        let is_first = work == Some(turn);
+        let is_run = work.is_some_and(|work| self.find_run(work).is_home);
+        // If there's nothing to report in the end, it's as if it had never been there. That's about each
+        // turn, because there may be a result between two of them that the user hasn't seen yet.
         let is_read = self.marks.read;
-        self.marks.archive_later = false;
-        self.marks_have_changed();
-        if let Some(run) = &mut self.open_run
-            && run.has_any(after.iter().copied())
-        {
-            self.marks.read_before_run = Some(is_read);
-            return run.goes_on_in(turn);
-        }
-        if is_woken(prompt) {
-            // The run is where it was. But now there's something else in here that the user should see.
-            self.marks.archived_before_run = false;
-            self.marks.unseen = None;
-            return;
-        }
-        if let Some(run) = &self.open_run {
-            let prompt = run.prompt;
-            match run.phase {
-                Phase::Waits => self.end_run(self.how_it_ended(prompt, false)),
-                Phase::Over { leaves: true } => self.tell(prompt, News::Leaves(false)),
-                Phase::Works | Phase::Over { leaves: false } => {}
-            }
-        }
-        let is_run = prompts::is_from_automation(extra);
-        self.open_run = is_run.then(|| OpenRun::new(turn));
         self.marks.read_before_run = is_run.then_some(is_read);
-        let unseen = (is_run && !is_read).then(|| self.unseen());
-        self.marks.unseen = unseen;
-        if is_run && prompts::brings_back(extra) && self.is_archived() {
-            // It has waited behind another turn, and the user was faster.
-            self.marks.archived_before_run = true;
-            self.set_archived(false);
+        self.marks.unseen = (is_run && !is_read).then(|| self.unseen());
+        // It has waited behind another turn, and the user was faster. Or there was nothing to report until
+        // now, and another agent has found something.
+        let comes_back = match is_first {
+            true => prompts::brings_back(extra),
+            false => self.is_only_for_run(),
+        };
+        if is_run {
+            self.marks.archive_later = false;
+            if comes_back && self.is_archived() {
+                self.bring_back();
+            } else if is_first && self.marks.brought_back {
+                // Whatever comes of this one, there's something to see from before.
+                self.marks.archived_before_run = false;
+            }
+        } else if !prompts::is_from_agent(extra) || !self.marks.archived_before_run {
+            self.stay_in_list();
+        }
+        self.marks_have_changed();
+        if let Some(work) = work {
+            self.goes_on(work);
+        }
+    }
+
+    fn goes_on(&mut self, work: PromptId) {
+        let run = self.find_run(work);
+        run.told = Some(Phase::Works);
+        let news = match run.is_home {
+            true => self.news_of(work, Phase::Works),
+            false => vec![News::Leaves(true)],
+        };
+        news.into_iter().for_each(|news| self.tell(work, news));
+    }
+
+    /// With which right somebody has started or resumed the running turn.
+    fn right_of_turn(&self) -> Option<GrantId> {
+        let agent = self.agent.agent();
+        let mut grants = agent.grants().into_iter();
+        grants.find(|grant| agent.under_way(*grant).turn.is_some())
+    }
+
+    /// With which right this call of its agent does something. It can go on in the background, next to
+    /// something that another device has set going.
+    pub fn right_of_agent(&self, call: Option<ExecutionId>) -> Option<GrantId> {
+        let agent = self.agent.agent();
+        let mut background = agent.background().iter();
+        match background.find(|it| Some(it.call) == call) {
+            Some(left) => left.right_of_turn(),
+            None if agent.turn().is_some() => self.right_of_turn(),
+            // A program that doesn't say where it comes from.
+            None => agent.background().first()?.right_of_turn(),
         }
     }
 
@@ -651,102 +806,75 @@ impl Open {
         summary.status = summary::status(status, false, self.is_archived());
         Unseen {
             need: notices::need(&summary, last, None, self.marks.unseen.as_ref()),
+            is_outage: false,
         }
     }
 
     pub fn tell_automation(&mut self, event: &Event) {
-        let (Event::TurnStarted { turn, .. }
-        | Event::TurnResumed { turn }
-        | Event::UsageChanged { turn, .. }) = event
-        else {
-            if let Event::PromptRemoved { id, .. } = event {
-                // The user has taken it back.
-                self.tell(*id, gone());
+        let Some(work) = self.work else { return };
+        match event {
+            Event::UsageChanged { turn, usage } => {
+                let (turn, cost) = (*turn, nanos(usage));
+                self.tell(work, News::Cost { turn, cost });
+                let session = self.id;
+                let cost = Cost {
+                    session,
+                    turn,
+                    cost,
+                };
+                self.new_cost = Some((work, cost));
             }
-            return;
-        };
-        let run = self.open_run.as_mut();
-        let Some(run) = run.filter(|run| run.last_turn() == *turn) else {
-            return;
-        };
-        let news = match event {
-            Event::UsageChanged { usage, .. } => {
-                run.cost = nanos(usage);
-                News::Cost(run.before + run.cost)
-            }
-            // Maybe it has waited, or somebody has taken it up again after a failure.
-            _ => {
-                run.phase = Phase::Works;
-                News::Given(None)
-            }
-        };
-        let prompt = run.prompt;
-        self.tell(prompt, news);
+            // Somebody has taken it up again after a failure.
+            Event::TurnResumed { .. } => self.goes_on(work),
+            _ => {}
+        }
     }
 
     /// Whoever wants to know about the run with this prompt.
-    fn tell(&self, prompt: PromptId, news: News) {
-        if let Some(reporter) = self.host.automations.reporter(prompt) {
+    pub fn tell(&self, work: PromptId, news: News) {
+        if let Some(reporter) = self.host.automations.reporter(work, self.id) {
             reporter.send(news);
         }
     }
 
-    /// The run is over, although no turn of it has just ended.
-    fn end_run(&mut self, news: Vec<News>) {
-        if let Some(run) = &mut self.open_run {
-            run.phase = Phase::Over { leaves: false };
-            let prompt = run.prompt;
-            self.marks.read_before_run = None;
-            self.marks.archived_before_run = false;
-            self.marks.unseen = None;
-            self.marks_have_changed();
-            news.into_iter().for_each(|news| self.tell(prompt, news));
+    /// Tells the runs what the last step means for them, and looks whether the session can go into the
+    /// archive now.
+    pub fn look_at_runs(&mut self) {
+        let works = self.agent.agent().works();
+        for work in &works {
+            self.find_run(*work);
         }
-    }
-
-    /// Looks what the last step means for the run, and whether the session can go into the archive now.
-    pub fn look_at_run(&mut self) {
-        if let Some(run) = &self.open_run {
-            let prompt = run.prompt;
-            let leaves = self.leaves(run);
-            match run.phase {
-                Phase::Waits if !self.goes_on_later(run) => {
-                    let is_working = self.agent.agent().turn().is_some();
-                    self.end_run(match is_working {
-                        // This turn is about something else, but it has taken along what the run was
-                        // waiting for.
-                        true => self.how_it_ended(prompt, false),
-                        // Somebody has stopped that, so nothing wakes the agent any more.
-                        false => vec![gone()],
-                    });
-                }
-                Phase::Over { leaves: before } if leaves != before => {
-                    if let Some(run) = &mut self.open_run {
-                        run.phase = Phase::Over { leaves };
-                    }
-                    self.tell(prompt, News::Leaves(leaves));
-                }
-                _ => {}
+        let mut runs = mem::take(&mut self.open_runs);
+        runs.retain_mut(|run| {
+            let phase = self.phase_of(run.work);
+            if run.told.replace(phase) != Some(phase) {
+                let news = match run.is_home {
+                    true => self.news_of(run.work, phase),
+                    false => vec![News::Leaves(phase.goes_on())],
+                };
+                news.into_iter().for_each(|news| self.tell(run.work, news));
             }
-        }
+            works.contains(&run.work)
+        });
+        self.open_runs = runs;
+
         let agent = self.agent.agent();
         if self.marks.archive_later && agent.background().is_empty() && agent.is_done() {
-            self.marks.archive_later = false;
-            self.set_archived(true);
+            self.put_away();
         }
     }
 
     /// The user can stop waiting for it now. Each host says this once more when it starts, but they only
-    /// have to hear it once.
-    fn give_up(&mut self, prompt: PromptId) {
-        if self.marks.read_before_run.take().is_none() {
-            return;
-        }
-        self.marks_have_changed();
-        let run = self.open_run.as_ref();
-        let is_last = run.is_some_and(|run| run.prompt == prompt);
-        if is_last && self.agent.agent().turn().is_none() && self.marks.read {
-            self.set_run_read(false);
+    /// have to hear it once, and any other failure they know already.
+    fn give_up(&mut self, work: PromptId) {
+        let is_hidden = self.failed_run() == Some(work) && self.agent.agent().has_outage();
+        if is_hidden && self.marks.read_before_run.take().is_some() {
+            self.marks.unseen = None;
+            self.show_it();
+            self.marks_have_changed();
+            if self.marks.read {
+                self.set_run_read(false);
+            }
         }
     }
 
@@ -756,95 +884,78 @@ impl Open {
         self.tell_chat(StateAction::ChatIsReadChanged(action));
     }
 
-    /// The last turn has ended. If it's from an automation, that one wants to know, and maybe nobody else
-    /// does. If something had ended in the background just before that, the next one has started by itself
-    /// in the same step, and goes on with the work of `next`.
-    pub fn turn_has_ended(&mut self, turn: PromptId, end: &TurnEnd, next: &[PromptId]) {
-        let run = self.open_run.as_ref();
-        let Some(run) = run.filter(|run| run.last_turn() == turn) else {
+    /// The last turn has ended. If it's from an automation, maybe nobody has to look at it.
+    pub fn turn_has_ended(&mut self, end: &TurnEnd) {
+        let Some(work) = self.work else { return };
+        if !self.find_run(work).is_home {
             return;
-        };
+        }
         let Some(shown) = self.chat.turns.last() else {
             return;
         };
-        let prompt = run.prompt;
-        let phase = match run.has_any(next.iter().copied()) {
-            true => Phase::Waits,
-            false => self.phase_after(run, end),
+        let (is_quiet, failure) = match ended_with(end, shown) {
+            News::Ended { how, is_quiet, .. } => match how {
+                End::Failed { why, .. } => (is_quiet, Some(why)),
+                End::Completed | End::Cancelled => (is_quiet, None),
+            },
+            _ => (false, None),
         };
-        let waits = phase == Phase::Waits;
-        let news = match waits {
-            true => News::Given(Some(Waits::Command)),
-            false => ended_with(end, shown),
-        };
-        let is_quiet = matches!(news, News::Ended { is_quiet: true, .. });
-        let failure = match &news {
-            News::Ended {
-                how: End::Failed { why, .. },
-                ..
-            } => Some(*why),
-            _ => None,
-        };
-        let reporter = self.host.automations.reporter(prompt);
         // It goes on by itself, maybe a few times. So nobody has to do anything about it.
-        let goes_on = waits || failure == Some(Why::Outage) && reporter.is_some();
-        if let Some(reporter) = reporter {
-            if let Phase::Over { leaves } = phase {
-                reporter.send(News::Leaves(leaves));
-            }
-            reporter.send(news);
-        }
-        if let Some(run) = &mut self.open_run {
-            run.phase = phase;
-        }
+        let is_known = self.host.automations.reporter(work, self.id).is_some();
+        let is_outage = failure == Some(Why::Outage) && is_known;
+        let goes_on = is_outage || !self.phase_of(work).is_over();
         // After any other failure, somebody can let it go on, too.
-        let (was_read, was_archived) = match goes_on || failure.is_some() {
-            true => (self.marks.read_before_run, false),
-            false => (
-                self.marks.read_before_run.take(),
-                mem::take(&mut self.marks.archived_before_run),
-            ),
+        let is_over = !goes_on && failure.is_none();
+        let was_read = match is_over {
+            true => self.marks.read_before_run.take(),
+            false => self.marks.read_before_run,
         };
         if !is_quiet && !goes_on {
             self.marks.unseen = None;
-        } else if was_read == Some(true) {
+            match is_over {
+                true => self.stay_in_list(),
+                false => self.show_it(),
+            }
+            self.marks_have_changed();
+            return;
+        }
+        if let Some(unseen) = self.marks.unseen.as_mut().filter(|_| is_outage) {
+            unseen.is_outage = true;
+            self.marks_have_changed();
+        }
+        let was_read = was_read == Some(true);
+        if was_read {
             self.set_run_read(true);
         }
-        if is_quiet && (was_archived || self.is_only_for_run()) {
+        // If there's still something to see from before, it stays.
+        let was_archived = self.marks.archived_before_run;
+        if !goes_on && (was_archived || was_read && self.is_only_for_run()) {
             self.put_away();
         }
     }
 }
 
-/// The turns of the run with this prompt, or of the last thing in this session that somebody has wanted.
-/// None if there's no such turn.
-fn turns_of(reader: &Reader, prompt: Option<PromptId>) -> Result<Vec<TurnHead>, StoreError> {
-    let (mut before, mut woken) = (None, Vec::<TurnHead>::new());
+/// The turns of the run with this prompt in the order in which they were there.
+fn turns_of(reader: &Reader, work: PromptId) -> Result<Vec<TurnHead>, StoreError> {
+    let (mut before, mut turns) = (None, Vec::new());
     loop {
         let page = reader.heads(before, PAGE)?;
-        let Some(oldest) = page.first() else {
-            return Ok(Vec::new());
-        };
+        let Some(oldest) = page.first() else { break };
         before = Some(oldest.id);
-        for head in page.into_iter().rev() {
-            let is_wanted = !is_woken(&head.message);
-            if prompt.map_or(is_wanted, |prompt| head.id == prompt) {
-                let mut turns = vec![head];
-                for head in woken.into_iter().rev() {
-                    let of = |turn: &TurnHead| head.after.contains(&turn.id);
-                    if turns.iter().any(of) {
-                        turns.push(head);
-                    }
-                }
-                return Ok(turns);
+        let mut page = page.into_iter().rev();
+        let is_whole = page.any(|head| {
+            let is_first = head.id == work;
+            if is_first || head.work == Some(work) {
+                turns.push(head);
             }
-            match is_wanted {
-                // Whatever comes after this is theirs.
-                true => woken.clear(),
-                false => woken.push(head),
-            }
+            is_first
+        });
+        if is_whole {
+            break;
         }
     }
+    turns.reverse();
+    Ok(turns)
 }
 
 fn gone() -> News {
@@ -862,7 +973,9 @@ fn ended_with(end: &TurnEnd, turn: &Turn) -> News {
         _ => None,
     });
     let said = said.map(String::as_str).unwrap_or_default();
-    let how = end_of(end);
+    let Some(how) = end_of(end) else {
+        return News::TakenBack;
+    };
     News::Ended {
         is_quiet: how == End::Completed && is_nothing(said),
         said: match &how {

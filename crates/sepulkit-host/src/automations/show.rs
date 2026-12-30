@@ -1,6 +1,10 @@
 //! Automations the way clients see them: AHP's `ahp-automations://` and `ahp-automation-run:`.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
 
 use ahp_types::{
     actions::{
@@ -23,12 +27,17 @@ use sepulkit_link::{
     extension::{self, to_meta},
 };
 use serde_json::Map;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::machine::{Automation, Cause, End, Ended, Run, Why};
 use crate::{
-    hub::{ConnectionId, Hub, Place},
-    names, show,
+    connection::no_channel,
+    host::Host,
+    hub::{ConnectionId, Hub},
+    names,
+    session::Subscriber,
+    show,
 };
 
 /// How many days are a month.
@@ -41,42 +50,81 @@ struct Shown {
     runs: Vec<AutomationRunState>,
 }
 
-/// What clients know. Whoever holds the lock is the owner of these channels.
+/// What clients know.
 #[derive(Default)]
-pub struct Catalogue(Mutex<Vec<Shown>>);
+pub struct Catalogue {
+    /// Whoever holds the lock is the owner of these channels.
+    shown: Mutex<Vec<Shown>>,
+    /// Whether the host has read them. That takes a moment after its start.
+    is_there: watch::Sender<bool>,
+}
+
+/// If the host can't read them, something is wrong with the disk. Agents don't stand still for longer than
+/// this because of that.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+/// Gives a client the list of all automations, or the state of this run. Right after the start of the host,
+/// this waits until it has read them, so that nobody thinks there are none.
+pub fn subscribe(host: &Arc<Host>, connection: ConnectionId, run: Option<Uuid>, to: Subscriber) {
+    let shown = &host.automations.shown;
+    if *shown.is_there.borrow() {
+        return shown.attach(&host.hub, connection, run, to);
+    }
+    let (mut is_there, here) = (shown.is_there.subscribe(), host.clone());
+    host.work.spawn(async move {
+        if is_there.wait_for(|is_there| *is_there).await.is_ok() {
+            let shown = &here.automations.shown;
+            shown.attach(&here.hub, connection, run, to);
+        }
+    });
+}
 
 impl Catalogue {
     fn lock(&self) -> MutexGuard<'_, Vec<Shown>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId) -> Option<(Snapshot, Place)> {
+    /// Blocks until the host has read them, if it has only just started.
+    pub fn wait(&self) {
+        let start = Instant::now();
+        while !*self.is_there.borrow() && start.elapsed() < LONGEST_WAIT {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId, run: Option<Uuid>, to: Subscriber) {
         let shown = self.lock();
-        let entries = shown.iter().map(|it| it.entry.clone()).collect();
-        let state = AutomationState {
-            entries,
-            meta: None,
+        let (channel, state) = match run {
+            None => {
+                let entries = shown.iter().map(|it| it.entry.clone()).collect();
+                let meta = None;
+                let state = Box::new(AutomationState { entries, meta });
+                (AUTOMATIONS.into(), SnapshotState::Automations(state))
+            }
+            Some(run) => {
+                let uri = names::run_uri(run);
+                let mut runs = shown.iter().flat_map(|it| &it.runs);
+                let Some(run) = runs.find(|run| run.resource == uri) else {
+                    return to.refuse(no_channel());
+                };
+                (uri, SnapshotState::AutomationRun(Box::new(run.clone())))
+            }
         };
-        let state = SnapshotState::Automations(Box::new(state));
-        attach(hub, connection, AUTOMATIONS, state)
+        let Some(place) = hub.attach(connection, &channel) else {
+            return;
+        };
+        let snapshot = Snapshot {
+            resource: channel,
+            state,
+            from_seq: i64::try_from(place.number).unwrap_or(i64::MAX),
+        };
+        drop(shown);
+        to.send(snapshot, place);
     }
 
-    /// The error means that there's no such run.
-    pub fn attach_run(
-        &self,
-        hub: &Arc<Hub>,
-        connection: ConnectionId,
-        run: Uuid,
-    ) -> Result<Option<(Snapshot, Place)>, ()> {
-        let shown = self.lock();
-        let uri = names::run_uri(run);
-        let mut runs = shown.iter().flat_map(|it| &it.runs);
-        let run = runs.find(|run| run.resource == uri).ok_or(())?;
-        let state = SnapshotState::AutomationRun(Box::new(run.clone()));
-        Ok(attach(hub, connection, &uri, state))
-    }
-
+    /// All of them. Blocks if the host has only just started, so that nobody thinks there are none.
     pub fn all(&self) -> Vec<AutomationEntry> {
+        self.wait();
         self.lock().iter().map(|it| it.entry.clone()).collect()
     }
 
@@ -90,8 +138,8 @@ impl Catalogue {
     /// Tells everyone what's different now.
     pub fn update(&self, hub: &Hub, all: &[Automation], now: Timestamp) {
         let mut shown = self.lock();
-        let new = all.iter().filter(|it| !it.is_removed).map(|it| Shown {
-            entry: entry(it, now),
+        let new = all.iter().filter(|it| it.is_visible()).map(|it| Shown {
+            entry: entry(it, all, now),
             runs: it.runs.iter().map(|run| state(it, run)).collect(),
         });
         let new: Vec<Shown> = new.collect();
@@ -121,22 +169,10 @@ impl Catalogue {
             }
         }
         *shown = new;
+        drop(shown);
+        self.is_there
+            .send_if_modified(|is_there| !std::mem::replace(is_there, true));
     }
-}
-
-fn attach(
-    hub: &Arc<Hub>,
-    connection: ConnectionId,
-    channel: &str,
-    state: SnapshotState,
-) -> Option<(Snapshot, Place)> {
-    let place = hub.attach(connection, channel)?;
-    let snapshot = Snapshot {
-        resource: channel.into(),
-        state,
-        from_seq: i64::try_from(place.number).unwrap_or(i64::MAX),
-    };
-    Some((snapshot, place))
 }
 
 fn tell_run(hub: &Hub, before: &AutomationRunState, now: &AutomationRunState) {
@@ -160,12 +196,13 @@ fn tell_run(hub: &Hub, before: &AutomationRunState, now: &AutomationRunState) {
     }
 }
 
-fn entry(it: &Automation, now: Timestamp) -> AutomationEntry {
+fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry {
     let plan = it.plan.as_ref();
-    let is_at_limit = it.is_at_limit(now);
+    let payer = it.payer.as_ref();
+    let payer = payer.and_then(|payer| all.iter().find(|it| it.id == payer.automation));
     // What it leaves out today doesn't matter to anybody.
-    let after = match plan.filter(|_| is_at_limit) {
-        Some(plan) => plan.end_of_day(now).checked_sub(1.second()).unwrap_or(now),
+    let after = match it.reached_limit(now) {
+        Some(limit) => limit.until.checked_sub(1.second()).unwrap_or(now),
         None => it.settled,
     };
     let next = plan.filter(|_| it.definition.enabled);
@@ -212,7 +249,8 @@ fn entry(it: &Automation, now: Timestamp) -> AutomationEntry {
             left_out,
             cost_of_day: cost(it.cost_of_day(now)),
             cost_of_month: cost(of_month),
-            is_at_limit,
+            is_at_limit: it.is_held_up(now),
+            paid_by: payer.map(|it| it.definition.title.clone()),
             only_time: it.only_time.map(time),
         }),
     }
@@ -240,8 +278,10 @@ fn state(it: &Automation, run: &Run) -> AutomationRunState {
 }
 
 fn summary(it: &Automation, run: &Run) -> AutomationRunSummary {
-    // Before that, there's no such session, or it doesn't know of this run.
-    let session = run.started.map(|_| names::session_uri(&run.session));
+    // Before that, there's no such session, or it doesn't know of this run. If somebody else has to begin with
+    // it once more, what was done until then is still there.
+    let is_there = run.started.is_some() || run.has_cost_at_home();
+    let session = is_there.then(|| names::session_uri(&run.session));
     let origin = match &run.cause {
         Cause::Time {
             trigger,
@@ -327,4 +367,30 @@ fn cost(nanos: u64) -> Option<extension::Cost> {
 
 fn time(at: Timestamp) -> String {
     format!("{at:.3}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    /// The check of an agent's commands does that. Otherwise, it would say to the user that there's no
+    /// automation with this name.
+    #[test]
+    fn whoever_needs_all_of_them_waits_until_they_have_been_read() {
+        let (shown, is_read) = (Catalogue::default(), AtomicBool::new(false));
+        let hub = Hub::new(0, CancellationToken::new());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                shown.all();
+                assert!(is_read.load(Ordering::Relaxed), "nobody knows them yet");
+            });
+            thread::sleep(Duration::from_millis(100));
+            is_read.store(true, Ordering::Relaxed);
+            shown.update(&hub, &[], Timestamp::UNIX_EPOCH);
+        });
+    }
 }

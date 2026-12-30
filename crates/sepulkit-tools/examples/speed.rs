@@ -174,6 +174,7 @@ impl Lab {
                 scratch: self.folder.join("scratch"),
                 trusted: true,
                 time_zone: None,
+                work: None,
                 trusted_folder: None,
                 state: None,
                 shell_folder: None,

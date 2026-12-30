@@ -9,7 +9,10 @@ use ahp_types::{
         StateAction,
     },
     commands::{RunAutomationParams, RunAutomationResult},
-    state::{AutomationDefinition, AutomationEntry, AutomationRunLifecycle, AutomationRunSummary},
+    state::{
+        AutomationDefinition, AutomationDefinitionPatch, AutomationEntry, AutomationRunLifecycle,
+        AutomationRunSummary,
+    },
 };
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 use sepulkit_link::{
@@ -31,7 +34,7 @@ use crate::{
     once::{DONE, follow as follow_turn, line, print_json, read_prompt},
     screen::Script,
     transcript::Progress,
-    work::{self, ago, is_agent, own_session, short_id},
+    work::{self, ago, is_agent, own_call, own_session, own_work, short_id},
 };
 
 pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -> Result<u8> {
@@ -76,12 +79,14 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
             say(link, &changed, has_place.then_some(how.here), json);
         }
         AutomationCommand::Pause { automation } => {
-            let changed = set_enabled(link, &automation, false).await?;
+            let entry = find(link, &automation).await?;
+            let changed = set_enabled(link, &entry, false).await?;
             say(link, &changed, None, json);
         }
         AutomationCommand::Resume { automation } => {
+            let entry = find(link, &automation).await?;
             count_here(link).await?;
-            let changed = set_enabled(link, &automation, true).await?;
+            let changed = set_enabled(link, &entry, true).await?;
             say(link, &changed, None, json);
         }
         AutomationCommand::Remove { automation } => {
@@ -112,7 +117,7 @@ async fn follow(link: &mut Link) -> Result<&[AutomationEntry]> {
         if !link.follow_if_there(AUTOMATIONS).await? {
             let (on, program) = (work::on(link), link.program());
             return Err(format!(
-                "Sepulkit{on} is a version without automations. `{program} update` gets the latest one."
+                "Sepulkit{on} is too old for automations. `{program} update` gets the latest version."
             ));
         }
         let is_there = |mirror: &Mirror| mirror.automations.as_ref().map(drop);
@@ -141,10 +146,13 @@ async fn count_here(link: &mut Link) -> Result<()> {
 
 /// Asks the host for it, and says who wants it.
 async fn ask(link: &mut Link, action: StateAction) -> Result<ChangedAutomation> {
+    let is_here = link.there().is_none();
     let params = ChangeAutomation {
         channel: AUTOMATIONS.into(),
         action,
-        session: own_session().filter(|_| link.there().is_none()),
+        session: own_session().filter(|_| is_here),
+        work: own_work().filter(|_| is_here),
+        call: own_call().filter(|_| is_here),
     };
     link.request(CHANGE_AUTOMATION, params).await
 }
@@ -194,6 +202,7 @@ async fn change(
 ) -> Result<ChangedAutomation> {
     let old = &entry.definition;
     let mut new = old.clone();
+    let (says_when, says_limit) = (when.is_some(), how.limit.is_some());
     if let Some(name) = name {
         new.title = name.trim().to_owned();
     }
@@ -203,26 +212,62 @@ async fn change(
     details(how, when).apply(&mut new, &now_there(how)?)?;
     set_place(link, how, &mut new, how.here, false).await?;
     if new == *old {
-        return Err("Say what should be different, for example with `--when`.".into());
+        let goes_on = format!("`{} automation resume` lets it go on", link.program());
+        let is_paused = is_paused(entry);
+        let shares_limit = EntryExtra::of(entry).paid_by.is_some();
+        return match says_limit && shares_limit {
+            // From now on, it has a limit of its own, also with the same number.
+            true if !is_paused => set_enabled(link, entry, true).await,
+            true => Err(format!(
+                "It's paused. {goes_on}, and then this limit is only for this one."
+            )),
+            false if says_when => {
+                let when = describe_when(old, only_time(entry), &now_of_user());
+                Err(match standing(entry) {
+                    Standing::Stopped(_) => {
+                        format!("It's for {when} already, but it has stopped. {goes_on}.")
+                    }
+                    _ if is_paused => {
+                        format!("It's for {when} already, but it's paused. {goes_on}.")
+                    }
+                    _ => format!("It already runs {when}."),
+                })
+            }
+            false => Err(
+                "Nothing would change. Say what should be different, for example with `--when`."
+                    .into(),
+            ),
+        };
     }
     // Whoever repairs it wants it to go on.
     new.enabled |= EntryExtra::of(entry).problem.is_some();
-    update(link, entry, new).await
+    update(link, entry, automations::difference(old, new)).await
 }
 
-async fn set_enabled(link: &mut Link, name: &str, enabled: bool) -> Result<ChangedAutomation> {
-    let entry = find(link, name).await?;
-    let mut new = entry.definition.clone();
-    new.enabled = enabled;
-    update(link, &entry, new).await
+/// Whether somebody has paused it, maybe while it was at work. What only runs once is switched off by its run.
+fn is_paused(entry: &AutomationEntry) -> bool {
+    let is_off = !entry.definition.enabled && EntryExtra::of(entry).problem.is_none();
+    is_off && (repeats(&entry.definition) || standing(entry) == Standing::Paused)
+}
+
+async fn set_enabled(
+    link: &mut Link,
+    entry: &AutomationEntry,
+    enabled: bool,
+) -> Result<ChangedAutomation> {
+    // It says so also if nothing is different, because one that has stopped is only off by itself.
+    let changes = AutomationDefinitionPatch {
+        enabled: Some(enabled),
+        ..AutomationDefinitionPatch::default()
+    };
+    update(link, entry, changes).await
 }
 
 async fn update(
     link: &mut Link,
     entry: &AutomationEntry,
-    new: AutomationDefinition,
+    changes: AutomationDefinitionPatch,
 ) -> Result<ChangedAutomation> {
-    let changes = automations::difference(&entry.definition, new);
     let resource = entry.resource.clone();
     let update = AutomationUpdateRequestedAction { resource, changes };
     ask(
@@ -321,12 +366,17 @@ fn session_here(link: &Link) -> Result<String> {
 async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Result<u8> {
     let entry = find(link, name).await?;
     count_here(link).await?;
-    let session = own_session().filter(|_| link.there().is_none());
+    let is_here = link.there().is_none();
+    let wish = RunWish {
+        session: own_session().filter(|_| is_here),
+        work: own_work().filter(|_| is_here),
+        call: own_call().filter(|_| is_here),
+    };
     let params = RunAutomationParams {
         channel: AUTOMATIONS.into(),
         automation: entry.resource.clone(),
         request_id: Uuid::now_v7().to_string(),
-        meta: to_meta(&RunWish { session }),
+        meta: to_meta(&wish),
     };
     let begun: RunAutomationResult = link.request("runAutomation", params).await?;
     // Before the session has the prompt, a command may look first.
@@ -356,7 +406,7 @@ async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Resu
         Waits::Turn => is_agent(),
         // It has begun, and there's something to see already.
         Waits::Command => false,
-        Waits::User | Waits::Trouble => true,
+        Waits::Trouble => true,
     });
     if no_wait || waits.is_some() {
         match (waits, json) {
@@ -478,10 +528,15 @@ fn describe_short(entry: &AutomationEntry, now: &Zoned, program: &str) -> Vec<St
                 (None, None) => "  It's about to start.".into(),
             }
         }
-        Standing::AtLimit => format!(
-            "  ! It has used up what it may use today. {}",
-            next.unwrap_or_default()
-        ),
+        Standing::AtLimit(of) => {
+            let why = match of {
+                Some(name) => {
+                    format!("It shares the limit of \"{name}\", and that's used up for today.")
+                }
+                None => "It has used up what it may use today.".into(),
+            };
+            format!("  ! {why} {}", next.unwrap_or_default())
+        }
         Standing::Paused if is_over(entry, now.timestamp()) => format!("  Paused. {IS_OVER}"),
         Standing::Paused => "  Paused.".into(),
         Standing::Waits => format!("  {}", next.unwrap_or_default()),
@@ -565,13 +620,17 @@ fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String
         let cost: Option<&sepulkit_link::extension::Cost> = cost.as_ref();
         cost.map_or_else(|| "nothing".into(), sepulkit_link::extension::Cost::words)
     };
-    let limit = match about.limit {
-        Some(1) => "at most 1 credit a day".into(),
-        Some(limit) => format!("at most {limit} credits a day"),
-        None => "without a limit".into(),
+    // For a single run, a day's worth says nothing.
+    let matters = repeats(definition) || extra.has_used_up(about.limit);
+    let limit = match (&extra.paid_by, about.limit) {
+        (Some(name), _) => format!(", and it shares the limit of \"{name}\""),
+        (None, Some(_)) if !matters => String::new(),
+        (None, Some(1)) => ", at most 1 credit a day".into(),
+        (None, Some(limit)) => format!(", at most {limit} credits a day"),
+        (None, None) => ", without a limit".into(),
     };
     lines.push(format!(
-        "  It has cost {} today and {} in the last 30 days, {limit}",
+        "  It has cost {} today and {} in the last 30 days{limit}",
         cost(&extra.cost_of_day),
         cost(&extra.cost_of_month)
     ));

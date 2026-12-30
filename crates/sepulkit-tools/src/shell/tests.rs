@@ -640,18 +640,29 @@ async fn a_command_knows_its_session_and_its_user_and_nothing_can_change_that() 
     for shell in shells() {
         let mut session = Session::new();
         let id = session.place(&shell).session.to_string();
-        for zone in ["", "", "Asia/Tokyo", "Asia/Tokyo"] {
+        let news = Some(PromptId::new());
+        for (zone, work) in [
+            ("", None),
+            ("", news),
+            ("Asia/Tokyo", news),
+            ("Asia/Tokyo", None),
+        ] {
             if !zone.is_empty() {
                 session.set_time_zone(zone);
             }
+            session.set_work(work);
             let command = on(
-                "\"$env:SEPULKIT_SESSION, $env:SEPULKIT_TIME_ZONE\"; \
-                 $env:SEPULKIT_SESSION = $env:SEPULKIT_TIME_ZONE = 'x'",
-                "echo \"$SEPULKIT_SESSION, $SEPULKIT_TIME_ZONE\"; \
-                 export SEPULKIT_SESSION=x SEPULKIT_TIME_ZONE=x",
+                "\"$env:SEPULKIT_SESSION, $env:SEPULKIT_TIME_ZONE, $env:SEPULKIT_WORK\"; \
+                 $env:SEPULKIT_SESSION = $env:SEPULKIT_TIME_ZONE = $env:SEPULKIT_WORK = 'x'; \
+                 $env:SEPULKIT_CALL.Length; $env:SEPULKIT_CALL = 'x'",
+                "echo \"$SEPULKIT_SESSION, $SEPULKIT_TIME_ZONE, $SEPULKIT_WORK\"; \
+                 export SEPULKIT_SESSION=x SEPULKIT_TIME_ZONE=x SEPULKIT_WORK=x; \
+                 echo ${#SEPULKIT_CALL}; export SEPULKIT_CALL=x",
             );
             let outcome = run(&mut session, &shell, command).await;
-            assert_eq!(text(&outcome), format!("{id}, {zone}\nExit code: 0"));
+            let work = work.map(|it| it.to_string()).unwrap_or_default();
+            let expected = format!("{id}, {zone}, {work}\n36\nExit code: 0");
+            assert_eq!(text(&outcome), expected);
         }
     }
 }

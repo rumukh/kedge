@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     env,
     ffi::OsStr,
+    ops::RangeInclusive,
     panic,
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -622,6 +623,13 @@ impl Driver {
     /// The user goes to another window. Returns when this one knows it.
     #[cfg(windows)]
     pub async fn leave(&mut self) {
+        // It takes a moment until it knows that it has come to the front. If it heard of that only after
+        // this, it would stay there.
+        let start = Instant::now();
+        while !self.window(|window, _| window.is_window_active()) {
+            assert!(start.elapsed() < self.patience, "it isn't in front");
+            self.wait(Duration::from_millis(2)).await;
+        }
         self.window(|window, _| desktop::deactivate(window));
         while self.window(|window, _| window.is_window_active()) {
             self.wait(Duration::from_millis(2)).await;
@@ -772,10 +780,28 @@ impl Driver {
     }
 
     pub fn click_at(&mut self, position: Point<Pixels>, button: MouseButton, count: usize) {
+        self.clicks(position, button, 1..=count);
+    }
+
+    /// The second click of two. The first one may have changed what's there.
+    pub fn click_again(&mut self, id: impl Into<ElementId>) {
+        let place = self.window(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds().center()
+        });
+        self.clicks(place, MouseButton::Left, 2..=2);
+    }
+
+    fn clicks(
+        &mut self,
+        position: Point<Pixels>,
+        button: MouseButton,
+        counts: RangeInclusive<usize>,
+    ) {
         self.move_to(position);
         let modifiers = Modifiers::default();
         self.window(|window, cx| {
-            for click_count in 1..=count {
+            for click_count in counts {
                 let down = MouseDownEvent {
                     button,
                     position,

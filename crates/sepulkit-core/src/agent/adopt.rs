@@ -197,7 +197,9 @@ impl<'a> Adoption<'a> {
                 self.push(Message::User(message));
             }
             Record::TurnEnded { end, .. } => match end {
-                TurnEnd::Stopped => self.push(Message::User(words::note(words::STOPPED))),
+                TurnEnd::Stopped | TurnEnd::TakenBack => {
+                    self.push(Message::User(words::note(words::STOPPED)));
+                }
                 TurnEnd::Failed(failure) => {
                     let text = words::adopted_failure(&failure.message);
                     self.push(Message::User(words::note(text)));
@@ -302,7 +304,12 @@ impl<'a> Adoption<'a> {
             started,
             stop: None,
             goes_on: false,
+            is_taken_back: false,
+            work: None,
             by: Vec::new(),
+            older: Vec::new(),
+            later: Vec::new(),
+            answers: Vec::new(),
         });
         Stretch {
             // Clients don't show this one. The next request starts another one, which has the

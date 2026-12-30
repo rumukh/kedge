@@ -143,8 +143,8 @@ pub enum Event {
         model: ModelChoice,
         /// See [`Prompt::extra`].
         extra: Value,
-        /// See [`Record::TurnStarted`](super::Record::TurnStarted).
-        after: Vec<PromptId>,
+        /// See [`Prompt::work`].
+        work: Option<PromptId>,
         /// Clients saw this prompt as [waiting](Event::PromptWaiting) until now.
         waited: bool,
     },

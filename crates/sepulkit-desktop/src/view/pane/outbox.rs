@@ -12,6 +12,7 @@ use super::{Event, Pane, TURNS};
 use crate::{
     outbox::{Delay, Destination, Ended, NewSession, Outcome, Wish},
     store::Store,
+    work::When,
 };
 
 /// A prompt goes out after this, even if it isn't on the disk yet.
@@ -38,14 +39,24 @@ impl Pane {
         {
             transcript.update(cx, |transcript, cx| transcript.go_to_end(cx));
         }
+        self.end_automation(cx);
+        let (id, is_new) = (outgoing.id, outgoing.replaces.is_none());
+        let chosen = self.when.take();
+        let is_open = is_new && chosen.is_none() && !is_command && self.start.is_none();
+        // It's the answer to what the user sees, so nothing is open about that.
+        let is_open = is_open && !self.is_asking(cx);
+        let usual = is_new.then(|| self.when_of_enter(cx));
         let wish = Wish {
-            when: self.when.take(),
+            when: chosen.or(usual),
             model: self.model.clone().filter(|_| self.start.is_some()),
             is_command,
         };
         let chat = self.state(cx);
         for id in self.outbox.add(outgoing, wish, chat) {
             self.editor.update(cx, |editor, cx| editor.arrived(id, cx));
+        }
+        if is_open {
+            self.outbox.leave_open(id);
         }
         // It's saved before it's sent. But if the disk is full, that's no reason to keep it here.
         self.save(cx);
@@ -75,12 +86,37 @@ impl Pane {
         cx.notify();
     }
 
+    /// There's a connection. What the agent has done without one follows that word, and only then, the window
+    /// knows what Enter means there.
+    pub(super) fn catch_up(&mut self, cx: &mut Context<Self>) {
+        let link = self.host(cx).link.clone();
+        let arrived = cx.background_spawn(async move { link.arrived().await });
+        self.catching_up = Some(cx.spawn(async move |this, cx| {
+            arrived.await;
+            let _ = this.update(cx, |this, cx| {
+                this.catching_up = None;
+                this.deliver(cx);
+            });
+        }));
+    }
+
     /// Takes the next prompt to the host, unless there's one on its way already.
-    fn deliver(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn deliver(&mut self, cx: &mut Context<Self>) {
         if self.is_leaving {
             return;
         }
         let is_connected = self.host(cx).is_connected();
+        // If there's no such session any more, the host should say so.
+        let is_known = self.state(cx).is_some() || self.trouble.is_some();
+        let is_known = is_known && is_connected && self.catching_up.is_none();
+        // If the agent has asked something by now, the user didn't know that, so this isn't their answer.
+        let usual = is_known.then(|| match self.works_for_run(cx) {
+            true => When::Later,
+            false => When::Now,
+        });
+        if !self.outbox.decide(usual) {
+            return;
+        }
         let changing = self.editor.read(cx).changing();
         let Some(delivery) = self.outbox.deliver(changing, is_connected) else {
             return;

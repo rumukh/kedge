@@ -40,7 +40,6 @@ use crate::{
     sessions::Moment,
     settings::Settings,
     store::{self, Late, Loaded, Saved, State, Store},
-    work::When,
 };
 
 pub mod alerts;
@@ -528,6 +527,17 @@ impl Frame {
         self.show(pane, window, cx);
     }
 
+    /// An agent sets up new automations: the one that the user is with, or a new one if they can't tell
+    /// that one anything.
+    fn begin_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane().map(|pane| pane.read(cx));
+        if !pane.is_some_and(|pane| pane.can_tell(cx)) {
+            self.start_quietly(&HostId::here(), None, window, cx);
+        }
+        self.with_pane(cx, Pane::begin_automation);
+        self.focus_pane(window, cx);
+    }
+
     /// Shows the page for a new session on another device. If it's there already, it goes on to the
     /// next device.
     fn start_there(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -650,6 +660,7 @@ impl Frame {
         let key = pane.read(cx).key.clone();
         self.take_viewer(window, cx);
         self.end_renaming(true, cx);
+        self.with_pane(cx, Pane::end_automation);
         self.panes.insert(0, pane);
         self.is_empty = false;
         if self.stays_new.as_ref() != Some(&key) {
@@ -1041,7 +1052,10 @@ impl Frame {
                 this.go_to(urgent, window, cx);
             }))
             .on_action(cx.listener(|this, _: &commands::SendLater, _, cx| {
-                this.with_pane(cx, |pane, cx| pane.send_prompt(When::Later, cx));
+                this.with_pane(cx, |pane, cx| {
+                    let when = pane.when_of_enter(cx).other();
+                    pane.send_prompt(when, cx);
+                });
             }))
             .on_action(cx.listener(|this, _: &commands::Stop, _, cx| {
                 this.with_pane(cx, Pane::stop);
@@ -1119,6 +1133,11 @@ impl Frame {
                     if !window.has_active_dialog(cx) {
                         AutomationsPage::open(&this.hosts, window, cx);
                     }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &commands::NewAutomation, window, cx| {
+                    this.begin_automation(window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &commands::ShowDevices, window, cx| {

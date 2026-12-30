@@ -11,7 +11,7 @@ use std::{
 use ahp_types::{
     common::{JsonObject, Uri},
     notifications::PartialSessionSummary,
-    state::{ProjectInfo, SessionChatSummary, SessionStatus, SessionSummary},
+    state::{ProjectInfo, SessionChatSummary, SessionOrigin, SessionStatus, SessionSummary},
 };
 use jiff::{Timestamp, Zoned};
 use sepulkit_link::extension::{self, ImportExtra, SessionExtra};
@@ -53,6 +53,8 @@ pub struct Entry {
     pub state: State,
     pub is_read: bool,
     pub is_archived: bool,
+    /// Whether an automation has made it, and not the user.
+    pub is_automatic: bool,
     /// Where the agent works.
     pub folder: Option<Folder>,
     pub project: Project,
@@ -162,6 +164,7 @@ impl Entry {
             state: State::Quiet,
             is_read: true,
             is_archived: false,
+            is_automatic: matches!(summary.origin, Some(SessionOrigin::Automation(_))),
             folder: None,
             project: Project::default(),
             activity: summary.activity,

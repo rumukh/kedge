@@ -13,8 +13,11 @@ use crate::{
     settings::{ChosenTheme, Settings},
     view::{
         choices::Choice,
-        commands::{AllowAll, COMMANDS, HINTS, describe, describe_hint},
+        commands::{
+            AllowAll, COMMANDS, Command, HINTS, SEND_NOW, SendLater, describe, describe_hint,
+        },
     },
+    work::When,
 };
 
 /// What an extension adds to the list.
@@ -30,8 +33,16 @@ enum Added {
 
 impl Frame {
     pub(super) fn show_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sends_later = self
+            .pane()
+            .is_none_or(|pane| pane.read(cx).when_of_enter(cx) == When::Now);
+        let name = |command: &Command| match (command.action)().partial_eq(&SendLater) {
+            true if !sends_later => SEND_NOW,
+            _ => command.name,
+        };
         let commands = COMMANDS.iter().map(|command| Choice {
-            label: command.name.into(),
+            label: name(command).into(),
+            words: command.words.into(),
             note: describe_all(command.keys).into(),
             group: command.group.into(),
             ..Choice::default()

@@ -18,6 +18,7 @@
 mod checks;
 mod disk;
 mod fakes;
+mod works;
 mod world;
 
 use std::{
@@ -148,6 +149,8 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             gone,
             silent,
             woken,
+            apart,
+            beside,
         } = counts;
         let least = [
             crashes,
@@ -184,6 +187,8 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             gone,
             silent,
             woken,
+            apart,
+            beside,
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
     }

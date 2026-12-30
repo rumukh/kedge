@@ -119,11 +119,15 @@ impl Open {
                 self.tell_session(action.clone());
             }
             StateAction::SessionIsReadChanged(change) => {
-                // Whoever wants to see it again doesn't want it to go away.
-                self.marks.archive_later &= change.is_read;
+                if !change.is_read {
+                    // Whoever wants to see it again doesn't want it to go away.
+                    self.stay_in_list();
+                }
                 self.set_read(change.is_read);
             }
-            StateAction::SessionIsArchivedChanged(change) => self.set_archived(change.is_archived),
+            StateAction::SessionIsArchivedChanged(change) => {
+                self.user_has_moved_it(change.is_archived);
+            }
             StateAction::SessionActiveClientSet(change) => {
                 let new = &change.active_client;
                 if new.client_id != client {
@@ -205,6 +209,7 @@ impl Open {
                 }
                 self.need_model()?;
                 let turn = names::prompt_id(&resume.turn_id);
+                self.may_resume(turn)?;
                 return self.pass_on(Input::Resume { turn });
             }
             StateAction::ChatDraftChanged(change) => {
@@ -293,6 +298,14 @@ impl Open {
         if let Some(waiting) = waiting.find(|waiting| waiting.id == prompt.id) {
             prompts::keep_sender(&mut prompt, waiting);
         }
+        // Whoever has set up an automation also answers for what other agents do for it.
+        if let Some(work) = prompt
+            .work
+            .filter(|_| prompt.from_agent && self.by.is_none())
+        {
+            self.by = self.host.automations.right_of(work);
+            self.host.devices.check(self.by)?;
+        }
         Ok(prompt)
     }
 
@@ -313,7 +326,7 @@ impl Open {
         Ok(())
     }
 
-    fn has_prompt(&self, id: PromptId) -> bool {
+    pub fn has_prompt(&self, id: PromptId) -> bool {
         let agent = self.agent.agent();
         let reader = || self.host.store.read(self.id).ok();
         agent.turn() == Some(id)

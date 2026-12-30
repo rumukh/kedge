@@ -14,12 +14,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     str::FromStr,
 };
 
 use jiff::{
     Span, Timestamp, ToSpan as _, Zoned,
-    civil::{Date, DateTime},
+    civil::{Date, DateTime, Weekday},
     tz::{AmbiguousOffset, TimeZone},
 };
 
@@ -58,11 +59,48 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
+/// What people write, and the words for it that the rest of this knows. With the spaces, only whole words
+/// count. Longer ones come first.
+const OTHER_WORDS: [(&str, &str); 17] = [
+    (" hourly ", " every hour "),
+    (" daily ", " every day "),
+    (" weekly ", " every week "),
+    (" monthly ", " every month "),
+    (" every other ", " every 2 "),
+    (" every second ", " every 2 "),
+    (" in an hour and a half ", " in 90 minutes "),
+    (" half an hour ", " 30 minutes "),
+    (" half hour ", " 30 minutes "),
+    (" in a ", " in 1 "),
+    (" in an ", " in 1 "),
+    (" in one ", " in 1 "),
+    (" this morning ", " today morning "),
+    (" this afternoon ", " today afternoon "),
+    (" this evening ", " today evening "),
+    (" o'clock ", ":00 "),
+    (" o’clock ", ":00 "),
+];
+
+/// When it is if somebody only says the day.
+const USUAL_TIME: &[&str] = &["9:00"];
+
+/// Parts of a day. If nobody says a time, the first one counts. Otherwise, the half of the day says which
+/// 8 is meant, and the time has to be in one of these hours.
+const PARTS: [(&str, &str, &str, Range<u32>); 3] = [
+    ("morning", "9:00", "am", 1..12),
+    ("afternoon", "15:00", "pm", 12..19),
+    ("evening", "18:00", "pm", 17..24),
+];
+
+/// The answer to `Friday at midnight`. Many people mean the night after that day.
+const WHICH_MIDNIGHT: &str = "Is midnight the start or the end of that day? Say `Friday at 0:00` for the start of \
+                              Friday, and `Saturday at 0:00` for its end.";
+
 /// The end of an error about words that nobody understands.
 pub const EXAMPLES: &str = "These work, for example: `every 10 minutes`, `every hour from 8:00 to 18:00 on \
                         weekdays`, `every weekday at 9:00`, `every Monday and Thursday at 7:30`, `every \
-                        month on the 1st at 9:00`, `in 20 minutes`, `tomorrow at 18:00`, `2027-01-31 at \
-                        18:00`, or a cron expression such as `0 9 * * 1-5`.";
+                        month on the 1st`, `in 20 minutes`, `tomorrow evening`, `Friday at 17:00`, \
+                        `2027-01-31 at 18:00`, or a cron expression such as `0 9 * * 1-5`.";
 
 // Cron.
 
@@ -414,11 +452,12 @@ impl When {
         // Sepulkit writes several like this: `0 9 13 * 5 and 30 8 * * *`.
         let expressions: Vec<&str> = text.split(" and ").map(str::trim).collect();
         let is_cron = |text: &&str| {
+            let hour = text.split_whitespace().nth(1).unwrap_or_default();
             text.starts_with(|it: char| it == '*' || it.is_ascii_digit())
                 && text.split_whitespace().count() == 5
-                // Such as `31 January 2027 at 9`.
+                // Such as `31 January 2027 at 9` or `1st of every month 9am`.
                 && !text.contains(':')
-                && !text.contains(" at ")
+                && !hour.contains(char::is_alphabetic)
         };
         if expressions.iter().all(is_cron) {
             for text in &expressions {
@@ -434,6 +473,10 @@ impl When {
         if let Ok(at) = text.parse::<Timestamp>() {
             return Self::once(at, now);
         }
+        // `2027-01-31T18:00[America/New_York]`
+        if let Some((text, place)) = text.strip_suffix(']').and_then(|it| it.rsplit_once('[')) {
+            return Self::read_times(text, &now.with_time_zone(zone(place)?));
+        }
         if text.contains(':')
             && let Ok(at) = text.parse::<DateTime>()
             && let Ok(at) = at.to_zoned(now.time_zone().clone())
@@ -441,7 +484,12 @@ impl When {
             return Self::once(at.timestamp(), now);
         }
         let lower = text.to_lowercase().replace(',', " and ");
-        let mut words: Vec<&str> = lower.split_whitespace().collect();
+        let words: Vec<&str> = lower.split_whitespace().collect();
+        let mut plain = format!(" {} ", words.join(" "));
+        for (other, known) in OTHER_WORDS {
+            plain = plain.replace(other, known);
+        }
+        let mut words: Vec<&str> = plain.split_whitespace().collect();
         let of_month = |it: &[&str]| matches!(it, ["of", "every" | "each", "month"]);
         if let Some(of) = words.windows(3).position(of_month) {
             // `on the 1st of every month at 9:00`
@@ -451,6 +499,9 @@ impl When {
             // It's as good as the other way round: `at 9:00 every day`.
             words.rotate_left(every);
         }
+        let plain = words.join(" ").replace(" am", "am").replace(" pm", "pm");
+        let plain = in_hours(&plain)?;
+        let words: Vec<&str> = plain.split_whitespace().collect();
         read_words(&words, now).unwrap_or_else(|| {
             let problem = format!("`{text}` isn't a time that Sepulkit understands.");
             Err(format!("{problem} {EXAMPLES}"))
@@ -509,6 +560,51 @@ impl When {
 
 type Read = Option<Result<When, String>>;
 
+/// Says times instead of parts of a day: `tomorrow evening` is `tomorrow 18:00`, and `tomorrow evening
+/// at 8` is `tomorrow at 20:00`.
+fn in_hours(text: &str) -> Result<String, String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let night = words
+        .iter()
+        .find(|word| matches!(**word, "night" | "nightly" | "tonight"));
+    if let Some(night) = night {
+        return Err(format!(
+            "Which hour do you mean by `{night}`? Say a time instead, such as `today at 22:00` or \
+             `every day at 2:00`."
+        ));
+    }
+    let part = |word: &str| PARTS.iter().find(|(name, ..)| *name == word);
+    let has_number = |word: &&str| word.starts_with(|it: char| it.is_ascii_digit());
+    let (days, times) = split_at_time(&words);
+    // Without a number, each name says a time of its own: `every morning, noon and evening`.
+    let Some(times) = times.filter(|times| times.iter().any(has_number)) else {
+        let words = words.iter();
+        let words = words.map(|word| part(word).map_or(*word, |(_, usual, ..)| usual));
+        return Ok(words.collect::<Vec<_>>().join(" "));
+    };
+    let Some((name, _, half, hours)) = days.last().and_then(|last| part(last)) else {
+        return Ok(text.to_owned());
+    };
+    let mut known = format!("{} at", days[..days.len() - 1].join(" "));
+    for time in times {
+        // `8` is `8pm` in the evening, but `20:00` and `8am` stay what they are.
+        match read_time(&format!("{time}{half}")).or_else(|| read_time(time)) {
+            Some(minute) if hours.contains(&(minute / 60)) => {
+                known += &format!(" {}", clock(minute));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "`{time}` isn't in the {name}. Say only the time, such as `every day at 18:00` \
+                     or `every day at 9:00 and 18:00`."
+                ));
+            }
+            None if *time == "and" => known += " and",
+            None => return Ok(text.to_owned()),
+        }
+    }
+    Ok(known)
+}
+
 /// `None` if these words mean nothing. An error says more about what's wrong with them.
 fn read_words(words: &[&str], now: &Zoned) -> Read {
     // `Thurs` is only short for one of them.
@@ -517,6 +613,7 @@ fn read_words(words: &[&str], now: &Zoned) -> Read {
         let is_name = DAYS.iter().any(|name| name.eq_ignore_ascii_case(one));
         is_name || matches!(one, "day" | "weekday" | "workday" | "weekend")
     };
+    let day = words.strip_prefix(&["on"]).unwrap_or(words);
     match words {
         ["in", count, unit] => {
             let count: i64 = count.parse().ok()?;
@@ -524,39 +621,56 @@ fn read_words(words: &[&str], now: &Zoned) -> Read {
                 "minute" | "min" => Span::new().try_minutes(count),
                 "hour" | "h" => Span::new().try_hours(count),
                 "day" => Span::new().try_days(count),
+                "week" => Span::new().try_weeks(count),
                 _ => return None,
             };
             let at = now.checked_add(after.ok()?).ok()?.timestamp();
             Some(When::once(at, now))
         }
-        ["at", time @ ..] => {
-            let at = |date: Date| at_time(date, time, now);
-            let today = at(now.date())?;
-            match today > now.timestamp() {
-                true => Some(When::once(today, now)),
-                false => Some(When::once(at(now.date().tomorrow().ok()?)?, now)),
-            }
-        }
         ["every" | "each", rest @ ..] => read_again(rest, now),
-        ["daily", rest @ ..] => read_again(&[&["day"], rest].concat(), now),
-        [first, ..] if is_plural(first) => read_again(words, now),
+        [first, ..] | ["on", first, ..] if is_plural(first) => read_again(day, now),
         _ => {
-            let words = words.strip_prefix(&["on"]).unwrap_or(words);
-            let (date, time) = split_at_time(words)?;
-            let at = at_time(read_date(date, now)?, time, now)?;
+            let (day, time) = split_at_time(day);
+            let time = match (day, time) {
+                (_, Some(time)) => time,
+                (["today"], None) => {
+                    let problem = "`today` needs a time, such as `today at 18:00`.";
+                    return Some(Err(problem.into()));
+                }
+                ([], None) => return None,
+                // `2027-01-31T18` has a time, too, and nobody would notice that it's left out.
+                ([date], None) if date.len() > "2027-01-31".len() => return None,
+                (_, None) => USUAL_TIME,
+            };
+            let (date, again) = read_date(day, now)?;
+            if !day.is_empty() && time == ["midnight"] {
+                return Some(Err(WHICH_MIDNIGHT.into()));
+            }
+            let mut at = at_time(date, time, now)?;
+            if at <= now.timestamp() {
+                at = at_time(date.checked_add(again.days()).ok()?, time, now)?;
+            }
             Some(When::once(at, now))
         }
     }
 }
 
-/// What says the day, and what says the time: `tomorrow at 18:00` or `tomorrow 18:00`. In `tomorrow 18`,
-/// that could be anything.
-fn split_at_time<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], &'a [&'a str])> {
-    if let Some(at) = words.iter().position(|word| *word == "at") {
-        return Some((&words[..at], &words[at + 1..]));
-    }
-    let time = words.iter().position(|word| word.contains(':'))?;
-    Some(words.split_at(time))
+/// What says the day, and what says the time, if anything does: `tomorrow at 18:00` or `tomorrow 18:00`.
+/// In `tomorrow 18`, that could be anything.
+fn split_at_time<'a>(words: &'a [&'a str]) -> (&'a [&'a str], Option<&'a [&'a str]>) {
+    // `9am` or `noon`, but not `9`.
+    let is_number = |word: &str| word.parse::<u32>().is_ok();
+    let is_clear =
+        |word: &&str| word.contains(':') || !is_number(word) && read_time(word).is_some();
+    let at = words.iter().position(|word| *word == "at");
+    let start = at.or_else(|| words.iter().position(is_clear));
+    let Some(start) = start else {
+        return (words, None);
+    };
+    let (day, time) = words.split_at(start);
+    // `tomorrow, 18:00`
+    let day = day.strip_suffix(&["and"]).unwrap_or(day);
+    (day, Some(time.strip_prefix(&["at"]).unwrap_or(time)))
 }
 
 fn at_time(date: Date, time: &[&str], now: &Zoned) -> Option<Timestamp> {
@@ -569,31 +683,44 @@ fn at_time(date: Date, time: &[&str], now: &Zoned) -> Option<Timestamp> {
     Some(at.to_zoned(now.time_zone().clone()).ok()?.timestamp())
 }
 
-/// `today`, `2027-01-31`, or `31 January` with or without a year.
+/// `tomorrow`, `2027-01-31`, or `31 January` with or without a year. If its time is over by then, the next
+/// one comes after so many days: 7 for `Friday`, and 1 if there's only a time.
 ///
-/// `Monday` isn't enough. Whoever says that may mean every Monday, and nobody would notice.
-fn read_date(words: &[&str], now: &Zoned) -> Option<Date> {
+/// `Monday` is a single one, because Sepulkit writes single times like that itself.
+fn read_date(words: &[&str], now: &Zoned) -> Option<(Date, i32)> {
     let today = now.date();
+    let next = |day: &str, after: Date| {
+        let day = DAYS.iter().position(|name| is_short_for(day, name))?;
+        let day = Weekday::from_sunday_zero_offset(i8::try_from(day).ok()?).ok()?;
+        after.nth_weekday(1, day).ok()
+    };
     match words {
-        ["today"] => Some(today),
-        ["tomorrow"] => today.tomorrow().ok(),
-        [date] => date.parse().ok(),
-        [day, month, year @ ..] => {
+        [] => Some((today, 1)),
+        ["today"] => Some((today, 0)),
+        ["tomorrow"] => Some((today.tomorrow().ok()?, 0)),
+        ["next", day] => Some((next(day, today)?, 0)),
+        [date] if let Ok(date) = date.parse() => Some((date, 0)),
+        ["this", day] | [day] => Some((next(day, today.yesterday().ok()?)?, 7)),
+        [first, second, year @ ..] => {
+            let month = |word: &str| MONTHS.iter().position(|name| is_short_for(word, name));
+            let (day, month) = match month(first) {
+                Some(month) => (second, month),
+                None => (first, month(second)?),
+            };
             let day = day.trim_end_matches(|it: char| !it.is_ascii_digit());
             let day: i8 = day.parse().ok()?;
-            let is_it = |name: &&str| is_short_for(month, name);
-            let month = MONTHS.iter().position(is_it)? + 1;
-            let month = i8::try_from(month).ok()?;
+            let month = i8::try_from(month + 1).ok()?;
             let on = |year: i16| Date::new(year, month, day).ok();
-            match year {
+            let date = match year {
                 [] => on(today.year())
                     .filter(|date| *date >= today)
                     .or_else(|| on(today.year() + 1)),
-                [year] => on(year.parse().ok()?),
+                // `January 2, 2027`. In `January 2 18`, that could be anything.
+                [year] | ["and", year] => on(year.parse().ok().filter(|year| *year > 999)?),
                 _ => None,
-            }
+            };
+            Some((date?, 0))
         }
-        [] => None,
     }
 }
 
@@ -601,11 +728,13 @@ fn is_short_for(word: &str, name: &str) -> bool {
     word.len() >= 3 && name.to_lowercase().starts_with(word)
 }
 
-/// In minutes since midnight: `9`, `9:30`, `9am` or `9:30pm`. `24:00` is only good as an end.
+/// In minutes since midnight: `9`, `9:30`, `9am`, `9:30pm` or `noon`. `24:00` is only good as an end.
 fn read_time(word: &str) -> Option<u32> {
     let (time, half) = match (word.strip_suffix("am"), word.strip_suffix("pm")) {
         (Some(time), _) => (time, Some(0)),
         (_, Some(time)) => (time, Some(12)),
+        _ if word == "midnight" => ("12", Some(0)),
+        _ if word == "noon" => ("12", Some(12)),
         _ => (word, None),
     };
     let (hour, minute) = time.split_once(':').unwrap_or((time, "00"));
@@ -619,7 +748,7 @@ fn read_time(word: &str) -> Option<u32> {
         Some(_) => return None,
         None => hour,
     };
-    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+    (hour < 24 && minute < 60).then(|| hour * 60 + minute)
 }
 
 /// Days of the week, as the numbers of cron. `None` if one of the words is something else.
@@ -655,19 +784,39 @@ fn read_again(words: &[&str], now: &Zoned) -> Read {
     let (step, one) = match unit {
         "minute" | "min" => (count, 1),
         "hour" | "h" => (count.saturating_mul(60), 60),
-        _ if count != 1 => return None,
-        "month" => {
-            let (days, times) = split_at_time(&rest[1..])?;
-            let days = format!("{} * *", field(&read_dates(days)?, 32));
-            return match read_times(times)? {
-                Ok(times) => again(&times, &days),
-                Err(problem) => Some(Err(problem)),
-            };
+        _ if count != 1 => {
+            // In `every other morning`, nothing says the day.
+            let (days, _) = split_at_time(rest);
+            let is_day = days.is_empty() || unit == "week" || read_days(&[unit]).is_some();
+            let problem = "Sepulkit can't count days or weeks. Say on which days, such as `every \
+                           Monday, Wednesday and Friday at 9:00`.";
+            return is_day.then(|| Err(problem.into()));
         }
         _ => {
-            let (days, times) = split_at_time(rest)?;
-            let days = weekdays(&read_days(days)?);
-            return match read_times(times)? {
+            let (days, times) = split_at_time(rest);
+            let days = match (unit, days) {
+                // `every morning`
+                (_, []) => "* * *".to_owned(),
+                ("week", [_]) => "* * 1".to_owned(),
+                ("month", [_]) => "1 * *".to_owned(),
+                // In `monthly 8` or `on the 1st 8`, that could be anything.
+                ("month", [.., before, last])
+                    if times.is_none()
+                        && last.parse::<u32>().is_ok()
+                        && !matches!(*before, "on" | "the" | "and") =>
+                {
+                    return None;
+                }
+                ("month", [_, days @ ..]) => format!("{} * *", field(&read_dates(days)?, 32)),
+                ("week", [_, "on", days @ ..] | [_, days @ ..]) | (_, days) => {
+                    weekdays(&read_days(days)?)
+                }
+            };
+            let words = times.unwrap_or(USUAL_TIME);
+            return match read_times(words)? {
+                Ok(_) if days != "* * *" && words.contains(&"midnight") => {
+                    Some(Err(WHICH_MIDNIGHT.into()))
+                }
                 Ok(times) => again(&times, &days),
                 Err(problem) => Some(Err(problem)),
             };
@@ -690,9 +839,12 @@ fn read_again(words: &[&str], now: &Zoned) -> Read {
     if let ["from", start, "to", end, more @ ..] = rest {
         from = read_time(start)?;
         to = match *end {
-            "24:00" => DAY - 1,
+            "24:00" | "midnight" => DAY - 1,
             end => read_time(end)?,
         };
+        if let Some(question) = which_half(&[*start, *end]) {
+            return Some(Err(question));
+        }
         rest = more;
     }
     let days = match rest {
@@ -710,23 +862,32 @@ fn read_again(words: &[&str], now: &Zoned) -> Read {
 
 /// `9:00 and 17:00`.
 fn read_times(words: &[&str]) -> Option<Result<BTreeSet<u32>, String>> {
-    let words = words.join(" ").replace(" am", "am").replace(" pm", "pm");
+    let words = words.join(" ");
     let words = words.split(" and ").map(str::trim);
+    // `9:00, 13:00, and 17:00`: each comma is an `and` by now.
+    let words = words.map(|it| it.trim_start_matches("and "));
     let words: Vec<&str> = words.filter(|it| !it.is_empty() && *it != "and").collect();
     let times: BTreeSet<u32> = words
         .iter()
         .map(|it| read_time(it))
         .collect::<Option<_>>()?;
-    let has_half = |word: &&str| word.ends_with('m');
-    let mut others = words.iter().filter(|word| !has_half(word));
-    let is_open = |word: &&str| read_time(word).is_some_and(|it| (60..13 * 60).contains(&it));
-    if words.iter().any(has_half) && others.any(is_open) {
-        // `at 9 and 10 pm`
-        let problem = "Is that in the morning or in the evening? Say am or pm for each time, or \
-                       write it like 21:00.";
-        return Some(Err(problem.into()));
+    if let Some(question) = which_half(&words) {
+        return Some(Err(question));
     }
     (!times.is_empty()).then_some(Ok(times))
+}
+
+/// Asks if one of these times could be in the morning or in the evening: `9 and 10 pm`, or `noon and 3`.
+fn which_half(times: &[&str]) -> Option<String> {
+    let has_half = |time: &&str| time.ends_with('m');
+    let has_name = |time: &&str| matches!(*time, "noon" | "midnight");
+    let is_open = |time: &&str| read_time(&format!("{time}pm")).is_some();
+    let is_number = |time: &&str| is_open(time) && !time.contains(':');
+    let is_unclear = times.iter().any(has_half) && times.iter().any(is_open)
+        || times.iter().any(has_name) && times.iter().any(is_number);
+    let question = "Is that in the morning or in the evening? Say am or pm for each number, or write \
+                    it like 21:00.";
+    is_unclear.then(|| question.into())
 }
 
 /// `on the 1st and 15th`.
@@ -1389,6 +1550,15 @@ mod tests {
             ("2027-07-01T09:00:00", "2027-07-01T07:00:00Z"),
             ("2027-07-01T09:00:01Z", "2027-07-01T09:01:00Z"),
             ("2027-07-01T09:00:00-05:00", "2027-07-01T14:00:00Z"),
+            (
+                "2027-01-31T09:00:00[America/New_York]",
+                "2027-01-31T14:00:00Z",
+            ),
+            (
+                "2027-01-31T09:00:00-05:00[!America/New_York]",
+                "2027-01-31T14:00:00Z",
+            ),
+            ("2027-01-31[America/New_York]", "2027-01-31T14:00:00Z"),
             ("tomorrow 18:00", "2026-12-30T17:00:00Z"),
             ("on 31 January 9:30pm", "2027-01-31T20:30:00Z"),
             ("on 31 January at 9:00", "2027-01-31T08:00:00Z"),
@@ -1405,6 +1575,270 @@ mod tests {
             when.next(night.timestamp()),
             Some(at("2027-10-31T01:30:00Z"))
         );
+    }
+
+    /// What Sepulkit says to this: `every day at 9:00`, or `once: tomorrow at 9:00`.
+    fn said(text: &str, now: &Zoned) -> String {
+        let when = When::read(text, now).unwrap_or_else(|problem| panic!("{text}: {problem}"));
+        let next = when.next(now.timestamp()).unwrap();
+        let texts: Vec<&str> = when.expressions.iter().map(String::as_str).collect();
+        match when.once {
+            true => format!("once: {}", moment(next, now)),
+            false => words(&texts),
+        }
+    }
+
+    #[test]
+    fn people_write_times_in_many_ways() {
+        for (text, expected) in [
+            // Somebody who saw the page for the first time has typed these, and `every 2 days`.
+            ("every Monday", "every Monday at 9:00"),
+            ("every day", "every day at 9:00"),
+            ("daily", "every day at 9:00"),
+            ("hourly", "every hour"),
+            ("weekly", "every Monday at 9:00"),
+            ("every morning", "every day at 9:00"),
+            ("tomorrow", "once: tomorrow at 9:00"),
+            ("in an hour", "once: today at 19:54"),
+            ("at midnight", "once: tomorrow at 0:00"),
+            ("weekdays 9am", "every weekday at 9:00"),
+            ("January 2 at 9:00", "once: Saturday at 9:00"),
+            ("Friday at 17:00", "once: Friday at 17:00"),
+            // Only a day.
+            ("Mondays", "every Monday at 9:00"),
+            (
+                "every Monday and Thursday",
+                "every Monday and Thursday at 9:00",
+            ),
+            ("every weekday", "every weekday at 9:00"),
+            ("every weekend", "every Saturday and Sunday at 9:00"),
+            ("every 1 day", "every day at 9:00"),
+            ("Friday", "once: Friday at 9:00"),
+            ("31 January", "once: 31 January at 9:00"),
+            ("January 31", "once: 31 January at 9:00"),
+            ("2027-01-31", "once: 31 January at 9:00"),
+            ("every month on the 1st", "every month on the 1st at 9:00"),
+            (
+                "on the 1st of every month",
+                "every month on the 1st at 9:00",
+            ),
+            (
+                "1st, 15th of every month",
+                "every month on the 1st and 15th at 9:00",
+            ),
+            // How often, in one word.
+            ("weekly on Friday at 17:00", "every Friday at 17:00"),
+            ("weekly on Fridays", "every Friday at 9:00"),
+            ("weekly at 8:00", "every Monday at 8:00"),
+            ("monthly", "every month on the 1st at 9:00"),
+            ("monthly at 8:00", "every month on the 1st at 8:00"),
+            ("monthly on the 15", "every month on the 15th at 9:00"),
+            (
+                "monthly on the 15th at 8:00",
+                "every month on the 15th at 8:00",
+            ),
+            ("hourly from 8:00 to 18:00", "every hour from 8:00 to 18:00"),
+            ("at 8:00 daily", "every day at 8:00"),
+            // Parts of a day.
+            ("every weekday evening", "every weekday at 18:00"),
+            ("every Monday morning", "every Monday at 9:00"),
+            ("every morning and evening", "every day at 9:00 and 18:00"),
+            (
+                "every morning, noon, and evening",
+                "every day at 9:00, 12:00 and 18:00",
+            ),
+            ("tomorrow afternoon", "once: tomorrow at 15:00"),
+            ("every day at noon", "every day at 12:00"),
+            ("every day at midnight", "every day at 0:00"),
+            ("every day at noon and midnight", "every 12 hours"),
+            ("every day at noon and 6 pm", "every day at 12:00 and 18:00"),
+            ("every day at 9:00 and noon", "every day at 9:00 and 12:00"),
+            (
+                "every hour from noon to midnight",
+                "every hour from 12:00 to 23:00",
+            ),
+            (
+                "every hour from 1 pm to 5 pm",
+                "every hour from 13:00 to 17:00",
+            ),
+            (
+                "every hour from 8 am to 18:00",
+                "every hour from 8:00 to 18:00",
+            ),
+            (
+                "every hour from 7:00 to midnight on Fridays",
+                "every hour from 7:00 to 23:00 on Fridays",
+            ),
+            ("tomorrow at noon", "once: tomorrow at 12:00"),
+            // With a time as well, that one counts.
+            ("every morning at 7:30", "every day at 7:30"),
+            ("every morning at 8", "every day at 8:00"),
+            ("every afternoon at 3", "every day at 15:00"),
+            ("every afternoon at 12:30", "every day at 12:30"),
+            ("every evening at 8", "every day at 20:00"),
+            ("every evening at 8:00", "every day at 20:00"),
+            ("every evening at 20:00", "every day at 20:00"),
+            (
+                "every evening at 8 and 10 pm",
+                "every day at 20:00 and 22:00",
+            ),
+            ("at 8 every evening", "every day at 20:00"),
+            ("tomorrow evening at 8 pm", "once: tomorrow at 20:00"),
+            ("this evening at 8", "once: today at 20:00"),
+            // Counted in words.
+            ("in one hour", "once: today at 19:54"),
+            ("in a minute", "once: today at 18:55"),
+            ("in half an hour", "once: today at 19:24"),
+            ("in an hour and a half", "once: today at 20:24"),
+            ("in a day", "once: tomorrow at 18:54"),
+            ("in a week", "once: 5 January at 18:54"),
+            ("in 2 weeks", "once: 12 January at 18:54"),
+            ("every half hour", "every 30 minutes"),
+            ("every half an hour", "every 30 minutes"),
+            ("every other hour", "every 2 hours"),
+            // The month comes first.
+            ("Jan 2nd at 9:00", "once: Saturday at 9:00"),
+            ("January 2, 2027 at 9:00", "once: Saturday at 9:00"),
+            ("January 2, 2027, at 9:00", "once: Saturday at 9:00"),
+            // Without `at`.
+            ("every Monday 9 am", "every Monday at 9:00"),
+            ("every day 9am and 5:30 pm", "every day at 9:00 and 17:30"),
+            ("tomorrow 6pm", "once: tomorrow at 18:00"),
+            ("tomorrow 6 pm", "once: tomorrow at 18:00"),
+            ("daily 18:00", "every day at 18:00"),
+            ("every day noon", "every day at 12:00"),
+            ("18:00", "once: tomorrow at 18:00"),
+            ("tomorrow 9 o'clock", "once: tomorrow at 9:00"),
+            ("every day at 9 o’clock", "every day at 9:00"),
+            // Five words, like cron.
+            ("31 January 2027 9 am", "once: 31 January at 9:00"),
+            ("1st of every month 9am", "every month on the 1st at 9:00"),
+            ("  EVERY   Monday  Evening. ", "every Monday at 18:00"),
+        ] {
+            assert_eq!(said(text, &now()), expected, "{text}");
+        }
+    }
+
+    /// What repeats needs the consent of the user. So it always has to be right which of the two it is.
+    #[test]
+    fn a_single_time_stays_a_single_one_however_somebody_says_it() {
+        const ONCE: [&str; 11] = [
+            "Friday",
+            "on Friday",
+            "next Fri",
+            "this Friday",
+            "Thurs",
+            "tomorrow",
+            "31 January",
+            "January 31",
+            "January 31, 2027",
+            "31 January 2027",
+            "2027-01-31",
+        ];
+        const AGAIN: [&str; 14] = [
+            "Fridays",
+            "on Fridays",
+            "every Friday",
+            "each Friday",
+            "weekly",
+            "weekly on Friday",
+            "every week on Friday",
+            "every day",
+            "daily",
+            "weekdays",
+            "monthly",
+            "monthly on the 15th",
+            "every month on the 1st",
+            "on the 1st of every month",
+        ];
+        let times = [
+            ("", "9:00"),
+            (" at 17:00", "17:00"),
+            (", 17:00", "17:00"),
+            (" at 5 pm", "17:00"),
+            (" 5pm", "17:00"),
+            (" 5 o'clock", "5:00"),
+            (" at noon", "12:00"),
+            (" 0:00", "0:00"),
+            (" morning", "9:00"),
+            (" afternoon at 3", "15:00"),
+            (" evening 8:15", "20:15"),
+        ];
+        let once = ONCE.iter().map(|day| (day, true));
+        for (day, once) in once.chain(AGAIN.iter().map(|day| (day, false))) {
+            for (time, expected) in times {
+                let text = format!("{day}{time}");
+                let when = When::read(&text, &now()).unwrap_or_else(|it| panic!("{text}: {it}"));
+                assert_eq!(when.once, once, "{text}");
+                let next = when.next(now().timestamp()).unwrap();
+                let next = next.to_zoned(now().time_zone().clone());
+                assert_eq!(next.strftime("%-H:%M").to_string(), expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_day_or_time_is_the_next_one() {
+        for (now, text, expected) in [
+            // On a Friday, before and after its time.
+            ("2027-01-01 16:59+01", "Friday at 17:00", "01-01 17:00+01"),
+            ("2027-01-01 17:00+01", "Friday at 17:00", "01-08 17:00+01"),
+            ("2027-01-01 18:00+01", "this Fri 17:00", "01-08 17:00+01"),
+            ("2027-01-01 08:00+01", "Friday", "01-01 09:00+01"),
+            ("2027-01-01 08:00+01", "next Friday", "01-08 09:00+01"),
+            ("2027-01-01 08:00+01", "next Saturday", "01-02 09:00+01"),
+            ("2027-01-01 08:00+01", "Thursday", "01-07 09:00+01"),
+            // Around midnight, at the end of a year.
+            ("2026-12-31 23:59+01", "at midnight", "01-01 00:00+01"),
+            ("2027-01-01 00:00+01", "at midnight", "01-02 00:00+01"),
+            ("2026-12-31 23:59+01", "tomorrow", "01-01 09:00+01"),
+            ("2026-12-31 23:59+01", "Friday at 0:00", "01-01 00:00+01"),
+            ("2026-12-31 23:59+01", "Thursday", "01-07 09:00+01"),
+            ("2026-12-31 23:59+01", "January 1", "01-01 09:00+01"),
+            ("2026-12-31 08:00+01", "December 31", "12-31 09:00+01"),
+            // There's no 2:30 in this night.
+            ("2027-03-27 12:00+01", "Sunday at 2:30", "03-28 03:30+02"),
+            ("2027-03-27 02:30+01", "in a day", "03-28 03:30+02"),
+            ("2027-03-28 01:30+01", "in an hour", "03-28 03:30+02"),
+            // And in this one, there are two of them. The first one counts.
+            ("2027-10-31 02:29+02", "Sunday at 2:30", "10-31 02:30+02"),
+            ("2027-10-31 02:30+02", "Sunday at 2:30", "11-07 02:30+01"),
+            ("2027-10-31 02:30+02", "in an hour", "10-31 02:30+01"),
+        ] {
+            let now: Zoned = format!("{now}[{BERLIN}]").parse().unwrap();
+            let when = When::read(text, &now).unwrap();
+            assert!(when.once, "{text}");
+            let next = when.next(now.timestamp()).unwrap();
+            let next = next.to_zoned(now.time_zone().clone());
+            let next = next.strftime("%m-%d %H:%M%:::z").to_string();
+            assert_eq!(next, expected, "{text} at {now}");
+        }
+    }
+
+    /// The page and the command line show single times like this, and people write it into the field.
+    #[test]
+    fn every_moment_of_the_next_year_can_be_read_again() {
+        for now in [
+            "2026-12-29T18:53:36+01:00[Europe/Berlin]",
+            "2027-10-31T02:15:00+02:00[Europe/Berlin]",
+            "2027-12-31T23:59:59+01:00[Europe/Berlin]",
+            "2028-02-28T00:00:00-05:00[America/New_York]",
+        ] {
+            let now: Zoned = now.parse().unwrap();
+            for day in now.date().series(1.day()).take(365) {
+                for (hour, minute) in [(0, 0), (2, 30), (9, 5), (18, 54), (23, 59)] {
+                    let at = day.at(hour, minute, 0, 0);
+                    let at = at.to_zoned(now.time_zone().clone()).unwrap().timestamp();
+                    if at <= now.timestamp() {
+                        continue;
+                    }
+                    let text = moment(at, &now);
+                    let when = When::read(&text, &now).unwrap_or_else(|it| panic!("{text}: {it}"));
+                    let is = (when.once, when.next(now.timestamp()));
+                    assert_eq!(is, (true, Some(at)), "{text} at {now}");
+                }
+            }
+        }
     }
 
     /// Nobody needs to know which part of what Sepulkit says is only an explanation.
@@ -1457,15 +1891,63 @@ mod tests {
             ),
             ("every day (at) 9:00", "every weekday at 9:00"),
             ("sometimes", "every weekday at 9:00"),
-            ("every day", "every weekday at 9:00"),
+            ("every day at", "every weekday at 9:00"),
             ("every day at noonish", "every weekday at 9:00"),
             ("every day at 25:00", "every weekday at 9:00"),
+            ("every day at 1000000000", "every weekday at 9:00"),
             ("every day at 9:5", "every weekday at 9:00"),
-            ("every 2 days at 9:00", "every weekday at 9:00"),
-            ("Monday at 9:00", "every weekday at 9:00"),
-            ("Thurs at 9:00", "every weekday at 9:00"),
-            ("Tues 9:00", "every weekday at 9:00"),
+            // A number that could be a day, an hour or a year.
+            ("tomorrow 18", "every weekday at 9:00"),
+            ("every evening 8", "every weekday at 9:00"),
+            ("tomorrow evening at 8: 30", "every weekday at 9:00"),
+            ("monthly 8", "every weekday at 9:00"),
+            ("on the 1st of every month 8", "every weekday at 9:00"),
+            ("January 2 18", "every weekday at 9:00"),
+            ("2027-01-31T18", "every weekday at 9:00"),
+            // Once, or again and again?
+            ("Monday and Thursday at 9:00", "every weekday at 9:00"),
+            ("next Fridays", "every weekday at 9:00"),
+            ("Friday evenings", "every weekday at 9:00"),
+            ("today", "`today` needs a time"),
+            ("tonight at 10", "Which hour do you mean by `tonight`?"),
+            ("every night", "Which hour do you mean by `night`?"),
+            ("nightly", "Which hour do you mean by `nightly`?"),
+            ("every morning at 18:00", "`18:00` isn't in the morning"),
+            ("every morning at noon", "every weekday at 9:00"),
+            ("tomorrow evening at 8 am", "`8am` isn't in the evening"),
+            // Noon, or midnight?
+            ("every evening at 12", "`12` isn't in the evening"),
+            ("every morning at 12:30", "`12:30` isn't in the morning"),
+            ("every 2 days", "can't count days or weeks"),
+            ("every other day at 9:00", "can't count days or weeks"),
+            ("every other morning", "can't count days or weeks"),
+            ("every 3 weeks", "can't count days or weeks"),
+            ("every other Monday", "can't count days or weeks"),
+            ("every second Friday", "can't count days or weeks"),
+            // In the morning, or in the evening?
             ("every day at 9 and 10 pm", "am or pm"),
+            ("every hour from 1 to 5 pm", "am or pm"),
+            ("every hour from 9 am to 5", "am or pm"),
+            ("every 30 minutes from 8 to 10 pm", "am or pm"),
+            ("every hour from 8 to midnight", "am or pm"),
+            ("every day at noon and 3", "am or pm"),
+            ("every day at 12 and midnight", "am or pm"),
+            // At the start of that day, or at its end?
+            ("31 December at midnight", "the start or the end"),
+            ("tomorrow at midnight", "the start or the end"),
+            ("Friday at midnight", "the start or the end"),
+            ("today at midnight", "the start or the end"),
+            ("every Friday at noon and midnight", "the start or the end"),
+            ("weekly at midnight", "the start or the end"),
+            (
+                "on the 1st of every month at midnight",
+                "the start or the end",
+            ),
+            ("sometimes at midnight", "every weekday at 9:00"),
+            (
+                "2027-01-31T09:00:00[Middle/Earth]",
+                "time zone \"Middle/Earth\"",
+            ),
             ("every 0 hours from 8:00 to 9:00", "doesn't fit"),
             ("0 9 * * 1 and 3", "every weekday at 9:00"),
             ("0 9 * * 1 and 0 9 31 2 *", "`0 9 31 2 *` never comes"),
@@ -1478,6 +1960,9 @@ mod tests {
             ("every 99999999 hours", "doesn't fit"),
             ("every hour from 18:00 to 8:00", "after the start"),
             ("today at 9:00", "over already"),
+            ("this morning", "over already"),
+            ("this afternoon at 5", "over already"),
+            ("this evening", "over already"),
             ("2028-01-01 at 9:00", "more than a year"),
             ("in 99999999999999999999 minutes", "every weekday at 9:00"),
             ("in 999999999999 hours", "every weekday at 9:00"),
@@ -1486,6 +1971,12 @@ mod tests {
         ] {
             let error = When::read(text, &now()).unwrap_err();
             assert!(error.contains(problem), "{text}: {error}");
+            // Whatever it recommends works, as long as the day isn't over.
+            let morning = "2026-12-29T06:00:00+01:00[Europe/Berlin]".parse().unwrap();
+            let quoted = error.split('`').skip(1).step_by(2);
+            for example in quoted.filter(|quoted| !text.contains(quoted)) {
+                assert!(When::read(example, &morning).is_ok(), "{text}: {example}");
+            }
         }
     }
 

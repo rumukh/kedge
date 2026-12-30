@@ -4,7 +4,7 @@ use ahp_types::{
     common::Uri,
     state::{
         AutomationDefinition, AutomationEntry, AutomationRunLifecycle, AutomationRunOrigin,
-        AutomationRunSummary,
+        AutomationRunSummary, Message,
     },
 };
 use jiff::{SignedDuration, Timestamp, Zoned};
@@ -12,9 +12,9 @@ use sepulkit_link::{
     automations::{
         DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, LeftOut, RunExtra, Standing,
         Waits, describe_to_change, describe_when, is_over, is_single, message, only_time, repeats,
-        standing,
+        set_when, standing,
     },
-    extension::{Cost, grouped},
+    extension::{Cost, MessageExtra, from_meta, grouped},
     when::{self, When},
 };
 use sepulkit_transcript::safe;
@@ -59,7 +59,7 @@ pub fn count<'a>(hosts: impl Iterator<Item = &'a Host>) -> (usize, usize) {
 
 fn runs_in<'a>(host: &'a Host, session: &str) -> impl Iterator<Item = &'a AutomationRunSummary> {
     let all = host.automations.iter().flat_map(|it| &it.entries);
-    let runs = all.flat_map(|entry| &entry.runs);
+    let runs = all.flat_map(|entry| &entry.runs).chain(&host.last_runs);
     runs.filter(move |run| run.primary_session.as_deref() == Some(session))
 }
 
@@ -81,11 +81,35 @@ pub fn last_run(host: &Host, session: &str) -> Option<RunExtra> {
     })
 }
 
+fn is_running(run: &AutomationRunSummary) -> bool {
+    matches!(run.lifecycle, AutomationRunLifecycle::Running(_))
+}
+
 /// Whether the agent works in this session because of an automation.
 pub fn works_in(host: &Host, session: &str) -> bool {
+    runs_in(host, session).any(is_running)
+}
+
+/// Whether what the agent does there right now is for an automation. It doesn't wait for anything.
+pub fn is_at_work_in(host: &Host, session: &str) -> bool {
     let is_at_work =
-        |run: &AutomationRunSummary| matches!(run.lifecycle, AutomationRunLifecycle::Running(_));
+        |run: &AutomationRunSummary| is_running(run) && RunExtra::of(run).waits.is_none();
     runs_in(host, session).any(is_at_work)
+}
+
+/// The name of the automation that this prompt is for.
+pub fn sender(message: &Message, host: &Host) -> String {
+    let extra: MessageExtra = from_meta(message.meta.as_ref()).unwrap_or_default();
+    // It may be from another agent that works for the automation.
+    let work = extra.work.map(|work| work.to_string());
+    let is_its = |run: &AutomationRunSummary| Some(RunExtra::of(run).turn) == work;
+    let mut all = host.automations.iter().flat_map(|it| &it.entries);
+    let entry = all.find(|entry| entry.runs.iter().any(is_its));
+    let name = entry.map_or(&extra.sender, |entry| &entry.definition.title);
+    match safe::title(name) {
+        name if name.trim().is_empty() => "An automation".into(),
+        name => name,
+    }
 }
 
 /// Everything that the page says about one.
@@ -104,14 +128,36 @@ pub struct About {
     pub looked: Option<String>,
     pub last: Option<Last>,
     pub left_out: Option<String>,
+    /// Also its model, if it has one of its own. It can be empty.
     pub costs: String,
     pub is_on: bool,
     /// Whether the user can let it go on. What's only for once can't if its run is at work, or if its time
     /// is over.
     pub can_go_on: bool,
+    /// What the user has to do before anything comes of it again.
+    pub way_out: Option<WayOut>,
     /// Where its agent is at work, or what it waits for.
     pub at_work: Option<SessionKey>,
+    /// Whether it's still there after it has run.
+    pub repeats: bool,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WayOut {
+    /// It has stopped by itself.
+    GoOn,
+    /// It has stopped because this session is archived. Once that isn't so any more, its host lets it go on.
+    Unarchive(SessionKey),
+    /// It has used up its limit.
+    RaiseLimit,
+    /// It shares the one of another automation, and that's used up.
+    GiveLimit,
+}
+
+/// How the host begins if a session is archived in which an automation should go on.
+const ARCHIVED: &str = "Its session is archived.";
+
+const USED_UP: &str = "It has used up what it may use in a day.";
 
 /// Where its runs go, as a sentence.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -158,14 +204,21 @@ fn since(at: Option<Timestamp>, now: &Zoned) -> String {
 /// The state of one that's at work, its note, and what it says about that.
 type Doing = (State, Option<&'static str>, Option<(State, String)>);
 
-fn needs_you(text: &str) -> Doing {
-    let text = Some((State::Asks, text.to_owned()));
-    (State::Asks, Some("needs you"), text)
+fn needs_you(text: String) -> Doing {
+    (State::Asks, Some("needs you"), Some((State::Asks, text)))
 }
 
 /// `state` is only for the text.
 fn works(state: State, text: &str) -> Doing {
     (State::Works, None, Some((state, text.to_owned())))
+}
+
+/// What a host says, with the quotation marks of the window. What a command has printed is at the end, and
+/// stays as it is.
+pub fn said(text: &str) -> String {
+    let end = text.find("exit code").unwrap_or(text.len());
+    let (own, printed) = text.split_at(end);
+    words::curly(own) + printed
 }
 
 /// The first letter of a sentence is a large one.
@@ -199,9 +252,17 @@ impl About {
         });
 
         let (mut at_work, mut can_go_on) = (None, !definition.enabled);
+        let mut way_out = None;
         let (state, note, doing) = match standing(entry) {
             Standing::Stopped(problem) => {
-                let problem = words::sentence(&safe::line(&problem));
+                let session = about.session.as_ref();
+                let archived = session.filter(|_| problem.starts_with(ARCHIVED));
+                can_go_on &= archived.is_none();
+                way_out = match archived {
+                    Some(session) => Some(WayOut::Unarchive(host.key(session))),
+                    None => can_go_on.then_some(WayOut::GoOn),
+                };
+                let problem = words::sentence(&said(&safe::line(&problem)));
                 let problem = Some((State::Failed, problem));
                 (State::Failed, Some("stopped"), problem)
             }
@@ -214,11 +275,11 @@ impl About {
                 let session = session(run).or(place);
                 at_work = session.map(|session| session.key.clone());
                 let what = session.map(|session| session.state);
-                match (waits, what) {
+                let doing = match (waits, what) {
                     (Some(Waits::Turn), Some(State::Asks)) => needs_you(
-                        "It comes next in its session, but there, the agent waits for your answer.",
+                        "It comes next in its session, but there, the agent waits for your answer."
+                            .into(),
                     ),
-                    (Some(Waits::User), _) => needs_you(Waits::User.words()),
                     (Some(Waits::Trouble), Some(State::Failed)) => works(
                         State::Asks,
                         "It can't reach the model at the moment. It tries again by itself.",
@@ -229,9 +290,12 @@ impl About {
                     }
                     (None, Some(State::Asks)) => {
                         let since = since(session.map(|session| session.changed), now);
-                        needs_you(&format!(
-                            "It has been waiting for your answer since {since}, and doesn't start \
-                             again before that."
+                        let comes_again = definition.enabled && repeats(definition);
+                        let until = comes_again
+                            .then_some(" Until you've answered, it doesn't start again.");
+                        needs_you(format!(
+                            "It has been waiting for your answer since {since}.{}",
+                            until.unwrap_or_default()
                         ))
                     }
                     (None, Some(_)) => {
@@ -239,12 +303,30 @@ impl About {
                         works(State::Works, &format!("It has been at work since {since}."))
                     }
                     (None, None) => works(State::Works, "It's about to start."),
-                }
+                };
+                // Whoever has paused it in the meantime sees that, too.
+                let (state, note, text) = doing;
+                let note = match note {
+                    _ if !can_go_on => note,
+                    Some(_) => Some("needs you, paused"),
+                    None => Some("paused"),
+                };
+                (state, note, text)
             }
-            Standing::AtLimit => {
-                let text =
-                    "It has used up what it may use in a day. With a higher limit, it goes on.";
-                (news, None, Some((State::Asks, text.into())))
+            Standing::AtLimit(of) => {
+                way_out = Some(match of {
+                    Some(_) => WayOut::GiveLimit,
+                    None => WayOut::RaiseLimit,
+                });
+                let text = match of {
+                    Some(name) => format!(
+                        "It shares the limit of “{}”, and that's used up for today. With a limit of its \
+                         own, it goes on.",
+                        safe::title(&name)
+                    ),
+                    None => format!("{USED_UP} With a higher limit, it goes on."),
+                };
+                (news, None, Some((State::Asks, text)))
             }
             Standing::Waits => (news, None, None),
             Standing::Paused if is_over(entry, now.timestamp()) => {
@@ -262,7 +344,8 @@ impl About {
         let looked = looked.filter(|at| !has_found(*at));
         let model = definition.session.model.as_ref();
         let model = model.map(|model| host::describe(model, host));
-        let costs = costs(&extra, about.limit);
+        let costs = costs(&extra, about.limit, repeats(definition));
+        let costs = model.into_iter().chain(costs).collect::<Vec<_>>();
         let next = next.filter(|_| state != State::Asks && !is_single(definition));
         Self {
             name: safe::title(&definition.title),
@@ -283,14 +366,35 @@ impl About {
             }),
             now: doing,
             left_out: extra.left_out.as_ref().map(describe_left_out),
-            costs: model
-                .into_iter()
-                .chain([costs])
-                .collect::<Vec<_>>()
-                .join(" · "),
+            costs: costs.join(" · "),
             is_on: definition.enabled,
             can_go_on,
+            way_out,
             at_work,
+            repeats: repeats(definition),
+        }
+    }
+
+    /// What there's to say about it once it has gone by itself, or because somebody else has removed it.
+    pub fn farewell(&self, automation: &str, host: &Host) -> &'static str {
+        let mut runs = host.last_runs.iter();
+        match !self.repeats && runs.any(|run| run.automation == automation) {
+            true => "It's done.",
+            false => "It isn't there any more.",
+        }
+    }
+
+    /// What's still true about it then.
+    pub fn gone(mut self) -> Self {
+        let next = self.place.start.strip_prefix("Next: ");
+        if let Some((_, place)) = next.and_then(|next| next.split_once(", in ")) {
+            self.place.start = format!("In {place}");
+        }
+        Self {
+            state: State::Quiet,
+            note: None,
+            is_on: true,
+            ..self
         }
     }
 }
@@ -309,9 +413,10 @@ impl Place {
             let folders = definition.session.working_directories.iter().flatten();
             let folder = folders.filter_map(|uri| host.paths.folder(uri)).next();
             let folder = folder.as_ref().map(|folder| safe::line(folder.name()));
+            let folder = folder.map(|name| format!("the folder {name}"));
             let folder = folder.unwrap_or_else(|| "your home folder".into());
             return Self {
-                start: format!("{start}a new session in {folder}"),
+                start: format!("{start}{folder}"),
                 session: None,
                 end,
             };
@@ -332,7 +437,7 @@ impl Place {
 }
 
 impl Last {
-    /// `known` is what the page says already about why it has stopped.
+    /// `known` is what the page says already about why it doesn't go on.
     fn new(run: &AutomationRunSummary, known: &str, host: &Host, now: &Zoned) -> Option<Self> {
         let extra = RunExtra::of(run);
         let at = created(run)?;
@@ -341,12 +446,17 @@ impl Last {
             AutomationRunLifecycle::Completed(_) if extra.said.is_empty() => "done".into(),
             AutomationRunLifecycle::Completed(_) => format!("“{}”", safe::line(&extra.said)),
             AutomationRunLifecycle::Cancelled(_) => "it was stopped".into(),
+            AutomationRunLifecycle::Failed(it) if it.error.error_type == "limit" => {
+                match known.contains(USED_UP) {
+                    true => String::new(),
+                    false => "it has stopped at its limit".into(),
+                }
+            }
             AutomationRunLifecycle::Failed(it) => {
-                let problem = words::sentence(&safe::line(&it.error.message));
-                match &*it.error.error_type {
-                    "limit" => "it has stopped at its limit".into(),
-                    _ if known.contains(&problem) => "it has failed".into(),
-                    _ => format!("it has failed. {problem}"),
+                let problem = words::sentence(&said(&safe::line(&it.error.message)));
+                match known.contains(&problem) {
+                    true => String::new(),
+                    false => format!("it has failed. {problem}"),
                 }
             }
             _ => return None,
@@ -368,12 +478,12 @@ impl Last {
         });
         let session = run.primary_session.as_ref();
         let session = session.and_then(|session| host.sessions.get(session));
+        let at = when::moment(at, now) + &late.unwrap_or_default();
         Some(Self {
-            text: format!(
-                "{}{}: {what}",
-                at_the_start(&when::moment(at, now)),
-                late.unwrap_or_default()
-            ),
+            text: match what.is_empty() {
+                true => format!("The last run was {at}."),
+                false => format!("{}: {what}", at_the_start(&at)),
+            },
             session: session.map(|session| session.key.clone()),
         })
     }
@@ -392,37 +502,52 @@ fn describe_left_out(left_out: &LeftOut) -> String {
     format!("It was due {times} {why}. That was left out.")
 }
 
-/// What it has cost, and what it may cost. The user should always see both.
-fn costs(extra: &EntryExtra, limit: Option<u32>) -> String {
-    /// Without the unit.
-    fn number(cost: &Cost) -> String {
-        let words = cost.words();
-        words
-            .rsplit_once(' ')
-            .map_or(words.clone(), |(it, _)| it.to_owned())
+/// What it has cost, and what it may cost. If it only runs once, a day's worth says nothing about that, unless
+/// it has reached its limit.
+fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> Option<String> {
+    let (day, month) = (extra.cost_of_day.as_ref(), extra.cost_of_month.as_ref());
+    let payer = extra.paid_by.as_ref();
+    if payer.is_none() && !repeats && !extra.has_used_up(limit) {
+        return Some(format!("{} so far", month.or(day)?.words()));
     }
-    let limit = limit.map(|limit| grouped(limit as usize));
-    let of_all = match &limit {
-        Some(limit) => format!("at most {limit} a day"),
-        None => "without a limit".into(),
-    };
-    match (&extra.cost_of_day, &extra.cost_of_month) {
-        (None, None) => format!("No credits so far, {of_all}"),
-        (None, Some(month)) => format!("{} in 30 days, {of_all}", month.words()),
-        (Some(day), month) => {
-            let today = match limit {
-                Some(limit) => format!("{} of {limit} credits today", number(day)),
-                None => format!("{} today, {of_all}", day.words()),
-            };
-            match month.as_ref().filter(|month| *month != day) {
-                Some(month) => format!("{today} · {} in 30 days", number(month)),
-                None => today,
-            }
+    let today = day.map_or("0 credits".into(), Cost::words);
+    let own = limit.filter(|_| payer.is_none());
+    let today = match (own, today.rsplit_once(' ')) {
+        (Some(1), Some((number, _))) => format!("{number} of 1 credit"),
+        (Some(limit), Some((number, _))) => {
+            format!("{number} of {} credits", grouped(limit as usize))
         }
-    }
+        _ => today,
+    };
+    let month = month.filter(|month| Some(*month) != day).map(Cost::words);
+    let month = month.as_ref().and_then(|month| month.rsplit_once(' '));
+    let month = month.map(|(number, _)| format!(" · {number} in 30 days"));
+    let end = match (payer, limit) {
+        (Some(payer), _) => format!(", shares the limit of “{}”", safe::title(payer)),
+        (None, Some(_)) => String::new(),
+        (None, None) => ", without a limit".into(),
+    };
+    Some(format!("{today} today{}{end}", month.unwrap_or_default()))
 }
 
-/// What the user can change about one here, the way it's in the fields.
+/// A field of what the user can change about one here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Name,
+    Prompt,
+    When,
+    Look,
+    Limit,
+}
+
+/// What's wrong with one of them, for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mistake {
+    pub field: Field,
+    pub text: String,
+}
+
+/// What's in the fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Texts {
     pub name: String,
@@ -449,36 +574,36 @@ impl Texts {
     }
 
     /// Changes everything that isn't as it was `before`. Whatever the user hasn't touched stays as it is
-    /// now, because somebody else may have changed it in the meantime. The error is for the user.
+    /// now, because somebody else may have changed it in the meantime.
     pub fn apply(
         &self,
         before: &Self,
         definition: &mut AutomationDefinition,
         now: &Zoned,
-    ) -> Result<(), String> {
+    ) -> Result<(), Vec<Mistake>> {
         let changed = |text: &String, before: &String| {
             let text = text.trim();
             (text != before.trim()).then(|| text.to_owned())
         };
-        if let Some(name) = changed(&self.name, &before.name) {
-            definition.title = match name.is_empty() {
-                true => return Err("An automation needs a name.".into()),
-                false => name,
-            };
+        let mut mistakes = Vec::new();
+        let mut wrong = |field, text| mistakes.push(Mistake { field, text });
+        match changed(&self.name, &before.name) {
+            Some(name) if name.is_empty() => {
+                wrong(Field::Name, "An automation needs a name.".into());
+            }
+            Some(name) => definition.title = name,
+            None => {}
         }
-        if let Some(prompt) = changed(&self.prompt, &before.prompt) {
-            definition.message = match prompt.is_empty() {
-                true => return Err("What should the agent do? The prompt is empty.".into()),
-                false => message(&prompt),
-            };
-        }
-        let when = changed(&self.when, &before.when);
-        if when.as_ref().is_some_and(String::is_empty) {
-            return Err(format!("When should it start? {EXAMPLES}"));
+        match changed(&self.prompt, &before.prompt) {
+            Some(prompt) if prompt.is_empty() => {
+                let text = "What should the agent do? The prompt is empty.";
+                wrong(Field::Prompt, text.into());
+            }
+            Some(prompt) => definition.message = message(&prompt),
+            None => {}
         }
         let limit = changed(&self.limit, &before.limit);
         let details = Details {
-            when,
             look: changed(&self.look, &before.look),
             limit: limit.map(|limit| match limit.is_empty() {
                 true => "none".into(),
@@ -486,13 +611,55 @@ impl Texts {
             }),
             ..Details::default()
         };
-        let done = details.apply(definition, now);
-        done.map_err(|problem| {
-            // There are some below the field already.
-            let problem = problem.trim_end_matches(when::EXAMPLES).trim_end();
-            // Texts that are also for the command line have marks around commands and the like.
-            problem.replace('`', "\"")
-        })
+        // The text for the command line also says how to do without one.
+        if details.apply(definition, now).is_err() {
+            let text = "That isn't a limit. It has to be a whole number, such as 200.";
+            wrong(Field::Limit, text.into());
+        }
+        match changed(&self.when, &before.when) {
+            Some(when) if when.is_empty() => {
+                wrong(Field::When, format!("When should it start? {EXAMPLES}"));
+            }
+            Some(when) => {
+                let details = Details {
+                    when: Some(when),
+                    ..Details::default()
+                };
+                if let Err(problem) = details.apply(definition, now) {
+                    // Those for the command line are too long.
+                    let problem = problem.replace(when::EXAMPLES, EXAMPLES);
+                    // The same goes for the marks around a time.
+                    wrong(Field::When, said(&problem.replace('`', "\"")));
+                }
+            }
+            None => {}
+        }
+        match mistakes.is_empty() {
+            true => Ok(()),
+            false => Err(mistakes),
+        }
+    }
+
+    /// What the user had changed about the one from `before`. Everything else is as it is in `now`, because
+    /// somebody else may have changed that since then.
+    pub fn over(self, before: &Self, now: &Self) -> Self {
+        let field = |own: String, before: &str, now: &str| match own.trim() == before.trim() {
+            true => now.to_owned(),
+            false => own,
+        };
+        Self {
+            name: field(self.name, &before.name, &now.name),
+            prompt: field(self.prompt, &before.prompt, &now.prompt),
+            when: field(self.when, &before.when, &now.when),
+            look: field(self.look, &before.look, &now.look),
+            limit: field(self.limit, &before.limit, &now.limit),
+        }
+    }
+
+    /// Whether there's another command that looks first. Its host tries that before it saves anything.
+    pub fn has_new_look(&self, before: &Self) -> bool {
+        let look = self.look.trim();
+        !look.is_empty() && look != before.look.trim()
     }
 
     /// What there's to say about the times in there while the user is still writing them. An error would
@@ -500,15 +667,21 @@ impl Texts {
     pub fn hint(&self, before: &Self, entry: &AutomationEntry, now: &Zoned) -> String {
         let when = self.when.trim();
         let is_new = when != before.when.trim();
+        let mut definition = entry.definition.clone();
         let next = match is_new {
-            true => {
-                let when = When::read(when, now).ok();
-                when.and_then(|when| when.next(now.timestamp()))
-            }
+            true => When::read(when, now).ok().and_then(|when| {
+                set_when(&mut definition, &when, false);
+                when.next(now.timestamp())
+            }),
             false => {
                 let only = only_time(entry).filter(|only| *only > now.timestamp());
                 time(entry.next_run_at.as_deref()).or(only)
             }
+        };
+        // `Monday at 7:00` looks a lot like `every Monday at 7:00`.
+        let start = match is_single(&definition) {
+            true => "Only once",
+            false => "Next",
         };
         // Whoever changes one that has stopped wants it to go on. And if the only run is at work, another
         // time is for another one.
@@ -519,7 +692,7 @@ impl Texts {
             _ => entry.definition.enabled,
         };
         match next {
-            Some(next) if goes_on => format!("Next: {}.", when::moment(next, now)),
+            Some(next) if goes_on => format!("{start}: {}.", when::moment(next, now)),
             Some(next) => {
                 let next = when::moment(next, now);
                 format!("That would be {next}, but it's paused.")
@@ -529,13 +702,12 @@ impl Texts {
     }
 }
 
-const EXAMPLES: &str =
-    "For example: every weekday at 9:00, every 10 minutes, or tomorrow at 18:00.";
+const EXAMPLES: &str = "For example: every Monday at 9:00, Friday at 17:00, in 20 minutes";
 
 #[cfg(test)]
 mod tests {
     use ahp_types::{notifications::PartialSessionSummary, state::AutomationState};
-    use sepulkit_link::automations::define;
+    use sepulkit_link::automations::{AUTOMATIONS, define};
     use serde_json::{Value, json};
 
     use super::*;
@@ -623,7 +795,7 @@ mod tests {
         assert_eq!(about.name, "New issues");
         assert_eq!(about.when, "every weekday at 9:00");
         assert_eq!((about.state, about.note), (State::New, None));
-        let next = "Next: tomorrow at 9:00, in a new session in website";
+        let next = "Next: tomorrow at 9:00, in the folder website";
         assert_eq!((about.place.start.as_str(), about.place.end), (next, None));
         let last = about.last.unwrap();
         let expected = "Today at 9:00: “Three new issues, and one of them is urgent.”";
@@ -642,7 +814,7 @@ mod tests {
         entry.next_run_at = None;
         let about = About::new(&entry, &host(&[]), &now());
         assert_eq!((about.note, about.is_on), (Some("paused"), false));
-        assert_eq!(about.place.start, "In a new session in website");
+        assert_eq!(about.place.start, "In the folder website");
         assert_eq!(about.last.unwrap().session, None, "it was deleted");
     }
 
@@ -674,27 +846,34 @@ mod tests {
     #[test]
     fn whoever_has_to_do_something_sees_what_and_why() {
         let running = [run("running", Some(1), &json!({ "turn": "" }))];
-        let about = |status: u32, own: Value| {
-            let entry = entry("every Monday at 7:00", &running, &own);
+        let about = |status: u32, own: Value, is_on: bool| {
+            let mut entry = entry("every Monday at 7:00", &running, &own);
+            entry.definition.enabled = is_on;
             About::new(&entry, &host(&[status]), &now())
         };
         let left_out = json!({ "leftOut": {
             "count": 2, "last": "2026-12-28T06:00:00Z", "why": "running",
         } });
-        let asks = about(ASKS, left_out);
+        let asks = about(ASKS, left_out, true);
         assert_eq!((asks.state, asks.note), (State::Asks, Some("needs you")));
-        let expected = "It has been waiting for your answer since 9:04, and doesn't start again \
-                        before that.";
+        let expected = "It has been waiting for your answer since 9:04. Until you've answered, it \
+                        doesn't start again.";
         assert_eq!(asks.now.unwrap().1, expected);
-        assert_eq!(asks.place.start, "In a new session in website");
+        assert_eq!(asks.place.start, "In the folder website");
         let expected = "It was due 2 more times while it was still at work. That was left out.";
         assert_eq!(asks.left_out.unwrap(), expected);
         assert_eq!(asks.at_work.unwrap().session, "ahp-session:/1");
 
-        let works = about(WORKS, json!({}));
+        let works = about(WORKS, json!({}), true);
         assert_eq!((works.state, works.note), (State::Works, None));
         assert_eq!(works.now.unwrap().1, "It has been at work since 9:00.");
         assert!(!works.can_go_on, "it's on");
+        // An answer isn't enough for one that somebody has paused.
+        let asks = about(ASKS, json!({}), false);
+        assert_eq!(asks.note, Some("needs you, paused"));
+        let expected = "It has been waiting for your answer since 9:04.";
+        assert_eq!(asks.now.unwrap().1, expected);
+        assert_eq!(about(WORKS, json!({}), false).note, Some("paused"));
 
         let failed = [run("failed", Some(1), &json!({ "turn": "" }))];
         let about = |why: &str| {
@@ -715,15 +894,19 @@ mod tests {
         let last = "Today at 9:00: it has failed. There's no such folder.";
         assert_eq!(stopped.last.unwrap().text, last);
         // It only says the same thing once.
+        let when = "The last run was today at 9:00.";
         let stopped =
             about("It has failed 3 times in a row. The last time: There's no such folder.");
-        assert_eq!(stopped.last.unwrap().text, "Today at 9:00: it has failed");
+        assert_eq!(stopped.last.unwrap().text, when);
+        let (_, why) = about("There's no model called \"gpt\"").now.unwrap();
+        assert_eq!(why, "There's no model called “gpt”.");
 
         let own = json!({ "isAtLimit": true, "costOfDay": credits(200.0),
                           "costOfMonth": credits(200.0) });
         let mut halted = run("failed", Some(1), &json!({ "turn": "" }));
         halted["lifecycle"]["error"]["errorType"] = "limit".into();
-        let full = entry("every hour", &[halted], &own);
+        let halted = [halted];
+        let full = entry("every hour", &halted, &own);
         let full = About::new(&full, &host(&[FAILED]), &now());
         assert!(
             full.now
@@ -731,11 +914,65 @@ mod tests {
                 .1
                 .ends_with("With a higher limit, it goes on.")
         );
+        assert_eq!(full.last.unwrap().text, when);
+        let the_day_after = entry("every hour", &halted, &json!({}));
+        let the_day_after = About::new(&the_day_after, &host(&[FAILED]), &now());
         assert_eq!(
-            full.last.unwrap().text,
+            the_day_after.last.unwrap().text,
             "Today at 9:00: it has stopped at its limit"
         );
-        assert_eq!(full.costs, "200 of 200 credits today");
+    }
+
+    /// `limit` is for one that repeats, and `payer` is the automation whose limit it shares.
+    #[test]
+    fn what_it_costs_always_has_the_same_form() {
+        let costs = |day: Option<f64>, month: Option<f64>, limit: Option<u32>, payer: Value| {
+            let own = json!({
+                "costOfDay": day.map(credits), "costOfMonth": month.map(credits), "paidBy": payer,
+            });
+            let mut entry = entry("every hour", &[], &own);
+            let extra = DefinitionExtra {
+                limit,
+                ..DefinitionExtra::of(&entry.definition)
+            };
+            extra.put_into(&mut entry.definition);
+            About::new(&entry, &host(&[]), &now()).costs
+        };
+        let (none, limit) = (Value::Null, Some(1_200));
+        for (day, month, limit, payer, expected) in [
+            (None, None, limit, &none, "0 of 1,200 credits today"),
+            (
+                Some(6.0),
+                Some(6.0),
+                limit,
+                &none,
+                "6 of 1,200 credits today",
+            ),
+            (
+                None,
+                Some(94.2),
+                limit,
+                &none,
+                "0 of 1,200 credits today · 94 in 30 days",
+            ),
+            (Some(1.02), None, Some(1), &none, "1.02 of 1 credit today"),
+            (
+                Some(6.0),
+                Some(94.2),
+                None,
+                &none,
+                "6 credits today · 94 in 30 days, without a limit",
+            ),
+            (
+                Some(6.0),
+                Some(6.0),
+                limit,
+                &json!("Nightly"),
+                "6 credits today, shares the limit of “Nightly”",
+            ),
+        ] {
+            assert_eq!(costs(day, month, limit, payer.clone()), expected);
+        }
     }
 
     #[test]
@@ -763,7 +1000,6 @@ mod tests {
         assert_eq!(session.unwrap().1, "Session 1");
         assert_eq!(end, Some("but only if this prints something new:"));
         assert_eq!(about.looked.unwrap(), "Looked today at 18:52: nothing new.");
-        assert_eq!(about.costs, "No credits so far, without a limit");
         assert_eq!(
             about.state,
             State::Quiet,
@@ -804,11 +1040,6 @@ mod tests {
         let (note, text) = about("turn", Some(1), ASKS);
         assert_eq!(note, needs_you);
         assert!(text.ends_with("the agent waits for your answer."), "{text}");
-        // It couldn't even get its prompt.
-        for session in [None, Some(1)] {
-            let (note, text) = about("user", session, FAILED);
-            assert_eq!((note, text.as_str()), (needs_you, Waits::User.words()));
-        }
         let (note, text) = about("trouble", Some(1), FAILED);
         assert_eq!(note, None);
         assert!(text.starts_with("It can't reach the model"), "{text}");
@@ -826,8 +1057,23 @@ mod tests {
         let about = |entry: &AutomationEntry| About::new(entry, &host(&[WORKS]), &now());
         let calm = about(&entry);
         assert_eq!(calm.when, "tomorrow at 18:00");
-        assert_eq!(calm.place.start, "In a new session in website");
-        assert_eq!(calm.costs, "No credits so far, at most 200 a day");
+        assert_eq!(calm.place.start, "In the folder website");
+        // A day's worth says nothing about a single run, until that has used it up.
+        assert_eq!(calm.costs, "");
+        let used = |cost: f64| {
+            let mut own = at("2026-12-30T17:00:00Z");
+            own["costOfDay"] = credits(cost);
+            about(&self::entry("tomorrow at 18:00", &[], &own)).costs
+        };
+        assert_eq!(used(6.0), "6 credits so far");
+        assert_eq!(used(200.0), "200 of 200 credits today");
+        // It's another one that has used up all of it.
+        let mut own = at("2026-12-30T17:00:00Z");
+        (own["isAtLimit"], own["paidBy"]) = (true.into(), "Nightly".into());
+        let shared = about(&self::entry("tomorrow at 18:00", &[], &own));
+        let (why, costs) = (shared.now.unwrap().1, shared.costs);
+        assert!(why.starts_with("It shares the limit of “Nightly”"), "{why}");
+        assert_eq!(costs, "0 credits today, shares the limit of “Nightly”");
 
         // Also while it's paused. AHP doesn't say then when it would come next.
         (entry.definition.enabled, entry.next_run_at) = (false, None);
@@ -881,6 +1127,8 @@ mod tests {
         assert_eq!(entry.definition, old);
         // An agent gives it another name in the meantime.
         entry.definition.title = "Issues".into();
+        texts.when = "Monday at 7:00".into();
+        assert_eq!(hint(&texts, &entry), "Only once: Monday at 7:00.");
         texts.when = "every Monday at 7:00 ".into();
         texts.limit = String::new();
         assert_eq!(hint(&texts, &entry), "Next: Monday at 7:00.");
@@ -888,11 +1136,11 @@ mod tests {
         let about = About::new(&entry, &host(&[]), &now());
         assert_eq!(about.name, "Issues");
         assert_eq!(about.when, "every Monday at 7:00");
-        assert_eq!(about.costs, "No credits so far, without a limit");
+        assert_eq!(about.costs, "0 credits today, without a limit");
         assert_eq!(entry.definition.message, old.message);
 
         // While somebody writes, there's no reason to complain.
-        texts.when = "every Mon".into();
+        texts.when = "every Mo".into();
         assert_eq!(hint(&texts, &entry), EXAMPLES);
         entry.definition.enabled = false;
         texts.when = "every hour".into();
@@ -910,15 +1158,71 @@ mod tests {
             let mut definition = old.clone();
             texts.apply(&before, &mut definition, &now()).unwrap_err()
         };
-        assert!(problem(|it| it.name = " ".into()).contains("a name"));
-        assert!(problem(|it| it.prompt.clear()).contains("is empty"));
-        assert!(problem(|it| it.when.clear()).contains("When should it start?"));
-        let error = problem(|it| it.when = "every Mon".into());
-        assert_eq!(
-            error,
-            "\"every Mon\" isn't a time that Sepulkit understands."
+        assert_eq!(problem(|it| it.name = " ".into())[0].field, Field::Name);
+        assert_eq!(problem(|it| it.prompt.clear())[0].field, Field::Prompt);
+        let empty = problem(|it| it.when.clear());
+        assert!(
+            empty[0]
+                .text
+                .starts_with("When should it start? For example:")
         );
-        assert!(problem(|it| it.limit = "a lot".into()).contains("isn't a limit"));
+        // Whoever has got two of them wrong sees both at once.
+        let both = problem(|it| {
+            it.when = "every Mo".into();
+            it.limit = "a lot".into();
+        });
+        let fields: Vec<_> = both.iter().map(|it| it.field).collect();
+        assert_eq!(fields, [Field::Limit, Field::When]);
+        let expected = format!("“every Mo” isn't a time that Sepulkit understands. {EXAMPLES}");
+        assert_eq!(both[1].text, expected);
+    }
+
+    /// What could only fail isn't offered.
+    #[test]
+    fn one_that_is_stuck_says_how_it_goes_on() {
+        let way_out = |own: Value| {
+            let mut entry = entry("every hour", &[], &own);
+            entry.definition.enabled = own["problem"].is_null();
+            let extra = DefinitionExtra {
+                session: Some("ahp-session:/1".into()),
+                ..DefinitionExtra::of(&entry.definition)
+            };
+            extra.put_into(&mut entry.definition);
+            About::new(&entry, &host(&[READ]), &now()).way_out
+        };
+        assert_eq!(way_out(json!({})), None);
+        let broken = json!({ "problem": "It has failed 3 times in a row." });
+        assert_eq!(way_out(broken), Some(WayOut::GoOn));
+        let archived = "Its session is archived. Once it's out of the archive, this goes on.";
+        let session = host(&[READ]).key("ahp-session:/1");
+        let expected = Some(WayOut::Unarchive(session));
+        assert_eq!(way_out(json!({ "problem": archived })), expected);
+        let full = json!({ "isAtLimit": true });
+        assert_eq!(way_out(full), Some(WayOut::RaiseLimit));
+        let shared = json!({ "isAtLimit": true, "paidBy": "Nightly" });
+        assert_eq!(way_out(shared), Some(WayOut::GiveLimit));
+    }
+
+    #[test]
+    fn what_others_have_changed_stays_when_texts_come_back() {
+        let texts = |name: &str, when: &str, look: &str| Texts {
+            name: name.into(),
+            when: when.into(),
+            look: look.into(),
+            ..Texts::default()
+        };
+        let before = texts("News", "every hour", "echo news");
+        let own = texts("News", "every hour ", "exit 3");
+        let now = texts("News", "every day at 8:00", "echo more");
+        let expected = texts("News", "every day at 8:00", "exit 3");
+        assert_eq!(own.over(&before, &now), expected);
+    }
+
+    #[test]
+    fn what_a_command_has_printed_stays_as_it_is() {
+        let text = r#""Look" isn't saved. It ended with exit code 3. No "x"."#;
+        let expected = r#"“Look” isn't saved. It ended with exit code 3. No "x"."#;
+        assert_eq!(said(text), expected);
     }
 
     fn all(entries: Vec<AutomationEntry>) -> Update {
@@ -936,6 +1240,39 @@ mod tests {
             entry("every hour", &[], &stopped),
         ]));
         assert_eq!(count([&here, &here].into_iter()), (4, 2));
+    }
+
+    /// The agent of a run may have asked another one for something.
+    #[test]
+    fn a_prompt_for_a_run_has_the_name_of_its_automation() {
+        let work = "01a2c7f0-cc14-70cd-9528-f53e7b63f6b8";
+        let mut here = host(&[WORKS]);
+        let runs = [run("running", Some(1), &json!({ "turn": work }))];
+        here.take(all(vec![entry("every hour", &runs, &json!({}))]));
+        let name = |own: Value| {
+            let message = json!({
+                "text": "Look", "origin": { "kind": "agent" }, "_meta": { "sepulkit": own },
+            });
+            sender(&serde_json::from_value(message).unwrap(), &here)
+        };
+        assert_eq!(name(json!({ "sender": "Nightly" })), "Nightly");
+        let other = json!({ "sender": "Another session", "work": work });
+        assert_eq!(name(other), "New issues");
+        assert_eq!(name(json!({})), "An automation");
+    }
+
+    /// Until then, its agent can do something for the user.
+    #[test]
+    fn nobody_is_at_work_on_a_run_that_waits_for_a_command() {
+        let is_at_work = |own: &Value| {
+            let mut here = host(&[WORKS]);
+            let runs = [run("running", Some(1), own)];
+            here.take(all(vec![entry("every hour", &runs, &json!({}))]));
+            assert!(works_in(&here, "ahp-session:/1"));
+            is_at_work_in(&here, "ahp-session:/1")
+        };
+        assert!(is_at_work(&json!({ "turn": "" })));
+        assert!(!is_at_work(&json!({ "turn": "", "waits": "command" })));
     }
 
     #[test]
@@ -960,5 +1297,34 @@ mod tests {
         let changes = changes.into();
         here.take(Update::SessionChanged { session, changes });
         assert_eq!(words(&here), None);
+    }
+
+    /// The host takes it out of the list as soon as it's done, and the notification comes a moment later.
+    #[test]
+    fn a_reminder_that_is_gone_has_still_said_something() {
+        let mut here = host(&[NEW]);
+        let said = json!({ "turn": "", "said": "Call Anna." });
+        let runs = [run("completed", Some(1), &said)];
+        here.take(all(vec![entry("tomorrow at 18:00", &runs, &json!({}))]));
+        let gone = here.automations.as_ref().unwrap().entries[0].clone();
+        let about = About::new(&gone, &here, &now());
+        let farewell = |about: &About, host: &Host| about.farewell(&gone.resource, host);
+        assert_eq!(farewell(&about, &here), "It isn't there any more.");
+        let gone = json!({ "type": "automation/removed", "resource": gone.resource });
+        let gone = json!({ "channel": AUTOMATIONS, "action": gone, "serverSeq": 1 });
+        here.take(Update::Changed(serde_json::from_value(gone).unwrap()));
+        assert_eq!(count([&here].into_iter()), (0, 0));
+        let run = last_run(&here, "ahp-session:/1").unwrap();
+        assert_eq!(run.said, "Call Anna.");
+        assert_eq!(farewell(&about, &here), "It's done.");
+        // Somebody has removed this one, and it doesn't come again.
+        let repeats = About {
+            repeats: true,
+            ..about
+        };
+        assert_eq!(farewell(&repeats, &here), "It isn't there any more.");
+        let entry = entry("every day at 9:00", &[], &json!({}));
+        let gone = About::new(&entry, &here, &now()).gone();
+        assert_eq!(gone.place.start, "In the folder website");
     }
 }

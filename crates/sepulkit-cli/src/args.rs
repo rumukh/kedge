@@ -793,7 +793,8 @@ pub enum AutomationCommand {
         name: String,
         /// When it runs: `every weekday at 9:00`, `every 20 minutes`, `every Monday and Friday at 8:00 and
         /// 17:00`, `on the 1st of every month at 7:00`, `in 2 hours`, `tomorrow at 18:00`, or a cron
-        /// expression such as `*/15 9-17 * * 1-5`.
+        /// expression such as `*/15 9-17 * * 1-5`. `Friday at 17:00` is only the next one. Without a time,
+        /// it's 9:00.
         #[arg(long)]
         when: String,
         #[command(flatten)]
@@ -845,8 +846,8 @@ pub enum AutomationCommand {
     },
     /// Let one go on that was paused or has stopped.
     ///
-    /// If it's only for once and its run couldn't begin or has reached the limit, that run goes on now. If
-    /// its only time is over, it needs another one.
+    /// If it's only for once and its run has failed, couldn't begin or has reached the limit, that run goes
+    /// on now. If its only time is over, it needs another one.
     Resume {
         #[arg(help = AUTOMATION_HELP)]
         automation: String,

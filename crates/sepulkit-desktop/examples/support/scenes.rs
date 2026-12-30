@@ -158,7 +158,14 @@ fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
 fn open_change(automation: &str, frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     open(frame, window, cx);
     let key = Key::new(&HostId::here(), automation);
-    Change::open(frame.hosts(), &WeakEntity::new_invalid(), &key, window, cx);
+    Change::open(
+        frame.hosts(),
+        &WeakEntity::new_invalid(),
+        &key,
+        false,
+        window,
+        cx,
+    );
 }
 
 /// Two versions for the page with the settings. The folder goes with the result.
@@ -599,6 +606,48 @@ const SCENES: &[Scene] = &[
             open_change("ahp-automation:/the-release-build", frame, window, cx);
         },
         typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "automations-stuck",
+        updates: || with(finished(), [world::stuck_automations()]),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
+        name: "automation-waits",
+        updates: || {
+            with(
+                host(),
+                [
+                    world::sessions(8),
+                    world::session("Drafts survive a crash", world::details(true, 104_000)),
+                    world::chat(&world::before_a_run()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "automation-at-work",
+        updates: || {
+            with(
+                host(),
+                [
+                    world::sessions(8),
+                    world::session("Drafts survive a crash", world::details(true, 104_000)),
+                    world::chat(&world::in_a_run()),
+                ],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "Also mention the new menu",
         keys: &[],
     },
     Scene {

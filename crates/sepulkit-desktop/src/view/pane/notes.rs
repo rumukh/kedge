@@ -1,7 +1,7 @@
 //! How the [notes](Note) about a session look, and what can be done about them.
 
 use gpui_kit::{
-    AppContext as _, Context, Div, IntoElement as _, ParentElement as _, Styled as _, Window,
+    App, AppContext as _, Context, Div, ParentElement as _, Styled as _, Svg, Window,
     component::{
         ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -9,7 +9,7 @@ use gpui_kit::{
     div,
 };
 
-use super::Pane;
+use super::{Hint, Pane, composer::NEW_AUTOMATION};
 use crate::{
     note::Note,
     view::{
@@ -19,8 +19,37 @@ use crate::{
     },
 };
 
+fn hide(id: (&'static str, usize)) -> Button {
+    let hide = Button::new(id).small().ghost();
+    hide.icon(Icon::Close.in_button()).tooltip("Hide this")
+}
+
+fn line(icon: Svg, text: String, buttons: Vec<Button>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .w_full()
+        .mb(cx.space(0.5))
+        .px(cx.space(0.8))
+        .py(cx.space(0.55))
+        .flex()
+        .items_center()
+        .gap(cx.space(0.6))
+        .rounded(theme.radius_lg)
+        .bg(theme.muted)
+        .text_size(cx.small())
+        .child(icon)
+        .child(div().flex_1().min_w_0().child(text))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .gap(cx.space(0.4))
+                .children(buttons),
+        )
+}
+
 impl Pane {
-    pub(super) fn all_notes(&self, cx: &gpui_kit::App) -> Vec<Note> {
+    pub(super) fn all_notes(&self, cx: &App) -> Vec<Note> {
         if self.start.is_some() {
             return Vec::new();
         }
@@ -38,7 +67,7 @@ impl Pane {
         notes.into_iter().filter(is_shown).collect()
     }
 
-    pub(super) fn ask_for_trust(&mut self, cx: &gpui_kit::App) {
+    pub(super) fn ask_for_trust(&mut self, cx: &App) {
         if self.trust.is_none() {
             let mut notes = self.all_notes(cx).into_iter();
             self.trust = notes.find(|note| matches!(note, Note::Untrusted(_)));
@@ -54,9 +83,15 @@ impl Pane {
                 .map(|problem| Note::Failed(problem.into())),
         );
         let notes = notes.into_iter().enumerate();
+        let notes = notes.map(|(index, note)| self.show_note(index, note, cx));
+        let mut notes: Vec<Div> = notes.collect();
+        if self.hint == Some(Hint::Above) {
+            let icon = Icon::Clock.show(cx.space(1.1), cx.quiet());
+            let hide = hide(("hide-hint", 0));
+            let hide = hide.on_click(cx.listener(|this, _, _, cx| this.end_automation(cx)));
+            notes.push(line(icon, NEW_AUTOMATION.into(), vec![hide], cx));
+        }
         notes
-            .map(|(index, note)| self.show_note(index, note, cx))
-            .collect()
     }
 
     fn show_note(&self, index: usize, note: Note, cx: &mut Context<Self>) -> Div {
@@ -104,36 +139,13 @@ impl Pane {
             Note::Incomplete(_) | Note::Instructions(_) | Note::Failed(_) => {
                 let hidden = note.clone();
                 vec![
-                    Button::new(("hide", index))
-                        .small()
-                        .ghost()
-                        .icon(Icon::Close.in_button())
-                        .tooltip("Hide this")
+                    hide(("hide", index))
                         .on_click(cx.listener(move |this, _, _, cx| this.hide(&hidden, cx))),
                 ]
             }
             Note::Coming(_) => Vec::new(),
         };
-        div()
-            .w_full()
-            .mb(cx.space(0.5))
-            .px(cx.space(0.8))
-            .py(cx.space(0.55))
-            .flex()
-            .items_center()
-            .gap(cx.space(0.6))
-            .rounded(theme.radius_lg)
-            .bg(theme.muted)
-            .text_size(cx.small())
-            .child(icon.show(cx.space(1.1), color).into_any_element())
-            .child(div().flex_1().min_w_0().child(text))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap(cx.space(0.4))
-                    .children(buttons),
-            )
+        line(icon.show(cx.space(1.1), color), text, buttons, cx)
     }
 
     fn hide(&mut self, note: &Note, cx: &mut Context<Self>) {

@@ -422,6 +422,13 @@ pub struct GiveWork {
     /// one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_new: bool,
+    /// See [`MessageExtra::work`]. If that one has reached its limit, the answer says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Uuid>,
+    /// The call of the agent that this comes from, see [`CALL_MARK`](crate::CALL_MARK). Whatever becomes of
+    /// this has the right of whoever has set that going.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<Uuid>,
 }
 
 /// Under [`META`] in the parameters of `createSession`.
@@ -747,6 +754,11 @@ pub struct SessionExtra {
     /// Missing if the user has started it, or if nobody knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<Starter>,
+    /// The names of the prompts that only go on once the user wants that, because they've stopped the agent,
+    /// or it has failed. Others don't care about that, so a turn may be running all the same. Missing in
+    /// lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     /// Only other agents have asked for what's new here, and they wait for it themselves. So no device
     /// rings when it's done, only if something has failed or if the agent asks something.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -887,11 +899,15 @@ pub enum ImportClient {
 pub struct MessageExtra {
     /// The name of the agent, the automation or the extension.
     pub sender: String,
+    /// If it's from an agent that works for an automation: the ID of the prompt with which that has begun.
+    /// So this belongs to the same run, and it counts for its limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Uuid>,
 }
 
 impl MessageExtra {
-    /// Under this, `sender` is in there. Only the host says who that is.
-    pub const SENDER: &str = "sender";
+    /// Under these, the fields are in there. Only the host and agents can say that.
+    pub const FIELDS: [&str; 2] = ["sender", "work"];
 }
 
 /// Under [`META`] in an attachment that's an image: its size in pixels, if the host knows it. Then a

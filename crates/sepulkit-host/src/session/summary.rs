@@ -62,14 +62,19 @@ pub struct Marks {
     /// While a run is going on: whether the user had read everything before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_before_run: Option<bool>,
-    /// The same for the archive.
+    /// The user has put it into the archive, and it's only in the list for a run. If that has nothing to
+    /// say, it goes back there.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archived_before_run: bool,
+    /// The same, but there's something to see, so it stays in the list. The user hasn't said that they want it
+    /// there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub brought_back: bool,
     /// If the user hadn't read everything before the last run, and that one has said nothing new.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unseen: Option<Unseen>,
-    /// Nobody needs this session any more. But something still goes on in its background, and the archive
-    /// would end that.
+    /// Nobody needs this session any more. But something still goes on here, maybe in the background, and the
+    /// archive would end that.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archive_later: bool,
     /// The agent that has started this session, if it was one.
@@ -101,6 +106,9 @@ pub struct Unseen {
     /// What the session needed them for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub need: Option<Need>,
+    /// The run has failed since then, but it goes on by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_outage: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

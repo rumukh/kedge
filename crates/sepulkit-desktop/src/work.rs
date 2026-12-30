@@ -79,6 +79,13 @@ impl When {
         }
     }
 
+    pub fn other(self) -> Self {
+        match self {
+            Self::Now => Self::Later,
+            Self::Later => Self::Now,
+        }
+    }
+
     fn kind(self) -> PendingMessageKind {
         match self {
             Self::Now => PendingMessageKind::Steering,
@@ -174,7 +181,8 @@ impl Link {
 
 /// Automations.
 impl Link {
-    /// Starts one now, whatever its times say.
+    /// Starts one now, whatever its times say. If there's no connection, it doesn't start later either: by then,
+    /// nobody expects it any more, and it costs something.
     pub async fn run_automation(&self, automation: &str) -> Done {
         let params = RunAutomationParams {
             channel: AUTOMATIONS.into(),
@@ -182,9 +190,8 @@ impl Link {
             request_id: Uuid::now_v7().to_string(),
             meta: None,
         };
-        self.request::<Value>("runAutomation", params)
-            .await
-            .map(drop)
+        let done = self.request_now::<Value>("runAutomation", params).await;
+        done.map(drop)
     }
 
     /// If it gets another command that looks first, that one looks right away, and nothing has changed if
@@ -212,6 +219,8 @@ impl Link {
             action,
             // The user wants it, and not an agent.
             session: None,
+            work: None,
+            call: None,
         };
         let done = self.request::<Value>(CHANGE_AUTOMATION, params).await;
         done.map(drop)

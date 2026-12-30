@@ -16,7 +16,7 @@ use ahp_types::{
     },
 };
 use sepulkit_link::{
-    AGENT_MARK, SESSION_MARK,
+    AGENT_MARK, CALL_MARK, SESSION_MARK, WORK_MARK,
     client::Event,
     extension::{
         self, CONTEXT_TIER, Chain, DEFAULT_CONTEXT, FromAgent, GIVE_WORK, GiveWork, HOST,
@@ -65,13 +65,28 @@ pub fn own_session() -> Option<String> {
     Some(Talk::new(&format!("ahp-session:/{id}")).session)
 }
 
+/// The run of an automation that this program was started for, if it was.
+pub fn own_work() -> Option<Uuid> {
+    env::var(WORK_MARK).ok()?.parse().ok()
+}
+
+/// The call of an agent that has started this program, if it was one.
+pub fn own_call() -> Option<Uuid> {
+    env::var(CALL_MARK).ok()?.parse().ok()
+}
+
 /// Before an agent gives work to another one, its host has to agree, because this has to end somewhere.
 /// Returns who it is, for whoever gets the work. `None` if it's the user.
 pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
     let Some(channel) = own_session() else {
         return Ok(None);
     };
-    let wish = GiveWork { channel, is_new };
+    let wish = GiveWork {
+        channel,
+        is_new,
+        work: own_work(),
+        call: own_call(),
+    };
     if link.there().is_none() {
         return link.request(GIVE_WORK, wish).await.map(Some);
     }
@@ -494,8 +509,10 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
     }
     // This counts, so it comes last.
     if let Some(from) = giver(link, false).await? {
+        // Another device doesn't know any runs from here.
+        let work = own_work().filter(|_| link.there().is_none());
         let sender = from.starter.title;
-        message["_meta"] = json!(extension::to_meta(&MessageExtra { sender }));
+        message["_meta"] = json!(extension::to_meta(&MessageExtra { sender, work }));
     }
     let action = match prompt.steers {
         true => json!({
@@ -517,6 +534,11 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
     let is_waiting = waiting(chat).iter().any(|it| it.id == prompt.id);
     Ok(match prompt.steers {
         _ if !is_waiting || chat.active_turn.is_none() => None,
+        // Only the user can say that somebody else's work may stop.
+        true if is_agent() => Some(
+            "The agent gets this before it starts anything else. If it's at work for somebody else, that \
+             comes first.",
+        ),
         true => Some("The agent gets this before it starts anything else."),
         false => Some("The agent gets this when it's done."),
     })

@@ -19,7 +19,7 @@ use std::{
 
 use async_trait::async_trait;
 use sepulkit_core::{
-    id::SessionId,
+    id::{PromptId, SessionId},
     message::Part,
     tool::{Background, CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
 };
@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    AGENT_MARK, AutomationCall, KnownAutomations, SESSION_MARK, ZONE_MARK, arguments, call_check,
-    failure,
+    AGENT_MARK, AutomationCall, CALL_MARK, KnownAutomations, SESSION_MARK, WORK_MARK, ZONE_MARK,
+    arguments, call_check, failure,
     irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
     paths,
     process::{self, End, Finished, Limit, Paused, Stop, Variables, Watch},
@@ -618,6 +618,7 @@ struct Call {
     session: SessionId,
     session_folder: PathBuf,
     time_zone: Option<String>,
+    work: Option<PromptId>,
     state: State,
 }
 
@@ -649,6 +650,7 @@ impl Call {
             session: place.session,
             session_folder: place.folder.clone(),
             time_zone: place.time_zone.clone(),
+            work: place.work,
             state: state.and_then(Result::ok).unwrap_or_default(),
         })
     }
@@ -672,6 +674,8 @@ impl Call {
         variables.insert(AGENT_MARK.into(), Some("1".into()));
         variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
         variables.insert(ZONE_MARK.into(), self.time_zone.clone());
+        variables.insert(WORK_MARK.into(), self.work.map(|work| work.to_string()));
+        variables.insert(CALL_MARK.into(), Some(command.call.to_string()));
         let shell_command = Command {
             text: &self.command,
             folder: self.folder(),

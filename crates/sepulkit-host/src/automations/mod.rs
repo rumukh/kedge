@@ -20,7 +20,7 @@ mod show;
 mod wish;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -31,10 +31,11 @@ use ahp_types::state::AutomationDefinition;
 use jiff::Timestamp;
 use sepulkit_core::{
     agent::{FailureKind, TurnEnd},
-    id::{GrantId, PromptId},
+    id::{GrantId, PromptId, SessionId},
 };
+use sepulkit_import::Source;
 use sepulkit_link::{save, when};
-use sepulkit_store::StoreError;
+use sepulkit_store::{SessionInfo, StoreError};
 use sepulkit_tools::Commands;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -51,8 +52,9 @@ use uuid::Uuid;
 
 pub use self::{
     check::Check,
-    machine::{End, News, Why},
-    wish::{change, run_now},
+    machine::{Cost, End, News, Reached, Whereabouts, Why},
+    show::subscribe,
+    wish::{Agent, change, may_go_on, run_now},
 };
 use self::{
     machine::{Action, Automation, Event, MOST_RUNS, Machine, Run},
@@ -101,16 +103,18 @@ pub struct Automations {
     messages: tokio::sync::Mutex<UnboundedReceiver<Message>>,
     /// What clients see.
     pub shown: Catalogue,
-    /// The runs that aren't over, and those that can go on because they've failed. Every session asks
-    /// this about each of its turns.
-    active: Mutex<HashMap<PromptId, Active>>,
+    /// All runs by their prompts. Every session asks this about each turn that belongs to one.
+    runs: Mutex<HashMap<PromptId, Known>>,
     looks: Semaphore,
 }
 
-#[derive(Clone, Copy)]
-struct Active {
+struct Known {
     run: Uuid,
+    by: Option<GrantId>,
     is_over: bool,
+    /// How much its automation may still use today, and what happens then. `None` if there's no limit.
+    left: Option<(u64, Reached)>,
+    costs: Vec<Cost>,
 }
 
 enum Message {
@@ -139,14 +143,17 @@ enum Refused {
 #[derive(Clone)]
 pub struct Reporter {
     run: Uuid,
+    from: SessionId,
     to: UnboundedSender<Message>,
 }
 
 impl Reporter {
     pub fn send(&self, news: News) {
-        let run = self.run;
+        let (run, from) = (self.run, Some(self.from));
         // If nobody is there, the host is about to end, and the next one asks.
-        let _ = self.to.send(Message::Tell(Event::Heard { run, news }));
+        let _ = self
+            .to
+            .send(Message::Tell(Event::Heard { run, from, news }));
     }
 }
 
@@ -160,7 +167,7 @@ impl Automations {
             to_owner,
             messages: tokio::sync::Mutex::new(messages),
             shown: Catalogue::default(),
-            active: Mutex::default(),
+            runs: Mutex::default(),
             looks: Semaphore::new(MOST_LOOKS),
         }
     }
@@ -174,21 +181,53 @@ impl Automations {
         self.commands.tell_check(Arc::new(check));
     }
 
-    fn active(&self) -> MutexGuard<'_, HashMap<PromptId, Active>> {
-        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    fn runs(&self) -> MutexGuard<'_, HashMap<PromptId, Known>> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whoever wants to tell something about this prompt, if it's from a run that isn't over or may go
-    /// on.
-    pub fn reporter(&self, prompt: PromptId) -> Option<Reporter> {
-        let run = self.active().get(&prompt)?.run;
+    /// Whoever wants to know what this session has to tell about this prompt, if it's the one of a run.
+    pub fn reporter(&self, prompt: PromptId, from: SessionId) -> Option<Reporter> {
+        let run = self.runs().get(&prompt)?.run;
         let to = self.to_owner.clone();
-        Some(Reporter { run, to })
+        Some(Reporter { run, from, to })
+    }
+
+    /// Whether the run with this prompt may not cost anything more today. See [`Catalogue::wait`] for
+    /// whoever needs to be sure.
+    pub fn limit_of(&self, prompt: PromptId) -> Option<Reached> {
+        self.limit_with(prompt, &[])
+    }
+
+    /// The same for a session that knows what its turns have cost for that run. Maybe the automation doesn't
+    /// know all of it.
+    pub fn limit_with(&self, prompt: PromptId, costs: &[Cost]) -> Option<Reached> {
+        let now = self.now();
+        let runs = self.runs();
+        let known = runs.get(&prompt)?;
+        let (left, limit) = known.left.as_ref()?;
+        let more = costs.iter().map(|new| {
+            let mut counted = known.costs.iter();
+            let counted = counted.find(|it| (it.session, it.turn) == (new.session, new.turn));
+            new.cost.saturating_sub(counted.map_or(0, |it| it.cost))
+        });
+        (more.sum::<u64>() >= *left && now < limit.until).then(|| limit.clone())
+    }
+
+    /// With which right the run with this prompt works. Whoever does something for it has the same.
+    pub fn right_of(&self, prompt: PromptId) -> Option<GrantId> {
+        self.runs().get(&prompt)?.by
     }
 
     /// Whether this prompt is from a run that isn't over.
     pub fn is_under_way(&self, prompt: PromptId) -> bool {
-        self.active().get(&prompt).is_some_and(|run| !run.is_over)
+        self.runs().get(&prompt).is_some_and(|run| !run.is_over)
+    }
+
+    /// Where the session with this name is from now on.
+    pub fn has_moved(&self, session: &str, to: Whereabouts) {
+        let session = session.to_owned();
+        let event = Event::Moved { session, to };
+        let _ = self.to_owner.send(Message::Tell(event));
     }
 
     /// Nobody has this right any more. Returns the names of what stops because of that.
@@ -304,10 +343,12 @@ impl Owner {
             let count = others.len();
             tracing::warn!(count, "some automations are from a newer version");
         }
+        let mut machine = Machine::new(known, saved.gone);
+        machine.share_limits(host.automations.now());
         Self {
             host,
             path,
-            machine: Machine::new(known, saved.gone),
+            machine,
             others,
             waiting: VecDeque::new(),
             asked: std::time::Instant::now(),
@@ -317,6 +358,24 @@ impl Owner {
     async fn go_on(&mut self) {
         self.show();
         self.take(Event::Started).await;
+        self.look_into_archive().await;
+    }
+
+    /// Some have stopped because their sessions are in the archive. If one isn't there any more, its session
+    /// says so, but the last host may have died before that was saved.
+    async fn look_into_archive(&mut self) {
+        let sessions = self.machine.all.iter();
+        let sessions = sessions.filter_map(Automation::archived_session);
+        let sessions: BTreeSet<String> = sessions.map(str::to_owned).collect();
+        for session in sessions {
+            let (host, name) = (self.host.clone(), session.clone());
+            let place = spawn_blocking(move || whereabouts(&host, &name)).await;
+            if let Ok(Some(to)) = place
+                && to != Whereabouts::InArchive
+            {
+                self.waiting.push_back(Event::Moved { session, to });
+            }
+        }
     }
 
     /// How long to wait for something to happen. `None` means as long as it takes.
@@ -349,7 +408,10 @@ impl Owner {
             self.asked = std::time::Instant::now();
             let mut actions = Vec::new();
             self.machine.all.iter().for_each(|it| it.ask(&mut actions));
-            actions.iter().for_each(|action| self.act(action));
+            actions
+                .iter()
+                .for_each(|action| self.act(&self.machine, action));
+            self.look_into_archive().await;
         }
     }
 
@@ -363,8 +425,9 @@ impl Owner {
                 machine = before;
                 continue;
             };
+            // Some sessions are only known since what couldn't be saved.
             let halts = actions.iter().filter(|it| matches!(it, Action::Halt(..)));
-            halts.for_each(|action| self.act(action));
+            halts.for_each(|action| self.act(&machine, action));
         }
     }
 
@@ -394,7 +457,7 @@ impl Owner {
                 let _ = answer.send(done);
             }
             Message::Find(id, answer) => {
-                let found = self.machine.find(&id).filter(|it| !it.is_removed);
+                let found = self.machine.find(&id).filter(|it| it.is_visible());
                 let _ = answer.send(found.cloned().map(Box::new));
             }
             Message::TakeBack(grant, answer) => {
@@ -452,37 +515,44 @@ impl Owner {
             self.machine = next;
         }
         self.show();
-        actions.iter().for_each(|action| self.act(action));
+        actions
+            .iter()
+            .for_each(|action| self.act(&self.machine, action));
         Ok(())
     }
 
     fn show(&self) {
-        let runs = self.machine.all.iter().flat_map(|it| &it.runs);
-        let active = runs.filter_map(|run| {
-            let is_over = run.ended.is_some();
-            let active = Active {
-                run: run.id,
-                is_over,
-            };
-            (!is_over || run.may_go_on()).then_some((run.prompt, active))
-        });
-        *self.host.automations.active() = active.collect();
         let (hub, now) = (&self.host.hub, self.host.automations.now());
+        let known = self.machine.all.iter().flat_map(|it| {
+            let left = it.left(now);
+            it.runs.iter().map(move |run| {
+                let known = Known {
+                    run: run.id,
+                    by: run.by,
+                    is_over: run.ended.is_some(),
+                    left: left.clone(),
+                    costs: run.costs.clone(),
+                };
+                (run.prompt, known)
+            })
+        });
+        *self.host.automations.runs() = known.collect();
         self.host
             .automations
             .shown
             .update(hub, &self.machine.all, now);
     }
 
-    fn act(&self, action: &Action) {
+    /// `machine` is the state from which that follows.
+    fn act(&self, machine: &Machine, action: &Action) {
         tracing::debug!(?action, "an automation goes on");
         let find = |id: &str, run: Uuid| {
-            let it = self.machine.find(id)?;
+            let it = machine.find(id)?;
             Some((it, it.run(run)?))
         };
         match action {
             Action::Look(id, look) => {
-                if let Some(it) = self.machine.find(id) {
+                if let Some(it) = machine.find(id) {
                     let (host, it, look) = (self.host.clone(), it.clone(), *look);
                     self.host.work.spawn(async move {
                         let printed = wish::look_again(&host, &it).await;
@@ -506,19 +576,43 @@ impl Owner {
                     self.start_run(it, run);
                 }
             }
-            Action::Ask(id, run) => self.tell_session(find(id, *run), What::HowIsIt),
-            Action::Resume(id, run) => {
-                let found = find(id, *run);
-                let plan = found.and_then(|(it, _)| it.plan.as_ref());
-                let brings_back = plan.is_some_and(|plan| plan.once);
-                self.tell_session(found, What::Resume { brings_back });
+            Action::Ask(id, run) => {
+                if let Some((_, run)) = find(id, *run) {
+                    for session in run.helpers.iter().copied().chain([run.home()]) {
+                        self.give(session, run, What::HowIsIt);
+                    }
+                }
             }
-            Action::GiveUp(id, run) => self.tell_session(find(id, *run), What::GiveUp),
+            Action::Resume(id, run) => {
+                if let Some((it, run)) = find(id, *run)
+                    && let Some(plan) = &it.plan
+                {
+                    let (name, brings_back) = (plan.name.clone(), plan.once);
+                    self.give(run.home(), run, What::Resume { name, brings_back });
+                }
+            }
+            Action::GiveUp(id, run) => {
+                if let Some((_, run)) = find(id, *run) {
+                    self.give(run.home(), run, What::GiveUp);
+                }
+            }
             Action::Halt(id, run) => {
-                let found = find(id, *run);
-                let plan = found.and_then(|(it, _)| it.plan.as_ref());
-                if let Some(plan) = plan {
-                    self.tell_session(found, What::Halt(machine::at_limit(plan)));
+                if let Some((it, run)) = find(id, *run)
+                    && let Some(limit) = it.reached_limit(self.host.automations.now())
+                {
+                    for session in run.sessions() {
+                        self.give(session, run, What::Halt(limit.clone()));
+                    }
+                }
+            }
+            Action::Lift(id, run) => {
+                if let Some((it, run)) = find(id, *run)
+                    && let Some(plan) = &it.plan
+                {
+                    for session in &run.halted {
+                        let name = it.goes_on_with(run).then(|| plan.name.clone());
+                        self.give(*session, run, What::Lift { name });
+                    }
                 }
             }
             Action::TidyUp { session } => {
@@ -536,7 +630,7 @@ impl Owner {
         let (Some(plan), Some(prompt)) = (&it.plan, prompt::of(it, run)) else {
             return;
         };
-        let reporter = self.reporter(run);
+        let reporter = self.reporter(run, run.home());
         let memory = self.host.remembered.get();
         let model = plan.model.as_ref();
         let model = model.map(|it| models::choose(it, &memory.models, memory.long_context()));
@@ -562,17 +656,11 @@ impl Owner {
             prompt: Box::new(prompt),
             new,
         };
-        self.give(run, what, reporter);
+        self.give(run.home(), run, what);
     }
 
-    fn tell_session(&self, found: Option<(&Automation, &Run)>, what: What) {
-        if let Some((_, run)) = found {
-            self.give(run, what, self.reporter(run));
-        }
-    }
-
-    fn give(&self, run: &Run, what: What, reporter: Reporter) {
-        let (session, prompt) = (names::session_id(&run.session), run.prompt);
+    fn give(&self, session: SessionId, run: &Run, what: What) {
+        let (prompt, reporter) = (run.prompt, self.reporter(run, session));
         let by = run.by.filter(|_| what.begins_work());
         let job = RunJob {
             prompt,
@@ -583,9 +671,13 @@ impl Owner {
         self.host.sessions.send(&self.host, session, job);
     }
 
-    fn reporter(&self, run: &Run) -> Reporter {
+    fn reporter(&self, run: &Run, from: SessionId) -> Reporter {
         let to = self.host.automations.to_owner.clone();
-        Reporter { run: run.id, to }
+        Reporter {
+            run: run.id,
+            from,
+            to,
+        }
     }
 }
 
@@ -602,42 +694,58 @@ fn read(path: &Path) -> io::Result<Saved> {
     })
 }
 
-/// How a turn has ended, for the automation that has started it.
-pub fn end_of(end: &TurnEnd) -> End {
+/// How a turn has ended, for the automation that has started it. `None` if the device that wanted it is
+/// locked out, see [`News::TakenBack`].
+pub fn end_of(end: &TurnEnd) -> Option<End> {
     let failed = |why, message: &str| End::Failed {
         why,
         message: message.to_owned(),
     };
-    match end {
-        // Then the user has taken over.
-        TurnEnd::Completed | TurnEnd::Steered => End::Completed,
-        TurnEnd::Stopped | TurnEnd::Unfinished => End::Cancelled,
+    Some(match end {
+        TurnEnd::TakenBack => return None,
+        TurnEnd::Completed => End::Completed,
+        // Whoever steers it has taken over.
+        TurnEnd::Steered | TurnEnd::Stopped | TurnEnd::Unfinished => End::Cancelled,
         TurnEnd::Refused => failed(Why::Other, "The model declined to go on."),
         TurnEnd::Failed(failure) => {
             let why = match failure.kind {
-                FailureKind::Connection | FailureKind::Unavailable | FailureKind::RateLimited => {
-                    Why::Outage
-                }
+                kind if kind.is_outage() => Why::Outage,
                 FailureKind::Limit => Why::Limit,
                 _ => Why::Other,
             };
             failed(why, &failure.message)
         }
-    }
+    })
 }
 
-/// How an answer starts, in one line.
+/// How an answer starts, in one line. "Two new issues:" alone says little, so what comes next belongs to it.
 pub fn first_line(answer: &str) -> String {
-    let lines = answer.lines().map(|line| {
-        let line = line.trim_start_matches(['#', '>', '-', '*', ' ']);
-        line.replace("**", "").trim().to_owned()
-    });
-    let line = lines.into_iter().find(|line| !line.is_empty());
-    let line = line.unwrap_or_default();
+    let lines = answer.lines().map(without_marks);
+    let mut lines = lines.filter(|line| !line.is_empty() && !line.starts_with("```"));
+    let mut line = lines.next().unwrap_or_default();
+    // The head of a table says nothing either.
+    if line.ends_with(':')
+        && let Some(next) = lines.next().filter(|next| !next.starts_with('|'))
+    {
+        line = format!("{line} {next}");
+    }
     match line.char_indices().nth(LONGEST_SAID) {
         Some((end, _)) => format!("{}…", line[..end].trim_end()),
         None => line,
     }
+}
+
+/// Without the marks of Markdown. `#12` is an issue and no heading.
+fn without_marks(line: &str) -> String {
+    let mut line = line.trim();
+    loop {
+        let (marks, rest) = line.split_once(' ').unwrap_or((line, ""));
+        if marks.is_empty() || marks.contains(|it| !"#>-*".contains(it)) {
+            break;
+        }
+        line = rest.trim_start();
+    }
+    line.replace("**", "").trim().to_owned()
 }
 
 /// Where a session works that an automation wakes. If it does so only once, it may be archived, see
@@ -646,14 +754,40 @@ pub fn first_line(answer: &str) -> String {
 fn folder_of(host: &Host, session: &str, once: bool) -> Result<Result<PathBuf, String>, String> {
     let reader = host.store.read(names::session_id(session));
     match reader.and_then(|reader| reader.info()) {
-        Ok(info) if !once && Marks::of(&info).archived == Some(true) => Err(ARCHIVED.into()),
+        Ok(info) if !once && is_archived(&info, &Marks::of(&info)) => Err(ARCHIVED.into()),
         Ok(info) => Ok(Ok(info.folder)),
         Err(StoreError::NotFound) => Err(DELETED.into()),
         Err(error) => Ok(Err(error.to_string())),
     }
 }
 
-pub const ARCHIVED: &str = "Its session is archived.";
+/// `None` if nobody can tell now. Blocks.
+fn whereabouts(host: &Host, session: &str) -> Option<Whereabouts> {
+    let reader = host.store.read(names::session_id(session));
+    match reader.and_then(|reader| reader.info()) {
+        Ok(info) => {
+            let marks = Marks::of(&info);
+            Some(if marks.brought_back {
+                Whereabouts::BroughtBack
+            } else if marks.archived_before_run || is_archived(&info, &marks) {
+                Whereabouts::InArchive
+            } else {
+                Whereabouts::InList
+            })
+        }
+        Err(StoreError::NotFound) => Some(Whereabouts::Nowhere),
+        Err(_) => None,
+    }
+}
+
+/// Also if that was in the program that it comes from.
+fn is_archived(info: &SessionInfo, marks: &Marks) -> bool {
+    marks.is_archived(info, Source::of(info).as_ref())
+}
+
+pub const ARCHIVED: &str = "Its session is archived. Once it's out of the archive, this goes on.";
+pub const BROUGHT_BACK: &str = "You had archived its session. That's back in the list now, but this only goes on \
+                                if you say so.";
 pub const DELETED: &str = "Its session was deleted.";
 
 #[cfg(test)]
@@ -668,6 +802,14 @@ mod tests {
                 "**CI is red.** It's the test for",
                 "CI is red. It's the test for",
             ),
+            (
+                "Two new issues since yesterday:\n\n- **#12** Flickers\n- #13",
+                "Two new issues since yesterday: #12 Flickers",
+            ),
+            ("It fails:\n```\nerror: no", "It fails: error: no"),
+            ("Today:\n\n| Issue | Title |\n|---|---|", "Today:"),
+            ("Two new issues:\n", "Two new issues:"),
+            ("---\n> - #12 flickers", "#12 flickers"),
             ("", ""),
         ] {
             assert_eq!(first_line(answer), line);

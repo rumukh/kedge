@@ -1,11 +1,12 @@
 //! Prompts that wait: which ones there are, when the agent gets them, and what can be done with
 //! them.
 
-use ahp_types::state::PendingMessage;
+use ahp_types::state::{Message, MessageKind, PendingMessage};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Svg, Window,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -14,8 +15,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
+use sepulkit_link::extension::{MessageExtra, from_meta};
+
 use super::{Pane, When};
 use crate::{
+    automations,
     outbox::Sending,
     view::{commands, icon::Icon, look::Look as _},
     words,
@@ -40,6 +44,12 @@ impl Waiting {
             focus: cx.focus_handle(),
         }
     }
+}
+
+/// Whether this is for the run of an automation, and not for the user.
+pub(super) fn is_for_run(message: &Message) -> bool {
+    let extra: Option<MessageExtra> = from_meta(message.meta.as_ref());
+    message.origin.kind == MessageKind::Automation || extra.is_some_and(|it| it.work.is_some())
 }
 
 /// What the user does with them.
@@ -166,6 +176,11 @@ impl Pane {
         self.try_to(change, cx);
     }
 
+    /// Whether it only goes on once the user says so: they've stopped the agent, or it has failed.
+    fn is_held(&self, waiting: &PendingMessage, cx: &App) -> bool {
+        self.extra(cx).held.contains(&waiting.id)
+    }
+
     /// After a stop or a failure, prompts wait until the user says so.
     fn start_waiting(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(PendingMessage { id, message, .. }) = self.settled(id, cx) else {
@@ -206,7 +221,7 @@ impl Pane {
         });
         for ((name, line), when, note) in sending.collect::<Vec<_>>() {
             let index = rows.len();
-            let row = self.waiting_line(when, line.into(), cx);
+            let row = self.waiting_line(self.sign(when, cx), line.into(), cx);
             let row = row.child(self.note(note, cx));
             rows.push(self.sending_prompt(index, name, row, selected == Some(index), cx));
         }
@@ -257,11 +272,8 @@ impl Pane {
         Some(list.children(rows))
     }
 
-    fn waiting_line(&self, when: When, text: SharedString, cx: &App) -> Div {
-        let icon = match when {
-            When::Now => Icon::Send,
-            When::Later => Icon::Later,
-        };
+    /// `start` is what comes before its text.
+    fn waiting_line(&self, start: impl IntoElement, text: SharedString, cx: &App) -> Div {
         div()
             .h(cx.space(2.0))
             .flex_none()
@@ -269,8 +281,40 @@ impl Pane {
             .flex()
             .items_center()
             .gap(cx.space(0.6))
-            .child(icon.show(cx.space(1.0), cx.quiet()))
+            .child(start)
             .child(div().flex_1().min_w_0().truncate().child(text))
+    }
+
+    fn sign(&self, when: When, cx: &App) -> Svg {
+        let icon = match when {
+            When::Now => Icon::Send,
+            When::Later => Icon::Later,
+        };
+        icon.show(cx.space(1.0), cx.quiet())
+    }
+
+    /// The same if it isn't the user's own. A screen reader also says when it comes.
+    fn sign_of_automation(
+        &self,
+        index: usize,
+        message: &Message,
+        note: &str,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        let name = automations::sender(message, self.host(cx));
+        div()
+            .id(("automation", index))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(format!("An automation, “{name}”: {note}"))
+            .flex_none()
+            .max_w(cx.space(14.0))
+            .flex()
+            .items_center()
+            .gap(cx.space(0.6))
+            .text_color(cx.quiet())
+            .child(Icon::Clock.show(cx.space(1.0), cx.quiet()))
+            .child(div().min_w_0().truncate().child(name))
     }
 
     fn note(&self, text: SharedString, cx: &App) -> Div {
@@ -352,9 +396,12 @@ impl Pane {
             .tab_stop(false)
             .icon(icon.in_button())
             .tooltip(tooltip)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                work(this, &name, window, cx);
+                // After the first click of two, this button does something else, or it belongs to another one.
+                if click.click_count() == 1 {
+                    work(this, &name, window, cx);
+                }
             }))
     }
 
@@ -371,12 +418,18 @@ impl Pane {
     ) -> AnyElement {
         let new = self.new_version(waiting);
         let when = new.map_or(When::of(waiting.kind), |new| new.when);
-        let is_working = self.turn(cx).is_some();
+        let (is_held, has_turn) = (self.is_held(waiting, cx), self.turn(cx).is_some());
+        let goes_on = has_turn && !is_held;
+        let is_for_run = is_for_run(&waiting.message);
         let is_changing = self.editor.read(cx).changing() == Some(&*waiting.id);
         let note: SharedString = match (when, new) {
             (_, Some(new)) if new.is_slow() => self.on_its_way(new, cx),
             _ if is_changing => "you're changing it".into(),
-            _ if !is_working => "waits for you".into(),
+            _ if is_for_run && is_held => "waits until you say how it goes on".into(),
+            _ if is_for_run && !has_turn => "starts by itself".into(),
+            _ if !goes_on => "waits for you".into(),
+            (When::Now, _) if is_for_run => "comes before anything else".into(),
+            (When::Later, _) if is_for_run => "comes after this turn".into(),
             (When::Now, _) => "before anything else".into(),
             (When::Later, _) => "after this turn".into(),
         };
@@ -404,7 +457,7 @@ impl Pane {
             })
         });
         let switch = match when {
-            _ if !is_working => button("start", (Icon::Send, "Send it"), |this, id, _, cx| {
+            _ if !goes_on => button("start", (Icon::Send, "Send it"), |this, id, _, cx| {
                 this.start_waiting(id, cx);
             }),
             When::Now => {
@@ -446,7 +499,14 @@ impl Pane {
             }
         });
         let theme = cx.theme();
-        self.waiting_line(when, line.into(), cx)
+        let sign = match is_for_run {
+            true => {
+                let sign = self.sign_of_automation(index, &waiting.message, &note, cx);
+                sign.into_any_element()
+            }
+            false => self.sign(when, cx).into_any_element(),
+        };
+        self.waiting_line(sign, line.into(), cx)
             .id(("waiting", index))
             .when(is_changing, |row| row.text_color(cx.quiet()))
             .map(|row| match is_selected {

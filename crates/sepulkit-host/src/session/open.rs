@@ -4,7 +4,7 @@
 //! gets, so that all copies stay the same.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -36,7 +36,7 @@ use sepulkit_core::{
         Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal, Taken,
         TurnEnd,
     },
-    id::{ExecutionId, GrantId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{self, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
@@ -62,7 +62,7 @@ use super::{
     work::{self, Asking, Running},
 };
 use crate::{
-    branches, customizations,
+    automations, branches, customizations,
     handover::{Business, RunningCall},
     history,
     host::Host,
@@ -154,8 +154,14 @@ pub struct Open {
     wake: Option<Wake>,
     /// Over what goes on in the background.
     pub watch: Watch,
-    /// If the last thing here is from an automation.
-    pub open_run: Option<OpenRun>,
+    /// The runs of automations that something in here is for.
+    pub open_runs: Vec<OpenRun>,
+    /// Which one of them the last turn is for.
+    pub work: Option<PromptId>,
+    /// Those that have reached their limit.
+    pub halts: BTreeMap<PromptId, automations::Reached>,
+    /// What the last reply has cost, all in all, if that was for a run.
+    pub new_cost: Option<(PromptId, automations::Cost)>,
     pub reports: Inbox,
 }
 
@@ -311,12 +317,15 @@ impl Open {
             scratch: None,
             wake: None,
             watch: Watch::default(),
-            open_run: None,
+            open_runs: Vec::new(),
+            work: None,
+            halts: BTreeMap::new(),
+            new_cost: None,
             reports,
             host,
             agent,
         };
-        open.open_run = open.find_run()?;
+        open.find_runs();
         open.state.customizations = Some(open.read_instructions());
         open.look_at_gauges();
         open.state.meta = open.meta();
@@ -350,11 +359,15 @@ impl Open {
     /// Whether the user may come back to this conversation soon.
     fn keeps_cache(&self) -> bool {
         let is_archived = self.is_archived() || self.marks.chat_archived;
-        self.host.choices.keeps_cache() && !is_archived && !self.is_only_for_run()
+        // The agent of a run may also have started it.
+        let is_for_run =
+            self.is_only_for_run() || self.work.is_some() && self.marks.started_by.is_some();
+        self.host.choices.keeps_cache() && !is_archived && !is_for_run
     }
 
     /// The same for something that nobody waits for.
     pub fn report(&mut self, mut input: Input) {
+        self.lift_old_limits();
         let mut ended = None;
         // If the agent has given it up already, nobody waits for it any more.
         if let Input::ReplyFailed { request, error } = &mut input
@@ -463,6 +476,9 @@ impl Open {
         });
         let lost: Vec<_> = lost.collect();
         tracing::info!(session = %self.id, ?under_way, "a device may not do this any more");
+        // Otherwise, a run that has only been waiting would just be over.
+        let prompts = under_way.iter().flat_map(|it| &it.prompts);
+        prompts.for_each(|prompt| self.tell(*prompt, automations::News::TakenBack));
         let input = Input::TakeBack(grants);
         match stops {
             true => self.interrupt(input),
@@ -488,6 +504,7 @@ impl Open {
 
     /// Passes on what a client wants, and shows what follows from it.
     pub fn pass_on(&mut self, input: Input) -> Result<Accepted, Trouble> {
+        self.lift_old_limits();
         if !self.save_again() {
             // The agent's answer would get lost, so this has to be clear before.
             let running = self.agent.agent().turn();
@@ -630,6 +647,7 @@ impl Open {
             scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
             time_zone: self.marks.zone.clone(),
+            work: self.agent.agent().work_of_turn().flatten(),
             trusted_folder: self.host.remembered.trusted_folder(&self.folder),
             state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
@@ -679,7 +697,10 @@ impl Open {
         let is_held = self.agent.agent().is_on_hold();
         match handover.holds(&memory, self.id) {
             true if !is_held => self.report(Input::Hold),
-            false if is_held => self.report(Input::Release),
+            false if is_held => {
+                self.look_at_limits();
+                self.report(Input::Release);
+            }
             _ => {}
         }
     }
@@ -1051,22 +1072,21 @@ impl Open {
             self.watch.has_news();
         }
         self.show_waiting_first(&mut events);
-        let mut events = events.into_iter();
-        while let Some(event) = events.next() {
+        for event in events {
             match &event {
                 Event::TurnStarted {
                     turn,
-                    model,
                     message,
+                    model,
                     extra,
-                    after,
+                    work,
                     ..
                 } => {
                     self.model.clone_from(&model.model);
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
-                    self.turn_starts(*turn, message, extra, after);
-                    self.note_who_waits(message, extra);
+                    self.turn_starts(*turn, extra, *work);
+                    self.note_who_waits(message, extra, *work);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),
@@ -1092,7 +1112,11 @@ impl Open {
                 self.set_read(false);
             }
             if starts {
-                self.want_back();
+                let is_users = match &event {
+                    Event::TurnStarted { extra, .. } => !prompts::is_from_agent(extra),
+                    _ => true,
+                };
+                self.want_back(is_users);
             }
             let title = match &event {
                 Event::TurnStarted { message, .. } if self.agent.info().title.is_empty() => {
@@ -1110,7 +1134,7 @@ impl Open {
                 }
             }
             let ended = match &event {
-                Event::TurnEnded { turn, end, .. } => Some((*turn, end.clone())),
+                Event::TurnEnded { end, .. } => Some(end.clone()),
                 _ => None,
             };
             self.tell_automation(&event);
@@ -1123,16 +1147,8 @@ impl Open {
             for action in show.event(event) {
                 self.tell_chat(action);
             }
-            if let Some((turn, end)) = ended {
-                // If something in the background had ended just before that, the next one starts in the
-                // same step.
-                let mut later = events.as_slice().iter();
-                let next = later.find_map(|event| match event {
-                    Event::TurnStarted { after, .. } => Some(after.as_slice()),
-                    _ => None,
-                });
-                self.turn_has_ended(turn, &end, next.unwrap_or_default());
-                self.tell_waiting_runs();
+            if let Some(end) = ended {
+                self.turn_has_ended(&end);
             }
             if let Some(title) = title
                 && let Err(error) = self.agent.set_title(title)
@@ -1140,7 +1156,8 @@ impl Open {
                 tracing::warn!(session = %self.id, %error, "couldn't save a title");
             }
         }
-        self.look_at_run();
+        self.look_at_runs();
+        self.look_at_new_cost();
     }
 
     /// If nothing is running, a prompt starts at once. But a client that has added it to the
@@ -1170,6 +1187,8 @@ impl Open {
                     delivery: prompts::delivery(asked.kind),
                     model,
                     extra: extra.clone(),
+                    work: None,
+                    from_agent: false,
                     by: None,
                     ended: None,
                     silent: None,
@@ -1484,6 +1503,7 @@ impl Open {
             folder_missing: self.is_folder_missing,
             import,
             started_by: self.marks.started_by.clone(),
+            held: self.held(),
             for_agents: self.marks.for_agents,
             allows_all: self.marks.allow_all.map(|said| said.on),
             context: self.gauges.context,
@@ -1493,6 +1513,14 @@ impl Open {
             time_zone: self.marks.zone.clone(),
             background: self.in_background(),
         })
+    }
+
+    /// The names of the prompts that only go on if the user wants that.
+    fn held(&self) -> Vec<String> {
+        let agent = self.agent.agent();
+        let is_held = |it: &&Prompt| !it.delivery.is_note() && agent.is_broken_off(it.work);
+        let held = agent.waiting().iter().filter(is_held);
+        held.map(|it| prompts::name(it.id, &it.extra)).collect()
     }
 
     /// Whether the user has to choose another one first.
@@ -1519,10 +1547,16 @@ impl Open {
     }
 
     /// Somebody goes on with a session that was archived in the program that it comes from. So it
-    /// isn't archived any more, and everyone gets to know that.
-    fn want_back(&mut self) {
+    /// isn't archived any more, and everyone gets to know that. What repeats there only goes on if that's the
+    /// user.
+    fn want_back(&mut self, is_users: bool) {
         if self.is_archived() && self.marks.archived.is_none() {
+            self.marks.brought_back = !is_users;
             self.set_archived(false);
+            self.tell_automations(match is_users {
+                true => automations::Whereabouts::InList,
+                false => automations::Whereabouts::BroughtBack,
+            });
         }
     }
 }

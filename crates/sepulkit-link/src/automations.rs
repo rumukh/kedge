@@ -24,6 +24,7 @@ use ahp_types::{
 use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
+use uuid::Uuid;
 
 use crate::{
     extension::{Cost, from_meta, to_meta},
@@ -121,9 +122,14 @@ pub struct EntryExtra {
     pub cost_of_day: Option<Cost>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_of_month: Option<Cost>,
-    /// It has used up what it may use in a day. So it doesn't run any more today.
+    /// It has used up what it may use in a day, or it shares a limit that's used up. So it doesn't run any
+    /// more today.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_at_limit: bool,
+    /// The name of the automation whose agent has set it up by itself. That one pays for it, and they share
+    /// its limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_by: Option<String>,
     /// When it's due, if that's a single time. AHP's `nextRunAt` doesn't say so while it's paused, and
     /// not after that either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +139,12 @@ pub struct EntryExtra {
 impl EntryExtra {
     pub fn of(entry: &AutomationEntry) -> Self {
         from_meta(entry.meta.as_ref()).unwrap_or_default()
+    }
+
+    /// Whether it has used up its own `limit`, and not only one that it shares.
+    pub fn has_used_up(&self, limit: Option<u32>) -> bool {
+        let used = self.cost_of_day.as_ref().map_or(0, |cost| cost.nanos);
+        limit.is_some_and(|limit| used >= u64::from(limit) * 1_000_000_000)
     }
 }
 
@@ -191,9 +203,6 @@ pub struct RunExtra {
 pub enum Waits {
     /// The agent of its session is still busy with something else. The run comes after that.
     Turn,
-    /// Somebody has stopped the agent of its session, or it has failed, and prompts are waiting there. They
-    /// only go on when the user wants that.
-    User,
     /// Its agent has left something in the background, and goes on when that has ended.
     Command,
     /// Something is out of order, such as the connection to the model. It tries again by itself.
@@ -207,10 +216,6 @@ impl Waits {
     pub fn words(self) -> &'static str {
         match self {
             Self::Turn => "It comes next in its session, after what the agent is doing there now.",
-            Self::User => {
-                "It waits for you: in its session, the agent was stopped or has failed, and prompts are \
-                 waiting there."
-            }
             Self::Command => {
                 "Its agent waits for a command in the background, and goes on by itself when that has \
                  ended."
@@ -240,6 +245,14 @@ pub struct ChangeAutomation {
     /// The session of the agent that wants this. Missing if it's the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Uri>,
+    /// If that agent works for an automation, see
+    /// [`MessageExtra::work`](crate::extension::MessageExtra::work). What it sets up without a question counts for
+    /// that one, too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Uuid>,
+    /// See [`GiveWork::call`](crate::extension::GiveWork::call).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<Uuid>,
 }
 
 /// What Sepulkit adds to AHP's `runAutomation`.
@@ -249,6 +262,12 @@ pub struct RunWish {
     /// The session of the agent that wants this. Missing if it's the user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Uri>,
+    /// See [`ChangeAutomation::work`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Uuid>,
+    /// See [`ChangeAutomation::call`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -398,8 +417,9 @@ pub enum Standing<'a> {
     Stopped(String),
     /// A run isn't over yet.
     Works(&'a AutomationRunSummary),
-    /// It doesn't run any more today, because it has used up what it may use in a day.
-    AtLimit,
+    /// It doesn't run any more today, because it has used up what it may use in a day. If it shares the limit
+    /// of another one and still has something left of its own, this is the name of that one.
+    AtLimit(Option<String>),
     /// It waits for its time.
     Waits,
     /// Somebody has paused it, or its last time is over.
@@ -418,7 +438,11 @@ pub fn standing(entry: &AutomationEntry) -> Standing<'_> {
     match entry.runs.iter().find(is_running) {
         Some(run) => Standing::Works(run),
         None if !entry.definition.enabled => Standing::Paused,
-        None if extra.is_at_limit => Standing::AtLimit,
+        None if extra.is_at_limit => {
+            let limit = DefinitionExtra::of(&entry.definition).limit;
+            let is_own = extra.has_used_up(limit);
+            Standing::AtLimit(extra.paid_by.filter(|_| !is_own))
+        }
         None => Standing::Waits,
     }
 }
@@ -436,7 +460,7 @@ pub fn rank(entry: &AutomationEntry) -> (u8, Option<String>, String) {
     let place = match standing(entry) {
         Standing::Stopped(_) => 0,
         Standing::Works(_) => 1,
-        Standing::AtLimit | Standing::Waits => 2,
+        Standing::AtLimit(_) | Standing::Waits => 2,
         Standing::Paused => 3,
     };
     let title = entry.definition.title.to_lowercase();

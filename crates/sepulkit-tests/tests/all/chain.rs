@@ -102,7 +102,13 @@ async fn it_also_ends_on_another_device() {
 
 async fn give(client: &Follower, talk: &Talk, is_new: bool) -> Result<FromAgent, String> {
     let channel = talk.session.clone();
-    let wish = GiveWork { channel, is_new };
+    let work = None;
+    let wish = GiveWork {
+        channel,
+        is_new,
+        work,
+        call: None,
+    };
     let given = client.client.request(GIVE_WORK, wish).await;
     given.map_err(|failure| failure.to_string())
 }

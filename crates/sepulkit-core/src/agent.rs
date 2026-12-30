@@ -32,7 +32,7 @@
 //! A turn that completes is followed by the next waiting prompt. After any other end the waiting
 //! prompts stay where they are: the user may want to change them first. A prompt that arrives
 //! then, or a waiting one that's changed or [started](Input::StartPrompt), starts at once, and
-//! the others follow.
+//! the others follow. All of this is only about prompts of the same [work](#what-others-do-in-a-session).
 //!
 //! # In the background
 //!
@@ -47,11 +47,38 @@
 //! agent hears once that a task is [silent](Input::BackgroundSilent). From then on, it doesn't wait for
 //! that one any more.
 //!
-//! After a turn that was stopped or has failed, no end starts another one. Stopping a turn doesn't stop
-//! what goes on in the background, only [somebody](Stopped) who doesn't want that any more does. After a
-//! crash, all of it is gone, and nothing is started again, but the agent hears that, too. Only what one
-//! host has handed over to the next [goes on](Saved::alive), and [from then on](Input::BackgroundMoved),
-//! only that one can stop it.
+//! After a turn that was stopped or has failed, no end of the same work starts another one. Stopping a
+//! turn doesn't stop what goes on in the background, only [somebody](Stopped) who doesn't want that any
+//! more does. After a crash, all of it is gone, and nothing is started again, but the agent hears that,
+//! too. Only what one host has handed over to the next [goes on](Saved::alive), and
+//! [from then on](Input::BackgroundMoved), only that one can stop it.
+//!
+//! # What others do in a session
+//!
+//! A session can also be the place for something that has nothing to do with what its user does there,
+//! such as the run of an automation. So each prompt says whose [work](Prompt::work) it is, and its turn
+//! and everything that this leaves in the background belong to the same one. The conversation is one for
+//! all of them, but no turn does the work of two: if something ends that isn't of the running turn's
+//! work, it waits and gets a turn of its own.
+//!
+//! Each of them also has its own end. If a turn fails, or the model refuses to go on, or somebody stops it,
+//! then this work is [broken off](Agent::is_broken_off): nothing of it starts by itself until somebody goes
+//! on with it. For all others, nothing has happened. A work can also have a [limit](Input::Halt), and then
+//! its turns fail.
+//!
+//! Only the user can take over what somebody else does here. They do so if they steer its turn, or say
+//! something after they've stopped it, or right after it has failed. That comes before everything else, and
+//! whatever else they say has its usual place. From then on, everything is theirs that it has left, or that still
+//! comes for it. What's only waiting until the model can be reached again isn't over, so nobody takes that over.
+//!
+//! Another [agent](Prompt::from_agent) can't do any of this. What it writes waits for the end of the turn,
+//! unless it's about the same work, and brings nothing back that waits for the user after a stop, or after a
+//! failure of their own turn. If it's about a run that has begun here and that they've stopped, it waits until they
+//! say something. In all other cases, it starts, and whatever was there before stays behind as a work of its own,
+//! under the ID of the turn that has ended.
+//!
+//! All of this is about what the user says after that end. What they had written before is no answer to it. So
+//! it waits as well if it's for the same work, and otherwise it keeps its place.
 //!
 //! # Trouble with the server
 //!
@@ -156,7 +183,7 @@ pub use self::{
         CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,
         Pictures, Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
     },
-    state::{Carried, InBackground, KnownPrompt},
+    state::{Carried, InBackground, KnownPrompt, Left},
     turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead, texts_of},
     words::from_automation,
 };

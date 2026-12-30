@@ -27,6 +27,9 @@ const ARCHIVED: u32 = 64;
 pub const SESSION: &str = "ahp-session:/1";
 const CHAT: &str = "ahp-chat:/1";
 
+/// When the automation "New issues" runs.
+const ISSUES: &str = "every weekday at 9:00";
+
 fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).expect("it's what the host would send")
 }
@@ -54,10 +57,12 @@ pub fn about_new() -> Update {
     about_all(signed_in(), json!(null), choices("open", "open"))
 }
 
+fn credits(credits: u64) -> Value {
+    json!({ "nanos": credits * 1_000_000_000, "unit": "copilot_ai_credit" })
+}
+
 /// What the host does by itself, if the user wants it.
 fn choices(import_all: &str, keep_cache: &str) -> Value {
-    let credits =
-        |credits: u64| json!({ "nanos": credits * 1_000_000_000, "unit": "copilot_ai_credit" });
     json!({
         "importAll": import_all,
         "notCopied": { "sessions": 212, "bytes": 6_300_000_000_u64 },
@@ -315,6 +320,21 @@ fn automation(name: &str, prompt: &str, how: Details, runs: Vec<Value>, state: V
     })
 }
 
+/// How many minutes ago it was the last time.
+fn minutes_since(when: &str) -> u64 {
+    let now = Zoned::now();
+    let when = When::read(when, &now).expect("everybody understands that");
+    let mut last = now.timestamp() - Duration::from_secs(8 * 24 * 60 * 60);
+    while let Some(next) = when.next(last).filter(|next| *next <= now.timestamp()) {
+        last = next;
+    }
+    now.timestamp()
+        .duration_since(last)
+        .as_secs()
+        .unsigned_abs()
+        / 60
+}
+
 /// `status` is AHP's, such as `completed`.
 fn run(status: &str, session: &str, minutes: u64, said: &str) -> Value {
     json!({
@@ -338,24 +358,27 @@ fn all_automations(entries: Vec<Value>) -> Update {
     Update::Automations(from(json!({ "entries": entries })))
 }
 
-/// Prompts that start by themselves, and the sessions of their runs.
-pub fn automations() -> Vec<Update> {
-    let credits =
-        |credits: u64| json!({ "nanos": credits * 1_000_000_000, "unit": "copilot_ai_credit" });
-    let how = |when: &str, project: &str| Details {
+fn how(when: &str, project: &str) -> Details {
+    Details {
         when: Some(when.into()),
         folder: Some(format!("file:///C:/work/{project}")),
         ..Details::default()
-    };
+    }
+}
+
+/// Prompts that start by themselves, and the sessions of their runs.
+pub fn automations() -> Vec<Update> {
+    let every_day = minutes_since(ISSUES);
+    let every_week = minutes_since("every Monday at 7:00");
     let mut issues = automation(
         "New issues",
         "Look at the issues that are new since the last run. Say which ones are urgent, and why. If \
          one is easy to fix, do that on a branch of its own.",
-        how("every weekday at 9:00", "website"),
+        how(ISSUES, "website"),
         vec![run(
             "completed",
             "60",
-            200,
+            every_day,
             "Three new issues, and one of them is urgent.",
         )],
         json!({ "costOfDay": credits(6), "costOfMonth": credits(94) }),
@@ -373,27 +396,85 @@ pub fn automations() -> Vec<Update> {
             ..how("every 2 minutes", "")
         },
         Vec::new(),
-        json!({ "lookedAt": ago(1) }),
+        json!({ "lookedAt": ago(minutes_since("every 2 minutes")) }),
     );
     let dependencies = automation(
         "Update the dependencies",
         "Update all dependencies, run the tests, and commit what works.",
         how("every Monday at 7:00", "recipes"),
-        vec![run("running", "61", 95, "")],
+        vec![run("running", "61", every_week, "")],
         json!({ "costOfMonth": credits(31) }),
     );
-    let session = |summary| Update::SessionAdded(from(summary));
+    let session = |mut summary: Value| {
+        summary["origin"] = json!({
+            "kind": "automation", "automation": "ahp-automation:/a", "run": "ahp-automation-run:/1",
+        });
+        Update::SessionAdded(from(summary))
+    };
     vec![
-        session(summary("60", "New issues", IDLE, 196, "website")),
+        session(summary(
+            "60",
+            "New issues",
+            IDLE,
+            every_day.saturating_sub(4),
+            "website",
+        )),
         session(summary(
             "61",
             "Update the dependencies",
             ASKS,
-            91,
+            every_week.saturating_sub(4),
             "recipes",
         )),
         all_automations(vec![issues, build, dependencies]),
     ]
+}
+
+/// These only go on if the user does something about it.
+pub fn stuck_automations() -> Update {
+    let mut halted = run("failed", "5", minutes_since("every day at 8:00"), "");
+    halted["lifecycle"]["error"]["errorType"] = "limit".into();
+    let reports = automation(
+        "Crash reports",
+        "Read the crash reports of the last day. Repair what you can.",
+        Details {
+            limit: Some("20".into()),
+            ..how("every day at 8:00", "sepulkit")
+        },
+        vec![halted],
+        json!({ "isAtLimit": true, "costOfDay": credits(20), "costOfMonth": credits(74) }),
+    );
+    let when = "tomorrow at 10:00";
+    let tomorrow = When::read(when, &Zoned::now()).ok();
+    let tomorrow = tomorrow.and_then(|when| when.next(Timestamp::now()));
+    let tomorrow = tomorrow.map(|time| time.to_string());
+    let again = automation(
+        "Look at the fix again",
+        "Look whether the crash is gone.",
+        Details {
+            once: true,
+            session: Some("ahp-session:/5".into()),
+            folder: None,
+            ..how(when, "")
+        },
+        Vec::new(),
+        json!({ "isAtLimit": true, "paidBy": "Crash reports", "onlyTime": tomorrow }),
+    );
+    let archived = automation(
+        "Tidy up",
+        "Remove what nobody needs any more.",
+        Details {
+            session: Some("ahp-session:/50".into()),
+            folder: None,
+            ..how("every Friday at 17:00", "")
+        },
+        Vec::new(),
+        json!({
+            "problem": "Its session is archived. Once it's out of the archive, this goes on.",
+            "costOfMonth": credits(12),
+        }),
+    );
+    all_automations(vec![reports, again, archived])
 }
 
 /// The same on another device.
@@ -409,7 +490,7 @@ pub fn automations_there() -> Vec<Update> {
         vec![run(
             "failed",
             "62",
-            60 * 13,
+            minutes_since("every day at 3:00"),
             "There's no folder /srv/backup.",
         )],
         json!({
@@ -626,7 +707,7 @@ pub fn conversation() -> Chat {
 
 /// A run of an automation.
 pub fn automatic() -> Chat {
-    let start = Timestamp::now() - Duration::from_secs(200 * 60);
+    let start = Timestamp::now() - Duration::from_secs(60 * minutes_since(ISSUES));
     let mut chat = Chat::starting(start);
     chat.start(json!({
         "text": "Look at the issues that are new since the last run. Say which ones are urgent, and \
@@ -843,6 +924,38 @@ pub fn at_work() -> Chat {
         "w0",
         "steering",
         "Leave out the archived sessions",
+    );
+    chat
+}
+
+/// The same while an automation waits for its turn.
+pub fn before_a_run() -> Chat {
+    let mut chat = at_work();
+    chat.act(json!({
+        "type": "chat/pendingMessageSet", "kind": "queued", "id": "w3",
+        "message": {
+            "text": "Look whether the build is through. If it is, finish the release notes.",
+            "origin": { "kind": "automation" },
+            "_meta": { "sepulkit": { "sender": "The release build" } },
+        },
+    }));
+    chat
+}
+
+/// An automation is at work in the session of the user.
+pub fn in_a_run() -> Chat {
+    let mut chat = conversation();
+    chat.start(json!({
+        "text": "Look whether the build is through. If it is, finish the release notes.",
+        "origin": { "kind": "automation" },
+        "_meta": { "sepulkit": { "sender": "The release build" } },
+    }));
+    let id = chat.plan("shell");
+    let command = "gh run view 8142 --log-failed";
+    chat.run(
+        &id,
+        &format!("Run {command}"),
+        json!({ "command": command }),
     );
     chat
 }

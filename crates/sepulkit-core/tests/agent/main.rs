@@ -82,10 +82,21 @@ fn say(number: u128, text: &str, delivery: Delivery) -> Input {
         delivery,
         model: None,
         extra: json!({ "number": number }),
+        work: None,
+        from_agent: false,
         by: None,
         ended: None,
         silent: None,
     })
+}
+
+/// The same, but this has nothing to do with what the user does here.
+fn run(number: u128, text: &str) -> Input {
+    let Input::Prompt(prompt) = say(number, text, Delivery::Queue) else {
+        unreachable!("it's a prompt");
+    };
+    let work = Some(prompt.id);
+    Input::Prompt(Prompt { work, ..prompt })
 }
 
 fn call(name: &str, arguments: &str) -> AssistantPart {
@@ -1171,9 +1182,9 @@ fn failed_requests_wait_longer_each_time_until_the_budget_is_used_up() {
 #[test]
 fn a_turn_that_has_reached_its_limit_ends_after_its_step() {
     let mut rig = Rig::new();
-    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.send(run(1, "go")).unwrap();
     let halt = |number| Input::Halt {
-        turns: vec![id(number)],
+        work: id(number),
         message: "It has cost enough.".into(),
     };
     assert_eq!(rig.send(halt(2)), Err(Refusal::NotRunning));
@@ -2021,7 +2032,7 @@ fn what_a_lost_device_has_sent_ends_and_the_rest_goes_on() {
             Some(false) => rig.send(Input::Release).map(drop).unwrap(),
         }
 
-        assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::Stopped);
+        assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::TakenBack);
         for next in ["User: third", "User: fourth"] {
             assert_eq!(rig.agent.grants(), [OTHER]);
             let sent = rig.reply(vec![text("Done.")]);
@@ -2059,6 +2070,7 @@ fn prompts_that_wait_for_the_user_still_do_after_a_device_is_lost() {
     rig.send_by(Some(LOST), say(5, "fifth", Delivery::Queue));
     rig.take_back(LOST);
     rig.ran(shell, outcome("half", true));
+    assert_eq!(rig.turn(2).head.ended.unwrap().end, TurnEnd::Stopped);
     let sent = rig.reply(vec![text("Done.")]);
     assert_eq!(sent.last().unwrap(), "User: fourth");
 }
@@ -2136,7 +2148,7 @@ fn a_no_with_a_message_counts_like_a_prompt() {
         assert_eq!(rig.agent.under_way(OTHER).turn, Some(id(1)));
         if has_wish {
             assert_eq!(rig.take_back(LOST).turn, Some(id(1)));
-            assert_eq!(rig.ends(), [(id(1), TurnEnd::Stopped)]);
+            assert_eq!(rig.ends(), [(id(1), TurnEnd::TakenBack)]);
         } else {
             assert_eq!(rig.agent.grants(), [OTHER]);
             rig.reply(vec![text("Then I'm done.")]);
@@ -2160,7 +2172,7 @@ fn whoever_gets_a_turn_going_answers_for_it() {
     rig.send_by(Some(LOST), Input::Resume { turn: id(1) });
     rig.crash();
     assert_eq!(rig.take_back(LOST).turn, Some(id(1)));
-    assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::Stopped);
+    assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::TakenBack);
 
     // The other one goes on. Once that's stopped, too, somebody starts the last one.
     rig.send(say(3, "third", Delivery::Queue)).unwrap();

@@ -35,6 +35,7 @@ actions!(
         OpenFolder,
         ChooseModel,
         AddFiles,
+        /// The opposite of what Enter does. That's mostly later.
         SendLater,
         /// What goes on in the background of this session.
         StopBackground,
@@ -54,6 +55,8 @@ actions!(
         OpenSettings,
         ShowExtensions,
         ShowAutomations,
+        /// To an agent that sets it up.
+        NewAutomation,
         ShowDevices,
         LargerText,
         SmallerText,
@@ -119,9 +122,14 @@ pub const READ_ONLY: &str = "ReadOnly";
 /// An image over the whole window.
 pub const VIEWER: &str = keys::COVER;
 
+/// What [`SendLater`] does while the agent works for an automation, because Enter waits for that one then.
+pub const SEND_NOW: &str = "Send now, which stops the automation";
+
 /// A command that the user can find in the list of all commands.
 pub struct Command {
     pub name: &'static str,
+    /// What else people call it. The search finds it with these, too.
+    pub words: &'static str,
     pub group: &'static str,
     /// The first one is shown.
     pub keys: &'static [&'static str],
@@ -130,9 +138,12 @@ pub struct Command {
 }
 
 macro_rules! commands {
-    ($($group:literal: [$($name:literal $action:ident $keys:expr),* $(,)?]),* $(,)?) => {
+    ($($group:literal: [
+        $($name:literal $([$words:literal])? $action:ident $keys:expr),* $(,)?
+    ]),* $(,)?) => {
         &[$($(Command {
             name: $name,
+            words: concat!($($words)?),
             group: $group,
             keys: &$keys,
             action: || Box::new($action),
@@ -182,7 +193,8 @@ pub const COMMANDS: &[Command] = commands! {
         "All commands and keys" ShowCommands ["f1", "ctrl-shift-p"],
         "Settings" OpenSettings ["ctrl-,"],
         "Extensions" ShowExtensions ["ctrl-shift-e"],
-        "Automations" ShowAutomations ["ctrl-shift-r"],
+        "Automations" ["scheduled repeated recurring reminders timer every day cron"]
+            ShowAutomations ["ctrl-shift-r"],
         "Other devices" ShowDevices ["ctrl-shift-d"],
         "Larger text" LargerText ["ctrl-=", "ctrl-+"],
         "Smaller text" SmallerText ["ctrl--"],

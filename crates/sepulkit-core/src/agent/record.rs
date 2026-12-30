@@ -59,10 +59,9 @@ pub enum Record {
         /// See [`Prompt::extra`].
         #[serde(default, skip_serializing_if = "Value::is_null")]
         extra: Value,
-        /// If it has started by itself: the turns whose work it goes on with. They had left something in
-        /// the background, and that has ended or is silent.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        after: Vec<PromptId>,
+        /// See [`Prompt::work`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work: Option<PromptId>,
     },
     TurnResumed {
         turn: PromptId,
@@ -327,6 +326,8 @@ pub enum TurnEnd {
     /// from another program, which was still at work or was closed. A [note](NoteReason::Unfinished)
     /// before this says so.
     Unfinished,
+    /// Whoever wanted it [may not](super::Input::TakeBack) do that any more. Nobody has stopped anything else.
+    TakenBack,
     /// The user stopped it.
     // Also stands for anything a newer version may add, so it has to come last. Nothing starts by
     // itself after this.
@@ -361,6 +362,16 @@ pub enum FailureKind {
     /// Something that only a newer version knows.
     #[serde(other)]
     Other,
+}
+
+impl FailureKind {
+    /// Whether the model couldn't be reached. That has nothing to do with the prompt, and passes.
+    pub fn is_outage(self) -> bool {
+        matches!(
+            self,
+            Self::Connection | Self::Unavailable | Self::RateLimited
+        )
+    }
 }
 
 impl From<ModelErrorKind> for FailureKind {

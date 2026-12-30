@@ -110,11 +110,20 @@ fn the_user_can_do_everything_with_automations() {
         nothing.contains("Say what should be different"),
         "{nothing}"
     );
+    let same = refused(&rig, &["change", "News", "--when", "every day at 8"]);
+    assert!(
+        same.contains("It already runs every day at 8:00."),
+        "{same}"
+    );
     let much = refused(&rig, &["change", "News", "--limit", "much"]);
     assert!(much.contains("\"much\" isn't a limit"), "{much}");
 
     let paused = automation(&rig, &["pause", "News"]);
     assert!(paused.contains("\n  Paused.\n"), "{paused}");
+    let same = refused(&rig, &["change", "News", "--when", "every day at 8"]);
+    let expected = "It's for every day at 8:00 already, but it's paused. `sepulkit automation \
+                    resume` lets it go on.";
+    assert!(same.contains(expected), "{same}");
     // Another name doesn't switch it on again.
     for (old, new) in [("News", "The news"), ("The news", "News")] {
         let renamed = automation(&rig, &["change", old, "--name", new]);
@@ -160,7 +169,7 @@ fn an_automation_says_what_its_command_has_found() {
     assert!(once.contains(expected), "{once}");
 
     let broken = refused(&rig, &["change", "Known", "--if", "exit 3"]);
-    assert!(broken.contains("nothing has changed"), "{broken}");
+    assert!(broken.contains("Your change isn't saved"), "{broken}");
     let changed = automation(&rig, &["change", "Known", "--if", ""]);
     assert!(!changed.contains("Looks first"), "{changed}");
 
@@ -170,6 +179,10 @@ fn an_automation_says_what_its_command_has_found() {
     let changed = automation(&rig, &["change", "Build", "--when", "every 10 minutes"]);
     let expected = "Build: every 10 minutes, until it has run once\n";
     assert!(changed.starts_with(expected), "{changed}");
+    // What it may cost in a day says nothing about a single run.
+    let shown = automation(&rig, &["show", "Build"]);
+    let expected = "\n  It has cost nothing today and nothing in the last 30 days\n";
+    assert!(shown.contains(expected), "{shown}");
 }
 
 /// Its command can look for two minutes, and in the meantime, somebody removes it.

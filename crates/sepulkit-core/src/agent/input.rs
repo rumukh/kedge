@@ -44,14 +44,17 @@ pub enum Input {
     Stop {
         turn: PromptId,
     },
-    /// The work of these turns has used up what it may cost. If one of them is running, it fails after
-    /// its current step with [`FailureKind::Limit`](super::FailureKind::Limit) and this message, unless
-    /// it's done anyway. If they have left something in the background, the turn that this starts later
-    /// fails before it asks the model. That ends with the next prompt of somebody else, and a crash
-    /// forgets it.
+    /// This [work](Prompt::work) has used up what it may cost. If a turn of it is running, that one fails
+    /// after its current step with [`FailureKind::Limit`](super::FailureKind::Limit) and this message,
+    /// unless it's done anyway. Each later one fails before it asks the model. That lasts until one of
+    /// them is resumed, or until [`Input::Lift`], and a crash forgets it.
     Halt {
-        turns: Vec<PromptId>,
+        work: PromptId,
         message: String,
+    },
+    /// It may cost more now. So [`Input::Halt`] doesn't count for this [work](Prompt::work) any more.
+    Lift {
+        work: PromptId,
     },
     /// Goes on with the last turn after it [failed](super::TurnEnd::Failed).
     Resume {
@@ -177,6 +180,17 @@ pub struct Prompt {
     /// For the host. The agent never looks at it and gives it back when the turn starts.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub extra: Value,
+    /// Whose work this is. `None` stands for what somebody does in this session themselves. Otherwise,
+    /// it's the prompt with which something else has begun, for example the run of an automation.
+    ///
+    /// Two of them never mix. What a turn leaves in the background comes back in a turn of the same work.
+    /// So everybody knows what one of them has cost, and it can end without the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<PromptId>,
+    /// Another agent has written this. So it's no decision about anybody else's work: it doesn't take over
+    /// what was broken off, and it can only [steer](Delivery::Steer) a turn of the same work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_agent: bool,
     /// With which right it was sent. The agent fills this in, see
     /// [`Agent::handle_for`](super::Agent::handle_for).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,19 +223,28 @@ pub struct BackgroundEnd {
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     /// As soon as whatever is running has ended. Nothing else begins before that: calls that
-    /// haven't run yet are [skipped](super::CallEnd::Skipped), and a question about one goes away.
+    /// haven't run yet are [skipped](super::CallEnd::Skipped), and a question about one goes away. If it's
+    /// from [another agent](Prompt::from_agent) and the turn does somebody else's work, it waits like all others.
     Steer,
     /// Together with the next request, whenever that is. It never starts a turn. Meant for notes
     /// from Sepulkit itself.
     Note,
-    /// The same. But if no turn is running, it starts one, a [moment](super::Limits::gather) later, so
-    /// that others can come along. It doesn't do that after a turn that was stopped or has failed.
+    /// Together with the next request of the same [work](Prompt::work). If no turn is running, it starts
+    /// one, a [moment](super::Limits::gather) later, so that others can come along. It doesn't do that
+    /// if this work was [broken off](super::Agent::is_broken_off).
     // An earlier version takes it for the one below, and then it starts a turn, too.
     Wake,
     /// When the agent has finished what it's doing.
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]
     Queue,
+}
+
+impl Prompt {
+    /// Whether it's a word of the user about their own work.
+    pub(super) fn is_from_user(&self) -> bool {
+        self.work.is_none() && !self.from_agent
+    }
 }
 
 impl Delivery {

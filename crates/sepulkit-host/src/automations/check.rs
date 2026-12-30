@@ -55,7 +55,7 @@ impl Automations for Check {
 fn zone_of(host: &Arc<Host>, session: Option<SessionId>) -> TimeZone {
     let zone = || {
         let (answer, about) = oneshot::channel();
-        host.sessions.send(host, session?, Job::About(answer));
+        host.sessions.send(host, session?, Job::About(None, answer));
         when::zone(&about.blocking_recv().ok()?.ok()?.zone?).ok()
     };
     zone().unwrap_or_else(TimeZone::system)

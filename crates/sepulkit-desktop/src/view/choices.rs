@@ -31,6 +31,8 @@ pub struct Choice {
     pub label: SharedString,
     /// Quieter, next to it.
     pub detail: SharedString,
+    /// Nobody sees these, but a search finds them.
+    pub words: SharedString,
     /// On the right, such as the keys that do the same.
     pub note: SharedString,
     /// Those with the same one belong together. It's shown as long as nobody searches.
@@ -248,7 +250,11 @@ fn find(all: &[Choice], search: &str) -> Vec<Row> {
             group = &choice.group;
             rows.push(Row::Head(index));
         }
-        let text = format!("{} {} {}", choice.label, choice.detail, choice.group).to_lowercase();
+        let text = format!(
+            "{} {} {} {}",
+            choice.label, choice.detail, choice.words, choice.group
+        );
+        let text = text.to_lowercase();
         if words.iter().all(|word| text.contains(word)) {
             rows.push(Row::Choice(index));
         }
@@ -335,7 +341,10 @@ mod tests {
         let all = [
             choice("New session", "Sessions"),
             choice("Find a session", "Sessions"),
-            choice("Settings", "Sepulkit"),
+            Choice {
+                words: "options".into(),
+                ..choice("Settings", "Sepulkit")
+            },
         ];
         let everything = [
             Row::Head(0),
@@ -347,6 +356,7 @@ mod tests {
         assert_eq!(find(&all, ""), everything);
         assert_eq!(find(&all, "SESS find"), [Row::Choice(1)]);
         assert_eq!(find(&all, "sepulkit"), [Row::Choice(2)]);
+        assert_eq!(find(&all, "option"), [Row::Choice(2)]);
         assert_eq!(find(&all, "x"), []);
     }
 }

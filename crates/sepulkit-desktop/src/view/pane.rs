@@ -12,7 +12,7 @@ use std::{
 use ahp_types::{
     common::Uri,
     errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND},
-    state::{ChatState, ModelSelection, PendingMessage, PendingMessageKind},
+    state::{ChatState, MessageKind, ModelSelection, PendingMessage, PendingMessageKind},
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
@@ -40,6 +40,7 @@ use super::{
     start::{self, Start},
 };
 use crate::{
+    automations,
     folder::Folder,
     host::{self, Host, News, Skill},
     key::{HostId, SessionKey},
@@ -113,6 +114,8 @@ pub struct Pane {
     when: Option<When>,
     /// Prompts that the host doesn't have yet.
     outbox: Outbox,
+    /// See [`Self::catch_up`].
+    catching_up: Option<Task<()>>,
     /// See [`Self::set_leaving`].
     is_leaving: bool,
     /// Those of the prompts that the draft still has that are commands of extensions.
@@ -142,6 +145,8 @@ pub struct Pane {
     /// Whether the folder is trusted, as long as the user has neither said it nor sent anything.
     trust: Option<Note>,
     placeholder: String,
+    /// The user wants a new automation, and hasn't said it yet.
+    hint: Option<Hint>,
     /// Looks for files.
     looking: Task<()>,
     /// See [`Self::set_known_skills`].
@@ -158,6 +163,15 @@ pub struct Pane {
     /// Files that the user holds over this, and doesn't let go of yet.
     dropping: Option<ExternalPaths>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Where somebody who wants a new automation sees what to write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hint {
+    /// In the empty editor.
+    Inside,
+    /// Above it, because there's something else in it that the user hasn't sent yet.
+    Above,
 }
 
 enum Trouble {
@@ -272,6 +286,7 @@ impl Pane {
             editor,
             when: None,
             outbox: Outbox::default(),
+            catching_up: None,
             is_leaving: false,
             orders: Vec::new(),
             early: HashMap::new(),
@@ -289,6 +304,7 @@ impl Pane {
             hidden: Vec::new(),
             trust: None,
             placeholder: String::new(),
+            hint: None,
             looking: Task::ready(()),
             known_skills: Vec::new(),
             extending: None,
@@ -477,20 +493,34 @@ impl Pane {
         entry.folder.clone()
     }
 
+    /// What the editor says as long as it's empty.
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
     /// Whether there's a prompt. The user doesn't have to wait for the chat before writing one.
     pub fn can_write(&self, cx: &App) -> bool {
         if self.start.is_some() {
             return true;
         }
-        let entry = self.hosts.read(cx).entry(&self.key);
-        let is_damaged = entry.is_some_and(|entry| entry.damage.is_some());
-        let is_over = self.trouble.is_some() || is_damaged || !self.host(cx).can_change();
         match self.state(cx) {
             // It can't be sent, but whoever has written it wants to have it.
-            _ if is_over => !self.editor.read(cx).is_empty(),
+            _ if self.is_over(cx) => !self.editor.read(cx).is_empty(),
             Some(chat) => !host::is_read_only(chat.interactivity.as_ref()),
             None => self.chat == self.key.chat(),
         }
+    }
+
+    fn is_over(&self, cx: &App) -> bool {
+        let entry = self.hosts.read(cx).entry(&self.key);
+        let is_damaged = entry.is_some_and(|entry| entry.damage.is_some());
+        self.trouble.is_some() || is_damaged || !self.host(cx).can_change()
+    }
+
+    /// Whether the user can tell the agent something new here. If it has asked something, it would take
+    /// that for the answer.
+    pub fn can_tell(&self, cx: &App) -> bool {
+        self.can_write(cx) && !self.is_over(cx) && !self.is_asking(cx)
     }
 
     /// The turn that the agent works on.
@@ -542,6 +572,7 @@ impl Pane {
         } else {
             self.trouble = Some(Trouble::NotShown(problem.to_string().into()));
             self.look_for_obstacles(cx);
+            self.deliver(cx);
         }
         cx.notify();
     }
@@ -551,6 +582,7 @@ impl Pane {
         self.transcript = None;
         self.finder = None;
         self.look_for_obstacles(cx);
+        self.deliver(cx);
         if self.is_unsure {
             cx.emit(Event::NeverThere);
         }
@@ -603,6 +635,9 @@ impl Pane {
                 if self.host(cx).is_connected() {
                     self.outbox.connected();
                     self.try_again(cx);
+                    self.catch_up(cx);
+                } else {
+                    self.outbox.disconnected();
                 }
                 cx.notify();
             }
@@ -630,6 +665,7 @@ impl Pane {
             cx.emit(Event::Started);
         }
         self.look_for_obstacles(cx);
+        self.deliver(cx);
         cx.notify();
     }
 
@@ -783,13 +819,57 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         match event {
-            sepulkit_editor::Event::Changed => self.save_soon(cx),
+            sepulkit_editor::Event::Changed => {
+                if self.hint == Some(Hint::Inside) && !self.editor.read(cx).is_empty() {
+                    self.end_automation(cx);
+                }
+                self.save_soon(cx);
+            }
             sepulkit_editor::Event::Send(outgoing) => self.send(outgoing.clone(), cx),
             sepulkit_editor::Event::Query(query) => self.look_for(query, cx),
             // The user may have held up a prompt by changing it.
             sepulkit_editor::Event::Kept(_) => self.outbox_changed(cx),
         }
         cx.notify();
+    }
+
+    /// The user wants a new automation, and this agent should set it up. If they've already begun to write
+    /// something else, that stays.
+    pub fn begin_automation(&mut self, cx: &mut Context<Self>) {
+        self.hint = Some(match self.editor.read(cx).is_empty() {
+            true => Hint::Inside,
+            false => Hint::Above,
+        });
+        self.tell_what_enter_does(cx);
+        cx.notify();
+    }
+
+    /// They've said it, or they do something else now.
+    pub fn end_automation(&mut self, cx: &mut Context<Self>) {
+        if self.hint.take().is_some() {
+            self.tell_what_enter_does(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the agent works for an automation right now. A prompt for now would end that, and mostly,
+    /// the user doesn't even mean that one.
+    fn works_for_run(&self, cx: &App) -> bool {
+        let turn = self.state(cx).and_then(|chat| chat.active_turn.as_ref());
+        turn.is_some_and(|turn| {
+            // The end of a command wakes the agent, and only the automation knows whose that was.
+            let is_note = turn.message.origin.kind == MessageKind::SystemNotification;
+            waiting::is_for_run(&turn.message)
+                || is_note && automations::is_at_work_in(self.host(cx), &self.key.session)
+        })
+    }
+
+    /// When the agent gets a prompt that's just sent, without a word about that.
+    pub fn when_of_enter(&self, cx: &App) -> When {
+        match self.works_for_run(cx) && !self.is_asking(cx) {
+            true => When::Later,
+            false => When::Now,
+        }
     }
 
     /// Sends what's in the editor.

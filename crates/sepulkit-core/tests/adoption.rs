@@ -68,7 +68,7 @@ impl Recording {
             model: "m".into(),
             effort: None,
             extra: Value::Null,
-            after: Vec::new(),
+            work: None,
         });
         turn
     }
@@ -303,6 +303,8 @@ fn go_on_with(
         silent: None,
         model,
         extra: Value::Null,
+        work: None,
+        from_agent: false,
         by: None,
     };
     let step = agent.handle(now, Input::Prompt(prompt));

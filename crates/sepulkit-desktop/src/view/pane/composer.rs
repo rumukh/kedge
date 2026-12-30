@@ -14,7 +14,7 @@ use gpui_kit::{
 use sepulkit_editor::File;
 use sepulkit_link::extension::Cost;
 
-use super::{Pane, When};
+use super::{Hint, Pane, When};
 use crate::{
     host,
     view::{
@@ -29,17 +29,24 @@ use crate::{
 /// So that there's room for the rest of the line. A tooltip has all of it.
 const LONGEST_PATH: usize = 48;
 
+/// For whoever wants a new one.
+pub(super) const NEW_AUTOMATION: &str =
+    "Say what should happen, and when. The agent sets it up and asks you once.";
+
 impl Pane {
-    /// What Enter does now. An empty editor says it.
+    /// What Enter does now, or what the user has come here for. An empty editor says it.
     pub(super) fn tell_what_enter_does(&mut self, cx: &mut Context<Self>) {
         let start = self.start.as_ref();
         let on = self.host(cx).on();
+        let wants_automation = self.hint == Some(Hint::Inside);
         let text = if start.is_some_and(|start| start.read(cx).is_asking(cx)) {
             let no = match self.host(cx).allows_all() {
                 true => "Alt+N doesn't",
                 false => "with Alt+N the agent asks every time",
             };
             format!("Alt+Y trusts the folder{on}, {no}")
+        } else if wants_automation && !self.is_asking(cx) {
+            NEW_AUTOMATION.into()
         } else if start.is_some() {
             format!("What should the agent do{on}?")
         } else if self.turn(cx).is_none() {
@@ -53,7 +60,13 @@ impl Pane {
                 "Alt+Y allows it{on}, Alt+N denies it{all}. Or write what the agent should do instead."
             )
         } else {
-            "Enter tells the agent now, Alt+Enter after this turn".into()
+            match self.when_of_enter(cx) {
+                When::Now => "Enter tells the agent now, Alt+Enter after this turn",
+                When::Later => {
+                    "An automation is at work. Enter tells the agent after this turn, Alt+Enter now"
+                }
+            }
+            .into()
         };
         if self.placeholder != text {
             self.placeholder.clone_from(&text);
@@ -141,11 +154,14 @@ impl Pane {
     /// While the agent works, they say where a prompt goes.
     fn send_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
         let has_prompt = !self.editor.read(cx).is_empty();
-        let send = |id: &'static str, when: When| {
-            Button::new(id)
-                .small()
-                .disabled(!has_prompt)
-                .on_click(cx.listener(move |this, _, _, cx| this.send_prompt(when, cx)))
+        let send = |when: When| {
+            Button::new(match when {
+                When::Now => "send",
+                When::Later => "later",
+            })
+            .small()
+            .disabled(!has_prompt)
+            .on_click(cx.listener(move |this, _, _, cx| this.send_prompt(when, cx)))
         };
         // When the agent gets a waiting prompt is up to the buttons next to that one.
         let change = self.editor.read(cx).changing().map(|_| {
@@ -159,11 +175,10 @@ impl Pane {
                     this.editor.update(cx, |editor, cx| editor.send(cx));
                 }))
         });
-        let now = send("send", When::Now).primary();
-        let later = send("later", When::Later).outline();
+        let (now, later) = (send(When::Now), send(When::Later));
         if self.turn(cx).is_none() {
-            let icon = Icon::Send.in_button();
-            return vec![change.unwrap_or_else(|| now.icon(icon).tooltip("Send  Enter"))];
+            let now = now.primary().icon(Icon::Send.in_button());
+            return vec![change.unwrap_or_else(|| now.tooltip("Send  Enter"))];
         }
         let stop = Button::new("stop")
             .outline()
@@ -183,18 +198,31 @@ impl Pane {
         if let Some(change) = change {
             return vec![stop, change];
         }
-        let when = match self.is_asking(cx) {
-            true => "Instead of your answer. The agent won't do what it asks for  Enter",
-            false => "The agent gets it before it starts anything else  Enter",
+        let (now, later) = (now.label("Send now"), later.label("After this turn"));
+        let when_done = "The agent gets it when it's done";
+        // The highlighted one does the same as Enter. Both always stay where they are, because the turn of an
+        // automation may begin just before a click.
+        let (later, now) = match self.when_of_enter(cx) {
+            When::Later => {
+                let stops = "This stops the automation, and the agent gets it at once";
+                let later = later.primary().tooltip(format!("{when_done}  Enter"));
+                (
+                    later,
+                    now.outline().tooltip(tip(stops, &commands::SendLater)),
+                )
+            }
+            When::Now => {
+                let when = match self.is_asking(cx) {
+                    true => "Instead of your answer. The agent won't do what it asks for  Enter",
+                    false => "The agent gets it before it starts anything else  Enter",
+                };
+                let later = later
+                    .outline()
+                    .tooltip(tip(when_done, &commands::SendLater));
+                (later, now.primary().tooltip(when))
+            }
         };
-        vec![
-            stop,
-            later.label("After this turn").tooltip(tip(
-                "The agent gets it when it's done",
-                &commands::SendLater,
-            )),
-            now.label("Send now").tooltip(when),
-        ]
+        vec![stop, later, now]
     }
 
     pub fn browse_files(&mut self, cx: &mut Context<Self>) {
