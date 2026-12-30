@@ -525,11 +525,12 @@ async fn a_limit_holds_while_nobody_can_save_the_costs() {
 }
 
 /// The agent of a run sets up something for later, and nobody has to agree to that. So all of it shares the limit
-/// of its automation. Once that's used up, nothing of it starts, and it can't set up any more.
+/// of its automation. Once that's used up, nothing of it starts, and it can't set up any more. With a higher one,
+/// all of it goes on, here even in the same session.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_an_agent_sets_up_for_later_shares_the_limit() {
     let rig = Rig::new();
-    let (mut client, _) = waiting_run(&rig, 1).await;
+    let (mut client, mut check) = waiting_run(&rig, 1).await;
     let later = |name: &str, when: &str, steps: &[Step]| {
         let text = prompt(name, steps);
         let add = ["automation", "add", name, "--when", when, &text];
@@ -537,9 +538,9 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
     };
     // Only the host has the clock of this test.
     let soon = "every 10 minutes, until it has run once";
-    fine(&later("First", soon, &[much(), say("Never.")]));
+    fine(&later("First", soon, &[much(), say("That's the first.")]));
     let hourly = "every hour, until it has run once";
-    fine(&later("Second", hourly, &[say("It's fine.")]));
+    fine(&later("Second", hourly, &[say("That's the second.")]));
     let named = |it: &Follower, name: &str| {
         let mut all = it.mirror.automations.as_ref()?.entries.iter();
         all.find(|it| it.definition.title == name).cloned()
@@ -560,10 +561,10 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
     let first = client.until("the end of the first one", is_over).await;
     is_at_limit(&first.runs[0]);
     assert_eq!(EntryExtra::of(&first).paid_by.as_deref(), Some("Check"));
-    let check = EntryExtra::of(find(&client, "check").unwrap());
-    let of_day = check.cost_of_day.unwrap().nanos;
+    let payer = EntryExtra::of(find(&client, "check").unwrap());
+    let of_day = payer.cost_of_day.unwrap().nanos;
     assert_eq!(
-        (check.is_at_limit, of_day),
+        (payer.is_at_limit, of_day),
         (true, 1_000_000_000 + 2 * 20_000_000)
     );
 
@@ -579,11 +580,28 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
     let left_out = client.until("a time that's left out", left_out).await;
     assert_eq!((left_out.count, left_out.why), (1, LeaveReason::Limit));
     assert_eq!(rig.requests().len(), count);
-    set_clock(&rig, &on(5, "00:00:30"));
-    let is_gone = |it: &Follower| named(it, "Second").is_none().then_some(());
-    client
-        .until("the second one on the next day", is_gone)
-        .await;
+
+    extra(&mut check, |it| it.limit = Some(5));
+    let higher = AutomationDefinitionPatch {
+        meta: check.meta,
+        ..Default::default()
+    };
+    update(&client, "check", higher).await.unwrap();
+    let is_gone = |name: &'static str| move |it: &Follower| named(it, name).is_none().then_some(());
+    client.until("the first one", is_gone("First")).await;
+    set_clock(&rig, &at("10:59:59"));
+    client.until("the second one", is_gone("Second")).await;
+    let talk = talk_of(&first.runs[0]);
+    client.open(&talk, None).await;
+    let turns = client.chat(&talk).turns[1..].iter().map(text);
+    let turns: Vec<String> = turns.collect();
+    let [first, second] = &turns[..] else {
+        panic!("{turns:?}");
+    };
+    assert!(first.ends_with("That's the first."), "{turns:?}");
+    assert_eq!(second, "That's the second.");
+    rig.release("tests");
+    ran(&mut client, "check", 1).await;
 }
 
 /// The agent of a run and another one work for it, and the host is killed again and again. Whatever they have cost
